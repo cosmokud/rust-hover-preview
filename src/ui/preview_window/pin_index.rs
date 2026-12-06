@@ -24,10 +24,11 @@
 //! screen and the size the pin draws at is the run a press reads, and a start for it answers
 //! nothing; so a drag across a long picture asks for no decode of its own at all, and the memory it
 //! costs is the run and nothing else.
-//! It is deliberately only the two kinds whose walks are expensive and which are decoded here:
-//! a APNG is composited by the `image` crate from its own frame records and needs no index at all,
-//! and a HEIF or a JXL sequence is held whole by the engine in the first place (see
-//! `load_animated_heif` and `load_animated_jxl`).
+//! It is deliberately only the three kinds whose walks are a decode of the whole file: a GIF's
+//! frames, an APNG's and an animated WebP's are all decoded by walking the file from its first
+//! frame, so a hand that names a place near the end of one is a walk to it; a HEIF or a JXL
+//! sequence is held whole by the engine in the first place (see `load_animated_heif` and
+//! `load_animated_jxl`).
 //!
 //! **A frame of a smaller size is a frame that is drawn scaled up**, so it is the shape of the
 //! picture that is true rather than its detail, which is what a hand reading where in the file it
@@ -106,9 +107,12 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
     if total == 0 || display.0 == 0 || display.1 == 0 {
         return;
     }
-    let webp = matches!(kind, MediaType::AnimatedWebP);
-    let gif = matches!(kind, MediaType::AnimatedGif);
-    if !webp && !gif {
+    // The kinds whose frames are a walk from the file's first frame, and nothing else: a HEIF or a
+    // JXL sequence is held whole by the engine and has no walk of its own to index.
+    if !matches!(
+        kind,
+        MediaType::AnimatedGif | MediaType::AnimatedApng | MediaType::AnimatedWebP
+    ) {
         return;
     }
 
@@ -201,11 +205,15 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
             true
         };
 
-        if webp {
-            walk_animated_webp(&path, (width, height), &mut push);
-        } else {
-            walk_animated_gif(&path, (width, height), &mut push);
-        }
+        // A decoder that panics on a file it cannot read is a walk that stops where it stood
+        // rather than a thread that takes the index's lock down with it: every frame it answered
+        // before the panic is a frame a hand can still be shown.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
+            MediaType::AnimatedWebP => walk_animated_webp(&path, (width, height), &mut push),
+            MediaType::AnimatedApng => walk_animated_apng(&path, (width, height), &mut push),
+            MediaType::AnimatedGif => walk_animated_gif(&path, (width, height), &mut push),
+            _ => {}
+        }));
     });
 }
 
@@ -306,18 +314,24 @@ fn walk_animated_gif(
     };
 
     let (gif_width, gif_height) = (decoder.width() as u32, decoder.height() as u32);
-    let Some(canvas_bytes) = frame_bytes_within_budget(gif_width, gif_height, 4) else {
+    let Some(mut canvas) = GifCanvas::new(gif_width, gif_height) else {
         return;
     };
-    let mut canvas = vec![0u8; canvas_bytes];
 
     let mut index = 0usize;
     while let Ok(Some(frame)) = decoder.read_next_frame() {
-        composite_gif_frame(&mut canvas, frame, gif_width, gif_height);
+        // The same composite and the same disposal the player runs per frame, so a frame this walk
+        // hands over is the frame a play of the file would have drawn there (see `GifCanvas`).
+        canvas.composite(frame);
         let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
-        if let Some(mut img) =
-            decode_gif_frame_to_image(&canvas, gif_width, gif_height, target.0, target.1, delay_ms)
-        {
+        if let Some(mut img) = decode_gif_frame_to_image(
+            canvas.pixels(),
+            gif_width,
+            gif_height,
+            target.0,
+            target.1,
+            delay_ms,
+        ) {
             // The place in the file travels with the frame, the way it does in every other run of
             // one: what the bar says the picture is on is read of it (see `current_frame_of_file`).
             img.file_index = index;
@@ -325,7 +339,40 @@ fn walk_animated_gif(
                 return;
             }
         }
+        canvas.dispose(frame);
         index += 1;
+    }
+}
+
+/// Read an animated PNG whole, handing over every frame the `image` crate composites.
+///
+/// There is no canvas to keep here: an APNG's frame records carry their own dispose and blend
+/// operations and the decoder applies them, so every frame arrives as the full canvas it is shown
+/// as — what a frame costs is its own decode, which is why the walk is one pass of the file rather
+/// than one decode per frame of the run.
+fn walk_animated_apng(
+    path: &Path,
+    target: (u32, u32),
+    push: &mut dyn FnMut(usize, ImageFrame) -> bool,
+) {
+    // The decoder is opened under the decode budget every reader is handed (see `apng_frames`), so
+    // a file whose frames would not fit it is answered with nothing rather than by this side
+    // allocating on the file's word.
+    let Some(frames) = apng_frames(path) else {
+        return;
+    };
+
+    for (index, frame) in frames.enumerate() {
+        let Ok(frame) = frame else {
+            return;
+        };
+
+        let delay_ms = apng_frame_delay_ms(&frame);
+        let mut img = decode_apng_frame_to_image(frame.buffer(), target.0, target.1, delay_ms);
+        img.file_index = index;
+        if !push(index, img) {
+            return;
+        }
     }
 }
 
@@ -552,5 +599,266 @@ mod tests {
         // The narrowest a proxy is drawn at is the floor under it, whatever the file holds.
         let (width, _) = proxy_size(usize::MAX, display);
         assert_eq!(width, INDEX_PROXY_MIN_WIDTH);
+    }
+
+    /// One pixel of a frame this module holds, which is BGRA: the order every picture of this app
+    /// is composed in (see `rgba_to_bgra`).
+    fn pixel_of(frame: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * frame.width + x) * 4) as usize;
+
+        frame.pixels[at..at + 4].try_into().expect("four bytes")
+    }
+
+    /// The same colour as a frame of this app holds it.
+    fn bgra_of(colour: [u8; 4]) -> [u8; 4] {
+        let converted = rgba_to_bgra(&colour);
+
+        [converted[0], converted[1], converted[2], converted[3]]
+    }
+
+    /// A four-by-four GIF whose first frame asks for the background back after it has been shown,
+    /// and whose second frame paints one pixel of its bottom corner.
+    ///
+    /// The canvas the second frame is shown as is therefore transparent at its top-left corner: a
+    /// walk that ignored the first frame's disposal composes that frame over the first's white and
+    /// hands over a white pixel there, which is exactly the trail this test is for.
+    fn a_gif_whose_first_frame_disposes_of_itself(path: &Path) {
+        // Black, white, red and blue, as GIF colour indices 0 to 3.
+        let palette = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
+
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut bytes, 4, 4, &palette).expect("a GIF encoder");
+            encoder
+                .write_frame(&gif::Frame {
+                    width: 4,
+                    height: 4,
+                    delay: 10,
+                    dispose: gif::DisposalMethod::Background,
+                    buffer: std::borrow::Cow::Owned(vec![1; 16]),
+                    ..gif::Frame::default()
+                })
+                .expect("a written frame");
+            encoder
+                .write_frame(&gif::Frame {
+                    left: 3,
+                    top: 3,
+                    width: 1,
+                    height: 1,
+                    delay: 10,
+                    buffer: std::borrow::Cow::Owned(vec![3]),
+                    ..gif::Frame::default()
+                })
+                .expect("a written frame");
+        }
+
+        std::fs::write(path, bytes).expect("a written GIF");
+    }
+
+    /// **The run this module holds for a GIF is the file's own frames, disposed of the way the
+    /// player disposes of them** — a frame handed over is the picture the file draws at that place,
+    /// not that picture with every frame before it painted on top of it.
+    #[test]
+    fn a_walk_of_a_gif_hands_over_the_canvas_the_file_itself_leaves() {
+        let _one = one_test_at_a_time();
+        forget();
+        let folder = std::env::temp_dir().join("pin-index-gif-tests");
+        std::fs::create_dir_all(&folder).expect("a fixture folder");
+        let path = folder.join("disposed.gif");
+        a_gif_whose_first_frame_disposes_of_itself(&path);
+
+        // A count no budget could hold whole, which is what makes the file's own walk owed (see
+        // `start`).
+        start(&path, MediaType::AnimatedGif, 100_000_000, (4, 4));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && at(&path, 1).is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let first = at(&path, 0).expect("the file's first frame");
+        assert_eq!(first.file_index, 0, "the place in the file is the key");
+        assert_eq!(
+            pixel_of(&first, 0, 0),
+            bgra_of([255, 255, 255, 255]),
+            "the first frame's own white"
+        );
+
+        let second = at(&path, 1).expect("the file's second frame");
+        assert_eq!(second.file_index, 1);
+        assert_eq!(
+            pixel_of(&second, 0, 0),
+            [0, 0, 0, 0],
+            "transparent where the frame before disposed of itself, rather than that frame's white"
+        );
+        assert_eq!(
+            pixel_of(&second, 3, 3),
+            bgra_of([0, 0, 255, 255]),
+            "and the corner it painted, which the canvas took in its own colour"
+        );
+
+        forget();
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// One chunk of a PNG: its body's length, its type, its body, and the CRC of the type and the
+    /// body together, which is the whole of the container.
+    fn push_png_chunk(bytes: &mut Vec<u8>, kind: [u8; 4], body: &[u8]) {
+        bytes.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&kind);
+        bytes.extend_from_slice(body);
+        bytes.extend_from_slice(&crc32(&[&kind, body].concat()).to_be_bytes());
+    }
+
+    /// The CRC every PNG chunk is checked with: a table-less, bit-at-a-time take on the standard
+    /// polynomial, which is all a test fixture needs.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in bytes {
+            crc ^= *byte as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    /// The check a zlib stream ends with, over the bytes it carried.
+    fn adler32(bytes: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for byte in bytes {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+
+        (b << 16) | a
+    }
+
+    /// One frame of an APNG as the zlib stream its `IDAT` or `fdAT` carries: the picture's rows,
+    /// each behind a `None` filter, stored rather than deflated — a decoder reads a stored block
+    /// exactly as it reads an encoder's output, and a fixture of a few bytes needs no deflater.
+    fn a_stored_stream(side: u32, colour: [u8; 4]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..side {
+            raw.push(0);
+            raw.extend(colour.iter().copied().cycle().take(side as usize * 4));
+        }
+
+        let mut stream = vec![0x78, 0x01, 0x01];
+        stream.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        stream.extend_from_slice(&(!(raw.len() as u16)).to_le_bytes());
+        stream.extend_from_slice(&raw);
+        stream.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+        stream
+    }
+
+    /// An APNG of `side` by `side` holding one frame per colour, written chunk by chunk: a real
+    /// file whose frame records the `image` crate's own APNG decoder composites — the reader both
+    /// the player and this walk use.
+    fn an_apng(path: &Path, side: u32, colours: &[[u8; 4]]) {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+        let mut header = Vec::new();
+        header.extend_from_slice(&side.to_be_bytes());
+        header.extend_from_slice(&side.to_be_bytes());
+        // Eight bits a channel, colour type six (RGBA), no interlacing.
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_png_chunk(&mut bytes, *b"IHDR", &header);
+
+        let mut control = Vec::new();
+        control.extend_from_slice(&(colours.len() as u32).to_be_bytes());
+        control.extend_from_slice(&0u32.to_be_bytes());
+        push_png_chunk(&mut bytes, *b"acTL", &control);
+
+        let mut sequence = 0u32;
+        for (index, colour) in colours.iter().enumerate() {
+            let stream = a_stored_stream(side, *colour);
+
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&sequence.to_be_bytes());
+            sequence += 1;
+            frame.extend_from_slice(&side.to_be_bytes());
+            frame.extend_from_slice(&side.to_be_bytes());
+            // The frame covers the whole canvas, and is held for a tenth of a second.
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame.extend_from_slice(&0u32.to_be_bytes());
+            frame.extend_from_slice(&1u16.to_be_bytes());
+            frame.extend_from_slice(&10u16.to_be_bytes());
+            // Dispose of nothing, and replace what is under it.
+            frame.push(0);
+            frame.push(0);
+            push_png_chunk(&mut bytes, *b"fcTL", &frame);
+
+            if index == 0 {
+                // The first frame is the file's own `IDAT`: the picture the still path would draw.
+                push_png_chunk(&mut bytes, *b"IDAT", &stream);
+            } else {
+                let mut data = Vec::new();
+                data.extend_from_slice(&sequence.to_be_bytes());
+                sequence += 1;
+                data.extend_from_slice(&stream);
+                push_png_chunk(&mut bytes, *b"fdAT", &data);
+            }
+        }
+
+        push_png_chunk(&mut bytes, *b"IEND", &[]);
+        std::fs::write(path, bytes).expect("a written APNG");
+    }
+
+    /// **An APNG is a picture an index is built for, like a GIF or an animated WebP**: its frames
+    /// are a walk from the file's first one, so the run held here is one frame per place in the
+    /// file and a hand that names a place is served that frame rather than the walk to it.
+    #[test]
+    fn an_apng_is_held_frame_by_frame_and_served_by_its_place_in_the_file() {
+        let _one = one_test_at_a_time();
+        forget();
+        let folder = std::env::temp_dir().join("pin-index-apng-tests");
+        std::fs::create_dir_all(&folder).expect("a fixture folder");
+        let path = folder.join("run.png");
+        let colours = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        an_apng(&path, 4, &colours);
+
+        assert!(
+            is_an_indexed_picture(Some(MediaType::AnimatedApng)),
+            "the kind is one an index is built for"
+        );
+
+        // A count no budget could hold whole, which is what makes the file's own walk owed (see
+        // `start`).
+        start(&path, MediaType::AnimatedApng, 100_000_000, (4, 4));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && (0..3).any(|index| at(&path, index).is_none()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for (index, colour) in colours.iter().enumerate() {
+            let frame = at(&path, index).unwrap_or_else(|| panic!("frame {index} of the run"));
+            assert_eq!(frame.file_index, index, "it says where it is in the file");
+            assert_eq!(
+                (frame.width, frame.height),
+                (4, 4),
+                "at the size the pin draws the picture at"
+            );
+            assert_eq!(
+                pixel_of(&frame, 0, 0),
+                bgra_of(*colour),
+                "and it is that frame's own picture"
+            );
+        }
+        assert!(at(&path, 3).is_none(), "and nothing past the last frame");
+        assert_eq!(
+            nearest(&path, 99).map(|(held, _)| held),
+            Some(2),
+            "a place past the run is served the nearest frame held"
+        );
+
+        forget();
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

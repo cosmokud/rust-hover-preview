@@ -448,35 +448,151 @@ pub(super) fn decode_gif_frame_to_image(
     Some(ImageFrame::new(bgra, target_width, target_height, delay_ms))
 }
 
-/// Composite a GIF frame onto the canvas
-pub(super) fn composite_gif_frame(
-    canvas: &mut [u8],
-    frame: &gif::Frame,
-    gif_width: u32,
-    gif_height: u32,
-) {
-    let frame_x = frame.left as usize;
-    let frame_y = frame.top as usize;
-    let frame_w = frame.width as usize;
-    let frame_h = frame.height as usize;
+/// The rectangle of the canvas one frame covers, in the canvas's own pixels and clamped to it: a
+/// frame that lies partly past the edge paints the part that is on the canvas.
+#[derive(Clone, Copy)]
+struct GifRect {
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
+}
 
-    for y in 0..frame_h {
-        for x in 0..frame_w {
-            let src_idx = (y * frame_w + x) * 4;
-            let dst_x = frame_x + x;
-            let dst_y = frame_y + y;
-            if dst_x < gif_width as usize && dst_y < gif_height as usize {
-                let dst_idx = (dst_y * gif_width as usize + dst_x) * 4;
-                if src_idx + 3 < frame.buffer.len() {
-                    let alpha = frame.buffer[src_idx + 3];
-                    if alpha > 0 {
-                        canvas[dst_idx] = frame.buffer[src_idx];
-                        canvas[dst_idx + 1] = frame.buffer[src_idx + 1];
-                        canvas[dst_idx + 2] = frame.buffer[src_idx + 2];
-                        canvas[dst_idx + 3] = alpha;
+/// A GIF's own canvas, which every frame of it is a patch of, and the disposal each frame asks of
+/// that canvas once it has been shown.
+///
+/// **The disposal is what keeps a GIF from trailing.** A frame is a rectangle painted where its
+/// own descriptor puts it, and what the canvas does with that rectangle afterwards is the disposal
+/// method of the frame's control extension: `Keep` (and `Any`) leaves what it painted, `Background`
+/// takes the rectangle back to transparent, and `Previous` puts back what the rectangle held before
+/// the frame was painted on it. A canvas that ignored the disposal drew every frame over the last
+/// one for ever — a shape that moves leaving a smear of every place it has been, and a frame meant
+/// to stand alone standing in front of the one before it.
+///
+/// It is one canvas for both roads a GIF is read by — the player (`load_animated_gif`) and the
+/// pin's own index of the run (`pin_index::walk_animated_gif`) — because a play and a seek that
+/// composited the file differently would show two different pictures.
+pub(super) struct GifCanvas {
+    width: u32,
+    height: u32,
+    /// The canvas itself: RGBA, four bytes to the pixel, transparent where nothing is painted.
+    pixels: Vec<u8>,
+    /// What the frame now on the canvas painted over, kept for `DisposalMethod::Previous`: the
+    /// rectangle the frame covers, in canvas order, as it was before the frame was painted.
+    saved: Vec<u8>,
+}
+
+impl GifCanvas {
+    /// A canvas of the file's own size, or nothing where that is past the budget a decode may ask
+    /// for: the canvas is the one allocation in a GIF's decode that the file itself chooses.
+    pub(super) fn new(width: u32, height: u32) -> Option<Self> {
+        let bytes = frame_bytes_within_budget(width, height, 4)?;
+
+        Some(Self {
+            width,
+            height,
+            pixels: vec![0u8; bytes],
+            saved: Vec::new(),
+        })
+    }
+
+    /// The canvas as it stands: the picture a frame handed over now is scaled out of.
+    pub(super) fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Paint one frame onto the canvas, keeping what the canvas held under it where the frame asks
+    /// to have that put back afterwards (see `dispose`).
+    pub(super) fn composite(&mut self, frame: &gif::Frame) {
+        let rect = self.rect_of(frame);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+
+        let frame_width = frame.width as usize;
+        let frame_height = frame.height as usize;
+        // A buffer shorter than the frame's own rectangle is a frame no pixel can be read out of:
+        // nothing is painted rather than a picture sheared by however much is missing — and a frame
+        // that painted nothing has nothing to put back, so the canvas is taken to transparent rather
+        // than to another frame's picture (see `dispose`).
+        if frame.buffer.len() < frame_width * frame_height * 4 {
+            self.saved.clear();
+            return;
+        }
+
+        let row_bytes = rect.width * 4;
+        if frame.dispose == gif::DisposalMethod::Previous {
+            self.saved.clear();
+            self.saved.reserve(row_bytes * rect.height);
+            for row in 0..rect.height {
+                let start = ((rect.top + row) * self.width as usize + rect.left) * 4;
+                self.saved
+                    .extend_from_slice(&self.pixels[start..start + row_bytes]);
+            }
+        }
+
+        for row in 0..rect.height {
+            let src_row = row * frame_width * 4;
+            let dst_row = ((rect.top + row) * self.width as usize + rect.left) * 4;
+            for column in 0..rect.width {
+                let src = src_row + column * 4;
+                // A pixel with no coverage is not painted: what stands under it is the frame
+                // before's, which is the whole of what the transparent index means in a GIF.
+                if frame.buffer[src + 3] == 0 {
+                    continue;
+                }
+                let dst = dst_row + column * 4;
+                self.pixels[dst..dst + 4].copy_from_slice(&frame.buffer[src..src + 4]);
+            }
+        }
+    }
+
+    /// Do what the frame just handed over asks of the canvas: `Keep` and `Any` leave it as it is,
+    /// `Background` takes the frame's rectangle back to transparent, and `Previous` puts back the
+    /// canvas the frame was painted over.
+    pub(super) fn dispose(&mut self, frame: &gif::Frame) {
+        let rect = self.rect_of(frame);
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+
+        let row_bytes = rect.width * 4;
+        match frame.dispose {
+            gif::DisposalMethod::Any | gif::DisposalMethod::Keep => {}
+            gif::DisposalMethod::Background => {
+                for row in 0..rect.height {
+                    let start = ((rect.top + row) * self.width as usize + rect.left) * 4;
+                    self.pixels[start..start + row_bytes].fill(0);
+                }
+            }
+            gif::DisposalMethod::Previous => {
+                for row in 0..rect.height {
+                    let start = ((rect.top + row) * self.width as usize + rect.left) * 4;
+                    let from = row * row_bytes;
+                    match self.saved.get(from..from + row_bytes) {
+                        // A canvas begins transparent, so a frame that saved nothing — the first
+                        // frame of a file that asks for its rectangle back — is put back to that.
+                        Some(saved) => {
+                            self.pixels[start..start + row_bytes].copy_from_slice(saved);
+                        }
+                        None => self.pixels[start..start + row_bytes].fill(0),
                     }
                 }
             }
+        }
+    }
+
+    /// The part of the canvas `frame` covers, clamped to the canvas's own bounds.
+    fn rect_of(&self, frame: &gif::Frame) -> GifRect {
+        let (canvas_width, canvas_height) = (self.width as usize, self.height as usize);
+        let left = (frame.left as usize).min(canvas_width);
+        let top = (frame.top as usize).min(canvas_height);
+
+        GifRect {
+            left,
+            top,
+            width: (frame.width as usize).min(canvas_width - left),
+            height: (frame.height as usize).min(canvas_height - top),
         }
     }
 }

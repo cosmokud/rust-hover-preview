@@ -957,19 +957,21 @@ pub(super) fn is_played_picture(kind: Option<MediaType>) -> bool {
     )
 }
 
-/// Whether a kind is one whose frames the app walks into an index of its own — a GIF's or an
-/// animated WebP's, and nothing else.
+/// Whether a kind is one whose frames the app walks into an index of its own — a GIF's, an
+/// APNG's or an animated WebP's, and nothing else.
 ///
-/// **It is `pin_index`'s own question rather than `is_played_picture`'s**, and the two differ by
-/// one kind: an APNG is composited by the `image` crate from its own frame records and needs no
-/// index at all, so the walk behind the answer is a read of the whole file taken for a number
-/// nothing is going to index. A HEIF or a JXL sequence is held whole by the engine in the first
-/// place, and is not a played picture here for the same reason (see `pin_index`'s own note, which
-/// returns immediately for every kind but these two).
+/// **It is `pin_index`'s own question, and it is every kind whose frames are a walk of the file**:
+/// all three are decoded from the file's first frame to the one named, so a hand on a long run of
+/// any of them is a hand that cannot reach a place at once without one. It is asked before the
+/// index is asked for its count, which costs a read of the whole file, so a picture held whole by
+/// the engine — a HEIF or a JXL sequence — is answered here rather than by that read (see
+/// `pin_index`'s own note, which returns immediately for every kind but these three).
 pub(super) fn is_an_indexed_picture(kind: Option<MediaType>) -> bool {
     matches!(
         kind,
-        Some(MediaType::AnimatedGif) | Some(MediaType::AnimatedWebP)
+        Some(MediaType::AnimatedGif)
+            | Some(MediaType::AnimatedApng)
+            | Some(MediaType::AnimatedWebP)
     )
 }
 

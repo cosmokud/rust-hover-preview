@@ -69,10 +69,8 @@ pub(super) fn load_animated_gif(
 
     // The canvas every frame is composited into is the size of the GIF itself, so
     // it is the one allocation here that a file chooses, and it is asked for under
-    // the same budget as a decoded picture's.
-    let canvas_bytes = frame_bytes_within_budget(gif_width, gif_height, 4)?;
-
-    let mut canvas = vec![0u8; canvas_bytes];
+    // the same budget as a decoded picture's (see `GifCanvas::new`).
+    let mut canvas = GifCanvas::new(gif_width, gif_height)?;
     let mut initial_frames = Vec::new();
     let mut initial_bytes: usize = 0;
     let mut reached_end = false;
@@ -92,30 +90,29 @@ pub(super) fn load_animated_gif(
             Err(_) => return None,
         };
 
-        composite_gif_frame(&mut canvas, frame, gif_width, gif_height);
-        // The frames before the resume are composited all the same — a GIF frame is a patch of the
-        // one before it — and are not scaled into a box they are never drawn in.
-        if file_index < resume_at {
-            file_index += 1;
-            continue;
-        }
-
+        canvas.composite(frame);
         let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
-        let mut img = decode_gif_frame_to_image(
-            &canvas,
-            gif_width,
-            gif_height,
-            target_width,
-            target_height,
-            delay_ms,
-        )?;
-        img.file_index = file_index;
-        file_index += 1;
-        initial_bytes = initial_bytes.saturating_add(img.pixels.len());
-        if initial_bytes > ANIMATION_RETAINED_BYTES {
-            return None;
+        // The frames before the resume are composited and disposed all the same — a GIF frame is a
+        // patch of the one before it, and what the canvas is to do with that patch afterwards is
+        // the frame's own — and are not scaled into a box they are never drawn in.
+        if file_index >= resume_at {
+            let mut img = decode_gif_frame_to_image(
+                canvas.pixels(),
+                gif_width,
+                gif_height,
+                target_width,
+                target_height,
+                delay_ms,
+            )?;
+            img.file_index = file_index;
+            initial_bytes = initial_bytes.saturating_add(img.pixels.len());
+            if initial_bytes > ANIMATION_RETAINED_BYTES {
+                return None;
+            }
+            initial_frames.push(Arc::new(img));
         }
-        initial_frames.push(Arc::new(img));
+        canvas.dispose(frame);
+        file_index += 1;
     }
 
     if initial_frames.is_empty() {
@@ -201,17 +198,11 @@ pub(super) fn load_animated_gif(
                     Err(_) => break,
                 };
 
-                // The canvas every frame is composited into is the size of the GIF itself, asked for
-                // in `usize` arithmetic because a multiply in the file's own `u32` width and height
-                // wraps: it is the size the initial decode already bounded (see
-                // `frame_bytes_within_budget`), asked for again here.
-                let Some(canvas_bytes) = (gif_width as usize)
-                    .checked_mul(gif_height as usize)
-                    .and_then(|pixels| pixels.checked_mul(4))
-                else {
+                // The canvas every frame is composited into is the size of the GIF itself, and the
+                // initial decode has already bounded that size (see `GifCanvas::new`).
+                let Some(mut canvas) = GifCanvas::new(gif_width, gif_height) else {
                     break;
                 };
-                let mut canvas = vec![0u8; canvas_bytes];
                 let mut frame_idx = 0usize;
                 let mut cancelled = false;
                 let mut failed = false;
@@ -235,26 +226,27 @@ pub(super) fn load_animated_gif(
                         break;
                     }
 
-                    composite_gif_frame(&mut canvas, frame, gif_width, gif_height);
-                    if frame_idx < skip {
-                        frame_idx += 1;
-                        continue;
-                    }
-
+                    canvas.composite(frame);
                     let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
-                    if let Some(mut img) = decode_gif_frame_to_image(
-                        &canvas,
-                        gif_width,
-                        gif_height,
-                        target_width,
-                        target_height,
-                        delay_ms,
-                    ) {
-                        img.file_index = frame_idx;
-                        if let Ok(mut streamed) = shared_clone.lock() {
-                            streamed.queue.push_back(img);
+                    // A frame the stream skips is composited and disposed exactly as one it hands
+                    // over is, so the frame it resumes at is the canvas the file's own frames
+                    // leave behind.
+                    if frame_idx >= skip {
+                        if let Some(mut img) = decode_gif_frame_to_image(
+                            canvas.pixels(),
+                            gif_width,
+                            gif_height,
+                            target_width,
+                            target_height,
+                            delay_ms,
+                        ) {
+                            img.file_index = frame_idx;
+                            if let Ok(mut streamed) = shared_clone.lock() {
+                                streamed.queue.push_back(img);
+                            }
                         }
                     }
+                    canvas.dispose(frame);
                     frame_idx += 1;
                     // The head pass ends where the resumed one began, the frames between being the ones
                     // it already answered with (see `head_done`).
@@ -339,7 +331,11 @@ pub(super) fn load_animated_gif(
 }
 
 /// Open an animated PNG frame iterator for the given path.
-pub(super) fn apng_frames(path: &PathBuf) -> Option<image::Frames<'static>> {
+///
+/// Every frame arrives already composited onto the canvas its own frame records describe — an
+/// APNG's dispose and blend operations are the decoder's (see `decode_apng_frame_to_image`) — so a
+/// reader of it has no canvas of its own to keep.
+pub(super) fn apng_frames(path: &Path) -> Option<image::Frames<'static>> {
     let file = File::open(path).ok()?;
     // Limits are taken at construction rather than set afterwards: a PNG reader
     // holds the ones it was built with, and every frame of the animation is read
@@ -1076,11 +1072,14 @@ pub(super) fn load_animated_jxl(
         return None;
     }
 
-    // The timing first, and separately from the pixels: it is cheap beside a decode, and a
-    // file that is not a sequence is settled here without a single frame being rendered.
-    let (delays_ms, (orig_width, orig_height)) = jxl_image::animation(path)?;
+    // The sequence is opened once, and the timing is read off it before a single pixel is
+    // rendered: a file that is not a sequence is settled here without a frame being decoded, and
+    // every keyframe of one that is is rendered out of this one decode of the codestream rather
+    // than out of a read and a parse of the file per frame (see `jxl_image::Animation`).
+    let sequence = jxl_image::animation(path)?;
+    let (orig_width, orig_height) = sequence.size();
 
-    if delays_ms.len() <= 1 {
+    if sequence.keyframes() <= 1 {
         return None;
     }
     if orig_width == 0 || orig_height == 0 {
@@ -1106,19 +1105,19 @@ pub(super) fn load_animated_jxl(
         .ok()
         .and_then(|width| width.checked_mul(usize::try_from(orig_height).ok()?))
         .and_then(|pixels| pixels.checked_mul(4))?;
-    let retained = frame_bytes.checked_mul(delays_ms.len())?;
+    let retained = frame_bytes.checked_mul(sequence.keyframes())?;
     if retained > ANIMATION_RETAINED_BYTES {
         return None;
     }
 
-    let mut frames = Vec::with_capacity(delays_ms.len());
+    let mut frames = Vec::with_capacity(sequence.keyframes());
     let mut retained = 0usize;
-    for (index, delay_ms) in delays_ms.iter().copied().enumerate() {
+    for (index, delay_ms) in sequence.delays_ms().iter().copied().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
 
-        let pixels = jxl_image::decode_frame(path, index, max_width, max_height)?;
+        let pixels = sequence.keyframe(index)?;
         retained = retained.saturating_add(pixels.len());
         if retained > ANIMATION_RETAINED_BYTES {
             return None;

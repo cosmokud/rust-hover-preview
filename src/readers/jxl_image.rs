@@ -54,46 +54,58 @@ pub(crate) fn is_animated(path: &Path) -> bool {
     open_header(path).is_some_and(|image| image.image_header().metadata.animation.is_some())
 }
 
-/// One decoded frame, full canvas, in the order a frame of this app is composed in: BGRA,
-/// top-down, four bytes to the pixel (see `rgba_to_bgra` in `preview_window`).
+/// A file's own sequence, opened once: the timing and the size the animated reader is told, and the
+/// decoder every keyframe of it is rendered from.
 ///
-/// `keyframe_index` counts keyframes, not frames — a JPEG XL animation may hold frames
-/// between them that are only ever blended into the one after — and a picture past the box
-/// the layout planned is answered with nothing rather than drawn smaller, since there is no
-/// scaler to ask for a box the way libwebp has one (see `webp_image`).
-pub(crate) fn decode_frame(
-    path: &Path,
-    keyframe_index: usize,
-    max_width: u32,
-    max_height: u32,
-) -> Option<Vec<u8>> {
-    if max_width == 0 || max_height == 0 {
-        return None;
+/// **It is one decoder for the whole sequence because every frame used to open the file again.** A
+/// decode that read and parsed the codestream once per keyframe read the file's own bytes once per
+/// frame, which for a sequence of a hundred frames is the file read a hundred times over for a
+/// header that says the same thing every time. The decoder keeps the frames it renders, so a walk
+/// over the keyframes in order renders each of them once and hands it over before the next.
+pub(crate) struct Animation {
+    image: JxlImage,
+    delays_ms: Vec<u32>,
+    width: u32,
+    height: u32,
+}
+
+impl Animation {
+    /// How many keyframes the picture is shown in, in the order it plays.
+    pub(crate) fn keyframes(&self) -> usize {
+        self.delays_ms.len()
     }
 
-    // The file is read whole, and under the budget a hover may ask for, the same way the
-    // animated readers read their own.
-    let bytes = read_within_budget(path)?;
-    let image = open(&bytes)?;
-
-    let (width, height) = size(&image)?;
-    if width > max_width || height > max_height {
-        return None;
+    /// Each keyframe's own hold, in milliseconds, in the order they play.
+    pub(crate) fn delays_ms(&self) -> &[u32] {
+        &self.delays_ms
     }
 
-    // The budget every other reader is handed before it allocates, asked of the frame the
-    // file would be decoded into: this app composes in four bytes to the pixel.
-    frame_bytes_within_budget(width, height, 4)?;
+    /// The size every keyframe of the sequence is decoded at, which is the file's own.
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
 
-    compose(&image, &image.render_frame(keyframe_index).ok()?)
+    /// One keyframe, full canvas, in the order a frame of this app is composed in: BGRA,
+    /// top-down, four bytes to the pixel (see `rgba_to_bgra` in `preview_window`).
+    ///
+    /// `index` counts keyframes, not frames — a JPEG XL animation may hold frames between them
+    /// that are only ever blended into the one after — and a keyframe past the last one is
+    /// answered with nothing.
+    pub(crate) fn keyframe(&self, index: usize) -> Option<Vec<u8>> {
+        // The budget every other reader is handed before it allocates, asked of the frame the
+        // file would be decoded into: this app composes in four bytes to the pixel.
+        frame_bytes_within_budget(self.width, self.height, 4)?;
+
+        compose(&self.image, &self.image.render_frame(index).ok()?)
+    }
 }
 
 /// The number of keyframes in the file, each keyframe's delay in **milliseconds**, and the
-/// size every frame of it is decoded at.
+/// size every frame of it is decoded at — opened once, for a reader that renders all of them.
 ///
 /// `None` is a file that is not one, one whose header carries no animation, and one holding a
 /// single keyframe — one answer, and the cue to fall back to the still path.
-pub(crate) fn animation(path: &Path) -> Option<(Vec<u32>, (u32, u32))> {
+pub(crate) fn animation(path: &Path) -> Option<Animation> {
     let bytes = read_within_budget(path)?;
     let image = open(&bytes)?;
 
@@ -126,7 +138,12 @@ pub(crate) fn animation(path: &Path) -> Option<(Vec<u32>, (u32, u32))> {
         ));
     }
 
-    Some((delays, (width, height)))
+    Some(Animation {
+        image,
+        delays_ms: delays,
+        width,
+        height,
+    })
 }
 
 /// A frame's duration, in ticks, as the milliseconds the animation engine is given.
@@ -199,8 +216,8 @@ pub(crate) fn begins_like_jxl(front: &[u8]) -> bool {
 /// The file's header, read from the opening of the file and no further.
 ///
 /// This is what a file's size and a file's being a sequence are both answered from, and
-/// it is deliberately not the whole file: the whole codestream is read by the two calls
-/// that need frames. The decoder is fed what there is until it either has the header or
+/// it is deliberately not the whole file: the whole codestream is read by the one call
+/// that needs frames (see `animation`). The decoder is fed what there is until it has the header or
 /// has run out of file to read — a header that needs more than this is a file answered
 /// with no preview, not a file read in full to find out.
 fn open_header(path: &Path) -> Option<JxlImage> {
@@ -349,8 +366,9 @@ mod tests {
 
         for path in [&png_named_jxl, &noise, &folder.join("missing.jxl")] {
             assert!(!is_animated(path), "{path:?}");
-            assert_eq!(decode_frame(path, 0, 64, 64), None, "{path:?}");
-            assert_eq!(animation(path), None, "{path:?}");
+            // And a sequence is the only way to a frame, so a file that is not one has no
+            // keyframe to answer with either.
+            assert!(animation(path).is_none(), "{path:?}");
         }
     }
 
@@ -367,8 +385,7 @@ mod tests {
         std::fs::write(&truncated, bytes).expect("a written file");
 
         assert!(!is_animated(&truncated));
-        assert_eq!(decode_frame(&truncated, 0, 64, 64), None);
-        assert_eq!(animation(&truncated), None);
+        assert!(animation(&truncated).is_none());
     }
 
     #[test]
@@ -385,8 +402,7 @@ mod tests {
         std::fs::write(&truncated, bytes).expect("a written file");
 
         assert!(!is_animated(&truncated));
-        assert_eq!(decode_frame(&truncated, 0, 64, 64), None);
-        assert_eq!(animation(&truncated), None);
+        assert!(animation(&truncated).is_none());
     }
 
     /// The conversion a future reader will get wrong if this module does not say so

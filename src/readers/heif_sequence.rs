@@ -359,10 +359,13 @@ fn negotiated_size(
 fn set_output_type(reader: &IMFSourceReader, size: (u32, u32)) -> bool {
     // `ARGB32` first, for the alpha: it is the one of the two whose alpha byte is defined,
     // and a frame composed over a backdrop with an undefined alpha composes to nothing.
-    // What it holds is premultiplied, which is identical to straight for every opaque
-    // frame — which is nearly every frame of a sequence — and closer to right for the
-    // translucent ones than an undefined byte is. `RGB32` is kept as the second try for
-    // the decoder that will only give that one.
+    // **Its alpha is straight, not premultiplied** — a media type says which it is with
+    // `MF_MT_ALPHA_MODE`, and where that attribute is absent the mode is
+    // `DXGI_ALPHA_MODE_STRAIGHT` for every format that carries an alpha channel, `ARGB32` named
+    // among them, and this one is asked for with neither the attribute nor a premultiplying
+    // source: the copy below is handed over as it comes, which is the straight BGRA a frame of
+    // this app holds (see `blend_pixel_over`). `RGB32` is kept as the second try for the decoder
+    // that will only give that one, and its alpha byte is the one with no meaning at all.
     [MFVideoFormat_ARGB32, MFVideoFormat_RGB32]
         .into_iter()
         .any(|subtype| {

@@ -809,19 +809,19 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     if media.media_type.is_animation() {
         pin_scrub::remember(&path, &media.frames);
     }
-    // And a picture whose every frame costs a walk to reach — a GIF's and an animated WebP's — is
-    // read once in the background, at the size this pin draws it, so that a hand on its track is
-    // shown whatever frame it names at once (see `pin_index`). A box change asks for it again on
-    // its own road, which is the one that knows the box the picture has been laid out at.
+    // And a picture whose every frame costs a walk to reach — a GIF's, an APNG's and an animated
+    // WebP's — is read once in the background, at the size this pin draws it, so that a hand on its
+    // track is shown whatever frame it names at once (see `pin_index`). A box change asks for it
+    // again on its own road, which is the one that knows the box the picture has been laid out at.
     //
     // **Only a picture the index has frames for is asked for its run, and it is asked before
     // anything else that reads the file.** The walk behind that answer reads the whole file up to
     // the decode budget before it knows what the file is (`animation_frames::timeline`), so asking
     // it of a film is a film read end to end on the thread that draws: measured on a cold 1080p
     // episode, 4.3 seconds of a dead pin, on every install, for a question a film can never answer.
-    // And it is the two kinds an index is built for rather than every played picture, since an APNG
-    // needs no index and the walk would be a read taken for a number nothing uses (see
-    // `is_an_indexed_picture`).
+    // And it is the three kinds an index is built for rather than every played picture, since a
+    // HEIF or a JXL sequence is held whole by the engine and the walk would be a read taken for a
+    // number nothing uses (see `is_an_indexed_picture`).
     if is_an_indexed_picture(Some(media.media_type)) {
         if let Some(total) =
             crate::formats::animation_frames::timeline(&path).map(|run| run.frames())

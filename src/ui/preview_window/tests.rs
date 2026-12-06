@@ -1004,6 +1004,7 @@ mod cache;
 mod dropped_files;
 mod engine_probes;
 mod find_field;
+mod gif_disposal;
 mod hover;
 mod hover_film_host_window;
 mod layout;
