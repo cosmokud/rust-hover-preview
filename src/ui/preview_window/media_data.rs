@@ -364,12 +364,13 @@ impl MediaData {
             .map(|frame| frame.file_index)
     }
 
-    /// The index among the frames in hand of the frame carrying the file's first frame, which is
-    /// where a media that has played to the end of what it holds wraps round to.
+    /// The index among the frames in hand of the frame carrying the file's first frame, when the run
+    /// holds one — which is what says whether a run that has played to the end of what it holds may
+    /// wrap round at all.
     ///
-    /// The frames are the file's in play order and not from its first frame — a decode begun at a
-    /// place answers the file's tail and then its head — so the start of the file is found by the
-    /// index each frame carries rather than by its place in the list.
+    /// The frames are the file's and not always from its first frame — a decode begun at a place
+    /// holds the file's tail until the pass that answers its head arrives — so the start of the file
+    /// is found by the index each frame carries rather than by its place in the list.
     ///
     /// `None` for a run whose head was never delivered: a decode begun part-way whose head pass was
     /// cancelled, so the run holds the file's tail and nothing else. Such a run has no start to wrap
@@ -611,6 +612,12 @@ impl MediaData {
     /// for the box before it. Pushed instead, they would hold the file's head and its tail twice,
     /// one under the other, and the playhead would be moved off every place a hand names by however
     /// many duplicates arrived behind it (see `show_the_frame_of`).
+    ///
+    /// **A run that has given nothing back is the file in the order it names**, so a place the run
+    /// does not hold is put where its `file_index` says rather than at the end of the list: a decode
+    /// a take-up resumes at the file's tail answers the head last, and a head pushed behind that tail
+    /// is a run whose start is in its middle — and the loop the player then takes is the head's alone
+    /// (see `advance_frame`).
     pub(super) fn sync_shared_frames(&mut self) {
         let Some(shared) = self.shared_frames.clone() else {
             return;
@@ -640,29 +647,55 @@ impl MediaData {
                 if !streamed.queue.is_empty() {
                     // A streamed frame is made by the decoder thread and handed over once, so wrapping
                     // it here is the only allocation it ever needs.
-                    //
-                    // **A place the run already holds is that place sharpened rather than a second
-                    // frame pushed beside it.** A box change keeps the whole of the run the pin was
-                    // playing around the frames its own decode answers with (see `merge_the_run`), and
-                    // that decode goes on answering the same file's places in the same order — so each
-                    // frame that arrives takes the place of the one drawn for the box before it.
-                    // Pushed instead, they would hold the file's head and its tail twice, one under the
-                    // other, and the playhead would be moved off every place a hand names by however
-                    // many duplicates arrived behind it (see `show_the_frame_of`).
                     let take = if takes_the_whole_queue {
                         streamed.queue.len()
                     } else {
                         1
                     };
+                    // Whether the run in hand has given frames back, read under the lock the decoder
+                    // ends a pass under so that a release cannot pass between this and the frames
+                    // being placed: one answer places the whole of what arrives (see
+                    // `release_played_frames`).
+                    let released = streamed.released;
                     for frame in streamed.queue.drain(..take) {
                         let frame = Arc::new(frame);
-                        match self
+                        let held = self
                             .frames
                             .iter()
-                            .position(|held| held.file_index == frame.file_index)
-                        {
-                            Some(at) => self.frames[at] = frame,
-                            None => self.frames.push(frame),
+                            .position(|held| held.file_index == frame.file_index);
+                        match (held, released) {
+                            // **A place the run already holds is that place sharpened rather than a
+                            // second frame pushed beside it** (see the note above).
+                            (Some(at), false) => self.frames[at] = frame,
+                            (Some(at), true) if at >= self.current_frame => self.frames[at] = frame,
+                            // A place re-delivered from behind the playhead of a run that gave frames
+                            // back is the file coming round to it again and not a frame to sharpen
+                            // where the playhead has already been: it takes its turn at the end of the
+                            // ring, and the frame behind the playhead makes room for it.
+                            (Some(at), true) => {
+                                self.frames.remove(at);
+                                self.current_frame -= 1;
+                                self.frames.push(frame);
+                            }
+                            // **A run that has given frames back plays the file round out of the
+                            // decoder's queue**, so a place it no longer holds is the next frame it
+                            // shows.
+                            (None, true) => self.frames.push(frame),
+                            // **A run that has given nothing back is the file in its own order**, so a
+                            // place it does not hold yet belongs where its own index says and not at
+                            // the end of the list (see the note above).
+                            (None, false) => {
+                                let at = self
+                                    .frames
+                                    .partition_point(|held| held.file_index < frame.file_index);
+                                let had_frames = !self.frames.is_empty();
+                                self.frames.insert(at, frame);
+                                // The frame the playhead stands on is the same frame it stood on: a
+                                // place inserted behind it moves the index and not the place.
+                                if had_frames && at <= self.current_frame {
+                                    self.current_frame += 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -696,9 +729,9 @@ impl MediaData {
     /// with a file has nothing to decode again.
     ///
     /// **`starved` is a playhead with no frame ahead of it**, which is a picture the decoder is
-    /// waiting on rather than one that is playing: the frames behind the playhead are given up
-    /// without the wait for sixteen megabytes of them, and the frame the playhead is standing on too
-    /// where the queue has the frame it moves on to. It is the window that makes room for the frame
+    /// waiting on rather than one that is playing: every frame behind the playhead is given up
+    /// without the wait for sixteen megabytes of them, and the frame the playhead stands on is kept —
+    /// the queue's next frame is what lands after it. It is the window that makes room for the frame
     /// the file is one decode away from (see `await_frame_queue_room`).
     ///
     /// Answers how much is held after the release.
@@ -788,22 +821,24 @@ impl MediaData {
                     self.last_frame_time += delay;
                     advanced = true;
                 } else if fully_loaded && !self.frames_were_released() {
-                    // Every frame is in memory, so the playhead wraps round to the frame carrying
-                    // the file's first frame: looping back to the list's first frame is only right
-                    // for a file whose list begins at zero, since a decode begun at a place answers
-                    // the file's tail and then its head.
+                    // Every frame is in memory, so the playhead wraps round to the start of the run —
+                    // and a run that gave nothing back is the file in its own order (see
+                    // `sync_shared_frames`), so its first frame is where the file's order starts: the
+                    // frame the file begins with for a run that reaches zero, and the place the
+                    // file's tail begins for one that does not. Either way the whole of the run plays
+                    // round, rather than the head the decode ended on replaying on its own.
                     //
-                    // A run whose head was never delivered has no such frame, and it is held where
+                    // A run whose head was never delivered has no such start, and it is held where
                     // it stands rather than wrapped: wrapping to its own first frame is the file's
                     // tail replayed from the top for as long as the picture is up — the cycle a
                     // cancelled head pass used to turn into.
-                    let Some(start) = self.frame_of_file_start() else {
+                    if self.frame_of_file_start().is_none() {
                         self.last_frame_time = Instant::now()
                             .checked_sub(delay)
                             .unwrap_or_else(Instant::now);
                         break;
-                    };
-                    self.current_frame = start;
+                    }
+                    self.current_frame = 0;
                     self.last_frame_time += delay;
                     advanced = true;
                 } else {

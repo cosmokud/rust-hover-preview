@@ -204,8 +204,9 @@ fn write_test_gif(path: &Path, frames: usize) {
 /// than from the file's first frame (see `keep_animation_place`), so what the loader answers with is the
 /// frames from that place onward — each carrying where it is in the file — and every frame the stream decodes
 /// after them goes on down the file rather than starting it again. A pass that began part-way through the file
-/// is then followed by the pass that begins at its first frame, so the frames in hand are the file in play
-/// order: the tail the decode began at, and the head it left undecoded.
+/// is then followed by the pass that begins at its first frame, and the head those frames carry puts them in
+/// front of the tail: the run in hand is the file in its own order, and the playhead is the place it was at
+/// whatever its index among those frames.
 #[test]
 fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there() {
     let folder = std::env::temp_dir().join("rhp-animated-resume-fixtures");
@@ -245,10 +246,15 @@ fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there()
         loaded.sync_shared_frames();
         std::thread::sleep(Duration::from_millis(5));
     }
+    let run = ids(&loaded);
     assert!(
-        ids(&loaded).starts_with(&[4, 5, 6, 7]),
-        "the streamed frames continue the file's run rather than restarting it at zero ({:?})",
-        ids(&loaded)
+        [4, 5, 6, 7].iter().all(|place| run.contains(place)),
+        "the streamed frames continue the file's run from the place the startup answer ended, \
+         rather than restarting it at zero ({run:?})"
+    );
+    assert!(
+        run.windows(2).all(|pair| pair[0] < pair[1]),
+        "and the run is the file in its own order however much of its head has arrived ({run:?})"
     );
 
     // Past the tail the stream owes the file's head: the pass it began at the fifth frame left the four
@@ -261,10 +267,16 @@ fn a_decode_begun_at_a_place_answers_from_it_and_the_stream_goes_on_from_there()
     assert!(loaded.is_fully_loaded(), "the decoder finished the file");
     assert_eq!(
         ids(&loaded),
-        vec![4, 5, 6, 7, 0, 1, 2, 3],
-        "the head follows the tail, so a file decoded whole is the file in play order rather than the \
-         part a decode begun at the fifth frame happened to have — and the tail is not decoded a \
-         second time under it"
+        (0..8).collect::<Vec<_>>(),
+        "the head lands in front of the tail, so a file decoded whole is the file in its own order \
+         rather than the part a decode begun at the fifth frame happened to have — and the tail is \
+         not held twice under the head"
+    );
+    assert_eq!(
+        loaded.current_frame_of_file(),
+        Some(4),
+        "and the playhead is still on the place the box change asked for, though four frames now \
+         stand in front of it"
     );
 
     let _ = std::fs::remove_dir_all(&folder);
@@ -315,39 +327,6 @@ fn a_decode_begun_at_the_files_first_frame_is_the_whole_file_once() {
 /// The ids the frames in hand carry, which is where each of them is in the file.
 fn ids(media: &MediaData) -> Vec<usize> {
     media.frames.iter().map(|frame| frame.file_index).collect()
-}
-
-/// **A media a decode began part-way through wraps onto the frame carrying the file's first frame**, not onto
-/// the frame its list happens to begin with. The frames in hand are the file in play order — the tail the decode
-/// began at and then its head — so the start of the file sits in the middle of the list, and a player that looped
-/// back to the list's first frame looped over the part of the file the decode happened to have, for good (see
-/// `MediaData::advance_frame`).
-#[test]
-fn a_media_decoded_at_a_place_wraps_onto_the_frame_carrying_the_file_s_first() {
-    // The sixth frame of a file to its end, and then its first frame to the sixth.
-    let mut media = a_playing_media(&[5, 6, 7, 0, 1, 2, 3, 4]);
-    media.current_frame = media.frames.len() - 1;
-    assert_eq!(
-        media.current_frame_of_file(),
-        Some(4),
-        "the playhead is on the frame before the one the list begins with"
-    );
-    media.last_frame_time = Instant::now() - Duration::from_millis(1001);
-
-    assert!(
-        media.advance_frame(),
-        "the frame the list ends on hands the playhead on"
-    );
-    assert_eq!(
-        media.current_frame_of_file(),
-        Some(0),
-        "to the file's first frame, which is in hand because the decode finished the file it began in \
-         the middle of"
-    );
-    assert_eq!(
-        media.current_frame, 3,
-        "at the place in the list that frame has, and not at the list's first frame"
-    );
 }
 
 /// **A frame the media has in hand is a playhead put down on it.** A hand dragging a picture's

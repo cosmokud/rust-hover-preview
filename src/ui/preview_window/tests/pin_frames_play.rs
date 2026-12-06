@@ -320,12 +320,12 @@ fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
     );
 }
 
-/// **A run that has played to its end wraps round to the frame carrying the file's first frame**,
-/// which is the loop a picture that fits the pin's budget plays for as long as it is up: the run is
-/// held whole, plays from beginning to end, and starts again at the file's first frame whatever
-/// place that frame is at in the list (see `MediaData::frame_of_file_start` and `advance_frame`).
+/// **A run that has played to its end wraps round to its own first frame**, which is the loop a
+/// picture that fits the pin's budget plays for as long as it is up: the run is held whole, plays
+/// from beginning to end, and starts again at the frame the file's order starts at — never at the
+/// frame after the one it happened to end on (see `MediaData::advance_frame`).
 #[test]
-fn a_run_that_has_played_to_its_end_and_holds_its_head_wraps_to_the_files_first_frame() {
+fn a_run_that_has_played_to_its_end_wraps_round_to_its_own_first_frame() {
     let a_run = |indices: &[usize]| {
         let frame = |file_index: usize| {
             let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
@@ -337,19 +337,38 @@ fn a_run_that_has_played_to_its_end_and_holds_its_head_wraps_to_the_files_first_
         media.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
         media
     };
-
-    // A decode begun part-way through the file answers the file's tail and then its head, so the
-    // frame carrying the file's first frame is not the list's own first one.
-    let mut media = a_run(&[180, 181, 0, 1]);
-    media.current_frame = 3;
     // The clock owes one frame and not a stretch of them: a playhead left late is caught up through
     // several frames at once, and what wraps is the one it lands on (see `advance_frame`).
-    media.last_frame_time = Instant::now() - Duration::from_millis(100);
-    assert!(media.advance_frame(), "a run at its end plays on");
+    let a_frame_later = |media: &mut MediaData| {
+        media.last_frame_time = Instant::now() - Duration::from_millis(100);
+        assert!(media.advance_frame(), "a run at its end plays on");
+    };
+
+    // A run the file's own order: it starts again at the frame the file begins with.
+    let mut media = a_run(&[0, 1, 2, 3]);
+    media.current_frame = 3;
+    a_frame_later(&mut media);
     assert_eq!(
         media.current_frame_of_file(),
         Some(0),
-        "and the picture starts again at the frame the file begins with"
+        "the picture starts again at the frame the file begins with"
+    );
+
+    // A run whose places are not the file's first ones — a decode begun part-way through the file
+    // answers its tail and then its head — starts again at its own first place, so the whole of it
+    // plays round: its head is not replayed on its own, which is the boomerang a wrap onto the
+    // frame carrying `0` used to leave the picture in.
+    let mut media = a_run(&[180, 181, 0, 1]);
+    media.current_frame = 3;
+    let mut played = Vec::new();
+    for _ in 0..5 {
+        a_frame_later(&mut media);
+        played.push(media.current_frame_of_file().expect("a frame of the run"));
+    }
+    assert_eq!(
+        played,
+        vec![180, 181, 0, 1, 180],
+        "every place of the run in its own order, round and round rather than its head alone"
     );
 }
 
@@ -1051,4 +1070,270 @@ fn a_swap_lets_go_of_a_drag_aimed_at_the_file_it_is_leaving() {
     );
 
     stand_pin(previous_pin);
+}
+
+/// The place in the file each frame in hand carries, in the order the run holds them.
+fn places_of_the_run(media: &MediaData) -> Vec<usize> {
+    media.frames.iter().map(|frame| frame.file_index).collect()
+}
+
+/// Answer the stream in hand with the given places, as a decoder that has just decoded them does.
+fn the_stream_answers(media: &mut MediaData, places: impl IntoIterator<Item = usize>) {
+    let shared = media.shared_frames.as_ref().expect("a stream").clone();
+    if let Ok(mut streamed) = shared.lock() {
+        for place in places {
+            let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+            frame.file_index = place;
+            streamed.queue.push_back(frame);
+        }
+    }
+    media.sync_shared_frames();
+}
+
+/// **A hover's released run taken up into a pin is the file in its own order again**, which is the
+/// boomerang a take-up used to leave behind: the hover's room gave the file's head back, the pin
+/// merged the tail it inherited with its own resumed decode, and the head the stream answered last
+/// was pushed behind that tail — so the playhead had nowhere to go but round the head it happened to
+/// end on, for ever (see `keep_animation_place`, `MediaData::sync_shared_frames` and `advance_frame`).
+#[test]
+fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_loops_its_head() {
+    // The media is one slot for the whole process, so this test takes the room to itself (see
+    // `the_room_to_itself`).
+    let _room = the_room_to_itself();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    // The hover: the file from its 14th place onward, the places before it given back under the room
+    // a hover holds its animations to, and a playhead on the file's 15th place.
+    let mut hover = static_image_media(frame(14), MediaType::AnimatedGif);
+    hover.frames = (14..=25).map(frame).collect();
+    hover.current_frame = 1;
+    hover.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: true,
+        decoded: false,
+        finished: false,
+    })));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(hover);
+    }
+
+    // The pin's own decode of the box it now has, begun at the place the pin was at: what it answers
+    // is the frames from that place onward, and the run it is put into is the one the hover played.
+    let mut resumed = static_image_media(frame(15), MediaType::AnimatedGif);
+    resumed.frames = (15..15 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
+    resumed.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+    })));
+    let mut media = keep_animation_place(resumed);
+
+    assert_eq!(
+        places_of_the_run(&media),
+        (14..=25).collect::<Vec<_>>(),
+        "the run the pin inherits is the hover's own places, the answer taking the places it names"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(15),
+        "and the playhead is where the hover's was"
+    );
+
+    // The rest of the file's tail, which is what a decode begun at the 15th place goes on answering.
+    the_stream_answers(&mut media, 26..=59);
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(15),
+        "frames arriving after the playhead do not move it"
+    );
+
+    // And then the head the hover had given back, which the stream answers last.
+    the_stream_answers(&mut media, 0..=13);
+    assert_eq!(
+        places_of_the_run(&media),
+        (0..=59).collect::<Vec<_>>(),
+        "the head lands in front of the tail, so the run is the file in its own order rather than the \
+         file's tail with its head pushed behind it"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(15),
+        "and the playhead is still on the place it was on: the places that arrived before it moved \
+         its index and not itself"
+    );
+
+    // The decode finished the file, so the run is the file entire and plays round as many times as it
+    // is up for.
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
+    let mut played = Vec::new();
+    for _ in 0..120 {
+        media.last_frame_time = Instant::now() - Duration::from_millis(150);
+        assert!(media.advance_frame(), "a run this long plays on");
+        played.push(media.current_frame_of_file().expect("a frame of the run"));
+    }
+    assert_eq!(
+        played,
+        (0..60).cycle().skip(16).take(120).collect::<Vec<_>>(),
+        "every place of the file in its own order, twice round: the picture never falls back into \
+         playing the head alone"
+    );
+
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = previous;
+    }
+}
+
+/// **A released run is the file played round out of the decoder's queue**, so a head pass is not one
+/// to stop at the place a resumed decode began: the pass that follows begins at the file's first
+/// frame, and the head would be delivered a second time before the tail was ever reached — the head
+/// played twice over rather than the file once (see the pass rule in `load_animated_gif`).
+#[test]
+fn a_released_resumed_decode_delivers_the_files_head_and_tail_once_and_in_order() {
+    let folder = std::env::temp_dir().join("pin-frames-play-stream-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("resumed.gif");
+    a_gif_of_places(&path, 20);
+
+    let mut media = load_animated_gif(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        4,
+    )
+    .expect("a decode begun at the fifth frame of a twenty-frame file is a stream");
+    let shared = media.shared_frames.clone().expect("a stream");
+    assert_eq!(
+        places_of_the_run(&media),
+        (4..4 + ANIMATION_STARTUP_FRAMES).collect::<Vec<_>>(),
+        "the startup answer is the frames from the place onward"
+    );
+
+    // **The decoder parks once its queue is full**, which is the one moment it can be shown a release
+    // before the pass it is in ends: the tail is decoded into a queue that is not being taken, and the
+    // thread waits there.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        let queued = shared
+            .lock()
+            .map(|streamed| streamed.queue.len())
+            .unwrap_or(0);
+        if queued >= ANIMATION_QUEUE_FRAMES {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if let Ok(mut streamed) = shared.lock() {
+        assert_eq!(
+            streamed.queue.len(),
+            ANIMATION_QUEUE_FRAMES,
+            "the decode parks on the full queue the tail filled"
+        );
+        streamed.released = true;
+    }
+
+    // The stream owes the file from the frame after the startup answer onward, and then the file's
+    // head and its whole of it round again.
+    let answered_from = 4 + ANIMATION_STARTUP_FRAMES;
+    let mut delivered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while delivered.len() < (20 - answered_from) + 40 && Instant::now() < deadline {
+        let want = (20 - answered_from) + 40 - delivered.len();
+        if let Ok(mut streamed) = shared.lock() {
+            let take = want.min(streamed.queue.len());
+            delivered.extend(streamed.queue.drain(..take).map(|frame| frame.file_index));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // A released run is decoded round and round for as long as the picture is up, so the stream is
+    // stopped rather than waited on.
+    media.cancel_background_work();
+
+    assert_eq!(
+        delivered,
+        (answered_from..20)
+            .chain((0..20).cycle().take(40))
+            .collect::<Vec<_>>(),
+        "the tail the resumed decode began at, and then the file from its first frame through to its \
+         end and round again: the head is delivered once, where a head pass stopped at the place the \
+         resumed one began delivered it twice before the tail it leads into"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A pass that fails part-way through a file is not the file**, and the three answers the run feeds
+/// are three different facts: the thread has left (so nothing is streaming and no spinner turns for
+/// it), the file is *not* in hand whole, and the run the pin holds is one it cannot play as it stands
+/// (see `MediaData::stream_has_finished`, `is_fully_loaded` and `run_stopped_short`).
+#[test]
+fn a_pass_that_fails_part_way_through_a_file_never_marks_the_file_whole() {
+    let folder = std::env::temp_dir().join("pin-frames-play-broken-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("broken.gif");
+    a_gif_of_places(&path, 8);
+
+    // Six bytes off the end is inside the image data of the frame the file ends on: a decoder answers
+    // the frames before it and then fails rather than reaching a clean end of file.
+    let whole = std::fs::read(&path).expect("the fixture read back");
+    std::fs::write(&path, &whole[..whole.len() - 6]).expect("a truncated file");
+
+    let media = load_animated_gif(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        0,
+    )
+    .expect("a file whose head decodes is an animation");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.stream_has_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        media.stream_has_finished(),
+        "the decode leaves the moment its file stops answering"
+    );
+    assert!(
+        !media.is_fully_loaded(),
+        "a pass that failed part-way through the file is not the file in hand whole"
+    );
+    assert!(
+        media.run_stopped_short(),
+        "and the run the pin is holding is one it cannot play as it stands"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// A GIF of `frames` four-by-four frames written by the `gif` crate's own encoder: a real file of real
+/// frame records, which is what the loader is handed.
+fn a_gif_of_places(path: &Path, frames: usize) {
+    // Black, white, red and blue, as GIF colour indices 0 to 3.
+    const PALETTE: [u8; 12] = [0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255];
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut bytes, 4, 4, &PALETTE).expect("a GIF encoder");
+        for index in 0..frames {
+            encoder
+                .write_frame(&gif::Frame {
+                    width: 4,
+                    height: 4,
+                    delay: 5,
+                    buffer: std::borrow::Cow::Owned(vec![(index % 4) as u8; 16]),
+                    ..gif::Frame::default()
+                })
+                .expect("a written frame");
+        }
+    }
+    std::fs::write(path, bytes).expect("a written GIF");
 }
