@@ -317,6 +317,42 @@ pub(super) fn pin_is_up_here() -> bool {
     PIN_UP_HERE.load(Ordering::Acquire)
 }
 
+/// Whether a pin is being taken up: between the press that asks for one and the window it builds
+/// standing, no pin is up yet, so this is what says the hover is already spoken for.
+///
+/// **A hover's own dismissals read it, and they must not be refused only by `pinned`.** The press
+/// that pins a preview is followed, on the hook's own thread, by the mover and the focus shifting
+/// off the listing — a middle-click is a click on the item and every one of them sends a hide — and
+/// a hide taken during the take-up stops the animation the pin is about to inherit, leaving a
+/// picture frozen on the frame the press landed on (see `requests::hide_preview`).
+static PIN_TAKE_UP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Whether a pin is being taken up (see [`PIN_TAKE_UP_IN_FLIGHT`]).
+pub(super) fn pin_take_up_in_flight() -> bool {
+    PIN_TAKE_UP_IN_FLIGHT.load(Ordering::Acquire)
+}
+
+/// A take-up in flight, said for as long as this stands.
+///
+/// A guard rather than two calls so that a take-up that is dropped rather than built — a pin the
+/// road refuses, a window that went while the file was being read — cannot leave the hover's own
+/// dismissals refused for the rest of the run.
+pub(super) struct PinnedTakeUp(());
+
+impl PinnedTakeUp {
+    /// Say that a take-up has begun, until the answer is dropped.
+    pub(super) fn begin() -> Self {
+        PIN_TAKE_UP_IN_FLIGHT.store(true, Ordering::Release);
+        Self(())
+    }
+}
+
+impl Drop for PinnedTakeUp {
+    fn drop(&mut self) {
+        PIN_TAKE_UP_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// The same question under the name the tests that stand a pin up and take it down already ask it by: what
 /// they assert about is the copy this process draws by, which is the one that outlives a detach.
 #[cfg(test)]

@@ -784,6 +784,7 @@ fn a_pin_wait_puts_its_arc_up_only_once_it_has_outlasted_the_delay() {
         },
         answer: channel().1,
         walk: None,
+        cancel: None,
     };
 
     assert!(
@@ -809,6 +810,64 @@ fn a_pin_wait_puts_its_arc_up_only_once_it_has_outlasted_the_delay() {
     assert!(
         load.arc.due(),
         "until the spinner's own cadence has come round again"
+    );
+}
+
+/// **A wait put down without its answer stops the decode it was waiting for**, and one that answers
+/// hands the flag on rather than setting it: the media the answer carries holds that same flag as its
+/// own stream's stop, so a stop set on the way out of the wait is a stop on the file it just decoded —
+/// a run no further frame ever arrives in, holding its startup frames for ever (see `PinLoadCancel`
+/// and `PinRelayout`).
+#[test]
+fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
+    let update = || PinUpdate {
+        content: (0, 0, 100, 100),
+        dpi: 96,
+        volume: 50,
+    };
+    let arc = || PinArc {
+        started: Instant::now(),
+        spinner_delay: Duration::from_millis(DEFAULT_SPINNER_DELAY_MS),
+        turned: None,
+    };
+
+    // A wait nobody is waiting for any more — a pin closed mid-load, a newer pick replacing it.
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let load = PinLoad {
+        path: PathBuf::from("a-file-nothing-is-waiting-for.png"),
+        update: update(),
+        arc: arc(),
+        answer: channel().1,
+        walk: None,
+        cancel: Some(PinLoadCancel::new(Arc::clone(&abandoned))),
+    };
+    drop(load);
+    assert!(
+        abandoned.load(Ordering::Acquire),
+        "the file is told to stop decoding rather than left for a window that has gone"
+    );
+
+    // And a wait whose answer landed: the flag is the media's own from here.
+    let handed_on = Arc::new(AtomicBool::new(false));
+    let (answer, answers) = channel();
+    answer
+        .send(Some(static_image_media(
+            Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)),
+            MediaType::StaticImage,
+        )))
+        .ok();
+    let mut load = Some(PinLoad {
+        path: PathBuf::from("a-file-that-answered.png"),
+        update: update(),
+        arc: arc(),
+        answer: answers,
+        walk: None,
+        cancel: Some(PinLoadCancel::new(Arc::clone(&handed_on))),
+    });
+    assert!(take_pin_load(&mut load).is_some(), "the answer is taken up");
+    assert!(
+        !handed_on.load(Ordering::Acquire),
+        "without stopping the stream the answer's own media holds"
     );
 }
 

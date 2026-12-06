@@ -1896,18 +1896,20 @@ pub(super) fn a_relaunch_is_in_flight() -> bool {
 /// Settle what a swap is taking up with: every piece of state that outlives the file it was made
 /// against.
 ///
-/// The take-up builds the pin whole, so the old pin's own drag, aim and hold go with it and need
-/// nothing said here. Two things are beside the pin rather than in it, and neither is reconciled by
-/// a take-up:
+/// The take-up builds the pin whole, so the old pin's own drag goes with it. Three things are beside
+/// the pin rather than in it, and none of them is reconciled by a take-up:
 ///
 /// * the in-flight relaunch, whose player is left behind a launch nothing will carry on, and is
 ///   reaped rather than left for the next run's sweep;
-/// * and the box request, because a box request belongs to the file that made it. A resize's end
+/// * the box request, because a box request belongs to the file that made it. A resize's end
 ///   writes the rect the hand settled on and the loop drains it on its next turn, which is a turn
 ///   away from here — so a step that lands in between found a request standing and replayed it as a
 ///   `PinBox`, laying the incoming file out at the outgoing one's rect. Nothing else drains it: the
 ///   loop takes it (see `event_loop`) and there is no other reader, so a request nothing drained
-///   before a swap outlived its own file.
+///   before a swap outlived its own file;
+/// * and the hold and the aim of a drag, which are a static and a frame number rather than fields of
+///   the pin a take-up replaces — a hold left standing is a picture that never plays again, and an
+///   aim left standing is the incoming file's bar drawn at a frame the outgoing one named.
 pub(super) fn reconcile_swap_take_up() {
     drain_pin_box_request();
 
@@ -1915,6 +1917,19 @@ pub(super) fn reconcile_swap_take_up() {
     // file that is up now: the take-up builds the pin whole and the drag went with it, and a hold
     // left standing is a picture that never plays again (see `hold_the_picture_on_its_frame`).
     hold_the_picture_on_its_frame(false);
+    // **And the aim of a drag that was still out is a frame of the file that is leaving.** The pin a
+    // swap builds is its own, but the one standing until the take-up lands is still the outgoing
+    // file's — and its drag, its aim and the frame it names are the old file's numbers: a hand that
+    // was on the track while the step landed would have the new file's bar drawn at, and seeked to,
+    // a frame the old one named (see `PinFps` and `reconcile_swap_take_up`).
+    with_pin(|pin| {
+        pin.fps.seeking = None;
+        pin.fps.seeking_frame = None;
+        pin.fps.dragging = false;
+        pin.fps.held = None;
+        pin.transport.seeking = None;
+        pin.transport.pressed = None;
+    });
     // The frames a drag was served from belonged to the file that was up (see `pin_scrub` and
     // `pin_index`).
     pin_scrub::forget();

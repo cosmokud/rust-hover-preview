@@ -131,6 +131,10 @@ fn no_road_out_of_a_pin_leaves_what_it_left_behind_standing() {
     ] {
         install(PinnedPreview::for_test());
         PIN_BUBBLE_MOVED.store(true, Ordering::Release);
+        // A hand holding a picture on its frame is the other thing a pin can leave standing: the
+        // hold is a static rather than a field of the pin, so only the take-down can let go of it (see
+        // `hold_the_picture_on_its_frame`).
+        hold_the_picture_on_its_frame(true);
         if let Ok(mut drag) = PIN_BUBBLE_DRAG.lock() {
             *drag = Some(((0, 0), (10, 10)));
         }
@@ -167,6 +171,11 @@ fn no_road_out_of_a_pin_leaves_what_it_left_behind_standing() {
                 .ok()
                 .is_some_and(|box_| box_.is_none()),
             "{reason:?}: nor the box a drag had left a window that is going away at"
+        );
+        assert!(
+            !picture_is_held_on_its_frame(),
+            "{reason:?}: nor a hold over the frame the picture was standing on — a pin closed \
+             mid-drag would freeze the next pin of the file it was showing"
         );
     }
 }

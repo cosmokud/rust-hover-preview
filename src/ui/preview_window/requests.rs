@@ -296,7 +296,13 @@ pub fn hide_preview() {
     // better than the hover it came from. The process behind it is left alone here for
     // the same reason — what ends it is the take-down the pin's own end performs (see
     // `PIN_ACTIVE` and `end_pin`).
-    if pinned() {
+    //
+    // **A pin being taken up is a pin already**, and the press that asks for one is followed
+    // by the hook's own dismissals: the middle-click that picks a file raises the listing and
+    // takes the focus with it, and every hide the hook sends while the take-up runs would
+    // otherwise stop the very animation the pin is inheriting and leave it frozen on the
+    // frame the press landed on (see `pin_window::pin_take_up_in_flight`).
+    if pinned() || pin_window::pin_take_up_in_flight() {
         return;
     }
     pin_lifecycle::cancel_deferred_preview_hide();

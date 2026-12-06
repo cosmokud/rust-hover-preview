@@ -4624,6 +4624,13 @@ pub fn run_preview_window() {
                             continue;
                         }
 
+                        // **A take-up in flight is a pin to the hover's own dismissals**: no pin is
+                        // up until the window it builds is, so every hide the hook posts while this
+                        // runs — the middle-click's own, the listing raising, the focus moving off
+                        // it — would otherwise stop the media the pin is inheriting and leave the
+                        // file frozen on the frame the press landed on (see `PinnedTakeUp`).
+                        let _take_up_in_flight = pin_window::PinnedTakeUp::begin();
+
                         // A window that has just been taken up is waiting for nothing: a file an
                         // earlier pin was still waiting for a box of is that pin's wait, and this
                         // window is not it (see `pin_awaiting_box`).
@@ -4659,11 +4666,20 @@ pub fn run_preview_window() {
                         // The generation moves with it so an answer still on its way is dropped
                         // rather than installed over a window that is now a pin — the same
                         // teardown a `Hide` performs, which is what this is: the hover is over.
+                        //
+                        // **A load that is still in hand is stopped here; one that has already
+                        // answered is not.** The flag a hover's load carries is the very flag the
+                        // media it installed holds as its stream's stop (see
+                        // `MediaData::stream_cancel`), so a flag left in this slot past its answer
+                        // is the animation on screen — and setting it is the pin inhaling a picture
+                        // frozen on the frame the press landed on.
+                        let awaited = pending_load.take();
                         current_generation += 1;
-                        pending_load = None;
                         clear_load_request(&load_request_slot);
                         if let Some(cancel) = pending_load_cancel.take() {
-                            cancel.store(true, Ordering::Release);
+                            if awaited.is_some() {
+                                cancel.store(true, Ordering::Release);
+                            }
                         }
 
                         // A document, a specimen and a page of HTML are on screen in the engine's
@@ -4892,6 +4908,18 @@ pub fn run_preview_window() {
                                     Some(card),
                                     PinRelayoutRoad::TakeUp,
                                 );
+                            }
+                        } else if arriving && kind.is_some_and(|kind| kind.is_animation()) {
+                            if let Some((path, dpi)) = pinned_media_owner() {
+                                // **A picture that plays is the one kind the hover hands the pin a
+                                // media it may not be able to play as it stands**: its run was
+                                // decoded under the hover's own room and box, and the pin holds it
+                                // at its own budget and draws it in its own band. So the frames are
+                                // kept for a hand on the track, the run a hand reads is built at the
+                                // size the pin draws it, and a media the hover could not finish —
+                                // stopped, released or too small for the band — is decoded again as
+                                // the pin's (see `take_up_pinned_picture`).
+                                pin_relayout = take_up_pinned_picture(&path, content, dpi);
                             }
                         }
 

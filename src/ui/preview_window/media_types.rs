@@ -480,6 +480,16 @@ pub(super) struct StreamedFrames {
     /// this: a frame dropped out of a file the decoder is done with could never be
     /// decoded again.
     pub(super) decoded: bool,
+    /// Whether the decoder thread has left — the whole file or not, on a cancel or a
+    /// panic as much as on a pass that finished — so a player that is waiting for frames
+    /// stops waiting for a thread that is gone (see `MediaData::stream_has_finished`).
+    ///
+    /// It is a separate fact from `decoded` and from the media's `all_frames_loaded`
+    /// because the three answer different questions: a run whose head pass was cancelled
+    /// holds the file's tail and nothing else, and reading its thread's end as "the file is
+    /// whole" is a picture that plays its tail and then holds it for ever (see
+    /// `MediaData::frame_of_file_start`).
+    pub(super) finished: bool,
 }
 
 /// What a text preview on screen keeps so that it can be worked with: where it is

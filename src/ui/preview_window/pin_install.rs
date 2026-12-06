@@ -926,6 +926,40 @@ pub(super) struct PinLoad {
     pub(super) answer: Receiver<Option<MediaData>>,
     /// The walk this load is a step of, which is stepped on where the file cannot be shown.
     pub(super) walk: Option<PinStep>,
+    /// The decode's own stop flag, set where this wait is put down without its answer being installed
+    /// (see [`PinLoadCancel`]).
+    pub(super) cancel: Option<PinLoadCancel>,
+}
+
+/// The stop flag of a decode a pinned window is waiting for: **a wait put down unanswered is a decode
+/// nothing is waiting for any more**, and a picture that plays decodes on in a thread nobody will ever
+/// show — or parks in `await_frame_queue_room` behind a queue nobody drains — unless it is told to
+/// stop here (see `PinLoad`).
+///
+/// It is a type with a `Drop` rather than a field the caller has to remember to clear, so that every
+/// road out of a wait — a window closed mid-load, a newer pick replacing it, a swap that lands first
+/// — stops the decode by the same line.
+pub(super) struct PinLoadCancel(Option<Arc<AtomicBool>>);
+
+impl PinLoadCancel {
+    pub(super) fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self(Some(cancel))
+    }
+
+    /// Let go of the flag without setting it: an answer taken up is a media holding this same flag
+    /// as its own stream's stop, so a stop set here would stop the file it has just installed (see
+    /// `pin_media_load`).
+    pub(super) fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for PinLoadCancel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl PinLoad {
@@ -939,6 +973,7 @@ impl PinLoad {
         let height = (update.content.3 - update.content.1).max(1) as u32;
         // A take-up stands the pin on a file it has not been on, so nothing of a place carries onto
         // it: the file is read from its first frame (see `pin_media_load`).
+        let cancel = Arc::new(AtomicBool::new(false));
         let answer = pin_media_load(
             path,
             width,
@@ -946,10 +981,7 @@ impl PinLoad {
             update.dpi,
             PreviewScale::FitToScreen,
             0,
-            // A take-up is the first ask of a pin that has just been built: there is nothing of its
-            // own for this to supersede, so the flag it carries is never set (see the ask slot, which
-            // is where a superseded decode is actually stopped).
-            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&cancel),
         );
 
         PinLoad {
@@ -958,6 +990,7 @@ impl PinLoad {
             update,
             answer,
             walk,
+            cancel: Some(PinLoadCancel::new(cancel)),
         }
     }
 
@@ -980,6 +1013,8 @@ impl PinLoad {
             update,
             answer: answers,
             walk: None,
+            // Nothing is being decoded behind a mark, so there is nothing to stop.
+            cancel: None,
         }
     }
 }
@@ -1139,7 +1174,13 @@ pub(super) fn answered(answer: Option<&Receiver<Option<MediaData>>>) -> Option<O
 /// arc is due for the wait or is up (see `PinLoad`).
 pub(super) fn take_pin_load(pin_load: &mut Option<PinLoad>) -> Option<PinAnswer> {
     let media = answered(pin_load.as_ref().map(|load| &load.answer))?;
-    let load = pin_load.take()?;
+    let mut load = pin_load.take()?;
+    // **The decode this wait was for has answered, and the flag it holds is the media's own now**: a
+    // stop set here would stop the file it just decoded, which is the same trap `PinRelayout` is
+    // written down for (see `PinLoadCancel`).
+    if let Some(cancel) = load.cancel.take() {
+        cancel.disarm();
+    }
 
     Some(PinAnswer {
         path: load.path,
@@ -1174,6 +1215,13 @@ pub(super) fn take_up_pinned_window_with_facts(
     rect: ScreenRegion,
     hover: Option<Arc<HoverFacts>>,
 ) -> PinnedPreview {
+    // **A picture a hand was holding on its frame is let go of with the pin that held it.** A pin
+    // taken down mid-drag never reaches the release that would let go, and the hold is a static
+    // rather than a field of the pin — so a hold left standing is a picture the next pin of that file
+    // stands on the frame the last hand left it on, and never plays again (see
+    // `hold_the_picture_on_its_frame`). Every take-up road passes here, the cold pin's included.
+    hold_the_picture_on_its_frame(false);
+
     let hover = hover
         .filter(|facts| facts.probe.path() == path)
         .unwrap_or_else(|| Arc::new(HoverFacts::read(path)));
@@ -1575,9 +1623,14 @@ pub(super) fn relayout_pinned_media(
     // stretching the run it holds rather than a decode inventing the pixels above it.
     let scale = the_scale_a_road_lays_out_at(road, kind);
 
-    // Only a box change carries the place: a take-up is a file this window has not stood on, and a
-    // zoom is the one road a picture that plays takes without a decode at all (see `PinRelayoutRoad`).
+    // A box change carries the place, and so does a take-up of a picture that plays: the run the pin
+    // was playing is kept around the answer (see `keep_animation_place`), so the decode begins where
+    // the picture is rather than at the file's first frame — a place it would otherwise walk the file
+    // to reach, with the picture it was asked to unfreeze standing still until it did. Any other
+    // take-up is a file this window has not stood on, and a zoom is the one road a picture that plays
+    // takes without a decode at all (see `PinRelayoutRoad`).
     let place = match road {
+        PinRelayoutRoad::TakeUp if kind.is_some_and(|kind| kind.is_animation()) => place,
         PinRelayoutRoad::BoxChange => place,
         PinRelayoutRoad::TakeUp | PinRelayoutRoad::Zoom => 0,
     };
@@ -1710,6 +1763,82 @@ pub(super) fn relayout_pinned_media(
         }
         None => None,
     }
+}
+
+/// Arm a picture that plays as the pin's own when the pin is taken up out of its hover.
+///
+/// A hover hands a pin the media it was drawing, and everything that media was decoded for was the
+/// hover's: its box, its share of the display, and the `ANIMATION_RETAINED_BYTES` room every hover
+/// keeps its animation in. A pin draws the same picture in its own band and holds runs at its own
+/// budget, so the frames the hover decoded are kept for a hand on the track, the run a hand reads is
+/// built at the size the pin draws it, and a media the hover could not finish is decoded again at the
+/// pin's size (see `a_pinned_picture_needs_its_own_run` and `relayout_pinned_media`).
+///
+/// Answers the decode the pin owes for a media it cannot play as it stands, and nothing for one that
+/// is already the picture the pin would decode for itself.
+pub(super) fn take_up_pinned_picture(
+    path: &Path,
+    content: ScreenRegion,
+    dpi: u32,
+) -> Option<PinRelayout> {
+    // Everything read in one look and the lock let go of before anything below takes it again: the
+    // frames are cloned rather than borrowed, because `pin_scrub` and `pin_index` each take locks of
+    // their own and one of them reads this very media back (see `pin_index::start`).
+    let (kind, frames, held, stopped_short, released) =
+        CURRENT_MEDIA.lock().ok().and_then(|media| {
+            media.as_ref().map(|media| {
+                (
+                    media.media_type,
+                    media.frames.clone(),
+                    (media.current_width(), media.current_height()),
+                    media.run_stopped_short(),
+                    media.frames_were_released(),
+                )
+            })
+        })?;
+    if !kind.is_animation() {
+        return None;
+    }
+
+    // **The frames a hover decoded are frames this pin can show again without walking the file**, and
+    // a hand that comes back to one is served from them (see `pin_scrub`). The run a hand reads is the
+    // one this pin reads once in the background at the size it draws the picture (see `pin_index`).
+    pin_scrub::remember(path, &frames);
+    if is_an_indexed_picture(Some(kind)) {
+        if let Some(total) =
+            crate::formats::animation_frames::timeline(path).map(|run| run.frames())
+        {
+            pin_index::start(path, kind, total, held);
+        }
+    }
+
+    let width = (content.2 - content.0).max(1) as u32;
+    let height = (content.3 - content.1).max(1) as u32;
+    if !a_pinned_picture_needs_its_own_run(held, (width, height), stopped_short, released) {
+        return None;
+    }
+
+    relayout_pinned_media(path, content, dpi, None, PinRelayoutRoad::TakeUp)
+}
+
+/// Whether a picture a pin has taken up from its hover has to be decoded again as the pin's own: its
+/// decode stopped short of the file, it gave frames back under the hover's smaller room, or its
+/// frames are smaller than the box the pin draws it in.
+///
+/// **All three are the same question** — is the media in hand the picture the pin would decode for
+/// itself — and each of them is a run the pin cannot play as it stands: a stopped pass is a run that
+/// holds the file's tail and waits for a frame nothing will deliver (see `MediaData::run_stopped_short`),
+/// a released run is one short of the frames the pin's own budget would have kept, and a frame
+/// smaller than the band is a picture drawn soft where the file has the pixels for it. A media that
+/// answers no to all three is the picture the pin would decode, at the size it would decode it, and
+/// a decode of it here would be the same frames paid for twice.
+pub(super) fn a_pinned_picture_needs_its_own_run(
+    held: (u32, u32),
+    content: (u32, u32),
+    stopped_short: bool,
+    released: bool,
+) -> bool {
+    stopped_short || released || held.0 < content.0 || held.1 < content.1
 }
 
 /// Whether the frame the pin is already drawing covers the box it has just been given — which is a
@@ -1953,8 +2082,10 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
     // The place the pin has played to while this was out, and the size of the frame it is showing
     // — both read in one look, before either lock below is taken. A frame that has not been answered
     // for a place at all — a picture that does not play, a pin with no media — has nothing to catch up
-    // to.
-    let (wanted, held) = CURRENT_MEDIA
+    // to. And whether that media is one the pin can play as it stands: a run whose decode stopped
+    // short or one that gave frames back is a picture the answer is *for*, however small it is (see
+    // `adds_nothing` below).
+    let (wanted, held, held_is_short) = CURRENT_MEDIA
         .lock()
         .ok()
         .and_then(|media| {
@@ -1962,10 +2093,11 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
                 (
                     media.current_frame_of_file(),
                     Some((media.current_width(), media.current_height())),
+                    media.run_stopped_short() || media.frames_were_released(),
                 )
             })
         })
-        .unwrap_or((None, None));
+        .unwrap_or((None, None, false));
 
     // The answer is the one to install once it holds the place the picture has played to, or one
     // past it — which is a frame skipped rather than a picture put back. Short of it, the frames on
@@ -2007,7 +2139,14 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
     // place the decode began at and started the file's stream over from there, which is the picture
     // snapping back a few frames and stalling while the stream decodes its way up again. The band
     // stretches the frames already playing into the box, which is the answer a resized video is given.
+    //
+    // **A media the pin cannot play as it stands is not the frame in hand, however small it is.** A
+    // run whose decode stopped short holds the file's tail and waits for a frame nothing will
+    // deliver, and one that gave frames back is short of the picture the pin's own room would have
+    // kept: for either of them the answer is the run, size or no size — dropping it is a frozen
+    // picture the decode was asked for to unfreeze (see `a_pinned_picture_needs_its_own_run`).
     let adds_nothing = media.media_type.is_animation()
+        && !held_is_short
         && held.is_some_and(|(held_width, held_height)| {
             media.current_width() <= held_width && media.current_height() <= held_height
         });

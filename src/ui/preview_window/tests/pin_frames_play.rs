@@ -419,8 +419,11 @@ fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_it
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        // The thread has left without decoding the file whole: the flag the decoder writes as it
+        // goes says the file is not all in hand (see `load_animated_gif`).
+        finished: true,
     })));
-    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
     media.stream_cancel = Some(Arc::new(AtomicBool::new(false)));
     media.current_frame = media.frames.len() - 1;
     media.last_frame_time = Instant::now() - Duration::from_millis(500);
@@ -522,6 +525,7 @@ fn a_release_after_a_resize_seeks_to_the_frame_the_hand_left() {
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        finished: false,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
@@ -574,6 +578,7 @@ fn a_hand_on_the_track_is_shown_the_place_it_names_while_the_stream_is_still_fil
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        finished: false,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
@@ -621,4 +626,429 @@ fn a_hand_on_the_track_is_shown_the_place_it_names_while_the_stream_is_still_fil
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = previous;
     }
+}
+
+/// **A decode that ended short of the file is not the file**, and the three answers it feeds are
+/// three different facts: the thread is gone (so nothing is streaming and no spinner turns for it),
+/// the file is *not* in hand whole (so the playhead has no start to wrap to), and the run the pin
+/// holds is one it cannot play as it stands (see `MediaData::stream_has_finished`,
+/// `is_fully_loaded` and `run_stopped_short`).
+#[test]
+fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
+    let mut media = static_image_media(
+        {
+            let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+            frame.file_index = 180;
+            Arc::new(frame)
+        },
+        MediaType::AnimatedGif,
+    );
+    media.frames = (180..200)
+        .map(|file_index| {
+            let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+            frame.file_index = file_index;
+            Arc::new(frame)
+        })
+        .collect();
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    // A pass still running: the thread has not left, and the file it is filling is a picture that
+    // plays as it always did.
+    media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+    })));
+    assert!(
+        media.is_streaming(),
+        "a decode whose thread is running is a stream"
+    );
+    assert!(
+        !media.run_stopped_short(),
+        "and one that has not stopped short"
+    );
+
+    // The pass is cancelled on its way out — the thread leaves without the whole file ever arriving.
+    // The run is short of the file, and the player must not read the thread's end as "all frames
+    // loaded": that lie is what a run of the file's tail wrapped round to its own first frame for.
+    if let Some(shared) = media.shared_frames.as_ref() {
+        if let Ok(mut streamed) = shared.lock() {
+            streamed.finished = true;
+        }
+    }
+    media.cancel_background_work();
+
+    assert!(
+        !media.is_fully_loaded(),
+        "a cancelled pass never says the file is in hand whole"
+    );
+    assert!(
+        !media.is_streaming(),
+        "but a thread that has left is a picture that has stopped waiting for frames"
+    );
+    assert!(
+        !media.should_draw_streaming_overlay(),
+        "so no spinner is left turning over it"
+    );
+    assert!(
+        media.run_stopped_short(),
+        "and the run the pin is holding is one it cannot play as it stands"
+    );
+}
+
+/// **A picture a pin takes up from its hover is decoded again only where the hover left it short**:
+/// a decode that stopped, one that gave frames back under the hover's smaller room, and a frame too
+/// small for the band the pin draws it in. A run that is none of those is the picture the pin would
+/// decode for itself, and a second decode of it is the same frames paid for twice.
+#[test]
+fn a_pinned_picture_asks_for_its_own_run_only_where_the_hover_left_it_short() {
+    // A run whose decode stopped short, whatever size its frames are.
+    assert!(
+        a_pinned_picture_needs_its_own_run((400, 300), (400, 300), true, false),
+        "a decode that ended without the file is a run the pin cannot play"
+    );
+    // A run that gave frames back under the hover's room: the pin's own budget would have kept them.
+    assert!(
+        a_pinned_picture_needs_its_own_run((400, 300), (400, 300), false, true),
+        "a released run is short of the frames the pin's own room would have held"
+    );
+    // A frame smaller than the band the pin draws the picture in.
+    assert!(
+        a_pinned_picture_needs_its_own_run((200, 150), (400, 300), false, false),
+        "a frame smaller than the band is a picture drawn soft where the file has the pixels"
+    );
+    // And the healthy, large-enough run: nothing is owed.
+    assert!(
+        !a_pinned_picture_needs_its_own_run((800, 600), (400, 300), false, false),
+        "a run the hover finished at a size that covers the band is the run the pin would decode"
+    );
+}
+
+/// **A relayout of a picture the pin cannot play as it stands is installed even where its frames are
+/// no bigger than the ones in hand.** `adds_nothing` exists to keep a healthy run from being replaced
+/// by the same pixels for a box it already covers; a run whose decode stopped short, or one that gave
+/// frames back, is not that run — and dropping the answer is a frozen picture the decode was asked
+/// for to unfreeze (see `take_pin_relayout`).
+#[test]
+fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+
+    let frame = |side: u32, file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], side, side, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    let path = PathBuf::from("a-run-that-stopped-short.gif");
+    let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
+    pin.path = path.clone();
+    stand_pin(Some(pin));
+
+    // The run the hover left: the file's tail, its head pass cancelled, at the band's own size.
+    let mut held = static_image_media(frame(400, 180), MediaType::AnimatedGif);
+    held.frames = (180..200).map(|index| frame(400, index)).collect();
+    held.current_frame = 0;
+    held.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    held.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: true,
+    })));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(held);
+    }
+
+    // An answer of exactly the size in hand, which a healthy run's box change is dropped for.
+    let (answer, answers) = channel();
+    let mut decoded = static_image_media(frame(400, 180), MediaType::AnimatedGif);
+    decoded.frames = (180..185).map(|index| frame(400, index)).collect();
+    answer.send(Some(decoded)).ok();
+
+    let mut relayout = Some(PinRelayout {
+        path: path.clone(),
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        answer: answers,
+        decoded: None,
+    });
+    assert!(
+        take_pin_relayout(&mut relayout),
+        "the answer replaces a run that stopped short, size or no size"
+    );
+
+    let (installed_short, installed_frames) = CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| {
+            media
+                .as_ref()
+                .map(|media| (media.run_stopped_short(), media.frames.len()))
+        })
+        .unwrap_or((true, 0));
+    assert!(
+        !installed_short,
+        "and what is installed is a run of the file that is whole at the box the pin has"
+    );
+    assert!(
+        installed_frames >= 5,
+        "the frames of the answer are the run: {installed_frames}"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+    stand_pin(previous_pin);
+}
+
+/// **A run held at its room with nothing ahead of the playhead still advances**, which is the
+/// deadlock two frames as large as the whole room used to be: the window refused to drain a frame it
+/// had no room for, and the release was gated behind a frame behind the playhead it did not have — so
+/// the picture stood on its last frame while the decoder parked in `await_frame_queue_room` (see
+/// `MediaData::sync_shared_frames` and `release_played_frames`).
+#[test]
+fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
+    let _room = the_room_to_itself();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+
+    // A hover's room, which is the smaller of the two: two frames are the whole of it.
+    let large_side = ANIMATION_RETAINED_BYTES / 2 + 1;
+    let large = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; large_side], 1, 1, 50);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+    let small = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 50);
+        frame.file_index = file_index;
+        frame
+    };
+
+    let mut media = static_image_media(large(0), MediaType::AnimatedGif);
+    media.frames = vec![large(0), large(1)];
+    // The playhead stands on the last frame the run holds, which is the frame the deadlock was.
+    media.current_frame = 1;
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::from(vec![small(2), small(3)]),
+        released: false,
+        decoded: false,
+        finished: false,
+    })));
+    media.last_frame_time = Instant::now() - Duration::from_millis(60);
+
+    assert!(
+        media.retained_room()
+            <= media
+                .frames
+                .iter()
+                .map(|frame| frame.pixels.len())
+                .sum::<usize>(),
+        "the run is already over its room, which is what the deadlock was"
+    );
+    assert!(
+        media.advance_frame(),
+        "a playhead with no frame ahead of it still moves"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(2),
+        "on the frame the queue has been waiting to hand over"
+    );
+
+    // And the next tick goes on from there rather than stalling again.
+    media.last_frame_time = Instant::now() - Duration::from_millis(60);
+    assert!(media.advance_frame(), "and it goes on moving");
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(3),
+        "through the frames the decoder keeps answering with"
+    );
+    assert!(
+        media.frames_were_released(),
+        "having given back the frames behind the playhead to make the room"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+}
+
+/// **A media put down stops its stream**, whichever road dropped it: a hover replaced by another, a
+/// pin taken down, a load answered for a window that has gone. A decoder left running for a picture
+/// nothing draws is a thread parked in `await_frame_queue_room` for the rest of the run (see
+/// `MediaData`'s `Drop`).
+#[test]
+fn a_media_put_down_stops_the_stream_behind_it() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut media = static_image_media(
+        Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 100)),
+        MediaType::AnimatedGif,
+    );
+    media.stream_cancel = Some(Arc::clone(&cancel));
+
+    drop(media);
+
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "the stop flag a media held is set when the media is dropped"
+    );
+}
+
+/// **A pin taken up is a pin to the hover's own dismissals.** The middle-click that pins a file is a
+/// click on the item — it raises the listing and moves the focus — and every hide the Explorer hook
+/// sends behind it would otherwise stop the animation the pin is inheriting, leaving the file frozen
+/// on the frame the press landed on (see `PinnedTakeUp` and `requests::hide_preview`).
+#[test]
+fn a_hovers_dismissal_leaves_a_take_up_in_flight_alone() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut media = static_image_media(
+        Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 100)),
+        MediaType::AnimatedGif,
+    );
+    media.stream_cancel = Some(Arc::clone(&cancel));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(media);
+    }
+
+    assert!(
+        !pin_window::pin_take_up_in_flight(),
+        "no take-up is in flight before one begins"
+    );
+    {
+        let _take_up = pin_window::PinnedTakeUp::begin();
+        assert!(
+            pin_window::pin_take_up_in_flight(),
+            "and the take-up says so for as long as it runs"
+        );
+        hide_preview();
+        assert!(
+            !cancel.load(Ordering::Acquire),
+            "a hide taken while the pin is being built does not stop the animation it inherits"
+        );
+    }
+    assert!(
+        !pin_window::pin_take_up_in_flight(),
+        "the take-up lets go of the hover's dismissals when it ends, however it ends"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+    stand_pin(previous_pin);
+}
+
+/// **A capture taken mid-scrub settles the picture where the hand left it.** A scrub abandoned by a
+/// lost capture never reaches its release, so the frame painted beside the media and the hold across
+/// the playhead would both be left standing — a picture frozen on a frame it was only being shown
+/// while the hand was on the track (see `pin_capture_lost` and `settle_the_picture_on`).
+#[test]
+fn a_capture_taken_mid_scrub_settles_the_picture_where_the_hand_left_it() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 2, 2, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+    let mut media = static_image_media(frame(0), MediaType::AnimatedGif);
+    media.frames = (0..5).map(frame).collect();
+    // The frame the hand was being shown, painted beside the run rather than in it.
+    media.shown_for_the_hand = Some(frame(3));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(media);
+    }
+    hold_the_picture_on_its_frame(true);
+
+    let content = (100, 100, 500, 400);
+    let mut pin = overlay_pin(content, PinChrome::always());
+    pin.fps.seeking = Some(0.75);
+    pin.fps.seeking_frame = Some(3);
+    pin.fps.dragging = true;
+    stand_pin(Some(pin));
+
+    pin_capture_lost(&a_window_at(content));
+
+    let (shown, place) = CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| {
+            media.as_ref().map(|media| {
+                (
+                    media.shown_for_the_hand.is_some(),
+                    media.current_frame_of_file(),
+                )
+            })
+        })
+        .unwrap_or((true, None));
+    assert!(
+        !shown,
+        "the frame painted beside the media goes with the hand that was holding it"
+    );
+    assert_eq!(
+        place,
+        Some(3),
+        "and the picture plays on from the frame the hand left it on"
+    );
+    assert!(
+        !picture_is_held_on_its_frame(),
+        "with the hold let go of, so the picture plays again"
+    );
+    assert_eq!(
+        pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.fps.seeking_frame)),
+        Some(None),
+        "and the aim of the drag goes with the capture"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+    stand_pin(previous_pin);
+}
+
+/// **A swap lets go of a drag that was aimed at the file it is leaving.** The pin standing until the
+/// take-up lands is still the outgoing file's, and its aim is a frame of that file's run: left
+/// standing, the incoming file's bar is drawn at — and seeked to — a place the old one named (see
+/// `reconcile_swap_take_up`).
+#[test]
+fn a_swap_lets_go_of_a_drag_aimed_at_the_file_it_is_leaving() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+
+    let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
+    pin.path = PathBuf::from("the-file-being-left.gif");
+    pin.fps.seeking = Some(0.4);
+    pin.fps.seeking_frame = Some(42);
+    pin.fps.dragging = true;
+    pin.transport.seeking = Some(1.5);
+    stand_pin(Some(pin));
+
+    reconcile_swap_take_up();
+
+    let (seeking, seeking_frame, dragging, transport_seeking) = pin_state()
+        .and_then(|pinned| {
+            pinned.pin().map(|pin| {
+                (
+                    pin.fps.seeking,
+                    pin.fps.seeking_frame,
+                    pin.fps.dragging,
+                    pin.transport.seeking,
+                )
+            })
+        })
+        .unwrap_or((Some(0.5), Some(1), true, Some(2.0)));
+    assert_eq!(
+        (seeking, seeking_frame, dragging, transport_seeking),
+        (None, None, false, None),
+        "the drag, its aim and the frame it named are the outgoing file's and go with it"
+    );
+
+    stand_pin(previous_pin);
 }

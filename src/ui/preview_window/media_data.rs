@@ -568,6 +568,32 @@ impl MediaData {
         }
     }
 
+    /// Whether the decode behind this media has stopped: its thread has left, whatever it left the
+    /// queue holding (see `StreamedFrames::finished`).
+    ///
+    /// **It is not the same answer as `is_fully_loaded`**, and the difference is the whole of what a
+    /// cancelled or failed stream is: a thread that is gone is a player that has nothing left to
+    /// wait for, while a file that is whole is a player that may wrap round to its first frame. A
+    /// media with no queue behind it has no decoder to wait for either.
+    pub(super) fn stream_has_finished(&self) -> bool {
+        self.shared_frames.as_ref().is_some_and(|shared| {
+            // Read through a poison rather than refused: the one road that leaves this lock poisoned
+            // is a decoder that panicked while holding it, and that is a thread that has certainly
+            // left (see `FrameStreamFinished`).
+            shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .finished
+        })
+    }
+
+    /// Whether the decode behind this media stopped short of the whole file — cancelled, failed, or
+    /// a pass whose head was never delivered — so the run in hand is not one that can wrap round to
+    /// the frame the file begins with (see `frame_of_file_start`).
+    pub(super) fn run_stopped_short(&self) -> bool {
+        self.shared_frames.is_some() && self.stream_has_finished() && !self.is_fully_loaded()
+    }
+
     /// Pull newly decoded frames from the shared buffer, then give back the
     /// frames that have already been played.
     ///
@@ -590,8 +616,25 @@ impl MediaData {
             return;
         };
 
+        // **A window that is full gives frames back before it takes more.** The decoder parks once
+        // its queue is full, so a run held to the roof with the playhead on its last frame has no
+        // room for the frame it is waiting on: what has already been played is released first, and
+        // the room this tick has is the room that release made (see `release_played_frames`).
         let retained_bytes: usize = self.frames.iter().map(|frame| frame.pixels.len()).sum();
-        if retained_bytes < self.retained_room() || self.is_fully_loaded() {
+        let retained_bytes = if retained_bytes >= self.retained_room() && !self.is_fully_loaded() {
+            self.release_played_frames(self.frames.len() <= self.current_frame + 1)
+        } else {
+            retained_bytes
+        };
+
+        // A playhead with nothing ahead of it is a picture that has stopped, and one frame is taken
+        // for it whatever the window says: a frame larger than the whole room still arrives, one at
+        // a time, rather than the playhead deadlocking against a decoder that is waiting for it.
+        let starved = self.frames.len() <= self.current_frame + 1;
+        let takes_the_whole_queue = retained_bytes < self.retained_room()
+            || self.is_fully_loaded()
+            || self.stream_has_finished();
+        if takes_the_whole_queue || starved {
             let result = shared.lock();
             if let Ok(mut streamed) = result {
                 if !streamed.queue.is_empty() {
@@ -606,7 +649,12 @@ impl MediaData {
                     // Pushed instead, they would hold the file's head and its tail twice, one under the
                     // other, and the playhead would be moved off every place a hand names by however
                     // many duplicates arrived behind it (see `show_the_frame_of`).
-                    for frame in streamed.queue.drain(..) {
+                    let take = if takes_the_whole_queue {
+                        streamed.queue.len()
+                    } else {
+                        1
+                    };
+                    for frame in streamed.queue.drain(..take) {
                         let frame = Arc::new(frame);
                         match self
                             .frames
@@ -621,7 +669,7 @@ impl MediaData {
             }
         }
 
-        self.release_played_frames(retained_bytes);
+        self.release_played_frames(false);
     }
 
     /// Whether the player has given back frames it already showed.
@@ -645,40 +693,63 @@ impl MediaData {
     /// wraps back into the frame it started on, and the file is read once for all
     /// of it. And the decoder has to still be working, which is settled under the
     /// same lock the decoder takes as it ends a pass: a decoder that has finished
-    /// with a file it decoded whole has nothing to decode again.
-    pub(super) fn release_played_frames(&mut self, retained_bytes: usize) {
+    /// with a file has nothing to decode again.
+    ///
+    /// **`starved` is a playhead with no frame ahead of it**, which is a picture the decoder is
+    /// waiting on rather than one that is playing: the frames behind the playhead are given up
+    /// without the wait for sixteen megabytes of them, and the frame the playhead is standing on too
+    /// where the queue has the frame it moves on to. It is the window that makes room for the frame
+    /// the file is one decode away from (see `await_frame_queue_room`).
+    ///
+    /// Answers how much is held after the release.
+    pub(super) fn release_played_frames(&mut self, starved: bool) -> usize {
+        let retained_bytes: usize = self.frames.iter().map(|frame| frame.pixels.len()).sum();
         let Some(shared) = self.shared_frames.clone() else {
-            return;
+            return retained_bytes;
         };
 
-        let keep_from = self.current_frame.saturating_sub(1);
-        if keep_from == 0 {
-            return;
-        }
-
-        if retained_bytes < self.retained_room() {
-            return;
-        }
-
-        let played_bytes: usize = self.frames[..keep_from]
-            .iter()
-            .map(|frame| frame.pixels.len())
-            .sum();
-        if played_bytes < ANIMATION_RELEASE_BYTES {
-            return;
+        if retained_bytes < self.retained_room() || self.is_fully_loaded() {
+            return retained_bytes;
         }
 
         let Ok(mut streamed) = shared.lock() else {
-            return;
+            return retained_bytes;
         };
-        if streamed.decoded {
-            return;
+        // A decoder that is done with the file has nothing left to decode, whatever it ended with:
+        // a frame dropped here is a frame that could never come back.
+        if streamed.decoded || streamed.finished {
+            return retained_bytes;
+        }
+
+        // The frames before the one behind the playhead are the ones nothing will be shown of
+        // again — and a starved playhead gives up the frame it stands on as well, where the queue
+        // has the frame it moves on to: a picture with nothing ahead of it is a picture the decoder
+        // is holding the next frame for, and the room is that frame's.
+        let keep_from = if starved && !streamed.queue.is_empty() {
+            self.current_frame
+        } else {
+            self.current_frame.saturating_sub(1)
+        };
+        if keep_from == 0 {
+            return retained_bytes;
+        }
+
+        if !starved {
+            let played_bytes: usize = self.frames[..keep_from]
+                .iter()
+                .map(|frame| frame.pixels.len())
+                .sum();
+            if played_bytes < ANIMATION_RELEASE_BYTES {
+                return retained_bytes;
+            }
         }
 
         self.frames.drain(..keep_from);
         self.current_frame -= keep_from;
 
         streamed.released = true;
+
+        self.frames.iter().map(|frame| frame.pixels.len()).sum()
     }
 
     pub(super) fn advance_frame(&mut self) -> bool {
@@ -778,7 +849,7 @@ impl MediaData {
 
     /// Returns true if this media is an animation still being decoded
     pub(super) fn is_streaming(&self) -> bool {
-        self.media_type.is_animation() && !self.is_fully_loaded()
+        self.media_type.is_animation() && !self.is_fully_loaded() && !self.stream_has_finished()
     }
 
     pub(super) fn should_draw_streaming_overlay(&self) -> bool {
@@ -850,6 +921,16 @@ impl MediaData {
         frame.opaque = true;
 
         true
+    }
+}
+
+/// **A media put down is a decode nobody is going to show.** Its stream is told to stop here,
+/// whichever road drops it — a hover replaced by another, a pin taken down, a load answered for a
+/// window that has gone — so no abandoned media can leave a decoder thread parked in
+/// `await_frame_queue_room` for a picture nothing is drawing (see `stream_cancel`).
+impl Drop for MediaData {
+    fn drop(&mut self) {
+        self.cancel_background_work();
     }
 }
 
@@ -976,10 +1057,9 @@ pub(super) fn engine_svg_media() -> MediaData {
 /// A font as `MediaData`: a kind and nothing else, the same shape as a document — the
 /// specimen is the engine's to draw, so there is no frame of this app's to install.
 pub(super) fn engine_font_media() -> MediaData {
-    MediaData {
-        media_type: MediaType::EngineFont,
-        ..engine_svg_media()
-    }
+    let mut media = engine_svg_media();
+    media.media_type = MediaType::EngineFont;
+    media
 }
 
 /// A pinned page read by Chromium's own viewer as `MediaData`: the kind, and no frame of this app's

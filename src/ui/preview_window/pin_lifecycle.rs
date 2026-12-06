@@ -1466,6 +1466,12 @@ pub(super) fn end_pin_beside_the_state() {
         *request = None;
     }
 
+    // **A picture a hand was holding on its frame is let go of with the pin.** A pin taken down
+    // mid-drag never reaches the release that would let go, and the hold is a static rather than a
+    // field of the pin: left standing, every picture the next pin of that file plays would stand on
+    // the frame the last hand left it on (see `hold_the_picture_on_its_frame`).
+    hold_the_picture_on_its_frame(false);
+
     // And the frames a picture that plays was read into: a run held for a pin that has gone is a
     // run nothing will be shown from, and one of a long animation is the largest single thing this
     // app holds. It goes with the pin rather than with the process (see `pin_index` and

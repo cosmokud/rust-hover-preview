@@ -937,6 +937,13 @@ pub(super) fn pin_capture_lost(window: &dyn PinWindow) {
 
     // The seek's aim is taken with the capture: a scrub abandoned here never relaunches, so
     // nothing is left standing to aim a player at.
+    //
+    // **And the picture the hand was walking through is settled where the hand left it**, which is
+    // read here rather than after the state below is cleared: a scrub whose capture was taken away
+    // never reaches its release, so a frame painted beside the media and a hold across the playhead
+    // would both be left standing — a picture frozen on a frame it was only being shown while the
+    // hand was on the track (see `settle_the_picture_on` and `hold_the_picture_on_its_frame`).
+    let mut left_on = None;
     if let Some(mut pinned) = pin_state() {
         if let Some(pin) = pinned.pin_mut() {
             // **A pointer taken from a hand that is still on the button is not the hand letting go
@@ -973,11 +980,15 @@ pub(super) fn pin_capture_lost(window: &dyn PinWindow) {
             // And the picture a hand was walking through, which is held on the frame that hand left
             // it on: a capture taken away is a drag abandoned, and a hold left standing is a picture
             // that never plays again (see `hold_the_picture_on_its_frame`).
+            left_on = pin.fps.seeking_frame;
             pin.fps.seeking = None;
             pin.fps.seeking_frame = None;
             pin.fps.dragging = false;
             pin.fps.held = None;
         }
+    }
+    if let Some(frame) = left_on {
+        settle_the_picture_on(frame);
     }
     hold_the_picture_on_its_frame(false);
 

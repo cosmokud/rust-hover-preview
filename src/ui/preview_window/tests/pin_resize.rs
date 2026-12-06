@@ -2132,6 +2132,7 @@ fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
         queue: VecDeque::new(),
         released: true,
         decoded: false,
+        finished: false,
     })));
     assert!(
         playing.frames_were_released(),
@@ -2654,6 +2655,7 @@ fn a_frame_the_stream_answers_after_a_resize_takes_its_place_in_the_run() {
             .collect(),
         released: false,
         decoded: false,
+        finished: false,
     })));
     answer.send(Some(decoded)).ok();
 

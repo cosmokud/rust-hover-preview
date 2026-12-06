@@ -23,6 +23,29 @@ pub(super) fn await_frame_queue_room(
     false
 }
 
+/// Marks a streaming decode's queue finished however its thread leaves — the ordinary end of the
+/// file, a cancel, or a panic inside a decoder — so a picture that is waiting for frames stops
+/// waiting for a thread that is gone (see `StreamedFrames::finished`).
+///
+/// A guard rather than a line at the end of the thread on purpose: every road out of a decoder
+/// thread has to say the thread is over, and the one road that could not — a panic unwinding
+/// through it — is exactly the one that would otherwise leave the spinner turning for ever.
+struct FrameStreamFinished {
+    shared: Arc<Mutex<StreamedFrames>>,
+}
+
+impl Drop for FrameStreamFinished {
+    fn drop(&mut self) {
+        // Read through a poisoned lock rather than refused: a panic inside a decoder is the case
+        // this exists for, and it is the case that poisons the lock it panicked under.
+        let mut streamed = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        streamed.finished = true;
+    }
+}
+
 pub(super) fn load_animated_gif(
     path: &PathBuf,
     max_width: u32,
@@ -135,6 +158,7 @@ pub(super) fn load_animated_gif(
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        finished: false,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -146,111 +170,154 @@ pub(super) fn load_animated_gif(
     let path_clone = path.clone();
     let cancel_clone = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let mut skip = skip_frames;
-        // Whether the file's head — the frames before the place a box change asked the decode to
-        // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
-        // that place begins: the frames after the place are the ones the decode already answered
-        // with, and decoding them again would hold the file's tail twice (see the pass rule below).
-        let mut head_done = resume_at == 0;
+        // The queue is marked finished however this thread leaves, a panic inside the decoder
+        // included (see `FrameStreamFinished`).
+        let _finished = FrameStreamFinished {
+            shared: Arc::clone(&shared_clone),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut skip = skip_frames;
+            // Whether the file's head — the frames before the place a box change asked the decode to
+            // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
+            // that place begins: the frames after the place are the ones the decode already answered
+            // with, and decoding them again would hold the file's tail twice (see the pass rule below).
+            let mut head_done = resume_at == 0;
+            // Whether a pass has decoded the whole of the file with nothing given back, which is the
+            // only thing that makes the run in the player's hands the file entire (see the pass rule
+            // below).
+            let mut decoded_whole = false;
 
-        loop {
-            let head_pass = skip == 0 && !head_done;
-            let stop_at = head_pass.then_some(resume_at);
-            let file = match File::open(&path_clone) {
-                Ok(f) => f,
-                Err(_) => break,
-            };
-            let mut dec = DecodeOptions::new();
-            dec.set_color_output(gif::ColorOutput::RGBA);
-            let mut dec = match dec.read_info(BufReader::new(file)) {
-                Ok(d) => d,
-                Err(_) => break,
-            };
+            loop {
+                let head_pass = skip == 0 && !head_done;
+                let stop_at = head_pass.then_some(resume_at);
+                let file = match File::open(&path_clone) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                let mut dec = DecodeOptions::new();
+                dec.set_color_output(gif::ColorOutput::RGBA);
+                let mut dec = match dec.read_info(BufReader::new(file)) {
+                    Ok(d) => d,
+                    Err(_) => break,
+                };
 
-            let mut canvas = vec![0u8; (gif_width * gif_height * 4) as usize];
-            let mut frame_idx = 0usize;
-            let mut cancelled = false;
-
-            while let Ok(Some(frame)) = dec.read_next_frame() {
-                if cancel_clone.load(Ordering::Acquire)
-                    || !await_frame_queue_room(&shared_clone, &cancel_clone)
-                {
-                    cancelled = true;
+                // The canvas every frame is composited into is the size of the GIF itself, asked for
+                // in `usize` arithmetic because a multiply in the file's own `u32` width and height
+                // wraps: it is the size the initial decode already bounded (see
+                // `frame_bytes_within_budget`), asked for again here.
+                let Some(canvas_bytes) = (gif_width as usize)
+                    .checked_mul(gif_height as usize)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                else {
                     break;
-                }
+                };
+                let mut canvas = vec![0u8; canvas_bytes];
+                let mut frame_idx = 0usize;
+                let mut cancelled = false;
+                let mut failed = false;
 
-                composite_gif_frame(&mut canvas, frame, gif_width, gif_height);
-                if frame_idx < skip {
+                loop {
+                    let frame = match dec.read_next_frame() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => break,
+                        // A file that goes bad part-way is a pass with nothing after it: the frames it
+                        // did answer are the queue's, and no second pass is run for it (see `failed`).
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    };
+
+                    if cancel_clone.load(Ordering::Acquire)
+                        || !await_frame_queue_room(&shared_clone, &cancel_clone)
+                    {
+                        cancelled = true;
+                        break;
+                    }
+
+                    composite_gif_frame(&mut canvas, frame, gif_width, gif_height);
+                    if frame_idx < skip {
+                        frame_idx += 1;
+                        continue;
+                    }
+
+                    let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
+                    if let Some(mut img) = decode_gif_frame_to_image(
+                        &canvas,
+                        gif_width,
+                        gif_height,
+                        target_width,
+                        target_height,
+                        delay_ms,
+                    ) {
+                        img.file_index = frame_idx;
+                        if let Ok(mut streamed) = shared_clone.lock() {
+                            streamed.queue.push_back(img);
+                        }
+                    }
                     frame_idx += 1;
-                    continue;
-                }
-
-                let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
-                if let Some(mut img) = decode_gif_frame_to_image(
-                    &canvas,
-                    gif_width,
-                    gif_height,
-                    target_width,
-                    target_height,
-                    delay_ms,
-                ) {
-                    img.file_index = frame_idx;
-                    if let Ok(mut streamed) = shared_clone.lock() {
-                        streamed.queue.push_back(img);
+                    // The head pass ends where the resumed one began, the frames between being the ones
+                    // it already answered with (see `head_done`).
+                    if stop_at.is_some_and(|stop| frame_idx >= stop) {
+                        break;
                     }
                 }
-                frame_idx += 1;
-                // The head pass ends where the resumed one began, the frames between being the ones
-                // it already answered with (see `head_done`).
-                if stop_at.is_some_and(|stop| frame_idx >= stop) {
+
+                if head_pass {
+                    head_done = true;
+                }
+
+                // Whether the file has to be decoded again is settled under the same
+                // lock the player takes before it gives frames back, so that a release
+                // and the end of a pass cannot pass each other: whichever happens
+                // first, the other sees it. A pass that ends after frames were given
+                // back is one to run again. So is a pass that began part-way through
+                // the file, whatever it ended with: it began where a box change asked
+                // the decode to begin, which leaves the file's head undecoded, so it is
+                // always followed by the pass that begins at the first frame — and the
+                // frames a resumed decode ends up holding are the file's in play order,
+                // the tail it began at and then the head, which is the order the player
+                // and the release window already work in. A pass that began at the
+                // first frame and gave nothing back is the one that leaves every frame
+                // in the player's hands: the file is its own memory from there, and no
+                // frame of it is ever decoded again.
+                // A pass that began past the frames the startup answer already holds is the one
+                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
+                // skipping them is not beginning part-way through the file.
+                let began_part_way = skip > startup_frames;
+                let replay = match shared_clone.lock() {
+                    Ok(mut streamed) => {
+                        if streamed.released || began_part_way {
+                            true
+                        } else {
+                            streamed.decoded = true;
+                            decoded_whole = true;
+                            false
+                        }
+                    }
+                    // A lock that cannot be taken is nothing left to decode for.
+                    Err(_) => false,
+                };
+
+                // **A pass that failed is not one to run again.** A released run asks for the file
+                // to be decoded again and again, and a file whose frames stop decoding would spin on
+                // the spot — a whole file re-read per pass, for frames that never arrive.
+                if cancelled || failed || !replay {
                     break;
                 }
+                // Whatever the pass that ended was, the one that follows begins the file
+                // at its first frame.
+                skip = 0;
             }
 
-            if head_pass {
-                head_done = true;
+            // **A run is the file entire only when a pass decoded it whole and nothing was given
+            // back.** A cancelled pass, a failed one and one that ended after a release all leave the
+            // player short of the file, and reading any of them as "all frames loaded" is the lie
+            // that made a run of the file's tail wrap round to its own first frame for ever.
+            if decoded_whole {
+                loaded_flag_clone.store(true, Ordering::Release);
             }
-
-            // Whether the file has to be decoded again is settled under the same
-            // lock the player takes before it gives frames back, so that a release
-            // and the end of a pass cannot pass each other: whichever happens
-            // first, the other sees it. A pass that ends after frames were given
-            // back is one to run again. So is a pass that began part-way through
-            // the file, whatever it ended with: it began where a box change asked
-            // the decode to begin, which leaves the file's head undecoded, so it is
-            // always followed by the pass that begins at the first frame — and the
-            // frames a resumed decode ends up holding are the file's in play order,
-            // the tail it began at and then the head, which is the order the player
-            // and the release window already work in. A pass that began at the
-            // first frame and gave nothing back is the one that leaves every frame
-            // in the player's hands: the file is its own memory from there, and no
-            // frame of it is ever decoded again.
-            // A pass that began past the frames the startup answer already holds is the one
-            // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-            // skipping them is not beginning part-way through the file.
-            let began_part_way = skip > startup_frames;
-            let replay = match shared_clone.lock() {
-                Ok(mut streamed) => {
-                    if streamed.released || began_part_way {
-                        true
-                    } else {
-                        streamed.decoded = true;
-                        false
-                    }
-                }
-                // A lock that cannot be taken is nothing left to decode for.
-                Err(_) => false,
-            };
-
-            if cancelled || !replay {
-                break;
-            }
-            // Whatever the pass that ended was, the one that follows begins the file
-            // at its first frame.
-            skip = 0;
-        }
-
-        loaded_flag_clone.store(true, Ordering::Release);
+        }));
     });
 
     Some(MediaData {
@@ -427,6 +494,7 @@ pub(super) fn load_animated_apng(
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        finished: false,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -440,100 +508,128 @@ pub(super) fn load_animated_apng(
     let path_clone = path.clone();
     let cancel_clone = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let mut skip = skip_frames;
-        // Whether the file's head — the frames before the place a box change asked the decode to
-        // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
-        // that place begins: the frames after the place are the ones the decode already answered
-        // with, and decoding them again would hold the file's tail twice (see the pass rule below).
-        let mut head_done = resume_at == 0;
+        // The queue is marked finished however this thread leaves, a panic inside the decoder
+        // included (see `FrameStreamFinished`).
+        let _finished = FrameStreamFinished {
+            shared: Arc::clone(&shared_clone),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut skip = skip_frames;
+            // Whether the file's head — the frames before the place a box change asked the decode to
+            // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
+            // that place begins: the frames after the place are the ones the decode already answered
+            // with, and decoding them again would hold the file's tail twice (see the pass rule below).
+            let mut head_done = resume_at == 0;
+            // Whether a pass has decoded the whole of the file with nothing given back, which is the
+            // only thing that makes the run in the player's hands the file entire (see the pass rule
+            // below).
+            let mut decoded_whole = false;
 
-        loop {
-            let head_pass = skip == 0 && !head_done;
-            let stop_at = head_pass.then_some(resume_at);
-            let frames = match apng_frames(&path_clone) {
-                Some(frames) => frames,
-                None => break,
-            };
-
-            let mut cancelled = false;
-            // The index a frame has from the file's first frame is the one the pass began skipping
-            // at and the count of frames read since.
-            for (index, frame) in frames.skip(skip).enumerate() {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(_) => break,
+            loop {
+                let head_pass = skip == 0 && !head_done;
+                let stop_at = head_pass.then_some(resume_at);
+                let frames = match apng_frames(&path_clone) {
+                    Some(frames) => frames,
+                    None => break,
                 };
 
-                if cancel_clone.load(Ordering::Acquire)
-                    || !await_frame_queue_room(&shared_clone, &cancel_clone)
-                {
-                    cancelled = true;
-                    break;
-                }
+                let mut cancelled = false;
+                let mut failed = false;
+                // The index a frame has from the file's first frame is the one the pass began skipping
+                // at and the count of frames read since.
+                for (index, frame) in frames.skip(skip).enumerate() {
+                    let frame = match frame {
+                        Ok(frame) => frame,
+                        // A frame the decoder cannot read is a pass with nothing after it: the frames
+                        // it did answer are the queue's, and no second pass is run for it (see
+                        // `failed`).
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    };
 
-                let delay_ms = apng_frame_delay_ms(&frame);
-                let mut img = decode_apng_frame_to_image(
-                    frame.buffer(),
-                    target_width,
-                    target_height,
-                    delay_ms,
-                );
-                img.file_index = skip.saturating_add(index);
-                if let Ok(mut streamed) = shared_clone.lock() {
-                    streamed.queue.push_back(img);
-                }
-                // The head pass ends where the resumed one began, the frames between being the ones
-                // it already answered with (see `head_done`).
-                let passed = skip.saturating_add(index).saturating_add(1);
-                if stop_at.is_some_and(|stop| passed >= stop) {
-                    break;
-                }
-            }
+                    if cancel_clone.load(Ordering::Acquire)
+                        || !await_frame_queue_room(&shared_clone, &cancel_clone)
+                    {
+                        cancelled = true;
+                        break;
+                    }
 
-            if head_pass {
-                head_done = true;
-            }
-
-            // Whether the file has to be decoded again is settled under the same
-            // lock the player takes before it gives frames back, so that a release
-            // and the end of a pass cannot pass each other: whichever happens
-            // first, the other sees it. A pass that ends after frames were given
-            // back is one to run again. So is a pass that began part-way through
-            // the file, whatever it ended with: it began where a box change asked
-            // the decode to begin, which leaves the file's head undecoded, so it is
-            // always followed by the pass that begins at the first frame — and the
-            // frames a resumed decode ends up holding are the file's in play order,
-            // the tail it began at and then the head, which is the order the player
-            // and the release window already work in. A pass that began at the
-            // first frame and gave nothing back is the one that leaves every frame
-            // in the player's hands: the file is its own memory from there, and no
-            // frame of it is ever decoded again.
-            // A pass that began past the frames the startup answer already holds is the one
-            // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-            // skipping them is not beginning part-way through the file.
-            let began_part_way = skip > startup_frames;
-            let replay = match shared_clone.lock() {
-                Ok(mut streamed) => {
-                    if streamed.released || began_part_way {
-                        true
-                    } else {
-                        streamed.decoded = true;
-                        false
+                    let delay_ms = apng_frame_delay_ms(&frame);
+                    let mut img = decode_apng_frame_to_image(
+                        frame.buffer(),
+                        target_width,
+                        target_height,
+                        delay_ms,
+                    );
+                    img.file_index = skip.saturating_add(index);
+                    if let Ok(mut streamed) = shared_clone.lock() {
+                        streamed.queue.push_back(img);
+                    }
+                    // The head pass ends where the resumed one began, the frames between being the ones
+                    // it already answered with (see `head_done`).
+                    let passed = skip.saturating_add(index).saturating_add(1);
+                    if stop_at.is_some_and(|stop| passed >= stop) {
+                        break;
                     }
                 }
-                // A lock that cannot be taken is nothing left to decode for.
-                Err(_) => false,
-            };
 
-            if cancelled || !replay {
-                break;
+                if head_pass {
+                    head_done = true;
+                }
+
+                // Whether the file has to be decoded again is settled under the same
+                // lock the player takes before it gives frames back, so that a release
+                // and the end of a pass cannot pass each other: whichever happens
+                // first, the other sees it. A pass that ends after frames were given
+                // back is one to run again. So is a pass that began part-way through
+                // the file, whatever it ended with: it began where a box change asked
+                // the decode to begin, which leaves the file's head undecoded, so it is
+                // always followed by the pass that begins at the first frame — and the
+                // frames a resumed decode ends up holding are the file's in play order,
+                // the tail it began at and then the head, which is the order the player
+                // and the release window already work in. A pass that began at the
+                // first frame and gave nothing back is the one that leaves every frame
+                // in the player's hands: the file is its own memory from there, and no
+                // frame of it is ever decoded again.
+                // A pass that began past the frames the startup answer already holds is the one
+                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
+                // skipping them is not beginning part-way through the file.
+                let began_part_way = skip > startup_frames;
+                let replay = match shared_clone.lock() {
+                    Ok(mut streamed) => {
+                        if streamed.released || began_part_way {
+                            true
+                        } else {
+                            streamed.decoded = true;
+                            decoded_whole = true;
+                            false
+                        }
+                    }
+                    // A lock that cannot be taken is nothing left to decode for.
+                    Err(_) => false,
+                };
+
+                // **A pass that failed is not one to run again.** A released run asks for the file
+                // to be decoded again and again, and a file whose frames stop decoding would spin on
+                // the spot — a whole file re-read per pass, for frames that never arrive.
+                if cancelled || failed || !replay {
+                    break;
+                }
+                // Whatever the pass that ended was, the one that follows begins the file
+                // at its first frame.
+                skip = 0;
             }
-            // Whatever the pass that ended was, the one that follows begins the file
-            // at its first frame.
-            skip = 0;
-        }
 
-        loaded_flag_clone.store(true, Ordering::Release);
+            // **A run is the file entire only when a pass decoded it whole and nothing was given
+            // back.** A cancelled pass, a failed one and one that ended after a release all leave the
+            // player short of the file, and reading any of them as "all frames loaded" is the lie
+            // that made a run of the file's tail wrap round to its own first frame for ever.
+            if decoded_whole {
+                loaded_flag_clone.store(true, Ordering::Release);
+            }
+        }));
     });
 
     Some(MediaData {
@@ -727,6 +823,7 @@ pub(super) fn load_animated_webp(
         queue: VecDeque::new(),
         released: false,
         decoded: false,
+        finished: false,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -740,108 +837,142 @@ pub(super) fn load_animated_webp(
     let buffer_clone = Arc::clone(&buffer);
     let cancel_clone = Arc::clone(&cancel);
     std::thread::spawn(move || {
-        let mut skip = skip_frames;
-        // Whether the file's head — the frames before the place a box change asked the decode to
-        // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
-        // that place begins: the frames after the place are the ones the decode already answered
-        // with, and decoding them again would hold the file's tail twice (see the pass rule below).
-        let mut head_done = resume_at == 0;
+        // The queue is marked finished however this thread leaves, a panic inside the decoder
+        // included (see `FrameStreamFinished`).
+        let _finished = FrameStreamFinished {
+            shared: Arc::clone(&shared_clone),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut skip = skip_frames;
+            // Whether the file's head — the frames before the place a box change asked the decode to
+            // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
+            // that place begins: the frames after the place are the ones the decode already answered
+            // with, and decoding them again would hold the file's tail twice (see the pass rule below).
+            let mut head_done = resume_at == 0;
+            // Whether a pass has decoded the whole of the file with nothing given back, which is the
+            // only thing that makes the run in the player's hands the file entire (see the pass rule
+            // below).
+            let mut decoded_whole = false;
 
-        loop {
-            let head_pass = skip == 0 && !head_done;
-            let stop_at = head_pass.then_some(resume_at);
-            let options = webp_animation::DecoderOptions {
-                use_threads: true,
-                color_mode: webp_animation::ColorMode::Bgra,
-            };
-            let decoder =
-                match webp_animation::Decoder::new_with_options(buffer_clone.as_slice(), options) {
+            loop {
+                let head_pass = skip == 0 && !head_done;
+                let stop_at = head_pass.then_some(resume_at);
+                let options = webp_animation::DecoderOptions {
+                    use_threads: true,
+                    color_mode: webp_animation::ColorMode::Bgra,
+                };
+                let decoder = match webp_animation::Decoder::new_with_options(
+                    buffer_clone.as_slice(),
+                    options,
+                ) {
                     Ok(decoder) => decoder,
                     Err(_) => break,
                 };
 
-            let mut previous_timestamp = 0i32;
-            let mut cancelled = false;
+                let mut previous_timestamp = 0i32;
+                let mut cancelled = false;
+                let mut failed = false;
 
-            for (frame_idx, frame) in decoder.into_iter().enumerate() {
-                if cancel_clone.load(Ordering::Acquire)
-                    || !await_frame_queue_room(&shared_clone, &cancel_clone)
-                {
-                    cancelled = true;
-                    break;
-                }
+                for (frame_idx, frame) in decoder.into_iter().enumerate() {
+                    if cancel_clone.load(Ordering::Acquire)
+                        || !await_frame_queue_room(&shared_clone, &cancel_clone)
+                    {
+                        cancelled = true;
+                        break;
+                    }
 
-                let timestamp = frame.timestamp();
-                let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
-                previous_timestamp = timestamp;
+                    let timestamp = frame.timestamp();
+                    let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
+                    previous_timestamp = timestamp;
 
-                if frame_idx < skip {
-                    continue;
-                }
+                    if frame_idx < skip {
+                        continue;
+                    }
 
-                if let Some(mut img) = decode_webp_animation_frame_to_image(
-                    frame.data(),
-                    orig_width,
-                    orig_height,
-                    target_width,
-                    target_height,
-                    delay_ms,
-                ) {
-                    img.file_index = frame_idx;
-                    if let Ok(mut streamed) = shared_clone.lock() {
-                        streamed.queue.push_back(img);
+                    match decode_webp_animation_frame_to_image(
+                        frame.data(),
+                        orig_width,
+                        orig_height,
+                        target_width,
+                        target_height,
+                        delay_ms,
+                    ) {
+                        Some(mut img) => {
+                            img.file_index = frame_idx;
+                            if let Ok(mut streamed) = shared_clone.lock() {
+                                streamed.queue.push_back(img);
+                            }
+                        }
+                        // A frame the decoder cannot hand over is a pass with nothing after it: the
+                        // frames it did answer are the queue's, and no second pass is run for it (see
+                        // `failed`).
+                        None => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    // The head pass ends where the resumed one began, the frames between being the ones
+                    // it already answered with (see `head_done`).
+                    if stop_at.is_some_and(|stop| frame_idx + 1 >= stop) {
+                        break;
                     }
                 }
-                // The head pass ends where the resumed one began, the frames between being the ones
-                // it already answered with (see `head_done`).
-                if stop_at.is_some_and(|stop| frame_idx + 1 >= stop) {
+
+                if head_pass {
+                    head_done = true;
+                }
+
+                // Whether the file has to be decoded again is settled under the same
+                // lock the player takes before it gives frames back, so that a release
+                // and the end of a pass cannot pass each other: whichever happens
+                // first, the other sees it. A pass that ends after frames were given
+                // back is one to run again. So is a pass that began part-way through
+                // the file, whatever it ended with: it began where a box change asked
+                // the decode to begin, which leaves the file's head undecoded, so it is
+                // always followed by the pass that begins at the first frame — and the
+                // frames a resumed decode ends up holding are the file's in play order,
+                // the tail it began at and then the head, which is the order the player
+                // and the release window already work in. A pass that began at the
+                // first frame and gave nothing back is the one that leaves every frame
+                // in the player's hands: the file is its own memory from there, and no
+                // frame of it is ever decoded again.
+                // A pass that began past the frames the startup answer already holds is the one
+                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
+                // skipping them is not beginning part-way through the file.
+                let began_part_way = skip > startup_frames;
+                let replay = match shared_clone.lock() {
+                    Ok(mut streamed) => {
+                        if streamed.released || began_part_way {
+                            true
+                        } else {
+                            streamed.decoded = true;
+                            decoded_whole = true;
+                            false
+                        }
+                    }
+                    // A lock that cannot be taken is nothing left to decode for.
+                    Err(_) => false,
+                };
+
+                // **A pass that failed is not one to run again.** A released run asks for the file
+                // to be decoded again and again, and a file whose frames stop decoding would spin on
+                // the spot — a whole file re-read per pass, for frames that never arrive.
+                if cancelled || failed || !replay {
                     break;
                 }
+                // Whatever the pass that ended was, the one that follows begins the file
+                // at its first frame.
+                skip = 0;
             }
 
-            if head_pass {
-                head_done = true;
+            // **A run is the file entire only when a pass decoded it whole and nothing was given
+            // back.** A cancelled pass, a failed one and one that ended after a release all leave the
+            // player short of the file, and reading any of them as "all frames loaded" is the lie
+            // that made a run of the file's tail wrap round to its own first frame for ever.
+            if decoded_whole {
+                loaded_flag_clone.store(true, Ordering::Release);
             }
-
-            // Whether the file has to be decoded again is settled under the same
-            // lock the player takes before it gives frames back, so that a release
-            // and the end of a pass cannot pass each other: whichever happens
-            // first, the other sees it. A pass that ends after frames were given
-            // back is one to run again. So is a pass that began part-way through
-            // the file, whatever it ended with: it began where a box change asked
-            // the decode to begin, which leaves the file's head undecoded, so it is
-            // always followed by the pass that begins at the first frame — and the
-            // frames a resumed decode ends up holding are the file's in play order,
-            // the tail it began at and then the head, which is the order the player
-            // and the release window already work in. A pass that began at the
-            // first frame and gave nothing back is the one that leaves every frame
-            // in the player's hands: the file is its own memory from there, and no
-            // frame of it is ever decoded again.
-            // A pass that began past the frames the startup answer already holds is the one
-            // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-            // skipping them is not beginning part-way through the file.
-            let began_part_way = skip > startup_frames;
-            let replay = match shared_clone.lock() {
-                Ok(mut streamed) => {
-                    if streamed.released || began_part_way {
-                        true
-                    } else {
-                        streamed.decoded = true;
-                        false
-                    }
-                }
-                // A lock that cannot be taken is nothing left to decode for.
-                Err(_) => false,
-            };
-
-            if cancelled || !replay {
-                break;
-            }
-            // Whatever the pass that ended was, the one that follows begins the file
-            // at its first frame.
-            skip = 0;
-        }
-        loaded_flag_clone.store(true, Ordering::Release);
+        }));
     });
 
     Some(MediaData {

@@ -130,10 +130,11 @@ pub(super) fn create_loading_media_of_kind(
     kind: Option<MediaType>,
 ) -> MediaData {
     match kind {
-        Some(kind) => MediaData {
-            media_type: kind,
-            ..create_loading_media(width, height)
-        },
+        Some(kind) => {
+            let mut media = create_loading_media(width, height);
+            media.media_type = kind;
+            media
+        }
         None => create_loading_media(width, height),
     }
 }
