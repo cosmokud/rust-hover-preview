@@ -280,6 +280,7 @@ fn a_picture_held_by_its_button_stands_on_its_frame_and_plays_on_from_it() {
                 .collect(),
             shared_frames: None,
             all_frames_loaded: Some(Arc::new(AtomicBool::new(true))),
+            known_total_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             media_type: MediaType::AnimatedGif,
@@ -441,6 +442,7 @@ fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_it
         // The thread has left without decoding the file whole: the flag the decoder writes as it
         // goes says the file is not all in hand (see `load_animated_gif`).
         finished: true,
+        total_frames: None,
     })));
     media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
     media.stream_cancel = Some(Arc::new(AtomicBool::new(false)));
@@ -474,6 +476,10 @@ fn a_run_whose_stream_was_cancelled_holds_its_last_frame_and_never_returns_to_it
 /// and the module's constant for a hover, which is never dragged (see `MediaData::retained_room`).
 #[test]
 fn a_pinned_pictures_retained_room_is_its_own_budget_and_a_hover_keeps_the_constant() {
+    // The room is this test's while it stands a pin, as it is every other test's that does (see
+    // `the_room_to_itself`): the pin a neighbour's test would read here is the budget of a room this
+    // one has just changed.
+    let _room = the_room_to_itself();
     let a_picture = |kind: MediaType| {
         static_image_media(Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)), kind)
     };
@@ -545,6 +551,7 @@ fn a_release_after_a_resize_seeks_to_the_frame_the_hand_left() {
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
@@ -598,6 +605,7 @@ fn a_hand_on_the_track_is_shown_the_place_it_names_while_the_stream_is_still_fil
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
@@ -677,6 +685,7 @@ fn a_decode_that_ended_short_stops_streaming_without_the_file_being_whole() {
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     assert!(
         media.is_streaming(),
@@ -775,6 +784,7 @@ fn a_relayout_replaces_a_run_that_stopped_short_however_small_its_answer_is() {
         released: false,
         decoded: false,
         finished: true,
+        total_frames: None,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(held);
@@ -854,6 +864,7 @@ fn two_frames_as_large_as_the_whole_room_still_advance_one_frame_at_a_time() {
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     media.last_frame_time = Instant::now() - Duration::from_millis(60);
 
@@ -1117,6 +1128,7 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         released: true,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(hover);
@@ -1131,6 +1143,7 @@ fn a_released_hover_taken_up_into_a_pin_plays_the_whole_of_its_file_and_never_lo
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     let mut media = keep_animation_place(resumed);
 
@@ -1313,6 +1326,514 @@ fn a_pass_that_fails_part_way_through_a_file_never_marks_the_file_whole() {
     );
 
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A run that already holds every place of a file plays round before the pass that sharpens the
+/// file's head has ended**, which is what a take-up of a hover that decoded the file whole leaves:
+/// the frames are the file entire and the pass still running is only redrawing places already in
+/// hand. Reading the file as short until that pass ended froze the picture on the file's last frame,
+/// with the seekbar a frame shy of its end, until the sharpening finished (see
+/// `has_all_file_frames`).
+#[test]
+fn a_run_of_the_whole_file_wraps_while_its_head_is_still_being_sharpened() {
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    let mut media = static_image_media(frame(0), MediaType::AnimatedGif);
+    media.frames = (0..12).map(frame).collect();
+    media.current_frame = 11;
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    // The resume the take-up asked for reached the end of the file, so its length is known — and the
+    // pass that answers the file's head is the one still to run.
+    media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: Some(12),
+    })));
+    media.last_frame_time = Instant::now() - Duration::from_millis(150);
+
+    assert!(
+        !media.is_fully_loaded(),
+        "the pass sharpening the run is still running"
+    );
+    assert!(
+        media.has_all_file_frames(),
+        "and the run is the whole of the file all the same"
+    );
+    assert!(
+        media.advance_frame(),
+        "so the picture plays on rather than holding the file's last frame"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(0),
+        "starting again at the frame the file begins with"
+    );
+}
+
+/// **A warm hover taken up into a pin carries the length of its file with it.** The hover's run is the
+/// file entire, so its length is the run's own, and the answer the take-up brings has not read the
+/// file to its end yet: without the length the merged run holds every place of the file and still
+/// reads as short of it, which is the picture stopped on its last frame until the resume ends (see
+/// `keep_animation_place` and `known_frame_count`).
+#[test]
+fn a_warm_hover_taken_up_into_a_pin_carries_the_length_of_its_file() {
+    // The media is one slot for the whole process, so this test takes the room to itself (see
+    // `the_room_to_itself`).
+    let _room = the_room_to_itself();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    // The hover: the file decoded whole at its own box, so its run is the file and its length is the
+    // run's own.
+    let mut hover = static_image_media(frame(0), MediaType::AnimatedGif);
+    hover.frames = (0..12).map(frame).collect();
+    hover.current_frame = 3;
+    hover.all_frames_loaded = Some(Arc::new(AtomicBool::new(true)));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(hover);
+    }
+
+    // The answer the take-up brings: a decode begun at the place the pin was at, with nothing of the
+    // file read to its end yet.
+    let mut resumed = static_image_media(frame(3), MediaType::AnimatedGif);
+    resumed.frames = (3..3 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
+    resumed.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    resumed.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
+    let mut media = keep_animation_place(resumed);
+
+    assert_eq!(
+        places_of_the_run(&media),
+        (0..12).collect::<Vec<_>>(),
+        "the run is the hover's, the answer taking the places it names"
+    );
+    assert_eq!(
+        media.known_total_frames,
+        Some(12),
+        "and how long the file is carries with it"
+    );
+    assert_eq!(
+        media.known_frame_count(),
+        Some(12),
+        "which is the file's length the run is read against"
+    );
+
+    media.current_frame = media.frames.len() - 1;
+    media.last_frame_time = Instant::now() - Duration::from_millis(150);
+    assert!(
+        media.advance_frame(),
+        "a run of the whole file plays round rather than stopping on its last frame"
+    );
+    assert_eq!(media.current_frame_of_file(), Some(0));
+
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = previous;
+    }
+}
+
+/// **A run of a file nothing has read to its end holds the last frame it has.** A stream still filling
+/// is not a place to wrap from: the frames in hand are the file's beginning and the rest of it is
+/// still arriving, so wrapping is the picture starting the file over at every tick (see
+/// `advance_frame` and `known_frame_count`).
+#[test]
+fn an_incomplete_stream_holds_its_last_frame_until_the_rest_of_the_file_arrives() {
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    let mut media = static_image_media(frame(0), MediaType::AnimatedGif);
+    media.frames = (0..=5).map(frame).collect();
+    media.current_frame = 5;
+    media.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    media.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
+    media.last_frame_time = Instant::now() - Duration::from_millis(500);
+
+    assert_eq!(
+        media.known_frame_count(),
+        None,
+        "nothing has told the run how long the file is"
+    );
+    assert!(
+        !media.has_all_file_frames(),
+        "so the run is not the file, however many frames it holds"
+    );
+    assert!(
+        !media.advance_frame(),
+        "and the picture holds the last frame it has"
+    );
+    assert_eq!(media.current_frame_of_file(), Some(5));
+
+    // And it holds it for as long as the rest of the file is still to come.
+    media.last_frame_time = Instant::now() - Duration::from_millis(500);
+    assert!(!media.advance_frame());
+    assert_eq!(media.current_frame_of_file(), Some(5));
+}
+
+/// **A run missing the file's head holds its last frame until that head arrives, and then plays the
+/// whole of the file round** — even though the pass that sharpens the places between is still to run.
+/// A released hover hands a pin the file's tail; the resumed decode says how long the file is; and the
+/// places before the tail are what make the run the file, not the sharpening of the places it already
+/// holds (see `keep_animation_place`, `has_all_file_frames`).
+#[test]
+fn a_taken_up_run_missing_its_head_holds_and_then_plays_the_whole_file_round() {
+    // The media is one slot for the whole process, so this test takes the room to itself (see
+    // `the_room_to_itself`).
+    let _room = the_room_to_itself();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    // The hover: the file from its 11th place onward, the places before it given back under the room
+    // a hover holds its animations to.
+    let mut hover = static_image_media(frame(10), MediaType::AnimatedGif);
+    hover.frames = (10..20).map(frame).collect();
+    hover.current_frame = 2;
+    hover.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    hover.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: true,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(hover);
+    }
+
+    // The answer the take-up brings: a decode begun at the place the pin was at.
+    let mut resumed = static_image_media(frame(12), MediaType::AnimatedGif);
+    resumed.frames = (12..12 + ANIMATION_STARTUP_FRAMES).map(frame).collect();
+    resumed.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    resumed.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
+    let mut media = keep_animation_place(resumed);
+    assert_eq!(
+        places_of_the_run(&media),
+        (10..20).collect::<Vec<_>>(),
+        "the run the pin inherits is the hover's own places"
+    );
+
+    // The resume reads the file to its end, so the file's length is known — and its head has not been
+    // decoded yet, so the run is short of the file by exactly the places before it.
+    let shared = media.shared_frames.clone().expect("a stream");
+    if let Ok(mut streamed) = shared.lock() {
+        streamed.total_frames = Some(20);
+    }
+    // Nothing is in the queue to take — the resumed pass had answered every frame it pushes before it
+    // reached the end — and the length is the media's own all the same.
+    media.sync_shared_frames();
+    assert_eq!(
+        media.known_total_frames,
+        Some(20),
+        "the length the pass reached is taken by the media, queue or no queue"
+    );
+    assert_eq!(media.known_frame_count(), Some(20));
+
+    media.current_frame = media.frames.len() - 1;
+    media.last_frame_time = Instant::now() - Duration::from_millis(500);
+    assert!(
+        !media.advance_frame(),
+        "a run missing the file's head holds its last frame rather than wrapping"
+    );
+    assert_eq!(media.current_frame_of_file(), Some(19));
+
+    // The head arrives, in the file's own order, and the run is the file entire the moment it does —
+    // the pass that sharpens the places between is still to run.
+    the_stream_answers(&mut media, 0..=9);
+    assert_eq!(
+        places_of_the_run(&media),
+        (0..20).collect::<Vec<_>>(),
+        "the head lands in front of the tail, so the run is the file in its own order"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(19),
+        "and the playhead stays on the place it was on"
+    );
+
+    // The clock owes one frame and not a stretch of them, which is what the walk catches up through
+    // (see `advance_frame`).
+    media.last_frame_time = Instant::now() - Duration::from_millis(150);
+    assert!(
+        media.advance_frame(),
+        "the picture plays round as soon as the file is whole in hand"
+    );
+    assert_eq!(
+        media.current_frame_of_file(),
+        Some(0),
+        "from the frame the file begins with"
+    );
+
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = previous;
+    }
+}
+
+/// **A pass that reads a file to its end says how long the file is, and a pass that was stopped short
+/// says nothing.** The count is the file's only once every frame of it has been read: a run told the
+/// length of a fragment holds it as the whole file and wraps there (see
+/// `StreamedFrames::total_frames`).
+#[test]
+fn a_pass_that_reads_a_file_to_its_end_says_how_long_the_file_is() {
+    let folder = std::env::temp_dir().join("pin-frames-play-total-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("resumed.gif");
+    a_gif_of_places(&path, 8);
+
+    // A decode begun at the file's fifth place: two startup frames in hand, and the two frames after
+    // them are the whole of the resumed pass, which runs to the end of the file.
+    let mut media = load_animated_gif(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        4,
+    )
+    .expect("a decode begun part-way through a file is a stream");
+    let shared = media.shared_frames.clone().expect("a stream");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let total = loop {
+        let total = shared
+            .lock()
+            .ok()
+            .and_then(|streamed| streamed.total_frames);
+        if total.is_some() || Instant::now() >= deadline {
+            break total;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    media.cancel_background_work();
+    assert_eq!(
+        total,
+        Some(8),
+        "the file's own length, read off the pass that reached its end"
+    );
+
+    // And a pass that is stopped short of its file never says the file is that long: a file longer
+    // than the decoder's queue parks on the frames it has answered, and the count it reached is the
+    // count of a fragment.
+    let path = folder.join("a-file-longer-than-the-queue.gif");
+    a_gif_of_places(&path, 20);
+    let mut media = load_animated_gif(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        0,
+    )
+    .expect("a file of twenty frames is an animation");
+    let shared = media.shared_frames.clone().expect("a stream");
+    media.cancel_background_work();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.stream_has_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        media.stream_has_finished(),
+        "the decoder leaves when it is told to stop"
+    );
+    assert!(
+        !media.is_fully_loaded(),
+        "and a stopped pass is not the file in hand whole"
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .ok()
+            .and_then(|streamed| streamed.total_frames),
+        None,
+        "so it says nothing about how long the file is"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A relayout whose decode has stopped short of the place the pin has played to is put down rather
+/// than waited on for ever.** The answer holds the file's tail and nothing will deliver the places
+/// between, so holding the relayout is the picture frozen on the frame the box change found it on
+/// (see `take_pin_relayout`).
+#[test]
+fn a_relayout_that_stopped_short_of_the_place_the_pin_played_to_is_put_down() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let frame = |file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], 1, 1, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    let path = PathBuf::from("a-run-that-stopped-before-the-playhead.gif");
+    let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
+    pin.path = path.clone();
+    stand_pin(Some(pin));
+
+    // The picture the pin is showing: the file from its 31st place, playing, with its playhead well
+    // past the places the box change's answer has decoded.
+    let mut held = static_image_media(frame(30), MediaType::AnimatedGif);
+    held.frames = (30..60).map(frame).collect();
+    held.current_frame = 4;
+    held.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    held.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(held);
+    }
+
+    // The answer: a decode begun at the 30th place whose pass stopped part-way, so the frame the pin
+    // has played to is one it will never hold.
+    let (answer, answers) = channel();
+    let mut decoded = static_image_media(frame(30), MediaType::AnimatedGif);
+    decoded.frames = (30..33).map(frame).collect();
+    decoded.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    decoded.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        // The thread has left without the file: the frames it answered are all there will be.
+        finished: true,
+        total_frames: None,
+    })));
+    answer.send(Some(decoded)).ok();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut relayout = Some(PinRelayout {
+        path: path.clone(),
+        cancel: Some(Arc::clone(&cancel)),
+        answer: answers,
+        decoded: None,
+    });
+
+    assert!(
+        !take_pin_relayout(&mut relayout),
+        "no frame is installed over the picture the pin is playing"
+    );
+    assert!(
+        relayout.is_none(),
+        "and the relayout is put down rather than held for a place that will never arrive"
+    );
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "with the decode nothing is waiting for any more stopped"
+    );
+    assert_eq!(
+        CURRENT_MEDIA
+            .lock()
+            .ok()
+            .and_then(|media| media.as_ref().map(|media| media.frames.len())),
+        Some(30),
+        "the run the pin was playing is what goes on being drawn"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+    stand_pin(previous_pin);
+}
+
+/// **A decode that finished the whole of a file is installed even where the place the pin has played
+/// to is one the file does not have**, which is a file replaced under the pin by a shorter one. Waiting
+/// for a place nothing will ever hold is the answer held for ever, on a picture left showing the file
+/// that is gone (see `take_pin_relayout`).
+#[test]
+fn a_whole_file_decode_is_installed_even_where_the_pin_played_past_the_end_of_the_file() {
+    // The media is one slot for the whole process, so this test takes the room to itself (see
+    // `the_room_to_itself`).
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let previous = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let frame = |side: u32, file_index: usize| {
+        let mut frame = ImageFrame::new(vec![0u8; 4], side, side, 100);
+        frame.file_index = file_index;
+        Arc::new(frame)
+    };
+
+    let path = PathBuf::from("a-shorter-file-under-the-pin.gif");
+    let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::always());
+    pin.path = path.clone();
+    stand_pin(Some(pin));
+
+    // The picture the pin is showing: the file it stood on before it was replaced, its playhead past
+    // every place the file under it now has.
+    let mut held = static_image_media(frame(4, 40), MediaType::AnimatedGif);
+    held.frames = (40..48).map(|index| frame(4, index)).collect();
+    held.current_frame = 0;
+    held.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(held);
+    }
+
+    // The answer: the whole of the shorter file, drawn at the box the pin has.
+    let (answer, answers) = channel();
+    let mut decoded = static_image_media(frame(8, 0), MediaType::AnimatedGif);
+    decoded.frames = (0..8).map(|index| frame(8, index)).collect();
+    answer.send(Some(decoded)).ok();
+    let mut relayout = Some(PinRelayout {
+        path: path.clone(),
+        cancel: Some(Arc::new(AtomicBool::new(false))),
+        answer: answers,
+        decoded: None,
+    });
+
+    assert!(
+        take_pin_relayout(&mut relayout),
+        "a decode of the whole file is the answer whatever place the picture has played to"
+    );
+    assert!(
+        relayout.is_none(),
+        "and it is installed rather than held for a place the file does not have"
+    );
+    assert_eq!(
+        CURRENT_MEDIA
+            .lock()
+            .ok()
+            .and_then(|media| media.as_ref().and_then(|media| media.nearest_frame_to(0)))
+            .map(|(place, _)| place),
+        Some(0),
+        "the run the answer decoded is the one on the window"
+    );
+
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous;
+    }
+    stand_pin(previous_pin);
 }
 
 /// A GIF of `frames` four-by-four frames written by the `gif` crate's own encoder: a real file of real

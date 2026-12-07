@@ -155,6 +155,7 @@ pub(super) fn load_animated_gif(
             frames: initial_frames,
             shared_frames: None,
             all_frames_loaded: None,
+            known_total_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             media_type: MediaType::AnimatedGif,
@@ -174,6 +175,7 @@ pub(super) fn load_animated_gif(
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -320,6 +322,16 @@ pub(super) fn load_animated_gif(
                 } else {
                     match shared_clone.lock() {
                         Ok(mut streamed) => {
+                            // **A pass that read the file to its end says how long the file is**,
+                            // whatever it does with the frames it answered: a run a take-up inherited
+                            // from its hover holds every place of the file the moment this pass ends,
+                            // and only the count says so before the pass that sharpens the file's head
+                            // has run (see `MediaData::has_all_file_frames`). A pass that stopped at a
+                            // place was not reading to the end, and one that was cancelled or failed
+                            // has read a fragment of no meaning to the file's length.
+                            if stop_at.is_none() {
+                                streamed.total_frames = Some(frame_idx);
+                            }
                             if streamed.released || began_part_way {
                                 true
                             } else {
@@ -355,6 +367,7 @@ pub(super) fn load_animated_gif(
         frames: initial_frames,
         shared_frames: Some(shared),
         all_frames_loaded: Some(loaded_flag),
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::AnimatedGif,
@@ -517,6 +530,7 @@ pub(super) fn load_animated_apng(
             frames,
             shared_frames: None,
             all_frames_loaded: None,
+            known_total_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             media_type: MediaType::AnimatedApng,
@@ -536,6 +550,7 @@ pub(super) fn load_animated_apng(
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -584,6 +599,11 @@ pub(super) fn load_animated_apng(
 
                 let mut cancelled = false;
                 let mut failed = false;
+                // How many frames of the file the pass has read, which is the file's length once it
+                // has read them all: the frames it began skipping at are the count it starts from —
+                // a pass begun past the last frame is a file that long and no longer (see
+                // `StreamedFrames::total_frames`).
+                let mut passed_frames = skip;
                 // The index a frame has from the file's first frame is the one the pass began skipping
                 // at and the count of frames read since.
                 for (index, frame) in frames.skip(skip).enumerate() {
@@ -622,6 +642,7 @@ pub(super) fn load_animated_apng(
                     // the head again before it reached the tail: it carries straight on instead, so the
                     // file plays round once and in order.
                     let passed = skip.saturating_add(index).saturating_add(1);
+                    passed_frames = passed;
                     if stop_at.is_some_and(|stop| passed >= stop) {
                         if frames_were_given_back(&shared_clone) {
                             stop_at = None;
@@ -663,6 +684,16 @@ pub(super) fn load_animated_apng(
                 } else {
                     match shared_clone.lock() {
                         Ok(mut streamed) => {
+                            // **A pass that read the file to its end says how long the file is**,
+                            // whatever it does with the frames it answered: a run a take-up inherited
+                            // from its hover holds every place of the file the moment this pass ends,
+                            // and only the count says so before the pass that sharpens the file's head
+                            // has run (see `MediaData::has_all_file_frames`). A pass that stopped at a
+                            // place was not reading to the end, and one that was cancelled or failed
+                            // has read a fragment of no meaning to the file's length.
+                            if stop_at.is_none() {
+                                streamed.total_frames = Some(passed_frames);
+                            }
                             if streamed.released || began_part_way {
                                 true
                             } else {
@@ -698,6 +729,7 @@ pub(super) fn load_animated_apng(
         frames: initial_frames,
         shared_frames: Some(shared),
         all_frames_loaded: Some(loaded_flag),
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::AnimatedApng,
@@ -873,6 +905,7 @@ pub(super) fn load_animated_webp(
             frames,
             shared_frames: None,
             all_frames_loaded: None,
+            known_total_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             media_type: MediaType::AnimatedWebP,
@@ -892,6 +925,7 @@ pub(super) fn load_animated_webp(
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     }));
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
@@ -948,6 +982,9 @@ pub(super) fn load_animated_webp(
                 let mut previous_timestamp = 0i32;
                 let mut cancelled = false;
                 let mut failed = false;
+                // How many frames of the file the pass has read, which is the file's length once it
+                // has read them all (see `StreamedFrames::total_frames`).
+                let mut passed_frames = 0usize;
 
                 for (frame_idx, frame) in decoder.into_iter().enumerate() {
                     if cancel_clone.load(Ordering::Acquire)
@@ -956,6 +993,7 @@ pub(super) fn load_animated_webp(
                         cancelled = true;
                         break;
                     }
+                    passed_frames = frame_idx + 1;
 
                     let timestamp = frame.timestamp();
                     let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
@@ -1033,6 +1071,16 @@ pub(super) fn load_animated_webp(
                 } else {
                     match shared_clone.lock() {
                         Ok(mut streamed) => {
+                            // **A pass that read the file to its end says how long the file is**,
+                            // whatever it does with the frames it answered: a run a take-up inherited
+                            // from its hover holds every place of the file the moment this pass ends,
+                            // and only the count says so before the pass that sharpens the file's head
+                            // has run (see `MediaData::has_all_file_frames`). A pass that stopped at a
+                            // place was not reading to the end, and one that was cancelled or failed
+                            // has read a fragment of no meaning to the file's length.
+                            if stop_at.is_none() {
+                                streamed.total_frames = Some(passed_frames);
+                            }
                             if streamed.released || began_part_way {
                                 true
                             } else {
@@ -1068,6 +1116,7 @@ pub(super) fn load_animated_webp(
         frames: initial_frames,
         shared_frames: Some(shared),
         all_frames_loaded: Some(loaded_flag),
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::AnimatedWebP,
@@ -1130,6 +1179,7 @@ pub(super) fn load_animated_heif(
         frames,
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::AnimatedHeif,
@@ -1237,6 +1287,7 @@ pub(super) fn load_animated_jxl(
         frames,
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::AnimatedJxl,

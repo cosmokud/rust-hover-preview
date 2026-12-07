@@ -103,6 +103,7 @@ pub(super) fn create_loading_media(width: u32, height: u32) -> MediaData {
         frames: vec![Arc::new(frame)],
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::Loading,

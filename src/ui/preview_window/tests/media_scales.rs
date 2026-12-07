@@ -769,6 +769,7 @@ fn every_animated_kind_drains_its_queue() {
             frames: vec![],
             shared_frames: None,
             all_frames_loaded: Some(Arc::new(AtomicBool::new(false))),
+            known_total_frames: None,
             current_frame: 0,
             last_frame_time: Instant::now(),
             media_type,

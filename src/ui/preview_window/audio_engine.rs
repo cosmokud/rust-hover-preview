@@ -323,6 +323,7 @@ pub(super) fn load_audio_card(path: &Path, width: u32, height: u32, dpi: u32) ->
         frames: vec![Arc::new(ImageFrame::new(pixels, width, height, 0))],
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::Audio,

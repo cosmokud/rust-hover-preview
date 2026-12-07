@@ -490,6 +490,14 @@ pub(super) struct StreamedFrames {
     /// whole" is a picture that plays its tail and then holds it for ever (see
     /// `MediaData::frame_of_file_start`).
     pub(super) finished: bool,
+    /// How many frames the file has, once a pass has read it to its end — the length a player is
+    /// told before the pass that answers the file's head has run at all, so a run that already
+    /// holds every place of the file may play round while that pass is still sharpening it (see
+    /// `MediaData::known_frame_count` and `has_all_file_frames`).
+    ///
+    /// A pass that was cancelled or failed says nothing here: it stopped short of the file it was
+    /// reading, so the count it reached is the count of a fragment (see `decoded`).
+    pub(super) total_frames: Option<usize>,
 }
 
 /// What a text preview on screen keeps so that it can be worked with: where it is

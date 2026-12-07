@@ -299,6 +299,7 @@ pub(super) fn load_model_preview(
         frames: vec![Arc::new(ImageFrame::new(pixels, width, height, 0))],
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::Model,

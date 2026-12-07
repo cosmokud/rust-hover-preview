@@ -73,6 +73,10 @@ pub(super) struct MediaData {
     pub(super) shared_frames: Option<Arc<Mutex<StreamedFrames>>>,
     /// Signal from the background thread that all frames have been decoded
     pub(super) all_frames_loaded: Option<Arc<AtomicBool>>,
+    /// How many frames the file has, when a decode has read it to its end: what lets a run that
+    /// already holds every place of the file play round before the pass that answers its head has
+    /// finished (see `known_frame_count`).
+    pub(super) known_total_frames: Option<usize>,
     pub(super) current_frame: usize,
     pub(super) last_frame_time: Instant,
     pub(super) media_type: MediaType,
@@ -595,6 +599,54 @@ impl MediaData {
         self.shared_frames.is_some() && self.stream_has_finished() && !self.is_fully_loaded()
     }
 
+    /// Whether the run in hand is the file's places from its first one with no gap, which is what
+    /// its length has to be read against: a run that begins at the file's tail or holds a hole in
+    /// the middle is not the file however many frames it has (see `known_frame_count`).
+    pub(super) fn has_contiguous_frames_from_start(&self) -> bool {
+        !self.frames.is_empty()
+            && self
+                .frames
+                .iter()
+                .enumerate()
+                .all(|(index, frame)| frame.file_index == index)
+    }
+
+    /// How long the file is, when the app has been told: the run's own length once it is the file
+    /// entire, and otherwise what a decode that read the file to its end says it has (see
+    /// `StreamedFrames::total_frames`).
+    ///
+    /// **It is not `frames.len()` for a run that is not the whole file**: a decode begun at a place
+    /// answers the file's tail first, and the run is shorter than the file until the pass that
+    /// answers its head has run — which is exactly the stretch in which a picture that has played
+    /// to the last frame in hand needs to know whether there are more places of the file to come.
+    pub(super) fn known_frame_count(&self) -> Option<usize> {
+        if self.is_fully_loaded()
+            && !self.frames_were_released()
+            && self.has_contiguous_frames_from_start()
+        {
+            Some(self.frames.len())
+        } else {
+            self.known_total_frames.or_else(|| {
+                self.shared_frames.as_ref().and_then(|shared| {
+                    shared
+                        .lock()
+                        .ok()
+                        .and_then(|streamed| streamed.total_frames)
+                })
+            })
+        }
+    }
+
+    /// Whether every frame the file has is in hand, which is a run that may play round to its first
+    /// frame even though the pass that answers its head has not finished sharpening it (see
+    /// `advance_frame` and `StreamedFrames::total_frames`).
+    pub(super) fn has_all_file_frames(&self) -> bool {
+        !self.frames_were_released()
+            && self.known_frame_count().is_some_and(|total| {
+                self.frames.len() == total && self.has_contiguous_frames_from_start()
+            })
+    }
+
     /// Pull newly decoded frames from the shared buffer, then give back the
     /// frames that have already been played.
     ///
@@ -644,6 +696,15 @@ impl MediaData {
         if takes_the_whole_queue || starved {
             let result = shared.lock();
             if let Ok(mut streamed) = result {
+                // **How long the file is arrives with the pass that read it to its end**, and it is
+                // taken here rather than off the queue: a decode resumed at the file's tail answers
+                // no frame at all in the stretch this is learned in — a file two frames long, or a
+                // place two frames from its end — and a run told its length only when a frame comes
+                // with it is a run that has played to its last frame with the file still unseen
+                // (see `known_frame_count`).
+                if self.known_total_frames.is_none() {
+                    self.known_total_frames = streamed.total_frames;
+                }
                 if !streamed.queue.is_empty() {
                     // A streamed frame is made by the decoder thread and handed over once, so wrapping
                     // it here is the only allocation it ever needs.
@@ -820,13 +881,22 @@ impl MediaData {
                     self.current_frame = next;
                     self.last_frame_time += delay;
                     advanced = true;
-                } else if fully_loaded && !self.frames_were_released() {
-                    // Every frame is in memory, so the playhead wraps round to the start of the run —
-                    // and a run that gave nothing back is the file in its own order (see
+                } else if (fully_loaded || self.has_all_file_frames())
+                    && !self.frames_were_released()
+                {
+                    // Every frame the file has is in memory, so the playhead wraps round to the start of
+                    // the run — and a run that gave nothing back is the file in its own order (see
                     // `sync_shared_frames`), so its first frame is where the file's order starts: the
                     // frame the file begins with for a run that reaches zero, and the place the
                     // file's tail begins for one that does not. Either way the whole of the run plays
                     // round, rather than the head the decode ended on replaying on its own.
+                    //
+                    // **A run that is the file entire wraps before its decode says so.** The pass that
+                    // answers the file's head is the last one run, and the frames a take-up inherited
+                    // from its hover already make the run the whole of the file once the resumed pass
+                    // has reached its end: waiting for `all_frames_loaded` there is the picture frozen on
+                    // the file's last frame until a sharpening pass nobody is waiting for finishes (see
+                    // `has_all_file_frames`).
                     //
                     // A run whose head was never delivered has no such start, and it is held where
                     // it stands rather than wrapped: wrapping to its own first frame is the file's
@@ -1075,6 +1145,7 @@ pub(super) fn engine_svg_media() -> MediaData {
         frames: Vec::new(),
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: MediaType::EngineSvg,
@@ -1145,6 +1216,7 @@ pub(super) fn static_image_media(frame: Arc<ImageFrame>, kind: MediaType) -> Med
         frames: vec![frame],
         shared_frames: None,
         all_frames_loaded: None,
+        known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
         media_type: kind,

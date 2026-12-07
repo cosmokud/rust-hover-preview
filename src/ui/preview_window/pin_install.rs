@@ -2104,6 +2104,7 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
     // screen are still the ones drawn for the box, and the answer waits for its own stream.
     let caught_up = pending.decoded.as_ref().is_none_or(|decoded| {
         !decoded.media_type.is_animation()
+            || decoded.is_fully_loaded()
             || wanted.is_none_or(|wanted| {
                 decoded
                     .frames
@@ -2112,6 +2113,18 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
             })
     });
     if !caught_up {
+        // **A decode that has stopped short of the place the picture has played to will never reach
+        // it**, and waiting for it is the picture frozen on the frame the box change found it on — the
+        // answer holds the file's tail and nothing will deliver the places between. It is dropped, its
+        // thread stopped with it, and the run in hand is what the band goes on drawing until a decode
+        // the pin asks for itself lands (see `a_pinned_picture_needs_its_own_run`).
+        if pending
+            .decoded
+            .as_ref()
+            .is_some_and(|decoded| decoded.stream_has_finished() && !decoded.is_fully_loaded())
+        {
+            relayout.take();
+        }
         return false;
     }
 
@@ -2299,6 +2312,11 @@ pub(super) fn keep_animation_place(media: MediaData) -> MediaData {
     };
     let wanted = old.current_frame_of_file();
     let served = old.last_frame_time.elapsed();
+    // **How long the file is survives the box change too**, which is what keeps a run that already
+    // holds every place of the file from stopping on its last frame while the pass that sharpens the
+    // file's head is still running: the answer's own decode may not have read the file to its end yet
+    // (see `known_frame_count` and `has_all_file_frames`).
+    let known_total = old.known_frame_count();
 
     let mut media = media;
     // The pace a hand asked for travels with the place: a decode begun at a frame a hand chose is
@@ -2315,6 +2333,7 @@ pub(super) fn keep_animation_place(media: MediaData) -> MediaData {
     // the frames that arrive at this size take their places in it
     // (see `MediaData::sync_shared_frames`).
     merge_the_run(&mut media, &old.frames);
+    media.known_total_frames = media.known_total_frames.or(known_total);
     media.current_frame = wanted.map_or(0, |wanted| {
         media
             .frames

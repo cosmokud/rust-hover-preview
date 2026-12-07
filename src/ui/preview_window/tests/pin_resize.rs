@@ -1966,6 +1966,16 @@ fn a_box_change_that_lands_carries_the_place_a_playing_frame_had_got_to() {
     let (answer, answers) = channel();
     let mut behind = static_image_media(frame(800, 600, 3), MediaType::AnimatedGif);
     behind.frames = answered(800, 600, 3);
+    // A decode still reading the file: what it answered is not the file entire, and its own stream has
+    // not reached the place the pin has played to yet (see `load_animated_gif`).
+    behind.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+    behind.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+        queue: VecDeque::new(),
+        released: false,
+        decoded: false,
+        finished: false,
+        total_frames: None,
+    })));
     answer.send(Some(behind)).ok();
     let mut relayout = Some(PinRelayout {
         path: path.clone(),
@@ -2048,6 +2058,16 @@ fn a_box_change_waits_for_its_answer_to_reach_the_place_the_pin_has_played_to() 
         };
         let mut decoded = static_image_media(wider(from), MediaType::AnimatedGif);
         decoded.frames = (from..to).map(wider).collect();
+        // The decode has answered its startup frames and its stream is still walking the file, which is
+        // what a decode behind the picture's own place is (see `load_animated_gif`).
+        decoded.all_frames_loaded = Some(Arc::new(AtomicBool::new(false)));
+        decoded.shared_frames = Some(Arc::new(Mutex::new(StreamedFrames {
+            queue: VecDeque::new(),
+            released: false,
+            decoded: false,
+            finished: false,
+            total_frames: None,
+        })));
         answer.send(Some(decoded)).ok();
         answers
     };
@@ -2133,6 +2153,7 @@ fn a_released_playhead_is_carried_as_exactly_as_a_held_one() {
         released: true,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     assert!(
         playing.frames_were_released(),
@@ -2656,6 +2677,7 @@ fn a_frame_the_stream_answers_after_a_resize_takes_its_place_in_the_run() {
         released: false,
         decoded: false,
         finished: false,
+        total_frames: None,
     })));
     answer.send(Some(decoded)).ok();
 
