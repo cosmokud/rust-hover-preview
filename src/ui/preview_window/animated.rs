@@ -58,6 +58,26 @@ fn frames_were_given_back(shared: &Arc<Mutex<StreamedFrames>>) -> bool {
         .unwrap_or(false)
 }
 
+/// Puts one decoded frame in the stream's queue, and wakes the player where the queue was empty
+/// before it: a frame pushed into a queue nothing was waiting on is a player that would otherwise
+/// sleep out the whole of its own wait — a display's timer tick — before drawing it, which is a
+/// picture that stutters for no reason the file gives (see `crate::app::seam::wake_preview_loop`).
+fn push_streamed_frame(shared: &Arc<Mutex<StreamedFrames>>, img: ImageFrame) {
+    let was_empty = match shared.lock() {
+        Ok(mut streamed) => {
+            let was_empty = streamed.queue.is_empty();
+            streamed.queue.push_back(img);
+            was_empty
+        }
+        // A lock that cannot be taken is a frame with no queue to go to.
+        Err(_) => return,
+    };
+
+    if was_empty {
+        crate::app::seam::wake_preview_loop();
+    }
+}
+
 pub(super) fn load_animated_gif(
     path: &PathBuf,
     max_width: u32,
@@ -180,10 +200,12 @@ pub(super) fn load_animated_gif(
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
     let loaded_flag_clone = Arc::clone(&loaded_flag);
-    // The startup fill stopped after every frame it read from `resume_at` onward, so the stream picks
-    // up after those; a replay begins the file at its first frame (`skip = 0` below).
+    // The startup fill stopped after every frame it read from `resume_at` onward, and the decoder it
+    // stopped in comes with it: the pass that follows carries on from that decoder rather than
+    // opening the file and decoding every frame before it again (see the pass below).
     let startup_frames = initial_frames.len();
     let skip_frames = resume_at.saturating_add(startup_frames);
+    let mut startup_stream = Some((decoder, canvas));
     let path_clone = path.clone();
     let cancel_clone = Arc::clone(&cancel);
     std::thread::spawn(move || {
@@ -193,7 +215,10 @@ pub(super) fn load_animated_gif(
             shared: Arc::clone(&shared_clone),
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut skip = skip_frames;
+            // Whether the pass about to run is the one the startup fill handed over: it begins where
+            // that fill stopped, at the file's own decoder, and every pass after it begins the file
+            // at its first frame.
+            let mut is_first_pass = true;
             // Whether the file's head — the frames before the place a box change asked the decode to
             // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
             // that place begins: the frames after the place are the ones the decode already answered
@@ -205,7 +230,10 @@ pub(super) fn load_animated_gif(
             let mut decoded_whole = false;
 
             loop {
-                let head_pass = skip == 0 && !head_done;
+                // Where this pass begins in the file: the startup fill's own place on the pass it
+                // handed over, and the file's first frame after it.
+                let start = if is_first_pass { skip_frames } else { 0 };
+                let head_pass = start == 0 && !head_done;
                 let mut stop_at = head_pass.then_some(resume_at);
                 // **A run that has given frames back is played round out of the decoder's queue**, so
                 // a head pass is not one to stop where the resumed one began: the pass that follows
@@ -215,23 +243,34 @@ pub(super) fn load_animated_gif(
                     stop_at = None;
                     head_done = true;
                 }
-                let file = match File::open(&path_clone) {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
-                let mut dec = DecodeOptions::new();
-                dec.set_color_output(gif::ColorOutput::RGBA);
-                let mut dec = match dec.read_info(BufReader::new(file)) {
-                    Ok(d) => d,
-                    Err(_) => break,
-                };
+                let (mut dec, mut canvas) = if is_first_pass {
+                    match startup_stream.take() {
+                        Some(stream) => stream,
+                        None => break,
+                    }
+                } else {
+                    let file = match File::open(&path_clone) {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    };
+                    let mut dec = DecodeOptions::new();
+                    dec.set_color_output(gif::ColorOutput::RGBA);
+                    let dec = match dec.read_info(BufReader::new(file)) {
+                        Ok(d) => d,
+                        Err(_) => break,
+                    };
 
-                // The canvas every frame is composited into is the size of the GIF itself, and the
-                // initial decode has already bounded that size (see `GifCanvas::new`).
-                let Some(mut canvas) = GifCanvas::new(gif_width, gif_height) else {
-                    break;
+                    // The canvas every frame is composited into is the size of the GIF itself, and the
+                    // initial decode has already bounded that size (see `GifCanvas::new`).
+                    let Some(canvas) = GifCanvas::new(gif_width, gif_height) else {
+                        break;
+                    };
+                    (dec, canvas)
                 };
-                let mut frame_idx = 0usize;
+                // The index a frame has from the file's first frame is the place this pass begins at
+                // and the count of frames it has read since: the startup fill read the frames before
+                // that place, so the pass it handed over begins counting there.
+                let mut frame_idx = start;
                 let mut cancelled = false;
                 let mut failed = false;
 
@@ -256,23 +295,16 @@ pub(super) fn load_animated_gif(
 
                     canvas.composite(frame);
                     let delay_ms = (frame.delay as u32 * 10).max(MIN_ANIMATION_FRAME_DELAY_MS);
-                    // A frame the stream skips is composited and disposed exactly as one it hands
-                    // over is, so the frame it resumes at is the canvas the file's own frames
-                    // leave behind.
-                    if frame_idx >= skip {
-                        if let Some(mut img) = decode_gif_frame_to_image(
-                            canvas.pixels(),
-                            gif_width,
-                            gif_height,
-                            target_width,
-                            target_height,
-                            delay_ms,
-                        ) {
-                            img.file_index = frame_idx;
-                            if let Ok(mut streamed) = shared_clone.lock() {
-                                streamed.queue.push_back(img);
-                            }
-                        }
+                    if let Some(mut img) = decode_gif_frame_to_image(
+                        canvas.pixels(),
+                        gif_width,
+                        gif_height,
+                        target_width,
+                        target_height,
+                        delay_ms,
+                    ) {
+                        img.file_index = frame_idx;
+                        push_streamed_frame(&shared_clone, img);
                     }
                     canvas.dispose(frame);
                     frame_idx += 1;
@@ -308,10 +340,10 @@ pub(super) fn load_animated_gif(
                 // that began at the first frame and gave nothing back is the one that
                 // leaves every frame in the player's hands: the file is its own memory
                 // from there, and no frame of it is ever decoded again.
-                // A pass that began past the frames the startup answer already holds is the one
-                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-                // skipping them is not beginning part-way through the file.
-                let began_part_way = skip > startup_frames;
+                // A pass that began at the place `resume_at` asked the decode to begin is the one
+                // the startup fill handed over; the frames the startup answer already holds are that
+                // fill's own, and carrying on after them is not beginning part-way through the file.
+                let began_part_way = is_first_pass && resume_at > 0;
                 // **A pass that was cancelled or failed is not one to run again.** A released run
                 // asks for the file to be decoded again and again, and a file whose frames stop
                 // decoding would spin on the spot — a whole file re-read per pass, for frames that
@@ -345,12 +377,18 @@ pub(super) fn load_animated_gif(
                     }
                 };
 
+                // A pass that read the file to its end says how long it is, which is a count a
+                // player may be waiting on with nothing left in its queue (see `push_streamed_frame`).
+                if !cancelled && !failed && stop_at.is_none() {
+                    crate::app::seam::wake_preview_loop();
+                }
+
                 if !replay {
                     break;
                 }
                 // Whatever the pass that ended was, the one that follows begins the file
                 // at its first frame.
-                skip = 0;
+                is_first_pass = false;
             }
 
             // **A run is the file entire only when a pass decoded it whole and nothing was given
@@ -359,6 +397,9 @@ pub(super) fn load_animated_gif(
             // that made a run of the file's tail wrap round to its own first frame for ever.
             if decoded_whole {
                 loaded_flag_clone.store(true, Ordering::Release);
+                // The run in the player's hands is the file entire from here, and a player waiting
+                // for the rest of it is a wait to end (see `push_streamed_frame`).
+                crate::app::seam::wake_preview_loop();
             }
         }));
     });
@@ -381,6 +422,18 @@ pub(super) fn load_animated_gif(
         shown_for_the_hand: None,
     })
 }
+
+/// An APNG frame iterator a streaming pass may carry into a thread of its own.
+///
+/// `image::Frames` boxes its iterator as a `dyn Iterator` and so says nothing about `Send`, while
+/// the only iterator built here is an `ApngDecoder` over a file: the box hides that, and this says
+/// it (see `apng_frames`).
+struct ThreadFrames(image::Frames<'static>);
+
+// SAFETY: `apng_frames` builds the iterator from an `ApngDecoder<BufReader<File>>` and nothing
+// else, and every one of that decoder's fields is a file, the frame buffers it decodes into, and
+// plain numbers — no handle to a thread, a `Rc`, or a machine resource held open.
+unsafe impl Send for ThreadFrames {}
 
 /// Open an animated PNG frame iterator for the given path.
 ///
@@ -555,11 +608,13 @@ pub(super) fn load_animated_apng(
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
     let loaded_flag_clone = Arc::clone(&loaded_flag);
-    // The startup fill stopped after every frame it read from `resume_at` onward, so the stream picks
-    // up after those; a replay begins the file at its first frame (`skip = 0` below).
+    // The startup fill stopped after every frame it read from `resume_at` onward, and the iterator it
+    // stopped in comes with it: the pass that follows carries on from that iterator rather than
+    // opening the file and decoding every frame before it again (see the pass below).
     let startup_frames = initial_frames.len();
     let skip_frames = resume_at.saturating_add(startup_frames);
     let (target_width, target_height) = target_size?;
+    let mut startup_stream = Some(ThreadFrames(frames_iter));
 
     let path_clone = path.clone();
     let cancel_clone = Arc::clone(&cancel);
@@ -570,7 +625,10 @@ pub(super) fn load_animated_apng(
             shared: Arc::clone(&shared_clone),
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut skip = skip_frames;
+            // Whether the pass about to run is the one the startup fill handed over: it begins where
+            // that fill stopped, at the file's own iterator, and every pass after it begins the file
+            // at its first frame.
+            let mut is_first_pass = true;
             // Whether the file's head — the frames before the place a box change asked the decode to
             // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
             // that place begins: the frames after the place are the ones the decode already answered
@@ -582,7 +640,10 @@ pub(super) fn load_animated_apng(
             let mut decoded_whole = false;
 
             loop {
-                let head_pass = skip == 0 && !head_done;
+                // Where this pass begins in the file: the startup fill's own place on the pass it
+                // handed over, and the file's first frame after it.
+                let start = if is_first_pass { skip_frames } else { 0 };
+                let head_pass = start == 0 && !head_done;
                 let mut stop_at = head_pass.then_some(resume_at);
                 // **A run that has given frames back is played round out of the decoder's queue**, so
                 // a head pass is not one to stop where the resumed one began: the pass that follows
@@ -592,21 +653,28 @@ pub(super) fn load_animated_apng(
                     stop_at = None;
                     head_done = true;
                 }
-                let frames = match apng_frames(&path_clone) {
-                    Some(frames) => frames,
-                    None => break,
+                let frames = if is_first_pass {
+                    match startup_stream.take() {
+                        Some(frames) => frames.0,
+                        None => break,
+                    }
+                } else {
+                    match apng_frames(&path_clone) {
+                        Some(frames) => frames,
+                        None => break,
+                    }
                 };
 
                 let mut cancelled = false;
                 let mut failed = false;
                 // How many frames of the file the pass has read, which is the file's length once it
-                // has read them all: the frames it began skipping at are the count it starts from —
+                // has read them all: the frames the startup fill read are the count it starts from —
                 // a pass begun past the last frame is a file that long and no longer (see
                 // `StreamedFrames::total_frames`).
-                let mut passed_frames = skip;
-                // The index a frame has from the file's first frame is the one the pass began skipping
-                // at and the count of frames read since.
-                for (index, frame) in frames.skip(skip).enumerate() {
+                let mut passed_frames = start;
+                // The index a frame has from the file's first frame is the place this pass begins at
+                // and the count of frames read since.
+                for (index, frame) in frames.enumerate() {
                     let frame = match frame {
                         Ok(frame) => frame,
                         // A frame the decoder cannot read is a pass with nothing after it: the frames
@@ -625,6 +693,7 @@ pub(super) fn load_animated_apng(
                         break;
                     }
 
+                    let file_index = start.saturating_add(index);
                     let delay_ms = apng_frame_delay_ms(&frame);
                     let mut img = decode_apng_frame_to_image(
                         frame.buffer(),
@@ -632,16 +701,14 @@ pub(super) fn load_animated_apng(
                         target_height,
                         delay_ms,
                     );
-                    img.file_index = skip.saturating_add(index);
-                    if let Ok(mut streamed) = shared_clone.lock() {
-                        streamed.queue.push_back(img);
-                    }
+                    img.file_index = file_index;
+                    push_streamed_frame(&shared_clone, img);
                     // The head pass ends where the resumed one began, the frames between being the ones
                     // it already answered with (see `head_done`) — unless the run has given frames back,
                     // where the pass that follows begins at the file's first frame and would deliver
                     // the head again before it reached the tail: it carries straight on instead, so the
                     // file plays round once and in order.
-                    let passed = skip.saturating_add(index).saturating_add(1);
+                    let passed = file_index.saturating_add(1);
                     passed_frames = passed;
                     if stop_at.is_some_and(|stop| passed >= stop) {
                         if frames_were_given_back(&shared_clone) {
@@ -670,10 +737,10 @@ pub(super) fn load_animated_apng(
                 // that began at the first frame and gave nothing back is the one that
                 // leaves every frame in the player's hands: the file is its own memory
                 // from there, and no frame of it is ever decoded again.
-                // A pass that began past the frames the startup answer already holds is the one
-                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-                // skipping them is not beginning part-way through the file.
-                let began_part_way = skip > startup_frames;
+                // A pass that began at the place `resume_at` asked the decode to begin is the one
+                // the startup fill handed over; the frames the startup answer already holds are that
+                // fill's own, and carrying on after them is not beginning part-way through the file.
+                let began_part_way = is_first_pass && resume_at > 0;
                 // **A pass that was cancelled or failed is not one to run again.** A released run
                 // asks for the file to be decoded again and again, and a file whose frames stop
                 // decoding would spin on the spot — a whole file re-read per pass, for frames that
@@ -707,12 +774,18 @@ pub(super) fn load_animated_apng(
                     }
                 };
 
+                // A pass that read the file to its end says how long it is, which is a count a
+                // player may be waiting on with nothing left in its queue (see `push_streamed_frame`).
+                if !cancelled && !failed && stop_at.is_none() {
+                    crate::app::seam::wake_preview_loop();
+                }
+
                 if !replay {
                     break;
                 }
                 // Whatever the pass that ended was, the one that follows begins the file
                 // at its first frame.
-                skip = 0;
+                is_first_pass = false;
             }
 
             // **A run is the file entire only when a pass decoded it whole and nothing was given
@@ -721,6 +794,9 @@ pub(super) fn load_animated_apng(
             // that made a run of the file's tail wrap round to its own first frame for ever.
             if decoded_whole {
                 loaded_flag_clone.store(true, Ordering::Release);
+                // The run in the player's hands is the file entire from here, and a player waiting
+                // for the rest of it is a wait to end (see `push_streamed_frame`).
+                crate::app::seam::wake_preview_loop();
             }
         }));
     });
@@ -759,22 +835,26 @@ pub(super) fn decode_webp_animation_frame_to_image(
 
     let pixels = if target_width == orig_width && target_height == orig_height {
         bgra.to_vec()
+    } else if frame_resize_filter(orig_width, orig_height, target_width, target_height)
+        == image::imageops::FilterType::Nearest
+    {
+        // **A shrink is the nearest pick of the source pixel each target pixel lands on**, and the
+        // four bytes of a pixel move together, so libwebp's own buffer is read straight into the
+        // frame: the RGBA copy of it and the swap back were two buffers a frame of every large
+        // animation paid for, for a change of channels nothing here looks at.
+        nearest_shrink(bgra, orig_width, orig_height, target_width, target_height)
     } else {
-        let mut rgba = Vec::with_capacity(expected_bgra);
-        for chunk in bgra.as_chunks::<4>().0.iter() {
-            rgba.push(chunk[2]);
-            rgba.push(chunk[1]);
-            rgba.push(chunk[0]);
-            rgba.push(chunk[3]);
-        }
-        let img = image::RgbaImage::from_raw(orig_width, orig_height, rgba)?;
-        let resized = image::imageops::resize(
+        // **A `Triangle` filter weights each of the four byte lanes on its own**, so a frame resized
+        // as four-byte pixels is bit for bit the resize of its RGBA copy and the swap back to BGRA —
+        // the alpha lane included, which is the fourth byte in both spellings.
+        let img = image::RgbaImage::from_raw(orig_width, orig_height, bgra.to_vec())?;
+        image::imageops::resize(
             &img,
             target_width,
             target_height,
-            frame_resize_filter(orig_width, orig_height, target_width, target_height),
-        );
-        rgba_to_bgra(&resized.into_raw())
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw()
     };
 
     Some(ImageFrame::new(
@@ -783,6 +863,44 @@ pub(super) fn decode_webp_animation_frame_to_image(
         target_height,
         delay_ms,
     ))
+}
+
+/// The nearest-neighbour pick of `orig_width` by `orig_height` BGRA pixels into a box of
+/// `target_width` by `target_height`: each target pixel takes the source pixel its centre falls
+/// in, and the source offsets of a column and a row are worked out once for the whole frame.
+fn nearest_shrink(
+    bgra: &[u8],
+    orig_width: u32,
+    orig_height: u32,
+    target_width: u32,
+    target_height: u32,
+) -> Vec<u8> {
+    let last_column = u64::from(orig_width).saturating_sub(1);
+    let last_row = u64::from(orig_height).saturating_sub(1);
+    let columns: Vec<usize> = (0..u64::from(target_width))
+        .map(|x| {
+            let source = (2 * x + 1) * u64::from(orig_width) / (2 * u64::from(target_width));
+            source.min(last_column) as usize * 4
+        })
+        .collect();
+    let rows: Vec<usize> = (0..u64::from(target_height))
+        .map(|y| {
+            let source = (2 * y + 1) * u64::from(orig_height) / (2 * u64::from(target_height));
+            source.min(last_row) as usize * u64::from(orig_width) as usize * 4
+        })
+        .collect();
+
+    let row_bytes = columns.len() * 4;
+    let mut pixels = vec![0u8; row_bytes * rows.len()];
+    for (row, source_row) in rows.iter().enumerate() {
+        let out = &mut pixels[row * row_bytes..][..row_bytes];
+        for (column, source_column) in columns.iter().enumerate() {
+            let source = source_row + source_column;
+            out[column * 4..][..4].copy_from_slice(&bgra[source..][..4]);
+        }
+    }
+
+    pixels
 }
 
 pub(super) fn load_animated_webp(
@@ -799,127 +917,7 @@ pub(super) fn load_animated_webp(
 
     // The file is read whole — libwebp decodes from bytes rather than from a reader
     // of ours — so it is read under the budget like every other file a hover opens.
-    let buffer = Arc::new(read_within_budget(path)?);
-    let options = webp_animation::DecoderOptions {
-        use_threads: true,
-        color_mode: webp_animation::ColorMode::Bgra,
-    };
-    let decoder = webp_animation::Decoder::new_with_options(buffer.as_slice(), options).ok()?;
-
-    // Frames are decoded at the animation's own size, and this reader is libwebp's
-    // rather than the `image` crate's, so the budget is asked for by hand where every
-    // decoder above is handed it.
-    let (orig_width, orig_height) = decoder.dimensions();
-    if orig_width == 0 || orig_height == 0 {
-        return None;
-    }
-
-    frame_bytes_within_budget(orig_width, orig_height, 4)?;
-
-    let (target_width, target_height) = scale_dimensions(
-        orig_width,
-        orig_height,
-        max_width,
-        max_height,
-        preview_scale,
-    );
-    if target_width == 0 || target_height == 0 {
-        return None;
-    }
-
-    let mut initial_frames = Vec::new();
-    let mut initial_bytes: usize = 0;
-    let mut previous_timestamp = 0i32;
-    let mut reached_end = false;
-    let mut file_index = 0usize;
-    let mut iterator = decoder.into_iter();
-
-    while initial_frames.len() < ANIMATION_STARTUP_FRAMES {
-        if cancel.load(Ordering::Acquire) {
-            return None;
-        }
-
-        let frame = match iterator.next() {
-            Some(frame) => frame,
-            None => {
-                reached_end = true;
-                break;
-            }
-        };
-
-        let timestamp = frame.timestamp();
-        let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
-        previous_timestamp = timestamp;
-
-        // The frames before the resume are read through all the same — each one's timestamp is the
-        // next one's delay — and are not scaled into a box they are never drawn in.
-        if file_index < resume_at {
-            file_index += 1;
-            continue;
-        }
-
-        let mut img = decode_webp_animation_frame_to_image(
-            frame.data(),
-            orig_width,
-            orig_height,
-            target_width,
-            target_height,
-            delay_ms,
-        )?;
-        img.file_index = file_index;
-        file_index += 1;
-        initial_bytes = initial_bytes.saturating_add(img.pixels.len());
-        if initial_bytes > ANIMATION_RETAINED_BYTES {
-            return None;
-        }
-        initial_frames.push(Arc::new(img));
-    }
-
-    if initial_frames.is_empty() {
-        // A place the file does not reach — one replaced under a pin, one that shrank — is a decode
-        // with nothing after it, so the whole file is read from its first frame instead: the install
-        // still lands on the place (see `keep_animation_place`).
-        if resume_at == 0 {
-            return None;
-        }
-        return load_animated_webp(path, max_width, max_height, preview_scale, cancel, 0);
-    }
-
-    // A file that ends within a frame of the place the decode began at is nothing to play, so the
-    // whole file is read from its first frame instead — and the install still lands on the place,
-    // the ids saying where it is among the frames (see `keep_animation_place`).
-    if reached_end && initial_frames.len() <= 1 {
-        if resume_at == 0 {
-            return None;
-        }
-        return load_animated_webp(path, max_width, max_height, preview_scale, cancel, 0);
-    }
-
-    if reached_end {
-        // A run read to its end is the whole of its file at this size; where the pin already held
-        // another run of the same file, this one takes its places rather than standing beside it (see
-        // `keep_animation_place`).
-        let mut frames = initial_frames;
-        frames.sort_by_key(|frame| frame.file_index);
-        return Some(MediaData {
-            frames,
-            shared_frames: None,
-            all_frames_loaded: None,
-            known_total_frames: None,
-            current_frame: 0,
-            last_frame_time: Instant::now(),
-            media_type: MediaType::AnimatedWebP,
-            stream_cancel: Some(cancel),
-            video_process: None,
-            loading_start: None,
-            text_state: None,
-            audio_scale: None,
-            animation: AnimationPlayback::detected(path),
-            paused: false,
-            shown_for_the_hand: None,
-        });
-    }
-
+    let buffer = read_within_budget(path)?;
     let shared = Arc::new(Mutex::new(StreamedFrames {
         queue: VecDeque::new(),
         released: false,
@@ -930,14 +928,15 @@ pub(super) fn load_animated_webp(
     let shared_clone = Arc::clone(&shared);
     let loaded_flag = Arc::new(AtomicBool::new(false));
     let loaded_flag_clone = Arc::clone(&loaded_flag);
-    // The startup fill stopped after every frame it read from `resume_at` onward, so the stream picks
-    // up after those; a replay begins the file at its first frame (`skip = 0` below).
-    let startup_frames = initial_frames.len();
-    let skip_frames = resume_at.saturating_add(startup_frames);
-
-    drop(iterator);
-    let buffer_clone = Arc::clone(&buffer);
     let cancel_clone = Arc::clone(&cancel);
+    let animation = AnimationPlayback::detected(path);
+    // **The startup fill is decoded on the streaming thread, and the pass that follows carries on
+    // from the decoder it stopped in.** libwebp's decoder borrows the bytes it decodes and keeps a
+    // handle of its own, so it is made where it is used rather than handed over — and making it a
+    // second time for the pass that follows is the file's head decoded again, which is the stall a
+    // take-up paid on every large animation. What comes back over this channel is the answer the
+    // caller shows; a sender dropped without a word is a file this app could not decode at all.
+    let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Option<MediaData>>(1);
     std::thread::spawn(move || {
         // The queue is marked finished however this thread leaves, a panic inside the decoder
         // included (see `FrameStreamFinished`).
@@ -945,20 +944,192 @@ pub(super) fn load_animated_webp(
             shared: Arc::clone(&shared_clone),
         };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let mut skip = skip_frames;
+            // The place in the file this decode begins at, which is the one a box change asked for —
+            // and the file's first frame where that place is not one the file reaches (see below).
+            let mut effective_resume_at = resume_at;
+            // What the startup fill leaves behind: the iterator it stopped in, the frames the answer
+            // begins at, how far into the file they are, and the timestamp it stopped at, which is
+            // the delay of the frame after it.
+            let mut startup_iterator;
+            let mut initial_frames: Vec<Arc<ImageFrame>>;
+            let mut file_index;
+            let mut previous_timestamp;
+            let mut reached_end;
+            let mut nothing_to_play;
+            let (mut orig_width, mut orig_height);
+            let (mut target_width, mut target_height);
+
+            loop {
+                let decoder = match webp_animation::Decoder::new_with_options(
+                    buffer.as_slice(),
+                    webp_animation::DecoderOptions {
+                        use_threads: true,
+                        color_mode: webp_animation::ColorMode::Bgra,
+                    },
+                ) {
+                    Ok(decoder) => decoder,
+                    Err(_) => return,
+                };
+
+                // Frames are decoded at the animation's own size, and this reader is libwebp's
+                // rather than the `image` crate's, so the budget is asked for by hand where every
+                // decoder above is handed it.
+                (orig_width, orig_height) = decoder.dimensions();
+                if orig_width == 0 || orig_height == 0 {
+                    return;
+                }
+                if frame_bytes_within_budget(orig_width, orig_height, 4).is_none() {
+                    return;
+                }
+
+                (target_width, target_height) = scale_dimensions(
+                    orig_width,
+                    orig_height,
+                    max_width,
+                    max_height,
+                    preview_scale,
+                );
+                if target_width == 0 || target_height == 0 {
+                    return;
+                }
+
+                startup_iterator = Some(decoder.into_iter());
+                initial_frames = Vec::new();
+                let mut initial_bytes: usize = 0;
+                previous_timestamp = 0i32;
+                reached_end = false;
+                file_index = 0usize;
+
+                while initial_frames.len() < ANIMATION_STARTUP_FRAMES {
+                    if cancel_clone.load(Ordering::Acquire) {
+                        return;
+                    }
+
+                    let frame = match startup_iterator.as_mut().and_then(|frames| frames.next()) {
+                        Some(frame) => frame,
+                        None => {
+                            reached_end = true;
+                            break;
+                        }
+                    };
+
+                    let timestamp = frame.timestamp();
+                    let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
+                    previous_timestamp = timestamp;
+
+                    // The frames before the resume are read through all the same — each one's
+                    // timestamp is the next one's delay — and are not scaled into a box they are
+                    // never drawn in.
+                    if file_index < effective_resume_at {
+                        file_index += 1;
+                        continue;
+                    }
+
+                    let mut img = match decode_webp_animation_frame_to_image(
+                        frame.data(),
+                        orig_width,
+                        orig_height,
+                        target_width,
+                        target_height,
+                        delay_ms,
+                    ) {
+                        Some(img) => img,
+                        None => return,
+                    };
+                    img.file_index = file_index;
+                    file_index += 1;
+                    initial_bytes = initial_bytes.saturating_add(img.pixels.len());
+                    if initial_bytes > ANIMATION_RETAINED_BYTES {
+                        return;
+                    }
+                    initial_frames.push(Arc::new(img));
+                }
+
+                // A place the file does not reach — one replaced under a pin, one that shrank — and a
+                // file that ends within a frame of the place the decode began at are both a decode
+                // with nothing after them, so the whole file is read from its first frame instead:
+                // the install still lands on the place (see `keep_animation_place`).
+                nothing_to_play =
+                    initial_frames.is_empty() || (reached_end && initial_frames.len() <= 1);
+                if !nothing_to_play || effective_resume_at == 0 {
+                    break;
+                }
+                effective_resume_at = 0;
+            }
+
+            // A file with nothing to play at its own first frame is a picture this app has no run for.
+            if nothing_to_play {
+                return;
+            }
+
+            if reached_end {
+                // A run read to its end is the whole of its file at this size; where the pin already
+                // held another run of the same file, this one takes its places rather than standing
+                // beside it (see `keep_animation_place`).
+                let mut frames = initial_frames;
+                frames.sort_by_key(|frame| frame.file_index);
+                let _ = startup_tx.send(Some(MediaData {
+                    frames,
+                    shared_frames: None,
+                    all_frames_loaded: None,
+                    known_total_frames: None,
+                    current_frame: 0,
+                    last_frame_time: Instant::now(),
+                    media_type: MediaType::AnimatedWebP,
+                    stream_cancel: Some(Arc::clone(&cancel_clone)),
+                    video_process: None,
+                    loading_start: None,
+                    text_state: None,
+                    audio_scale: None,
+                    animation,
+                    paused: false,
+                    shown_for_the_hand: None,
+                }));
+                return;
+            }
+
+            // The startup fill stopped after every frame it read from the place the decode began at
+            // onward, so the pass it hands over begins counting there.
+            let startup_frames = initial_frames.len();
+            let skip_frames = effective_resume_at.saturating_add(startup_frames);
+            let _ = startup_tx.send(Some(MediaData {
+                frames: initial_frames,
+                shared_frames: Some(Arc::clone(&shared_clone)),
+                all_frames_loaded: Some(Arc::clone(&loaded_flag_clone)),
+                known_total_frames: None,
+                current_frame: 0,
+                last_frame_time: Instant::now(),
+                media_type: MediaType::AnimatedWebP,
+                stream_cancel: Some(Arc::clone(&cancel_clone)),
+                video_process: None,
+                loading_start: Some(Instant::now()),
+                text_state: None,
+                audio_scale: None,
+                animation,
+                paused: false,
+                shown_for_the_hand: None,
+            }));
+
+            // Whether the pass about to run is the one the startup fill handed over: it begins where
+            // that fill stopped, at the decoder it stopped in, and every pass after it begins the file
+            // at its first frame.
+            let mut is_first_pass = true;
             // Whether the file's head — the frames before the place a box change asked the decode to
             // begin at — is in hand. A resumed pass owes it, and the pass that answers it ends where
             // that place begins: the frames after the place are the ones the decode already answered
             // with, and decoding them again would hold the file's tail twice (see the pass rule below).
-            let mut head_done = resume_at == 0;
+            let mut head_done = effective_resume_at == 0;
             // Whether a pass has decoded the whole of the file with nothing given back, which is the
             // only thing that makes the run in the player's hands the file entire (see the pass rule
             // below).
             let mut decoded_whole = false;
 
             loop {
-                let head_pass = skip == 0 && !head_done;
-                let mut stop_at = head_pass.then_some(resume_at);
+                // Where this pass begins in the file: the startup fill's own place on the pass it
+                // handed over, and the file's first frame after it.
+                let start = if is_first_pass { skip_frames } else { 0 };
+                let head_pass = start == 0 && !head_done;
+                let mut stop_at = head_pass.then_some(effective_resume_at);
                 // **A run that has given frames back is played round out of the decoder's queue**, so
                 // a head pass is not one to stop where the resumed one began: the pass that follows
                 // begins at the file's first frame, and the head would be delivered a second time
@@ -967,42 +1138,53 @@ pub(super) fn load_animated_webp(
                     stop_at = None;
                     head_done = true;
                 }
-                let options = webp_animation::DecoderOptions {
-                    use_threads: true,
-                    color_mode: webp_animation::ColorMode::Bgra,
+                // The timestamp the startup fill stopped at is the one the pass it handed over begins
+                // from; a pass that opens the file at its first frame begins at nothing.
+                let mut pass_timestamp = if is_first_pass {
+                    previous_timestamp
+                } else {
+                    0i32
                 };
-                let decoder = match webp_animation::Decoder::new_with_options(
-                    buffer_clone.as_slice(),
-                    options,
-                ) {
-                    Ok(decoder) => decoder,
-                    Err(_) => break,
+                let frames = if is_first_pass {
+                    match startup_iterator.take() {
+                        Some(frames) => frames,
+                        None => break,
+                    }
+                } else {
+                    let options = webp_animation::DecoderOptions {
+                        use_threads: true,
+                        color_mode: webp_animation::ColorMode::Bgra,
+                    };
+                    match webp_animation::Decoder::new_with_options(buffer.as_slice(), options) {
+                        Ok(decoder) => decoder.into_iter(),
+                        Err(_) => break,
+                    }
                 };
 
-                let mut previous_timestamp = 0i32;
                 let mut cancelled = false;
                 let mut failed = false;
                 // How many frames of the file the pass has read, which is the file's length once it
-                // has read them all (see `StreamedFrames::total_frames`).
-                let mut passed_frames = 0usize;
+                // has read them all: the frames the startup fill read are the count it starts from —
+                // a pass begun past the last frame is a file that long and no longer (see
+                // `StreamedFrames::total_frames`).
+                let mut passed_frames = start;
 
-                for (frame_idx, frame) in decoder.into_iter().enumerate() {
+                for (index, frame) in frames.enumerate() {
                     if cancel_clone.load(Ordering::Acquire)
                         || !await_frame_queue_room(&shared_clone, &cancel_clone)
                     {
                         cancelled = true;
                         break;
                     }
-                    passed_frames = frame_idx + 1;
 
                     let timestamp = frame.timestamp();
-                    let delay_ms = (timestamp - previous_timestamp).max(0) as u32;
-                    previous_timestamp = timestamp;
+                    let delay_ms = (timestamp - pass_timestamp).max(0) as u32;
+                    pass_timestamp = timestamp;
 
-                    if frame_idx < skip {
-                        continue;
-                    }
-
+                    // The index a frame has from the file's first frame is the place this pass begins
+                    // at and the count of frames read since.
+                    let frame_index = start.saturating_add(index);
+                    passed_frames = frame_index.saturating_add(1);
                     match decode_webp_animation_frame_to_image(
                         frame.data(),
                         orig_width,
@@ -1012,10 +1194,8 @@ pub(super) fn load_animated_webp(
                         delay_ms,
                     ) {
                         Some(mut img) => {
-                            img.file_index = frame_idx;
-                            if let Ok(mut streamed) = shared_clone.lock() {
-                                streamed.queue.push_back(img);
-                            }
+                            img.file_index = frame_index;
+                            push_streamed_frame(&shared_clone, img);
                         }
                         // A frame the decoder cannot hand over is a pass with nothing after it: the
                         // frames it did answer are the queue's, and no second pass is run for it (see
@@ -1030,7 +1210,7 @@ pub(super) fn load_animated_webp(
                     // where the pass that follows begins at the file's first frame and would deliver
                     // the head again before it reached the tail: it carries straight on instead, so the
                     // file plays round once and in order.
-                    if stop_at.is_some_and(|stop| frame_idx + 1 >= stop) {
+                    if stop_at.is_some_and(|stop| frame_index.saturating_add(1) >= stop) {
                         if frames_were_given_back(&shared_clone) {
                             stop_at = None;
                             head_done = true;
@@ -1057,10 +1237,10 @@ pub(super) fn load_animated_webp(
                 // that began at the first frame and gave nothing back is the one that
                 // leaves every frame in the player's hands: the file is its own memory
                 // from there, and no frame of it is ever decoded again.
-                // A pass that began past the frames the startup answer already holds is the one
-                // `resume_at` asked for; the startup frames are skipped by the stream as well, and
-                // skipping them is not beginning part-way through the file.
-                let began_part_way = skip > startup_frames;
+                // A pass that began at the place `resume_at` asked the decode to begin is the one
+                // the startup fill handed over; the frames the startup answer already holds are that
+                // fill's own, and carrying on after them is not beginning part-way through the file.
+                let began_part_way = is_first_pass && effective_resume_at > 0;
                 // **A pass that was cancelled or failed is not one to run again.** A released run
                 // asks for the file to be decoded again and again, and a file whose frames stop
                 // decoding would spin on the spot — a whole file re-read per pass, for frames that
@@ -1094,12 +1274,18 @@ pub(super) fn load_animated_webp(
                     }
                 };
 
+                // A pass that read the file to its end says how long it is, which is a count a
+                // player may be waiting on with nothing left in its queue (see `push_streamed_frame`).
+                if !cancelled && !failed && stop_at.is_none() {
+                    crate::app::seam::wake_preview_loop();
+                }
+
                 if !replay {
                     break;
                 }
                 // Whatever the pass that ended was, the one that follows begins the file
                 // at its first frame.
-                skip = 0;
+                is_first_pass = false;
             }
 
             // **A run is the file entire only when a pass decoded it whole and nothing was given
@@ -1108,27 +1294,14 @@ pub(super) fn load_animated_webp(
             // that made a run of the file's tail wrap round to its own first frame for ever.
             if decoded_whole {
                 loaded_flag_clone.store(true, Ordering::Release);
+                // The run in the player's hands is the file entire from here, and a player waiting
+                // for the rest of it is a wait to end (see `push_streamed_frame`).
+                crate::app::seam::wake_preview_loop();
             }
         }));
     });
 
-    Some(MediaData {
-        frames: initial_frames,
-        shared_frames: Some(shared),
-        all_frames_loaded: Some(loaded_flag),
-        known_total_frames: None,
-        current_frame: 0,
-        last_frame_time: Instant::now(),
-        media_type: MediaType::AnimatedWebP,
-        stream_cancel: Some(cancel),
-        video_process: None,
-        loading_start: Some(Instant::now()),
-        text_state: None,
-        audio_scale: None,
-        animation: AnimationPlayback::detected(path),
-        paused: false,
-        shown_for_the_hand: None,
-    })
+    startup_rx.recv().ok().flatten()
 }
 
 /// An AVIF or HEIF image sequence, played through the media engine Windows has.

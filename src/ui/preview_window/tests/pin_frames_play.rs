@@ -1858,3 +1858,483 @@ fn a_gif_of_places(path: &Path, frames: usize) {
     }
     std::fs::write(path, bytes).expect("a written GIF");
 }
+
+/// **A shrink of an animated WebP's frame reads libwebp's own buffer** rather than a copy of it
+/// swapped into RGBA and back: the four bytes of a pixel move together, so a target pixel is the
+/// source pixel its centre lands in, taken straight out of the buffer (see
+/// `decode_webp_animation_frame_to_image`).
+#[test]
+fn a_shrunken_webp_frame_is_the_nearest_pixels_of_the_frame_libwebp_filled() {
+    let (orig_width, orig_height) = (4u32, 4u32);
+    // Every source pixel says where it is in the frame: blue is its row, green its column, and red
+    // the value that says the pixel was moved whole rather than through a channel swap.
+    let mut bgra = Vec::new();
+    for row in 0..orig_height {
+        for column in 0..orig_width {
+            bgra.extend_from_slice(&[200, column as u8, row as u8, 255]);
+        }
+    }
+
+    let frame = decode_webp_animation_frame_to_image(&bgra, orig_width, orig_height, 2, 2, 40)
+        .expect("a frame of the size the buffer holds");
+
+    assert_eq!(
+        (frame.width, frame.height),
+        (2, 2),
+        "the box the frame was asked for"
+    );
+    assert_eq!(frame.delay_ms, 40, "and the hold the file gives it");
+    assert_eq!(
+        frame.pixels,
+        vec![200, 1, 1, 255, 200, 3, 1, 255, 200, 1, 3, 255, 200, 3, 3, 255],
+        "the source pixels the target pixels' centres land in, in the frame's own order and \
+         untouched: a frame read through an RGBA swap would be the same picture transposed"
+    );
+}
+
+/// **An enlarged frame is bit for bit the frame the channel swaps made.** A `Triangle` filter weights
+/// each of the four byte lanes on its own, so resizing the frame as four-byte pixels answers what the
+/// swap to RGBA, the resize and the swap back answered — two full-frame loops and their buffers for
+/// pixels that were already the ones the resize wanted (see
+/// `decode_webp_animation_frame_to_image`).
+#[test]
+fn an_enlarged_webp_frame_is_bit_for_bit_the_frame_the_channel_swaps_made() {
+    let (orig_width, orig_height) = (5u32, 3u32);
+    let bgra: Vec<u8> = (0..orig_width * orig_height)
+        .flat_map(|pixel| {
+            let pixel = pixel as u8;
+            [
+                pixel.wrapping_mul(7),
+                pixel.wrapping_mul(11),
+                pixel.wrapping_mul(13),
+                255 - pixel,
+            ]
+        })
+        .collect();
+
+    let frame = decode_webp_animation_frame_to_image(&bgra, orig_width, orig_height, 13, 9, 16)
+        .expect("a frame of the size the buffer holds");
+
+    // The road the frame took before its channels were left alone: swap to RGBA, resize, swap back.
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for chunk in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[chunk[2], chunk[1], chunk[0], chunk[3]]);
+    }
+    let resized = image::imageops::resize(
+        &image::RgbaImage::from_raw(orig_width, orig_height, rgba).expect("the frame's own size"),
+        13,
+        9,
+        image::imageops::FilterType::Triangle,
+    );
+
+    assert_eq!(
+        (frame.width, frame.height),
+        (13, 9),
+        "the box the frame was asked for"
+    );
+    assert_eq!(
+        frame.pixels,
+        rgba_to_bgra(&resized.into_raw()),
+        "the same pixels the two swaps and the resize left, in the same order"
+    );
+}
+
+/// **A decode resumed at a place carries on from the frame its own startup answer stopped at.** The
+/// file used to be opened a second time and every frame before the place decoded again before the
+/// pass that answers the file's head could begin, so a take-up held the picture while a walk it had
+/// already paid for was repeated (see `load_animated_gif`).
+#[test]
+fn a_resumed_decode_carries_on_from_the_frame_its_own_startup_answer_stopped_at() {
+    let folder = std::env::temp_dir().join("pin-frames-play-handoff-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("resumed.gif");
+    a_gif_of_places(&path, 8);
+
+    let mut media = load_animated_gif(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        4,
+    )
+    .expect("a decode begun at the file's fifth place is a stream");
+    assert_eq!(
+        places_of_the_run(&media),
+        vec![4, 5],
+        "the startup answer is the frames the place begins with"
+    );
+    let shared = media.shared_frames.clone().expect("a stream");
+
+    // The pass the startup answer handed over, and then the pass that answers the file's head.
+    let delivered = the_places_the_stream_answers(&shared, 6);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.is_fully_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    media.cancel_background_work();
+
+    assert_eq!(
+        delivered,
+        vec![6, 7, 0, 1, 2, 3],
+        "the frames the startup answer stopped before, and then the file's head round to the place \
+         the resumed decode began at"
+    );
+    assert!(
+        media.is_fully_loaded(),
+        "and the two passes together are the file in hand whole"
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .ok()
+            .and_then(|streamed| streamed.total_frames),
+        Some(8),
+        "the length the pass that read the file to its end says"
+    );
+
+    let mut run = places_of_the_run(&media);
+    run.extend(delivered);
+    run.sort_unstable();
+    assert_eq!(
+        run,
+        (0..8).collect::<Vec<_>>(),
+        "every place of the file, each of them once"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **An APNG's resume carries on from the frame its startup answer stopped at too**: the frame
+/// iterator the startup read stopped in is the one the pass that follows reads from, rather than the
+/// file opened again and every frame before the place decoded again (see `load_animated_apng`).
+#[test]
+fn a_resumed_apng_carries_on_from_the_frame_its_own_startup_answer_stopped_at() {
+    let folder = std::env::temp_dir().join("pin-frames-play-apng-handoff-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("resumed.png");
+    an_apng_of_places(&path, 4);
+
+    let mut media = load_animated_apng(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        1,
+    )
+    .expect("a decode begun at the file's second place is a stream");
+    assert_eq!(
+        places_of_the_run(&media),
+        vec![1, 2],
+        "the startup answer is the frames the place begins with"
+    );
+    let shared = media.shared_frames.clone().expect("a stream");
+
+    let delivered = the_places_the_stream_answers(&shared, 2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.is_fully_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    media.cancel_background_work();
+
+    assert_eq!(
+        delivered,
+        vec![3, 0],
+        "the frame after the startup answer, and then the file's head round to the place the \
+         resumed decode began at"
+    );
+    assert!(
+        media.is_fully_loaded(),
+        "and the two passes together are the file in hand whole"
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .ok()
+            .and_then(|streamed| streamed.total_frames),
+        Some(4),
+        "the length of the file the pass that reached its end read"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A WebP's startup answer and the pass that follows are one decode of the file.** libwebp's
+/// decoder is made once for the startup read and carried into the pass that continues from it, so a
+/// resumed decode answers the file's tail and then its head without the file being decoded twice (see
+/// `load_animated_webp`).
+#[test]
+fn a_resumed_webp_carries_on_from_the_decoder_its_own_startup_answer_stopped_in() {
+    let folder = std::env::temp_dir().join("pin-frames-play-webp-handoff-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("resumed.webp");
+    a_webp_of_places(&path, 4);
+
+    // The file's first frame: the startup answer is its head, and the stream says the rest.
+    let mut media = load_animated_webp(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        0,
+    )
+    .expect("a four-frame animation is a stream");
+    assert_eq!(
+        places_of_the_run(&media),
+        vec![0, 1],
+        "the startup answer is the file's first frames"
+    );
+    let shared = media.shared_frames.clone().expect("a stream");
+    assert_eq!(
+        the_places_the_stream_answers(&shared, 2),
+        vec![2, 3],
+        "and the pass that carries on from the decoder it stopped in says the frames after them"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.is_fully_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        media.is_fully_loaded(),
+        "a pass that read the file with nothing given back is the file in hand whole"
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .ok()
+            .and_then(|streamed| streamed.total_frames),
+        Some(4),
+        "at the length the file has"
+    );
+    media.cancel_background_work();
+
+    // And a decode begun at the file's last two frames: the startup answer is its tail, and the pass
+    // that follows answers the head up to the place the decode began at.
+    let mut media = load_animated_webp(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        2,
+    )
+    .expect("a decode begun at a place in a four-frame animation is a stream");
+    assert_eq!(
+        places_of_the_run(&media),
+        vec![2, 3],
+        "the startup answer is the frames the place begins with"
+    );
+    let shared = media.shared_frames.clone().expect("a stream");
+    assert_eq!(
+        the_places_the_stream_answers(&shared, 2),
+        vec![0, 1],
+        "and the pass that follows says the file's head, up to the place the resumed one began at"
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !media.is_fully_loaded() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    media.cancel_background_work();
+    assert!(
+        media.is_fully_loaded(),
+        "the tail the decode began at and the head it answered are the whole of the file"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A WebP decode asked for a place the file does not reach is read from its first frame instead**,
+/// and the answer is the same run a decode begun at the file would have given: nothing of the place
+/// is left standing in the run (see `keep_animation_place` and `load_animated_webp`).
+#[test]
+fn a_webp_decode_begun_past_the_end_of_the_file_is_read_from_its_first_frame() {
+    let folder = std::env::temp_dir().join("pin-frames-play-webp-place-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("a-place-past-the-end.webp");
+    a_webp_of_places(&path, 4);
+
+    // The file's last frame is the place the decode begins at, so the file ends within a frame of it:
+    // a run of that frame alone is nothing to play.
+    let mut media = load_animated_webp(
+        &path,
+        64,
+        64,
+        PreviewScale::Percent(100),
+        Arc::new(AtomicBool::new(false)),
+        3,
+    )
+    .expect("a place the file ends within a frame of is read from the file's first frame");
+    assert_eq!(
+        places_of_the_run(&media),
+        vec![0, 1],
+        "the file read from its first frame rather than the tail of a place nothing follows"
+    );
+    let shared = media.shared_frames.clone().expect("a stream");
+    assert_eq!(
+        the_places_the_stream_answers(&shared, 2),
+        vec![2, 3],
+        "and the rest of the file after them"
+    );
+    media.cancel_background_work();
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A decode whose cancel was raised before it began answers nothing at all**, whether the caller or
+/// the startup fill's own thread reads it: the answer comes back over a channel either way, so a file
+/// nobody is waiting for a picture of is never a look that never returns (see `load_animated_webp`).
+#[test]
+fn a_webp_decode_cancelled_before_it_begins_answers_nothing() {
+    let folder = std::env::temp_dir().join("pin-frames-play-webp-cancel-tests");
+    std::fs::create_dir_all(&folder).expect("a fixture folder");
+    let path = folder.join("cancelled.webp");
+    a_webp_of_places(&path, 4);
+
+    assert!(
+        load_animated_webp(
+            &path,
+            64,
+            64,
+            PreviewScale::Percent(100),
+            Arc::new(AtomicBool::new(true)),
+            0,
+        )
+        .is_none(),
+        "a decode nobody is waiting for any more is no answer at all"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// The places the stream answers, taken as they arrive, until it has answered `count` of them or the
+/// wait runs out — what the player's own tick draws out of the queue.
+fn the_places_the_stream_answers(shared: &Arc<Mutex<StreamedFrames>>, count: usize) -> Vec<usize> {
+    let mut answered = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while answered.len() < count && Instant::now() < deadline {
+        if let Ok(mut streamed) = shared.lock() {
+            answered.extend(streamed.queue.drain(..).map(|frame| frame.file_index));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    answered
+}
+
+/// A four-by-four-eight WebP animation of `frames` frames, each frame flat at a shade of its own place
+/// in the run, written by the same libwebp that reads it back.
+fn a_webp_of_places(path: &Path, frames: usize) {
+    let dimensions = (8u32, 8u32);
+    let mut encoder = webp_animation::Encoder::new(dimensions).expect("a WebP encoder");
+    for index in 0..frames {
+        let shade = (index * 40) as u8;
+        let pixels: Vec<u8> = [shade, shade, shade, 255]
+            .into_iter()
+            .cycle()
+            .take((dimensions.0 * dimensions.1 * 4) as usize)
+            .collect();
+        encoder
+            .add_frame(&pixels, index as i32 * 100)
+            .expect("a written frame");
+    }
+    let bytes = encoder
+        .finalize(frames as i32 * 100)
+        .expect("a written animation");
+    std::fs::write(path, bytes.as_ref()).expect("a written WebP");
+}
+
+/// An animated PNG of `frames` two-by-two frames, written by hand: the `image` crate reads an APNG but
+/// writes only a still one, and a fixture that is not a real APNG would prove nothing about the
+/// decoder's own frame walk. Every frame's fallback colour is its place in the run.
+fn an_apng_of_places(path: &Path, frames: usize) {
+    /// The CRC-32 every PNG chunk is sealed with.
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// One chunk: its length, its kind and body, and the CRC over both.
+    fn chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut sealed = kind.to_vec();
+        sealed.extend_from_slice(body);
+
+        let mut chunk = (body.len() as u32).to_be_bytes().to_vec();
+        chunk.extend_from_slice(&sealed);
+        chunk.extend_from_slice(&crc32(&sealed).to_be_bytes());
+        chunk
+    }
+
+    /// A frame's two rows as the zlib stream an image chunk carries: a stored deflate block, which is
+    /// the bytes themselves with a length in front of them.
+    fn a_frame_of_place(place: u8) -> Vec<u8> {
+        let mut rows = Vec::new();
+        for _ in 0..2 {
+            rows.push(0); // the row's filter: none
+            rows.extend((0..2u8).flat_map(|column| [place, column, 0, 255]));
+        }
+
+        let mut stream = vec![0x78, 0x01, 0x01];
+        stream.extend_from_slice(&(rows.len() as u16).to_le_bytes());
+        stream.extend_from_slice(&(!(rows.len() as u16)).to_le_bytes());
+        stream.extend_from_slice(&rows);
+        let (mut low, mut high) = (1u32, 0u32);
+        for byte in &rows {
+            low = (low + u32::from(*byte)) % 65_521;
+            high = (high + low) % 65_521;
+        }
+        stream.extend_from_slice(&((high << 16) | low).to_be_bytes());
+
+        stream
+    }
+
+    let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut image = 2u32.to_be_bytes().to_vec();
+    image.extend_from_slice(&2u32.to_be_bytes());
+    // Eight bits a channel, RGBA, and the three methods a PNG has only one of.
+    image.extend_from_slice(&[8, 6, 0, 0, 0]);
+    bytes.extend(chunk(b"IHDR", &image));
+
+    let mut control = (frames as u32).to_be_bytes().to_vec();
+    control.extend_from_slice(&0u32.to_be_bytes()); // looping for ever
+    bytes.extend(chunk(b"acTL", &control));
+
+    // Every frame's control and image chunks share one running sequence number.
+    let mut sequence = 0u32;
+    for place in 0..frames {
+        // A two-by-two frame at the canvas's own origin, a tenth of a second long, disposed of by
+        // leaving it and blended by covering what is under it.
+        let mut frame_control = sequence.to_be_bytes().to_vec();
+        sequence += 1;
+        frame_control.extend_from_slice(&2u32.to_be_bytes());
+        frame_control.extend_from_slice(&2u32.to_be_bytes());
+        frame_control.extend_from_slice(&0u32.to_be_bytes());
+        frame_control.extend_from_slice(&0u32.to_be_bytes());
+        frame_control.extend_from_slice(&1u16.to_be_bytes());
+        frame_control.extend_from_slice(&10u16.to_be_bytes());
+        frame_control.extend_from_slice(&[0, 0]);
+        bytes.extend(chunk(b"fcTL", &frame_control));
+
+        if place == 0 {
+            // The first frame is the file's own image, so the animation begins at the file's head
+            // rather than at a thumbnail the decoder would have to step over.
+            bytes.extend(chunk(b"IDAT", &a_frame_of_place(place as u8)));
+        } else {
+            let mut data = sequence.to_be_bytes().to_vec();
+            sequence += 1;
+            data.extend_from_slice(&a_frame_of_place(place as u8));
+            bytes.extend(chunk(b"fdAT", &data));
+        }
+    }
+    bytes.extend(chunk(b"IEND", &[]));
+
+    std::fs::write(path, bytes).expect("a written APNG");
+}

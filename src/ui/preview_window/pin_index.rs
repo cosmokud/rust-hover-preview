@@ -178,6 +178,18 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
 
     let path = path.to_path_buf();
     std::thread::spawn(move || {
+        // **The walk is a fallback an index is only owed for, and it must not outrun the picture.**
+        // It reads the same file the player is streaming at the same time, and a frame of a WebP is a
+        // whole `VP8` image decoded — so a walk at the picture's own priority takes the cores the
+        // playback's multi-threaded decode is using and the picture plays slow until the walk is done.
+        // Below normal, the player is answered first and the index is filled in behind it.
+        unsafe {
+            let _ = windows::Win32::System::Threading::SetThreadPriority(
+                windows::Win32::System::Threading::GetCurrentThread(),
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
+
         // Every frame the walk answers is pushed as it arrives rather than at the end of the file:
         // a hand that starts dragging a moment after the pin came up is already served by the
         // frames that have been read, and one that drags while the rest is still being read follows
@@ -389,8 +401,11 @@ fn walk_animated_webp(
     let Some(buffer) = read_within_budget(path) else {
         return;
     };
+    // One thread: the walk is already on a thread of its own and below the picture's priority, so
+    // libwebp's own threads here would only be cores taken from the playback decoding beside it (see
+    // `start`).
     let options = webp_animation::DecoderOptions {
-        use_threads: true,
+        use_threads: false,
         color_mode: webp_animation::ColorMode::Bgra,
     };
     let Ok(decoder) = webp_animation::Decoder::new_with_options(buffer.as_slice(), options) else {
