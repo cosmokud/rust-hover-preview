@@ -1201,3 +1201,15 @@ pub(in super::super) fn open_config_file() {
         crate::app::hand_off::open(&crate::paths::plain_path(&path), None);
     }
 }
+
+/// Which engine is asked when the chosen Office engine cannot read a document, from
+/// `Engine → Office Engine → Fallback`.
+///
+/// Nothing on screen is rebuilt, for the reason the engine choice rebuilds nothing: the choice
+/// is read where a preview is begun, and a document already up keeps the page it was drawn from
+/// (see `engines_in_effect`).
+pub(in super::super) fn set_office_fallback(fallback: crate::config::config::OfficeFallback) {
+    commit_config(|config| {
+        config.office_fallback = fallback;
+    });
+}

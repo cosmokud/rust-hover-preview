@@ -248,6 +248,71 @@ impl OfficeEngine {
     }
 }
 
+/// Which engine is asked when the chosen Office engine cannot read a document, as the tray's
+/// `Engine → Office Engine → Fallback` lists it.
+///
+/// `Best` is the machine's own answer: Microsoft Office first, then LibreOffice, then the two
+/// command-line converters, each skipped where it is not installed. The others name one engine
+/// plainly. The fallback is only reached for a document the engine in front of it does not read
+/// at all (see `office_formats::for_document`), not for one it reads and then fails on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeFallback {
+    /// The first engine this machine has, in the order the app prefers them.
+    Best,
+    MicrosoftOffice,
+    LibreOffice,
+    OnlyOffice,
+    WordCraft,
+}
+
+impl OfficeFallback {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::MicrosoftOffice => "microsoft_office",
+            Self::LibreOffice => "libreoffice",
+            Self::OnlyOffice => "onlyoffice",
+            Self::WordCraft => "wordcraft",
+        }
+    }
+
+    /// The name the tray lists this fallback under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best",
+            Self::MicrosoftOffice => "Microsoft Office",
+            Self::LibreOffice => "LibreOffice",
+            Self::OnlyOffice => "ONLYOFFICE",
+            Self::WordCraft => "WordCraft",
+        }
+    }
+
+    /// The one engine this names, or `None` for `Best`, which is a walk of them all.
+    pub fn engine(self) -> Option<OfficeEngine> {
+        match self {
+            Self::Best => None,
+            Self::MicrosoftOffice => Some(OfficeEngine::MicrosoftOffice),
+            Self::LibreOffice => Some(OfficeEngine::LibreOffice),
+            Self::OnlyOffice => Some(OfficeEngine::OnlyOffice),
+            Self::WordCraft => Some(OfficeEngine::WordCraft),
+        }
+    }
+
+    /// The fallback a `config.ini` value names, or `None` for one that is neither.
+    pub(crate) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "best" | "auto" => Some(Self::Best),
+            "microsoft_office" | "microsoft office" | "msoffice" | "office" => {
+                Some(Self::MicrosoftOffice)
+            }
+            "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
+            "onlyoffice" | "only office" => Some(Self::OnlyOffice),
+            "wordcraft" | "word craft" => Some(Self::WordCraft),
+            _ => None,
+        }
+    }
+}
+
 /// Which engine plays a video, as the tray's `Engine -> Select Engine -> Video` lists it.
 ///
 /// `Best` is the machine's own answer and the default: mpv wherever it is installed, and
@@ -1265,6 +1330,20 @@ mod tests {
             OfficeEngine::WordCraft,
         ] {
             assert_eq!(OfficeEngine::from_str(engine.as_str()), Some(engine));
+        }
+    }
+
+    /// And every fallback, including the walk that names no one engine.
+    #[test]
+    fn a_fallback_round_trips_through_its_name() {
+        for fallback in [
+            OfficeFallback::Best,
+            OfficeFallback::MicrosoftOffice,
+            OfficeFallback::LibreOffice,
+            OfficeFallback::OnlyOffice,
+            OfficeFallback::WordCraft,
+        ] {
+            assert_eq!(OfficeFallback::from_str(fallback.as_str()), Some(fallback));
         }
     }
 }

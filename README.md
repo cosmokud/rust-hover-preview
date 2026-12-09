@@ -270,14 +270,16 @@ The `[office]` list is drawn by Microsoft Office where it is installed, and by L
 - **ONLYOFFICE** runs `docbuilder.exe` from [ONLYOFFICE Document Builder](https://api.onlyoffice.com/docs/document-builder/). Its free build puts a watermark on what it writes; the commercial license removes it.
 - **WordCraft** runs `wordcraft-cli.exe` from [WordCraft](https://getartcraft.com/apps/wordcraft), an open-source word processor that reads and writes OMML equations.
 
-Each row has a **Default detection path** and a **(…)** item. The first is the program found on the machine; the second opens a file dialog for one anywhere, and the program pointed at is used instead of the detected one. Choosing either row also makes that engine the one Office documents are asked of.
+Each converter row has two path items, written as the paths themselves and shortened from the front like the `MPV` row: the first is the program found on the machine (`Not detected` where there is none), and the second is `(…)` until a program is picked, then that path. A radio mark says which one is in use, and choosing either also makes that engine the one Office documents are asked of.
+
+Below the engines, after a separator, **Fallback** chooses what is asked when the chosen engine cannot read a document at all: `Best` (the default) walks Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft and takes the first one installed, while a named engine is that one alone. It is a format-level fallback, not a retry of a document the engine read and then failed on.
 
 Where they are looked for, in order:
 
 - **ONLYOFFICE:** `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `%ProgramFiles%\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `onlyoffice\docbuilder.exe` beside a portable `config.ini`, then `docbuilder.exe` on the `PATH`. The SDK is an archive rather than an installer: download the Windows x64 zip from [DocumentBuilder's releases](https://github.com/ONLYOFFICE/DocumentBuilder/releases) and unpack it into one of those folders, or point at it with `(…)`.
 - **WordCraft:** `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft\wordcraft-cli.exe` (the MSI's per-user default), then `%ProgramFiles%\ArtCraft\WordCraft\wordcraft-cli.exe` (installed for every user), then `wordcraft\wordcraft-cli.exe` beside a portable `config.ini`, then `wordcraft-cli.exe` on the `PATH`.
 
-A path pointed at in the tray is kept in `config.ini` as `onlyoffice_path` or `wordcraft_path`; an empty one means the detection above. A path that has gone is not fatal — what is installed is used instead.
+A path pointed at in the tray is kept in `config.ini` as `onlyoffice_path` or `wordcraft_path`; an empty one means the detection above. A path that has gone is not fatal — what is installed is used instead. The fallback is `office_fallback`.
 
 ### Optional: Enable Camera Raw and More Pictures (ImageMagick)
 

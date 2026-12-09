@@ -5,8 +5,8 @@
 //! (verified by `tray::tests`).
 
 use crate::config::config::{
-    AudioSeek, AvoidMode, EngineIdle, PinEndOfFile, PreviewScale, TextTheme, TransparentBackground,
-    VideoEngine, VOLUME_CHOICES,
+    AudioSeek, AvoidMode, EngineIdle, OfficeFallback, PinEndOfFile, PreviewScale, TextTheme,
+    TransparentBackground, VideoEngine, VOLUME_CHOICES,
 };
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -30,7 +30,7 @@ pub(super) const MPV_COMMANDS: u16 = 8;
 pub(super) const INSTALL_COMMANDS: u16 = 7;
 
 /// The command-line Office engines, in the order the Office Engine submenu lists them, and how
-/// many rows each one's path submenu has: `Default detection path` and the picker.
+/// many rows each one's path submenu has: the detected program and the picker.
 pub(super) use crate::engines::cli_office_render::ENGINES as OFFICE_CLI_ENGINES;
 pub(super) const OFFICE_CLI_PATH_ITEMS: usize = 2;
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
@@ -63,6 +63,15 @@ pub(super) const ZOOM_BACKGROUND_CHOICES: [TransparentBackground; 3] = [
     TransparentBackground::Black,
     TransparentBackground::White,
     TransparentBackground::Checkerboard,
+];
+
+/// The fallbacks `Engine → Office Engine → Fallback` offers, in the order it lists them.
+pub(super) const OFFICE_FALLBACK_CHOICES: [OfficeFallback; 5] = [
+    OfficeFallback::Best,
+    OfficeFallback::MicrosoftOffice,
+    OfficeFallback::LibreOffice,
+    OfficeFallback::OnlyOffice,
+    OfficeFallback::WordCraft,
 ];
 
 pub(super) const AUDIO_SEEK_CHOICES: [AudioSeek; 4] = [
@@ -366,6 +375,7 @@ define_tray_ids! {
     ID_TRAY_CODEC_BASE : CODEC_COMMANDS,
     ID_TRAY_MPV_BASE : MPV_COMMANDS,
     ID_TRAY_OFFICE_PATH_BASE : OFFICE_CLI_ENGINES.len() * OFFICE_CLI_PATH_ITEMS,
+    ID_TRAY_OFFICE_FALLBACK_BASE : OFFICE_FALLBACK_CHOICES.len(),
     ID_TRAY_INSTALL_BASE : INSTALL_COMMANDS,
     ID_TRAY_THEME_CUSTOM_BASE : MAX_TRAY_CUSTOM_THEMES,
 }

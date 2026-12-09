@@ -23,8 +23,8 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale, TextTheme,
-    TransparentBackground, TriggerKeyMode, VideoEngine,
+    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale,
+    TextTheme, TransparentBackground, TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -550,6 +550,11 @@ impl AppConfig {
             CONFIG_SECTION,
             "office_engine",
             Some(self.office_engine.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "office_fallback",
+            Some(self.office_fallback.as_str().to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -1377,6 +1382,11 @@ impl AppConfig {
         if let Some(value) = ini.get(CONFIG_SECTION, "office_engine") {
             if let Some(engine) = OfficeEngine::from_str(&value) {
                 self.office_engine = engine;
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "office_fallback") {
+            if let Some(fallback) = OfficeFallback::from_str(&value) {
+                self.office_fallback = fallback;
             }
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "video_engine") {

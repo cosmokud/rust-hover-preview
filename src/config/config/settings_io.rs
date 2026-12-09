@@ -239,6 +239,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "mpv_path",
             "office_engine",
             "office_engine_idle",
+            "office_fallback",
             "onlyoffice_path",
             "video_engine",
             "video_engine_fallback",

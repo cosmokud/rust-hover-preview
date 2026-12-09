@@ -4,7 +4,7 @@
 
 ### Added
 
-- **ONLYOFFICE and WordCraft can draw Office documents.** `Engine → Office Engine` lists both beside Microsoft Office and LibreOffice. Each row opens a submenu with `Default detection path` and `(…)`: the first uses the program found on the machine, the second opens a file dialog for `docbuilder.exe` or `wordcraft-cli.exe` anywhere, and the pointed-at program is used instead of the detected one. The chosen path is kept as `onlyoffice_path` or `wordcraft_path` in `config.ini`. ONLYOFFICE's free Document Builder watermarks what it writes; WordCraft is open source and knows OMML equations.
+- **ONLYOFFICE and WordCraft can draw Office documents.** `Engine → Office Engine` lists both beside Microsoft Office and LibreOffice. Each row opens a submenu of two paths, shortened from the front like the MPV row: the program detected on the machine (`Not detected` where there is none), and `(…)` or the program picked in a file dialog. The radio mark says which is in use, and choosing either also selects that engine. The chosen path is kept as `onlyoffice_path` or `wordcraft_path` in `config.ini`. Below the engines, a `Fallback` submenu chooses what is asked when the chosen one cannot read a document: `Best` walks Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft, or a named engine alone. ONLYOFFICE's free Document Builder watermarks what it writes; WordCraft is open source and knows OMML equations.
 
 ## [0.6.6] - 2026-12-08
 

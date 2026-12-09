@@ -2134,6 +2134,7 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
                     ids::ANIMATED_WEBP_BUDGET_CHOICES_MB.len() as u16
                 }
                 "OTHERS_CACHE_SIZE_CHOICES_MB" => ids::OTHERS_CACHE_SIZE_CHOICES_MB.len() as u16,
+                "OFFICE_FALLBACK_CHOICES" => ids::OFFICE_FALLBACK_CHOICES.len() as u16,
                 "DOCUMENT_SCALE_CHOICES" => DOCUMENT_SCALE_CHOICES.len() as u16,
                 "BITMAP_SCALE_CHOICES" => BITMAP_SCALE_CHOICES.len() as u16,
                 "AUDIO_SCALE_CHOICES" => AUDIO_SCALE_CHOICES.len() as u16,
@@ -2583,5 +2584,67 @@ fn a_pointed_at_office_program_is_written_and_cleared() {
     assert!(
         config.wordcraft_path.is_empty(),
         "the default row clears the pointed-at path"
+    );
+}
+
+/// The Office Engine submenu is the four engines and then the fallback, after the separator:
+/// the order the user reads, and the ids the click is resolved against.
+#[test]
+fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
+    use crate::shell::tray::ids::{OFFICE_CLI_PATH_ITEMS, OFFICE_FALLBACK_CHOICES};
+    use submenus::append_office_engine_menu;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetSubMenu,
+    };
+
+    let parent = unsafe { CreatePopupMenu().unwrap() };
+    append_office_engine_menu(parent, &crate::config::config::AppConfig::default());
+
+    let menu = unsafe { GetSubMenu(parent, 0) };
+    assert_eq!(
+        unsafe { GetMenuItemCount(menu) },
+        6,
+        "Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, a separator and Fallback"
+    );
+
+    for row in 2..=3 {
+        let converter = unsafe { GetSubMenu(menu, row) };
+        assert!(
+            !converter.is_invalid(),
+            "a converter row opens its path submenu"
+        );
+        assert_eq!(
+            unsafe { GetMenuItemCount(converter) },
+            OFFICE_CLI_PATH_ITEMS as i32,
+            "the detected program and the picker"
+        );
+    }
+
+    let fallback = unsafe { GetSubMenu(menu, 5) };
+    assert_eq!(
+        unsafe { GetMenuItemCount(fallback) },
+        OFFICE_FALLBACK_CHOICES.len() as i32,
+        "every fallback is listed"
+    );
+
+    unsafe {
+        let _ = DestroyMenu(parent);
+    }
+}
+
+/// A converter's path rows are written as the paths themselves, shortened from the front the
+/// way the MPV row's installs are: the executable's name and the folder that says which
+/// converter it is stay readable.
+#[test]
+fn a_converter_row_names_the_program_it_runs() {
+    assert_eq!(
+        submenus::path_row_label(
+            PathBuf::from(
+                r"C:\Users\HDP\AppData\Local\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe"
+            )
+            .as_path(),
+            submenus::OFFICE_LABEL_BUDGET
+        ),
+        "…\\Programs\\ONLYOFFICE\\DocumentBuilder\\docbuilder.exe"
     );
 }

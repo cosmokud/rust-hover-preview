@@ -731,6 +731,7 @@ const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("model_scale", "50"),
     ("office_engine", "libreoffice"),
     ("office_engine_idle", "30"),
+    ("office_fallback", "microsoft_office"),
     ("pin_minimize_to", "taskbar"),
     ("pin_scaling_mode", "use_scaling_settings"),
     ("pin_mode_audio_end_of_file", "pause"),

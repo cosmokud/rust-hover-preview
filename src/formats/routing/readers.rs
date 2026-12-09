@@ -55,7 +55,12 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
         // (see `office_formats::for_document`). A document of LibreOffice's own lists has no
         // Office application behind it, so it is always LibreOffice's.
         Reader::LibreOffice => {
-            let chosen = OfficeEngine::for_document(config, config.office_engine, path);
+            let chosen = OfficeEngine::for_document(
+                config,
+                config.office_engine,
+                config.office_fallback,
+                path,
+            );
 
             match chosen {
                 Some(OfficeEngine::LibreOffice) => {

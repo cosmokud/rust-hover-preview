@@ -18,13 +18,13 @@ use super::ids::{
     BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
     ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_LIBRE, ID_TRAY_ENGINE_OFFICE_MS,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_OFFICE_PATH_BASE,
+    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE,
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
     ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
     ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_CLI_ENGINES,
-    OFFICE_CLI_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS,
-    VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    OFFICE_CLI_PATH_ITEMS, OFFICE_FALLBACK_CHOICES, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
+    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -39,6 +39,7 @@ use crate::config::config::{
     DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS,
     DEFAULT_VIDEO_ENGINE,
 };
+use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
 use crate::formats::codecs::{self, Row};
 use std::path::{Path, PathBuf};
@@ -1318,16 +1319,60 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         )
     };
 
+    // What is asked when the engine above cannot read the document at all: a choice of its
+    // own, below the engines rather than among them.
+    let _ = unsafe { AppendMenuW(office_menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    append_office_fallback_menu(office_menu, snap);
+
     let _ = office_menu_guard.append_to(parent, MF_STRING, w!("Office Engine"));
+}
+
+/// The `Fallback` submenu: which engine is asked when the chosen one cannot read a document.
+///
+/// It is the only row of the Office Engine submenu that is not an engine in its own right, and
+/// it is listed below a separator for that reason. `Best` is the app's own walk of the engines
+/// this machine has; a named one is that engine alone (see `office_formats::engine_chain`).
+fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+
+    for (index, fallback) in OFFICE_FALLBACK_CHOICES.iter().enumerate() {
+        append_labeled_item(
+            menu,
+            MF_STRING,
+            ID_TRAY_OFFICE_FALLBACK_BASE + index as u16,
+            fallback.label(),
+        );
+    }
+
+    if let Some(index) = OFFICE_FALLBACK_CHOICES
+        .iter()
+        .position(|choice| *choice == snap.office_fallback)
+    {
+        let _ = unsafe {
+            CheckMenuRadioItem(
+                menu,
+                ID_TRAY_OFFICE_FALLBACK_BASE as u32,
+                (ID_TRAY_OFFICE_FALLBACK_BASE + OFFICE_FALLBACK_CHOICES.len() as u16 - 1) as u32,
+                (ID_TRAY_OFFICE_FALLBACK_BASE + index as u16) as u32,
+                MF_BYCOMMAND.0,
+            )
+        };
+    }
+
+    let _ = menu_guard.append_to(parent, MF_STRING, w!("Fallback"));
 }
 
 /// One command-line converter's row: the engine itself, and under it where its program comes
 /// from.
 ///
-/// The two rows under it are one radio group: `Default detection path` is the program found on
-/// this machine, and the picker is a program the user chose. The picker is always enabled, so a
-/// machine that has never had the engine can still be pointed at one, and choosing the default
-/// row is the way back from a choice that has gone.
+/// The two rows under it are one radio group: the program found on this machine, and the one
+/// the user pointed at. Each is written as the path it is, shortened from the front the way the
+/// `MPV` row's installs are, and the picker is always enabled: a machine that has never had the
+/// engine can still be pointed at one, and choosing the detected row is the way back from a
+/// choice that has gone.
 fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -1342,16 +1387,28 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     };
     let base = ID_TRAY_OFFICE_PATH_BASE + (position * OFFICE_CLI_PATH_ITEMS) as u16;
 
-    // The pointed-at program is marked only while it is still there: a path that has gone
-    // is not the one run, and what is installed answers instead (see `program_in`).
-    let manual = match engine {
-        OfficeEngine::OnlyOffice => Path::new(snap.onlyoffice_path.trim()).is_file(),
-        OfficeEngine::WordCraft => Path::new(snap.wordcraft_path.trim()).is_file(),
-        _ => false,
+    let manual_path = match engine {
+        OfficeEngine::OnlyOffice => snap.onlyoffice_path.trim(),
+        OfficeEngine::WordCraft => snap.wordcraft_path.trim(),
+        _ => "",
     };
 
-    append_labeled_item(menu, MF_STRING, base, "Default detection path");
-    append_labeled_item(menu, MF_STRING, base + 1, "(…)");
+    // The pointed-at program is marked only while it is still there: a path that has gone
+    // is not the one run, and what is installed answers instead (see `program_in`).
+    let manual = !manual_path.is_empty() && Path::new(manual_path).is_file();
+
+    let detected_label = cli_office_render::detected_program(engine)
+        .as_deref()
+        .map(|path| path_row_label(path, OFFICE_LABEL_BUDGET))
+        .unwrap_or_else(|| "Not detected".to_string());
+    let manual_label = if manual_path.is_empty() {
+        "(…)".to_string()
+    } else {
+        path_row_label(Path::new(manual_path), OFFICE_LABEL_BUDGET)
+    };
+
+    append_labeled_item(menu, MF_STRING, base, &detected_label);
+    append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
 
     let chosen = if manual { base + 1 } else { base };
     let _ = unsafe {
@@ -1375,6 +1432,10 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
 
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
+
+/// The most characters a converter row's path may take: enough for the executable's own name
+/// and the folder that says which converter it is, and no more.
+pub(super) const OFFICE_LABEL_BUDGET: usize = 52;
 
 /// The `Away Timer` submenu: how long Explorer may be out of reach before an
 /// engine set to `Until Away` is let go. The setting it asks
@@ -1793,14 +1854,20 @@ pub(super) const MPV_LABEL_BUDGET: usize = 21;
 /// What one install reads as in the `MPV` row's submenu: the path as it stands under the budget,
 /// and the tail of it after the house ellipsis past it.
 pub(super) fn mpv_row_label(path: &Path) -> String {
+    path_row_label(path, MPV_LABEL_BUDGET)
+}
+
+/// The same for any row that names a program: the path as it stands under `budget` characters,
+/// shortened from the front with whole components kept from the end.
+pub(super) fn path_row_label(path: &Path, budget: usize) -> String {
     let shown = path.to_string_lossy();
 
-    if shown.chars().count() <= MPV_LABEL_BUDGET {
+    if shown.chars().count() <= budget {
         return shown.into_owned();
     }
 
     // The `…` and the separator after it take two of the budget; the rest is the tail.
-    let room = MPV_LABEL_BUDGET.saturating_sub(2);
+    let room = budget.saturating_sub(2);
     let mut kept: Vec<&str> = Vec::new();
     let mut width = 0;
 

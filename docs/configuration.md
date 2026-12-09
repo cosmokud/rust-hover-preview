@@ -136,6 +136,7 @@ afk_timer_seconds=60
 libreoffice_idle=away
 office_engine=microsoft_office
 office_engine_idle=away
+office_fallback=best
 onlyoffice_path=
 video_engine=best
 video_engine_idle=away
@@ -259,7 +260,8 @@ volume=100
   - A pin that has to wait shows a spinner of its own in the middle of itself, drawn over the file it is still showing rather than in place of it, and the window is never hidden while it waits.
   - A hover whose wait ends with nothing to show ends as the cross a pinned window shows for the same failure, in the box the wait had, and comes down three seconds later.
 - `office_engine`: `microsoft_office` default, falls back to LibreOffice when needed; `libreoffice`, which always uses LibreOffice; `onlyoffice`, which uses ONLYOFFICE Document Builder; or `wordcraft`, which uses WordCraft's CLI. A command-line engine that is missing falls back to the application or LibreOffice, and the tray row is marked where it cannot be started. Read where a preview begins, the way `video_engine` is.
-  - The tray's **Engine → Office Engine** lists all four. The ONLYOFFICE and WordCraft rows open a submenu with **Default detection path** and **(…)**; the second opens a file dialog for `docbuilder.exe` or `wordcraft-cli.exe` anywhere, and the program pointed at is used instead of the one detected. Choosing either row also selects that engine.
+  - The tray's **Engine → Office Engine** lists all four. The ONLYOFFICE and WordCraft rows open a submenu of two paths, shortened from the front: the program detected on the machine (`Not detected` where there is none), and `(…)` or the program picked in the file dialog. The radio mark says which is in use, and choosing either also selects that engine.
+- `office_fallback`: what is asked when the chosen engine cannot read a document at all: `best` (default), `microsoft_office`, `libreoffice`, `onlyoffice` or `wordcraft`. `Best` tries Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft in that order and takes the first one installed; a named one is that engine alone. The tray's **Engine → Office Engine → Fallback** writes it. It is a format-level fallback, not a retry after a failed render.
 - `video_engine`: which engine plays a video: `best` (default), `mpv`, `ffmpeg`, `native`, or `hybrid`.
   - **Best** is the machine's own answer — mpv where it is installed, and otherwise `hybrid` where FFmpeg is installed (the media engine draws a film at or under 3.2 megapixels, FFmpeg's player takes a larger one or one it could not measure) and `native` where neither is.
   - `mpv` names mpv alone, `native` names the media engine alone, `ffmpeg` names `ffplay` alone, and `hybrid` states that size rule plainly.

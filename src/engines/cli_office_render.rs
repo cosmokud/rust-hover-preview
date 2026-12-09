@@ -168,6 +168,16 @@ pub fn program_in(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
         }
     }
 
+    detected_program(engine)
+}
+
+/// The program the machine's own folders and `PATH` answer with, whatever the user has pointed
+/// at: what the tray's detection row shows, and what is run when no pointed-at path is there.
+pub fn detected_program(engine: OfficeEngine) -> Option<PathBuf> {
+    if !engine.is_cli() {
+        return None;
+    }
+
     candidates(engine)
         .into_iter()
         .find(|candidate| candidate.is_file())
