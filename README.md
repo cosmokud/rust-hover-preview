@@ -265,21 +265,15 @@ Or download the official installer from [https://www.libreoffice.org/download/](
 
 ### Optional: Enable ONLYOFFICE or WordCraft for Office Documents
 
-The `[office]` list is drawn by Microsoft Office where it is installed, and by LibreOffice where it is not. The tray's `Engine → Office Engine` also offers two command-line converters, for a machine that would rather a Word page came out of one of them:
+Install **WordCraft** with winget:
 
-- **ONLYOFFICE** runs `docbuilder.exe` from [ONLYOFFICE Document Builder](https://api.onlyoffice.com/docs/document-builder/). Its free build puts a watermark on what it writes; the commercial license removes it.
-- **WordCraft** runs `wordcraft-cli.exe` from [WordCraft](https://getartcraft.com/apps/wordcraft), an open-source word processor that reads and writes OMML equations.
+```text
+winget install -e --id ArtCraft.WordCraft
+```
 
-Each of the LibreOffice and converter rows has two path items, written as the paths themselves and shortened from the front like the `MPV` row: the first is the program found on the machine (`Not detected` where there is none), and the second is `(…)` until a program is picked, then that path. There is one bullet for the engine in force — on Microsoft Office here, or on the active path row inside LibreOffice's, ONLYOFFICE's or WordCraft's submenu — and none on a popup engine's parent row or in another popup engine's submenu. Choosing either path row also makes that engine the one Office documents are asked of.
+Or download it from [WordCraft](https://getartcraft.com/apps/wordcraft) and run the suggested `.msi` (or unpack the portable zip).
 
-Below the engines, after a separator, **Fallback** chooses what is asked when the chosen engine cannot read a document at all: `Best` (the default) walks Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft and takes the first one installed, while a named engine is that one alone. It is a format-level fallback, not a retry of a document the engine read and then failed on.
-
-Where they are looked for, in order:
-
-- **ONLYOFFICE:** `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `%ProgramFiles%\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `onlyoffice\docbuilder.exe` beside a portable `config.ini`, then `docbuilder.exe` on the `PATH`. The SDK is an archive rather than an installer: download the Windows x64 zip from [DocumentBuilder's releases](https://github.com/ONLYOFFICE/DocumentBuilder/releases) and unpack it into one of those folders, or point at it with `(…)`.
-- **WordCraft:** `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft\wordcraft-cli.exe` (the MSI's per-user default), then `%ProgramFiles%\ArtCraft\WordCraft\wordcraft-cli.exe` (installed for every user), then `wordcraft\wordcraft-cli.exe` beside a portable `config.ini`, then `wordcraft-cli.exe` on the `PATH`.
-
-A path pointed at in the tray is kept in `config.ini` as `libreoffice_path`, `onlyoffice_path` or `wordcraft_path`; an empty one means the detection above. A path that has gone is not fatal — what is installed is used instead. The fallback is `office_fallback`.
+**ONLYOFFICE** has no winget package for the part this app uses: Document Builder is an SDK archive, not an installer. Download the Windows x64 zip from [ONLYOFFICE Document Builder](https://api.onlyoffice.com/docs/document-builder/), unpack it anywhere convenient, and point the app at its `docbuilder.exe` with `(…)` under `Engine → Office Engine → ONLYOFFICE` in the tray. Its free build watermarks what it writes.
 
 ### Optional: Enable Camera Raw and More Pictures (ImageMagick)
 
