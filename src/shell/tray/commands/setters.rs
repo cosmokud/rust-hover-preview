@@ -23,6 +23,7 @@ use super::super::ids::{
     ANIMATED_WEBP_BUDGET_CHOICES_MB, AUDIO_SEEK_CHOICES, AVOID_CHOICES, BITMAP_SCALE_CHOICES,
     DECODE_BUDGET_CHOICES_GB, DISK_CACHE_SIZE_CHOICES_MB, IMAGE_CACHE_SIZE_CHOICES_MB,
     OTHERS_CACHE_SIZE_CHOICES_MB, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, TRAY_CUSTOM_THEMES,
+    TRAY_HWND,
 };
 use super::super::submenus::{
     afk_timer_secs_at, audio_scale_at, background_at, dds_background_at, document_scale_at,
@@ -41,8 +42,16 @@ use crate::config::config::{
     PreviewScale, PreviewType, TextTheme, TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
+use crate::engines::cli_office_render;
 use crate::formats::codecs;
 use crate::{app::startup, CONFIG};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 
 /// What the trigger key does is a setting rather than a view of one, so the preview
 /// on screen is rebuilt: in disable mode a held key is what keeps previews away, and
@@ -294,8 +303,10 @@ pub(in super::super) fn set_mpv_engine_idle(index: u16) {
     });
 }
 
-/// How long the Office engines are kept after their families' last pages, from
-/// `Engine → Microsoft Office TTL`.
+/// How long the Office engines are kept after their last pages, from
+/// `Engine → Office Engine TTL`: one setting for Microsoft Office and
+/// LibreOffice at the same time, the two applications this app holds between
+/// hovers (see `office_render` and `libreoffice_render`).
 ///
 /// Nothing is rebuilt here and nothing on screen changes. An engine that is being
 /// let go sooner is let go by the worker the next time it looks — which is twice a
@@ -323,7 +334,7 @@ pub(in super::super) fn set_office_engine_idle(index: u16) {
 /// true of the document on screen: every box change and every step asked again, and a page
 /// keyed by the engine that drew it was asked of the other one.
 ///
-/// What is ended here is this app's own Office applications, at the moment the render engine
+/// What is ended here is this app's own Office applications, at the moment another engine
 /// becomes the one to ask: they were started for pages this choice now takes elsewhere, and
 /// the document on screen keeps the page the engine it was begun with gave it rather than
 /// being asked for again (see `engines_in_effect`, `document_cache`). A user's own Word or
@@ -333,9 +344,99 @@ pub(in super::super) fn set_office_engine(engine: OfficeEngine) {
         config.office_engine = engine;
     });
 
-    if engine == OfficeEngine::LibreOffice {
+    if engine != OfficeEngine::MicrosoftOffice {
         send_preview(PreviewMessage::StopEngines);
     }
+}
+
+/// Which program an Office engine with a program of its own runs — LibreOffice and the two
+/// converters — from the rows under its `Engine → Office Engine` name: `None` is the default
+/// detection path and a path is the program the user pointed at.
+///
+/// Choosing either row also makes that engine the one Office documents are asked of: the rows
+/// are under the engine's name, so a click there is a click on the engine. Nothing on screen is
+/// rebuilt, for the reason `set_office_engine` gives.
+pub(in super::super) fn set_office_engine_path(engine: OfficeEngine, path: Option<&Path>) {
+    if !matches!(
+        engine,
+        OfficeEngine::LibreOffice | OfficeEngine::OnlyOffice | OfficeEngine::WordCraft
+    ) {
+        return;
+    }
+
+    let chosen = path.map(|path| path.to_string_lossy().into_owned());
+
+    publish_config_change(
+        |config| {
+            config.office_engine = engine;
+            match engine {
+                OfficeEngine::LibreOffice => {
+                    config.libreoffice_path = chosen.unwrap_or_default();
+                }
+                OfficeEngine::OnlyOffice => {
+                    config.onlyoffice_path = chosen.unwrap_or_default();
+                }
+                OfficeEngine::WordCraft => {
+                    config.wordcraft_path = chosen.unwrap_or_default();
+                }
+                _ => {}
+            }
+        },
+        &[PreviewMessage::StopEngines],
+    );
+}
+
+/// Ask the user for the program an Office engine runs, and use it.
+pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
+    let Some(path) = pick_program(engine) else {
+        return;
+    };
+
+    set_office_engine_path(engine, Some(&path));
+}
+
+/// The file dialog behind the picker, started at whatever program is in use now.
+fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32 * 1024];
+
+    let current = match engine {
+        OfficeEngine::LibreOffice => crate::engines::libreoffice_render::program(),
+        _ => cli_office_render::program(engine),
+    };
+    if let Some(current) = current {
+        for (slot, unit) in buffer
+            .iter_mut()
+            .zip(current.to_string_lossy().encode_utf16())
+        {
+            *slot = unit;
+        }
+    }
+
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = format!("Choose the program {} runs", engine.label())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+
+    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+        return Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])));
+    }
+
+    None
 }
 
 /// Which engine plays a video, from `Engine → Video Engine`.
@@ -409,25 +510,6 @@ pub(in super::super) fn set_f3d_idle(index: u16) {
 
     commit_config(|config| {
         config.f3d_idle = idle;
-    });
-}
-
-/// How long the LibreOffice engine is kept after the last page it drew, from
-/// `Engine → LibreOffice TTL`. `Until away` is the AFK timer and a time is the engine's own
-/// (see `EngineIdle`).
-///
-/// Nothing is rebuilt here either, and nothing has to be: the engine thread reads the setting
-/// every second while it waits for documents, so a shorter time applies to the engine that is
-/// already running, and `Never (0 seconds)` — the bottom of the list — lets go of one within the
-/// second. An engine that is kept is a process this app holds and ends itself; a setting of
-/// `Indefinitely` keeps it for the rest of the run (see `libreoffice_render`).
-pub(in super::super) fn set_libreoffice_idle(index: u16) {
-    let Some(idle) = engine_idle_at(index) else {
-        return;
-    };
-
-    commit_config(|config| {
-        config.libreoffice_idle = idle;
     });
 }
 
@@ -1111,4 +1193,16 @@ pub(in super::super) fn open_config_file() {
         // app's follows (see `app::hand_off`).
         crate::app::hand_off::open(&crate::paths::plain_path(&path), None);
     }
+}
+
+/// Which engine is asked when the chosen Office engine cannot read a document, from
+/// `Engine → Office Engine → Fallback`.
+///
+/// Nothing on screen is rebuilt, for the reason the engine choice rebuilds nothing: the choice
+/// is read where a preview is begun, and a document already up keeps the page it was drawn from
+/// (see `engines_in_effect`).
+pub(in super::super) fn set_office_fallback(fallback: crate::config::config::OfficeFallback) {
+    commit_config(|config| {
+        config.office_fallback = fallback;
+    });
 }

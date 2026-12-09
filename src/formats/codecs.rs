@@ -21,6 +21,7 @@
 //! version query. A probe that started a program would cost more than the answer is worth,
 //! and the one for Office would leave an application running behind a menu.
 
+use crate::config::config::OfficeEngine;
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -143,6 +144,7 @@ const WEBP_PAGE: &str = "https://apps.microsoft.com/detail/9PG2DK419DRG";
 /// The one Store package that decodes every camera raw, from `3fr` to `x3f`.
 const RAW_PAGE: &str = "https://apps.microsoft.com/detail/9NCTDW2W1BH8";
 const LIBREOFFICE_PAGE: &str = "https://www.libreoffice.org/download/";
+const WORDCRAFT_PAGE: &str = "https://getartcraft.com/apps/wordcraft";
 const IMAGEMAGICK_PAGE: &str = "https://imagemagick.org/download/";
 const PEAZIP_PAGE: &str = "https://peazip.github.io/peazip-64bit.html";
 const CALIBRE_PAGE: &str = "https://calibre-ebook.com/download_windows";
@@ -158,6 +160,7 @@ const F3D_PAGE: &str = "https://github.com/f3d-app/f3d/releases";
 const MPV_WINGET: &str = "shinchiro.mpv";
 const FFMPEG_WINGET: &str = "Gyan.FFmpeg";
 const LIBREOFFICE_WINGET: &str = "TheDocumentFoundation.LibreOffice";
+const WORDCRAFT_WINGET: &str = "ArtCraft.WordCraft";
 const IMAGEMAGICK_WINGET: &str = "ImageMagick.ImageMagick";
 const PEAZIP_WINGET: &str = "Giorgiotani.Peazip";
 const CALIBRE_WINGET: &str = "calibre.calibre";
@@ -443,6 +446,13 @@ pub fn engines() -> Vec<Row> {
                 || installed_by_winget(LIBREOFFICE_WINGET),
             link: Some(LIBREOFFICE_PAGE),
             winget: Some(LIBREOFFICE_WINGET),
+        },
+        Row {
+            name: "WordCraft",
+            available: crate::engines::cli_office_render::available(OfficeEngine::WordCraft)
+                || installed_by_winget(WORDCRAFT_WINGET),
+            link: Some(WORDCRAFT_PAGE),
+            winget: Some(WORDCRAFT_WINGET),
         },
         Row {
             name: "ImageMagick",
@@ -1320,6 +1330,7 @@ mod tests {
                 "MPV",
                 "FFmpeg (ffplay)",
                 "LibreOffice",
+                "WordCraft",
                 "ImageMagick",
                 "PeaZip",
                 "Calibre",
@@ -1390,6 +1401,7 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "ArtCraft.WordCraft",
                 "Giorgiotani.Peazip",
                 "Gyan.FFmpeg",
                 "ImageMagick.ImageMagick",
@@ -1398,7 +1410,7 @@ mod tests {
                 "f3d-app.f3d",
                 "shinchiro.mpv",
             ],
-            "the engines installed are the seven, by package id"
+            "the engines installed are the eight, by package id"
         );
     }
 

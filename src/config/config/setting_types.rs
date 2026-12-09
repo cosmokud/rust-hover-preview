@@ -180,14 +180,16 @@ pub const DEFAULT_FONT_SCALE: PreviewScale = PreviewScale::Percent(DEFAULT_FONT_
 pub const DEFAULT_TEXT_SCALE: PreviewScale = PreviewScale::FitToScreen;
 
 /// Which engine an Office document's page is asked of, as the tray's
-/// `Engine → Select Engine → Office` lists it.
+/// `Engine → Office Engine` lists it.
 ///
-/// There are two engines to ask, and the choice between them is one setting: the application
-/// that owns the format, which is what a page of one has always been drawn by, and the render
+/// There are four engines to ask, and the choice between them is one setting: the application
+/// that owns the format, which is what a page of one has always been drawn by; the render
 /// engine beside it — an installed LibreOffice — which draws every Office document whether the
-/// application is here or not. What the second is for is a machine where the application
-/// draws a page badly or not at all, or one whose user would rather every document of the
-/// kind came out of the engine they know (see `office_formats::page_engine`).
+/// application is here or not; and two more command-line converters, ONLYOFFICE's Document
+/// Builder and WordCraft's CLI, which draw the Office documents they are pointed at. What the
+/// last three are for is a machine where the application draws a page badly or not at all, or
+/// one whose user would rather every document of the kind came out of the engine they know
+/// (see `office_formats::page_engine`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeEngine {
     /// Word, Excel or PowerPoint, and the render engine as the fallback for a family this
@@ -195,6 +197,12 @@ pub enum OfficeEngine {
     MicrosoftOffice,
     /// The render engine for every Office document, where one is installed to be asked.
     LibreOffice,
+    /// ONLYOFFICE's Document Builder, which converts a document to a page through its own
+    /// `docbuilder.exe` (see `cli_office_render`).
+    OnlyOffice,
+    /// WordCraft's command-line converter, which writes a page with `wordcraft-cli.exe`
+    /// (see `cli_office_render`).
+    WordCraft,
 }
 
 impl OfficeEngine {
@@ -202,7 +210,26 @@ impl OfficeEngine {
         match self {
             Self::MicrosoftOffice => "microsoft_office",
             Self::LibreOffice => "libreoffice",
+            Self::OnlyOffice => "onlyoffice",
+            Self::WordCraft => "wordcraft",
         }
+    }
+
+    /// The name the tray lists this engine under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MicrosoftOffice => "Microsoft Office",
+            Self::LibreOffice => "LibreOffice",
+            Self::OnlyOffice => "ONLYOFFICE",
+            Self::WordCraft => "WordCraft",
+        }
+    }
+
+    /// Whether this engine is one of the command-line converters rather than an application
+    /// driven through its own interface. The two share a pipeline and differ only in the
+    /// program asked and the arguments it is given.
+    pub fn is_cli(self) -> bool {
+        matches!(self, Self::OnlyOffice | Self::WordCraft)
     }
 
     /// The engine a `config.ini` value names, or `None` for one that is neither: a value the
@@ -214,6 +241,73 @@ impl OfficeEngine {
                 Some(Self::MicrosoftOffice)
             }
             "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
+            "onlyoffice" | "only office" => Some(Self::OnlyOffice),
+            "wordcraft" | "word craft" => Some(Self::WordCraft),
+            _ => None,
+        }
+    }
+}
+
+/// Which engine is asked when the chosen Office engine cannot read a document, as the tray's
+/// `Engine → Office Engine → Fallback` lists it.
+///
+/// `Best` is the machine's own answer: Microsoft Office first, then LibreOffice, then the two
+/// command-line converters, each skipped where it is not installed. The others name one engine
+/// plainly. The fallback is only reached for a document the engine in front of it does not read
+/// at all (see `office_formats::for_document`), not for one it reads and then fails on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeFallback {
+    /// The first engine this machine has, in the order the app prefers them.
+    Best,
+    MicrosoftOffice,
+    LibreOffice,
+    OnlyOffice,
+    WordCraft,
+}
+
+impl OfficeFallback {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::MicrosoftOffice => "microsoft_office",
+            Self::LibreOffice => "libreoffice",
+            Self::OnlyOffice => "onlyoffice",
+            Self::WordCraft => "wordcraft",
+        }
+    }
+
+    /// The name the tray lists this fallback under.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best",
+            Self::MicrosoftOffice => "Microsoft Office",
+            Self::LibreOffice => "LibreOffice",
+            Self::OnlyOffice => "ONLYOFFICE",
+            Self::WordCraft => "WordCraft",
+        }
+    }
+
+    /// The one engine this names, or `None` for `Best`, which is a walk of them all.
+    pub fn engine(self) -> Option<OfficeEngine> {
+        match self {
+            Self::Best => None,
+            Self::MicrosoftOffice => Some(OfficeEngine::MicrosoftOffice),
+            Self::LibreOffice => Some(OfficeEngine::LibreOffice),
+            Self::OnlyOffice => Some(OfficeEngine::OnlyOffice),
+            Self::WordCraft => Some(OfficeEngine::WordCraft),
+        }
+    }
+
+    /// The fallback a `config.ini` value names, or `None` for one that is neither.
+    pub(crate) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "best" | "auto" => Some(Self::Best),
+            "microsoft_office" | "microsoft office" | "msoffice" | "office" => {
+                Some(Self::MicrosoftOffice)
+            }
+            "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
+            "onlyoffice" | "only office" => Some(Self::OnlyOffice),
+            "wordcraft" | "word craft" => Some(Self::WordCraft),
             _ => None,
         }
     }
@@ -287,11 +381,11 @@ impl VideoEngine {
 
 /// How long an engine that is kept warm between documents is kept.
 ///
-/// Four settings are one shape: the Office engine, which is the application this app
-/// started and would rather not start again, the LibreOffice engine that draws the documents
-/// beside it, the WebView2 engine that draws SVG documents, which is a browser process, and
-/// mpv. All four are kept for a while after the last document and then let go, all four may be
-/// kept for the life of the app, and all four take the same words in `config.ini`.
+/// Three settings are one shape: the Office engines — Microsoft Office and LibreOffice,
+/// kept under the one `office_engine_idle` — the WebView2 engine that draws SVG documents,
+/// which is a browser process, and mpv. Each is kept for a while after the last document
+/// and then let go, each may be kept for the life of the app, and each takes the same words
+/// in `config.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineIdle {
     /// Kept while the user is at the keyboard, and let go once Explorer has been out of reach
@@ -1221,3 +1315,35 @@ pub const DEFAULT_PIN_MODE_IMAGE_SHUFFLE: bool = false;
 pub const DEFAULT_VIDEO_LOOP: bool = true;
 /// The same for a hovered sound.
 pub const DEFAULT_AUDIO_LOOP: bool = true;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every engine the tray can name is one the file can write and read back.
+    #[test]
+    fn an_engine_round_trips_through_its_name() {
+        for engine in [
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::WordCraft,
+        ] {
+            assert_eq!(OfficeEngine::from_str(engine.as_str()), Some(engine));
+        }
+    }
+
+    /// And every fallback, including the walk that names no one engine.
+    #[test]
+    fn a_fallback_round_trips_through_its_name() {
+        for fallback in [
+            OfficeFallback::Best,
+            OfficeFallback::MicrosoftOffice,
+            OfficeFallback::LibreOffice,
+            OfficeFallback::OnlyOffice,
+            OfficeFallback::WordCraft,
+        ] {
+            assert_eq!(OfficeFallback::from_str(fallback.as_str()), Some(fallback));
+        }
+    }
+}

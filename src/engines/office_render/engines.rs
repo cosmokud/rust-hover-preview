@@ -20,7 +20,8 @@ use super::renderers::{alerts_off, render_excel, render_powerpoint, render_word,
 use super::worker::{pump_messages, wait_for_message};
 
 /// How long the engines are kept after each family's last page, which is the
-/// tray's `Engine → Microsoft Office TTL` setting.
+/// tray's `Engine → Office Engine TTL` setting — the one Office setting, asked
+/// here beside LibreOffice's engine thread (see `libreoffice_render`).
 ///
 /// Read rather than captured, so a change applies to engines that are already
 /// warm: the worker wakes twice a second and asks this of every engine it holds,

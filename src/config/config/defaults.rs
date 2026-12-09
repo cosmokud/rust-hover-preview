@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::readers::tone_map::Curve;
 
-use super::setting_types::{OfficeEngine, VideoEngine};
+use super::setting_types::{OfficeEngine, OfficeFallback, VideoEngine};
 
 pub(super) const CONFIG_SECTION: &str = "settings";
 pub const DEFAULT_WEBP_PLAYBACK_FPS: u32 = 90;
@@ -523,6 +523,10 @@ pub const MAX_HDR_EXPOSURE: f32 = 10.0;
 /// format, with the render engine beside it as the fallback for a family this machine has
 /// no application for.
 pub const DEFAULT_OFFICE_ENGINE: OfficeEngine = OfficeEngine::MicrosoftOffice;
+/// Which engine is asked next when the one above cannot read a document: the best this
+/// machine has, which is Microsoft Office, then LibreOffice, then the two command-line
+/// converters, each skipped where it is not installed.
+pub const DEFAULT_OFFICE_FALLBACK: OfficeFallback = OfficeFallback::Best;
 /// Which engine plays a video unless the configuration says otherwise: the best this machine has.
 /// That is mpv wherever it is installed; where it is not, it is `VideoEngine::Hybrid` — the media
 /// engine for a small film and FFmpeg's player for a large one — and the media engine alone on a
@@ -541,6 +545,15 @@ pub const DEFAULT_MPV_PATH: &str = "";
 /// The `f3d.exe` a model is drawn by, which is nobody's pick until one is written: the first
 /// installation found is the one run (see `f3d_render::program`).
 pub const DEFAULT_F3D_PATH: &str = "";
+/// The `soffice.exe` an Office document is converted by, which is nobody's pick until one
+/// is written: the first installation found is the one run (see `libreoffice_render`).
+pub const DEFAULT_LIBREOFFICE_PATH: &str = "";
+/// The `docbuilder.exe` an Office document is converted by, which is nobody's pick until one
+/// is written: the first installation found is the one run (see `onlyoffice_render::program`).
+pub const DEFAULT_ONLYOFFICE_PATH: &str = "";
+/// The `wordcraft-cli.exe` an Office document is converted by, which is nobody's pick until
+/// one is written: the first installation found is the one run (see `wordcraft_render::program`).
+pub const DEFAULT_WORDCRAFT_PATH: &str = "";
 /// Whether a film's own subtitle tracks are probed for and copied out at
 /// all: off, so a hover is a read of the film's header and nothing else,
 /// and a film is played without subtitles rather than paid for on every

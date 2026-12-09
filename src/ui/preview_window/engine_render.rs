@@ -275,10 +275,79 @@ pub(super) fn request_office_render(
 /// kind's backdrop — the file is what it is whichever engine drew it (see
 /// `libre_formats::engine_page_kind`).
 pub(super) fn libre_render_is_due(path: &Path) -> bool {
-    libre_formats::engine_page_kind(path).is_some_and(PreviewType::enabled)
-        && libreoffice_render::available()
-        && libreoffice_render::rendered_page(path).is_none()
-        && !libreoffice_render::refused(path)
+    let kind = libre_formats::engine_page_kind(path);
+    if !kind.is_some_and(PreviewType::enabled) {
+        return false;
+    }
+
+    let Some(engine) = external_engine_for_kind(path, kind) else {
+        return false;
+    };
+
+    external_engine_available(engine)
+        && matches!(
+            external_page_status(path, engine, kind == Some(PreviewType::Document)),
+            Some((false, false))
+        )
+}
+
+/// Which renderer draws this file's page, the kind it is shown under, and nothing at all
+/// where no renderer outside the Office tier draws it: the Office engine the document is
+/// asked of, or LibreOffice for a document of its own lists.
+///
+/// It is the one place the choice is read for the render side, so the request, the wait and the
+/// load all ask the same question of the same file (see `office_formats::page_engine`).
+fn external_engine_for(path: &Path) -> Option<(OfficeEngine, Option<PreviewType>)> {
+    let kind = libre_formats::engine_page_kind(path);
+
+    external_engine_for_kind(path, kind).map(|engine| (engine, kind))
+}
+
+/// The same answer, for a caller that has already asked what kind the file is.
+fn external_engine_for_kind(path: &Path, kind: Option<PreviewType>) -> Option<OfficeEngine> {
+    match office_formats::page_engine(path) {
+        Some(engine) if engine.is_cli() => Some(engine),
+        Some(OfficeEngine::LibreOffice) => Some(OfficeEngine::LibreOffice),
+        _ if matches!(kind, Some(PreviewType::Libre)) => Some(OfficeEngine::LibreOffice),
+        _ => None,
+    }
+}
+
+/// Whether the renderer behind `engine` is installed to be asked.
+fn external_engine_available(engine: OfficeEngine) -> bool {
+    match engine {
+        OfficeEngine::LibreOffice => libreoffice_render::available(),
+        engine if engine.is_cli() => cli_office_render::available(engine),
+        _ => false,
+    }
+}
+
+/// Whether `engine` has drawn this file's page, and whether it has turned it down.
+///
+/// For an Office document the page is asked of `office_preview::engine_page_for`, which
+/// gives up a page that cannot be read: an unreadable page is a miss, so the engine in
+/// force is asked to draw the document again here and now rather than the hover waiting on
+/// a page that exists under this engine's name but draws nothing. A document of the render
+/// engine's own lists keeps the plainer question — there has been no page drawn for it, or
+/// there has — and is not given up here.
+fn external_page_status(path: &Path, engine: OfficeEngine, office: bool) -> Option<(bool, bool)> {
+    let refused = match engine {
+        OfficeEngine::LibreOffice => libreoffice_render::refused(path),
+        engine if engine.is_cli() => cli_office_render::refused(path, engine),
+        _ => return None,
+    };
+
+    let drawn = if office {
+        office_preview::engine_page_for(path, engine).is_some()
+    } else {
+        match engine {
+            OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path).is_some(),
+            engine if engine.is_cli() => cli_office_render::rendered_page(path, engine).is_some(),
+            _ => false,
+        }
+    };
+
+    Some((drawn, refused))
 }
 
 /// Ask the engine for the page this hover needs, and answer what is now being waited on.
@@ -288,11 +357,18 @@ pub(super) fn libre_render_is_due(path: &Path) -> bool {
 /// on here either — the conversion runs on the engine's own thread — so what comes back is
 /// the wait, and the loop watches the folder the page lands in for it.
 pub(super) fn request_libre_render(path: &Path, generation: u64) -> Option<(PathBuf, u64)> {
+    let (engine, _) = external_engine_for(path)?;
+
     if !libre_render_is_due(path) {
         return None;
     }
 
-    libreoffice_render::request(path);
+    match engine {
+        OfficeEngine::LibreOffice => libreoffice_render::request(path),
+        engine if engine.is_cli() => cli_office_render::request(path, engine),
+        _ => return None,
+    }
+
     Some((path.to_path_buf(), generation))
 }
 
@@ -458,12 +534,13 @@ pub(super) fn request_engine_render(
     generation: u64,
     room: (u32, u32),
 ) -> Option<(PathBuf, u64)> {
-    let kind = CONFIG
-        .lock()
-        .ok()
-        .and_then(|config| crate::formats::routing::kind_of(path, &config))?;
+    let readers = {
+        let config = CONFIG.lock().ok()?;
+        let kind = crate::formats::routing::kind_of(path, &config)?;
+        crate::formats::routing::readers_for(kind, path, &config)
+    };
 
-    for reader in crate::formats::routing::readers_for(kind, path) {
+    for reader in readers {
         let requested = match reader {
             crate::formats::routing::Reader::Office => {
                 request_office_render(path, generation, room.0, room.1)
@@ -510,7 +587,11 @@ pub(super) fn request_engine_render(
 /// The ebook engine is not warmed either, and there is nothing of it to warm: every book is a
 /// conversion of its own and no instance is kept between them (see `calibre_render`).
 pub(super) fn warm_engines_for(path: &Path) {
-    if libre_render_is_due(path) {
+    if matches!(
+        external_engine_for(path),
+        Some((OfficeEngine::LibreOffice, _))
+    ) && libre_render_is_due(path)
+    {
         libreoffice_render::warm();
     }
 }
@@ -558,13 +639,10 @@ pub(super) fn engine_page_answer(path: &Path) -> Option<bool> {
             calibre_render::rendered_page(path).is_some(),
             calibre_render::refused(path),
         )
-    } else if libre_formats::engine_page_kind(path).is_some() {
-        (
-            libreoffice_render::rendered_page(path).is_some(),
-            libreoffice_render::refused(path),
-        )
     } else {
-        return None;
+        let (engine, kind) = external_engine_for(path)?;
+        external_page_status(path, engine, kind == Some(PreviewType::Document))
+            .unwrap_or((false, false))
     };
 
     match (drawn, refused) {

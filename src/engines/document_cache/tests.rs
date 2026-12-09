@@ -195,3 +195,55 @@ fn png_bytes(width: u32, height: u32) -> Vec<u8> {
 
     written.into_inner()
 }
+
+/// An Office page's name carries the engine that drew it, so the folder says whose work a
+/// kept page is; another engine's pages keep the bare hash, and the two never share a name.
+#[test]
+fn an_office_pages_name_carries_its_engine() {
+    let source = document("tagged.docx");
+
+    for engine in [office(), libre()] {
+        let kept = store(&source, engine, PageKind::Pdf, b"%PDF-1.7 a page").expect("a kept page");
+        let name = kept
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .expect("a page name");
+        assert!(
+            name.starts_with(&format!("{engine}-")),
+            "`{name}` says which engine drew it"
+        );
+        forget(&source, engine);
+    }
+
+    for engine in [
+        OfficeEngine::OnlyOffice.as_str(),
+        OfficeEngine::WordCraft.as_str(),
+    ] {
+        let kept = store(&source, engine, PageKind::Pdf, b"%PDF-1.7 a page").expect("a kept page");
+        let name = kept
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .expect("a page name");
+        assert!(
+            name.starts_with(&format!("{engine}-")),
+            "`{name}` says which engine drew it"
+        );
+        forget(&source, engine);
+    }
+
+    let other = store(&source, "calibre", PageKind::Pdf, b"%PDF-1.7 a page").expect("a kept page");
+    let name = other
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .expect("a page name");
+    assert!(
+        !name.contains('-'),
+        "`{name}` is another engine's page and keeps the bare hash"
+    );
+    forget(&source, "calibre");
+
+    let _ = std::fs::remove_file(&source);
+}

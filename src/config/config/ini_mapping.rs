@@ -23,8 +23,8 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale, TextTheme,
-    TransparentBackground, TriggerKeyMode, VideoEngine,
+    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale,
+    TextTheme, TransparentBackground, TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -563,6 +563,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "office_fallback",
+            Some(self.office_fallback.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "video_engine",
             Some(self.video_engine.as_str().to_string()),
         );
@@ -574,6 +579,21 @@ impl AppConfig {
         // The one setting that holds a path: written as it stands, trimmed on the way back in.
         ini.set(CONFIG_SECTION, "mpv_path", Some(self.mpv_path.clone()));
         ini.set(CONFIG_SECTION, "f3d_path", Some(self.f3d_path.clone()));
+        ini.set(
+            CONFIG_SECTION,
+            "libreoffice_path",
+            Some(self.libreoffice_path.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "onlyoffice_path",
+            Some(self.onlyoffice_path.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "wordcraft_path",
+            Some(self.wordcraft_path.clone()),
+        );
         ini.set(
             CONFIG_SECTION,
             "video_subtitles",
@@ -594,11 +614,6 @@ impl AppConfig {
             CONFIG_SECTION,
             "webview_idle",
             Some(self.webview_idle.as_str()),
-        );
-        ini.set(
-            CONFIG_SECTION,
-            "libreoffice_idle",
-            Some(self.libreoffice_idle.as_str()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -1399,6 +1414,11 @@ impl AppConfig {
                 self.office_engine = engine;
             }
         }
+        if let Some(value) = ini.get(CONFIG_SECTION, "office_fallback") {
+            if let Some(fallback) = OfficeFallback::from_str(&value) {
+                self.office_fallback = fallback;
+            }
+        }
         if let Some(value) = ini.get(CONFIG_SECTION, "video_engine") {
             if let Some(engine) = VideoEngine::from_str(&value) {
                 self.video_engine = engine;
@@ -1415,6 +1435,15 @@ impl AppConfig {
         if let Some(value) = ini.get(CONFIG_SECTION, "f3d_path") {
             self.f3d_path = sanitize_program_path(&value);
         }
+        if let Some(value) = ini.get(CONFIG_SECTION, "libreoffice_path") {
+            self.libreoffice_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "onlyoffice_path") {
+            self.onlyoffice_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "wordcraft_path") {
+            self.wordcraft_path = sanitize_program_path(&value);
+        }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "video_subtitles") {
             self.video_subtitles = value;
         }
@@ -1430,9 +1459,20 @@ impl AppConfig {
         }
         self.office_engine_idle =
             engine_idle_from_ini(ini, "office_engine_idle", "office_engine_persistent");
+        // The one Office TTL before it was one: a file that names only the LibreOffice
+        // engine's old idle time reads it into the shared setting, and one that names
+        // both answers for Microsoft Office's — the key that survives. The old key is
+        // not written again, so the file is rewritten without it.
+        let office_idle_named = ini.get(CONFIG_SECTION, "office_engine_idle").is_some()
+            || matches!(
+                ini.getboolcoerce(CONFIG_SECTION, "office_engine_persistent"),
+                Ok(Some(_))
+            );
+        if !office_idle_named {
+            self.office_engine_idle =
+                engine_idle_from_ini(ini, "libreoffice_idle", "libreoffice_persistent");
+        }
         self.webview_idle = engine_idle_from_ini(ini, "webview_idle", "webview_persistent");
-        self.libreoffice_idle =
-            engine_idle_from_ini(ini, "libreoffice_idle", "libreoffice_persistent");
         if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "afk_timer_seconds") {
             self.afk_timer_seconds = sanitize_afk_timer_secs(value);
         }

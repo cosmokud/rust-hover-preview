@@ -201,6 +201,7 @@ use crate::config::config::{
     DEFAULT_ZOOM_BACKGROUND, MIN_BEAT_HZ, VIDEO_FFMPEG_ABOVE_PIXELS,
 };
 use crate::engines::calibre_render;
+use crate::engines::cli_office_render;
 use crate::engines::imagemagick_render;
 use crate::engines::libreoffice_render;
 use crate::engines::office_render;

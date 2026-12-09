@@ -7,9 +7,10 @@
 //! so every caller still reaches it as `routing::readers_for`.
 
 use super::chain;
-use crate::config::config::PreviewType;
+use crate::config::config::{AppConfig, OfficeEngine, PreviewType};
 use crate::engines::{
-    calibre_render, imagemagick_render, libreoffice_render, peazip_render, webview_preview,
+    calibre_render, cli_office_render, imagemagick_render, libreoffice_render, peazip_render,
+    webview_preview,
 };
 use crate::formats::{codecs, f3d_render, office_formats};
 use std::path::Path;
@@ -26,16 +27,19 @@ use std::path::Path;
 /// Whether a reader has *already* answered is not asked here: a page that has landed is in
 /// hand, and what the loop asks of this is only which engine to ask next. That question is
 /// asked where the answers are kept (see the render tiers in `preview_window`).
-pub fn readers_for(kind: PreviewType, path: &Path) -> Vec<Reader> {
+///
+/// The configuration is passed in rather than read here: this is asked from places that already
+/// hold one, and a renderer's path is one of its settings (see `cli_office_render`).
+pub fn readers_for(kind: PreviewType, path: &Path, config: &AppConfig) -> Vec<Reader> {
     chain(kind)
         .iter()
         .copied()
-        .filter(|reader| can_answer(*reader, path))
+        .filter(|reader| can_answer(*reader, path, config))
         .collect()
 }
 
 /// Whether a reader is one to ask about `path` at all.
-fn can_answer(reader: Reader, path: &Path) -> bool {
+fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
     match reader {
         // A reader of this app's own is always there, and what it can read is the file's own
         // question rather than the machine's (`native_formats`).
@@ -46,8 +50,28 @@ fn can_answer(reader: Reader, path: &Path) -> bool {
         // name's (see `office_formats::app_for`).
         Reader::Office => office_formats::app_installed(path),
 
+        // The render engine slot, which is whichever converter draws this document: the
+        // command-line one the tray names, where it is installed, and LibreOffice otherwise
+        // (see `office_formats::for_document`). A document of LibreOffice's own lists has no
+        // Office application behind it, so it is always LibreOffice's.
         Reader::LibreOffice => {
-            libreoffice_render::available() && !libreoffice_render::refused(path)
+            let chosen = OfficeEngine::for_document(
+                config,
+                config.office_engine,
+                config.office_fallback,
+                path,
+            );
+
+            match chosen {
+                Some(OfficeEngine::LibreOffice) => {
+                    libreoffice_render::available() && !libreoffice_render::refused(path)
+                }
+                Some(engine) if engine.is_cli() => {
+                    cli_office_render::available_in(config, engine)
+                        && !cli_office_render::refused(path, engine)
+                }
+                _ => libreoffice_render::available() && !libreoffice_render::refused(path),
+            }
         }
         Reader::ImageMagick => {
             imagemagick_render::available() && !imagemagick_render::refused(path)

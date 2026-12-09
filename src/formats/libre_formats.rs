@@ -76,7 +76,7 @@ pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
     // fallback is not for (see `office_formats::page_engine`).
     matches!(
         crate::formats::office_formats::page_engine(path),
-        Some(OfficeEngine::LibreOffice)
+        Some(OfficeEngine::LibreOffice | OfficeEngine::OnlyOffice | OfficeEngine::WordCraft)
     )
     .then_some(PreviewType::Document)
 }

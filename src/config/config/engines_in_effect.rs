@@ -22,8 +22,11 @@
 
 use std::sync::Mutex;
 
-use super::defaults::{DEFAULT_OFFICE_ENGINE, DEFAULT_VIDEO_ENGINE, DEFAULT_VIDEO_ENGINE_FALLBACK};
-use super::setting_types::{OfficeEngine, VideoEngine};
+use super::defaults::{
+    DEFAULT_OFFICE_ENGINE, DEFAULT_OFFICE_FALLBACK, DEFAULT_VIDEO_ENGINE,
+    DEFAULT_VIDEO_ENGINE_FALLBACK,
+};
+use super::setting_types::{OfficeEngine, OfficeFallback, VideoEngine};
 use crate::CONFIG;
 
 /// The choices a preview was begun with, read in one look so that a file is never built under
@@ -36,6 +39,10 @@ struct Engines {
     /// a preview built under one was built under both (see `resolve_video_engine`).
     fallback: bool,
     office: OfficeEngine,
+    /// What is asked when that engine cannot read the document at all. It is half of the
+    /// Office choice rather than a setting of its own: the page a preview is drawn from was
+    /// chosen by the two together, and a change to either is a change to which engine drew it.
+    office_fallback: OfficeFallback,
 }
 
 /// What [`latch_engines`] read last, and nothing at all before the first preview. One for the
@@ -76,6 +83,11 @@ pub fn office_engine_in_effect() -> OfficeEngine {
     looked_up(held(), configured()).office
 }
 
+/// Which engine is asked when that one cannot read the document, latched with the choice above.
+pub fn office_fallback_in_effect() -> OfficeFallback {
+    looked_up(held(), configured()).office_fallback
+}
+
 /// The choices a look is answered with: the ones the preview on screen was begun with, and the
 /// configuration's own where no preview has begun — which is every look the tray, a probe of
 /// its own or a run that has shown nothing makes.
@@ -109,11 +121,13 @@ fn configured() -> Engines {
             video: config.video_engine,
             fallback: config.video_engine_fallback,
             office: config.office_engine,
+            office_fallback: config.office_fallback,
         })
         .unwrap_or(Engines {
             video: DEFAULT_VIDEO_ENGINE,
             fallback: DEFAULT_VIDEO_ENGINE_FALLBACK,
             office: DEFAULT_OFFICE_ENGINE,
+            office_fallback: DEFAULT_OFFICE_FALLBACK,
         })
 }
 
@@ -126,6 +140,7 @@ mod tests {
             video,
             fallback,
             office,
+            office_fallback: OfficeFallback::Best,
         }
     }
 

@@ -12,30 +12,32 @@ use super::defaults::{
     DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH,
     DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP,
     DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
-    DEFAULT_METADATA_C2PA, DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
-    DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
+    DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA, DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC,
+    DEFAULT_METADATA_IPTC, DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_OFFICE_ENGINE,
-    DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
-    DEFAULT_PIN_ZOOM_BOUNCE_GATE, DEFAULT_PIN_ZOOM_BOUNCE_MS, DEFAULT_PIN_ZOOM_BOUNCE_POWER,
-    DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS, DEFAULT_PREVIEW_SCALE_PERCENT, DEFAULT_Q_DIR_PREVIEWS,
-    DEFAULT_REMEMBER_AUDIO_VOLUME, DEFAULT_REMEMBER_VIDEO_VOLUME, DEFAULT_RENDER_HTML,
-    DEFAULT_RESPECT_AWAY_TIMER, DEFAULT_RUN_AS_ADMINISTRATOR, DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
-    DEFAULT_SETTLING_DELAY_MS, DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SPINNER_DELAY_MS,
-    DEFAULT_TEXT_DONT_PREVIEW_SECRETS, DEFAULT_TEXT_FONT_SCALE_PERCENT,
-    DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS, DEFAULT_TEXT_SHOW_EXTENSIONLESS, DEFAULT_TICK_MS,
-    DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE, DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE,
-    DEFAULT_VIDEO_ENGINE_FALLBACK, DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT,
-    DEFAULT_VIDEO_SUBTITLES, DEFAULT_VIDEO_VOLUME, DEFAULT_WEBP_PLAYBACK_FPS,
+    DEFAULT_OFFICE_FALLBACK, DEFAULT_ONLYOFFICE_PATH, DEFAULT_OTHERS_CACHE_MB,
+    DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE, DEFAULT_PIN_ZOOM_BOUNCE_GATE,
+    DEFAULT_PIN_ZOOM_BOUNCE_MS, DEFAULT_PIN_ZOOM_BOUNCE_POWER, DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS,
+    DEFAULT_PREVIEW_SCALE_PERCENT, DEFAULT_Q_DIR_PREVIEWS, DEFAULT_REMEMBER_AUDIO_VOLUME,
+    DEFAULT_REMEMBER_VIDEO_VOLUME, DEFAULT_RENDER_HTML, DEFAULT_RESPECT_AWAY_TIMER,
+    DEFAULT_RUN_AS_ADMINISTRATOR, DEFAULT_SAME_FILE_REHOVER_DELAY_MS, DEFAULT_SETTLING_DELAY_MS,
+    DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SPINNER_DELAY_MS, DEFAULT_TEXT_DONT_PREVIEW_SECRETS,
+    DEFAULT_TEXT_FONT_SCALE_PERCENT, DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS,
+    DEFAULT_TEXT_SHOW_EXTENSIONLESS, DEFAULT_TICK_MS, DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE,
+    DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE, DEFAULT_VIDEO_ENGINE_FALLBACK,
+    DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT, DEFAULT_VIDEO_SUBTITLES,
+    DEFAULT_VIDEO_VOLUME, DEFAULT_WEBP_PLAYBACK_FPS, DEFAULT_WORDCRAFT_PATH,
 };
 use super::setting_types::{
-    AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, PinEndOfFile,
-    PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale, TextTheme, TransparentBackground,
-    TriggerKeyMode, VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK,
-    DEFAULT_AVOID_MODE, DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND,
-    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
-    DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND,
-    DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
-    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
+    AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, OfficeFallback,
+    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale, TextTheme,
+    TransparentBackground, TriggerKeyMode, VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE,
+    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT,
+    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
+    DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND,
+    DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE,
+    DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
+    DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
@@ -647,6 +649,11 @@ pub struct AppConfig {
     /// Which engine draws an Office document's page, which is the tray's
     /// `Engine → Select Engine → Office` setting.
     pub office_engine: OfficeEngine,
+    /// Which engine is asked when that one cannot read a document at all, which is the tray's
+    /// `Engine → Office Engine → Fallback` setting. `Best` walks the engines this machine has
+    /// in the app's own order; a named one asks that engine alone (see
+    /// `office_formats::for_document`).
+    pub office_fallback: OfficeFallback,
     /// Which engine plays a video, which is the tray's `Engine -> Select Engine -> Video`
     /// setting. `Best` is the machine's own answer and what the app starts at — the hybrid, which
     /// draws a small film here and hands a large one over where FFmpeg is installed — and the other
@@ -665,6 +672,23 @@ pub struct AppConfig {
     /// `PATH`, or in the folder the Windows installer writes. A path that has gone is not fatal
     /// either; what is installed is used instead.
     pub f3d_path: String,
+    /// The `soffice.exe` Office documents are converted by, which is empty until one is
+    /// picked: the first installation found is then the one run — in either `Program Files`,
+    /// or the portable copy beside `config.ini`. What is pointed at here is the program,
+    /// whatever its install folder, so an installation outside those folders can still be
+    /// the one asked, and a path that has gone is not fatal either; what is installed is
+    /// used instead.
+    pub libreoffice_path: String,
+    /// The `docbuilder.exe` Office documents are converted by, which is empty until one is
+    /// picked: the first installation `onlyoffice_render::program` finds is then the one run.
+    /// What is pointed at here is the program, whatever its install folder, and a path that
+    /// has gone is not fatal either; what is installed is used instead.
+    pub onlyoffice_path: String,
+    /// The `wordcraft-cli.exe` Office documents are converted by, which is empty until one is
+    /// picked: the first installation `wordcraft_render::program` finds is then the one run.
+    /// What is pointed at here is the program, whatever its install folder, and a path that
+    /// has gone is not fatal either; what is installed is used instead.
+    pub wordcraft_path: String,
     /// Whether an explicitly chosen engine that cannot play a given file falls through to the
     /// others, which is the `Fallback` switch at the top of the same submenu. It is read only
     /// where the choice names an engine rather than `Best`, since `Best` is a walk of the same
@@ -691,22 +715,15 @@ pub struct AppConfig {
     /// and its thumbnail registration are kept with it, so the second hover is the same window shown
     /// again (see `hover_film_host`).
     pub f3d_idle: EngineIdle,
-    /// How long the Office engine a family started is kept after that family's
-    /// last page, which is the tray's `Engine → Microsoft Office TTL` setting.
+    /// How long an Office engine is kept after its last page, which is the tray's
+    /// `Engine → Office Engine TTL` setting: one setting for both Office
+    /// applications — Microsoft Office and LibreOffice — each a process this app
+    /// holds between hovers, so this is what bounds them.
     pub office_engine_idle: EngineIdle,
     /// How long the WebView2 engine is kept after the last document it drew. Beginning
     /// one is a browser start, and pointing a warm one at another document is a few
     /// milliseconds, so what this buys is every hover after the first.
     pub webview_idle: EngineIdle,
-    /// How long the LibreOffice engine is kept after the last page it drew, which is the
-    /// tray's `Engine → LibreOffice TTL` setting.
-    ///
-    /// The engine is kept the way the other two are — a process left running rather than a
-    /// launch paid per document — and the idle time is what bounds it: `0 seconds` keeps no
-    /// engine at all and is every document launched for itself, while an engine that is
-    /// never let go of is a process this app holds for the rest of the run (see
-    /// `libreoffice_render`).
-    pub libreoffice_idle: EngineIdle,
     /// How long Explorer has to be out of reach before an engine set to `Away` is let go,
     /// which is the tray's `Engine → AFK Timer` setting.
     ///
@@ -993,16 +1010,19 @@ impl Default for AppConfig {
             image_disk_cache_mb: DEFAULT_IMAGE_DISK_CACHE_MB,
             general_disk_cache_mb: DEFAULT_GENERAL_DISK_CACHE_MB,
             office_engine: DEFAULT_OFFICE_ENGINE,
+            office_fallback: DEFAULT_OFFICE_FALLBACK,
             video_engine: DEFAULT_VIDEO_ENGINE,
             mpv_path: DEFAULT_MPV_PATH.to_string(),
             f3d_path: DEFAULT_F3D_PATH.to_string(),
+            libreoffice_path: DEFAULT_LIBREOFFICE_PATH.to_string(),
+            onlyoffice_path: DEFAULT_ONLYOFFICE_PATH.to_string(),
+            wordcraft_path: DEFAULT_WORDCRAFT_PATH.to_string(),
             video_engine_fallback: DEFAULT_VIDEO_ENGINE_FALLBACK,
             video_subtitles: DEFAULT_VIDEO_SUBTITLES,
             video_engine_idle: EngineIdle::Away,
             f3d_idle: EngineIdle::Away,
             office_engine_idle: EngineIdle::Away,
             webview_idle: EngineIdle::Away,
-            libreoffice_idle: EngineIdle::Away,
             afk_timer_seconds: DEFAULT_AFK_TIMER_SECS,
             decode_budget_gb: DEFAULT_DECODE_BUDGET_GB,
             animated_webp_budget_mb: DEFAULT_ANIMATED_WEBP_BUDGET_MB,

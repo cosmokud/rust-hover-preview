@@ -4,7 +4,7 @@
 //! every kind's list is a row of, and the one place a list is written down, the built-in
 //! entries and the older lists this app shipped and then changed included.
 
-use crate::config::config::{AppConfig, OfficeEngine};
+use crate::config::config::{AppConfig, OfficeEngine, OfficeFallback};
 use crate::CONFIG;
 use std::fs::File;
 use std::io::Read;
@@ -110,13 +110,25 @@ impl OfficeEngine {
     /// is — and so that what is answered does not depend on when it is asked; see
     /// `page_engine` for the answer the app goes by, and `engines_in_effect` for the choice
     /// it hands in.
-    pub fn for_document(config: &AppConfig, engine: OfficeEngine, path: &Path) -> Option<Self> {
+    pub fn for_document(
+        config: &AppConfig,
+        engine: OfficeEngine,
+        fallback: OfficeFallback,
+        path: &Path,
+    ) -> Option<Self> {
         if !crate::formats::lists::OFFICE.claims(path, config) {
             return None;
         }
 
-        if engine == Self::LibreOffice && crate::engines::libreoffice_render::available() {
-            return Some(Self::LibreOffice);
+        // The chosen engine first, then what is behind it: an engine that does not read this
+        // document at all is skipped for the next one, and one that is not installed is
+        // skipped for the same reason. What a document the whole chain cannot read gets is
+        // the answer this had before there was a chain: the application where it is here,
+        // and LibreOffice otherwise.
+        for candidate in engine_chain(engine, fallback) {
+            if candidate.reads(path) && candidate.available_for(config, path) {
+                return Some(candidate);
+            }
         }
 
         Some(if app_installed(path) {
@@ -125,6 +137,97 @@ impl OfficeEngine {
             Self::LibreOffice
         })
     }
+
+    /// Whether this engine's importer reads this document at all. It is a question about the
+    /// format, not about the machine: an engine that does not know a workbook is not asked for
+    /// one, whatever it is installed to draw.
+    fn reads(self, path: &Path) -> bool {
+        match self {
+            Self::MicrosoftOffice => app_for(path).is_some(),
+            Self::LibreOffice => true,
+            Self::OnlyOffice => onlyoffice_reads(path),
+            // WordCraft is a word processor: the workbook and presentation families are not
+            // its documents, whatever a command-line flag might do with them.
+            Self::WordCraft => app_for(path) == Some(OfficeApp::Word),
+        }
+    }
+
+    /// Whether there is an installation of this engine to ask for this document.
+    fn available_for(self, config: &AppConfig, path: &Path) -> bool {
+        match self {
+            Self::MicrosoftOffice => app_installed(path),
+            Self::LibreOffice => crate::engines::libreoffice_render::available(),
+            Self::OnlyOffice | Self::WordCraft => {
+                crate::engines::cli_office_render::available_in(config, self)
+            }
+        }
+    }
+}
+
+/// The engines tried for one document, in order: the chosen one, then the fallback's.
+///
+/// `Best` is the app's own order of preference, and every engine in it is a candidate the
+/// availability check below may then skip. A named fallback is that one engine and nothing
+/// else. The chosen engine is never listed twice.
+fn engine_chain(engine: OfficeEngine, fallback: OfficeFallback) -> Vec<OfficeEngine> {
+    let mut chain = vec![engine];
+
+    match fallback {
+        OfficeFallback::Best => chain.extend([
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::WordCraft,
+        ]),
+        named => {
+            if let Some(candidate) = named.engine() {
+                chain.push(candidate);
+            }
+        }
+    }
+
+    chain.iter().fold(Vec::new(), |mut unique, engine| {
+        if !unique.contains(engine) {
+            unique.push(*engine);
+        }
+        unique
+    })
+}
+
+/// The Office names ONLYOFFICE's Document Builder reads, as its own supported-formats table
+/// lists them: the word-processing, spreadsheet and presentation families it converts, and no
+/// others. A name it does not read is left to the engine behind it rather than converted into a
+/// refusal.
+fn onlyoffice_reads(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "doc"
+            | "docx"
+            | "dot"
+            | "dotx"
+            | "odt"
+            | "ott"
+            | "rtf"
+            | "txt"
+            | "html"
+            | "htm"
+            | "xls"
+            | "xlsx"
+            | "ods"
+            | "ots"
+            | "csv"
+            | "xltx"
+            | "ppt"
+            | "pptx"
+            | "ppsx"
+            | "potx"
+            | "odp"
+            | "otp"
+    )
 }
 
 /// Which engine this document's page is asked of here and now: the tray's
@@ -145,11 +248,12 @@ impl OfficeEngine {
 /// engine that drew it (see `document_cache`).
 pub fn page_engine(path: &Path) -> Option<OfficeEngine> {
     let engine = crate::config::config::office_engine_in_effect();
+    let fallback = crate::config::config::office_fallback_in_effect();
 
     CONFIG
         .lock()
         .ok()
-        .and_then(|config| OfficeEngine::for_document(&config, engine, path))
+        .and_then(|config| OfficeEngine::for_document(&config, engine, fallback, path))
 }
 
 /// The box a document's page is measured by when nothing else can measure it, by
@@ -270,7 +374,12 @@ mod tests {
         let started_at = AppConfig::default();
 
         assert_eq!(
-            OfficeEngine::for_document(&started_at, started_at.office_engine, &document),
+            OfficeEngine::for_document(
+                &started_at,
+                started_at.office_engine,
+                started_at.office_fallback,
+                &document
+            ),
             Some(machine_says),
             "the setting the app starts at asks the application, and the render engine only \
              where the application that owns the format is not here"
@@ -282,7 +391,12 @@ mod tests {
         };
 
         assert_eq!(
-            OfficeEngine::for_document(&chosen, chosen.office_engine, &document),
+            OfficeEngine::for_document(
+                &chosen,
+                chosen.office_engine,
+                chosen.office_fallback,
+                &document
+            ),
             Some(if engine_installed {
                 OfficeEngine::LibreOffice
             } else {
@@ -297,12 +411,62 @@ mod tests {
         std::fs::write(&unclaimed, b"PK\x03\x04\x00\x00\x00\x00").expect("a written file");
 
         assert_eq!(
-            OfficeEngine::for_document(&chosen, chosen.office_engine, &unclaimed),
+            OfficeEngine::for_document(
+                &chosen,
+                chosen.office_engine,
+                chosen.office_fallback,
+                &unclaimed
+            ),
             None,
             "while a name the Office list does not claim is nobody's to draw, whichever engine \
              the setting names"
         );
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The chain is the choice first, then the fallback's engines, with no engine asked twice.
+    #[test]
+    fn the_chain_is_the_choice_then_the_fallback() {
+        assert_eq!(
+            engine_chain(OfficeEngine::OnlyOffice, OfficeFallback::Best),
+            vec![
+                OfficeEngine::OnlyOffice,
+                OfficeEngine::MicrosoftOffice,
+                OfficeEngine::LibreOffice,
+                OfficeEngine::WordCraft,
+            ],
+            "Best is the app's own order, with the engine already at the front left out"
+        );
+
+        assert_eq!(
+            engine_chain(OfficeEngine::MicrosoftOffice, OfficeFallback::LibreOffice),
+            vec![OfficeEngine::MicrosoftOffice, OfficeEngine::LibreOffice],
+            "a named fallback is that one engine"
+        );
+
+        assert_eq!(
+            engine_chain(OfficeEngine::WordCraft, OfficeFallback::WordCraft),
+            vec![OfficeEngine::WordCraft],
+            "an engine is never listed twice"
+        );
+    }
+
+    /// An engine is asked only about the formats its importer reads: WordCraft is a word
+    /// processor, ONLYOFFICE converts the three Office families, and LibreOffice reads the
+    /// whole list.
+    #[test]
+    fn an_engine_is_asked_about_the_formats_it_reads() {
+        assert!(OfficeEngine::WordCraft.reads(Path::new("report.docx")));
+        assert!(OfficeEngine::WordCraft.reads(Path::new("letter.doc")));
+        assert!(!OfficeEngine::WordCraft.reads(Path::new("book.xlsx")));
+
+        assert!(OfficeEngine::OnlyOffice.reads(Path::new("book.xlsx")));
+        assert!(OfficeEngine::OnlyOffice.reads(Path::new("report.docx")));
+
+        assert!(OfficeEngine::LibreOffice.reads(Path::new("anything.bin")));
+
+        assert!(OfficeEngine::MicrosoftOffice.reads(Path::new("report.docx")));
+        assert!(!OfficeEngine::MicrosoftOffice.reads(Path::new("notes.txt")));
     }
 }

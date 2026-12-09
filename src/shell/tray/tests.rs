@@ -1,5 +1,7 @@
 use super::*;
-use crate::config::config::{DEFAULT_IMAGE_CACHE_MB, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN};
+use crate::config::config::{
+    OfficeEngine, DEFAULT_IMAGE_CACHE_MB, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+};
 use crate::shell::tray::ids::{
     ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
@@ -73,7 +75,6 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
     for base in [
         ID_TRAY_MPV_IDLE_BASE,
         ID_TRAY_ENGINE_IDLE_BASE,
-        ID_TRAY_LIBREOFFICE_IDLE_BASE,
         ID_TRAY_WEBVIEW_IDLE_BASE,
         ID_TRAY_F3D_IDLE_BASE,
     ] {
@@ -389,10 +390,7 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     // backdrop halves beside the pin block among them, since a row inside one would
     // be read as that half's own backdrop.
     for (base, len) in [
-        (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
-            ENGINE_IDLE_CHOICES.len() as u16,
-        ),
+        (ID_TRAY_ENGINE_IDLE_BASE, ENGINE_IDLE_CHOICES.len() as u16),
         (
             ID_TRAY_IMAGE_BACKGROUND_BASE,
             BACKGROUND_CHOICES.len() as u16,
@@ -1394,10 +1392,6 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_WEBVIEW_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
         (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
-            ID_TRAY_LIBREOFFICE_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
-        ),
-        (
             ID_TRAY_F3D_IDLE_BASE,
             ID_TRAY_F3D_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
@@ -1511,7 +1505,6 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_TRIGGER_ENABLED,
             ID_TRAY_TRIGGER_AFFECT_PIN,
             ID_TRAY_ENGINE_OFFICE_MS,
-            ID_TRAY_ENGINE_OFFICE_LIBRE,
             ID_TRAY_VIDEO_ENGINE_FALLBACK,
             ID_TRAY_POSITION_FOLLOW,
             ID_TRAY_POSITION_BEST,
@@ -1739,7 +1732,6 @@ fn a_ttl_choice_is_one_the_setting_keeps() {
     let config = crate::config::config::AppConfig::default();
     assert_eq!(config.video_engine_idle, EngineIdle::Away);
     assert_eq!(config.office_engine_idle, EngineIdle::Away);
-    assert_eq!(config.libreoffice_idle, EngineIdle::Away);
     assert_eq!(config.webview_idle, EngineIdle::Away);
 }
 
@@ -1762,7 +1754,7 @@ fn the_video_engine_rows_are_ids_of_their_own() {
 
     for (base, len, what) in [
         (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
+            ID_TRAY_ENGINE_IDLE_BASE,
             ENGINE_IDLE_CHOICES.len() as u16,
             "an idle time",
         ),
@@ -2132,6 +2124,7 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
                     ids::ANIMATED_WEBP_BUDGET_CHOICES_MB.len() as u16
                 }
                 "OTHERS_CACHE_SIZE_CHOICES_MB" => ids::OTHERS_CACHE_SIZE_CHOICES_MB.len() as u16,
+                "OFFICE_FALLBACK_CHOICES" => ids::OFFICE_FALLBACK_CHOICES.len() as u16,
                 "DOCUMENT_SCALE_CHOICES" => DOCUMENT_SCALE_CHOICES.len() as u16,
                 "BITMAP_SCALE_CHOICES" => BITMAP_SCALE_CHOICES.len() as u16,
                 "AUDIO_SCALE_CHOICES" => AUDIO_SCALE_CHOICES.len() as u16,
@@ -2143,6 +2136,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "CODEC_COMMANDS" => Some(CODEC_COMMANDS),
             "INSTALL_COMMANDS" => Some(INSTALL_COMMANDS),
             "MPV_COMMANDS" => Some(MPV_COMMANDS),
+            "(OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS) as u16" => {
+                Some((ids::OFFICE_PATH_ENGINES.len() * ids::OFFICE_PATH_ITEMS) as u16)
+            }
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
             }
@@ -2394,8 +2390,7 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
             Some("Video Engine".to_string()),
             Some("Office Engine".to_string()),
             None,
-            Some("Microsoft Office TTL".to_string()),
-            Some("LibreOffice TTL".to_string()),
+            Some("Office Engine TTL".to_string()),
             Some("WebView2 TTL".to_string()),
             Some("MPV TTL".to_string()),
             Some("F3D TTL".to_string()),
@@ -2550,4 +2545,245 @@ fn toggle_custom_preview_enabled_flips_config_and_sends_refresh() {
         .iter()
         .any(|m| matches!(m, PreviewMessage::ConfigChanged)));
     assert!(msgs.iter().any(|m| matches!(m, PreviewMessage::Refresh)));
+}
+
+/// The two rows under a path-carrying engine's name are one setting: the default detection
+/// path is the empty string, and a picked program is written as it was pointed at.
+/// Choosing either row also makes that engine the one Office documents are asked of.
+#[test]
+fn a_pointed_at_office_program_is_written_and_cleared() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    let picked = PathBuf::from(r"C:\Tools\wordcraft-cli.exe");
+    commands::set_office_engine_path(OfficeEngine::WordCraft, Some(&picked));
+
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert_eq!(config.office_engine, OfficeEngine::WordCraft);
+        assert_eq!(config.wordcraft_path, picked.to_string_lossy());
+    }
+
+    commands::set_office_engine_path(OfficeEngine::WordCraft, None);
+
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert!(
+            config.wordcraft_path.is_empty(),
+            "the default row clears the pointed-at path"
+        );
+    }
+
+    let libre_picked = PathBuf::from(r"C:\Tools\LibreOffice\program\soffice.exe");
+    commands::set_office_engine_path(OfficeEngine::LibreOffice, Some(&libre_picked));
+
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert_eq!(config.office_engine, OfficeEngine::LibreOffice);
+        assert_eq!(config.libreoffice_path, libre_picked.to_string_lossy());
+    }
+
+    commands::set_office_engine_path(OfficeEngine::LibreOffice, None);
+
+    let config = crate::CONFIG
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    assert!(
+        config.libreoffice_path.is_empty(),
+        "the default row clears the pointed-at path"
+    );
+}
+
+/// The Office Engine submenu is the four engines and then the fallback, after the separator:
+/// the order the user reads, and the ids the click is resolved against.
+#[test]
+fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
+    use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ITEMS};
+    use submenus::append_office_engine_menu;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetSubMenu,
+    };
+
+    let parent = unsafe { CreatePopupMenu().unwrap() };
+    append_office_engine_menu(parent, &crate::config::config::AppConfig::default());
+
+    let menu = unsafe { GetSubMenu(parent, 0) };
+    assert_eq!(
+        unsafe { GetMenuItemCount(menu) },
+        6,
+        "Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, a separator and Fallback"
+    );
+
+    for row in 1..=3 {
+        let submenu = unsafe { GetSubMenu(menu, row) };
+        assert!(
+            !submenu.is_invalid(),
+            "a path-carrying engine row opens its path submenu"
+        );
+        assert_eq!(
+            unsafe { GetMenuItemCount(submenu) },
+            OFFICE_PATH_ITEMS as i32,
+            "the detected program and the picker"
+        );
+    }
+
+    let fallback = unsafe { GetSubMenu(menu, 5) };
+    assert_eq!(
+        unsafe { GetMenuItemCount(fallback) },
+        OFFICE_FALLBACK_CHOICES.len() as i32,
+        "every fallback is listed"
+    );
+
+    unsafe {
+        let _ = DestroyMenu(parent);
+    }
+}
+
+/// A converter's path rows are written as the paths themselves, shortened from the front the
+/// way the MPV row's installs are: the executable's name and the folder that says which
+/// converter it is stay readable.
+#[test]
+fn a_converter_row_names_the_program_it_runs() {
+    assert_eq!(
+        submenus::path_row_label(
+            PathBuf::from(r"C:\downloads\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe")
+                .as_path(),
+            submenus::OFFICE_LABEL_BUDGET
+        ),
+        "…\\Programs\\ONLYOFFICE\\DocumentBuilder\\docbuilder.exe"
+    );
+}
+
+/// One bullet for the engine in force, and none anywhere else: a popup engine's parent row is
+/// plain, the bullet sits on its active path row, and another engine's submenu has no bullet
+/// at all. A bullet cannot cross from a submenu to its parent, so this is the only shape the
+/// mark can take — and the fallback keeps its own, in its own submenu.
+#[test]
+fn only_the_engine_in_force_carries_a_bullet() {
+    use submenus::append_office_engine_menu;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuState, GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED,
+        MF_BYPOSITION,
+    };
+
+    fn checked(menu: HMENU, position: u32) -> bool {
+        (unsafe { GetMenuState(menu, position, MF_BYPOSITION) } & MFS_CHECKED.0) != 0
+    }
+
+    fn text(menu: HMENU, position: u32) -> String {
+        let mut buffer = [0u16; 64];
+        let written = unsafe { GetMenuStringW(menu, position, Some(&mut buffer), MF_BYPOSITION) };
+        String::from_utf16_lossy(&buffer[..written as usize])
+    }
+
+    let picked = std::env::temp_dir().join("rust-hover-preview-wordcraft-picked.exe");
+    std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
+
+    let cases = [
+        (
+            crate::config::config::AppConfig {
+                office_engine: OfficeEngine::LibreOffice,
+                libreoffice_path: picked.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [false, true],
+            [false, false],
+            [false, false],
+        ),
+        (
+            crate::config::config::AppConfig {
+                office_engine: OfficeEngine::OnlyOffice,
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [false, false],
+            [true, false],
+            [false, false],
+        ),
+        (
+            crate::config::config::AppConfig {
+                office_engine: OfficeEngine::WordCraft,
+                wordcraft_path: picked.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [false, false],
+            [false, false],
+            [false, true],
+        ),
+        (
+            crate::config::config::AppConfig::default(),
+            [true, false, false, false],
+            [false, false],
+            [false, false],
+            [false, false],
+        ),
+    ];
+
+    for (config, top, libreoffice, onlyoffice, wordcraft) in cases {
+        let parent = unsafe { CreatePopupMenu().unwrap() };
+        append_office_engine_menu(parent, &config);
+        let menu = unsafe { GetSubMenu(parent, 0) };
+
+        for (position, expected) in top.iter().enumerate() {
+            assert_eq!(
+                checked(menu, position as u32),
+                *expected,
+                "top row {position} under {:?}",
+                config.office_engine
+            );
+        }
+        assert_eq!(text(menu, 1), "LibreOffice", "the parent row is plain");
+        assert_eq!(text(menu, 2), "ONLYOFFICE", "the parent row is plain");
+        assert_eq!(text(menu, 3), "WordCraft", "the parent row is plain");
+        assert!(!checked(menu, 5), "the Fallback parent row is plain");
+
+        let libreoffice_menu = unsafe { GetSubMenu(menu, 1) };
+        for (position, expected) in libreoffice.iter().enumerate() {
+            assert_eq!(
+                checked(libreoffice_menu, position as u32),
+                *expected,
+                "LibreOffice path row {position} under {:?}",
+                config.office_engine
+            );
+        }
+
+        let onlyoffice_menu = unsafe { GetSubMenu(menu, 2) };
+        for (position, expected) in onlyoffice.iter().enumerate() {
+            assert_eq!(
+                checked(onlyoffice_menu, position as u32),
+                *expected,
+                "ONLYOFFICE path row {position} under {:?}",
+                config.office_engine
+            );
+        }
+
+        let wordcraft_menu = unsafe { GetSubMenu(menu, 3) };
+        for (position, expected) in wordcraft.iter().enumerate() {
+            assert_eq!(
+                checked(wordcraft_menu, position as u32),
+                *expected,
+                "WordCraft path row {position} under {:?}",
+                config.office_engine
+            );
+        }
+
+        let fallback_menu = unsafe { GetSubMenu(menu, 5) };
+        assert!(
+            checked(fallback_menu, 0),
+            "the fallback in force keeps its own bullet, in its own submenu"
+        );
+
+        unsafe {
+            let _ = DestroyMenu(parent);
+        }
+    }
+
+    let _ = std::fs::remove_file(&picked);
 }

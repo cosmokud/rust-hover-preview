@@ -265,7 +265,7 @@ fn scan(folder: &Path, config: &AppConfig, sort: Option<ViewSort>) -> Vec<NavEnt
         let can_read = match installed.get(&kind) {
             Some(known) => *known,
             None => {
-                let can_read = !routing::readers_for(kind, &path).is_empty();
+                let can_read = !routing::readers_for(kind, &path, config).is_empty();
                 installed.insert(kind, can_read);
                 can_read
             }
@@ -943,7 +943,7 @@ mod tests {
         // Calibre and fail on the author's own.
         assert_eq!(
             list.contains(&"c.epub".to_string()),
-            !routing::readers_for(PreviewType::Calibre, &book).is_empty(),
+            !routing::readers_for(PreviewType::Calibre, &book, &AppConfig::default()).is_empty(),
             "a book is a step exactly when an engine on this machine can convert it"
         );
 

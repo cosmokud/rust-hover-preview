@@ -184,7 +184,7 @@ fn a_setting_of_no_seconds_keeps_no_engine() {
     let keep = kept_idle().is_some();
     let configured = CONFIG
         .lock()
-        .map(|config| config.libreoffice_idle)
+        .map(|config| config.office_engine_idle)
         .expect("the configuration");
 
     assert_eq!(
@@ -192,6 +192,41 @@ fn a_setting_of_no_seconds_keeps_no_engine() {
         configured != EngineIdle::Seconds(0),
         "an engine is kept exactly where the idle setting is not `0 seconds`"
     );
+}
+
+/// A program the user pointed at is the one run, whatever is installed — an installation
+/// outside the folders detection searches included; a path that has gone is not run, and
+/// what is installed answers instead.
+#[test]
+fn a_pointed_at_program_wins_over_what_is_installed() {
+    let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-tests");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+
+    let picked = folder.join("soffice.exe");
+    std::fs::write(&picked, b"a program this test never runs").expect("a written program");
+
+    let config = AppConfig {
+        libreoffice_path: picked.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        program_in(&config),
+        Some(picked.clone()),
+        "the pointed-at program is the one run"
+    );
+
+    let gone = folder.join("gone.exe");
+    let config = AppConfig {
+        libreoffice_path: gone.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        program_in(&config),
+        detected_program(),
+        "a path that has gone is not run, and what is installed answers instead"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 /// What the idle setting buys, measured: the same document converted with nothing kept,
@@ -264,12 +299,12 @@ fn engine_warmth_probe() {
     };
     wait_until_ready(pid);
     if let Ok(mut config) = CONFIG.lock() {
-        config.libreoffice_idle = EngineIdle::Seconds(0);
+        config.office_engine_idle = EngineIdle::Seconds(0);
     }
     let_go_if_expired();
     println!("0 seconds: engine gone {}", gone(pid));
     if let Ok(mut config) = CONFIG.lock() {
-        config.libreoffice_idle = EngineIdle::Away;
+        config.office_engine_idle = EngineIdle::Away;
     }
 
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());

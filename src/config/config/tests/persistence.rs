@@ -599,11 +599,6 @@ fn an_engine_persistent_switch_is_read_as_the_ttl_item_it_meant() {
             (|config: &AppConfig| config.office_engine_idle) as fn(&AppConfig) -> EngineIdle,
         ),
         (
-            "libreoffice_idle",
-            "libreoffice_persistent",
-            |config: &AppConfig| config.libreoffice_idle,
-        ),
-        (
             "webview_idle",
             "webview_persistent",
             |config: &AppConfig| config.webview_idle,
@@ -660,6 +655,43 @@ fn a_file_written_after_the_switch_was_dropped_carries_no_persistent_line() {
         assert!(!written.contains(key), "`{key}` is not written again");
     }
     assert!(written.contains("office_engine_idle=0"));
+}
+
+/// The two Office TTLs are one now, so a file written while there were two is read into
+/// the one setting: `libreoffice_idle` on its own is the time the shared setting starts
+/// at, and beside `office_engine_idle` it is not read — the key this build writes is
+/// Microsoft Office's, and the other is not written again.
+#[test]
+fn a_libreoffice_idle_from_before_the_one_office_ttl_reads_into_it() {
+    let mut ini = Ini::new();
+    ini.set(CONFIG_SECTION, "libreoffice_idle", Some("1800".to_string()));
+
+    assert_eq!(
+        read_file(&mut ini).office_engine_idle,
+        EngineIdle::Seconds(1800),
+        "a file naming only the LibreOffice engine's old idle time keeps that time, under \
+         the one Office setting"
+    );
+
+    ini.set(
+        CONFIG_SECTION,
+        "office_engine_idle",
+        Some("300".to_string()),
+    );
+    let config = read_file(&mut ini);
+
+    assert_eq!(
+        config.office_engine_idle,
+        EngineIdle::Seconds(300),
+        "and where both are named, `office_engine_idle` is the one read"
+    );
+
+    let written = ordered_text(&config.to_ini());
+    assert!(
+        !written.contains("libreoffice_idle="),
+        "the old key is not written again"
+    );
+    assert!(written.contains("office_engine_idle=300"));
 }
 
 /// The mpv TTL is a setting of its own: read from its own key, written as what it holds, and
@@ -726,11 +758,11 @@ const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("hdr_tone_map", "aces"),
     ("html_background", "black"),
     ("image_background", "black"),
-    ("libreoffice_idle", "30"),
     ("markdown_mode", "source"),
     ("model_scale", "50"),
     ("office_engine", "libreoffice"),
     ("office_engine_idle", "30"),
+    ("office_fallback", "microsoft_office"),
     ("pin_minimize_to", "taskbar"),
     ("pin_scaling_mode", "use_scaling_settings"),
     ("pin_mode_audio_end_of_file", "pause"),
