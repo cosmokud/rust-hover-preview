@@ -219,6 +219,70 @@ fn a_hover_reads_the_files_entry_once() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// A picture stored sideways is placed at the shape it is drawn at.
+///
+/// The box the layout places a hover by is the box the loader will draw it into, so it has
+/// to be the shape after the EXIF orientation - the same turn `load_static_image` applies -
+/// rather than the shape the samples are stored in. Measured without it, a portrait box was
+/// placed for a landscape picture, and the window that came back was wider than the box it
+/// was put beside: it covered the pointer, which closed the hover, which brought it back.
+/// A camera raw is where this is met every day, since almost every one carries an
+/// orientation.
+#[test]
+fn a_hover_measures_a_sideways_picture_as_the_shape_it_is_drawn_at() {
+    let before = CONFIG.lock().ok().map(|config| config.metadata_exif);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.metadata_exif = true;
+    }
+
+    let folder = std::env::temp_dir().join("rust-hover-preview-oriented-box");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let path = folder.join("sideways.jpg");
+
+    // A 4x2 picture, written upright...
+    let picture = image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8, y as u8, 7]));
+    picture
+        .save_with_format(&path, image::ImageFormat::Jpeg)
+        .expect("a written picture");
+
+    // ...with an EXIF segment saying it is stored turned a quarter turn (orientation 6).
+    let mut bytes = std::fs::read(&path).expect("the picture");
+    bytes.splice(2..2, exif_with_orientation(6));
+    std::fs::write(&path, bytes).expect("the picture with its EXIF");
+
+    assert_eq!(
+        picture_dimensions(&path),
+        Some((2, 4)),
+        "the box is the drawn shape, not the stored one"
+    );
+
+    if let (Ok(mut config), Some(before)) = (CONFIG.lock(), before) {
+        config.metadata_exif = before;
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// An `APP1` EXIF segment carrying one orientation tag, to put behind a JPEG's start marker.
+fn exif_with_orientation(orientation: u16) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II*\0");
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut segment = vec![0xFF, 0xE1];
+    segment.extend_from_slice(&((tiff.len() + 2 + 6) as u16).to_be_bytes());
+    segment.extend_from_slice(b"Exif\0\0");
+    segment.extend_from_slice(&tiff);
+
+    segment
+}
+
 /// The same file read once for the whole hover rather than once for each question, and the
 /// answer is the same either way: threading the reading down changed where the answer came
 /// from, not what it is.

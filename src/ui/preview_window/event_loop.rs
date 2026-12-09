@@ -3202,6 +3202,10 @@ pub fn run_preview_window() {
                         generation,
                         ok,
                     } => {
+                        // A box measured before this answer was the wait for the picture, and
+                        // the wait is not the box it turned out to be (see `forget_box`).
+                        forget_box(&path);
+
                         // A pinned window's picture first, on the terms the render tier's page
                         // above it is taken (see `take_pin_engine_answer`).
                         //

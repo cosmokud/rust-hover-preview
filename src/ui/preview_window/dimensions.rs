@@ -725,8 +725,27 @@ pub(super) fn magick_box(path: &Path) -> Option<(u32, u32)> {
 
 /// A picture's own size, read the way this app reads one: its own header, and the codec
 /// Windows keeps for the picture formats this app's decoder has no reader for.
+///
+/// The shape is the one the picture is *drawn* at, not the one it is stored at: the EXIF
+/// orientation is applied here exactly as the loader applies it, because a box measured
+/// without it is a portrait box for a landscape picture, and a preview placed by it covers
+/// the pointer it was meant to stand away from. And a raw whose codec answers a thumbnail
+/// is measured as the picture the converter develops (or the wait for one), since that is
+/// what is drawn.
 pub(super) fn picture_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if crate::formats::magick_formats::codec_frame_is_a_thumbnail(path)
+        && PreviewType::Magick.enabled()
+        && imagemagick_render::available()
+        && !imagemagick_render::refused(path)
+    {
+        return magick_box(path);
+    }
+
+    let settings = crate::formats::metadata::Settings::current();
+    let orientation = crate::formats::metadata::read(path).orientation(&settings);
+
     image_dimensions_with_header_check(path)
+        .map(|(width, height)| crate::formats::metadata::oriented_size(width, height, orientation))
 }
 
 /// The box a picture is placed at, read off the preview thread: a header is a read of the file

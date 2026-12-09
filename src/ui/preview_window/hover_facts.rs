@@ -116,6 +116,19 @@ pub(super) fn hold_box(
     );
 }
 
+/// Give up the box held for this file, so that the next hover of it measures again.
+///
+/// It is what an engine's answer asks for: a file measured before the answer was the wait
+/// for a picture, and the wait is not the box the picture turned out to be. What the next
+/// measure reads is the picture the engine wrote, or the file's own size where it refused.
+pub(super) fn forget_box(path: &Path) {
+    let Ok(mut boxes) = MEASURED_BOXES.lock() else {
+        return;
+    };
+
+    boxes.retain(|held| held.path != path);
+}
+
 /// Say that this file is being measured, answering whether one already was.
 pub(super) fn begin_measure(path: &Path) -> bool {
     let Ok(mut measuring) = MEASURING.lock() else {
