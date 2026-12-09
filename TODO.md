@@ -19,6 +19,23 @@ The still-or-moving question is settled from the head of the file, and `ARCHITEC
 - **A multi-image HEIC — a camera burst — carries its pictures as items behind a `mif1` brand**, and `mif1` is the generic HEIF *image* brand an ordinary single-image HEIC is written under, so treating it as a sequence would hand every camera photo the animated scaling and a pointless attempt to open it as one. What would change that is a walk of the `meta` box counting the items behind the brand rather than reading the brand.
 - **An animated AVIF and an animated HEIF sequence** are drawn as their first frame, and the reason is not a guess: the media engine Windows has was asked directly, on files whose brands are exactly the ones this is about, and it refused every one of them — `MFCreateSourceReaderFromByteStream` answering `0x80004005` for an `avis` AVIF and an `msf1` HEIC alike, while an AV1 `.mp4` and an HEVC `.mp4` through the same calls came back with frames at 100 ms and 33 ms on the same machine. So the engine is not missing the codec, and never was: it decodes both, and has no demuxer for the image-sequence brands. The reader that asked it (`heif_sequence`) is still wired in, still returns `None` for these, and still falls through to the first frame. What is needed is a demuxer for `avis` and `msf1` that this graph does not have, and the ways to get one are not small: **libheif** (which brings libde265 for HEVC, and is the first C/C++ build in a tree that compiles none), or a pure-Rust container reader that hands its samples to a decoder the same way this one does — [`heic`](https://github.com/imazen/heic) parses `msf1`/`moov` in pure Rust, but is AGPL-3.0 or a paid commercial licence, decodes HEVC I-slices only with no inter prediction, and reads a movie structure for its first I-frame rather than a whole sequence, so it may land in the same place this did. Neither is a decision to make without a licence answer first.
 
+## Unsupported Camera Raw Formats
+
+A raw is developed by the codec Windows has where one claims it, by an installed ImageMagick where it does not, and is shown from the picture the camera left inside it as the last answer (`raw_preview`). What is below is what none of the three reaches, or what one of them answers with a smaller picture than the file holds. Beside each name is the one thing that would change it.
+
+**A file nothing on the machine decodes**
+
+- **Arri `.ari`** (Alexa Mini). No codec Windows has opens it, FFmpeg refuses its data, ImageMagick's registry carries the name but the coder module is not in the Windows install (`IM_MOD_RL_ARI_.dll` is missing, so it answers `no decode delegate`), and the file embeds no JPEG preview for `raw_preview` to draw. The name is already in `[image]`, so a machine with an ARRI codec, or a build of the engine that ships that module, shows it with no change here; a reader of the format is what would make it show everywhere.
+
+**The Windows codec answers a smaller picture than the file holds**
+
+- **Mamiya `.MEF`**. The codec reports the 144x192 RGB strip in the file's first directory and that is what is drawn; the raw reading is 4016x5344, ImageMagick develops it at that size, and the file keeps a 992x1328 RGB preview as well. What would change it is a rule that prefers the larger answer — the embedded preview, or the converter — where the codec's frame is much smaller than the largest picture the file declares. It is not a missing list entry: the file is claimed and shown, just small.
+- **Phase One `.IIQ`**. The same shape: the codec reports 304x220 where ImageMagick develops 3658x2740.
+
+**Shown only when the converter is installed**
+
+- **Kodak C330 `.RAW`** and **Minolta Dimage Z2 `.MRW`**. No codec claims either, and neither embeds a JPEG `raw_preview` can draw, but ImageMagick reads both (1216x912 and 2288x1710). They are developed by the converter's road once it has run, which is the same answer every engine-drawn kind gives: on a machine without ImageMagick they are a hover with nothing at all.
+
 ## Unsupported Audio Formats
 
 A sound is played by the engine Windows has where its decoders reach the format and by an installed FFmpeg where they do not, so what is below is not "this machine cannot play it" — that is the question `Components → Audio` answers per machine, and a format neither engine reaches on the machine in hand is a card that never appears rather than a broken one. What is here is what *no* installation reaches. Beside each name is the one thing that would change it.
