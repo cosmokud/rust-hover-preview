@@ -275,6 +275,20 @@ pub const DEFAULT_TEXT_DONT_PREVIEW_SECRETS: bool = true;
 /// answered by itself is one the pin answers instead.
 pub const DEFAULT_PDF_AUTOFOCUS: bool = true;
 
+/// Whether EXIF is read, shown on the details card and applied to a picture. On by default:
+/// orientation, the one piece of metadata that changes how every camera's picture is drawn,
+/// lives there (see `formats::metadata`).
+///
+/// The five beside it are off: IPTC, XMP, C2PA and MakerNotes are facts about a file rather
+/// than instructions for drawing it, and an ICC profile is off because most pictures are
+/// already sRGB and a colour conversion is a whole-frame cost to ask for by choice.
+pub const DEFAULT_METADATA_EXIF: bool = true;
+pub const DEFAULT_METADATA_IPTC: bool = false;
+pub const DEFAULT_METADATA_XMP: bool = false;
+pub const DEFAULT_METADATA_C2PA: bool = false;
+pub const DEFAULT_METADATA_ICC: bool = false;
+pub const DEFAULT_METADATA_MAKER_NOTES: bool = false;
+
 /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin Mode
 /// → Full Mode`, on where the app starts.
 ///

@@ -370,6 +370,10 @@ pub(super) enum PinMenuRow {
     /// that hands nothing to another program, and the one that leaves the card standing (see
     /// `reveal_in_explorer`).
     OpenPath,
+    /// Show what the file is and what it says about itself: the modal details card, with the
+    /// general facts and the metadata families the tray has switched on (see
+    /// `crate::ui::details_card`).
+    Details,
 }
 
 /// The rows the card's menu holds, from the top of the panel to the bottom: the band the card can
@@ -387,7 +391,7 @@ pub(super) enum PinMenuRow {
 ///
 /// The same three doors are what the hover timers watch and what a press on any opens (see
 /// `refresh_pin_menu`).
-const PIN_MENU_ROWS: [PinMenuRow; 19] = [
+const PIN_MENU_ROWS: [PinMenuRow; 20] = [
     PinMenuRow::Playlist,
     PinMenuRow::Separator,
     PinMenuRow::Detach,
@@ -407,6 +411,7 @@ const PIN_MENU_ROWS: [PinMenuRow; 19] = [
     PinMenuRow::OpenInDefaultApp,
     PinMenuRow::OpenWithList,
     PinMenuRow::OpenPath,
+    PinMenuRow::Details,
 ];
 
 impl PinMenuRow {
@@ -434,6 +439,7 @@ impl PinMenuRow {
             PinMenuRow::OpenInDefaultApp => "Open in Default App",
             PinMenuRow::OpenWithList => "Open With...",
             PinMenuRow::OpenPath => "Open Path",
+            PinMenuRow::Details => "Details...",
         }
     }
 
@@ -456,7 +462,8 @@ impl PinMenuRow {
             | PinMenuRow::PreviousFile
             | PinMenuRow::OpenInDefaultApp
             | PinMenuRow::OpenWithList
-            | PinMenuRow::OpenPath => pin_chrome::MenuMark::None,
+            | PinMenuRow::OpenPath
+            | PinMenuRow::Details => pin_chrome::MenuMark::None,
         }
     }
 }
@@ -1001,7 +1008,7 @@ pub(super) unsafe fn pinned_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
             .as_ref()
             .is_some_and(|f| point_in_panel(&f.popup.panel, x, y));
     let stays_up = match card {
-        true => card_menu_press(&paint, x, y),
+        true => card_menu_press(hwnd, &paint, x, y),
         false => shared_menu_press(hwnd, &paint, x, y),
     };
 
@@ -1132,7 +1139,7 @@ pub(super) fn open_pinned_row() -> Option<PathBuf> {
 /// either flyout, so its first row is its first choice (see `pin_chrome::menu_row_at`).
 ///
 /// Answers whether the panel stays up.
-unsafe fn card_menu_press(paint: &PinMenuPaint, x: i32, y: i32) -> bool {
+unsafe fn card_menu_press(hwnd: HWND, paint: &PinMenuPaint, x: i32, y: i32) -> bool {
     // The row the press landed on, if it landed on one: each panel's own
     // rows are what a press is answered against, and the pad around them
     // and everywhere outside both panels is not a row (see
@@ -1258,6 +1265,15 @@ unsafe fn card_menu_press(paint: &PinMenuPaint, x: i32, y: i32) -> bool {
         // mouse button is still down is a window that gets the release for a click of its own.
         Some(PinMenuRow::OpenPath) => {
             with_pin(|pin| pin.menu.hand_off = Some(PinMenuHandOff::OpenPath));
+            false
+        }
+        // The file's own answer about itself: a card of its facts and metadata, opened here and
+        // waited on until it is closed. It is not a hand-off, so nothing is armed for the release;
+        // the menu goes away as a choice's does and the pin stands exactly as it was.
+        Some(PinMenuRow::Details) => {
+            if let Some(path) = open_pinned_row() {
+                unsafe { crate::ui::details_card::show(hwnd, &path) };
+            }
             false
         }
         // A rule is not a row a hand answers, so a press on one is nothing at all: the menu

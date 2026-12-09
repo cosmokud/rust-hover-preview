@@ -45,10 +45,10 @@
 /// vector list and are gated — and sized, and drawn over — by that kind; see `vector_formats` and
 /// `svg_preview`.
 pub const DEFAULT_IMAGE_EXTENSIONS: &str =
-    "3fr,apng,arw,avci,avcs,avif,avifs,bmp,cr2,cr3,crw,cur,dcr,dds,dib,dng,erf,exr,exif,ff,fff,\
-gif,hdr,heic,heics,heif,heifs,hif,ico,icon,iiq,jfif,jpe,jpeg,jpg,jxl,jxr,k25,kdc,mef,mos,mrw,\
-nef,nrw,orf,pam,pbm,pef,pgm,png,pnm,ppm,qoi,raf,raw,rle,rw2,rwl,sr2,srf,srw,tga,tif,tiff,\
-wdp,webp,x3f";
+    "3fr,apng,ari,arq,arw,avci,avcs,avif,avifs,bmp,cr2,cr3,crw,cur,dcr,dds,dib,dng,erf,exr,\
+exif,ff,fff,gif,hdr,heic,heics,heif,heifs,hif,ico,icon,iiq,jfif,jpe,jpeg,jpg,jxl,jxr,k25,kdc,\
+mef,mos,mrw,nef,nrw,orf,pam,pbm,pef,pgm,png,pnm,ppm,qoi,raf,raw,rle,rw2,rwl,sr2,srf,srw,\
+tga,tif,tiff,wdp,webp,x3f";
 
 /// The built-in image list as it stood while `svg` and `svgz` were entries of it.
 ///

@@ -5807,6 +5807,10 @@ struct ConfigReloadDiff {
     pin_always_on_top_changed: bool,
     pdf_full_mode_turned_off: bool,
     scales_changed: bool,
+    /// Whether a metadata family that can change a picture was switched. The frame on
+    /// screen was made under the old answer and the cache key carries the new one, so the
+    /// hover is replayed rather than left as it is (see `formats::metadata`).
+    metadata_changed: bool,
     after_scales: HoverScales,
 }
 
@@ -5817,6 +5821,7 @@ fn reload_config_for_event_loop() -> ConfigReloadDiff {
     let before_text_font = config.text_font_scale_percent;
     let before_topmost = config.pin_always_on_top;
     let before_pdf_full = config.pdf_full_mode;
+    let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let before_scales = (
         HoverScales::of(&config),
         config.text_scale,
@@ -5829,6 +5834,7 @@ fn reload_config_for_event_loop() -> ConfigReloadDiff {
     let after_text_font = config.text_font_scale_percent;
     let after_topmost = config.pin_always_on_top;
     let after_pdf_full = config.pdf_full_mode;
+    let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
 
@@ -5839,6 +5845,7 @@ fn reload_config_for_event_loop() -> ConfigReloadDiff {
         pin_always_on_top_changed: after_topmost != before_topmost,
         pdf_full_mode_turned_off: before_pdf_full && !after_pdf_full,
         scales_changed: after_scales != before_scales,
+        metadata_changed: after_metadata != before_metadata,
         after_scales: after_hover_scales,
     }
 }
@@ -5884,9 +5891,11 @@ unsafe fn apply_config_reload_diff(
     if diff.pdf_full_mode_turned_off {
         crate::engines::pdf_viewer::close_the_pins();
     }
-    if let Some(replay) =
-        session.on_config_changed(diff.scales_changed, diff.after_scales, pinned())
-    {
+    if let Some(replay) = session.on_config_changed(
+        diff.scales_changed || diff.metadata_changed,
+        diff.after_scales,
+        pinned(),
+    ) {
         if latest_preview_msg.is_none() {
             *latest_preview_msg = Some(replay);
         }

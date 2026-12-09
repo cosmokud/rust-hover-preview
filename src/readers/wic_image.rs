@@ -91,10 +91,10 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 /// these: a `.dib` has no file header to sniff, and a `.cur` is a cursor rather than the
 /// icon `image` can open.
 const CODEC_EXTENSIONS: &[&str] = &[
-    "3fr", "arw", "avcs", "avif", "avifs", "avci", "cr2", "cr3", "crw", "cur", "dcr", "dds", "dib",
-    "dng", "erf", "exif", "fff", "heic", "heics", "heif", "heifs", "hif", "ico", "icon", "iiq",
-    "jxl", "jxr", "k25", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw",
-    "rle", "rw2", "rwl", "sr2", "srf", "srw", "wdp", "webp", "x3f",
+    "3fr", "arq", "arw", "avcs", "avif", "avifs", "avci", "cr2", "cr3", "crw", "cur", "dcr", "dds",
+    "dib", "dng", "erf", "exif", "fff", "heic", "heics", "heif", "heifs", "hif", "ico", "icon",
+    "iiq", "jxl", "jxr", "k25", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf",
+    "raw", "rle", "rw2", "rwl", "sr2", "srf", "srw", "wdp", "webp", "x3f",
 ];
 
 thread_local! {
@@ -176,6 +176,57 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
 /// there: one WIC factory is one factory, and a thread that draws a video frame into a
 /// WIC bitmap and a thread that decodes a picture into one are asking the same object
 /// for the same thing (see `video_player`).
+/// A BGRA frame converted from an embedded ICC profile into sRGB, by the colour engine
+/// Windows already has.
+///
+/// This is the one thing a preview can do with a colour profile that is not an edit: the
+/// profile says what the stored numbers mean, and what every other picture on screen is
+/// drawn in is sRGB. The conversion is WIC's own colour transform, so it is the same
+/// engine the codecs beside it are, with the machine's colour management behind it rather
+/// than a table of this app's.
+///
+/// `None` is a profile the engine will not take, a buffer that is not the size it claims,
+/// or a machine with no colour management at all. The caller keeps the pixels it had: a
+/// picture in the wrong space is still a picture, and a failed conversion is not a reason
+/// to lose one.
+pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || profile.is_empty() {
+        return None;
+    }
+    let stride = width.checked_mul(4)?;
+    if pixels.len() != stride as usize * height as usize {
+        return None;
+    }
+
+    let factory = factory()?;
+
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, pixels)
+            .ok()?;
+        let source = factory.CreateColorContext().ok()?;
+        source.InitializeFromMemory(profile).ok()?;
+        let destination = factory.CreateColorContext().ok()?;
+        // 1 is sRGB in the EXIF colour-space tag, which is what this call names.
+        destination.InitializeFromExifColorSpace(1).ok()?;
+        let transform = factory.CreateColorTransformer().ok()?;
+        transform
+            .Initialize(
+                &bitmap,
+                &source,
+                &destination,
+                &GUID_WICPixelFormat32bppBGRA,
+            )
+            .ok()?;
+
+        let mut converted = vec![0u8; pixels.len()];
+        transform
+            .CopyPixels(std::ptr::null(), stride, &mut converted)
+            .ok()?;
+        Some(converted)
+    }
+}
+
 pub(crate) fn factory() -> Option<IWICImagingFactory> {
     FACTORY.with(|slot| {
         let mut slot = slot.borrow_mut();

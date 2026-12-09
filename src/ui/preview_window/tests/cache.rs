@@ -16,6 +16,7 @@ fn a_cache_key_for(name: &str) -> ImageCacheKey {
         },
         width: 1,
         height: 1,
+        metadata: 0,
     }
 }
 

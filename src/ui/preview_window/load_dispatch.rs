@@ -260,7 +260,19 @@ pub(super) fn load_media_of_kind(
         // with no HEIF extension. The picture is in hand or it is the wait for it — either way the
         // engine is behind the readers here rather than beside them (see `routing::chain` and
         // `magick_box`).
-        .or_else(|| load_magick_picture(path, max_width, max_height, preview_scale, &cancel)),
+        .or_else(|| load_magick_picture(path, max_width, max_height, preview_scale, &cancel))
+        // And, when the engine is not there to draw it or has already given up on it, the
+        // picture the camera left in the file. A camera raw is the whole of what this is for:
+        // a JPEG or a PNG never reaches it, because the readers above answered.
+        .or_else(|| {
+            let engine_still_owed = crate::engines::imagemagick_render::available()
+                && !crate::engines::imagemagick_render::refused(path);
+            if engine_still_owed {
+                None
+            } else {
+                load_raw_preview(path, max_width, max_height, preview_scale)
+            }
+        }),
 
         // A model is drawn by an installed f3d into a window of its own, so what is loaded here is
         // the wait's own frame — the box this app's window would show behind a picture, and nothing

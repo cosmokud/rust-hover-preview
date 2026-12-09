@@ -759,6 +759,44 @@ pub(in super::super) fn toggle_pdf_autofocus() {
     );
 }
 
+/// The six metadata families `Image -> Apply Metadata` switches.
+///
+/// One enum rather than six functions because the six rows answer one question with six
+/// answers, and the window proc's match is then one arm per family with the same call in
+/// each (see `formats::metadata`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) enum MetadataFamily {
+    Exif,
+    Iptc,
+    Xmp,
+    C2pa,
+    Icc,
+    MakerNotes,
+}
+
+/// Whether a metadata family is read, listed by the details card and applied to a picture
+/// - `Preview Settings -> Image -> Apply Metadata`.
+///
+/// A refresh rather than nothing: what is on screen was drawn with the old answer, and
+/// orientation and colour are applied after the decode. The image cache is keyed on the
+/// families that can change a pixel, so the refresh decodes again rather than handing back
+/// the frame the old setting made (see `ImageCacheKey`).
+pub(in super::super) fn toggle_metadata(family: MetadataFamily) {
+    publish_config_change(
+        |config| match family {
+            MetadataFamily::Exif => config.metadata_exif = !config.metadata_exif,
+            MetadataFamily::Iptc => config.metadata_iptc = !config.metadata_iptc,
+            MetadataFamily::Xmp => config.metadata_xmp = !config.metadata_xmp,
+            MetadataFamily::C2pa => config.metadata_c2pa = !config.metadata_c2pa,
+            MetadataFamily::Icc => config.metadata_icc = !config.metadata_icc,
+            MetadataFamily::MakerNotes => {
+                config.metadata_maker_notes = !config.metadata_maker_notes
+            }
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
 /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin Mode →
 /// Full Mode`.
 ///

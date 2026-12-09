@@ -55,7 +55,7 @@ use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
     append_background_menu, append_bitmap_scale_menu, append_codecs_menu,
     append_document_scale_menu, append_engine_idle_menu, append_labeled_item, append_loop_item,
-    append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
+    append_metadata_menu, append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
     append_pin_seek_menu_renamed, append_playlist_menu, append_seek_menu_renamed,
     append_shuffle_item, append_tick_menu, append_video_engine_menu, cache_size_label,
     decode_budget_label, default_label, enable_preview_label, pin_key_label, pin_minimize_label,
@@ -618,6 +618,18 @@ pub(super) unsafe fn populate_context_menu(
     let image_menu_guard = MenuGuard::new()?;
     let image_menu = image_menu_guard.handle();
     let _ = image_pin_mode_guard.append_to(image_menu, MF_STRING, w!("Pin Mode"));
+    // Which metadata families are read, listed and applied. The card and the picture are
+    // the two readers of it, so the submenu belongs to the picture kind's half rather than
+    // to `General` (see `formats::metadata`).
+    let metadata_settings = crate::formats::metadata::Settings {
+        exif: snap.metadata_exif,
+        iptc: snap.metadata_iptc,
+        xmp: snap.metadata_xmp,
+        c2pa: snap.metadata_c2pa,
+        icc: snap.metadata_icc,
+        maker_notes: snap.metadata_maker_notes,
+    };
+    append_metadata_menu(image_menu, metadata_settings);
 
     // The `General` half, above the kinds and before the picture's own: whether a preview is made
     // where a **browse dialog** is showing. It is not a question about a kind of file — the same

@@ -297,6 +297,16 @@ impl AppConfig {
             "image_background",
             Some(self.image_background.as_str().to_string()),
         );
+        for (key, value) in [
+            ("metadata_exif", self.metadata_exif),
+            ("metadata_iptc", self.metadata_iptc),
+            ("metadata_xmp", self.metadata_xmp),
+            ("metadata_c2pa", self.metadata_c2pa),
+            ("metadata_icc", self.metadata_icc),
+            ("metadata_maker_notes", self.metadata_maker_notes),
+        ] {
+            ini.set(CONFIG_SECTION, key, Some(value.to_string()));
+        }
         ini.set(
             CONFIG_SECTION,
             "zoom_background",
@@ -998,6 +1008,26 @@ impl AppConfig {
             if let Some(background) = TransparentBackground::from_str(&value) {
                 self.image_background = background;
             }
+        }
+        // Which metadata families are read and applied. Each is a plain switch of its own,
+        // and a file that predates them keeps the shipped answer: EXIF on, the rest off.
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_exif") {
+            self.metadata_exif = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_iptc") {
+            self.metadata_iptc = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_xmp") {
+            self.metadata_xmp = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_c2pa") {
+            self.metadata_c2pa = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_icc") {
+            self.metadata_icc = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "metadata_maker_notes") {
+            self.metadata_maker_notes = value;
         }
         // The band beside a zoomed picture's backdrop, by its own name: it is the window's
         // answer rather than the file's, so it is a key of its own — and the one backdrop

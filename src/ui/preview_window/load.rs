@@ -14,10 +14,21 @@ pub(super) fn load_static_image(
     max_height: u32,
     preview_scale: PreviewScale,
 ) -> Option<MediaData> {
-    // The header carries the image's own size, which is what the layout and the
-    // resample are computed from, so it is read first: it names the box the frame
-    // would be decoded into, and so the key that frame is held under.
-    let dimensions = image_dimensions_with_header_check(path);
+    // What the file says about itself, read once: the orientation is a fact about how the
+    // samples are stored, so it has to be known before the box is chosen - a picture stored
+    // sideways is a portrait file asking for a landscape box. The settings are the user's,
+    // and only the families they enabled are applied.
+    let settings = crate::formats::metadata::Settings::current();
+    let information = crate::formats::metadata::read(path);
+    let orientation = information.orientation(&settings);
+    let icc_profile = information.icc_profile(&settings).map(<[u8]>::to_vec);
+
+    // The header carries the image's own size, which is what the layout and the resample
+    // are computed from, so it is read first: it names the box the frame would be decoded
+    // into, and so the key that frame is held under. It is the size as drawn, after the
+    // orientation: that is the shape the layout has to place.
+    let dimensions = image_dimensions_with_header_check(path)
+        .map(|(width, height)| crate::formats::metadata::oriented_size(width, height, orientation));
 
     // A texture is a picture to everything below this line, and a kind of its own to what
     // draws it: what a `.dds` preview is composited over is the tray's texture backdrop
@@ -37,6 +48,7 @@ pub(super) fn load_static_image(
             version: file_version(path),
             width: target_width,
             height: target_height,
+            metadata: settings.pixel_key(),
         }
     });
 
@@ -46,72 +58,51 @@ pub(super) fn load_static_image(
         }
     }
 
-    // A header that would not report its dimensions is not a reason to refuse the
-    // file: the decoder has the last word on whether it is an image at all, and a
-    // frame measured this way is simply not held.
-    //
-    // A picture of a format this app's own decoder does not read is asked of the codec
-    // Windows has for it instead, and that one is handed the box the layout planned
-    // rather than the file's own size: what it decodes is the preview, and what it
-    // hands back is already in the pixel order the frame is composed in, so the
-    // resample and the two conversions are not paid for either; see `wic_image`.
-    let (pixels, target_width, target_height) = if wic_image::is_codec_file(path) {
-        let (width, height) = match cache_key.as_ref() {
-            Some(key) => (key.width, key.height),
-            // A picture whose size would not be read has no size to take a share of,
-            // so what it is decoded into is the box the layout has.
-            None => (max_width, max_height),
-        };
+    // A header that would not report its dimensions is not a reason to refuse the file:
+    // the decoder has the last word on whether it is an image at all, and a frame measured
+    // this way is simply not held.
+    let (box_width, box_height) = match cache_key.as_ref() {
+        Some(key) => (key.width, key.height),
+        None => (max_width, max_height),
+    };
 
-        // The WebP codec is the one of them that is a Store package rather than
-        // something Windows has, so a machine without it — a Windows 10 machine,
-        // usually — is answered by libwebp instead, which is in the binary for the
-        // picture that moves; see `webp_image`. A `.dds` is the one of them the codec
-        // reads a smaller set of than the format holds, so what it has no answer for —
-        // the uncompressed formats, BC4 and BC5 — is asked of a decoder of this app's
-        // own; see `dds_image`. Both are guarded by the file's own header, so being
-        // asked about a picture that is neither costs a header rather than a file.
-        let pixels = wic_image::decode(path, width, height)
-            .or_else(|| dds_image::decode(path, width, height))
-            .or_else(|| webp_image::decode(path, width, height))?;
-
-        (pixels, width, height)
-    } else {
-        let img = decode_image_with_header_check(path)?;
-
-        // A picture whose samples are light rather than levels — an EXR, a Radiance HDR —
-        // is brought into eight bits before anything else is done with it. It is the one
-        // thing that has to see the whole of the file's range, and the order is also the
-        // cheaper one: what follows is a resample, and resampling one byte to the channel
-        // is a quarter of the memory and a fraction of the time of resampling four bytes
-        // of float (see `tone_map`).
-        let img = match tone_mapped_image(&img) {
-            Some(toned) => image::DynamicImage::ImageRgba8(toned),
-            None => img,
-        };
-
-        let (orig_width, orig_height) = img.dimensions();
-        let (width, height) = match cache_key.as_ref() {
-            Some(key) => (key.width, key.height),
-            None => scale_dimensions(
-                orig_width,
-                orig_height,
+    // Three readers, in the order the chain has them: the codec Windows has (and this app's
+    // own decoders for what it does not), then the decoder this app carries, then - for a
+    // camera raw nothing would develop - the picture the camera itself put in the file.
+    let decoded = crate::readers::raw_preview::developed_preview(path)
+        .and_then(|img| {
+            sized_picture(
+                img,
+                orientation,
+                cache_key.as_ref(),
                 max_width,
                 max_height,
                 preview_scale,
-            ),
-        };
+            )
+        })
+        .or_else(|| picture_from_codec(path, orientation, box_width, box_height))
+        .or_else(|| {
+            decode_image_with_header_check(path).and_then(|img| {
+                sized_picture(
+                    img,
+                    orientation,
+                    cache_key.as_ref(),
+                    max_width,
+                    max_height,
+                    preview_scale,
+                )
+            })
+        });
 
-        let resized = if width != orig_width || height != orig_height {
-            img.resize_exact(width, height, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
+    let (mut pixels, target_width, target_height) = decoded?;
 
-        let rgba = resized.to_rgba8();
-
-        (rgba_to_bgra(rgba.as_raw()), width, height)
-    };
+    // The embedded profile is the file's statement about what its numbers mean; the
+    // conversion to sRGB is the one thing a preview can do with it that is not an edit.
+    if let Some(profile) = icc_profile.as_deref() {
+        if let Some(converted) = wic_image::to_srgb(&pixels, target_width, target_height, profile) {
+            pixels = converted;
+        }
+    }
 
     let frame = Arc::new(ImageFrame::new(pixels, target_width, target_height, 0));
 
@@ -120,6 +111,103 @@ pub(super) fn load_static_image(
     }
 
     Some(static_image_media(frame, kind))
+}
+
+/// The picture the Windows codec - or one of this app's decoders for the shapes it does not
+/// read - gives a file, at the stored shape and turned the right way up.
+///
+/// The codec is asked for the stored box, which is the drawn box with the orientation
+/// undone, and the turn is applied to the pixels it hands back. A raw developed to a frame
+/// of nothing is a codec that failed quietly rather than a picture of the dark: no sensor
+/// reading is all-zero, and saying so here is what lets the engine behind this reader have
+/// its turn.
+fn picture_from_codec(
+    path: &Path,
+    orientation: u8,
+    width: u32,
+    height: u32,
+) -> Option<(Vec<u8>, u32, u32)> {
+    if !wic_image::is_codec_file(path) {
+        return None;
+    }
+
+    let (ask_width, ask_height) =
+        crate::formats::metadata::oriented_size(width, height, orientation);
+    let pixels = wic_image::decode(path, ask_width, ask_height)
+        .or_else(|| dds_image::decode(path, ask_width, ask_height))
+        .or_else(|| webp_image::decode(path, ask_width, ask_height))?;
+
+    if crate::formats::codecs::is_raw_extension(path) && crate::formats::metadata::is_black(&pixels)
+    {
+        return None;
+    }
+
+    Some(crate::formats::metadata::orient_bgra(
+        pixels,
+        ask_width,
+        ask_height,
+        orientation,
+    ))
+}
+
+/// A decoded picture turned the right way up and fitted to the box, in BGRA.
+fn sized_picture(
+    img: image::DynamicImage,
+    orientation: u8,
+    cache_key: Option<&ImageCacheKey>,
+    max_width: u32,
+    max_height: u32,
+    preview_scale: PreviewScale,
+) -> Option<(Vec<u8>, u32, u32)> {
+    // A picture whose samples are light rather than levels - an EXR, a Radiance HDR - is
+    // brought into eight bits before anything else is done with it; see `tone_mapped_image`.
+    let img = match tone_mapped_image(&img) {
+        Some(toned) => image::DynamicImage::ImageRgba8(toned),
+        None => img,
+    };
+
+    // Turned before it is resized, so the resample happens along the picture's own rows.
+    let img = oriented_image(img, orientation);
+
+    let (orig_width, orig_height) = img.dimensions();
+    let (width, height) = match cache_key {
+        Some(key) => (key.width, key.height),
+        None => scale_dimensions(
+            orig_width,
+            orig_height,
+            max_width,
+            max_height,
+            preview_scale,
+        ),
+    };
+
+    let resized = if width != orig_width || height != orig_height {
+        img.resize_exact(width, height, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+
+    let rgba = resized.to_rgba8();
+    Some((rgba_to_bgra(rgba.as_raw()), width, height))
+}
+
+/// A decoded picture turned the way its EXIF orientation says it is stored.
+///
+/// The eight values are the EXIF table's: four that keep the shape (a mirror, a half turn,
+/// both) and four that swap the sides. 5 and 7 are the two the table calls transposed and
+/// transversely transposed, which is a quarter turn composed with one mirror; the `image`
+/// crate has no named operation for either, so they are spelled as the two steps they are.
+fn oriented_image(img: image::DynamicImage, orientation: u8) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate90().flipv(),
+        8 => img.rotate270(),
+        _ => img,
+    }
 }
 
 /// The picture a design document is previewed from.
@@ -161,6 +249,7 @@ pub(super) fn load_design_preview(
         version: file_version(path),
         width: target_width,
         height: target_height,
+        metadata: 0,
     };
 
     if let Some(frame) = image_cache_get(&key) {
@@ -359,6 +448,7 @@ pub(super) fn load_magick_picture(
                 version: file_version(path),
                 width: target_width,
                 height: target_height,
+                metadata: 0,
             })
         }
         // A file the engine has developed nothing for is a file with no size to key a frame
@@ -424,6 +514,63 @@ pub(super) fn load_magick_picture(
     Some(static_image_media(frame, MediaType::Magick))
 }
 
+/// The picture the camera itself put in a raw, when neither the codec nor the engine could
+/// develop it.
+///
+/// It is the last answer of the picture chain, and deliberately after the engine: a
+/// developed raw is the file at its best, and the camera's preview is a finished picture at
+/// the camera's own quality and size. `None` is a raw with no preview this reader can find,
+/// which is the one case left with no picture at all.
+pub(super) fn load_raw_preview(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+    preview_scale: PreviewScale,
+) -> Option<MediaData> {
+    let settings = crate::formats::metadata::Settings::current();
+    let information = crate::formats::metadata::read(path);
+    let orientation = information.orientation(&settings);
+    let icc_profile = information.icc_profile(&settings).map(<[u8]>::to_vec);
+
+    let img = crate::readers::raw_preview::preview(path)?;
+
+    let (stored_width, stored_height) = (img.width(), img.height());
+    let (width, height) =
+        crate::formats::metadata::oriented_size(stored_width, stored_height, orientation);
+    let (target_width, target_height) =
+        scale_dimensions(width, height, max_width, max_height, preview_scale);
+
+    let key = ImageCacheKey {
+        path: path.to_path_buf(),
+        version: file_version(path),
+        width: target_width,
+        height: target_height,
+        metadata: settings.pixel_key(),
+    };
+    if let Some(frame) = image_cache_get(&key) {
+        return Some(static_image_media(frame, MediaType::StaticImage));
+    }
+
+    let (mut pixels, frame_width, frame_height) = sized_picture(
+        img,
+        orientation,
+        Some(&key),
+        max_width,
+        max_height,
+        preview_scale,
+    )?;
+
+    if let Some(profile) = icc_profile.as_deref() {
+        if let Some(converted) = wic_image::to_srgb(&pixels, frame_width, frame_height, profile) {
+            pixels = converted;
+        }
+    }
+
+    let frame = Arc::new(ImageFrame::new(pixels, frame_width, frame_height, 0));
+    image_cache_put(key, Arc::clone(&frame));
+    Some(static_image_media(frame, MediaType::StaticImage))
+}
+
 /// The picture the engine wrote, decoded from the bytes it wrote it as — under the budget
 /// every other decode of this app is answered under, and with the format asked for rather
 /// than taken on trust.
@@ -469,6 +616,7 @@ pub(super) fn load_vector_preview(
         version: file_version(path),
         width: target_width,
         height: target_height,
+        metadata: 0,
     };
 
     if let Some(frame) = image_cache_get(&key) {

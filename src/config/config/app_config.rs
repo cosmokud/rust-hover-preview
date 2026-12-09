@@ -11,7 +11,9 @@ use super::defaults::{
     DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECODE_BUDGET_GB, DEFAULT_DOCUMENT_CACHE_MB,
     DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH,
     DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP,
-    DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_MPV_PATH,
+    DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
+    DEFAULT_METADATA_C2PA, DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
+    DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_OFFICE_ENGINE,
     DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
     DEFAULT_PIN_ZOOM_BOUNCE_GATE, DEFAULT_PIN_ZOOM_BOUNCE_MS, DEFAULT_PIN_ZOOM_BOUNCE_POWER,
@@ -271,6 +273,20 @@ pub struct AppConfig {
     /// The backdrop a picture is drawn over — and every other preview that is not a
     /// document: a PDF page, a painted text frame, a page Office rendered.
     pub image_background: TransparentBackground,
+    /// Whether EXIF is applied to a picture and shown on its details card. On by default,
+    /// because orientation is EXIF's and a picture stored sideways is drawn sideways
+    /// without it (see `formats::metadata`).
+    pub metadata_exif: bool,
+    /// Whether IPTC is shown on the details card. It is editorial text, not a pixel.
+    pub metadata_iptc: bool,
+    /// Whether XMP is shown on the details card, and its orientation used where EXIF is off.
+    pub metadata_xmp: bool,
+    /// Whether a C2PA provenance box is noticed and shown.
+    pub metadata_c2pa: bool,
+    /// Whether the embedded ICC profile is applied to the picture's colours.
+    pub metadata_icc: bool,
+    /// Whether the camera maker's notes are summarized on the details card.
+    pub metadata_maker_notes: bool,
     /// The backdrop the band beside a zoomed picture is filled with.
     ///
     /// A setting of its own for the reason the one above is not: what stands behind a
@@ -917,6 +933,12 @@ impl Default for AppConfig {
             image_cache_mb: DEFAULT_IMAGE_CACHE_MB,
             others_cache_mb: DEFAULT_OTHERS_CACHE_MB,
             image_background: DEFAULT_IMAGE_BACKGROUND,
+            metadata_exif: DEFAULT_METADATA_EXIF,
+            metadata_iptc: DEFAULT_METADATA_IPTC,
+            metadata_xmp: DEFAULT_METADATA_XMP,
+            metadata_c2pa: DEFAULT_METADATA_C2PA,
+            metadata_icc: DEFAULT_METADATA_ICC,
+            metadata_maker_notes: DEFAULT_METADATA_MAKER_NOTES,
             zoom_background: DEFAULT_ZOOM_BACKGROUND,
             font_background: DEFAULT_FONT_BACKGROUND,
             dds_background: DEFAULT_DDS_BACKGROUND,

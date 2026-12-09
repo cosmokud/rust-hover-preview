@@ -18,12 +18,13 @@ use super::ids::{
     BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
     ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_LIBRE, ID_TRAY_ENGINE_OFFICE_MS,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
-    ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL,
-    ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
-    ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_VIDEO_ENGINE_BASE,
-    ID_TRAY_VIDEO_ENGINE_FALLBACK, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
-    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC,
+    ID_TRAY_METADATA_IPTC, ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
+    ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
+    ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
+    ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
+    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, PIN_END_OF_FILE_CHOICES,
+    TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -654,6 +655,48 @@ pub(super) fn append_shuffle_item(menu: HMENU, shuffle_id: u16, shuffle: bool, d
         shuffle_id,
         &default_label("Shuffle", default),
     );
+}
+
+/// The `Image -> Apply Metadata` submenu: one switch per metadata family.
+///
+/// A family is read, listed on the details card and applied to the picture only while its
+/// row is checked; EXIF is the one that ships checked, because orientation lives there and
+/// a picture stored sideways is otherwise drawn sideways (see `formats::metadata`). The
+/// rows are the same six whatever the file is: what a file holds is the card's answer, and
+/// a row that came and went with the hovered file's metadata would be a menu that changes
+/// shape under the hand.
+pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::metadata::Settings) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+    let defaults = crate::formats::metadata::Settings::default();
+    for (id, label, value, default) in [
+        (ID_TRAY_METADATA_EXIF, "EXIF", settings.exif, defaults.exif),
+        (ID_TRAY_METADATA_IPTC, "IPTC", settings.iptc, defaults.iptc),
+        (ID_TRAY_METADATA_XMP, "XMP", settings.xmp, defaults.xmp),
+        (ID_TRAY_METADATA_C2PA, "C2PA", settings.c2pa, defaults.c2pa),
+        (
+            ID_TRAY_METADATA_ICC,
+            "ICC Color Profile",
+            settings.icc,
+            defaults.icc,
+        ),
+        (
+            ID_TRAY_METADATA_MAKER_NOTES,
+            "MakerNotes",
+            settings.maker_notes,
+            defaults.maker_notes,
+        ),
+    ] {
+        append_labeled_item(
+            menu,
+            MF_STRING | if value { MF_CHECKED } else { MF_UNCHECKED },
+            id,
+            &default_label(label, default),
+        );
+    }
+    let _ = menu_guard.append_to(parent, MF_STRING, w!("Apply Metadata"));
 }
 
 /// The `Video → Pin Mode → End of File` / `Audio → Pin Mode → End of File`

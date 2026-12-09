@@ -275,6 +275,14 @@ define_tray_ids! {
     ID_TRAY_VIDEO_SHUFFLE : 1,
     ID_TRAY_AUDIO_SHUFFLE : 1,
     ID_TRAY_IMAGE_SHUFFLE : 1,
+    // `Image \u2192 Apply Metadata`: which metadata families are applied to a picture and
+    // listed by its details card (see `formats::metadata`).
+    ID_TRAY_METADATA_EXIF : 1,
+    ID_TRAY_METADATA_IPTC : 1,
+    ID_TRAY_METADATA_XMP : 1,
+    ID_TRAY_METADATA_C2PA : 1,
+    ID_TRAY_METADATA_ICC : 1,
+    ID_TRAY_METADATA_MAKER_NOTES : 1,
     ID_TRAY_NORMALIZE_VOLUME : 1,
     ID_TRAY_NORMALIZE_VIDEO_VOLUME : 1,
     ID_TRAY_REMEMBER_VOLUME : 1,

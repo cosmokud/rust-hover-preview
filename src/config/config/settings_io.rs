@@ -147,6 +147,17 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
     ),
     ("PDF Preview", &["pdf_autofocus", "pdf_full_mode"]),
     (
+        "Metadata",
+        &[
+            "metadata_c2pa",
+            "metadata_exif",
+            "metadata_icc",
+            "metadata_iptc",
+            "metadata_maker_notes",
+            "metadata_xmp",
+        ],
+    ),
+    (
         "Timing",
         &[
             "hover_delay_ms",

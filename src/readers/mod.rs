@@ -14,6 +14,7 @@ pub(crate) mod office_preview;
 pub(crate) mod pdf_preview;
 pub(crate) mod project_image;
 pub(crate) mod psd_image;
+pub(crate) mod raw_preview;
 pub(crate) mod svg_preview;
 pub(crate) mod tone_map;
 pub(crate) mod video_player;

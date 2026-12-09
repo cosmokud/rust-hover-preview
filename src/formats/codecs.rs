@@ -92,10 +92,23 @@ const WEBP_MIME_TYPES: &[&str] = &["image/webp"];
 /// same decoder to it — so a raw is asked about by the names the raws in `[image]` are written
 /// with, which is the list the picture codec's own file-extension answer is matched against.
 const RAW_EXTENSIONS: &[&str] = &[
-    "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25", "kdc", "mef",
-    "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw",
-    "x3f",
+    "3fr", "ari", "arq", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25",
+    "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl",
+    "sr2", "srf", "srw", "x3f",
 ];
+
+/// Whether a name is one of the camera raws, by its extension alone.
+///
+/// The picture path asks this to tell a codec's quiet failure from a picture of the
+/// dark: a raw developed to an all-black frame is a decode that failed, and the engine
+/// behind the reader is owed its turn. It is the same list the Raw Image Extension is
+/// asked about by, so a name that is a raw here is a raw there.
+pub(crate) fn is_raw_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .is_some_and(|extension| RAW_EXTENSIONS.contains(&extension.as_str()))
+}
 
 /// What a decoder may be registered as. The transcode-only and post-process flags are
 /// left out: neither is a decoder a preview could play a file through.

@@ -29,13 +29,18 @@ pub(super) struct FileVersion {
 /// The file and its version are the obvious part. The pixel size is there as
 /// well because a frame is stored decoded *and scaled*: the same photo shown at
 /// 100% and at fit-to-screen really is different pixels, so only the size that
-/// was asked for can be handed back for it.
+/// was asked for can be handed back for it. And the metadata key is there
+/// because two settings of `Apply Metadata` can make the same file at the same
+/// size two different pictures: orientation and an ICC conversion are applied
+/// after the decode, so a frame made with EXIF off is not the frame made with it
+/// on (see `formats::metadata`).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct ImageCacheKey {
     pub(super) path: PathBuf,
     pub(super) version: FileVersion,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) metadata: u8,
 }
 
 #[derive(Default)]
