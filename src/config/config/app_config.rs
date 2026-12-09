@@ -692,22 +692,17 @@ pub struct AppConfig {
     /// and its thumbnail registration are kept with it, so the second hover is the same window shown
     /// again (see `hover_film_host`).
     pub f3d_idle: EngineIdle,
-    /// How long the Office engine a family started is kept after that family's
-    /// last page, which is the tray's `Engine → Microsoft Office TTL` setting.
+    /// How long an Office engine is kept after its last page, which is the tray's
+    /// `Engine → Office Engine TTL` setting: one setting for every Office engine —
+    /// Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft. The two applications
+    /// are processes this app holds between hovers, so this is what bounds them; the
+    /// two converters exit after each page they write, so there is nothing of theirs
+    /// to keep whatever it says.
     pub office_engine_idle: EngineIdle,
     /// How long the WebView2 engine is kept after the last document it drew. Beginning
     /// one is a browser start, and pointing a warm one at another document is a few
     /// milliseconds, so what this buys is every hover after the first.
     pub webview_idle: EngineIdle,
-    /// How long the LibreOffice engine is kept after the last page it drew, which is the
-    /// tray's `Engine → LibreOffice TTL` setting.
-    ///
-    /// The engine is kept the way the other two are — a process left running rather than a
-    /// launch paid per document — and the idle time is what bounds it: `0 seconds` keeps no
-    /// engine at all and is every document launched for itself, while an engine that is
-    /// never let go of is a process this app holds for the rest of the run (see
-    /// `libreoffice_render`).
-    pub libreoffice_idle: EngineIdle,
     /// How long Explorer has to be out of reach before an engine set to `Away` is let go,
     /// which is the tray's `Engine → AFK Timer` setting.
     ///
@@ -1000,7 +995,6 @@ impl Default for AppConfig {
             f3d_idle: EngineIdle::Away,
             office_engine_idle: EngineIdle::Away,
             webview_idle: EngineIdle::Away,
-            libreoffice_idle: EngineIdle::Away,
             afk_timer_seconds: DEFAULT_AFK_TIMER_SECS,
             decode_budget_gb: DEFAULT_DECODE_BUDGET_GB,
             animated_webp_budget_mb: DEFAULT_ANIMATED_WEBP_BUDGET_MB,

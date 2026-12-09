@@ -303,8 +303,11 @@ pub(in super::super) fn set_mpv_engine_idle(index: u16) {
     });
 }
 
-/// How long the Office engines are kept after their families' last pages, from
-/// `Engine → Microsoft Office TTL`.
+/// How long the Office engines are kept after their last pages, from
+/// `Engine → Office Engine TTL`: one setting for Microsoft Office, LibreOffice,
+/// ONLYOFFICE and WordCraft at the same time. The two applications are kept by it
+/// (see `office_render` and `libreoffice_render`); the two converters exit after
+/// each page they write, so there is no process of theirs for it to bound.
 ///
 /// Nothing is rebuilt here and nothing on screen changes. An engine that is being
 /// let go sooner is let go by the worker the next time it looks — which is twice a
@@ -498,25 +501,6 @@ pub(in super::super) fn set_f3d_idle(index: u16) {
 
     commit_config(|config| {
         config.f3d_idle = idle;
-    });
-}
-
-/// How long the LibreOffice engine is kept after the last page it drew, from
-/// `Engine → LibreOffice TTL`. `Until away` is the AFK timer and a time is the engine's own
-/// (see `EngineIdle`).
-///
-/// Nothing is rebuilt here either, and nothing has to be: the engine thread reads the setting
-/// every second while it waits for documents, so a shorter time applies to the engine that is
-/// already running, and `Never (0 seconds)` — the bottom of the list — lets go of one within the
-/// second. An engine that is kept is a process this app holds and ends itself; a setting of
-/// `Indefinitely` keeps it for the rest of the run (see `libreoffice_render`).
-pub(in super::super) fn set_libreoffice_idle(index: u16) {
-    let Some(idle) = engine_idle_at(index) else {
-        return;
-    };
-
-    commit_config(|config| {
-        config.libreoffice_idle = idle;
     });
 }
 

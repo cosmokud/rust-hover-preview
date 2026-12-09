@@ -602,11 +602,6 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
-            "libreoffice_idle",
-            Some(self.libreoffice_idle.as_str()),
-        );
-        ini.set(
-            CONFIG_SECTION,
             "afk_timer_seconds",
             Some(sanitize_afk_timer_secs(self.afk_timer_seconds).to_string()),
         );
@@ -1426,9 +1421,20 @@ impl AppConfig {
         }
         self.office_engine_idle =
             engine_idle_from_ini(ini, "office_engine_idle", "office_engine_persistent");
+        // The one Office TTL before it was one: a file that names only the LibreOffice
+        // engine's old idle time reads it into the shared setting, and one that names
+        // both answers for Microsoft Office's — the key that survives. The old key is
+        // not written again, so the file is rewritten without it.
+        let office_idle_named = ini.get(CONFIG_SECTION, "office_engine_idle").is_some()
+            || matches!(
+                ini.getboolcoerce(CONFIG_SECTION, "office_engine_persistent"),
+                Ok(Some(_))
+            );
+        if !office_idle_named {
+            self.office_engine_idle =
+                engine_idle_from_ini(ini, "libreoffice_idle", "libreoffice_persistent");
+        }
         self.webview_idle = engine_idle_from_ini(ini, "webview_idle", "webview_persistent");
-        self.libreoffice_idle =
-            engine_idle_from_ini(ini, "libreoffice_idle", "libreoffice_persistent");
         if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "afk_timer_seconds") {
             self.afk_timer_seconds = sanitize_afk_timer_secs(value);
         }

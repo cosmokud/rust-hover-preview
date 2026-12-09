@@ -75,7 +75,6 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
     for base in [
         ID_TRAY_MPV_IDLE_BASE,
         ID_TRAY_ENGINE_IDLE_BASE,
-        ID_TRAY_LIBREOFFICE_IDLE_BASE,
         ID_TRAY_WEBVIEW_IDLE_BASE,
         ID_TRAY_F3D_IDLE_BASE,
     ] {
@@ -391,10 +390,7 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     // backdrop halves beside the pin block among them, since a row inside one would
     // be read as that half's own backdrop.
     for (base, len) in [
-        (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
-            ENGINE_IDLE_CHOICES.len() as u16,
-        ),
+        (ID_TRAY_ENGINE_IDLE_BASE, ENGINE_IDLE_CHOICES.len() as u16),
         (
             ID_TRAY_IMAGE_BACKGROUND_BASE,
             BACKGROUND_CHOICES.len() as u16,
@@ -1396,10 +1392,6 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_WEBVIEW_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
         (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
-            ID_TRAY_LIBREOFFICE_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
-        ),
-        (
             ID_TRAY_F3D_IDLE_BASE,
             ID_TRAY_F3D_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
@@ -1741,7 +1733,6 @@ fn a_ttl_choice_is_one_the_setting_keeps() {
     let config = crate::config::config::AppConfig::default();
     assert_eq!(config.video_engine_idle, EngineIdle::Away);
     assert_eq!(config.office_engine_idle, EngineIdle::Away);
-    assert_eq!(config.libreoffice_idle, EngineIdle::Away);
     assert_eq!(config.webview_idle, EngineIdle::Away);
 }
 
@@ -1764,7 +1755,7 @@ fn the_video_engine_rows_are_ids_of_their_own() {
 
     for (base, len, what) in [
         (
-            ID_TRAY_LIBREOFFICE_IDLE_BASE,
+            ID_TRAY_ENGINE_IDLE_BASE,
             ENGINE_IDLE_CHOICES.len() as u16,
             "an idle time",
         ),
@@ -2400,8 +2391,7 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
             Some("Video Engine".to_string()),
             Some("Office Engine".to_string()),
             None,
-            Some("Microsoft Office TTL".to_string()),
-            Some("LibreOffice TTL".to_string()),
+            Some("Office Engine TTL".to_string()),
             Some("WebView2 TTL".to_string()),
             Some("MPV TTL".to_string()),
             Some("F3D TTL".to_string()),

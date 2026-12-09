@@ -133,7 +133,6 @@ video_hw_accel=true
 
 ; Engine
 afk_timer_seconds=60
-libreoffice_idle=away
 office_engine=microsoft_office
 office_engine_idle=away
 office_fallback=best
@@ -270,7 +269,7 @@ volume=100
 - `mpv_path`: which `mpv.exe` plays, written by **Components → Videos → MPV** where the machine has more than one. Empty, the default, means the first one found — beside the app, then the `PATH`, then `MPV Player` under Program Files, then SVP's `mpv64`.
 - `onlyoffice_path` / `wordcraft_path`: the `docbuilder.exe` or `wordcraft-cli.exe` the tray's **(…)** row picked. Empty, the default, means the first installation found: `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder` or `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft`, then the `Program Files` copies, then a folder beside a portable `config.ini`, then the `PATH`. A path that has gone is not fatal: what is installed is used instead.
 - `video_engine_fallback`: `true` (default) lets a chosen engine that cannot play a given file fall through to the engines it may — a chosen `mpv` to both of the others, `native` and `ffmpeg` to each other — and `false` makes the engine you chose stand alone. Read only where `video_engine` names an engine; **Best** is its own walk either way.
-- `video_engine_idle` / `libreoffice_idle` / `office_engine_idle` / `webview_idle`: how long each engine is kept after its last file — `away` (default) keeps it while Explorer is reachable and lets it go after `afk_timer_seconds`, a number of seconds is that long after the last page (or film, for mpv), `indefinitely` until the app exits, and `0` lets it go at once. The tray's **MPV TTL**, **Microsoft Office TTL**, **LibreOffice TTL** and **WebView2 TTL** write them.
+- `video_engine_idle` / `office_engine_idle` / `webview_idle`: how long each engine is kept after its last file — `away` (default) keeps it while Explorer is reachable and lets it go after `afk_timer_seconds`, a number of seconds is that long after the last page (or film, for mpv), `indefinitely` until the app exits, and `0` lets it go at once. The tray's **MPV TTL**, **Office Engine TTL** and **WebView2 TTL** write them. `office_engine_idle` is the one setting for every Office engine — Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft: the two applications are kept between hovers, so it bounds them, while the two converters exit after each page and have nothing to keep. A file written before the two Office TTLs became one may name `libreoffice_idle` instead: it is read into `office_engine_idle` where that key is absent, is not read where both are named, and is not written again.
 - `afk_timer_seconds`: seconds with no Explorer window before an engine set to `away` is released. Default `60`, max one day. `0` releases immediately.
 
 ### Pinned documents

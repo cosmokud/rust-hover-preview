@@ -18,15 +18,15 @@ use super::commands::{
     set_decode_budget_gb, set_design_background, set_design_scale, set_document_cache_mb,
     set_document_scale, set_ebook_scale, set_f3d_idle, set_follow_cursor, set_font_background,
     set_font_scale, set_general_disk_cache_mb, set_hover_delay, set_html_background,
-    set_image_background, set_image_cache_mb, set_image_disk_cache_mb, set_libreoffice_idle,
-    set_markdown_mode, set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine,
-    set_office_engine_idle, set_office_engine_path, set_office_fallback, set_others_cache_mb,
-    set_pin_end_of_file, set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio,
-    set_pin_nav_image, set_pin_nav_others, set_pin_nav_video, set_pin_scaling_mode,
-    set_preview_scale, set_same_file_rehover_delay, set_settling_delay, set_text_font_scale,
-    set_text_scale, set_theme, set_theme_from_menu, set_tick_ms, set_trigger_key_mode,
-    set_vector_background, set_vector_scale, set_video_engine, set_video_scale, set_video_volume,
-    set_webview_idle, set_zoom_background, toggle_browse_dialog_preview, toggle_bypass_placement,
+    set_image_background, set_image_cache_mb, set_image_disk_cache_mb, set_markdown_mode,
+    set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine, set_office_engine_idle,
+    set_office_engine_path, set_office_fallback, set_others_cache_mb, set_pin_end_of_file,
+    set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio, set_pin_nav_image,
+    set_pin_nav_others, set_pin_nav_video, set_pin_scaling_mode, set_preview_scale,
+    set_same_file_rehover_delay, set_settling_delay, set_text_font_scale, set_text_scale,
+    set_theme, set_theme_from_menu, set_tick_ms, set_trigger_key_mode, set_vector_background,
+    set_vector_scale, set_video_engine, set_video_scale, set_video_volume, set_webview_idle,
+    set_zoom_background, toggle_browse_dialog_preview, toggle_bypass_placement,
     toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_loop, toggle_normalize_video_volume,
     toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
@@ -60,12 +60,11 @@ use super::ids::{
     ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE, ID_TRAY_GENERAL_DISK_CACHE_BASE,
     ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE, ID_TRAY_IMAGE_CACHE_BASE,
     ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE, ID_TRAY_INSTALL_BASE,
-    ID_TRAY_LIBREOFFICE_IDLE_BASE, ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE,
-    ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_BASE, ID_TRAY_MPV_IDLE_BASE,
-    ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME, ID_TRAY_OFFICE_FALLBACK_BASE,
-    ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE,
-    ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN, ID_TRAY_PIN_ALWAYS_ON_TOP,
-    ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
+    ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_BASE,
+    ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
+    ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG,
+    ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN,
+    ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
     ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL,
@@ -642,7 +641,7 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_mpv_engine_idle(cmd - ID_TRAY_MPV_IDLE_BASE)
                     }
-                    // An Office engine's idle time, by the position it was listed at.
+                    // Every Office engine's idle time, in the one range they all share.
                     cmd if (ID_TRAY_ENGINE_IDLE_BASE
                         ..ID_TRAY_ENGINE_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -655,13 +654,6 @@ unsafe extern "system" fn tray_window_proc(
                         .contains(&cmd) =>
                     {
                         set_webview_idle(cmd - ID_TRAY_WEBVIEW_IDLE_BASE)
-                    }
-                    // And the render engine's, in the range of its own.
-                    cmd if (ID_TRAY_LIBREOFFICE_IDLE_BASE
-                        ..ID_TRAY_LIBREOFFICE_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
-                        .contains(&cmd) =>
-                    {
-                        set_libreoffice_idle(cmd - ID_TRAY_LIBREOFFICE_IDLE_BASE)
                     }
                     // And the viewer a model is drawn by, which is the one kept engine with a
                     // window of its own in the range beside it.

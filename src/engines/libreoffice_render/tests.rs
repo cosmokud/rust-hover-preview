@@ -184,7 +184,7 @@ fn a_setting_of_no_seconds_keeps_no_engine() {
     let keep = kept_idle().is_some();
     let configured = CONFIG
         .lock()
-        .map(|config| config.libreoffice_idle)
+        .map(|config| config.office_engine_idle)
         .expect("the configuration");
 
     assert_eq!(
@@ -264,12 +264,12 @@ fn engine_warmth_probe() {
     };
     wait_until_ready(pid);
     if let Ok(mut config) = CONFIG.lock() {
-        config.libreoffice_idle = EngineIdle::Seconds(0);
+        config.office_engine_idle = EngineIdle::Seconds(0);
     }
     let_go_if_expired();
     println!("0 seconds: engine gone {}", gone(pid));
     if let Ok(mut config) = CONFIG.lock() {
-        config.libreoffice_idle = EngineIdle::Away;
+        config.office_engine_idle = EngineIdle::Away;
     }
 
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());

@@ -225,12 +225,11 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - **Microsoft Office** (`default`) — Uses the format's own app and falls back to LibreOffice.
     - **LibreOffice** — Draws every Office document.
     - LibreOffice is greyed out if not installed.
-  - **Microsoft Office TTL** — How long a family's Office app stays warm: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
-    - **Until Away** is kept while Explorer is reachable, then let go by **Away Timer**; a time is that long after the family's last page.
-  - **LibreOffice TTL** — Same for the engine that draws CorelDRAW and nearby formats.
-    - A kept engine converts the next document faster: `1.2 s` cold vs `0.2 s`, but uses a few hundred MB.
+  - **Office Engine TTL** — How long an Office engine stays warm, for every Office engine at once: Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft. The nine answers are Microsoft Office's old list: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
+    - **Until Away** is kept while Explorer is reachable, then let go by **Away Timer**; a time is that long after the engine's last page. Microsoft Office and LibreOffice are both kept by this one setting (`office_engine_idle`): a family's Office app, and the engine that draws CorelDRAW and nearby formats alike.
+    - ONLYOFFICE and WordCraft are converters that exit after each page they write, so there is no process of theirs for the time to bound — the setting is still the one they are listed under, and it governs the two applications beside them.
+    - A kept LibreOffice converts the next document faster: `1.2 s` cold vs `0.2 s`, but uses a few hundred MB.
     - `Never (0 seconds)` means one engine per document.
-    - Greyed out if LibreOffice is not installed.
   - **WebView2 TTL** — How long the SVG browser stays warm: the same nine answers, `Indefinitely` at the top and **Until Away** (`default`) at the bottom.
     - Greyed out if WebView2 is missing.
   - **MPV TTL** — How long the player is kept between films: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).

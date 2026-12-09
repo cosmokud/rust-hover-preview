@@ -24,16 +24,15 @@ use super::ids::{
     ID_TRAY_F3D_IDLE_BASE, ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE,
     ID_TRAY_GENERAL_DISK_CACHE_BASE, ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE,
     ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE,
-    ID_TRAY_LIBREOFFICE_IDLE_BASE, ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE,
-    ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME,
-    ID_TRAY_NORMALIZE_VOLUME, ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE,
-    ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN, ID_TRAY_PIN_ALWAYS_ON_TOP,
-    ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
-    ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
-    ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE,
-    ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO, ID_TRAY_PIN_RESTORE,
-    ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE,
-    ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
+    ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE,
+    ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
+    ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
+    ID_TRAY_PIN, ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE,
+    ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
+    ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE, ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+    ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE, ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO,
+    ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS,
+    ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
     ID_TRAY_POSITION_FOLLOW, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
     ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME,
     ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
@@ -83,7 +82,6 @@ use crate::config::config::{
     VOLUME_CHOICES,
 };
 use crate::config::theme_files;
-use crate::engines::libreoffice_render;
 use crate::engines::webview_preview;
 use crate::formats::codecs::{self, refresh as refresh_codecs};
 use crate::text::text_theme;
@@ -1699,7 +1697,8 @@ pub(super) unsafe fn populate_context_menu(
 
     // Add the "Engine" submenu: which engine a preview is asked of, and how long each engine
     // this app starts is kept — the choice of engine where a kind of document has two of them,
-    // and a TTL apiece for the applications this app leaves running between hovers. It is the
+    // one TTL for every Office engine and one apiece for the other applications this app
+    // leaves running between hovers. It is the
     // block below `Performance`, which is about what those engines cost while they are up.
     let engine_menu_guard = MenuGuard::new()?;
     let engine_menu = engine_menu_guard.handle();
@@ -1731,22 +1730,16 @@ pub(super) unsafe fn populate_context_menu(
 
     let office_idle = snap.office_engine_idle;
 
+    // One TTL for every Office engine — Microsoft Office, LibreOffice, ONLYOFFICE and
+    // WordCraft — picking a time here writes the one setting each of them is kept by.
+    // The two applications are processes held between hovers, so the time bounds them;
+    // the two converters exit after each page, so there is nothing of theirs to keep.
     append_engine_idle_menu(
         engine_menu,
-        w!("Microsoft Office TTL"),
+        w!("Office Engine TTL"),
         ID_TRAY_ENGINE_IDLE_BASE,
         office_idle,
         true,
-    );
-
-    let libreoffice_idle = snap.libreoffice_idle;
-
-    append_engine_idle_menu(
-        engine_menu,
-        w!("LibreOffice TTL"),
-        ID_TRAY_LIBREOFFICE_IDLE_BASE,
-        libreoffice_idle,
-        libreoffice_render::available(),
     );
 
     let webview_idle = snap.webview_idle;

@@ -70,7 +70,7 @@
 //! nothing is not a running instance at all: started with `--accept` (a UNO socket) or
 //! with `--invisible` and no document, it either takes no work or is evicted by the next
 //! launch, and both were measured. Holding one costs what any LibreOffice costs to keep
-//! open — a few hundred megabytes — which is what the setting is for: `LibreOffice TTL`
+//! open — a few hundred megabytes — which is what the setting is for: `Office Engine TTL`
 //! names how long past its last conversion the engine is kept, and `0 seconds` is the
 //! setting switched off, which is an engine per document, exactly as it was.
 //!
@@ -360,15 +360,19 @@ fn lock_file(document: &Path) -> PathBuf {
 }
 
 /// How long past its last page the engine is kept, or `None` for a setting that keeps none
-/// at all — the `Never (0 seconds)` of the tray's `LibreOffice TTL`, which is an engine per
+/// at all — the `Never (0 seconds)` of the tray's `Office Engine TTL`, which is an engine per
 /// document, exactly as every document was drawn before there was a setting.
+///
+/// It is the one Office setting, asked here beside Microsoft Office's worker: whichever
+/// Office engine a document is drawn by, the same idle time bounds the process this app
+/// holds between hovers (see `office_render`).
 ///
 /// Every other value is the setting the engine is kept by, and which clock decides it is the
 /// value's own answer: `Away` is the AFK timer (see `EngineIdle`, `let_go_if_expired`).
 fn kept_idle() -> Option<EngineIdle> {
     let idle = CONFIG
         .lock()
-        .map(|config| config.libreoffice_idle)
+        .map(|config| config.office_engine_idle)
         .unwrap_or(EngineIdle::Away);
 
     (idle != EngineIdle::Seconds(0)).then_some(idle)

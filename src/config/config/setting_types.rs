@@ -381,11 +381,11 @@ impl VideoEngine {
 
 /// How long an engine that is kept warm between documents is kept.
 ///
-/// Four settings are one shape: the Office engine, which is the application this app
-/// started and would rather not start again, the LibreOffice engine that draws the documents
-/// beside it, the WebView2 engine that draws SVG documents, which is a browser process, and
-/// mpv. All four are kept for a while after the last document and then let go, all four may be
-/// kept for the life of the app, and all four take the same words in `config.ini`.
+/// Three settings are one shape: the Office engines — Microsoft Office and LibreOffice,
+/// kept under the one `office_engine_idle` — the WebView2 engine that draws SVG documents,
+/// which is a browser process, and mpv. Each is kept for a while after the last document
+/// and then let go, each may be kept for the life of the app, and each takes the same words
+/// in `config.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineIdle {
     /// Kept while the user is at the keyboard, and let go once Explorer has been out of reach
