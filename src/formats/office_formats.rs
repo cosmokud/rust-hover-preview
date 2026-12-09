@@ -4,7 +4,7 @@
 //! every kind's list is a row of, and the one place a list is written down, the built-in
 //! entries and the older lists this app shipped and then changed included.
 
-use crate::config::config::{AppConfig, OfficeEngine, OfficeFallback};
+use crate::config::config::{AppConfig, OfficeEngine, OfficeFallback, DEFAULT_OFFICE_ENGINE};
 use crate::CONFIG;
 use std::fs::File;
 use std::io::Read;
@@ -94,6 +94,18 @@ pub fn app_installed(path: &Path) -> bool {
     app_for(path).is_some_and(|app| crate::formats::codecs::prog_id_installed(app.prog_id()))
 }
 
+/// Whether any of the three Office applications is registered on this machine.
+///
+/// The question `app_installed` asks of one document's family, asked of the machine instead:
+/// there is no document yet where this is asked — a setting being put right at a start, a tray
+/// row being greyed — and Microsoft Office as a choice is the three applications together, any
+/// one of which being here is what makes the row a choice at all.
+pub(crate) fn any_app_installed() -> bool {
+    [OfficeApp::Word, OfficeApp::Excel, OfficeApp::PowerPoint]
+        .iter()
+        .any(|app| crate::formats::codecs::prog_id_installed(app.prog_id()))
+}
+
 impl OfficeEngine {
     /// Which engine is asked for this document's page under `config` and `engine`, or `None`
     /// for a name the Office list does not claim, which is nobody's to draw.
@@ -164,6 +176,75 @@ impl OfficeEngine {
             Self::OnlyOffice | Self::WordCraft => {
                 crate::engines::cli_office_render::available_in(config, self)
             }
+        }
+    }
+
+    /// Whether this engine is installed on this machine under `config`, no document asked.
+    ///
+    /// [`available_for`](Self::available_for) asks it of one document — Microsoft Office
+    /// there is the one application that owns the document's family — and this asks it of
+    /// the choice itself, for the two places that have no document: a start (or a reload)
+    /// putting a choice naming a missing engine back to one that is here (see
+    /// [`reset_unavailable_choices`]), and the tray row for the engine being greyed where
+    /// there is nothing to choose. Microsoft Office there is any of the three applications
+    /// (see [`any_app_installed`]).
+    ///
+    /// Asked of the configuration in hand and never of the lock behind it, for the reason
+    /// `available_for` gives: a reload runs under that lock.
+    pub fn installed_in(self, config: &AppConfig) -> bool {
+        match self {
+            Self::MicrosoftOffice => any_app_installed(),
+            Self::LibreOffice => crate::engines::libreoffice_render::available_in(config),
+            Self::OnlyOffice | Self::WordCraft => {
+                crate::engines::cli_office_render::available_in(config, self)
+            }
+        }
+    }
+
+    /// Whether this engine is installed on this machine here and now.
+    pub fn installed(self) -> bool {
+        CONFIG
+            .lock()
+            .ok()
+            .is_some_and(|config| self.installed_in(&config))
+    }
+}
+
+/// Put the Office choices back to engines this machine has, in `config`.
+///
+/// A choice naming an engine that is not here — WordCraft set as the engine and then
+/// uninstalled is the case that asked for this — is answered with the first engine that is
+/// here, in the order `Best` prefers them (Microsoft Office, LibreOffice, ONLYOFFICE,
+/// WordCraft), and with the default where none is: a choice has to name something, and the
+/// default is the row the tray greys where even it is not here. A named fallback naming a
+/// missing engine goes back to `Best`, which is the walk of what is here.
+///
+/// Asked at a start and at every reload of `config.ini`, the way the video choice is put
+/// back to `Best` there (see `VideoEngine::installed`), so the setting itself — not only
+/// the walk that skips a missing engine per document — stops naming a program that is not
+/// on the machine. At a start the put-right value is what the file is written back with;
+/// a reload writes nothing, as every repair a reload makes writes nothing.
+///
+/// It asks only of the configuration handed in — registry reads and `is_file` checks, no
+/// lock of its own — because a reload runs with the configuration's lock held.
+pub(crate) fn reset_unavailable_choices(config: &mut AppConfig) {
+    let chosen = config.office_engine;
+    if !chosen.installed_in(config) {
+        config.office_engine = [
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::WordCraft,
+        ]
+        .iter()
+        .copied()
+        .find(|engine| engine.installed_in(config))
+        .unwrap_or(DEFAULT_OFFICE_ENGINE);
+    }
+
+    if let Some(engine) = config.office_fallback.engine() {
+        if !engine.installed_in(config) {
+            config.office_fallback = OfficeFallback::Best;
         }
     }
 }
@@ -461,6 +542,16 @@ mod tests {
             &document,
         );
 
+        // The choice being put right under the same held lock, which is where a reload puts
+        // it: WordCraft named as both choice and fallback, as a machine that uninstalled it
+        // holds it.
+        let mut expected_reset = AppConfig {
+            office_engine: OfficeEngine::WordCraft,
+            office_fallback: OfficeFallback::WordCraft,
+            ..AppConfig::default()
+        };
+        reset_unavailable_choices(&mut expected_reset);
+
         let _held = CONFIG
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -468,15 +559,25 @@ mod tests {
         let config = config.clone();
         let document = document.clone();
         std::thread::spawn(move || {
-            let _ = asked.send(OfficeEngine::for_document(
-                &config,
-                OfficeEngine::LibreOffice,
-                OfficeFallback::LibreOffice,
-                &document,
+            let mut reset = AppConfig {
+                office_engine: OfficeEngine::WordCraft,
+                office_fallback: OfficeFallback::WordCraft,
+                ..config.clone()
+            };
+            reset_unavailable_choices(&mut reset);
+            let _ = asked.send((
+                OfficeEngine::for_document(
+                    &config,
+                    OfficeEngine::LibreOffice,
+                    OfficeFallback::LibreOffice,
+                    &document,
+                ),
+                reset.office_engine,
+                reset.office_fallback,
             ));
         });
 
-        let answer = answer
+        let (answer, reset_engine, reset_fallback) = answer
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect(
                 "the engine question answers under the held lock, rather than deadlocking on it",
@@ -485,8 +586,71 @@ mod tests {
             answer, expected,
             "and it answers what the same question answers unlocked"
         );
+        assert_eq!(
+            (reset_engine, reset_fallback),
+            (expected_reset.office_engine, expected_reset.office_fallback),
+            "and the choices are put right under the held lock too, as a reload puts them"
+        );
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A choice naming an engine this machine has not got is put back to one it has, and a
+    /// choice naming one it has is left where it is.
+    ///
+    /// The expectations are written from this machine's own answers — which engines are
+    /// installed here is not something a test can decide — but the rule is one of this app's,
+    /// and it is what this asserts: the first engine in `Best`'s order that is installed, or
+    /// the default where none is, and `Best` for a fallback naming a missing engine.
+    #[test]
+    fn a_choice_naming_a_missing_engine_is_put_back_to_one_that_is_here() {
+        fn named(engine: OfficeEngine) -> OfficeFallback {
+            match engine {
+                OfficeEngine::MicrosoftOffice => OfficeFallback::MicrosoftOffice,
+                OfficeEngine::LibreOffice => OfficeFallback::LibreOffice,
+                OfficeEngine::OnlyOffice => OfficeFallback::OnlyOffice,
+                OfficeEngine::WordCraft => OfficeFallback::WordCraft,
+            }
+        }
+
+        let engines = [
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::WordCraft,
+        ];
+        let first_present = engines
+            .iter()
+            .copied()
+            .find(|engine| engine.installed_in(&AppConfig::default()))
+            .unwrap_or(DEFAULT_OFFICE_ENGINE);
+
+        for engine in engines {
+            let present = engine.installed_in(&AppConfig::default());
+            let mut config = AppConfig {
+                office_engine: engine,
+                office_fallback: named(engine),
+                ..AppConfig::default()
+            };
+
+            reset_unavailable_choices(&mut config);
+
+            assert_eq!(
+                config.office_engine,
+                if present { engine } else { first_present },
+                "the choice names the engine chosen where it is here, and the first that is \
+                 here where it is not"
+            );
+            assert_eq!(
+                config.office_fallback,
+                if present {
+                    named(engine)
+                } else {
+                    OfficeFallback::Best
+                },
+                "and the fallback naming it does the same, back to `Best` where it is not here"
+            );
+        }
     }
 
     /// The chain is the choice first, then the fallback's engines, with no engine asked twice.

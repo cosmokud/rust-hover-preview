@@ -141,28 +141,30 @@ const READY_POLL: Duration = Duration::from_millis(50);
 /// Where LibreOffice keeps its program, for the two places it installs and for a portable
 /// copy a user may have put beside `config.ini`: the detected program, before anything is
 /// pointed at (see [`program_in`]).
+///
+/// Asked fresh every time, where an installation cache would do: three `is_file` checks are
+/// nothing beside a hover, and a cache would go on naming a program for the rest of the run
+/// after the machine lost it — the setting being put right at a reload, and the tray row
+/// being greyed, both ask whether the engine is here *now*. The command-line engines ask
+/// their folders fresh the same way (`cli_office_render::candidates`).
 fn soffice() -> Option<PathBuf> {
-    static FOUND: Lazy<Option<PathBuf>> = Lazy::new(|| {
-        for candidate in [
-            r"C:\Program Files\LibreOffice\program\soffice.exe",
-            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
-        ] {
-            let path = Path::new(candidate);
-            if path.is_file() {
-                return Some(path.to_path_buf());
-            }
+    for candidate in [
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ] {
+        let path = Path::new(candidate);
+        if path.is_file() {
+            return Some(path.to_path_buf());
         }
+    }
 
-        let portable = AppConfig::config_path()?
-            .parent()?
-            .join("libreoffice")
-            .join("program")
-            .join("soffice.exe");
+    let portable = AppConfig::config_path()?
+        .parent()?
+        .join("libreoffice")
+        .join("program")
+        .join("soffice.exe");
 
-        portable.is_file().then_some(portable)
-    });
-
-    FOUND.clone()
+    portable.is_file().then_some(portable)
 }
 
 /// The folder the engine works in: the profile it runs under, the stub document a kept instance

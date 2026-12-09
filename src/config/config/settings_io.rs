@@ -550,6 +550,30 @@ impl Drop for ConfigFolderOfItsOwn {
     }
 }
 
+/// Put the engine choices back to engines this machine has, asked at a start and at every
+/// reload.
+///
+/// The video choice naming a player that is not here goes back to `Best`, and the Office
+/// choices naming an engine that is not here go back to one that is (see
+/// `office_formats::reset_unavailable_choices`): the setting itself stops naming a program
+/// the machine no longer has, rather than every question downstream skipping it per file.
+///
+/// The codec answers are asked again first, because they are kept between hovers: a machine
+/// that lost its mpv while this run was up is answered from the cache until something asks
+/// the machine again, and this is the something — a reload happens at a start, on opening
+/// the tray menu, and when the file is written, never per hover. Nothing here takes the
+/// configuration's lock: a reload runs under it, and each answer is asked of the
+/// configuration in hand or of a lock of its own.
+fn reset_engine_choices(config: &mut AppConfig) {
+    crate::formats::codecs::refresh();
+
+    if !config.video_engine.installed() {
+        config.video_engine = DEFAULT_VIDEO_ENGINE;
+    }
+
+    crate::formats::office_formats::reset_unavailable_choices(config);
+}
+
 /// Where a test build of the app keeps its own configuration while a test does not hold a
 /// folder of its own: one folder of the tests' own, never the machine's.
 ///
@@ -675,12 +699,10 @@ impl AppConfig {
 
                     config.apply_ini(&ini);
 
-                    // An engine this machine has not got is put back to `Best` at a start: the
-                    // choice names a player that is not here, which the router would ignore anyway,
-                    // and a row marked for it is greyed besides (see `VideoEngine::installed`).
-                    if !config.video_engine.installed() {
-                        config.video_engine = DEFAULT_VIDEO_ENGINE;
-                    }
+                    // An engine this machine has not got is put back to one it has: the choice
+                    // names a program that is not here, which the router would ignore anyway,
+                    // and a row marked for it is greyed besides (see `reset_engine_choices`).
+                    reset_engine_choices(&mut config);
 
                     // The file is written again where the repair had a list to bring up or a
                     // heading to put back, and where it does not hold what this app writes: a
@@ -770,11 +792,9 @@ impl AppConfig {
                     self.apply_ini(&ini);
 
                     // The engine repair a start puts the file through, for the same reason an edit
-                    // to the file is put through the others: a choice naming a player this machine
-                    // has not got is answered with `Best` (see `VideoEngine::installed`).
-                    if !self.video_engine.installed() {
-                        self.video_engine = DEFAULT_VIDEO_ENGINE;
-                    }
+                    // to the file is put through the others: a choice naming a program this machine
+                    // has not got is answered with one it has (see `reset_engine_choices`).
+                    reset_engine_choices(self);
                 }
             }
         }
