@@ -1,5 +1,29 @@
 use super::*;
 
+/// A Canon raw is written in the same `ftyp` box an MP4 is, with the brand `crx `. It is
+/// the picture its name says, not the video the box alone would name.
+#[test]
+fn a_canon_raw_is_a_picture_rather_than_the_video_its_box_looks_like() {
+    let mut head = vec![0u8; 32];
+    head[..4].copy_from_slice(&0x18u32.to_be_bytes());
+    head[4..8].copy_from_slice(b"ftyp");
+    head[8..12].copy_from_slice(b"crx ");
+    head[12..16].copy_from_slice(&1u32.to_be_bytes());
+    head[16..20].copy_from_slice(b"crx ");
+    head[20..24].copy_from_slice(b"isom");
+
+    assert_eq!(
+        classified("shot.cr3", &head),
+        Content::Unknown,
+        "the content agrees with the raw's own name"
+    );
+    assert_eq!(
+        classified("shot.bin", &head),
+        Content::Kind(PreviewType::Images),
+        "and a raw under another name is still a picture"
+    );
+}
+
 /// A name and a content that disagree are answered with the kind the content belongs
 /// to, which is what a file is handed to an engine by.
 #[test]

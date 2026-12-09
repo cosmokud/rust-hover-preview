@@ -64,6 +64,21 @@ pub(crate) fn developed_preview(path: &Path) -> Option<image::DynamicImage> {
     decode(best.0, best.1, best.2, best.3)
 }
 
+/// The size of the largest embedded picture, without decoding it.
+///
+/// It is what a layout places a raw at when no codec is installed to report the frame it
+/// develops: the thumbnail in the file's first directory is often not the largest picture
+/// the file keeps, and placing a hover by it is a preview the size of a thumbnail.
+pub(crate) fn dimensions(path: &Path) -> Option<(u32, u32)> {
+    if !crate::formats::codecs::is_raw_extension(path) {
+        return None;
+    }
+
+    let data = read_all(path)?;
+    let best = best_picture(&data)?;
+    Some((best.1, best.2))
+}
+
 /// The whole file, where it is one this reader takes at all.
 fn read_all(path: &Path) -> Option<Vec<u8>> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -607,8 +622,9 @@ mod tests {
         assert_eq!(stream, jpeg);
     }
 
-    #[test]
-    fn a_tiff_directory_names_its_preview() {
+    /// A TIFF whose first directory is the reading and whose second is a 4x3, 8-bit RGB
+    /// preview in one strip.
+    fn a_tiff_with_a_preview() -> Vec<u8> {
         // IFD0: one entry and a pointer to IFD1. IFD1: a 4x3, 8-bit RGB preview in one strip.
         let samples = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
         let ifd1 = 8 + 2 + 12 + 4;
@@ -650,8 +666,35 @@ mod tests {
         data.extend_from_slice(&samples);
         data.extend_from_slice(&[8, 0, 8, 0, 8, 0]); // bits per sample
 
+        data
+    }
+
+    #[test]
+    fn a_tiff_directory_names_its_preview() {
+        let data = a_tiff_with_a_preview();
+
         let (bytes, width, height, jpeg) = tiff_preview(&data).expect("a preview");
         assert_eq!((width, height, jpeg), (4, 3, false));
-        assert_eq!(bytes, samples);
+        assert_eq!(bytes, [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    }
+
+    /// The size a raw is placed at is its largest picture's, not the thumbnail a first
+    /// directory often names: a layout placed from the thumbnail draws the whole raw the
+    /// size of a thumbnail.
+    #[test]
+    fn a_raws_size_is_its_largest_picture() {
+        let folder = std::env::temp_dir().join("rust-hover-preview-raw-size");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let path = folder.join("probe.cr2");
+        std::fs::write(&path, a_tiff_with_a_preview()).expect("a written raw");
+
+        assert_eq!(dimensions(&path), Some((4, 3)));
+        assert_eq!(
+            dimensions(&folder.join("probe.txt")),
+            None,
+            "only a raw is read"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

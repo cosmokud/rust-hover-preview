@@ -232,6 +232,11 @@ pub(crate) fn factory() -> Option<IWICImagingFactory> {
         let mut slot = slot.borrow_mut();
 
         if slot.is_none() {
+            // A factory belongs to the apartment that made it, and a thread that has
+            // none is a thread `CoCreateInstance` refuses. The apartment is asked for
+            // here rather than by every caller, because every caller is one that has
+            // come to make a factory (see `initialize_apartment`).
+            initialize_apartment();
             *slot = unsafe {
                 CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER).ok()
             };
@@ -1059,5 +1064,17 @@ mod tests {
         assert!(build_bmp_from_dib(&overflow_palette).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A factory is made on a thread that never asked for an apartment, which is the
+    /// thread the layout measures a picture on: the codec is asked there, and a thread
+    /// with no apartment is a codec that cannot be made at all.
+    #[test]
+    fn a_factory_is_made_on_a_thread_with_no_apartment_of_its_own() {
+        let made = std::thread::spawn(|| factory().is_some())
+            .join()
+            .expect("the measuring thread");
+
+        assert!(made, "a factory is made on a fresh thread");
     }
 }

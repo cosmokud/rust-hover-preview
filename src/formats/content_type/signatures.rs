@@ -754,6 +754,19 @@ pub(super) const SIGNATURES: &[Signature] = &[
     // -------------------------------------------------------------------------- videos
     // The ISO base media family, for the names the common table leaves out of it: `3gp`,
     // `3g2`, `3gpp`, `mj2` and `ismv` are the same `ftyp` box an MP4 and a MOV are.
+    //
+    // A camera raw is written in that same box: a `.cr3` is an `ftyp` whose brand is `crx `
+    // rather than a video's, so it is asked first and answered as the picture it is. Without
+    // this entry any `ftyp` box was a video, and a Canon raw was handed to the player.
+    Signature {
+        names: &["cr3"],
+        matches: Matcher::Test(|probe| {
+            at(probe, 4, b"ftyp")
+                && [8, 16, 20, 24]
+                    .iter()
+                    .any(|&offset| at(probe, offset, b"crx "))
+        }),
+    },
     Signature {
         names: &["3gp", "3g2", "3gpp", "ismv", "m4v", "mj2", "mov", "mp4"],
         matches: Matcher::Test(|probe| at(probe, 4, b"ftyp")),

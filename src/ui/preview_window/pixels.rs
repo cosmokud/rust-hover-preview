@@ -25,14 +25,28 @@ pub(super) fn decode_image_with_header_check(path: &PathBuf) -> Option<image::Dy
 /// rather than a file that is not a picture, so the codec Windows has is asked before
 /// the answer is no: what a hover onto a `.heic`, or onto a still `.webp`, is measured
 /// from is its own frame; see `wic_image`.
+///
+/// A camera raw is the one kind where the header is asked last. Its TIFF directory often
+/// opens with the thumbnail the camera keeps for a file manager - an `.ERF` names a
+/// 160x120 strip in its first directory and the 3040x2024 reading in the second - so a
+/// layout placed from the header is a preview the size of a thumbnail while the codec
+/// develops the whole frame. What the codec reports is the size the raw is drawn at, and
+/// the picture the file keeps of itself is the answer where no codec is installed.
 pub(super) fn image_dimensions_with_header_check(path: &Path) -> Option<(u32, u32)> {
-    image::ImageReader::open(path)
-        .ok()?
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
+    let from_header = image::ImageReader::open(path)
         .ok()
-        .or_else(|| codec_dimensions(path))
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_dimensions().ok());
+
+    if crate::formats::codecs::is_raw_extension(path) {
+        if let Some(size) =
+            codec_dimensions(path).or_else(|| crate::readers::raw_preview::dimensions(path))
+        {
+            return Some(size);
+        }
+    }
+
+    from_header.or_else(|| codec_dimensions(path))
 }
 
 /// The size a picture of a format this app's own decoder does not read is measured
