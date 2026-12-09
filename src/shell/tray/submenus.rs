@@ -1342,9 +1342,11 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     };
     let base = ID_TRAY_OFFICE_PATH_BASE + (position * OFFICE_CLI_PATH_ITEMS) as u16;
 
+    // The pointed-at program is marked only while it is still there: a path that has gone
+    // is not the one run, and what is installed answers instead (see `program_in`).
     let manual = match engine {
-        OfficeEngine::OnlyOffice => !snap.onlyoffice_path.trim().is_empty(),
-        OfficeEngine::WordCraft => !snap.wordcraft_path.trim().is_empty(),
+        OfficeEngine::OnlyOffice => Path::new(snap.onlyoffice_path.trim()).is_file(),
+        OfficeEngine::WordCraft => Path::new(snap.wordcraft_path.trim()).is_file(),
         _ => false,
     };
 
