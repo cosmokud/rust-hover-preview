@@ -13,7 +13,7 @@ use super::defaults::{
     DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP,
     DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_MPV_PATH,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_OFFICE_ENGINE,
-    DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
+    DEFAULT_ONLYOFFICE_PATH, DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
     DEFAULT_PIN_ZOOM_BOUNCE_GATE, DEFAULT_PIN_ZOOM_BOUNCE_MS, DEFAULT_PIN_ZOOM_BOUNCE_POWER,
     DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS, DEFAULT_PREVIEW_SCALE_PERCENT, DEFAULT_Q_DIR_PREVIEWS,
     DEFAULT_REMEMBER_AUDIO_VOLUME, DEFAULT_REMEMBER_VIDEO_VOLUME, DEFAULT_RENDER_HTML,
@@ -24,6 +24,7 @@ use super::defaults::{
     DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE, DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE,
     DEFAULT_VIDEO_ENGINE_FALLBACK, DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT,
     DEFAULT_VIDEO_SUBTITLES, DEFAULT_VIDEO_VOLUME, DEFAULT_WEBP_PLAYBACK_FPS,
+    DEFAULT_WORDCRAFT_PATH,
 };
 use super::setting_types::{
     AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, PinEndOfFile,
@@ -649,6 +650,16 @@ pub struct AppConfig {
     /// `PATH`, or in the folder the Windows installer writes. A path that has gone is not fatal
     /// either; what is installed is used instead.
     pub f3d_path: String,
+    /// The `docbuilder.exe` Office documents are converted by, which is empty until one is
+    /// picked: the first installation `onlyoffice_render::program` finds is then the one run.
+    /// What is pointed at here is the program, whatever its install folder, and a path that
+    /// has gone is not fatal either; what is installed is used instead.
+    pub onlyoffice_path: String,
+    /// The `wordcraft-cli.exe` Office documents are converted by, which is empty until one is
+    /// picked: the first installation `wordcraft_render::program` finds is then the one run.
+    /// What is pointed at here is the program, whatever its install folder, and a path that
+    /// has gone is not fatal either; what is installed is used instead.
+    pub wordcraft_path: String,
     /// Whether an explicitly chosen engine that cannot play a given file falls through to the
     /// others, which is the `Fallback` switch at the top of the same submenu. It is read only
     /// where the choice names an engine rather than `Best`, since `Best` is a walk of the same
@@ -974,6 +985,8 @@ impl Default for AppConfig {
             video_engine: DEFAULT_VIDEO_ENGINE,
             mpv_path: DEFAULT_MPV_PATH.to_string(),
             f3d_path: DEFAULT_F3D_PATH.to_string(),
+            onlyoffice_path: DEFAULT_ONLYOFFICE_PATH.to_string(),
+            wordcraft_path: DEFAULT_WORDCRAFT_PATH.to_string(),
             video_engine_fallback: DEFAULT_VIDEO_ENGINE_FALLBACK,
             video_subtitles: DEFAULT_VIDEO_SUBTITLES,
             video_engine_idle: EngineIdle::Away,

@@ -28,6 +28,11 @@ pub(super) const DUE_TICK_MS: u32 = 1000;
 pub(super) const CODEC_COMMANDS: u16 = 64;
 pub(super) const MPV_COMMANDS: u16 = 8;
 pub(super) const INSTALL_COMMANDS: u16 = 7;
+
+/// The command-line Office engines, in the order the Office Engine submenu lists them, and how
+/// many rows each one's path submenu has: `Default detection path` and the picker.
+pub(super) use crate::engines::cli_office_render::ENGINES as OFFICE_CLI_ENGINES;
+pub(super) const OFFICE_CLI_PATH_ITEMS: usize = 2;
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
 
 pub(super) const VIDEO_ENGINE_CHOICES: [VideoEngine; 5] = [
@@ -360,6 +365,7 @@ define_tray_ids! {
     ID_TRAY_F3D_IDLE_BASE : ENGINE_IDLE_CHOICES.len(),
     ID_TRAY_CODEC_BASE : CODEC_COMMANDS,
     ID_TRAY_MPV_BASE : MPV_COMMANDS,
+    ID_TRAY_OFFICE_PATH_BASE : OFFICE_CLI_ENGINES.len() * OFFICE_CLI_PATH_ITEMS,
     ID_TRAY_INSTALL_BASE : INSTALL_COMMANDS,
     ID_TRAY_THEME_CUSTOM_BASE : MAX_TRAY_CUSTOM_THEMES,
 }

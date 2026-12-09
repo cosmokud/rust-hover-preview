@@ -136,10 +136,12 @@ afk_timer_seconds=60
 libreoffice_idle=away
 office_engine=microsoft_office
 office_engine_idle=away
+onlyoffice_path=
 video_engine=best
 video_engine_idle=away
 video_engine_fallback=true
 webview_idle=away
+wordcraft_path=
 
 ; Advanced
 hdr_exposure=0
@@ -256,13 +258,15 @@ volume=100
   - One delay covers all preview types, and a pinned window being shown another file with it.
   - A pin that has to wait shows a spinner of its own in the middle of itself, drawn over the file it is still showing rather than in place of it, and the window is never hidden while it waits.
   - A hover whose wait ends with nothing to show ends as the cross a pinned window shows for the same failure, in the box the wait had, and comes down three seconds later.
-- `office_engine`: `microsoft_office` default, falls back to LibreOffice when needed; or `libreoffice`, which always uses LibreOffice. If LibreOffice is missing, it falls back and the tray row is greyed out. Read where a preview begins, the way `video_engine` is.
+- `office_engine`: `microsoft_office` default, falls back to LibreOffice when needed; `libreoffice`, which always uses LibreOffice; `onlyoffice`, which uses ONLYOFFICE Document Builder; or `wordcraft`, which uses WordCraft's CLI. A command-line engine that is missing falls back to the application or LibreOffice, and the tray row is marked where it cannot be started. Read where a preview begins, the way `video_engine` is.
+  - The tray's **Engine → Office Engine** lists all four. The ONLYOFFICE and WordCraft rows open a submenu with **Default detection path** and **(…)**; the second opens a file dialog for `docbuilder.exe` or `wordcraft-cli.exe` anywhere, and the program pointed at is used instead of the one detected. Choosing either row also selects that engine.
 - `video_engine`: which engine plays a video: `best` (default), `mpv`, `ffmpeg`, `native`, or `hybrid`.
   - **Best** is the machine's own answer — mpv where it is installed, and otherwise `hybrid` where FFmpeg is installed (the media engine draws a film at or under 3.2 megapixels, FFmpeg's player takes a larger one or one it could not measure) and `native` where neither is.
   - `mpv` names mpv alone, `native` names the media engine alone, `ffmpeg` names `ffplay` alone, and `hybrid` states that size rule plainly.
   - A choice this machine cannot supply is read as `best`.
   - Read where a preview begins, so a film already playing keeps the player it was begun under; a change reaches the next hover, or a pin's next file.
-- `mpv_path`: which `mpv.exe` plays, written by **Components → Videos → MPV** where the machine has more than one. Empty, the default, means the first one found — beside the app, then the `PATH`, then `MPV Player` under Program Files, then SVP's `mpv64`. The only setting that holds a path.
+- `mpv_path`: which `mpv.exe` plays, written by **Components → Videos → MPV** where the machine has more than one. Empty, the default, means the first one found — beside the app, then the `PATH`, then `MPV Player` under Program Files, then SVP's `mpv64`.
+- `onlyoffice_path` / `wordcraft_path`: the `docbuilder.exe` or `wordcraft-cli.exe` the tray's **(…)** row picked. Empty, the default, means the first installation found: `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder` or `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft`, then the `Program Files` copies, then a folder beside a portable `config.ini`, then the `PATH`. A path that has gone is not fatal: what is installed is used instead.
 - `video_engine_fallback`: `true` (default) lets a chosen engine that cannot play a given file fall through to the engines it may — a chosen `mpv` to both of the others, `native` and `ffmpeg` to each other — and `false` makes the engine you chose stand alone. Read only where `video_engine` names an engine; **Best** is its own walk either way.
 - `video_engine_idle` / `libreoffice_idle` / `office_engine_idle` / `webview_idle`: how long each engine is kept after its last file — `away` (default) keeps it while Explorer is reachable and lets it go after `afk_timer_seconds`, a number of seconds is that long after the last page (or film, for mpv), `indefinitely` until the app exits, and `0` lets it go at once. The tray's **MPV TTL**, **Microsoft Office TTL**, **LibreOffice TTL** and **WebView2 TTL** write them.
 - `afk_timer_seconds`: seconds with no Explorer window before an engine set to `away` is released. Default `60`, max one day. `0` releases immediately.

@@ -111,12 +111,13 @@ pub(crate) fn source_kind(path: &Path) -> SourceKind {
 /// wrote while it was being asked is not the page a hover in the application's mode is shown
 /// or measured from (see `office_formats::page_engine`).
 fn engine_page(path: &Path) -> Option<PathBuf> {
-    matches!(
-        office_formats::page_engine(path),
-        Some(OfficeEngine::LibreOffice)
-    )
-    .then(|| libreoffice_render::rendered_page(path))
-    .flatten()
+    match office_formats::page_engine(path)? {
+        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path),
+        engine @ (OfficeEngine::OnlyOffice | OfficeEngine::WordCraft) => {
+            crate::engines::cli_office_render::rendered_page(path, engine)
+        }
+        OfficeEngine::MicrosoftOffice => None,
+    }
 }
 
 /// The page the render tier holds for this document, and its own size, where there is one that

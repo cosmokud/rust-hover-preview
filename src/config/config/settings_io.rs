@@ -239,10 +239,12 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "mpv_path",
             "office_engine",
             "office_engine_idle",
+            "onlyoffice_path",
             "video_engine",
             "video_engine_fallback",
             "video_engine_idle",
             "webview_idle",
+            "wordcraft_path",
         ],
     ),
     (

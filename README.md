@@ -53,7 +53,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 - **Broad format coverage out of the box:** Previews images, videos, audio, ebooks, PDFs, Office documents, design files (PSD, AI, Figma, Sketch, XD), syntax-highlighted text and code, archives, camera RAW, vector drawings (SVG, EPS, WMF/EMF), fonts, and 3D models.
 - **Flexible scaling & placement:** Independent sizing (fit-to-screen, percentage-based, or 25%–400% native scale) across all 11 file categories, **Best Position** vs **Follow Cursor** with filename avoidance, and **Bypass Placement** to size against the whole screen.
 - **Lightweight native tray app & plain `config.ini`:** System tray controls alongside a hand-editable `config.ini`; DPI-aware, single-instance, sleep/resume resilient, and light on idle CPU.
-- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled.
+- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, ONLYOFFICE, WordCraft, Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled.
 - **Custom preview with your own programs:** Open `Tray → Custom Preview → Edit` to map any file extension to a program of your choice — with your own arguments and path spelling, how far it may walk into the program's processes, which of its windows is the picture, and an optional forced placement — preview that window live on hover with its own scaling and volume, and open or promote it cleanly when pinned.
 - **Privacy-first & safe by default:** Local-first with zero telemetry, skips OneDrive/SharePoint/Dropbox online-only placeholders without downloading, and blocks `.env`, SSH keys, and other secret files by default — see [Privacy](#privacy).
 
@@ -115,7 +115,7 @@ A secret or credential file is never previewed while **Don't Preview Secret File
 
 | Engine                                                                                                                             | `config.ini` | Default extensions                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Microsoft Office, falling back to [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice) where Office is absent | `[office]`   | doc, docm, docx, dot, dotm, dotx, pot, potm, potx, pps, ppsm, ppsx, ppt, pptm, pptx, xls, xlsb, xlsm, xlsx, xlt, xltm, xltx                                                                                                                                                                                                                                                                                                     |
+| Microsoft Office; [ONLYOFFICE or WordCraft](#optional-enable-onlyoffice-or-wordcraft-for-office-documents) where picked in the tray; falling back to [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice) where none is | `[office]`   | doc, docm, docx, dot, dotm, dotx, pot, potm, potx, pps, ppsm, ppsx, ppt, pptm, pptx, xls, xlsb, xlsm, xlsx, xlt, xltm, xltx                                                                                                                                                                                                                                                                                                     |
 | [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice)                                                          | `[libre]`    | 123, 602, abw, cdr, cgm, cmx, cwk, dbf, dif, dxf, fodg, fodp, fodt, gnm, gnumeric, hwp, key, lwp, mcw, met, mw, numbers, odb, odc, odf, odg, odm, odp, ods, odt, oth, otg, otm, otp, ots, ott, pages, pcd, pct, pcx, pdb, pm6, pmd, psw, pub, ras, sda, sdc, sdd, sdw, slk, stc, std, sti, stw, svm, sxd, sxg, sxi, sxm, sxw, vdx, vsd, vsdm, vsdx, vstx, wb2, wk1, wk3, wk4, wks, wpg, wq1, wq2, wpd, wps, wri, xlw, zabw, zmf |
 
 ### Vector
@@ -262,6 +262,22 @@ winget install -e --id TheDocumentFoundation.LibreOffice
 Or download the official installer from [https://www.libreoffice.org/download/](https://www.libreoffice.org/download/) and run the suggested file (`LibreOffice_*_Win_x86-64.msi`; LibreOffice ships an `.msi`, not an `.exe`).
 
 `dxf` is in this list and in the `[f3d]` one, because the two engines draw different halves of the format: LibreOffice imports a drafting sheet whole, and f3d reads only the 3D geometry it holds. Which of them a file is, is decided by the file rather than by the name — see [3D Models](#optional-enable-3d-models-f3d).
+
+### Optional: Enable ONLYOFFICE or WordCraft for Office Documents
+
+The `[office]` list is drawn by Microsoft Office where it is installed, and by LibreOffice where it is not. The tray's `Engine → Office Engine` also offers two command-line converters, for a machine that would rather a Word page came out of one of them:
+
+- **ONLYOFFICE** runs `docbuilder.exe` from [ONLYOFFICE Document Builder](https://api.onlyoffice.com/docs/document-builder/). Its free build puts a watermark on what it writes; the commercial license removes it.
+- **WordCraft** runs `wordcraft-cli.exe` from [WordCraft](https://getartcraft.com/apps/wordcraft), an open-source word processor that reads and writes OMML equations.
+
+Each row has a **Default detection path** and a **(…)** item. The first is the program found on the machine; the second opens a file dialog for one anywhere, and the program pointed at is used instead of the detected one. Choosing either row also makes that engine the one Office documents are asked of.
+
+Where they are looked for, in order:
+
+- **ONLYOFFICE:** `%LOCALAPPDATA%\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `%ProgramFiles%\ONLYOFFICE\DocumentBuilder\docbuilder.exe`, then `onlyoffice\docbuilder.exe` beside a portable `config.ini`, then `docbuilder.exe` on the `PATH`. The SDK is an archive rather than an installer: download the Windows x64 zip from [DocumentBuilder's releases](https://github.com/ONLYOFFICE/DocumentBuilder/releases) and unpack it into one of those folders, or point at it with `(…)`.
+- **WordCraft:** `%LOCALAPPDATA%\Programs\ArtCraft\WordCraft\wordcraft-cli.exe` (the MSI's per-user default), then `%ProgramFiles%\ArtCraft\WordCraft\wordcraft-cli.exe` (installed for every user), then `wordcraft\wordcraft-cli.exe` beside a portable `config.ini`, then `wordcraft-cli.exe` on the `PATH`.
+
+A path pointed at in the tray is kept in `config.ini` as `onlyoffice_path` or `wordcraft_path`; an empty one means the detection above. A path that has gone is not fatal — what is installed is used instead.
 
 ### Optional: Enable Camera Raw and More Pictures (ImageMagick)
 

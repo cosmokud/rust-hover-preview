@@ -305,11 +305,13 @@ pub(super) fn load_engine_page_for_office(
     max_height: u32,
     preview_scale: PreviewScale,
 ) -> Option<MediaData> {
-    if office_formats::page_engine(path) != Some(OfficeEngine::LibreOffice) {
-        return None;
-    }
-
-    let page = libreoffice_render::rendered_page(path)?;
+    let page = match office_formats::page_engine(path)? {
+        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path)?,
+        engine @ (OfficeEngine::OnlyOffice | OfficeEngine::WordCraft) => {
+            cli_office_render::rendered_page(path, engine)?
+        }
+        OfficeEngine::MicrosoftOffice => return None,
+    };
     load_engine_page(
         &page,
         MediaType::Office,

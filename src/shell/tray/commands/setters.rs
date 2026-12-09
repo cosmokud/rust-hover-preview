@@ -23,6 +23,7 @@ use super::super::ids::{
     ANIMATED_WEBP_BUDGET_CHOICES_MB, AUDIO_SEEK_CHOICES, AVOID_CHOICES, BITMAP_SCALE_CHOICES,
     DECODE_BUDGET_CHOICES_GB, DISK_CACHE_SIZE_CHOICES_MB, IMAGE_CACHE_SIZE_CHOICES_MB,
     OTHERS_CACHE_SIZE_CHOICES_MB, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, TRAY_CUSTOM_THEMES,
+    TRAY_HWND,
 };
 use super::super::submenus::{
     afk_timer_secs_at, audio_scale_at, background_at, dds_background_at, document_scale_at,
@@ -41,8 +42,16 @@ use crate::config::config::{
     PreviewScale, PreviewType, TextTheme, TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
+use crate::engines::cli_office_render;
 use crate::formats::codecs;
 use crate::{app::startup, CONFIG};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 
 /// What the trigger key does is a setting rather than a view of one, so the preview
 /// on screen is rebuilt: in disable mode a held key is what keeps previews away, and
@@ -323,7 +332,7 @@ pub(in super::super) fn set_office_engine_idle(index: u16) {
 /// true of the document on screen: every box change and every step asked again, and a page
 /// keyed by the engine that drew it was asked of the other one.
 ///
-/// What is ended here is this app's own Office applications, at the moment the render engine
+/// What is ended here is this app's own Office applications, at the moment another engine
 /// becomes the one to ask: they were started for pages this choice now takes elsewhere, and
 /// the document on screen keeps the page the engine it was begun with gave it rather than
 /// being asked for again (see `engines_in_effect`, `document_cache`). A user's own Word or
@@ -333,9 +342,89 @@ pub(in super::super) fn set_office_engine(engine: OfficeEngine) {
         config.office_engine = engine;
     });
 
-    if engine == OfficeEngine::LibreOffice {
+    if engine != OfficeEngine::MicrosoftOffice {
         send_preview(PreviewMessage::StopEngines);
     }
+}
+
+/// Which program a command-line Office engine runs, from the rows under its `Engine → Office
+/// Engine` name: `None` is the default detection path and a path is the program the user
+/// pointed at.
+///
+/// Choosing either row also makes that engine the one Office documents are asked of: the rows
+/// are under the engine's name, so a click there is a click on the engine. Nothing on screen is
+/// rebuilt, for the reason `set_office_engine` gives.
+pub(in super::super) fn set_office_engine_path(engine: OfficeEngine, path: Option<&Path>) {
+    if !engine.is_cli() {
+        return;
+    }
+
+    let chosen = path.map(|path| path.to_string_lossy().into_owned());
+
+    publish_config_change(
+        |config| {
+            config.office_engine = engine;
+            match engine {
+                OfficeEngine::OnlyOffice => {
+                    config.onlyoffice_path = chosen.unwrap_or_default();
+                }
+                OfficeEngine::WordCraft => {
+                    config.wordcraft_path = chosen.unwrap_or_default();
+                }
+                _ => {}
+            }
+        },
+        &[PreviewMessage::StopEngines],
+    );
+}
+
+/// Ask the user for the program a command-line Office engine runs, and use it.
+pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
+    let Some(path) = pick_program(engine) else {
+        return;
+    };
+
+    set_office_engine_path(engine, Some(&path));
+}
+
+/// The file dialog behind the picker, started at whatever program is in use now.
+fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32 * 1024];
+
+    if let Some(current) = cli_office_render::program(engine) {
+        for (slot, unit) in buffer
+            .iter_mut()
+            .zip(current.to_string_lossy().encode_utf16())
+        {
+            *slot = unit;
+        }
+    }
+
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = format!("Choose the program {} runs", engine.label())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+
+    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+        return Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])));
+    }
+
+    None
 }
 
 /// Which engine plays a video, from `Engine → Video Engine`.

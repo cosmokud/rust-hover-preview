@@ -225,8 +225,8 @@ pub(crate) fn confirm_install(name: &str, id: &str) -> bool {
 /// act: a hand-off reads it when the program is started, so the next file opened takes the new
 /// answer and the programs already on screen keep the token they have (see `app::hand_off`).
 ///
-/// The preview engines are named as the exception they are: mpv, FFplay, LibreOffice, ImageMagick,
-/// calibre, PeaZip and f3d are started by this process whatever the row says, because a composited
+/// The preview engines are named as the exception they are: mpv, FFplay, LibreOffice, ONLYOFFICE,
+/// WordCraft, ImageMagick, calibre, PeaZip and f3d are started by this process whatever the row says, because a composited
 /// window, an injected hook and a job object need both processes at one integrity level — so a
 /// user who turns this on for a program of their own is not also turning it on for a preview.
 pub(crate) fn confirm_elevate_hand_offs() -> bool {
@@ -239,8 +239,8 @@ pub(crate) fn confirm_elevate_hand_offs() -> bool {
          So a browser, an editor or a player opened from here runs as administrator, and winget \
          installs for the administrator's account rather than yours. Turn this on only for a \
          program of your own that will not work otherwise.\n\n\
-         Preview engines are not affected: mpv, FFplay, LibreOffice, ImageMagick, calibre, PeaZip \
-         and f3d run with the app at either setting.\n\n\
+         Preview engines are not affected: mpv, FFplay, LibreOffice, ONLYOFFICE, WordCraft, \
+         ImageMagick, calibre, PeaZip and f3d run with the app at either setting.\n\n\
          Nothing is restarted: the next program you open takes the new setting.",
         "Turn On",
         MB_ICONWARNING,

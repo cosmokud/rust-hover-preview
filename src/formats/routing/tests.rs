@@ -567,7 +567,7 @@ fn a_model_is_the_kind_its_own_head_confirms_and_no_other() {
         "and the file is not one, so the viewer is never started for it"
     );
     let readers = kind_of_with_facts(&junk, &config, None)
-        .map_or_else(Vec::new, |kind| readers_for(kind, &junk));
+        .map_or_else(Vec::new, |kind| readers_for(kind, &junk, &config));
     assert!(
         !readers.contains(&Reader::F3d),
         "nothing of that route asks the viewer about a file that is not a model"
@@ -811,7 +811,7 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
         ("notes.txt", PreviewType::Text),
     ] {
         let path = Path::new(name);
-        let asked = readers_for(kind, path);
+        let asked = readers_for(kind, path, &crate::config::config::AppConfig::default());
         let declared = chain(kind);
 
         assert!(
@@ -831,7 +831,12 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
     }
 
     assert_eq!(
-        readers_for(PreviewType::Document, Path::new("letter.docx")).first(),
+        readers_for(
+            PreviewType::Document,
+            Path::new("letter.docx"),
+            &crate::config::config::AppConfig::default(),
+        )
+        .first(),
         chain(PreviewType::Document).first(),
         "the first reader of a chain that can answer is the one asked"
     );

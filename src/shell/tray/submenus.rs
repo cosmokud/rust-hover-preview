@@ -18,12 +18,13 @@ use super::ids::{
     BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
     ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_LIBRE, ID_TRAY_ENGINE_OFFICE_MS,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
-    ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL,
-    ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
-    ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_VIDEO_ENGINE_BASE,
-    ID_TRAY_VIDEO_ENGINE_FALLBACK, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
-    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_OFFICE_PATH_BASE,
+    ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
+    ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
+    ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
+    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_CLI_ENGINES,
+    OFFICE_CLI_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS,
+    VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -1250,15 +1251,19 @@ pub(super) fn video_engine_label(engine: VideoEngine) -> String {
     default_label(label, engine == DEFAULT_VIDEO_ENGINE)
 }
 
-/// The `Engine → Office Engine` submenu: which engine an Office document's
-/// page is asked of, with the setting's own choice marked.
+/// The `Engine → Office Engine` submenu: which engine an Office document's page is asked of,
+/// with the setting's own choice marked.
 ///
-/// There are two engines to ask and both are listed. The row for one this machine
-/// has not got is greyed out rather than left out: what it names cannot be
-/// started, so the app would fall back to the other engine for as long as that
-/// is so — but the choice is the user's, it is remembered where it is made,
-/// and the day the engine is installed it is the one that draws
-/// (see `office_formats::page_engine`).
+/// Every engine is listed, whether this machine has it or not. The two applications are flat
+/// rows of one radio group, greyed where they cannot be started rather than left out: what they
+/// name cannot be run, so the app would fall back to another engine for as long as that is so —
+/// but the choice is the user's, it is remembered where it is made, and the day the engine is
+/// installed it is the one that draws (see `office_formats::page_engine`).
+///
+/// The two command-line converters are popups instead, because each has a choice of its own
+/// under it: which program it runs, the one found on this machine or one the user points at.
+/// A popup cannot join the flat radio group above, so the group is cleared when one of them is
+/// the engine and the popup carries the mark itself.
 pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.office_engine;
 
@@ -1268,7 +1273,7 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let office_menu = office_menu_guard.handle();
 
     let microsoft_office = default_label(
-        "Microsoft Office",
+        OfficeEngine::MicrosoftOffice.label(),
         DEFAULT_OFFICE_ENGINE == OfficeEngine::MicrosoftOffice,
     );
     append_labeled_item(
@@ -1291,8 +1296,12 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         office_menu,
         libre_flags,
         ID_TRAY_ENGINE_OFFICE_LIBRE,
-        "LibreOffice",
+        OfficeEngine::LibreOffice.label(),
     );
+
+    for engine in OFFICE_CLI_ENGINES {
+        append_cli_office_menu(office_menu, snap, engine);
+    }
 
     let _ = unsafe {
         CheckMenuRadioItem(
@@ -1302,12 +1311,67 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
             match selected {
                 OfficeEngine::MicrosoftOffice => ID_TRAY_ENGINE_OFFICE_MS as u32,
                 OfficeEngine::LibreOffice => ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
+                // A converter's mark is its popup's own; the flat pair is cleared.
+                _ => 0,
             },
             MF_BYCOMMAND.0,
         )
     };
 
     let _ = office_menu_guard.append_to(parent, MF_STRING, w!("Office Engine"));
+}
+
+/// One command-line converter's row: the engine itself, and under it where its program comes
+/// from.
+///
+/// The two rows under it are one radio group: `Default detection path` is the program found on
+/// this machine, and the picker is a program the user chose. The picker is always enabled, so a
+/// machine that has never had the engine can still be pointed at one, and choosing the default
+/// row is the way back from a choice that has gone.
+fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+
+    let Some(position) = OFFICE_CLI_ENGINES
+        .iter()
+        .position(|listed| *listed == engine)
+    else {
+        return;
+    };
+    let base = ID_TRAY_OFFICE_PATH_BASE + (position * OFFICE_CLI_PATH_ITEMS) as u16;
+
+    let manual = match engine {
+        OfficeEngine::OnlyOffice => !snap.onlyoffice_path.trim().is_empty(),
+        OfficeEngine::WordCraft => !snap.wordcraft_path.trim().is_empty(),
+        _ => false,
+    };
+
+    append_labeled_item(menu, MF_STRING, base, "Default detection path");
+    append_labeled_item(menu, MF_STRING, base + 1, "(…)");
+
+    let chosen = if manual { base + 1 } else { base };
+    let _ = unsafe {
+        CheckMenuRadioItem(
+            menu,
+            base as u32,
+            (base + 1) as u32,
+            chosen as u32,
+            MF_BYCOMMAND.0,
+        )
+    };
+
+    let label: Vec<u16> = if snap.office_engine == engine {
+        format!("● {}", engine.label())
+    } else {
+        engine.label().to_string()
+    }
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+
+    let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
 
 /// The `Away Timer` submenu: how long Explorer may be out of reach before an

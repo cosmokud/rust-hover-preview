@@ -1,5 +1,7 @@
 use super::*;
-use crate::config::config::{DEFAULT_IMAGE_CACHE_MB, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN};
+use crate::config::config::{
+    OfficeEngine, DEFAULT_IMAGE_CACHE_MB, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+};
 use crate::shell::tray::ids::{
     ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
@@ -2143,6 +2145,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "CODEC_COMMANDS" => Some(CODEC_COMMANDS),
             "INSTALL_COMMANDS" => Some(INSTALL_COMMANDS),
             "MPV_COMMANDS" => Some(MPV_COMMANDS),
+            "(OFFICE_CLI_ENGINES.len() * OFFICE_CLI_PATH_ITEMS) as u16" => {
+                Some((ids::OFFICE_CLI_ENGINES.len() * ids::OFFICE_CLI_PATH_ITEMS) as u16)
+            }
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
             }
@@ -2550,4 +2555,33 @@ fn toggle_custom_preview_enabled_flips_config_and_sends_refresh() {
         .iter()
         .any(|m| matches!(m, PreviewMessage::ConfigChanged)));
     assert!(msgs.iter().any(|m| matches!(m, PreviewMessage::Refresh)));
+}
+
+/// The two rows under a converter's name are one setting: the default detection path is the
+/// empty string, and a picked program is written as it was pointed at. Choosing either row also
+/// makes that engine the one Office documents are asked of.
+#[test]
+fn a_pointed_at_office_program_is_written_and_cleared() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    let picked = PathBuf::from(r"C:\Tools\wordcraft-cli.exe");
+    commands::set_office_engine_path(OfficeEngine::WordCraft, Some(&picked));
+
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert_eq!(config.office_engine, OfficeEngine::WordCraft);
+        assert_eq!(config.wordcraft_path, picked.to_string_lossy());
+    }
+
+    commands::set_office_engine_path(OfficeEngine::WordCraft, None);
+
+    let config = crate::CONFIG
+        .lock()
+        .unwrap_or_else(|held| held.into_inner());
+    assert!(
+        config.wordcraft_path.is_empty(),
+        "the default row clears the pointed-at path"
+    );
 }

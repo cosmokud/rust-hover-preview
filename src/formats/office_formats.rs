@@ -119,6 +119,18 @@ impl OfficeEngine {
             return Some(Self::LibreOffice);
         }
 
+        // The command-line converters are asked where one is installed to be asked, and the
+        // path the user pointed at counts as installed: it is the program a conversion runs.
+        // WordCraft converts word-processing documents; a workbook or a deck is left to the
+        // application or to LibreOffice rather than handed to a converter that cannot read it.
+        let engine_reads_it = engine != Self::WordCraft || app_for(path) == Some(OfficeApp::Word);
+        if engine.is_cli()
+            && engine_reads_it
+            && crate::engines::cli_office_render::available_in(config, engine)
+        {
+            return Some(engine);
+        }
+
         Some(if app_installed(path) {
             Self::MicrosoftOffice
         } else {
