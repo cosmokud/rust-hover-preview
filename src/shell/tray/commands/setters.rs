@@ -304,10 +304,9 @@ pub(in super::super) fn set_mpv_engine_idle(index: u16) {
 }
 
 /// How long the Office engines are kept after their last pages, from
-/// `Engine → Office Engine TTL`: one setting for Microsoft Office, LibreOffice,
-/// ONLYOFFICE and WordCraft at the same time. The two applications are kept by it
-/// (see `office_render` and `libreoffice_render`); the two converters exit after
-/// each page they write, so there is no process of theirs for it to bound.
+/// `Engine → Office Engine TTL`: one setting for Microsoft Office and
+/// LibreOffice at the same time, the two applications this app holds between
+/// hovers (see `office_render` and `libreoffice_render`).
 ///
 /// Nothing is rebuilt here and nothing on screen changes. An engine that is being
 /// let go sooner is let go by the worker the next time it looks — which is twice a

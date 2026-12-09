@@ -693,11 +693,9 @@ pub struct AppConfig {
     /// again (see `hover_film_host`).
     pub f3d_idle: EngineIdle,
     /// How long an Office engine is kept after its last page, which is the tray's
-    /// `Engine → Office Engine TTL` setting: one setting for every Office engine —
-    /// Microsoft Office, LibreOffice, ONLYOFFICE and WordCraft. The two applications
-    /// are processes this app holds between hovers, so this is what bounds them; the
-    /// two converters exit after each page they write, so there is nothing of theirs
-    /// to keep whatever it says.
+    /// `Engine → Office Engine TTL` setting: one setting for both Office
+    /// applications — Microsoft Office and LibreOffice — each a process this app
+    /// holds between hovers, so this is what bounds them.
     pub office_engine_idle: EngineIdle,
     /// How long the WebView2 engine is kept after the last document it drew. Beginning
     /// one is a browser start, and pointing a warm one at another document is a few

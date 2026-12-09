@@ -1730,10 +1730,8 @@ pub(super) unsafe fn populate_context_menu(
 
     let office_idle = snap.office_engine_idle;
 
-    // One TTL for every Office engine — Microsoft Office, LibreOffice, ONLYOFFICE and
-    // WordCraft — picking a time here writes the one setting each of them is kept by.
-    // The two applications are processes held between hovers, so the time bounds them;
-    // the two converters exit after each page, so there is nothing of theirs to keep.
+    // One TTL for both Office applications — Microsoft Office and LibreOffice —
+    // picking a time here writes the one setting each of them is kept by.
     append_engine_idle_menu(
         engine_menu,
         w!("Office Engine TTL"),
