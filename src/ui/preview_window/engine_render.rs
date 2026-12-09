@@ -315,7 +315,12 @@ pub(super) fn request_libre_render(path: &Path, generation: u64) -> Option<(Path
 /// already in hand.
 pub(super) fn magick_render_is_due(path: &Path) -> bool {
     magick_formats::is_the_only_reader(path)
-        || (measured_as_nothing(path) && magick_fallback_is_due(path))
+        || ((measured_as_nothing(path)
+            // A codec that answers a raw with a thumbnail has not answered it: the
+            // converter is the reader that draws the frame (see
+            // `codec_frame_is_a_thumbnail`).
+            || magick_formats::codec_frame_is_a_thumbnail(path))
+            && magick_fallback_is_due(path))
 }
 
 /// Whether the image converter is the one that develops this file, with nothing of the picture in

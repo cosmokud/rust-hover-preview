@@ -265,8 +265,13 @@ pub(super) fn load_media_of_kind(
         // picture the camera left in the file. A camera raw is the whole of what this is for:
         // a JPEG or a PNG never reaches it, because the readers above answered.
         .or_else(|| {
+            // The engine is worth waiting for only where it is actually going to be asked: the
+            // loop asks it for a file `magick_render_is_due` names, and a file it is not due for
+            // - one the layout already measured a picture for, which is what an embedded preview
+            // gives it - would otherwise wait for an engine that never runs.
             let engine_still_owed = crate::engines::imagemagick_render::available()
-                && !crate::engines::imagemagick_render::refused(path);
+                && !crate::engines::imagemagick_render::refused(path)
+                && magick_render_is_due(path);
             if engine_still_owed {
                 None
             } else {
@@ -343,6 +348,18 @@ pub(super) fn load_picture(
     cancel: &Arc<AtomicBool>,
     resume_at: usize,
 ) -> Option<MediaData> {
+    // A raw whose codec answered a thumbnail rather than its frame is the converter's to
+    // draw: what it developed is asked for first, and until it has, this is the wait the
+    // loop asks the engine for (see `codec_frame_is_a_thumbnail`). A converter turned off,
+    // or one that has already refused the file, leaves the codec's own picture to be drawn.
+    if crate::formats::magick_formats::codec_frame_is_a_thumbnail(path)
+        && PreviewType::Magick.enabled()
+        && crate::engines::imagemagick_render::available()
+        && !crate::engines::imagemagick_render::refused(path)
+    {
+        return load_magick_picture(path, max_width, max_height, preview_scale, cancel);
+    }
+
     let job = native_formats::picture_job(path);
 
     match job {

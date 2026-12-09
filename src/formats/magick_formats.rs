@@ -102,11 +102,49 @@ pub fn is_engine_picture(path: &Path) -> bool {
 
     match crate::formats::content_type::of_reaching_config(path) {
         Content::Kind(PreviewType::Magick) => true,
+        // The codec's names first, and the engine's own list after them: a raw with no
+        // signature of its own is `Unknown` however clearly its name is one this engine
+        // reads, and asking only the codec left a `.mdc` a file no engine was ever asked
+        // about. The lists are asked under the lock for the lookup alone, as they are
+        // everywhere else.
         Content::Kind(PreviewType::Images) | Content::Unknown => {
             crate::readers::wic_image::is_codec_file(path)
+                || crate::CONFIG
+                    .lock()
+                    .is_ok_and(|config| lists::MAGICK.claims(path, &config))
         }
         Content::Kind(_) | Content::Foreign => false,
     }
+}
+
+/// Whether the frame the codec Windows has answers for a raw is a thumbnail rather than
+/// the reading, so that the converter is the reader that draws it.
+///
+/// A raw's frame is at least a byte a pixel - sixteen bits a sample is two, and no raw
+/// compresses below one - so a frame with sixteen times the file's bytes per pixel cannot be
+/// the reading: a Mamiya `.MEF` answers 144x192 from 36 MB, where the converter develops
+/// 4016x5344, and a Phase One `.IIQ` answers 304x220 from 11 MB, where it develops 3658x2740.
+/// The test is deliberately loose: it only decides whether the converter is asked, and the
+/// picture it develops is the exact answer after that.
+pub fn codec_frame_is_a_thumbnail(path: &Path) -> bool {
+    if !crate::formats::codecs::is_raw_extension(path) {
+        return false;
+    }
+
+    let Some((width, height)) = crate::readers::wic_image::dimensions(path) else {
+        return false;
+    };
+    let length = std::fs::metadata(path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+
+    frame_is_a_thumbnail(width, height, length)
+}
+
+/// The test above in numbers, so what it decides can be read without a camera file: a frame
+/// sixteen times smaller than a file that is a byte a pixel at the least.
+fn frame_is_a_thumbnail(width: u32, height: u32, length: u64) -> bool {
+    length > 0 && u64::from(width) * u64::from(height) * 16 < length
 }
 
 /// Whether the engine is the *only* reader of this file: a name of its own list, in front of which
@@ -265,6 +303,31 @@ mod tests {
         }
     }
 
+    /// A frame far smaller than the file is a thumbnail, and a frame of the file's own
+    /// weight is the reading: the measured samples on either side of the line.
+    #[test]
+    fn a_frame_far_smaller_than_its_file_is_a_thumbnail() {
+        // The two samples this was written for, as the codec answered them.
+        assert!(frame_is_a_thumbnail(144, 192, 36_575_308), "Mamiya .MEF");
+        assert!(frame_is_a_thumbnail(304, 220, 11_172_571), "Phase One .IIQ");
+
+        // And frames that are the reading, including the one closest to the line: a Sony
+        // .ARQ is eight bytes a pixel and must not be taken for a thumbnail.
+        for (width, height, length) in [
+            (3407u32, 2271u32, 5_273_174u64),
+            (3040, 2024, 9_958_994),
+            (4096, 4096, 22_810_624),
+            (7968, 5320, 340_873_216),
+        ] {
+            assert!(
+                !frame_is_a_thumbnail(width, height, length),
+                "{width}x{height} of {length} bytes is the reading"
+            );
+        }
+
+        assert!(!frame_is_a_thumbnail(4, 3, 0), "a file with no length");
+    }
+
     /// The list is what the user edits, and an entry that is not a bare extension is
     /// dropped rather than matched against.
     #[test]
@@ -310,6 +373,11 @@ mod tests {
         assert!(
             is_engine_picture(&folder.join("shot.nef")),
             "a name the list carries is the engine's, whatever the bytes say"
+        );
+        std::fs::write(folder.join("scan.mdc"), b"a raw, of a sort").expect("a written file");
+        assert!(
+            is_engine_picture(&folder.join("scan.mdc")),
+            "and so is one no codec claims, since the list is all that is known about it"
         );
 
         let _ = std::fs::remove_dir_all(&folder);

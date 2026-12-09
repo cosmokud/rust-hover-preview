@@ -21,20 +21,15 @@ The still-or-moving question is settled from the head of the file, and `ARCHITEC
 
 ## Unsupported Camera Raw Formats
 
-A raw is developed by the codec Windows has where one claims it, by an installed ImageMagick where it does not, and is shown from the picture the camera left inside it as the last answer (`raw_preview`). What is below is what none of the three reaches, or what one of them answers with a smaller picture than the file holds. Beside each name is the one thing that would change it.
+A raw is developed by the codec Windows has where one claims it, by an installed ImageMagick where it does not or where the codec answers only a thumbnail, and is shown from the picture the camera left inside it as the last answer (`raw_preview`). What is below is what none of the three reaches. Beside each name is the one thing that would change it.
 
 **A file nothing on the machine decodes**
 
 - **Arri `.ari`** (Alexa Mini). No codec Windows has opens it, FFmpeg refuses its data, ImageMagick's registry carries the name but the coder module is not in the Windows install (`IM_MOD_RL_ARI_.dll` is missing, so it answers `no decode delegate`), and the file embeds no JPEG preview for `raw_preview` to draw. The name is already in `[image]`, so a machine with an ARRI codec, or a build of the engine that ships that module, shows it with no change here; a reader of the format is what would make it show everywhere.
 
-**The Windows codec answers a smaller picture than the file holds**
+**Shown whole only when the converter is installed**
 
-- **Mamiya `.MEF`**. The codec reports the 144x192 RGB strip in the file's first directory and that is what is drawn; the raw reading is 4016x5344, ImageMagick develops it at that size, and the file keeps a 992x1328 RGB preview as well. What would change it is a rule that prefers the larger answer — the embedded preview, or the converter — where the codec's frame is much smaller than the largest picture the file declares. It is not a missing list entry: the file is claimed and shown, just small.
-- **Phase One `.IIQ`**. The same shape: the codec reports 304x220 where ImageMagick develops 3658x2740.
-
-**Shown only when the converter is installed**
-
-- **Kodak C330 `.RAW`** and **Minolta Dimage Z2 `.MRW`**. No codec claims either, and neither embeds a JPEG `raw_preview` can draw, but ImageMagick reads both (1216x912 and 2288x1710). They are developed by the converter's road once it has run, which is the same answer every engine-drawn kind gives: on a machine without ImageMagick they are a hover with nothing at all.
+- **Kodak C330 `.RAW`**, **Minolta Dimage Z2 `.MRW`**, **Mamiya `.MEF`** and **Phase One `.IIQ`**. The first two are names no codec claims, and neither embeds a JPEG `raw_preview` can draw. The other two are claimed, but the codec answers only the thumbnail its first directory names — 144x192 for the `.MEF` from a 36 MB file, 304x220 for the `.IIQ` from 11 MB. ImageMagick reads all four at their own size (1216x912, 2288x1710, 4016x5344 and 3658x2740), and it is the reader that develops them wherever it is installed. On a machine without it the two codec files keep the codec's small picture and the other two show nothing.
 
 ## Unsupported Audio Formats
 
