@@ -13,7 +13,9 @@
 //! pages the engines produce — a Word or Excel export and a conversion are PDFs, a slide is a
 //! PNG, a workbook whose Excel cannot export a page at all is a picture of its used range, and a
 //! book is a PDF too — and `<key>.none` is the mark an engine leaves for a document it would not
-//! draw.
+//! draw. An Office engine's key carries the engine's own name in front of the hash
+//! (`onlyoffice-<key>.pdf`), so which engine drew a kept page can be read off the folder;
+//! the other engines' pages keep the bare hash (see `key`).
 //!
 //! The key is the document, the version of it, and the engine that drew it. The engine is
 //! part of it because the two do not draw the same page: LibreOffice's rendering of a `.docx`
@@ -37,8 +39,8 @@
 //! across a restart.
 
 use crate::config::config::{
-    sanitize_document_cache_mb, sanitize_image_disk_cache_mb, DEFAULT_DOCUMENT_CACHE_MB,
-    DEFAULT_IMAGE_DISK_CACHE_MB,
+    sanitize_document_cache_mb, sanitize_image_disk_cache_mb, OfficeEngine,
+    DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
 };
 use crate::readers::pdf_preview;
 use crate::CONFIG;
@@ -317,9 +319,13 @@ fn image_limit_bytes() -> u64 {
 /// The name the page drawn for this version of this document by this engine is kept under.
 ///
 /// The engine is named by the name it writes its own setting under — `microsoft_office`,
-/// `libreoffice`, or the ebook engine's own — because it is the engine's identity rather than its
-/// kind: a name is what goes into the key, and two engines that draw the same document draw
-/// different pages.
+/// `libreoffice`, `onlyoffice`, `wordcraft`, or the ebook engine's own — because it is the
+/// engine's identity rather than its kind: a name is what goes into the key, and two engines
+/// that draw the same document draw different pages. An Office engine's pages carry that name
+/// in the file name itself (`onlyoffice-<key>.pdf`), so the folder a page is kept in says
+/// which engine drew it at a glance; every other engine's pages keep the bare hash. Either
+/// way the name is the document, its version and its engine, and a page kept under another
+/// engine's name is simply not found here (see `page`).
 fn key(source: &Path, engine: &str) -> String {
     let mut hasher = crate::cache::StableHasher::new();
     source.to_string_lossy().to_lowercase().hash(&mut hasher);
@@ -336,7 +342,22 @@ fn key(source: &Path, engine: &str) -> String {
         .map(|since| since.as_nanos())
         .hash(&mut hasher);
 
-    format!("{:016x}", hasher.finish())
+    let hash = format!("{:016x}", hasher.finish());
+
+    if is_office_engine(engine) {
+        format!("{engine}-{hash}")
+    } else {
+        hash
+    }
+}
+
+/// Whether `engine` is one of the four Office engines, whose pages carry the engine's name
+/// in their file name (see `key`).
+fn is_office_engine(engine: &str) -> bool {
+    engine == OfficeEngine::MicrosoftOffice.as_str()
+        || engine == OfficeEngine::LibreOffice.as_str()
+        || engine == OfficeEngine::OnlyOffice.as_str()
+        || engine == OfficeEngine::WordCraft.as_str()
 }
 
 fn path_of(folder: &Path, key: &str, kind: PageKind) -> PathBuf {

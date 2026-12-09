@@ -298,20 +298,17 @@ pub(super) fn load_book_page(
 /// A page the engine drew while it was the one being asked is not read once the choice is the
 /// application's: a page is what the engine that is drawn by is asked for, and a document the
 /// application is drawing is not shown the other engine's page until it is ready (see
-/// `office_formats::page_engine`).
+/// `office_formats::page_engine`). And a page that cannot be read is a miss here too: it is
+/// given up by `engine_page_for`, so the engine in force draws the document again rather
+/// than the hover being answered with nothing for good (see `office_preview`).
 pub(super) fn load_engine_page_for_office(
     path: &Path,
     max_width: u32,
     max_height: u32,
     preview_scale: PreviewScale,
 ) -> Option<MediaData> {
-    let page = match office_formats::page_engine(path)? {
-        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path)?,
-        engine @ (OfficeEngine::OnlyOffice | OfficeEngine::WordCraft) => {
-            cli_office_render::rendered_page(path, engine)?
-        }
-        OfficeEngine::MicrosoftOffice => return None,
-    };
+    let engine = office_formats::page_engine(path)?;
+    let page = office_preview::engine_page_for(path, engine)?;
     load_engine_page(
         &page,
         MediaType::Office,

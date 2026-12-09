@@ -7,19 +7,22 @@
 //! something that small — so a document whose page is not there yet is answered with a spinner
 //! in a box of its own, and the page itself the moment it arrives.
 //!
-//! One document is drawn by the render engine beside Office rather than by an application of
-//! its own: one whose own application is not installed, where there is no Word, Excel or
-//! PowerPoint to ask for a page — and one the tray has asked the engine for outright, under
-//! `Engine → Select Engine → Office`. What that engine writes is a page like any other here —
+//! One document is drawn by an engine beside Office rather than by an application of its own:
+//! one whose own application is not installed, where there is no Word, Excel or PowerPoint to
+//! ask for a page — and one the tray has asked an engine for outright, under
+//! `Engine → Office Engine`. What that engine writes is a page like any other here —
 //! measured from its own first page, laid out beside the cursor, and drawn at whatever size the
 //! layout asks for — which is what `engine_page` reads and what `measure` and `source_kind` ask
 //! about before they answer with the wait (see `libre_formats::engine_page_kind` for which
 //! documents those are).
 //!
-//! Which of the two engines is the document's own is one question, asked of the configuration
+//! Which engine is the document's own is one question, asked of the configuration
 //! and the machine together (`office_formats::page_engine`), and the answer is what both
-//! sources are read through here: a page the tier drew is not the page a hover in the engine's
-//! mode is shown, and neither is a page the engine drew when it was the one being asked.
+//! sources are read through here: a page the tier drew is not the page a hover in an
+//! engine's mode is shown, and neither is a page an engine drew when it was the one being
+//! asked. A page kept under another engine's name is never read for this document — the
+//! cache key carries the engine (see `document_cache`) — so a miss for the engine in force
+//! is a wait for that engine to draw the document again, never a showing of another's work.
 //!
 //! Nothing is kept *here*: a page belongs to the document cache, which holds what the user's
 //! budget allows and nothing else, and what this module does with one is cheap either way — a
@@ -111,13 +114,35 @@ pub(crate) fn source_kind(path: &Path) -> SourceKind {
 /// wrote while it was being asked is not the page a hover in the application's mode is shown
 /// or measured from (see `office_formats::page_engine`).
 fn engine_page(path: &Path) -> Option<PathBuf> {
-    match office_formats::page_engine(path)? {
-        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path),
+    let engine = office_formats::page_engine(path)?;
+
+    engine_page_for(path, engine)
+}
+
+/// The page `engine` has drawn for this document, where it has drawn one that can be read.
+///
+/// A page that cannot be read is a miss, exactly as it is for the render tier's own page
+/// (see `usable_page`): one a conversion cut short, or one something else corrupted, would
+/// otherwise be answered for for good — "a page is already kept for this file" is what stops
+/// another render — and the hover would wait on a page nothing will ever draw from. So one
+/// whose size will not come out of it is given up here, which is what gets the document
+/// drawn again by this engine. Nothing is read under any other engine's name: Microsoft
+/// Office's page is the tier's (`usable_page`), and every other engine's is its own key's.
+pub(crate) fn engine_page_for(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
+    let page = match engine {
+        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path)?,
         engine @ (OfficeEngine::OnlyOffice | OfficeEngine::WordCraft) => {
-            crate::engines::cli_office_render::rendered_page(path, engine)
+            crate::engines::cli_office_render::rendered_page(path, engine)?
         }
-        OfficeEngine::MicrosoftOffice => None,
+        OfficeEngine::MicrosoftOffice => return None,
+    };
+
+    if pdf_preview::page_dimensions(&page).is_none() {
+        document_cache::forget(path, engine.as_str());
+        return None;
     }
+
+    Some(page)
 }
 
 /// The page the render tier holds for this document, and its own size, where there is one that
@@ -284,6 +309,58 @@ mod tests {
         std::fs::write(&path, bytes).expect("a written page");
 
         Page { path, kind }
+    }
+
+    /// A page that cannot be read is a miss for the engine that drew it: it is given up, so
+    /// that engine draws the document again, and another engine's page for the same document
+    /// is not the one read instead — nor is it touched.
+    #[test]
+    fn an_unreadable_engine_page_is_given_up_as_a_miss() {
+        let folder = std::env::temp_dir()
+            .join("rust-hover-preview-office-tests")
+            .join("engine-pages");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let source = folder.join("tagged.docx");
+        std::fs::write(&source, b"a document").expect("a written document");
+
+        // A header is not a page: the render engine keeps what opens with one, and the
+        // size that cannot be read out of it is what says it is not a page at all.
+        document_cache::store(
+            &source,
+            OfficeEngine::LibreOffice.as_str(),
+            PageKind::Pdf,
+            b"%PDF-1.7 a page",
+        )
+        .expect("a kept page");
+        document_cache::store(
+            &source,
+            OfficeEngine::OnlyOffice.as_str(),
+            PageKind::Pdf,
+            b"%PDF-1.7 another page",
+        )
+        .expect("a kept page");
+
+        assert!(
+            libreoffice_render::rendered_page(&source).is_some(),
+            "the header alone is what the render engine asked for"
+        );
+        assert_eq!(
+            engine_page_for(&source, OfficeEngine::LibreOffice),
+            None,
+            "a page nothing can be read out of is no page"
+        );
+        assert!(
+            libreoffice_render::rendered_page(&source).is_none(),
+            "and it is given up, so the engine draws the document again"
+        );
+        assert!(
+            crate::engines::cli_office_render::rendered_page(&source, OfficeEngine::OnlyOffice,)
+                .is_some(),
+            "another engine's page for the same document is untouched"
+        );
+
+        document_cache::forget(&source, OfficeEngine::OnlyOffice.as_str());
+        let _ = std::fs::remove_file(&source);
     }
 
     /// The picture a workbook is answered with is drawn like any other frame, and
