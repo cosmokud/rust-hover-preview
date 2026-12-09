@@ -223,8 +223,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - A choice is read where a preview begins, so a film already playing or a document already drawn keeps the engine it was built under; a change reaches the next hover, or a pin's next file.
   - **Office Engine** — Which engine draws Office documents.
     - **Microsoft Office** (`default`) — Uses the format's own app and falls back to LibreOffice.
-    - **LibreOffice** — Draws every Office document.
-    - LibreOffice is greyed out if not installed.
+    - **LibreOffice** — Draws every Office document. Its row opens a submenu of two paths, like the converters': the `soffice.exe` found in either `Program Files` (or the portable copy beside a portable `config.ini`), `Not detected` where there is none, and `(…)` or the picked path, shortened from the front. The bullet for the engine in force sits on Microsoft Office here, or on the active path row inside LibreOffice's, ONLYOFFICE's or WordCraft's submenu; a popup parent row carries none. Choosing either path row also selects that engine.
   - **Office Engine TTL** — How long an Office application stays warm: Microsoft Office and LibreOffice alike. The nine answers are Microsoft Office's old list: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
     - **Until Away** is kept while Explorer is reachable, then let go by **Away Timer**; a time is that long after the engine's last page. Microsoft Office and LibreOffice are both kept by this one setting (`office_engine_idle`): a family's Office app, and the engine that draws CorelDRAW and nearby formats alike.
     - A kept LibreOffice converts the next document faster: `1.2 s` cold vs `0.2 s`, but uses a few hundred MB.

@@ -235,6 +235,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "afk_timer_seconds",
             "f3d_idle",
             "f3d_path",
+            "libreoffice_path",
             "mpv_path",
             "office_engine",
             "office_engine_idle",

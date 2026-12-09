@@ -531,6 +531,9 @@ pub const DEFAULT_MPV_PATH: &str = "";
 /// The `f3d.exe` a model is drawn by, which is nobody's pick until one is written: the first
 /// installation found is the one run (see `f3d_render::program`).
 pub const DEFAULT_F3D_PATH: &str = "";
+/// The `soffice.exe` an Office document is converted by, which is nobody's pick until one
+/// is written: the first installation found is the one run (see `libreoffice_render`).
+pub const DEFAULT_LIBREOFFICE_PATH: &str = "";
 /// The `docbuilder.exe` an Office document is converted by, which is nobody's pick until one
 /// is written: the first installation found is the one run (see `onlyoffice_render::program`).
 pub const DEFAULT_ONLYOFFICE_PATH: &str = "";

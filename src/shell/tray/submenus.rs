@@ -17,14 +17,14 @@ use super::ids::{
     AFK_TIMER_CHOICES_SECS, AUDIO_SCALE_CHOICES, AUDIO_SEEK_CHOICES, AVOID_CHOICES,
     BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
     ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
-    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_LIBRE, ID_TRAY_ENGINE_OFFICE_MS,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE, ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE,
-    ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
-    ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
-    ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
-    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_CLI_ENGINES,
-    OFFICE_CLI_PATH_ITEMS, OFFICE_FALLBACK_CHOICES, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
-    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_INSTALL_BASE, ID_TRAY_MPV_BASE,
+    ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
+    ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL,
+    ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
+    ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_VIDEO_ENGINE_BASE,
+    ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS,
+    PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES,
+    ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -1255,18 +1255,15 @@ pub(super) fn video_engine_label(engine: VideoEngine) -> String {
 /// The `Engine → Office Engine` submenu: which engine an Office document's page is asked of,
 /// with the setting's own choice marked.
 ///
-/// Every engine is listed, whether this machine has it or not. The two applications are flat
-/// rows of one radio group, greyed where they cannot be started rather than left out: what they
-/// name cannot be run, so the app would fall back to another engine for as long as that is so —
-/// but the choice is the user's, it is remembered where it is made, and the day the engine is
-/// installed it is the one that draws (see `office_formats::page_engine`).
-///
-/// The two command-line converters are popups instead, because each has a choice of its own
-/// under it: which program it runs, the one found on this machine or one the user points at.
-/// A Windows radio bullet cannot cross from a submenu to its parent row, so a converter carries
-/// no bullet of its own: when one is the engine, the bullet here is on neither application row
-/// and the single bullet sits on its active path row below, and the other converter's submenu
-/// has none at all (see `append_cli_office_menu`).
+/// Every engine is listed, whether this machine has it or not. Microsoft Office is a flat
+/// row: it is reached through its own registration, so there is no program to point at.
+/// LibreOffice and the two command-line converters are popups instead, because each has a
+/// choice of its own under it: which program it runs, the one found on this machine or one
+/// the user points at. A Windows radio bullet cannot cross from a submenu to its parent
+/// row, so a popup engine carries no bullet of its own: when one is the engine, the bullet
+/// is on neither flat row and the single bullet sits on its active path row below, and an
+/// engine that is not in force has no bullet on either of its path rows at all (see
+/// `append_office_path_menu`).
 pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.office_engine;
 
@@ -1286,50 +1283,30 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         &microsoft_office,
     );
 
-    // The render engine's row is the one that can be greyed: a document is drawn without
-    // either application on a machine that has no Office at all — the other engine is the
-    // fallback for every family whose application is missing — while a machine with no
-    // LibreOffice has nothing to ask, whatever the setting says.
-    let libre_flags = if libreoffice_render::available() {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
-    };
-    append_labeled_item(
-        office_menu,
-        libre_flags,
-        ID_TRAY_ENGINE_OFFICE_LIBRE,
-        OfficeEngine::LibreOffice.label(),
-    );
-
-    for engine in OFFICE_CLI_ENGINES {
-        append_cli_office_menu(office_menu, snap, engine);
+    for engine in OFFICE_PATH_ENGINES {
+        append_office_path_menu(office_menu, snap, engine);
     }
 
-    match selected {
-        OfficeEngine::MicrosoftOffice | OfficeEngine::LibreOffice => {
-            let _ = unsafe {
-                CheckMenuRadioItem(
-                    office_menu,
-                    ID_TRAY_ENGINE_OFFICE_MS as u32,
-                    ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
-                    match selected {
-                        OfficeEngine::LibreOffice => ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
-                        _ => ID_TRAY_ENGINE_OFFICE_MS as u32,
-                    },
-                    MF_BYCOMMAND.0,
-                )
-            };
-        }
-        // A converter is the engine: no bullet at this level, because the one bullet sits on
-        // its active path row (see `append_cli_office_menu`).
-        _ => {
-            for id in [ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_ENGINE_OFFICE_LIBRE] {
-                let _ = unsafe {
-                    CheckMenuItem(office_menu, id as u32, (MF_BYCOMMAND | MF_UNCHECKED).0)
-                };
-            }
-        }
+    if selected == OfficeEngine::MicrosoftOffice {
+        let _ = unsafe {
+            CheckMenuRadioItem(
+                office_menu,
+                ID_TRAY_ENGINE_OFFICE_MS as u32,
+                ID_TRAY_ENGINE_OFFICE_MS as u32,
+                ID_TRAY_ENGINE_OFFICE_MS as u32,
+                MF_BYCOMMAND.0,
+            )
+        };
+    } else {
+        // A popup engine is the engine: no bullet at this level, because the one bullet
+        // sits on its active path row (see `append_office_path_menu`).
+        let _ = unsafe {
+            CheckMenuItem(
+                office_menu,
+                ID_TRAY_ENGINE_OFFICE_MS as u32,
+                (MF_BYCOMMAND | MF_UNCHECKED).0,
+            )
+        };
     }
 
     // What is asked when the engine above cannot read the document at all: a choice of its
@@ -1378,32 +1355,34 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
     let _ = menu_guard.append_to(parent, MF_STRING, w!("Fallback"));
 }
 
-/// One command-line converter's row: the engine itself, and under it where its program comes
-/// from.
+/// One Office engine with a program of its own: the engine itself, and under it where that
+/// program comes from — LibreOffice's `soffice.exe` and the two converters alike.
 ///
 /// The parent row is plain — no bullet, no glyph in its label — because a bullet cannot cross
-/// from these rows to it. The bullet is here instead, and only where this converter is the
-/// engine in force: on the row naming the program it runs, the detected one or the pointed-at
-/// one. A converter that is not the engine has no bullet on either row, whatever path it would
-/// use were it picked. Each row is written as the path it is, shortened from the front the way
-/// the `MPV` row's installs are, and the picker is always enabled: a machine that has never had
-/// the engine can still be pointed at one, and choosing the detected row is the way back from a
-/// choice that has gone. Picking either row also makes this converter the engine.
-fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
+/// from these rows to it. The bullet is here instead, and only where this engine is the one
+/// in force: on the row naming the program it runs, the detected one or the pointed-at one.
+/// An engine that is not in force has no bullet on either row, whatever path it would use
+/// were it picked. Each row is written as the path it is, shortened from the front the way
+/// the `MPV` row's installs are, and the picker is always enabled: a machine that has never
+/// had the engine in the folders detection searches can still be pointed at one, and choosing
+/// the detected row is the way back from a choice that has gone. Picking either row also
+/// makes this engine the one Office documents are asked of.
+fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
     let menu = menu_guard.handle();
 
-    let Some(position) = OFFICE_CLI_ENGINES
+    let Some(position) = OFFICE_PATH_ENGINES
         .iter()
         .position(|listed| *listed == engine)
     else {
         return;
     };
-    let base = ID_TRAY_OFFICE_PATH_BASE + (position * OFFICE_CLI_PATH_ITEMS) as u16;
+    let base = ID_TRAY_OFFICE_PATH_BASE + (position * OFFICE_PATH_ITEMS) as u16;
 
     let manual_path = match engine {
+        OfficeEngine::LibreOffice => snap.libreoffice_path.trim(),
         OfficeEngine::OnlyOffice => snap.onlyoffice_path.trim(),
         OfficeEngine::WordCraft => snap.wordcraft_path.trim(),
         _ => "",
@@ -1413,7 +1392,11 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     // is not the one run, and what is installed answers instead (see `program_in`).
     let manual = !manual_path.is_empty() && Path::new(manual_path).is_file();
 
-    let detected_label = cli_office_render::detected_program(engine)
+    let detected = match engine {
+        OfficeEngine::LibreOffice => libreoffice_render::detected_program(),
+        _ => cli_office_render::detected_program(engine),
+    };
+    let detected_label = detected
         .as_deref()
         .map(|path| path_row_label(path, OFFICE_LABEL_BUDGET))
         .unwrap_or_else(|| "Not detected".to_string());
@@ -1426,9 +1409,9 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     append_labeled_item(menu, MF_STRING, base, &detected_label);
     append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
 
-    // The only bullet in either converter's submenu, and only when this converter is the
-    // engine: the bullet on the active path row is what says the engine is on, there being
-    // no bullet its parent row can carry. The other converter's submenu stays bulletless.
+    // The only bullet in this engine's submenu, and only when it is the engine in force:
+    // the bullet on the active path row is what says the engine is on, there being no
+    // bullet its parent row can carry. Another engine's submenu stays bulletless.
     if snap.office_engine == engine {
         let chosen = if manual { base + 1 } else { base };
         let _ = unsafe {
@@ -1455,8 +1438,8 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
 
-/// The most characters a converter row's path may take: enough for the executable's own name
-/// and the folder that says which converter it is, and no more.
+/// The most characters a path row's path may take: enough for the executable's own name
+/// and the folder that says which engine it is, and no more.
 pub(super) const OFFICE_LABEL_BUDGET: usize = 52;
 
 /// The `Away Timer` submenu: how long Explorer may be out of reach before an

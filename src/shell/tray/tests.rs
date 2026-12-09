@@ -1505,7 +1505,6 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_TRIGGER_ENABLED,
             ID_TRAY_TRIGGER_AFFECT_PIN,
             ID_TRAY_ENGINE_OFFICE_MS,
-            ID_TRAY_ENGINE_OFFICE_LIBRE,
             ID_TRAY_VIDEO_ENGINE_FALLBACK,
             ID_TRAY_POSITION_FOLLOW,
             ID_TRAY_POSITION_BEST,
@@ -2137,8 +2136,8 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "CODEC_COMMANDS" => Some(CODEC_COMMANDS),
             "INSTALL_COMMANDS" => Some(INSTALL_COMMANDS),
             "MPV_COMMANDS" => Some(MPV_COMMANDS),
-            "(OFFICE_CLI_ENGINES.len() * OFFICE_CLI_PATH_ITEMS) as u16" => {
-                Some((ids::OFFICE_CLI_ENGINES.len() * ids::OFFICE_CLI_PATH_ITEMS) as u16)
+            "(OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS) as u16" => {
+                Some((ids::OFFICE_PATH_ENGINES.len() * ids::OFFICE_PATH_ITEMS) as u16)
             }
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
@@ -2548,9 +2547,9 @@ fn toggle_custom_preview_enabled_flips_config_and_sends_refresh() {
     assert!(msgs.iter().any(|m| matches!(m, PreviewMessage::Refresh)));
 }
 
-/// The two rows under a converter's name are one setting: the default detection path is the
-/// empty string, and a picked program is written as it was pointed at. Choosing either row also
-/// makes that engine the one Office documents are asked of.
+/// The two rows under a path-carrying engine's name are one setting: the default detection
+/// path is the empty string, and a picked program is written as it was pointed at.
+/// Choosing either row also makes that engine the one Office documents are asked of.
 #[test]
 fn a_pointed_at_office_program_is_written_and_cleared() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -2568,11 +2567,34 @@ fn a_pointed_at_office_program_is_written_and_cleared() {
 
     commands::set_office_engine_path(OfficeEngine::WordCraft, None);
 
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert!(
+            config.wordcraft_path.is_empty(),
+            "the default row clears the pointed-at path"
+        );
+    }
+
+    let libre_picked = PathBuf::from(r"C:\Tools\LibreOffice\program\soffice.exe");
+    commands::set_office_engine_path(OfficeEngine::LibreOffice, Some(&libre_picked));
+
+    {
+        let config = crate::CONFIG
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        assert_eq!(config.office_engine, OfficeEngine::LibreOffice);
+        assert_eq!(config.libreoffice_path, libre_picked.to_string_lossy());
+    }
+
+    commands::set_office_engine_path(OfficeEngine::LibreOffice, None);
+
     let config = crate::CONFIG
         .lock()
         .unwrap_or_else(|held| held.into_inner());
     assert!(
-        config.wordcraft_path.is_empty(),
+        config.libreoffice_path.is_empty(),
         "the default row clears the pointed-at path"
     );
 }
@@ -2581,7 +2603,7 @@ fn a_pointed_at_office_program_is_written_and_cleared() {
 /// the order the user reads, and the ids the click is resolved against.
 #[test]
 fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
-    use crate::shell::tray::ids::{OFFICE_CLI_PATH_ITEMS, OFFICE_FALLBACK_CHOICES};
+    use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ITEMS};
     use submenus::append_office_engine_menu;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetSubMenu,
@@ -2597,15 +2619,15 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
         "Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, a separator and Fallback"
     );
 
-    for row in 2..=3 {
-        let converter = unsafe { GetSubMenu(menu, row) };
+    for row in 1..=3 {
+        let submenu = unsafe { GetSubMenu(menu, row) };
         assert!(
-            !converter.is_invalid(),
-            "a converter row opens its path submenu"
+            !submenu.is_invalid(),
+            "a path-carrying engine row opens its path submenu"
         );
         assert_eq!(
-            unsafe { GetMenuItemCount(converter) },
-            OFFICE_CLI_PATH_ITEMS as i32,
+            unsafe { GetMenuItemCount(submenu) },
+            OFFICE_PATH_ITEMS as i32,
             "the detected program and the picker"
         );
     }
@@ -2637,10 +2659,10 @@ fn a_converter_row_names_the_program_it_runs() {
     );
 }
 
-/// One bullet for the engine in force, and none anywhere else: a converter's parent row is
-/// plain, the bullet sits on its active path row, and the other converter's submenu has no
-/// bullet at all. A bullet cannot cross from a submenu to its parent, so this is the only
-/// shape the mark can take — and the fallback keeps its own, in its own submenu.
+/// One bullet for the engine in force, and none anywhere else: a popup engine's parent row is
+/// plain, the bullet sits on its active path row, and another engine's submenu has no bullet
+/// at all. A bullet cannot cross from a submenu to its parent, so this is the only shape the
+/// mark can take — and the fallback keeps its own, in its own submenu.
 #[test]
 fn only_the_engine_in_force_carries_a_bullet() {
     use submenus::append_office_engine_menu;
@@ -2665,10 +2687,22 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let cases = [
         (
             crate::config::config::AppConfig {
+                office_engine: OfficeEngine::LibreOffice,
+                libreoffice_path: picked.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [false, true],
+            [false, false],
+            [false, false],
+        ),
+        (
+            crate::config::config::AppConfig {
                 office_engine: OfficeEngine::OnlyOffice,
                 ..Default::default()
             },
             [false, false, false, false],
+            [false, false],
             [true, false],
             [false, false],
         ),
@@ -2680,6 +2714,7 @@ fn only_the_engine_in_force_carries_a_bullet() {
             },
             [false, false, false, false],
             [false, false],
+            [false, false],
             [false, true],
         ),
         (
@@ -2687,10 +2722,11 @@ fn only_the_engine_in_force_carries_a_bullet() {
             [true, false, false, false],
             [false, false],
             [false, false],
+            [false, false],
         ),
     ];
 
-    for (config, top, onlyoffice, wordcraft) in cases {
+    for (config, top, libreoffice, onlyoffice, wordcraft) in cases {
         let parent = unsafe { CreatePopupMenu().unwrap() };
         append_office_engine_menu(parent, &config);
         let menu = unsafe { GetSubMenu(parent, 0) };
@@ -2703,9 +2739,20 @@ fn only_the_engine_in_force_carries_a_bullet() {
                 config.office_engine
             );
         }
+        assert_eq!(text(menu, 1), "LibreOffice", "the parent row is plain");
         assert_eq!(text(menu, 2), "ONLYOFFICE", "the parent row is plain");
         assert_eq!(text(menu, 3), "WordCraft", "the parent row is plain");
         assert!(!checked(menu, 5), "the Fallback parent row is plain");
+
+        let libreoffice_menu = unsafe { GetSubMenu(menu, 1) };
+        for (position, expected) in libreoffice.iter().enumerate() {
+            assert_eq!(
+                checked(libreoffice_menu, position as u32),
+                *expected,
+                "LibreOffice path row {position} under {:?}",
+                config.office_engine
+            );
+        }
 
         let onlyoffice_menu = unsafe { GetSubMenu(menu, 2) };
         for (position, expected) in onlyoffice.iter().enumerate() {

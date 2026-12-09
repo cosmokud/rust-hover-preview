@@ -194,6 +194,41 @@ fn a_setting_of_no_seconds_keeps_no_engine() {
     );
 }
 
+/// A program the user pointed at is the one run, whatever is installed — an installation
+/// outside the folders detection searches included; a path that has gone is not run, and
+/// what is installed answers instead.
+#[test]
+fn a_pointed_at_program_wins_over_what_is_installed() {
+    let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-tests");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+
+    let picked = folder.join("soffice.exe");
+    std::fs::write(&picked, b"a program this test never runs").expect("a written program");
+
+    let config = AppConfig {
+        libreoffice_path: picked.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        program_in(&config),
+        Some(picked.clone()),
+        "the pointed-at program is the one run"
+    );
+
+    let gone = folder.join("gone.exe");
+    let config = AppConfig {
+        libreoffice_path: gone.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        program_in(&config),
+        detected_program(),
+        "a path that has gone is not run, and what is installed answers instead"
+    );
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 /// What the idle setting buys, measured: the same document converted with nothing kept,
 /// and then again with the engine the first one started. Ignored because it starts the
 /// installed LibreOffice, and run when that setting is being looked at:

@@ -139,7 +139,8 @@ const READY_WAIT: Duration = Duration::from_secs(3);
 const READY_POLL: Duration = Duration::from_millis(50);
 
 /// Where LibreOffice keeps its program, for the two places it installs and for a portable
-/// copy a user may have put beside `config.ini`.
+/// copy a user may have put beside `config.ini`: the detected program, before anything is
+/// pointed at (see [`program_in`]).
 fn soffice() -> Option<PathBuf> {
     static FOUND: Lazy<Option<PathBuf>> = Lazy::new(|| {
         for candidate in [
@@ -185,9 +186,39 @@ fn workspace() -> Option<PathBuf> {
     )
 }
 
+/// The program this engine runs under `config`: the pointed-at path where it is still
+/// there, the detected installation otherwise, and nothing at all where neither is.
+///
+/// The pointed-at path is what an installation outside the folders above is asked through:
+/// a `soffice.exe` in a folder of its own, from an install that put it somewhere else, or
+/// from a portable copy that is not beside `config.ini`.
+pub fn program_in(config: &AppConfig) -> Option<PathBuf> {
+    let pointed = config.libreoffice_path.trim();
+    if !pointed.is_empty() {
+        let path = PathBuf::from(pointed);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    detected_program()
+}
+
+/// The program the machine's own folders answer with, whatever the user has pointed at:
+/// what the tray's detection row shows, and what is run when no pointed-at path is there.
+pub fn detected_program() -> Option<PathBuf> {
+    soffice()
+}
+
+/// The program this engine runs here and now, read from the configuration. It is the same
+/// answer as [`program_in`], for a caller with no configuration in hand.
+pub fn program() -> Option<PathBuf> {
+    CONFIG.lock().ok().and_then(|config| program_in(&config))
+}
+
 /// Whether an engine is installed to render these documents with.
 pub fn available() -> bool {
-    soffice().is_some()
+    program().is_some()
 }
 
 /// The page already drawn for this version of the document, if there is one: a PDF the PDF path
@@ -447,7 +478,7 @@ pub fn warm() {
 /// is on a thread a hover is waiting on. An engine that is already kept, a setting that keeps
 /// none, and a machine with no engine installed are one answer: nothing is started.
 fn warm_kept_engine() {
-    let Some(program) = soffice() else {
+    let Some(program) = program() else {
         return;
     };
 
@@ -629,7 +660,7 @@ fn let_go_if_expired() {
 /// The answer is the file the page is kept as; a document the engine would not draw is answered
 /// with nothing, and that is written down so the launch is not paid for twice.
 fn rendered(path: &Path) -> Option<PathBuf> {
-    let program = soffice()?;
+    let program = program()?;
     if let Some(page) = kept_page(path) {
         return Some(page);
     }

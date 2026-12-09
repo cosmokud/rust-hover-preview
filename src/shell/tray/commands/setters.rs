@@ -349,15 +349,18 @@ pub(in super::super) fn set_office_engine(engine: OfficeEngine) {
     }
 }
 
-/// Which program a command-line Office engine runs, from the rows under its `Engine → Office
-/// Engine` name: `None` is the default detection path and a path is the program the user
-/// pointed at.
+/// Which program an Office engine with a program of its own runs — LibreOffice and the two
+/// converters — from the rows under its `Engine → Office Engine` name: `None` is the default
+/// detection path and a path is the program the user pointed at.
 ///
 /// Choosing either row also makes that engine the one Office documents are asked of: the rows
 /// are under the engine's name, so a click there is a click on the engine. Nothing on screen is
 /// rebuilt, for the reason `set_office_engine` gives.
 pub(in super::super) fn set_office_engine_path(engine: OfficeEngine, path: Option<&Path>) {
-    if !engine.is_cli() {
+    if !matches!(
+        engine,
+        OfficeEngine::LibreOffice | OfficeEngine::OnlyOffice | OfficeEngine::WordCraft
+    ) {
         return;
     }
 
@@ -367,6 +370,9 @@ pub(in super::super) fn set_office_engine_path(engine: OfficeEngine, path: Optio
         |config| {
             config.office_engine = engine;
             match engine {
+                OfficeEngine::LibreOffice => {
+                    config.libreoffice_path = chosen.unwrap_or_default();
+                }
                 OfficeEngine::OnlyOffice => {
                     config.onlyoffice_path = chosen.unwrap_or_default();
                 }
@@ -380,7 +386,7 @@ pub(in super::super) fn set_office_engine_path(engine: OfficeEngine, path: Optio
     );
 }
 
-/// Ask the user for the program a command-line Office engine runs, and use it.
+/// Ask the user for the program an Office engine runs, and use it.
 pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
     let Some(path) = pick_program(engine) else {
         return;
@@ -393,7 +399,11 @@ pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
 fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
     let mut buffer = vec![0u16; 32 * 1024];
 
-    if let Some(current) = cli_office_render::program(engine) {
+    let current = match engine {
+        OfficeEngine::LibreOffice => crate::engines::libreoffice_render::program(),
+        _ => cli_office_render::program(engine),
+    };
+    if let Some(current) = current {
         for (slot, unit) in buffer
             .iter_mut()
             .zip(current.to_string_lossy().encode_utf16())

@@ -5,8 +5,8 @@
 //! (verified by `tray::tests`).
 
 use crate::config::config::{
-    AudioSeek, AvoidMode, EngineIdle, OfficeFallback, PinEndOfFile, PreviewScale, TextTheme,
-    TransparentBackground, VideoEngine, VOLUME_CHOICES,
+    AudioSeek, AvoidMode, EngineIdle, OfficeEngine, OfficeFallback, PinEndOfFile, PreviewScale,
+    TextTheme, TransparentBackground, VideoEngine, VOLUME_CHOICES,
 };
 use once_cell::sync::Lazy;
 use std::sync::Mutex;
@@ -29,10 +29,15 @@ pub(super) const CODEC_COMMANDS: u16 = 64;
 pub(super) const MPV_COMMANDS: u16 = 8;
 pub(super) const INSTALL_COMMANDS: u16 = 7;
 
-/// The command-line Office engines, in the order the Office Engine submenu lists them, and how
-/// many rows each one's path submenu has: the detected program and the picker.
-pub(super) use crate::engines::cli_office_render::ENGINES as OFFICE_CLI_ENGINES;
-pub(super) const OFFICE_CLI_PATH_ITEMS: usize = 2;
+/// The Office engines with a program of their own to point at, in the order the Office
+/// Engine submenu lists them — LibreOffice first, then the two command-line converters —
+/// and how many rows each one's path submenu has: the detected program and the picker.
+pub(super) const OFFICE_PATH_ENGINES: [OfficeEngine; 3] = [
+    OfficeEngine::LibreOffice,
+    OfficeEngine::OnlyOffice,
+    OfficeEngine::WordCraft,
+];
+pub(super) const OFFICE_PATH_ITEMS: usize = 2;
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
 
 pub(super) const VIDEO_ENGINE_CHOICES: [VideoEngine; 5] = [
@@ -172,7 +177,7 @@ pub(super) const AFK_TIMER_CHOICES_SECS: [u64; 7] = [3600, 1800, 600, 300, 60, 3
 
 /// Sequential, collision-free allocator for every tray command ID and submenu range.
 /// Radio-group pairs used with `CheckMenuRadioItem` (e.g. `TRIGGER_DISABLE`/`TRIGGER_ENABLE`,
-/// `POSITION_FOLLOW`/`POSITION_BEST`, `ENGINE_OFFICE_MS`/`ENGINE_OFFICE_LIBRE`) must stay adjacent.
+/// `POSITION_FOLLOW`/`POSITION_BEST`) must stay adjacent.
 macro_rules! define_tray_ids {
     (
         base = $start:expr;
@@ -323,9 +328,9 @@ define_tray_ids! {
     ID_TRAY_FONT_80 : 1,
     ID_TRAY_FONT_70 : 1,
 
-    // Engine choices (Office radio pair kept adjacent for CheckMenuRadioItem)
+    // Engine choices (Microsoft Office is a flat radio row; the engines with a program of
+    // their own carry their bullet on a path row inside their submenu instead)
     ID_TRAY_ENGINE_OFFICE_MS : 1,
-    ID_TRAY_ENGINE_OFFICE_LIBRE : 1,
     ID_TRAY_VIDEO_ENGINE_FALLBACK : 1,
 
     // Submenu ranges
@@ -373,7 +378,7 @@ define_tray_ids! {
     ID_TRAY_F3D_IDLE_BASE : ENGINE_IDLE_CHOICES.len(),
     ID_TRAY_CODEC_BASE : CODEC_COMMANDS,
     ID_TRAY_MPV_BASE : MPV_COMMANDS,
-    ID_TRAY_OFFICE_PATH_BASE : OFFICE_CLI_ENGINES.len() * OFFICE_CLI_PATH_ITEMS,
+    ID_TRAY_OFFICE_PATH_BASE : OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS,
     ID_TRAY_OFFICE_FALLBACK_BASE : OFFICE_FALLBACK_CHOICES.len(),
     ID_TRAY_INSTALL_BASE : INSTALL_COMMANDS,
     ID_TRAY_THEME_CUSTOM_BASE : MAX_TRAY_CUSTOM_THEMES,

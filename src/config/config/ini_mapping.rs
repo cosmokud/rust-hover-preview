@@ -571,6 +571,11 @@ impl AppConfig {
         ini.set(CONFIG_SECTION, "f3d_path", Some(self.f3d_path.clone()));
         ini.set(
             CONFIG_SECTION,
+            "libreoffice_path",
+            Some(self.libreoffice_path.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "onlyoffice_path",
             Some(self.onlyoffice_path.clone()),
         );
@@ -1399,6 +1404,9 @@ impl AppConfig {
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "f3d_path") {
             self.f3d_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "libreoffice_path") {
+            self.libreoffice_path = sanitize_program_path(&value);
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "onlyoffice_path") {
             self.onlyoffice_path = sanitize_program_path(&value);

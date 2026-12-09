@@ -33,10 +33,6 @@ const CONVERSION_GIVE_UP: Duration = Duration::from_secs(60);
 /// How often the wait above looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
-/// The CLI Office engines, in the order the tray lists them. The tray's ids are positions in
-/// this table, so an engine added here is one row longer there.
-pub const ENGINES: [OfficeEngine; 2] = [OfficeEngine::OnlyOffice, OfficeEngine::WordCraft];
-
 /// The thread conversions run on, and the one document waiting behind whatever is being drawn
 /// now. One for both engines: a hover is one document, and a conversion is a launch either way.
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
@@ -404,16 +400,21 @@ mod tests {
         assert!(script.contains(r#"builderJS.SaveFile("pdf", "C:\\stage\\page.pdf");"#));
     }
 
-    /// Every engine the tray lists is one this module draws for, with a program of its own.
+    /// Every engine this module draws for is a CLI engine with a program of its own.
     #[test]
     fn every_listed_engine_is_a_cli_engine_with_its_own_program() {
-        for engine in ENGINES {
+        let engines = [OfficeEngine::OnlyOffice, OfficeEngine::WordCraft];
+        for engine in engines {
             assert!(engine.is_cli());
             assert!(!exe_name(engine).is_empty());
             assert!(!engine_folder(engine).is_empty());
         }
 
-        assert_ne!(exe_name(ENGINES[0]), exe_name(ENGINES[1]));
+        assert_ne!(
+            exe_name(engines[0]),
+            exe_name(engines[1]),
+            "each engine runs a program of its own"
+        );
     }
 
     /// A program the user pointed at is the one run, whatever is installed; a path that has
