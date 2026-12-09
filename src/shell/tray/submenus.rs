@@ -1320,9 +1320,18 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         OfficeEngine::MicrosoftOffice.label(),
         DEFAULT_OFFICE_ENGINE == OfficeEngine::MicrosoftOffice,
     );
+    // Greyed where none of the three applications is registered: a flat row with no program
+    // to point at has nowhere else to go, and there is nothing there to choose. The popup
+    // engines below are greyed row by row instead (see `append_office_path_menu`), so the
+    // picker that could still give one a program stays reachable.
     append_labeled_item(
         office_menu,
-        MF_STRING,
+        MF_STRING
+            | if OfficeEngine::MicrosoftOffice.installed_in(snap) {
+                MF_ENABLED
+            } else {
+                MF_GRAYED
+            },
         ID_TRAY_ENGINE_OFFICE_MS,
         &microsoft_office,
     );
@@ -1373,9 +1382,15 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
     let menu = menu_guard.handle();
 
     for (index, fallback) in OFFICE_FALLBACK_CHOICES.iter().enumerate() {
+        // A named fallback naming an engine that is not here is greyed, there being nothing
+        // there to fall back to; `Best` is the walk of what is here and is never greyed
+        // (see `append_video_engine_menu`, which greys its rows the same way).
+        let unavailable = fallback
+            .engine()
+            .is_some_and(|engine| !engine.installed_in(snap));
         append_labeled_item(
             menu,
-            MF_STRING,
+            MF_STRING | if unavailable { MF_GRAYED } else { MF_ENABLED },
             ID_TRAY_OFFICE_FALLBACK_BASE + index as u16,
             fallback.label(),
         );
@@ -1407,10 +1422,11 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
 /// in force: on the row naming the program it runs, the detected one or the pointed-at one.
 /// An engine that is not in force has no bullet on either row, whatever path it would use
 /// were it picked. Each row is written as the path it is, shortened from the front the way
-/// the `MPV` row's installs are, and the picker is always enabled: a machine that has never
-/// had the engine in the folders detection searches can still be pointed at one, and choosing
-/// the detected row is the way back from a choice that has gone. Picking either row also
-/// makes this engine the one Office documents are asked of.
+/// the `MPV` row's installs are. The detected row is greyed where nothing was detected —
+/// there is no detected program to choose — and the picker row is always enabled: a machine
+/// that has never had the engine in the folders detection searches can still be pointed at
+/// one, and picking a program that is there is what gives the engine a program to run.
+/// Picking either row also makes this engine the one Office documents are asked of.
 fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -1450,7 +1466,25 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
         path_row_label(Path::new(manual_path), OFFICE_LABEL_BUDGET)
     };
 
-    append_labeled_item(menu, MF_STRING, base, &detected_label);
+    // The manual row says nothing yet: `(…)` until a program is pointed at, and the pointed-at
+    // path after, shortened from the front like the detected row's. It is never greyed —
+    // choosing a program that is there is what gives an engine this machine has not detected
+    // a program to run, the portable copy being the case detection cannot see — and the dialog
+    // behind it can only hand back a program that exists, so picking it can never make the
+    // engine a choice naming nothing. The detected row is greyed where nothing was detected:
+    // picking it would make this engine the one in force with no program to run, which is the
+    // choice a reload puts right (see `office_formats::reset_unavailable_choices`).
+    append_labeled_item(
+        menu,
+        MF_STRING
+            | if detected.is_none() {
+                MF_GRAYED
+            } else {
+                MF_ENABLED
+            },
+        base,
+        &detected_label,
+    );
     append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
 
     // The only bullet in this engine's submenu, and only when it is the engine in force:

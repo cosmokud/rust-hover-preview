@@ -2644,6 +2644,83 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
     }
 }
 
+/// An engine this machine has not got cannot be picked: its row is greyed, as the video
+/// engine rows are (see `the_video_engine_rows_are_greyed_where_the_player_is_not_here`).
+///
+/// The expectations are this machine's own answers — what is installed here is not
+/// something a test can decide — and the rule asserted is the wiring: the Microsoft Office
+/// row and a named fallback row grey exactly where their engine is not installed, a detected
+/// row greys exactly where nothing was detected, and the picker row is never greyed, because
+/// pointing at a program that is there is what gives an undetected engine a program to run.
+#[test]
+fn an_office_engine_row_is_greyed_where_the_engine_is_not_here() {
+    use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES};
+    use submenus::append_office_engine_menu;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetSubMenu, HMENU,
+        MFS_GRAYED, MF_BYPOSITION,
+    };
+
+    fn greyed(menu: HMENU, position: u32) -> bool {
+        (unsafe { GetMenuState(menu, position, MF_BYPOSITION) } & MFS_GRAYED.0) != 0
+    }
+
+    let config = crate::config::config::AppConfig::default();
+    let parent = unsafe { CreatePopupMenu().unwrap() };
+    append_office_engine_menu(parent, &config);
+    let menu = unsafe { GetSubMenu(parent, 0) };
+
+    assert_eq!(
+        greyed(menu, 0),
+        !crate::config::config::OfficeEngine::MicrosoftOffice.installed_in(&config),
+        "the Microsoft Office row is greyed exactly where no Office application is registered"
+    );
+
+    for (index, engine) in OFFICE_PATH_ENGINES.iter().enumerate() {
+        let submenu = unsafe { GetSubMenu(menu, 1 + index as i32) };
+        assert_eq!(
+            unsafe { GetMenuItemCount(submenu) },
+            2,
+            "the detected program and the picker"
+        );
+
+        let detected = match engine {
+            crate::config::config::OfficeEngine::LibreOffice => {
+                crate::engines::libreoffice_render::detected_program()
+            }
+            other => crate::engines::cli_office_render::detected_program(*other),
+        };
+        assert_eq!(
+            greyed(submenu, 0),
+            detected.is_none(),
+            "{}: the detected row is greyed exactly where nothing was detected",
+            engine.label()
+        );
+        assert!(
+            !greyed(submenu, 1),
+            "{}: the picker row is never greyed, so a program can always be pointed at",
+            engine.label()
+        );
+    }
+
+    let fallback = unsafe { GetSubMenu(menu, 5) };
+    for (index, choice) in OFFICE_FALLBACK_CHOICES.iter().enumerate() {
+        let expected = choice
+            .engine()
+            .is_some_and(|engine| !engine.installed_in(&config));
+        assert_eq!(
+            greyed(fallback, index as u32),
+            expected,
+            "{}: a named fallback is greyed exactly where its engine is not installed",
+            choice.label()
+        );
+    }
+
+    unsafe {
+        let _ = DestroyMenu(parent);
+    }
+}
+
 /// A converter's path rows are written as the paths themselves, shortened from the front the
 /// way the MPV row's installs are: the executable's name and the folder that says which
 /// converter it is stay readable.
