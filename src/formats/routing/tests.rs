@@ -842,6 +842,52 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
     );
 }
 
+/// Narrowing a chain while the configuration's lock is already held answers rather than
+/// deadlocking on that lock.
+///
+/// `readers_for` takes the configuration in hand because its callers hold it (`request_engine_render`
+/// asks under the lock), and an availability asked through `available` reads that lock again on
+/// the same thread: the render engine's reader and the model renderer's both did, so a document
+/// or a model hover stopped the preview thread — and every other thread waiting on the lock —
+/// for good. The ask runs on a thread of its own under a timeout so a deadlock is a failed test
+/// rather than a stopped test binary (see `office_formats`'s held-lock test, which is the same
+/// defect on the engine chain).
+#[test]
+fn narrowing_a_chain_under_the_held_lock_answers_rather_than_deadlocks() {
+    let config = AppConfig::default();
+    let asked: Vec<(PreviewType, Vec<Reader>)> = [
+        (PreviewType::Document, "letter.docx"),
+        (PreviewType::Models, "scene.stl"),
+    ]
+    .iter()
+    .map(|(kind, name)| (*kind, readers_for(*kind, Path::new(name), &config)))
+    .collect();
+
+    let _held = crate::CONFIG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (answered, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = answered.send(
+            [
+                (PreviewType::Document, "letter.docx"),
+                (PreviewType::Models, "scene.stl"),
+            ]
+            .iter()
+            .map(|(kind, name)| (*kind, readers_for(*kind, Path::new(name), &config)))
+            .collect::<Vec<_>>(),
+        );
+    });
+
+    let answer = answer
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("narrowing a chain answers under the held lock, rather than deadlocking on it");
+    assert_eq!(
+        answer, asked,
+        "and it answers what the same question answers unlocked"
+    );
+}
+
 /// The two questions this module answers are the same question but in one place, and that
 /// place is the video list's two shared names: asked of a file that is not a transport
 /// stream, the content is read and the text lists win; asked of a name the content has

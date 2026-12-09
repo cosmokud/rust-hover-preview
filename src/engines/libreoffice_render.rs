@@ -218,7 +218,22 @@ pub fn program() -> Option<PathBuf> {
 
 /// Whether an engine is installed to render these documents with.
 pub fn available() -> bool {
-    program().is_some()
+    CONFIG
+        .lock()
+        .ok()
+        .is_some_and(|config| available_in(&config))
+}
+
+/// Whether an engine is installed to render these documents with, under `config`.
+///
+/// It exists because the question is asked from places that already hold the configuration —
+/// the engine chain `office_formats::page_engine` walks under it, and `routing::readers_for`,
+/// whose configuration is handed in for the same reason — and [`available`] takes that lock, so
+/// a caller holding it asking `available` deadlocks on a mutex nobody else can take either. The
+/// command-line Office engines answer the same way (`cli_office_render::available_in`), and so
+/// does f3d (`f3d_render::available_in`).
+pub fn available_in(config: &AppConfig) -> bool {
+    program_in(config).is_some()
 }
 
 /// The page already drawn for this version of the document, if there is one: a PDF the PDF path

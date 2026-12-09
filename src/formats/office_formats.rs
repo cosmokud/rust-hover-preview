@@ -156,7 +156,11 @@ impl OfficeEngine {
     fn available_for(self, config: &AppConfig, path: &Path) -> bool {
         match self {
             Self::MicrosoftOffice => app_installed(path),
-            Self::LibreOffice => crate::engines::libreoffice_render::available(),
+            // Asked of the configuration already in hand, never of the lock behind it: this
+            // walk runs under that lock (`page_engine`), and `available` would take it again
+            // on the same thread — a deadlock reached only once the walk gets past an engine
+            // that is not here, which is what uninstalling the chosen one did.
+            Self::LibreOffice => crate::engines::libreoffice_render::available_in(config),
             Self::OnlyOffice | Self::WordCraft => {
                 crate::engines::cli_office_render::available_in(config, self)
             }
@@ -420,6 +424,66 @@ mod tests {
             None,
             "while a name the Office list does not claim is nobody's to draw, whichever engine \
              the setting names"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Asking which engine draws a document while the configuration's lock is already held —
+    /// the way [`page_engine`] asks it — answers rather than deadlocking on that lock.
+    ///
+    /// The chain is walked under the lock, and an engine whose availability is asked by
+    /// reading the configuration again (`libreoffice_render::available`, against the
+    /// `available_in` the command-line engines answer with) takes a lock its caller already
+    /// holds: a non-reentrant mutex, so the thread stops there for good, holding the lock
+    /// every other question of the configuration waits on behind it. WordCraft installed
+    /// hid it — the chain stopped at the first engine asked — and uninstalling it (or
+    /// naming LibreOffice outright) is what put the walk on the engine behind it.
+    ///
+    /// The ask runs on a thread of its own under a timeout so a deadlock is a failed test
+    /// rather than a test binary stopped for good.
+    #[test]
+    fn asking_for_an_engine_under_the_held_lock_answers_rather_than_deadlocks() {
+        let folder = std::env::temp_dir()
+            .join("rust-hover-preview-office-tests")
+            .join("held-lock");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let document = folder.join("report.docx");
+        std::fs::write(&document, b"PK\x03\x04\x00\x00\x00\x00").expect("a written document");
+
+        // LibreOffice named outright: the first engine in the chain is the one whose
+        // availability used to be read back through the lock, on any machine.
+        let config = AppConfig::default();
+        let expected = OfficeEngine::for_document(
+            &config,
+            OfficeEngine::LibreOffice,
+            OfficeFallback::LibreOffice,
+            &document,
+        );
+
+        let _held = CONFIG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (asked, answer) = std::sync::mpsc::channel();
+        let config = config.clone();
+        let document = document.clone();
+        std::thread::spawn(move || {
+            let _ = asked.send(OfficeEngine::for_document(
+                &config,
+                OfficeEngine::LibreOffice,
+                OfficeFallback::LibreOffice,
+                &document,
+            ));
+        });
+
+        let answer = answer
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect(
+                "the engine question answers under the held lock, rather than deadlocking on it",
+            );
+        assert_eq!(
+            answer, expected,
+            "and it answers what the same question answers unlocked"
         );
 
         let _ = std::fs::remove_dir_all(&folder);

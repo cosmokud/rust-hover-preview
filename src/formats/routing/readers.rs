@@ -64,13 +64,13 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
 
             match chosen {
                 Some(OfficeEngine::LibreOffice) => {
-                    libreoffice_render::available() && !libreoffice_render::refused(path)
+                    libreoffice_render::available_in(config) && !libreoffice_render::refused(path)
                 }
                 Some(engine) if engine.is_cli() => {
                     cli_office_render::available_in(config, engine)
                         && !cli_office_render::refused(path, engine)
                 }
-                _ => libreoffice_render::available() && !libreoffice_render::refused(path),
+                _ => libreoffice_render::available_in(config) && !libreoffice_render::refused(path),
             }
         }
         Reader::ImageMagick => {
@@ -82,8 +82,10 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
         Reader::PeaZip => peazip_render::available_for(path) && !peazip_render::refused(path),
         Reader::Calibre => calibre_render::available() && !calibre_render::refused(path),
         // The renderer, which is the only reader of the model kind and is asked by name alone:
-        // what it was measured to open, it opens (see `f3d_render`).
-        Reader::F3d => f3d_render::available() && !f3d_render::refused(path),
+        // what it was measured to open, it opens (see `f3d_render`). Asked of the configuration
+        // in hand rather than of the lock behind it, for the reason the render engine above is:
+        // `readers_for` is called with that lock held, and `available` would take it again.
+        Reader::F3d => f3d_render::available_in(config) && !f3d_render::refused(path),
 
         // FFmpeg's player, where it is installed: the one reader preferred over the engine
         // Windows has, and the reason a video is a chain rather than a reader (see `codecs`).
