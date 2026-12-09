@@ -2639,12 +2639,114 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
 fn a_converter_row_names_the_program_it_runs() {
     assert_eq!(
         submenus::path_row_label(
-            PathBuf::from(
-                r"C:\Users\HDP\AppData\Local\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe"
-            )
-            .as_path(),
+            PathBuf::from(r"C:\downloads\Programs\ONLYOFFICE\DocumentBuilder\docbuilder.exe")
+                .as_path(),
             submenus::OFFICE_LABEL_BUDGET
         ),
         "…\\Programs\\ONLYOFFICE\\DocumentBuilder\\docbuilder.exe"
     );
+}
+
+/// One bullet for the engine in force, and none anywhere else: a converter's parent row is
+/// plain, the bullet sits on its active path row, and the other converter's submenu has no
+/// bullet at all. A bullet cannot cross from a submenu to its parent, so this is the only
+/// shape the mark can take — and the fallback keeps its own, in its own submenu.
+#[test]
+fn only_the_engine_in_force_carries_a_bullet() {
+    use submenus::append_office_engine_menu;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuState, GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED,
+        MF_BYPOSITION,
+    };
+
+    fn checked(menu: HMENU, position: u32) -> bool {
+        (unsafe { GetMenuState(menu, position, MF_BYPOSITION) } & MFS_CHECKED.0) != 0
+    }
+
+    fn text(menu: HMENU, position: u32) -> String {
+        let mut buffer = [0u16; 64];
+        let written = unsafe { GetMenuStringW(menu, position, Some(&mut buffer), MF_BYPOSITION) };
+        String::from_utf16_lossy(&buffer[..written as usize])
+    }
+
+    let picked = std::env::temp_dir().join("rust-hover-preview-wordcraft-picked.exe");
+    std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
+
+    let cases = [
+        (
+            crate::config::config::AppConfig {
+                office_engine: OfficeEngine::OnlyOffice,
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [true, false],
+            [false, false],
+        ),
+        (
+            crate::config::config::AppConfig {
+                office_engine: OfficeEngine::WordCraft,
+                wordcraft_path: picked.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            [false, false, false, false],
+            [false, false],
+            [false, true],
+        ),
+        (
+            crate::config::config::AppConfig::default(),
+            [true, false, false, false],
+            [false, false],
+            [false, false],
+        ),
+    ];
+
+    for (config, top, onlyoffice, wordcraft) in cases {
+        let parent = unsafe { CreatePopupMenu().unwrap() };
+        append_office_engine_menu(parent, &config);
+        let menu = unsafe { GetSubMenu(parent, 0) };
+
+        for (position, expected) in top.iter().enumerate() {
+            assert_eq!(
+                checked(menu, position as u32),
+                *expected,
+                "top row {position} under {:?}",
+                config.office_engine
+            );
+        }
+        assert_eq!(text(menu, 2), "ONLYOFFICE", "the parent row is plain");
+        assert_eq!(text(menu, 3), "WordCraft", "the parent row is plain");
+        assert!(!checked(menu, 5), "the Fallback parent row is plain");
+
+        let onlyoffice_menu = unsafe { GetSubMenu(menu, 2) };
+        for (position, expected) in onlyoffice.iter().enumerate() {
+            assert_eq!(
+                checked(onlyoffice_menu, position as u32),
+                *expected,
+                "ONLYOFFICE path row {position} under {:?}",
+                config.office_engine
+            );
+        }
+
+        let wordcraft_menu = unsafe { GetSubMenu(menu, 3) };
+        for (position, expected) in wordcraft.iter().enumerate() {
+            assert_eq!(
+                checked(wordcraft_menu, position as u32),
+                *expected,
+                "WordCraft path row {position} under {:?}",
+                config.office_engine
+            );
+        }
+
+        let fallback_menu = unsafe { GetSubMenu(menu, 5) };
+        assert!(
+            checked(fallback_menu, 0),
+            "the fallback in force keeps its own bullet, in its own submenu"
+        );
+
+        unsafe {
+            let _ = DestroyMenu(parent);
+        }
+    }
+
+    let _ = std::fs::remove_file(&picked);
 }

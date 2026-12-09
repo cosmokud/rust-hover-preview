@@ -45,9 +45,9 @@ use crate::formats::codecs::{self, Row};
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, HMENU, MENU_ITEM_FLAGS,
-    MFT_RADIOCHECK, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED,
+    AppendMenuW, CheckMenuItem, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, HMENU,
+    MENU_ITEM_FLAGS, MFT_RADIOCHECK, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
 };
 
 /// The mark a row of a menu where exactly one answer is in force carries instead of the tick:
@@ -1263,8 +1263,10 @@ pub(super) fn video_engine_label(engine: VideoEngine) -> String {
 ///
 /// The two command-line converters are popups instead, because each has a choice of its own
 /// under it: which program it runs, the one found on this machine or one the user points at.
-/// A popup cannot join the flat radio group above, so the group is cleared when one of them is
-/// the engine and the popup carries the mark itself.
+/// A Windows radio bullet cannot cross from a submenu to its parent row, so a converter carries
+/// no bullet of its own: when one is the engine, the bullet here is on neither application row
+/// and the single bullet sits on its active path row below, and the other converter's submenu
+/// has none at all (see `append_cli_office_menu`).
 pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.office_engine;
 
@@ -1304,20 +1306,31 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         append_cli_office_menu(office_menu, snap, engine);
     }
 
-    let _ = unsafe {
-        CheckMenuRadioItem(
-            office_menu,
-            ID_TRAY_ENGINE_OFFICE_MS as u32,
-            ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
-            match selected {
-                OfficeEngine::MicrosoftOffice => ID_TRAY_ENGINE_OFFICE_MS as u32,
-                OfficeEngine::LibreOffice => ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
-                // A converter's mark is its popup's own; the flat pair is cleared.
-                _ => 0,
-            },
-            MF_BYCOMMAND.0,
-        )
-    };
+    match selected {
+        OfficeEngine::MicrosoftOffice | OfficeEngine::LibreOffice => {
+            let _ = unsafe {
+                CheckMenuRadioItem(
+                    office_menu,
+                    ID_TRAY_ENGINE_OFFICE_MS as u32,
+                    ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
+                    match selected {
+                        OfficeEngine::LibreOffice => ID_TRAY_ENGINE_OFFICE_LIBRE as u32,
+                        _ => ID_TRAY_ENGINE_OFFICE_MS as u32,
+                    },
+                    MF_BYCOMMAND.0,
+                )
+            };
+        }
+        // A converter is the engine: no bullet at this level, because the one bullet sits on
+        // its active path row (see `append_cli_office_menu`).
+        _ => {
+            for id in [ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_ENGINE_OFFICE_LIBRE] {
+                let _ = unsafe {
+                    CheckMenuItem(office_menu, id as u32, (MF_BYCOMMAND | MF_UNCHECKED).0)
+                };
+            }
+        }
+    }
 
     // What is asked when the engine above cannot read the document at all: a choice of its
     // own, below the engines rather than among them.
@@ -1368,11 +1381,14 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
 /// One command-line converter's row: the engine itself, and under it where its program comes
 /// from.
 ///
-/// The two rows under it are one radio group: the program found on this machine, and the one
-/// the user pointed at. Each is written as the path it is, shortened from the front the way the
-/// `MPV` row's installs are, and the picker is always enabled: a machine that has never had the
-/// engine can still be pointed at one, and choosing the detected row is the way back from a
-/// choice that has gone.
+/// The parent row is plain — no bullet, no glyph in its label — because a bullet cannot cross
+/// from these rows to it. The bullet is here instead, and only where this converter is the
+/// engine in force: on the row naming the program it runs, the detected one or the pointed-at
+/// one. A converter that is not the engine has no bullet on either row, whatever path it would
+/// use were it picked. Each row is written as the path it is, shortened from the front the way
+/// the `MPV` row's installs are, and the picker is always enabled: a machine that has never had
+/// the engine can still be pointed at one, and choosing the detected row is the way back from a
+/// choice that has gone. Picking either row also makes this converter the engine.
 fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -1410,25 +1426,31 @@ fn append_cli_office_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine)
     append_labeled_item(menu, MF_STRING, base, &detected_label);
     append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
 
-    let chosen = if manual { base + 1 } else { base };
-    let _ = unsafe {
-        CheckMenuRadioItem(
-            menu,
-            base as u32,
-            (base + 1) as u32,
-            chosen as u32,
-            MF_BYCOMMAND.0,
-        )
-    };
-
-    let label: Vec<u16> = if snap.office_engine == engine {
-        format!("● {}", engine.label())
+    // The only bullet in either converter's submenu, and only when this converter is the
+    // engine: the bullet on the active path row is what says the engine is on, there being
+    // no bullet its parent row can carry. The other converter's submenu stays bulletless.
+    if snap.office_engine == engine {
+        let chosen = if manual { base + 1 } else { base };
+        let _ = unsafe {
+            CheckMenuRadioItem(
+                menu,
+                base as u32,
+                (base + 1) as u32,
+                chosen as u32,
+                MF_BYCOMMAND.0,
+            )
+        };
     } else {
-        engine.label().to_string()
+        for id in [base, base + 1] {
+            let _ = unsafe { CheckMenuItem(menu, id as u32, (MF_BYCOMMAND | MF_UNCHECKED).0) };
+        }
     }
-    .encode_utf16()
-    .chain(std::iter::once(0))
-    .collect();
+
+    let label: Vec<u16> = engine
+        .label()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
