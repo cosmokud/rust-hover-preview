@@ -1014,6 +1014,20 @@ pub(super) unsafe fn step_pin_zoom(elapsed: f32) {
             // for the reason a dragged one has: a maximize is the button's own arrangement of the box,
             // and this is another one (see `pin_restore_box`).
             pin.restore = pin_restore_box(pin.restore, pin.content, plan.content);
+            // **A zoom that sizes the window is a resize of it, as a pulled edge is.** While the
+            // picture is under the cap the window is the picture, so a travel through that stretch
+            // leaves the window at this frame's size — and the files that follow are fitted into
+            // that size rather than back into the scaling settings', exactly as a drag's are (see
+            // `PinnedPreview::bound` and `apply_pin_drag`). Past the cap the window stands still
+            // while the picture grows inside it: this frame's box is then the box already there,
+            // nothing is written, and a size the wheel never gave the window is no bound either.
+            if region_size(plan.content) != region_size(pin.content) {
+                pin.bound = Some(
+                    (plan.content.2 - plan.content.0)
+                        .max(plan.content.3 - plan.content.1)
+                        .max(1),
+                );
+            }
             pin.content = plan.content;
             pin.zoom = Some(plan.zoom);
             Some(())

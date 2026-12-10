@@ -1723,6 +1723,108 @@ fn a_notch_aims_the_picture_and_leaves_it_where_it_is() {
     stand_pin(previous);
 }
 
+/// A zoom that sizes the window is a resize of it, in both directions, and a zoom past the cap —
+/// where the picture grows inside a window that has stopped — is not one.
+///
+/// While the picture is under the `Fit to Screen` cap the window *is* the picture, so the wheel
+/// leaves the window at the size it grew or shrank it to: under `Until Resized` that size is the
+/// bound the files a swap shows next are fitted into, exactly as a pulled edge's is (see
+/// `PinnedPreview::bound` and `apply_pin_drag`). Past the cap no window size is asked for, so no
+/// bound is written there either.
+#[test]
+fn a_zoom_that_sizes_the_window_leaves_its_size_as_the_bound() {
+    let _room = the_room_to_itself();
+    let previous = take_pin_for_a_test();
+
+    let content = (100, 100, 500, 400);
+    let mut pin = overlay_pin(content, PinChrome::always());
+    pin.zoom = Some(PinZoom::filling(content));
+    pin.bound = None;
+    stand_pin(Some(pin));
+
+    let settle = || {
+        let mut frames = 0;
+        while pin_zoom_in_flight() {
+            unsafe { step_pin_zoom(0.016) };
+            frames += 1;
+            assert!(frames < 600, "a travel settles");
+        }
+    };
+    let standing = || {
+        pin_state()
+            .and_then(|pinned| {
+                pinned
+                    .pin()
+                    .map(|pin| (pin.content, pin.bound, pin.zoom.expect("the wheel's view")))
+            })
+            .expect("the pin this test stood up")
+    };
+
+    // In, under the cap: the window grows with the picture and the bound follows it.
+    aim_pin_zoom(1.0);
+    settle();
+    let (grown, bound, zoom) = standing();
+    assert!(
+        region_size(grown).0 > 400,
+        "one notch in grew the window past its take-up width: {grown:?}"
+    );
+    assert_eq!(
+        bound,
+        Some(region_size(grown).0.max(region_size(grown).1)),
+        "and the size it grew to is the bound: {bound:?} for {grown:?}"
+    );
+    assert!(
+        zoom.drawn.0 > 430.0,
+        "and the picture travelled with it: {}",
+        zoom.drawn.0
+    );
+
+    // Out, still under the cap: the window shrinks with the picture and the bound follows it down.
+    aim_pin_zoom(-1.0);
+    settle();
+    let (shrunk, bound_after_out, _) = standing();
+    assert!(
+        region_size(shrunk).0 < region_size(grown).0,
+        "one notch out shrank the window back: {shrunk:?}"
+    );
+    assert_eq!(
+        bound_after_out,
+        Some(region_size(shrunk).0.max(region_size(shrunk).1)),
+        "and the bound followed it down: {bound_after_out:?} for {shrunk:?}"
+    );
+
+    // Past the cap: the picture grows inside a window that has stopped, and neither the window
+    // nor the bound moves for it.
+    aim_pin_zoom(50.0);
+    settle();
+    let (at_cap, bound_at_cap, zoom_at_cap) = standing();
+    assert!(
+        zoom_at_cap.drawn.0 > region_size(at_cap).0 as f32,
+        "the picture is past its window: drawn {} in {at_cap:?}",
+        zoom_at_cap.drawn.0
+    );
+    aim_pin_zoom(1.0);
+    settle();
+    let (past_cap, bound_past_cap, zoom_past_cap) = standing();
+    assert_eq!(
+        past_cap, at_cap,
+        "a notch past the cap asks for no other window"
+    );
+    assert_eq!(
+        bound_past_cap, bound_at_cap,
+        "and writes no bound: the size it stopped at stands"
+    );
+    assert!(
+        zoom_past_cap.drawn.0 > zoom_at_cap.drawn.0,
+        "while the picture itself went on growing: {} of {}",
+        zoom_past_cap.drawn.0,
+        zoom_at_cap.drawn.0
+    );
+
+    stand_pin(None);
+    stand_pin(previous);
+}
+
 /// A page this app rasterizes is taken up as a picture the wheel zooms, because such a page is a
 /// frame this window draws like any other: what rasterized it — a renderer, a converter, a comic's
 /// own reader — is nothing a notch or a box change asks (see `box_is_covered`), and the view it
