@@ -2497,6 +2497,64 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
     let _ = unsafe { DestroyMenu(menu) };
 }
 
+/// The `Update Preview` submenu reads **Follow Selection**, a rule, then the two rows that say
+/// what following does — **Move to Top** and **On Hover**: the switch first, and below the rule
+/// everything it governs, greyed while it is off.
+#[test]
+fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_two_rows() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuStringW, GetSubMenu, HMENU,
+        MF_BYPOSITION,
+    };
+
+    // The submenu named `label` inside `menu`, or nothing where the menu holds no such row.
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    let snap = crate::config::config::AppConfig::default();
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    let update =
+        submenu_named(pin_menu, "Update Preview").expect("Pin Mode has an Update Preview submenu");
+
+    // Every row of it in the order it is drawn, with `None` standing for a rule (see
+    // `the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls`).
+    let mut rows: Vec<Option<String>> = Vec::new();
+    for position in 0..unsafe { GetMenuItemCount(update) } as u32 {
+        let mut text = [0u16; 160];
+        let written = unsafe { GetMenuStringW(update, position, Some(&mut text), MF_BYPOSITION) };
+        if written == 0 {
+            rows.push(None);
+            continue;
+        }
+        rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+    }
+
+    assert_eq!(
+        rows,
+        vec![
+            Some("Follow Selection".to_string()),
+            None,
+            Some("Move to Top".to_string()),
+            Some("On Hover".to_string()),
+        ],
+        "the switch, a rule, then the two rows it governs"
+    );
+
+    let _ = unsafe { DestroyMenu(menu) };
+}
+
 #[test]
 fn toggle_pdf_full_mode_off_propagates_config_changed_before_close_pdf_pins() {
     use crate::app::seam::{self, PreviewMessage};

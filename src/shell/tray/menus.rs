@@ -271,10 +271,14 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PIN_UPDATE,
         pin_update_label(),
     );
-    // The raise sits right below the follow, because the two are one row read in two parts: the
-    // first says the pin is shown the file picked next, the second what it does about standing
-    // behind the listing it was picked in — and the user who turns the second off is asking about
-    // the very update the two of them describe.
+    // Then a separator, because the row above is the switch itself and the two below it are what
+    // it does: whether an update comes to the front, and whether a hover is a second way the file
+    // that update names is chosen. Both are greyed while it is off, as said above.
+    let _ = AppendMenuW(update_menu, MF_SEPARATOR, 0, PCWSTR::null());
+    // The raise sits first below the separator, because it and the follow are one row read in two
+    // parts: the first says the pin is shown the file picked next, the second what it does about
+    // standing behind the listing it was picked in — and the user who turns the second off is
+    // asking about the very update the two of them describe.
     let mut move_to_top_flags = MF_STRING
         | if pin_update_move_to_top {
             MF_CHECKED
@@ -290,9 +294,6 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PIN_UPDATE_TOP as usize,
         w!("Move to Top"),
     );
-    // Then a separator, because the row below is not the same kind of row: the pair above is what
-    // an update is, and this is a second way the file that update names is chosen.
-    let _ = AppendMenuW(update_menu, MF_SEPARATOR, 0, PCWSTR::null());
     let mut hover_flags = MF_STRING
         | if pin_update_on_hover {
             MF_CHECKED
