@@ -317,9 +317,8 @@ volume=100
 ### Trigger and position
 
 - `trigger_key` / `trigger_key_mode` / `trigger_key_enabled`: the key (`alt`, `ctrl`, `shift`, `win`), what it does (`disable` or `enable`), and whether it is watched. Default `true`.
-- `toggle_key`: the key that turns previews on or off while File Explorer is the foreground window. Default `f7`; it takes the same spellings and alternatives as `pin_key` (`ctrl+f7`, `f7,f8`, …).
-  - The key is not a global hotkey: it is only acted on when Explorer is in front, and it is never swallowed, so it still reaches Explorer and other programs as usual.
-  - Holding it down is one toggle, not one per keyboard repeat. The tray's **Enable Preview** row names the configured key.
+- `toggle_key`: the key that turns the gates on or off, counted wherever it is pressed. Default `f7`; it takes the same spellings and alternatives as `pin_key` (`ctrl+f7`, `f7,f8`, …).
+  - The key is counted in Explorer and in every other program alike — it is not swallowed, so it still reaches the program in front as usual, and ours is answered beside it. Holding it down is one toggle, not one per keyboard repeat. The tray's **Enable Preview** row names the configured key.
 - `preview_mode`: what this run shows at all, the gate in front of both toggle gates: `both` (default), `hover_only`, or `pin_only`. Changing it turns both toggle gates back on.
 - `toggle_key_target`: what the toggle key turns on and off under the mode: `hover_only` (default), `both`, or `pin_only`. The flip is kept in the file until the key is pressed again; in a solo mode the key turns the one gate standing there. `both` is one switch over the pair — on unless both gates are already on — so the gates cannot end up anti-phased, one on only when the other is off.
 - `trigger_key_affect_pin_mode`: whether the trigger key reaches a pinned preview. Default `false` — the key is not read while a preview is pinned, up or collapsed into its bubble, since a pin is a window you put there rather than a hover for the key to hold back. `true` lets holding the key bring the pin down with the previews it stops. It speaks for `disable`; the `enable` mode is left as it is.

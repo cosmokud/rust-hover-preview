@@ -97,6 +97,23 @@ pub(crate) use crate::app::seam::TOGGLE_PRESSES;
 /// The same bits for the preview shortcut's own chords.
 static TOGGLE_MAIN_DOWN: AtomicU32 = AtomicU32::new(0);
 
+/// One edge of the preview shortcut against its table, counted wherever the key is pressed.
+///
+/// The shortcut is global: the switch it throws is the run's, not Explorer's, and a press that
+/// only counted in Explorer read as broken with a pin focused, on the desktop, or in any other
+/// program. It is still never swallowed — the program in front gets its own key beside the
+/// count — and a held key is one press, by the edge rule `note_key_edge` keeps.
+fn note_toggle_edge(vk: i32, down: bool) -> bool {
+    note_key_edge(
+        &TOGGLE_CHORDS,
+        &TOGGLE_MAIN_DOWN,
+        Presses::Once(&TOGGLE_PRESSES),
+        vk,
+        down,
+        || true,
+    )
+}
+
 /// Let go of the edges a key had left down before the caret went into a document.
 ///
 /// **A release a document is sent is a release this hook never sees**, and a main key left marked down
@@ -635,10 +652,10 @@ pub(crate) fn note_mouse_button(vk: i32, down: bool) {
 /// Record a main key's down or up edge against a chord table, answering whether it is a
 /// press that was counted.
 ///
-/// The count is gated by the caller rather than after the fact: the preview shortcut is
-/// answered only while Explorer is in front, and a press made in another program must
-/// still mark its key down so that holding it there cannot become a press when Explorer
-/// comes forward.
+/// The count is gated by the caller rather than after the fact, and a press the gate refuses
+/// still marks its key down, so a held key cannot turn into a press at the next edge — the latch
+/// every chord table here keeps. The preview shortcut passes no gate at all now: it is counted
+/// wherever it is pressed (see `note_toggle_edge`).
 fn note_key_edge(
     chords: &[AtomicU64],
     main_down: &AtomicU32,
@@ -861,28 +878,27 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
 
     // **A document's window is the document's.** While a pinned PDF's viewer — or Chromium's own
     // child of it, the search box included — is the window the user is typing in, nothing here is
-    // claimed at all: no pin key, no preview shortcut, no key of the pin's table, no Win chord,
-    // nothing swallowed and nothing counted. Our chrome claims input only on its own strips, and a
-    // document's window is none of it (see `a_documents_window`).
+    // claimed at all: no pin key, no key of the pin's table, no Win chord, nothing swallowed and
+    // nothing counted. Our chrome claims input only on its own strips, and a document's window
+    // is none of it (see `a_documents_window`). The preview shortcut is the one exception: it is
+    // global, counted wherever it is pressed, here included (see `note_toggle_edge`).
     if a_documents_window(GetForegroundWindow()) {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if note_toggle_edge(vk, down) {
+                crate::app::seam::wake_preview_loop();
+            }
+        }
         let_the_document_have_the_key(vk, message);
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    // The preview shortcut, answered only while Explorer is in front. The key is still passed
-    // on whatever happens: another program's F7 is that program's, and one pressed in Explorer
-    // goes on to Explorer as well. A repeat is not a press, and a key held in another program is
-    // marked down so it cannot become one when Explorer comes forward.
+    // The preview shortcut, counted wherever it is pressed (see `note_toggle_edge`). The key is
+    // still passed on whatever happens: another program's F7 is that program's, and a press in
+    // Explorer goes on to Explorer as well. A repeat is not a press.
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if note_key_edge(
-            &TOGGLE_CHORDS,
-            &TOGGLE_MAIN_DOWN,
-            Presses::Once(&TOGGLE_PRESSES),
-            vk,
-            down,
-            crate::shell::window_classes::the_foreground_is_explorer,
-        ) {
+        if note_toggle_edge(vk, down) {
             crate::app::seam::wake_preview_loop();
         }
 
@@ -1576,40 +1592,39 @@ mod tests {
         assert_eq!(presses.load(Ordering::Acquire), 2);
     }
 
-    /// The preview shortcut is edge-triggered like the pin key, and a press it is not allowed to
-    /// answer is still marked down: a key held in another program must not become a press when
-    /// Explorer comes forward, and a press it is allowed to answer is one toggle.
+    /// The preview shortcut is edge-triggered like the pin key and counted wherever it is
+    /// pressed: a held key is one toggle, and the next press after a release is one again.
     #[test]
-    fn the_preview_shortcut_toggles_once_and_only_where_it_is_allowed() {
+    fn the_preview_shortcut_toggles_once_per_press() {
         let binding = crate::shell::key_binding::parse_binding("f7").expect("a key");
         let packed = crate::shell::key_binding::packed_binding(&binding);
         let chords: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
             std::array::from_fn(|index| AtomicU64::new(packed[index]));
         let down = AtomicU32::new(0);
         let presses = AtomicU32::new(0);
-        let note = |is_down, in_explorer| {
+        let note = |is_down| {
+            // The production gate is `|| true` (`note_toggle_edge`): counted wherever pressed.
             note_key_edge(
                 &chords,
                 &down,
                 Presses::Once(&presses),
                 0x76,
                 is_down,
-                || in_explorer,
+                || true,
             )
         };
 
-        assert!(!note(true, false), "a press in another program is ignored");
-        assert_eq!(presses.load(Ordering::Acquire), 0);
-        assert!(!note(true, true), "and its repeat is not a press either");
+        assert!(note(true), "a press toggles, wherever it was made");
+        assert_eq!(presses.load(Ordering::Acquire), 1);
+        assert!(!note(true), "and holding it does not toggle again");
         assert_eq!(
             down.load(Ordering::Acquire),
             1,
-            "the key was still marked down where it was pressed"
+            "the key is marked down while held"
         );
-        assert!(!note(false, true), "a release counts nothing");
-        assert!(note(true, true), "a fresh press in Explorer toggles once");
-        assert!(!note(true, true), "and holding it does not toggle again");
-        assert_eq!(presses.load(Ordering::Acquire), 1);
+        assert!(!note(false), "a release counts nothing");
+        assert!(note(true), "and the next press toggles again");
+        assert_eq!(presses.load(Ordering::Acquire), 2);
     }
 
     #[test]

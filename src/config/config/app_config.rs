@@ -117,7 +117,7 @@ pub struct AppConfig {
     /// no lock, and the setting is published and read where a preview is decided instead (see
     /// `app::seam::Q_DIR_PREVIEWS`).
     pub q_dir_previews: bool,
-    /// The key that turns previews on or off while File Explorer is the foreground window,
+    /// The key that turns the gates on or off wherever it is pressed,
     /// by the same spellings the trigger and pin keys accept.
     pub toggle_key: String,
     /// What that key turns on and off: both gates, the hover gate, or the pin gate — a gate

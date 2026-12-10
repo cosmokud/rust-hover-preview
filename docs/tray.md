@@ -3,7 +3,7 @@
 
 A setting marked `(Default)` is what an untouched setting would be. The check or radio mark shows what is set now.
 
-- **Enable Preview** — Turn the hover gate on or off. The row names the shortcut that throws the same switch while File Explorer is in front — `Enable Preview (F7)` unless `toggle_key` names another key.
+- **Enable Preview** — Turn the hover gate on or off. The row names the shortcut that throws the same switch wherever it is pressed — `Enable Preview (F7)` unless `toggle_key` names another key.
 - **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates. Changing the mode turns both gates back on.
   - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
   - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.

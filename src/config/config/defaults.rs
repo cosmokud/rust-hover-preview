@@ -248,7 +248,7 @@ pub const DEFAULT_EVERYTHING_PREVIEWS: bool = true;
 /// the hook reads stays Q-Dir's class, and it is the preview that is not made there (see
 /// `q_dir_class_matches` and `a_listing_is_previewed`).
 pub const DEFAULT_Q_DIR_PREVIEWS: bool = true;
-/// The key that turns previews on or off while File Explorer is in front. F7 by default,
+/// The key that turns the gates on or off wherever it is pressed. F7 by default,
 /// so the switch has a shortcut without taking a key another program may be using.
 pub const DEFAULT_TOGGLE_KEY: &str = "f7";
 pub const DEFAULT_TEXT_FONT_SCALE_PERCENT: u32 = 125;

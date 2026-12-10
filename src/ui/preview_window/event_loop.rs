@@ -618,8 +618,8 @@ pub fn run_preview_window() {
                 );
             }
 
-            // A press of the preview shortcut, counted by the hook only while Explorer was in
-            // front. It is drained here rather than acted on in the hook so that the lock and
+            // A press of the preview shortcut, counted by the hook wherever it was pressed.
+            // It is drained here rather than acted on in the hook so that the lock and
             // the file write behind the setting happen on a thread that may wait.
             for _ in 0..crate::app::seam::take_preview_toggle_presses() {
                 crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled);
