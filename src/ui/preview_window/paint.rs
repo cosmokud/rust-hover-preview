@@ -587,7 +587,15 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
     // keeps the film it was showing and plays it on, and the arc turning over a picture that is
     // plainly moving reads as a spinner stuck on a video rather than as a wait (see
     // `the_band_shows_a_film`).
-    if !the_band_shows_a_film() {
+    //
+    // **And except over a document a viewer holds**: its window stands in the middle of the
+    // band over this surface, so an arc painted here would turn unseen underneath it — and
+    // over it is no place to paint at all. The wait is said in the caption beside the name
+    // instead (see `pin_arc_angle` and `pin_chrome::Caption::loading`).
+    if !the_band_shows_a_film()
+        && !current_media_type()
+            .is_some_and(|kind| the_document_holds_the_band(kind, hwnd.0 as isize))
+    {
         paint_pin_spinner(out, width.max(1) as u32, band_top, band_height as i32);
     }
 
@@ -641,6 +649,10 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
                 always_on_top: paint.always_on_top,
                 hovered: paint.hovered,
                 pressed: paint.pressed,
+                // The wait's arc beside the name, where a wait is published: the band's own
+                // arc is covered by a viewer standing in the band, and this strip is the
+                // one place a wait can be seen while a document is up (see `pin_arc_angle`).
+                loading: pin_arc_angle(),
             };
 
             CHROME_SURFACE.with(|cell| {

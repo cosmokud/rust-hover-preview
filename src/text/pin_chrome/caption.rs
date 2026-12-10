@@ -47,6 +47,112 @@ pub(super) const BUTTON_PIXELS: f32 = 46.0;
 
 const TITLE_PADDING_PIXELS: f32 = 12.0;
 
+/// The loading arc at the left of the name, in logical pixels at the caption's own scale:
+/// its ring's radius, stroke and halo, and the gap the name keeps from its box. The arc is
+/// the band arc's own drawing at the size a strip has room for — a caption is one row
+/// tall, so a ring of the band's twenty pixels would be taller than the strip that carries
+/// it.
+const SPINNER_RADIUS_PIXELS: f32 = 7.0;
+const SPINNER_STROKE_PIXELS: f32 = 2.0;
+const SPINNER_HALO_PIXELS: f32 = 2.0;
+const SPINNER_GAP_PIXELS: f32 = 6.0;
+
+/// How far a loading arc's box reaches each side of its centre, in logical pixels: the
+/// ring, its stroke and its halo, and one pixel more for the edge it fades out over — the
+/// box the drawing walks is this either side of the centre.
+fn spinner_reach(scale: f32) -> f32 {
+    (SPINNER_RADIUS_PIXELS + SPINNER_STROKE_PIXELS + SPINNER_HALO_PIXELS + 1.0) * scale
+}
+
+/// How far right of its usual place the name starts while a loading arc is up: the arc's
+/// box and the gap after it, so the name is pushed right clear of the ring rather than
+/// drawn through it. Nothing where no arc is up.
+fn spinner_inset(loading: Option<f32>, scale: f32) -> i32 {
+    if loading.is_some() {
+        text_paint::scaled(
+            (spinner_reach(1.0) * 2.0 + SPINNER_GAP_PIXELS) as i32,
+            scale,
+        )
+    } else {
+        0
+    }
+}
+
+/// Draw the loading arc into a caption surface at the left of the name, at `angle`: the
+/// same sweep and easing the band arc is drawn with (`paint_pin_spinner`) at a caption's
+/// size, in the strip's own ink over a wash of its hover colour — the two colours every
+/// other mark on the strip is read in, so the arc is legible on either theme without
+/// asking the band's white-over-dark for a third ink.
+///
+/// The surface is sealed opaque after the title is drawn (`paint_caption`), so the pixels
+/// written here are the strip's own colours at full coverage rather than coverage over
+/// whatever is behind the strip.
+fn paint_loading_arc(surface: &DibSurface, palette: &ChromePalette, angle: f32, scale: f32) {
+    let width = surface.width as i32;
+    let height = surface.height as i32;
+    let reach = spinner_reach(scale);
+    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale) as f32;
+    let centre_x = padding + reach;
+    let centre_y = height as f32 / 2.0;
+    let radius = SPINNER_RADIUS_PIXELS * scale;
+    let stroke = SPINNER_STROKE_PIXELS * scale;
+    let halo_width = SPINNER_HALO_PIXELS * scale;
+
+    let halo = palette.hover(0.18);
+    let background = palette.background;
+    let foreground = palette.foreground;
+
+    let length = surface.width as usize * surface.height as usize * 4;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
+
+    let two_pi = std::f32::consts::PI * 2.0;
+    let arc_length = std::f32::consts::PI * 1.5;
+
+    let left = (centre_x - reach).max(0.0) as i32;
+    let right = (centre_x + reach).min(width as f32 - 1.0) as i32;
+    let top = (centre_y - reach).max(0.0) as i32;
+    let bottom = (centre_y + reach).min(height as f32 - 1.0) as i32;
+
+    for y in top..=bottom {
+        for x in left..=right {
+            let dx = x as f32 + 0.5 - centre_x;
+            let dy = y as f32 + 0.5 - centre_y;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            let ring_dist = (dist - radius).abs();
+            if ring_dist > stroke + halo_width {
+                continue;
+            }
+
+            let turned = (dy.atan2(dx) - angle).rem_euclid(two_pi);
+            if turned > arc_length {
+                continue;
+            }
+
+            let t = turned / arc_length;
+            let t_smooth = t * t;
+            let arc = (1.0 - (ring_dist - stroke + 1.0).max(0.0)).clamp(0.0, 1.0) * t_smooth;
+            let wash =
+                (1.0 - (ring_dist - stroke).max(0.0) / halo_width).clamp(0.0, 1.0) * t_smooth;
+
+            let index = (y as usize * width as usize + x as usize) * 4;
+            let Some(pixel) = pixels.get_mut(index..index + 4) else {
+                continue;
+            };
+            // The surface is BGRA the way every strip is drawn (see the seal in
+            // `paint_caption`), and the palette's colours are RGB triples.
+            for channel in 0..3 {
+                let ink = f32::from(foreground[2 - channel]);
+                let shade = f32::from(halo[2 - channel]);
+                let base = f32::from(background[2 - channel]);
+                pixel[channel] =
+                    (ink * arc + shade * wash * (1.0 - arc) + base * (1.0 - arc) * (1.0 - wash))
+                        .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 /// How wide a run of text is in a caption's face at a display's scale, measured through the
 /// same font the run is drawn in.
 ///
@@ -136,6 +242,11 @@ pub(crate) struct Caption<'a> {
     pub(crate) always_on_top: bool,
     pub(crate) hovered: Option<CaptionButton>,
     pub(crate) pressed: Option<CaptionButton>,
+    /// The angle a loading arc at the left of the name has turned to, where the pin is
+    /// waiting for a file: drawn there, in the strip's own pixels, because the band's own
+    /// arc is somebody else's window to cover where a viewer stands in it (see
+    /// `paint_caption`). The name is pushed right by the arc's width while it is up.
+    pub(crate) loading: Option<f32>,
 }
 
 /// Where a caption's buttons are, in the caption's own coordinates: each one's box, left to
@@ -494,7 +605,21 @@ pub(crate) fn paint_caption(
         None => title_fits(width, dpi, caption.maximizable),
     };
     let title = if name_fits { caption.title } else { "" };
-    paint_title(surface, palette, title, name_right, scale);
+    // The loading arc stands at the left of the name, in the strip's own rows: drawn before
+    // the name so the name's room stops short of its box (see `paint_loading_arc`). It is
+    // the wait a band arc cannot be seen through — a viewer standing in the band covers
+    // the band's middle, which is where that arc is painted.
+    if let Some(angle) = caption.loading {
+        paint_loading_arc(surface, palette, angle, scale);
+    }
+    paint_title(
+        surface,
+        palette,
+        title,
+        name_right,
+        scale,
+        spinner_inset(caption.loading, scale),
+    );
 
     // The tooltip is not drawn here: it is a panel of its own hanging below the strip, over
     // the media, and is the window's own business to place (see `tooltip_layout`). All this
@@ -528,6 +653,7 @@ pub(crate) fn paint_caption(
             always_on_top: caption.always_on_top,
             hovered: caption.hovered,
             pressed: caption.pressed,
+            loading: caption.loading,
             background: palette.background,
             foreground: palette.foreground,
             accent: palette.accent,
@@ -560,6 +686,7 @@ struct CaptionStrip {
     always_on_top: bool,
     hovered: Option<CaptionButton>,
     pressed: Option<CaptionButton>,
+    loading: Option<f32>,
     background: [u8; 3],
     foreground: [u8; 3],
     accent: [u8; 3],
@@ -598,6 +725,7 @@ impl CaptionStrip {
             && self.always_on_top == caption.always_on_top
             && self.hovered == caption.hovered
             && self.pressed == caption.pressed
+            && self.loading == caption.loading
             && self.background == palette.background
             && self.foreground == palette.foreground
             && self.accent == palette.accent
@@ -802,9 +930,11 @@ fn paint_title(
     title: &str,
     available_right: i32,
     scale: f32,
+    inset: i32,
 ) {
     let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
-    let left = padding;
+    // The name starts clear of the loading arc where one is up (see `spinner_inset`).
+    let left = padding + inset;
     let right = available_right - padding;
     if right <= left || title.is_empty() {
         return;

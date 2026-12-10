@@ -192,6 +192,22 @@ pub(super) fn pin_arc_set(started: Option<Instant>) {
     );
 }
 
+/// The angle the published wait's arc has turned to, and nothing where no wait is published:
+/// what a paint on the loop's thread (`paint_pin_spinner`) and the caption's own small arc
+/// beside the name (`pin_chrome::paint_caption`) both draw from, so the two turn together
+/// rather than at two rates.
+pub(super) fn pin_arc_angle() -> Option<f32> {
+    let since = PIN_ARC.load(Ordering::Acquire);
+    if since == 0 {
+        return None;
+    }
+
+    let elapsed = PIN_ARC_BASE
+        .elapsed()
+        .saturating_sub(Duration::from_millis(since));
+    Some(elapsed.as_secs_f32() * std::f32::consts::PI * 2.4)
+}
+
 /// Whether the band a pinned window's arc would be drawn over is a film.
 ///
 /// A film's band is a picture that moves: a player's window the host draws, or the frames the media
@@ -220,10 +236,9 @@ pub(super) fn the_band_shows_a_film() -> bool {
 /// than the arc is a window whose wait is the caption changing, and half a ring is a mark
 /// rather than a wait.
 pub(super) fn paint_pin_spinner(out: &mut [u8], out_width: u32, band_top: i32, band_height: i32) {
-    let since = PIN_ARC.load(Ordering::Acquire);
-    if since == 0 {
+    let Some(angle) = pin_arc_angle() else {
         return;
-    }
+    };
 
     let band_top = band_top.max(0) as u32;
     let band_height = band_height.max(1) as u32;
@@ -241,11 +256,6 @@ pub(super) fn paint_pin_spinner(out: &mut [u8], out_width: u32, band_top: i32, b
     let right = ((centre_x as i32 + PIN_ARC_REACH) as u32).min(out_width - 1);
     let top = (centre_y as i32 - PIN_ARC_REACH).max(0) as u32;
     let bottom = ((centre_y as i32 + PIN_ARC_REACH) as u32).min(band_top + band_height - 1);
-
-    let elapsed = PIN_ARC_BASE
-        .elapsed()
-        .saturating_sub(Duration::from_millis(since));
-    let angle = elapsed.as_secs_f32() * std::f32::consts::PI * 2.4;
 
     let two_pi = std::f32::consts::PI * 2.0;
     let arc_length = std::f32::consts::PI * 1.5; // 270-degree arc
