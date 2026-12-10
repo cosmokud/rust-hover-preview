@@ -648,7 +648,10 @@ pub fn run_preview_window() {
                 } else if let Some(request) =
                     pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
                 {
-                    if show_path(&request) == Some(&owed_path) {
+                    // The request is a `Pin`, not a `Show`: `show_path` answers nothing for
+                    // it, and comparing through that would leave the owed press unpromoted
+                    // forever — the synthetic hover standing frameless where the pin belongs.
+                    if pin_request_path(&request) == Some(&owed_path) {
                         pin_request = Some(request);
                         cold_promote_owed = None;
                     }

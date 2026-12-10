@@ -1611,6 +1611,31 @@ fn a_cold_pin_is_the_load_the_wait_or_nothing_by_what_the_file_owes() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// **A pin request names its file where a show names its, and the two are not interchangeable.**
+/// The cold press's promotion check compares the request `pin_what_is_on_screen` hands back
+/// against the file the press named, and that request is a `Pin`: asked through `show_path` it
+/// answers nothing, the promotion never fires, and the synthetic hover stands frameless where
+/// the pin belongs.
+#[test]
+fn a_pin_request_names_its_file_where_a_show_names_its() {
+    let path = PathBuf::from("a-file.png");
+    let pin = PreviewMessage::Pin {
+        path: path.clone(),
+        rect: (0, 0, 10, 10),
+        arriving: true,
+    };
+    assert_eq!(pin_request_path(&pin), Some(&path));
+    assert_eq!(
+        show_path(&pin),
+        None,
+        "and a pin is no show: nothing may ask for a Pin's file through show_path"
+    );
+    assert_eq!(
+        pin_request_path(&PreviewMessage::Show(path.clone(), 0, 0, None)),
+        None
+    );
+}
+
 /// **A cold pin's stand-in is opaque, so no backdrop ever shows through it.** The window comes
 /// up at the press on this frame — a solid fill with the arc in it — and the load's install
 /// swaps the real frame in. A transparent stand-in instead stood the band's backdrop (the
