@@ -335,11 +335,7 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
 /// So the pin is ended and its file loaded again exactly as a hover of it loads, and promoted
 /// back to a pin the moment that hover settles — the road every pin taken up on a preview
 /// arrives by, with the mode this ask carries deciding what the take-up hands the document to
-/// (see `pin_lifecycle::pin_what_is_on_screen` and the loop's repin ask). **Leaving the whole
-/// mode closes the pin's window itself as it ends**: destroyed rather than hidden, so the pin
-/// promoted from the hover stands in a window made fresh at its take-up, with nothing of the
-/// full pin's window — its strips, its surface, its still — repainted into it (see
-/// `pin_real_window::destroy_real_pin_window` and the loop's repin ask).
+/// (see `pin_lifecycle::pin_what_is_on_screen` and the loop's repin ask).
 fn switch_document_mode() {
     let Some(path) = pinned_path() else {
         return;
