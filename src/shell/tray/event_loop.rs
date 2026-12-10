@@ -80,9 +80,9 @@ use super::ids::{
     ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER,
     ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST, ID_TRAY_POSITION_FOLLOW,
     ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER, ID_TRAY_PREVIEW_MODE_PIN,
-    ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE,
-    ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME, ID_TRAY_RENDER_HTML,
-    ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
+    ID_TRAY_PREVIEW_MODE_PROMOTION, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
+    ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME,
+    ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
     ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE, ID_TRAY_SETTLING_DELAY_BASE,
     ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
     ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE,
@@ -288,9 +288,10 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_ENABLE => {
                         toggle_preview_enabled();
                     }
-                    // The `Preview Mode` submenu's three answers: what this run shows at all,
+                    // The `Preview Mode` submenu's four answers: what this run shows at all,
                     // the gate in front of the toggle key's two gates (see `set_preview_mode`).
                     ID_TRAY_PREVIEW_MODE_BOTH => set_preview_mode(PreviewMode::Both),
+                    ID_TRAY_PREVIEW_MODE_PROMOTION => set_preview_mode(PreviewMode::HoverPromotion),
                     ID_TRAY_PREVIEW_MODE_HOVER => set_preview_mode(PreviewMode::HoverOnly),
                     ID_TRAY_PREVIEW_MODE_PIN => set_preview_mode(PreviewMode::PinOnly),
                     // And what the toggle key turns on and off under the mode, in the `Toggle Key`

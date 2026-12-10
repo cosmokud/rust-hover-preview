@@ -90,7 +90,7 @@ pub struct AppConfig {
     /// `hover_gate_allows`).
     pub preview_enabled: bool,
     /// What this run shows at all, before either gate under it is asked — both hovers and pins,
-    /// only hovers, or only pins (see `PreviewMode`).
+    /// hovers with promotion-only pins, only hovers, or only pins (see `PreviewMode`).
     pub preview_mode: PreviewMode,
     /// Whether a preview is made where a **browse dialog** is showing — the Common Item Dialog
     /// another program draws for itself (see the `Preview Settings → General → Enable in Browse
@@ -1117,8 +1117,17 @@ impl AppConfig {
     }
 
     /// Whether a pin may be taken up: the mode allows one and the toggle key's pin gate is on.
+    /// In `HoverPromotion` this still answers yes for a hover on screen to promote — the mode's
+    /// refusal there is of the cold press only (see `cold_pin_gate_allows`).
     pub fn pin_gate_allows(&self) -> bool {
         self.preview_mode.allows_pin() && self.pin_enabled
+    }
+
+    /// Whether a pin may be taken up with nothing on screen to promote: the mode allows a cold
+    /// pin and the pin gate is on. `HoverPromotion` answers no here whatever the gates hold —
+    /// a pin there is only ever a hover that was already alive.
+    pub fn cold_pin_gate_allows(&self) -> bool {
+        self.preview_mode.allows_cold_pin() && self.pin_enabled
     }
 
     /// This configuration with every extension list at what this build ships it with.

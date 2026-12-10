@@ -534,6 +534,20 @@ pub(super) fn pin_invocation_allowed() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether the pin key may raise a pin with nothing on screen to promote it from: the cold
+/// press, and the cold fallback an owed promotion lands on when its hover never settles.
+///
+/// `HoverPromotion` refuses both — there the press is answered only by a hover already alive
+/// (settled, or promoted the moment it settles under an owed press), and a press with nothing
+/// on screen pins nothing. Every other mode that watches the pin key at all allows the cold
+/// road as it always did.
+pub(super) fn cold_pin_invocation_allowed() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.cold_pin_gate_allows())
+        .unwrap_or(true)
+}
+
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.
 pub fn pin_always_on_top() -> bool {
     CONFIG

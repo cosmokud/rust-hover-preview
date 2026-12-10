@@ -232,6 +232,10 @@ pub fn run_explorer_hook() {
         // resolved for the pin key only where the mode allows a pin and its gate is on. Behind
         // those two doors everything runs as it always did — a standing pin is followed and a
         // hover's film is kept the way the gates as written say (see `AppConfig::hover_gate_allows`).
+        // `HoverPromotion` passes both doors here — a pin may stand and be followed, and the
+        // pointer file is resolved — and its refusal of the cold press is the viewer's to make
+        // where the press is drained (`cold_pin_invocation_allowed`): the hook cannot tell a
+        // press over a live hover from one over nothing, and does not try.
         let preview_enabled = config.preview_enabled && config.preview_mode.allows_hover();
         let hover_delay_ms = config.hover_delay_ms;
         let trigger_key_mode = config.trigger_key_mode;

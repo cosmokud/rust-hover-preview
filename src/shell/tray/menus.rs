@@ -34,23 +34,23 @@ use super::ids::{
     ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE,
     ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
     ID_TRAY_POSITION_FOLLOW, ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER,
-    ID_TRAY_PREVIEW_MODE_PIN, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
-    ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME,
-    ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
-    ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE, ID_TRAY_SETTLING_DELAY_BASE,
-    ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
-    ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE,
-    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TOGGLE_KEY_BOTH,
-    ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN, ID_TRAY_TRIGGER_AFFECT_PIN,
-    ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE, ID_TRAY_TRIGGER_ENABLED,
-    ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN, ID_TRAY_TYPE_DOCUMENT,
-    ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES, ID_TRAY_TYPE_MODELS,
-    ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR, ID_TRAY_TYPE_VIDEOS, ID_TRAY_UPDATE,
-    ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE, ID_TRAY_VIDEO_HW_ACCEL,
-    ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE, ID_TRAY_VIDEO_SUBTITLES,
-    ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE, ID_TRAY_ZOOM_BACKGROUND_BASE,
-    IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES, OTHERS_CACHE_SIZE_CHOICES_MB,
-    TRAY_CUSTOM_THEMES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_PREVIEW_MODE_PIN, ID_TRAY_PREVIEW_MODE_PROMOTION, ID_TRAY_PRIORITIZE_KEYBOARD,
+    ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME,
+    ID_TRAY_REMEMBER_VOLUME, ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS,
+    ID_TRAY_RESPECT_AWAY_TIMER, ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE,
+    ID_TRAY_SETTLING_DELAY_BASE, ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP,
+    ID_TRAY_TEXT_DONT_PREVIEW_SECRETS, ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS,
+    ID_TRAY_THEME_CUSTOM_BASE, ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE,
+    ID_TRAY_TOGGLE_KEY_BOTH, ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN,
+    ID_TRAY_TRIGGER_AFFECT_PIN, ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE,
+    ID_TRAY_TRIGGER_ENABLED, ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN,
+    ID_TRAY_TYPE_DOCUMENT, ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES,
+    ID_TRAY_TYPE_MODELS, ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR, ID_TRAY_TYPE_VIDEOS,
+    ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
+    ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
+    ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
+    ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES,
+    OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, ZOOM_BACKGROUND_CHOICES,
 };
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
@@ -196,8 +196,9 @@ pub(super) unsafe fn populate_context_menu(
     );
 
     // The `Preview Mode` submenu under it: what this run shows at all — both hovers and pins,
-    // only hovers, or only pins — the gate in front of the toggle key's two gates, and below a
-    // separator the two keys that hold previews back and turn them on and off under it. The three
+    // hovers with pins taken up only by promoting a live hover, only hovers, or only pins — the
+    // gate in front of the toggle key's two gates, and below a
+    // separator the two keys that hold previews back and turn them on and off under it. The four
     // answers are one setting shown with a bullet: exactly one of them is in force.
     let preview_mode = snap.preview_mode;
     let preview_mode_menu_guard = MenuGuard::new()?;
@@ -207,6 +208,12 @@ pub(super) unsafe fn populate_context_menu(
         MF_STRING,
         ID_TRAY_PREVIEW_MODE_BOTH,
         preview_mode_label(PreviewMode::Both),
+    );
+    append_labeled_item(
+        preview_mode_menu,
+        MF_STRING,
+        ID_TRAY_PREVIEW_MODE_PROMOTION,
+        preview_mode_label(PreviewMode::HoverPromotion),
     );
     append_labeled_item(
         preview_mode_menu,
@@ -226,6 +233,7 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PREVIEW_MODE_PIN as u32,
         match preview_mode {
             PreviewMode::Both => ID_TRAY_PREVIEW_MODE_BOTH as u32,
+            PreviewMode::HoverPromotion => ID_TRAY_PREVIEW_MODE_PROMOTION as u32,
             PreviewMode::HoverOnly => ID_TRAY_PREVIEW_MODE_HOVER as u32,
             PreviewMode::PinOnly => ID_TRAY_PREVIEW_MODE_PIN as u32,
         },
@@ -315,9 +323,11 @@ pub(super) unsafe fn populate_context_menu(
 
     // The `Toggle Key (F7)` submenu: what one press of the key turns on and off under the mode —
     // both gates, the hover gate, or the pin gate — shown with a bullet, exactly one in force.
-    // Greyed while a solo mode stands: there is only the one gate under it to flip, so the choice
-    // has nothing to choose between and the key turns that gate either way (see
-    // `toggle_by_the_toggle_key`).
+    // Greyed while any mode but `Both` stands: there is only the one gate under it to flip, so
+    // the choice has nothing to choose between and the key turns that gate either way (see
+    // `toggle_by_the_toggle_key`) — in `HoverPromotion` the hover gate, which leaves a pin
+    // already standing where it is but makes a new promotion uninvokable anywhere until a
+    // hover can be raised again.
     let toggle_key_target = snap.toggle_key_target;
     let toggle_menu_guard = MenuGuard::new()?;
     let toggle_menu = toggle_menu_guard.handle();

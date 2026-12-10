@@ -857,7 +857,8 @@ pub(in super::super) fn set_pin_scaling_mode(mode: PinScalingMode) {
     });
 }
 
-/// What this run shows at all: both hovers and pins, only hovers, or only pins.
+/// What this run shows at all: both hovers and pins, hovers with promotion-only pins, only
+/// hovers, or only pins.
 ///
 /// Changing the mode also turns both of the toggle key's gates back on. A gate turned off under
 /// the old mode is a switch nobody can see from here, and left standing it would keep its half

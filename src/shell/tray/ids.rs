@@ -236,9 +236,10 @@ define_tray_ids! {
     ID_TRAY_RUN_AS_ADMINISTRATOR : 1,
     ID_TRAY_ELEVATE_HAND_OFFS : 1,
     ID_TRAY_ENABLE : 1,
-    // The Preview Mode submenu's three answers and the Toggle Key submenu's three targets, each
-    // trio a radio group of its own (see `CheckMenuRadioItem` adjacency above).
+    // The Preview Mode submenu's four answers and the Toggle Key submenu's three targets, each
+    // group a radio group of its own (see `CheckMenuRadioItem` adjacency above).
     ID_TRAY_PREVIEW_MODE_BOTH : 1,
+    ID_TRAY_PREVIEW_MODE_PROMOTION : 1,
     ID_TRAY_PREVIEW_MODE_HOVER : 1,
     ID_TRAY_PREVIEW_MODE_PIN : 1,
     ID_TRAY_TOGGLE_KEY_BOTH : 1,

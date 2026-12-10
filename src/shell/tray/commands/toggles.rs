@@ -439,9 +439,13 @@ pub(in super::super) fn toggle_silent_auto_update() {
 ///
 /// What it flips is what the **Preview Mode → Toggle Key** submenu names — both gates, the hover
 /// gate, or the pin gate — and the flip is kept in the file like every other switch, so it
-/// survives a restart and lasts until the key is pressed again. In a solo mode there is only the
-/// one gate standing under the mode to flip, so the key turns that one whatever the target still
-/// names from the last time `Both` stood; that is also why the target row is greyed there.
+/// survives a restart and lasts until the key is pressed again. In any mode but `Both` there is
+/// only the one gate standing under the mode to flip, so the key turns that one whatever the
+/// target still names from the last time `Both` stood; that is also why the target row is greyed
+/// there. In `HoverPromotion` that gate is the hover gate: turning it off leaves a pin already
+/// standing (or detached) where it is — the hover gate is never part of the pin's gate — but
+/// no hover can be raised while it is off, so no promotion can be invoked anywhere until the
+/// key turns it back on.
 ///
 /// `Both` is one switch over the pair rather than two flips: it turns both on, unless both are
 /// already on, in which case it turns both off. Independent flips could leave the gates
@@ -456,7 +460,7 @@ pub(crate) fn toggle_by_the_toggle_key() {
     commit_config(|config| {
         let target = match config.preview_mode {
             PreviewMode::Both => config.toggle_key_target,
-            PreviewMode::HoverOnly => ToggleKeyTarget::HoverOnly,
+            PreviewMode::HoverOnly | PreviewMode::HoverPromotion => ToggleKeyTarget::HoverOnly,
             PreviewMode::PinOnly => ToggleKeyTarget::PinOnly,
         };
         match target {

@@ -1326,14 +1326,16 @@ impl PinScalingMode {
 
 pub const DEFAULT_PIN_SCALING_MODE: PinScalingMode = PinScalingMode::UntilResized;
 
-/// What this run shows at all, before either gate under it is asked: both hovers and pins, only
-/// hovers, or only pins. The **Preview Mode** submenu at the top of the tray, and the first of
+/// What this run shows at all, before either gate under it is asked: both hovers and pins,
+/// hovers with pins taken up only by promoting a hover already on screen, only hovers, or
+/// only pins. The **Preview Mode** submenu at the top of the tray, and the first of
 /// the two gates every preview answers to — `preview_enabled` and `pin_enabled` stand *after* it
 /// (see `AppConfig::hover_gate_allows` and `AppConfig::pin_gate_allows`), which is what makes the
 /// toggle key a second gate rather than a second mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PreviewMode {
     Both,
+    HoverPromotion,
     HoverOnly,
     PinOnly,
 }
@@ -1342,6 +1344,7 @@ impl PreviewMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Both => "both",
+            Self::HoverPromotion => "hover_promotion",
             Self::HoverOnly => "hover_only",
             Self::PinOnly => "pin_only",
         }
@@ -1350,6 +1353,12 @@ impl PreviewMode {
     pub(super) fn from_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "both" | "both_mode" => Some(Self::Both),
+            "hover_promotion"
+            | "hover_plus_promotion"
+            | "hover_preview_promotion"
+            | "hover_preview_plus_promotion"
+            | "hover promotion"
+            | "hover preview + promotion" => Some(Self::HoverPromotion),
             "hover_only" | "hover_preview_only" | "hover only" | "hover preview only" | "hover" => {
                 Some(Self::HoverOnly)
             }
@@ -1362,11 +1371,22 @@ impl PreviewMode {
 
     /// Whether this mode lets a hover be raised at all, gates asked afterwards.
     pub fn allows_hover(self) -> bool {
-        matches!(self, Self::Both | Self::HoverOnly)
+        matches!(self, Self::Both | Self::HoverOnly | Self::HoverPromotion)
     }
 
-    /// Whether this mode lets a pin be taken up at all, gates asked afterwards.
+    /// Whether this mode lets a pin be taken up at all, gates asked afterwards. In
+    /// `HoverPromotion` the pin key is still watched and a hover on screen may still be
+    /// promoted by it; what the mode refuses is a pin raised with nothing on screen
+    /// (see `allows_cold_pin`).
     pub fn allows_pin(self) -> bool {
+        matches!(self, Self::Both | Self::PinOnly | Self::HoverPromotion)
+    }
+
+    /// Whether this mode lets the pin key raise a pin where no hover is on screen to
+    /// promote: the cold press. `HoverPromotion` answers no — there, a press with
+    /// nothing alive on screen pins nothing, and only a hover already up (settled, or
+    /// settled under an owed promotion) may become the pin.
+    pub fn allows_cold_pin(self) -> bool {
         matches!(self, Self::Both | Self::PinOnly)
     }
 }
@@ -1375,8 +1395,9 @@ pub const DEFAULT_PREVIEW_MODE: PreviewMode = PreviewMode::Both;
 
 /// What the toggle key turns on and off under the mode: both gates, the hover gate, or the pin
 /// gate. The **Preview Mode → Toggle Key** submenu, and a gate *after* the mode rather than a
-/// mode of its own: in `Both` the key flips what this names, and in either solo mode there is
-/// only the one gate standing to flip, so the choice is not offered there (see
+/// mode of its own: in `Both` the key flips what this names, and in every other mode there is
+/// only the one gate standing to flip (the hover gate in `HoverOnly` and `HoverPromotion`, the
+/// pin gate in `PinOnly`), so the choice is not offered there (see
 /// `tray::toggle_by_the_toggle_key`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToggleKeyTarget {

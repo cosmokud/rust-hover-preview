@@ -662,7 +662,12 @@ pub fn run_preview_window() {
                     && !page_is_on_the_way(&owed_path)
                 {
                     cold_promote_owed = None;
-                    pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                    // The fallback is the cold road, and a mode with no cold road
+                    // (`HoverPromotion`) drops the press here instead: its hover never
+                    // settled on the file, so there is nothing alive to promote.
+                    if cold_pin_invocation_allowed() {
+                        pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                    }
                 }
             }
 
@@ -720,6 +725,26 @@ pub fn run_preview_window() {
                     pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
                 {
                     pin_request = Some(request);
+                } else if !cold_pin_invocation_allowed() {
+                    // **Promotion-only mode** (`Hover Preview + Promotion`): the cold road below
+                    // is refused entire, owed fallback included — a press with nothing on
+                    // screen pins nothing, whatever the pointer file names. What a press may
+                    // still do is promote the hover already alive: a settled one was answered
+                    // above, and one still loading — a spinner where its preview will be — is
+                    // owed that same promotion the moment it settles on its file (see
+                    // `cold_promote_owed` above, whose fallback this mode also refuses). The
+                    // pointer file a held-back tick published is spent either way, so a name
+                    // this press refused cannot answer a later one.
+                    let _ = take_the_cold_pins_file();
+                    if cold_promote_owed.is_none()
+                        && (!crate::app::seam::the_pin_is_up() || pinned())
+                    {
+                        if let Some(shown) =
+                            session.current_show().as_ref().and_then(show_path).cloned()
+                        {
+                            cold_promote_owed = Some((shown, Instant::now()));
+                        }
+                    }
                 } else if let Some(path) = take_the_cold_pins_file() {
                     // **A press with nothing on screen names the file under the hand**, and the hook
                     // is what wrote that name down: the pointer is resolved by the side that watches
@@ -2997,7 +3022,15 @@ pub fn run_preview_window() {
                             if pin_always_on_top() || !pin_update_move_to_top() {
                                 PIN_FRONT_OWED.store(false, Ordering::SeqCst);
                             }
-                            if !pin_invocation_allowed() {
+                            // A window of its own spends this ask without acting on it, exactly
+                            // as it spends the tray's ask to come down (`PIN_END_REQUESTED`):
+                            // a detached pin ends only by its own window's roads, whatever the
+                            // gates now say. A standing pin the gates close on in any other
+                            // mode still comes down here — nothing else would ever take it
+                            // down — but the hover gate alone never closes on one: it is not
+                            // part of `pin_gate_allows`, so a pin promoted under a hover
+                            // stands through the toggle key turning hovers off.
+                            if !pin_invocation_allowed() && !crate::app::detach::is_detached() {
                                 pin_request = Some(end_pin_state(Reason::SwitchedOff));
                             } else {
                                 apply_pin_topmost_change(hwnd);

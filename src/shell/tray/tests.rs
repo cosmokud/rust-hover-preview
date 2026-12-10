@@ -1299,6 +1299,10 @@ fn the_renamed_rows_say_what_they_do() {
     assert_eq!(system_menu_label("0.4.0"), "System (v0.4.0)");
     assert_eq!(preview_mode_label(PreviewMode::Both), "Both Mode (Default)");
     assert_eq!(
+        preview_mode_label(PreviewMode::HoverPromotion),
+        "Hover Preview + Promotion"
+    );
+    assert_eq!(
         preview_mode_label(PreviewMode::HoverOnly),
         "Hover Preview Only"
     );
@@ -2560,10 +2564,11 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
 }
 
 /// The tray leads **Enable Preview**, **Preview Mode**, **Pin Mode**; the middle one reads its
-/// three modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
-/// row is greyed while a solo mode stands, there being only the one gate under it to flip.
+/// four modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
+/// row is greyed while any mode but `Both` stands, there being only the one gate under it to
+/// flip (in `HoverPromotion`, the hover gate).
 #[test]
-fn the_preview_mode_submenu_leads_with_its_three_modes_then_the_two_keys() {
+fn the_preview_mode_submenu_leads_with_its_four_modes_then_the_two_keys() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
         HMENU, MFS_GRAYED, MF_BYPOSITION,
@@ -2597,6 +2602,7 @@ fn the_preview_mode_submenu_leads_with_its_three_modes_then_the_two_keys() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     for (mode, toggle_greyed) in [
         (PreviewMode::Both, false),
+        (PreviewMode::HoverPromotion, true),
         (PreviewMode::PinOnly, true),
         (PreviewMode::HoverOnly, true),
     ] {
@@ -2624,13 +2630,14 @@ fn the_preview_mode_submenu_leads_with_its_three_modes_then_the_two_keys() {
             rows_of(preview_mode_menu),
             vec![
                 Some("Both Mode (Default)".to_string()),
+                Some("Hover Preview + Promotion".to_string()),
                 Some("Hover Preview Only".to_string()),
                 Some("Pin Mode Only".to_string()),
                 None,
                 Some("Trigger Key (Alt)".to_string()),
                 Some("Toggle Key (F7)".to_string()),
             ],
-            "the three modes, a rule, then the two keys ({mode:?})"
+            "the four modes, a rule, then the two keys ({mode:?})"
         );
 
         let toggle_menu = submenu_named(preview_mode_menu, "Toggle Key (F7)")
@@ -2645,19 +2652,20 @@ fn the_preview_mode_submenu_leads_with_its_three_modes_then_the_two_keys() {
             "what the key turns under the mode ({mode:?})"
         );
 
-        let toggle_state = unsafe { GetMenuState(preview_mode_menu, 5, MF_BYPOSITION) };
+        let toggle_state = unsafe { GetMenuState(preview_mode_menu, 6, MF_BYPOSITION) };
         assert_eq!(
             toggle_state & MFS_GRAYED.0 != 0,
             toggle_greyed,
-            "the toggle key's row is greyed exactly while a solo mode stands ({mode:?})"
+            "the toggle key's row is greyed exactly while a mode but Both stands ({mode:?})"
         );
 
         let _ = unsafe { DestroyMenu(menu) };
     }
 }
 
-/// One press of the toggle key flips the gate it names under the mode standing, and in a solo
-/// mode the one gate standing there is, whatever target the last `Both` left named.
+/// One press of the toggle key flips the gate it names under the mode standing, and in any
+/// mode but `Both` the one gate standing there is (the hover gate in `HoverPromotion` too),
+/// whatever target the last `Both` left named.
 #[test]
 fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -2709,6 +2717,28 @@ fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
         flipped(true, true, PreviewMode::HoverOnly, ToggleKeyTarget::PinOnly),
         (false, true),
         "in solo hover the key turns the hover gate, whatever target is still named"
+    );
+    assert_eq!(
+        flipped(
+            true,
+            true,
+            PreviewMode::HoverPromotion,
+            ToggleKeyTarget::PinOnly
+        ),
+        (false, true),
+        "in hover + promotion the key turns the hover gate, whatever target is still named: \
+         the pin gate stands, so a pin already up stands through it, but with no hover to \
+         raise there is nothing left anywhere for the pin key to promote"
+    );
+    assert_eq!(
+        flipped(
+            false,
+            true,
+            PreviewMode::HoverPromotion,
+            ToggleKeyTarget::Both
+        ),
+        (true, true),
+        "and the same press turns the hover gate back on, the pin gate standing throughout"
     );
 }
 

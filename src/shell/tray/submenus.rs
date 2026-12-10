@@ -306,6 +306,7 @@ pub(super) fn pin_update_label() -> &'static str {
 pub(super) fn preview_mode_label(mode: PreviewMode) -> &'static str {
     match mode {
         PreviewMode::Both => "Both Mode (Default)",
+        PreviewMode::HoverPromotion => "Hover Preview + Promotion",
         PreviewMode::HoverOnly => "Hover Preview Only",
         PreviewMode::PinOnly => "Pin Mode Only",
     }

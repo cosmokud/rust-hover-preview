@@ -1324,7 +1324,7 @@ fn pin_scaling_mode_defaults_and_round_trips_through_ini() {
     );
 }
 
-/// The Preview Mode submenu's three answers and the toggle key's three targets, each from its
+/// The Preview Mode submenu's four answers and the toggle key's three targets, each from its
 /// own key, with the mode the gate in front of both switches and the target naming what the
 /// toggle key flips under it. A file written before either existed reads as `Both` and a hover
 /// target — the run every older file was already having.
@@ -1369,6 +1369,39 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     // The mode is the gate in front: solo pin answers no hover whatever the toggle gate holds,
     // and a gate flipped off answers no either way round the mode.
     assert!(!read_back.hover_gate_allows() && read_back.pin_gate_allows());
+
+    // Hover + promotion reads back under its own spelling, allows both gates — a hover may be
+    // raised and promoted — but refuses the cold press: a pin there is only ever a hover that
+    // was already alive (see `PreviewMode::allows_cold_pin`).
+    let promotion = AppConfig {
+        preview_mode: PreviewMode::HoverPromotion,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&promotion.to_ini());
+    let mut read_promotion = Ini::new();
+    read_promotion.read(text).expect("valid ini");
+    assert_eq!(
+        read_promotion.get(CONFIG_SECTION, "preview_mode"),
+        Some("hover_promotion".to_string())
+    );
+    let promotion = read_file(&mut read_promotion);
+    assert_eq!(promotion.preview_mode, PreviewMode::HoverPromotion);
+    assert!(
+        promotion.hover_gate_allows()
+            && promotion.pin_gate_allows()
+            && !promotion.cold_pin_gate_allows(),
+        "promotion allows the hover and the pin it promotes, and no cold pin"
+    );
+    // The toggle key's hover gate off leaves the pin gate standing — a pin already up stands
+    // through it — while no hover can be raised for the pin key to promote.
+    let promotion_hover_off = AppConfig {
+        preview_mode: PreviewMode::HoverPromotion,
+        preview_enabled: false,
+        ..AppConfig::default()
+    };
+    assert!(!promotion_hover_off.hover_gate_allows() && promotion_hover_off.pin_gate_allows());
+    assert!(PreviewMode::Both.allows_cold_pin() && PreviewMode::PinOnly.allows_cold_pin());
+    assert!(!PreviewMode::HoverOnly.allows_cold_pin());
     let hover_off = AppConfig {
         preview_enabled: false,
         ..AppConfig::default()
