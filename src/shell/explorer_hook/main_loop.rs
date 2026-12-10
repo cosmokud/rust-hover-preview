@@ -280,7 +280,8 @@ pub fn run_explorer_hook() {
             // the user put up comes down on its own close button, on `Pin Mode → Enable` off, on the key the
             // row asks for, or on its media going away. `Enable Preview` says that nothing may be *raised*
             // here, which is why the pin stays (see `request_pin_end`).
-            if !pin_may_stand && crate::app::seam::the_pin_is_up() {
+            let pin_is_up = crate::app::seam::the_pin_is_up();
+            if !pin_may_stand && pin_is_up {
                 request_pin_end();
             }
             // **A run with no hovers still has a file under a hand, and still has a pin key.** What the
@@ -293,17 +294,29 @@ pub fn run_explorer_hook() {
                 .flatten()
                 .and_then(|pointer| get_file_under_cursor(&mut resolver, &pointer));
             crate::app::seam::publish_the_pointer_file(under_the_pointer.as_deref());
-            // A held key has to be noticed the moment it is released, so the poll stays quick while the
-            // trigger is what is holding previews back, and slows down only when previews are turned off
-            // outright. **A run with a pin key is never one of those**: the pointer is resolved every tick
-            // above, so the name a press is answered with is at most one tick old, and a long sleep would be
-            // a press answered half a second late with whatever was under the hand when it began.
-            crate::app::seam::wait_for_the_tray(if previews_allowed && !pin_may_stand {
-                LONG_SLEEP_MS
-            } else {
-                tick_ms
-            });
-            continue;
+            // **A standing pin is followed on a held-back tick too, so this tick falls through to
+            // the pin's own below rather than ending here.** The pin-up tick is the only place
+            // `Update Preview` follows a pick (a click, the keyboard, the listing's selection, a
+            // bubble's held pick), the only place an outside press puts the pin's menu away, and
+            // the only place the press bits a click is known by are spent: ending the tick here
+            // left a pin that may stand standing and deaf in exactly the run its cold take-up was
+            // built for, `Enable Preview` off. A pin that may not stand is being ended above and
+            // is followed nowhere; a pin that is not up has no tick to fall through to (see
+            // `a_standing_pin_is_followed`).
+            if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
+                // A held key has to be noticed the moment it is released, so the poll stays quick while the
+                // trigger is what is holding previews back, and slows down only when previews are turned off
+                // outright. **A run with a pin key is never one of those**: the pointer is resolved every tick
+                // above, so the name a press is answered with is at most one tick old, and a long sleep would be
+                // a press answered half a second late with whatever was under the hand when it began.
+                crate::app::seam::wait_for_the_tray(if previews_allowed && !pin_may_stand {
+                    LONG_SLEEP_MS
+                } else {
+                    tick_ms
+                });
+                continue;
+            }
+            // Followed: fall through to the pin's own tick below, which waits its tick at its end.
         }
 
         // A pin that has just been closed is a pointer that is on something new. The file the
@@ -1877,6 +1890,16 @@ pub(super) fn previews_are_held_back(previews_allowed: bool, preview_enabled: bo
 /// `request_pin_end` and `publish_the_pointer_file`).
 pub(super) fn a_pin_may_stand(pin_enabled: bool) -> bool {
     pin_enabled
+}
+
+/// Whether a tick whose previews are held back still runs the pin's own tick below it: where a pin
+/// may stand and one is up. `Enable Preview` off holds hovers back and nothing else, so a pin in
+/// such a run is followed exactly as one is in a run with previews on — `Update Preview`, the
+/// menu's outside-press dismissal and the press bits all live in that tick. A pin that may not
+/// stand is being ended by the tick above and is followed nowhere, and where no pin is up the
+/// held-back tick is the whole tick, as it was (see `previews_are_held_back`).
+pub(super) fn a_standing_pin_is_followed(pin_may_stand: bool, pin_is_up: bool) -> bool {
+    pin_may_stand && pin_is_up
 }
 
 /// Write down who is in front when the gate decides that no listing can be reached: the window, its

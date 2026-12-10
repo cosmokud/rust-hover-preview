@@ -2,6 +2,10 @@
 
 ## [0.6.9] - Unreleased
 
+### Fixed
+
+- **Pin Mode works with `Enable Preview` off.** A pin taken up by Space or the middle button in a run with previews switched off stood on screen but followed nothing behind it: `Pin Mode → Update Preview` never showed it the next file picked in the listing — by click, by keyboard, by the listing's selection, or into its bubble — and an outside press never put its menu away. The Explorer hook's no-previews tick ended before the pin's own tick, which is the only place those answers are made, so the pin was kept alive by the tick that refused to follow it. That tick now falls through to the pin's own where a pin may stand and one is up, so a spacebar-only run follows picks exactly as a hover run does; `Pin Mode → Enable` off and the trigger key's `Affect Pin Mode` row still end a pin as before, and turning previews back on changes nothing about a standing pin.
+
 ## [0.6.8] - 2026-12-10
 
 ### Added
