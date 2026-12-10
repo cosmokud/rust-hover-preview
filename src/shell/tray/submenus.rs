@@ -403,10 +403,10 @@ pub(super) fn append_pin_nav_menu(
     let _ = menu_guard.append_to(parent, MF_STRING, w!("Navigation"));
 }
 
-/// What the `QoL` submenu's one row is called: the chord that now asks for the menu the
-/// plain right-click used to, which is the whole of what turning it on changes.
+/// What the `QoL` submenu's one row is called: named for the click it changes, which is
+/// the whole of what turning it on changes — `Ctrl`+right-click asks for the menu either way.
 pub(super) fn pin_ctrl_right_click_menu_label() -> &'static str {
-    "Ctrl + Right Click for Menu"
+    "Plain Right Click Navigates"
 }
 
 /// The `QoL` submenu: small quarters of a pin's own hand that are a taste rather than a

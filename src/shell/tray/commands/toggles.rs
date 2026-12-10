@@ -554,7 +554,7 @@ pub(in super::super) fn toggle_pin_pause_audio() {
 }
 
 /// Whether a plain right-click on a pin navigates and `Ctrl`+right-click asks for its menu,
-/// from `Pin Mode -> QoL -> Ctrl + Right Click for Menu`.
+/// from `Pin Mode -> QoL -> Plain Right Click Navigates`.
 ///
 /// **Nothing on screen changes and nothing is told.** The switch is read at the press, on
 /// the preview loop, and a pin already up answers its next right-click the new way; a pin
