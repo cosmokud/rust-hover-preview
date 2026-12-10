@@ -1447,9 +1447,14 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_INSTALL_BASE,
             ID_TRAY_INSTALL_BASE + INSTALL_COMMANDS,
         ),
-        // And the mpv installs the `Components → Videos → MPV` submenu lists, wider than any
+        // And the mpv installs the `Engine → Video Engine → MPV` submenu lists, wider than any
         // machine's install list is likely to be.
         (ID_TRAY_MPV_BASE, ID_TRAY_MPV_BASE + MPV_COMMANDS),
+        // And the FFmpeg installations its submenu lists, the same slack.
+        (
+            ids::ID_TRAY_FFMPEG_PATH_BASE,
+            ids::ID_TRAY_FFMPEG_PATH_BASE + ids::FFMPEG_COMMANDS,
+        ),
         // The video-engine rows, a base plus one id per engine: the run is now as wide as the
         // slack before the config row at 1040, so the next engine added would land on it.
         (

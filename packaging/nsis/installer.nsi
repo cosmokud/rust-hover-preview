@@ -815,7 +815,7 @@ Function MPVInstalled
 FunctionEnd
 
 ; FFmpeg is asked for the player beside the app first, which is where an unpacked copy sits and
-; where the app looks before it looks anywhere else (see `codecs::find_ffplay`), then in a folder
+; where the app looks before it looks anywhere else (see `codecs::ffmpeg_folders`), then in a folder
 ; on the `PATH`, and then in what winget leaves: the `Links` shim is what a portable package
 ; always gets, while the package folder itself holds a build folder one level deeper still
 ; (`ffmpeg-7.1-full_build\bin`), which the scan below does not walk.

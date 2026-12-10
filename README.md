@@ -164,7 +164,7 @@ Runs on any processor Windows 11 itself supports: the build asks for SSE4.2 and 
 
 ### Optional: Enable Video Preview with mpv
 
-For smoother playback and a better picture, install mpv: videos then play through it automatically, using your graphics card, with subtitles just working. The app finds `mpv.exe` beside itself, in your `PATH`, in `MPV Player` under Program Files, and in SVP 4's `mpv64`; where more than one is found, **Components → Videos → MPV** lets you pick which one plays.
+For smoother playback and a better picture, install mpv: videos then play through it automatically, using your graphics card, with subtitles just working. The app finds `mpv.exe` beside itself, in your `PATH`, in `MPV Player` under Program Files, and in SVP 4's `mpv64`; where more than one is found, **Engine → Video Engine → MPV** lists them all — and `(…)` there points at a copy of your own that detection does not know, on the `PATH` or off it.
 
 **Option A: winget**
 
@@ -186,7 +186,7 @@ mpv --version
 
 ### Optional: Enable Video Preview and Advanced Audio Processing with FFmpeg
 
-FFmpeg adds the video formats and the audio ones Windows does not decode — the `[ffmpeg]` list, and the `[audio]` names Windows' own decoders do not reach. It also plays any `[video]` name the media engine turns down, or every video there is, where **Engine → Video Engine** names FFmpeg. `ffplay` and `ffprobe` need to be in your `PATH`.
+FFmpeg adds the video formats and the audio ones Windows does not decode — the `[ffmpeg]` list, and the `[audio]` names Windows' own decoders do not reach. It also plays any `[video]` name the media engine turns down, or every video there is, where **Engine → Video Engine** names FFmpeg. The app finds the three programs beside itself, on the `PATH`, and in a `winget` install's own folder; **Engine → Video Engine → FFmpeg** lists every installation found, and `(…)` there points at one of your own — pick any of `ffmpeg.exe`, `ffplay.exe` or `ffprobe.exe` in its folder, and all three are taken from there.
 
 **Option A: winget**
 
