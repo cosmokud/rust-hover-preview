@@ -395,6 +395,49 @@ pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
     set_office_engine_path(engine, Some(&path));
 }
 
+/// Point one ArtCraft trio member at the program it will run — the detected one where
+/// `path` is `None`, a picked one where it is not — **without making the trio the engine**.
+///
+/// The exe rows under ArtCraft are selectors for a program and nothing more, unlike the
+/// LibreOffice and ONLYOFFICE rows above, where picking a row also chooses the engine:
+/// the trio is chosen by its `Enabled` row alone, and a click that only means "run this
+/// `.exe` instead" must not put a whole office suite's worth of converters in force.
+pub(in super::super) fn set_artcraft_engine_path(engine: OfficeEngine, path: Option<&Path>) {
+    if !matches!(
+        engine,
+        OfficeEngine::WordCraft | OfficeEngine::GridCraft | OfficeEngine::DeckCraft
+    ) {
+        return;
+    }
+
+    let chosen = path.map(|path| path.to_string_lossy().into_owned());
+
+    publish_config_change(
+        |config| match engine {
+            OfficeEngine::WordCraft => {
+                config.wordcraft_path = chosen.unwrap_or_default();
+            }
+            OfficeEngine::GridCraft => {
+                config.gridcraft_path = chosen.unwrap_or_default();
+            }
+            OfficeEngine::DeckCraft => {
+                config.deckcraft_path = chosen.unwrap_or_default();
+            }
+            _ => {}
+        },
+        &[PreviewMessage::StopEngines],
+    );
+}
+
+/// Ask the user for the program one ArtCraft trio member runs, and point it there.
+pub(in super::super) fn browse_artcraft_engine_path(engine: OfficeEngine) {
+    let Some(path) = pick_program(engine) else {
+        return;
+    };
+
+    set_artcraft_engine_path(engine, Some(&path));
+}
+
 /// The file dialog behind the picker, started at whatever program is in use now.
 fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
     let current = match engine {

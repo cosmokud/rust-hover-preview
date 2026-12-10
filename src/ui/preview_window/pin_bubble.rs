@@ -1022,6 +1022,10 @@ pub(super) fn grab_bubble_frame(box_: ScreenRegion) {
 /// bubble is up before it answers.
 pub(super) fn grab_the_pages_first(side: u32) -> Option<Vec<u8>> {
     let path = pinned_path()?;
+    // The file the pin names is the document; the page in it is the cached whole PDF where an
+    // engine converted one (see `pdf_viewer::viewer_pdf_for`), which is the file Chromium has
+    // open and the only one of the two the PDF reader can read page one of.
+    let path = crate::engines::pdf_viewer::viewer_pdf_for(&path).unwrap_or(path);
 
     // The reader is `Windows.Data.Pdf`, which needs an apartment of its own, and this is a thread
     // that has none: the same call a hover's or a pin's loader takes before its first read (see

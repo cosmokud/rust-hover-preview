@@ -351,6 +351,19 @@ fn key(source: &Path, engine: &str) -> String {
     }
 }
 
+/// The engine name a whole-document artifact is kept under, for an engine whose hover
+/// artifact is a ranged first page instead (see `cli_office_render` and
+/// `libreoffice_render`, which name the two artifacts apart this way).
+///
+/// The name is the engine's own with `-full` added, which is part of the key the same way
+/// the engine is: the hover's one page and the whole document are two artifacts of one
+/// version of one document, kept side by side in the one folder and counted against the
+/// one budget, and neither is ever handed back as the other. An engine with no ranged
+/// hover keeps the one artifact under its own name and never asks for this one.
+pub(crate) fn whole_engine(engine: &str) -> String {
+    format!("{engine}-full")
+}
+
 /// Whether `engine` is one of the four Office engines, whose pages carry the engine's name
 /// in their file name (see `key`).
 fn is_office_engine(engine: &str) -> bool {

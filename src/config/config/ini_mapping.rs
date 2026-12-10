@@ -611,6 +611,16 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "gridcraft_path",
+            Some(self.gridcraft_path.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "deckcraft_path",
+            Some(self.deckcraft_path.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "video_subtitles",
             Some(self.video_subtitles.to_string()),
         );
@@ -1470,6 +1480,12 @@ impl AppConfig {
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "wordcraft_path") {
             self.wordcraft_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "gridcraft_path") {
+            self.gridcraft_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "deckcraft_path") {
+            self.deckcraft_path = sanitize_program_path(&value);
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "video_subtitles") {
             self.video_subtitles = value;

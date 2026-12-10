@@ -342,6 +342,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
         always_on_top: true,
         hovered: None,
         pressed: None,
+        loading: None,
     };
     paint_caption(&surface, &palette, &caption, 96);
 
@@ -395,6 +396,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
             always_on_top: true,
             hovered: None,
             pressed: None,
+            loading: None,
         };
         paint_caption(&surface, &palette, &caption, 96);
         surface.pixels()
@@ -429,6 +431,71 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
             "a caption {width} wide gave the name room beside buttons it had given up"
         );
     }
+}
+
+/// A wait puts its arc at the left of the name, in the strip's own rows, and the name
+/// starts right of the arc's box while it is up: the band's own arc is covered where a
+/// viewer stands in the band, and the caption is the one place the wait can be seen
+/// while a document is up (see `Caption::loading`).
+#[test]
+fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
+    let palette = ChromePalette {
+        background: [250, 250, 250],
+        foreground: [30, 30, 30],
+        accent: [10, 90, 200],
+        blue: [97, 175, 239],
+        number: [209, 154, 102],
+        dark: false,
+    };
+    let (width, height) = (520u32, 30u32);
+    let strip = |loading: Option<f32>| {
+        let surface = DibSurface::create(width, height).expect("a surface");
+        let caption = Caption {
+            detachable: true,
+            title: "notes.txt",
+            read_only: false,
+            maximized: false,
+            maximizable: true,
+            always_on_top: true,
+            hovered: None,
+            pressed: None,
+            loading,
+        };
+        paint_caption(&surface, &palette, &caption, 96);
+        surface.pixels()
+    };
+    let idle = strip(None);
+    let waiting = strip(Some(0.7));
+
+    let at = |pixels: &[u8], x: u32, y: u32| {
+        let index = (y as usize * width as usize + x as usize) * 4;
+        [pixels[index + 2], pixels[index + 1], pixels[index]]
+    };
+    let ink = |pixels: &[u8], x: u32, y: u32| at(pixels, x, y) != palette.background;
+
+    // The arc is drawn in the left of the strip, in the rows the name stands in.
+    let arc_drawn =
+        (0..48).any(|x| (3..height - 3).any(|y| ink(&waiting, x, y) && !ink(&idle, x, y)));
+    assert!(
+        arc_drawn,
+        "a wait up drew its arc at the left of the caption"
+    );
+
+    // And the name no longer stands where it stood: glyphs the idle strip drew in the
+    // arc's own ground are background in the waiting one, because the run started right
+    // of the arc's box.
+    let pushed = (0..120)
+        .filter_map(|x| (3..height - 3).find(|&y| ink(&idle, x, y)).map(|y| (x, y)))
+        .filter(|&(x, y)| !ink(&waiting, x, y))
+        .count();
+    assert!(
+        pushed > 10,
+        "the name was pushed right clear of the arc ({pushed} glyph pixels vacated)"
+    );
+
+    // And the name is still there, right of where it was.
+    let name_still_said = (40..240).any(|x| (3..height - 3).any(|y| ink(&waiting, x, y)));
+    assert!(name_still_said, "and the name is still said beside the arc");
 }
 
 /// A pin with nothing to maximize — a sound's card — carries the two buttons that mean
@@ -527,6 +594,7 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
             always_on_top: true,
             hovered: Some(CaptionButton::OpenWith),
             pressed: None,
+            loading: None,
         };
         paint_caption(&surface, &palette, &caption, 96);
 
@@ -585,6 +653,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         always_on_top: true,
         hovered: Some(CaptionButton::OpenWith),
         pressed: None,
+        loading: None,
     };
     let surface = DibSurface::create(600, 30).expect("a surface");
 
@@ -1231,6 +1300,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
             always_on_top,
             hovered,
             pressed,
+            loading: None,
         };
         paint_caption(&surface, &palette, &caption, 96);
         surface.pixels().to_vec()
@@ -1438,6 +1508,7 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
                 always_on_top: true,
                 hovered: None,
                 pressed: None,
+                loading: None,
             };
             paint_caption(&surface, &palette, &caption, dpi);
             surface.pixels()
@@ -1505,6 +1576,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
             always_on_top: true,
             hovered: None,
             pressed: None,
+            loading: None,
         };
         paint_caption(&surface, &palette, &caption, 96);
         surface.pixels()

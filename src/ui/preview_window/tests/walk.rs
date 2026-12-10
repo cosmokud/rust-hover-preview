@@ -1040,7 +1040,7 @@ fn the_pin_arc_leaves_the_band_it_is_drawn_over_except_where_it_is() {
     };
 
     let untouched = band(255);
-    pin_arc_set(Some(Duration::from_millis(500)));
+    pin_arc_set(Some(Instant::now() - Duration::from_millis(500)));
 
     let mut out = untouched.clone();
     paint_pin_spinner(&mut out, width, 0, height as i32);

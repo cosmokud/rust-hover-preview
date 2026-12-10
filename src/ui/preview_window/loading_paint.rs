@@ -165,19 +165,47 @@ pub(super) const PIN_ARC_HALO_SHADE: f32 = 12.0;
 pub(super) const PIN_ARC_REACH: i32 =
     (PIN_ARC_RADIUS + PIN_ARC_THICKNESS + PIN_ARC_HALO + 1.0) as i32;
 
-/// Publish a pinned window's arc — how long its wait has been running — or take it down, which
-/// is what a window that has answered, or a pin that has gone, is left with.
+/// Publish a pinned window's arc — the moment its wait began, counted from
+/// [`PIN_ARC_BASE`] — or take it down, which is what a window that has answered, or a pin
+/// that has gone, is left with.
+///
+/// The moment and not the wait's age: a paint reads how far round the arc has come as the
+/// time since that moment (`paint_pin_spinner`), so publishing the age — and republishing a
+/// larger age at every turn, as the loop does — would cancel the two against each other and
+/// hold the arc at the one angle it was first published at.
 ///
 /// A wait publishes nothing until it has run for the delay `spinner_delay_ms` names, because a
 /// load that answers inside the delay is a load the user never sees a spinner for, and that is
 /// the whole of what the delay is for (see `PinLoad::due`).
-pub(super) fn pin_arc_set(since: Option<Duration>) {
-    // A wait that has not run a whole millisecond is still a wait, so a `0` — which is how
-    // this says there is no arc — is never what a wait publishes.
+pub(super) fn pin_arc_set(started: Option<Instant>) {
+    // A wait that began in the base's first millisecond still publishes a moment, so a `0` —
+    // which is how this says there is no arc — is never what a wait publishes. A moment
+    // before the base (a wait begun before anything first asked the base for the time) reads
+    // as the base itself: the arc turns from there, which is a moment early and nothing else.
     PIN_ARC.store(
-        since.map_or(0, |since| (since.as_millis() as u64).max(1)),
+        started.map_or(0, |started| {
+            started
+                .checked_duration_since(*PIN_ARC_BASE)
+                .map_or(1, |offset| (offset.as_millis() as u64).max(1))
+        }),
         Ordering::Release,
     );
+}
+
+/// The angle the published wait's arc has turned to, and nothing where no wait is published:
+/// what a paint on the loop's thread (`paint_pin_spinner`) and the caption's own small arc
+/// beside the name (`pin_chrome::paint_caption`) both draw from, so the two turn together
+/// rather than at two rates.
+pub(super) fn pin_arc_angle() -> Option<f32> {
+    let since = PIN_ARC.load(Ordering::Acquire);
+    if since == 0 {
+        return None;
+    }
+
+    let elapsed = PIN_ARC_BASE
+        .elapsed()
+        .saturating_sub(Duration::from_millis(since));
+    Some(elapsed.as_secs_f32() * std::f32::consts::PI * 2.4)
 }
 
 /// Whether the band a pinned window's arc would be drawn over is a film.
@@ -208,10 +236,9 @@ pub(super) fn the_band_shows_a_film() -> bool {
 /// than the arc is a window whose wait is the caption changing, and half a ring is a mark
 /// rather than a wait.
 pub(super) fn paint_pin_spinner(out: &mut [u8], out_width: u32, band_top: i32, band_height: i32) {
-    let since = PIN_ARC.load(Ordering::Acquire);
-    if since == 0 {
+    let Some(angle) = pin_arc_angle() else {
         return;
-    }
+    };
 
     let band_top = band_top.max(0) as u32;
     let band_height = band_height.max(1) as u32;
@@ -229,11 +256,6 @@ pub(super) fn paint_pin_spinner(out: &mut [u8], out_width: u32, band_top: i32, b
     let right = ((centre_x as i32 + PIN_ARC_REACH) as u32).min(out_width - 1);
     let top = (centre_y as i32 - PIN_ARC_REACH).max(0) as u32;
     let bottom = ((centre_y as i32 + PIN_ARC_REACH) as u32).min(band_top + band_height - 1);
-
-    let elapsed = PIN_ARC_BASE
-        .elapsed()
-        .saturating_sub(Duration::from_millis(since));
-    let angle = elapsed.as_secs_f32() * std::f32::consts::PI * 2.4;
 
     let two_pi = std::f32::consts::PI * 2.0;
     let arc_length = std::f32::consts::PI * 1.5; // 270-degree arc
@@ -426,5 +448,48 @@ pub(super) fn overlay_loading_spinner(
                 pixels[idx + 2] = blend(pixels[idx + 2], 255, alpha);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The arc turns while a wait runs: two paints under one published wait, a turn's
+    /// cadence apart, draw it at two angles — the second differing from the first. A wait
+    /// published as its age instead of its start moment held the angle at whatever it was
+    /// when the wait began (the age and the clock cancel), which read as a spinner stuck
+    /// for the whole of a long wait (see `pin_arc_set`).
+    #[test]
+    fn a_published_wait_paints_a_turning_arc() {
+        let (width, height) = (200u32, 200u32);
+        let blank = || {
+            let mut surface = vec![40u8; (width as usize) * (height as usize) * 4];
+            for pixel in surface.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            surface
+        };
+
+        let started = Instant::now() - Duration::from_millis(500);
+        pin_arc_set(Some(started));
+
+        let mut first = blank();
+        paint_pin_spinner(&mut first, width, 0, height as i32);
+        assert_ne!(first, blank(), "a wait up is an arc drawn");
+
+        // The loop republishes the same start at every turn of the arc: the angle is the
+        // time since it, so a paint a cadence later draws the arc further round.
+        pin_arc_set(Some(started));
+        std::thread::sleep(Duration::from_millis(60));
+        let mut second = blank();
+        paint_pin_spinner(&mut second, width, 0, height as i32);
+
+        pin_arc_set(None);
+
+        assert_ne!(
+            first, second,
+            "and the arc a cadence later is not the arc it was: it is turning"
+        );
     }
 }

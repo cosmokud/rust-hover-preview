@@ -84,12 +84,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::engine_processes;
+use crate::config::config::{OfficeEngine, PreviewType};
 use crate::engines::webview_host::{
     self, create_controller, create_environment, file_url, new_browser_pids, pump_messages,
     register_navigation_completed, snapshot_browser_pids, wide, Area, PlacementSync,
     RevealState as Life, RevealStep as Step, StaApartment, WebView2Host,
 };
 use crate::engines::webview_preview::trace;
+use crate::formats::{calibre_formats, libre_formats, office_formats};
+use crate::readers::office_preview;
 
 /// The window class every viewer window is made of. It is asked of the desktop by the wheel seam
 /// (see `the_window_under`), which may take no lock, so the answer is a class name rather than a
@@ -375,6 +378,22 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area) -> bool {
     if path.as_os_str().is_empty() || owner == 0 {
         return false;
     }
+
+    // **The file asked for is the file Chromium opens, which is not always the file asked about.**
+    // A document an engine converted whole (see `viewer_pdf_for`) is asked for by its source name
+    // everywhere in the pin and opened by its cached PDF here, so the ask and the seat are keyed on
+    // the resolved file: a walk's navigation then compares resolved files with resolved files.
+    //
+    // **Nothing is opened where there is no resolved file.** A pin anticipated as a document
+    // while its whole conversion is still owed (a cold pin's stand-in) reaches this ask with the
+    // document's own name: opening that would hand Chromium the presentation itself, so the ask
+    // answers no and leaves no ask behind — the placement road asks again on its tick once the
+    // whole document has landed, which is what `a_placement_is_owed` is for (see
+    // `whole_pdf_is_owed`).
+    let Some(resolved) = viewer_pdf_for(path) else {
+        return false;
+    };
+    let path = resolved.as_path();
 
     // The placement road asks on every box change, and one pin's placement asks nothing of another
     // pin's file: the pair is what says whether a viewer is owed (see `the_ask_is_the_first`).
@@ -679,9 +698,33 @@ fn a_viewer_is_owed(owner: isize) -> bool {
 /// Let go of **this pin's** viewer for `path`, and — where it was the last one owed — of the browser
 /// and the thread. The same document pinned twice is two viewers, and one pin closing says nothing
 /// about the other (see `Close`).
+///
+/// **The file is resolved the way `open` resolved it.** An ask is keyed on the file the viewer was
+/// opened on — the cached PDF an engine converted, not the document it was converted from — so a
+/// close asked for by the document's own name (see `take_down_pinned_media`) is let go of under
+/// the resolved name, or it lets go of nothing and leaves the viewer standing over the file that
+/// replaced it. Where the resolved artifact is no longer there to resolve to (given up, or past
+/// the cache's budget), the owner's asks are let go of whole: one pin holds one document, so the
+/// ask that is not this file's name is still this pin's viewer to close.
 pub(crate) fn close(path: &Path, owner: isize) {
-    let left = match ASKED.lock() {
-        Ok(mut asked) => let_go_of_the_ask(&mut asked, path, owner),
+    let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
+
+    let (files, left) = match ASKED.lock() {
+        Ok(mut asked) => {
+            let before = asked.len();
+            let left = let_go_of_the_ask(&mut asked, &resolved, owner);
+            if left < before {
+                (vec![resolved], left)
+            } else {
+                let files: Vec<PathBuf> = asked
+                    .iter()
+                    .filter(|(_, asked_owner)| *asked_owner == owner)
+                    .map(|(asked_path, _)| asked_path.clone())
+                    .collect();
+                asked.retain(|(_, asked_owner)| *asked_owner != owner);
+                (files, asked.len())
+            }
+        }
         Err(_) => return,
     };
 
@@ -694,10 +737,9 @@ pub(crate) fn close(path: &Path, owner: isize) {
         return;
     };
 
-    let _ = held.sender.send(Command::Close {
-        path: path.to_path_buf(),
-        owner,
-    });
+    for file in files {
+        let _ = held.sender.send(Command::Close { path: file, owner });
+    }
 
     if left == 0 {
         // Dropping the channel is what ends the thread: it closes what it still holds — controller,
@@ -1147,13 +1189,131 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(showing: &Path, coming: 
     chromium_draws(showing) && chromium_draws(coming)
 }
 
-/// Whether this file is one a pin hands to Chromium's viewer: a page, and `PDF → Pin Mode → Full
-/// Mode` on (see `pdf_full_mode`).
+/// The file Chromium is given for `path`, where this app hands a pin to its viewer: the file
+/// itself for a page, and the whole-document PDF an engine already cached for a document or a
+/// book one converted. Nothing is started and nothing is waited on here — the answer is a read
+/// of the document cache, so a file whose conversion has not landed answers `None` and is pinned
+/// the way it was pinned before this road existed (its engine's one page, drawn here).
+///
+/// Only engines that convert whole are asked: LibreOffice and the command-line converters
+/// (ONLYOFFICE and the ArtCraft trio) for an Office document, LibreOffice for its own list,
+/// and the book engine for a book. Microsoft
+/// Office is not among them — its tier exports one page by design, and a page another engine drew
+/// is never opened as this engine's work, so an Office document in Microsoft Office's hands
+/// answers `None` here even where a stale converted PDF sits in the cache under another name.
+///
+/// **An engine whose hover is a ranged first page resolves its whole document, not its
+/// hover.** LibreOffice and the ArtCraft trio convert a first page for a hover and keep the
+/// whole document apart under the `-full` name (see `document_cache::whole_engine`), so the
+/// hover's artifact — one page, however whole-looking it is — is never the file Chromium is
+/// given: a pin of a document whose whole conversion has not landed answers `None` here and
+/// stands on the hover's page while it is waited for (see `whole_pdf_is_owed`).
+pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
+    if crate::readers::pdf_preview::is_pdf_file(path) {
+        return Some(path.to_path_buf());
+    }
+
+    if let Some(engine) = office_formats::page_engine(path) {
+        return match engine {
+            OfficeEngine::MicrosoftOffice => None,
+            // An engine whose hover is one ranged page: the whole document, kept apart under
+            // the `-full` name, is the only artifact a pin may open.
+            engine if engine.ranges_hover() => office_preview::whole_page_for(path, engine),
+            engine => office_preview::engine_page_for(path, engine),
+        };
+    }
+
+    if libre_formats::engine_page_kind(path) == Some(PreviewType::Libre) {
+        return office_preview::whole_page_for(path, OfficeEngine::LibreOffice);
+    }
+
+    if calibre_formats::is_engine_ebook(path) {
+        let page = crate::engines::calibre_render::rendered_page(path)?;
+        return crate::readers::pdf_preview::page_dimensions(&page)
+            .is_some()
+            .then_some(page);
+    }
+
+    None
+}
+
+/// The engine whose whole document a pin of `path` opens in the viewer, where that engine
+/// ranges its hover to a first page and so keeps the whole apart: LibreOffice or an ArtCraft
+/// member for an Office document, LibreOffice for a document of its own lists, and nothing
+/// for a file no ranged engine draws — Microsoft Office's one page, ONLYOFFICE's one
+/// conversion that is already whole, and a book, whose conversion is whole already.
+fn ranged_engine_for(path: &Path) -> Option<OfficeEngine> {
+    if let Some(engine) = office_formats::page_engine(path) {
+        return engine.ranges_hover().then_some(engine);
+    }
+
+    (libre_formats::engine_page_kind(path) == Some(PreviewType::Libre))
+        .then_some(OfficeEngine::LibreOffice)
+}
+
+/// Whether the whole document under the `-full` name is there, asked at the header only:
+/// what a wait polls (see `whole_pdf_is_owed`), where a dimensions parse per poll is a price
+/// nothing reads — the document is read for real where the viewer is asked for it
+/// (`viewer_pdf_for`).
+fn whole_pdf_is_present(path: &Path, engine: OfficeEngine) -> bool {
+    match engine {
+        OfficeEngine::LibreOffice => {
+            crate::engines::libreoffice_render::whole_rendered_page(path).is_some()
+        }
+        engine if engine.is_cli() => {
+            crate::engines::cli_office_render::whole_rendered_page(path, engine).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether the whole conversion for `path` was turned down: the mark under the `-full` name,
+/// which is what ends a pin's wait for it with the hover's page standing (see
+/// `whole_pdf_is_owed`).
+fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
+    match engine {
+        OfficeEngine::LibreOffice => crate::engines::libreoffice_render::whole_refused(path),
+        engine if engine.is_cli() => crate::engines::cli_office_render::whole_refused(path, engine),
+        _ => false,
+    }
+}
+
+/// Whether a pin of `path` is still owed the whole document: the row is on, a ranged engine
+/// draws the file, and its whole conversion is neither landed nor turned down.
+///
+/// This is the wait behind a pin of such a file — a settled take-up stands on the hover's
+/// first page, a cold pin or a walk stands on what it had, and the whole conversion runs
+/// behind the pin load until this answers no (see `pin_media_load`): landed, the pin swaps
+/// its page for the document in one step; turned down, it keeps the page and the wait comes
+/// down, because a document whose whole conversion failed is still a document the hover
+/// could show.
+pub(crate) fn whole_pdf_is_owed(path: &Path) -> bool {
+    pdf_full_mode()
+        && ranged_engine_for(path).is_some_and(|engine| {
+            !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
+        })
+}
+
+/// Ask the engine for the whole document for `path`, where a pin is owed one
+/// (see `whole_pdf_is_owed`): the conversion runs on the engine's own thread, and a whole
+/// already landed or already turned down asks for nothing.
+pub(crate) fn request_the_whole_pdf(path: &Path) {
+    match ranged_engine_for(path) {
+        Some(OfficeEngine::LibreOffice) => crate::engines::libreoffice_render::request_whole(path),
+        Some(engine) if engine.is_cli() => {
+            crate::engines::cli_office_render::request_whole(path, engine)
+        }
+        _ => {}
+    }
+}
+
+/// Whether this file is one a pin hands to Chromium's viewer: a file `viewer_pdf_for` resolves,
+/// and `PDF → Pin Mode → Full Mode` on (see `pdf_full_mode`).
 ///
 /// Read where a walk asks whether its browser is kept and where a pinned document's frame is worked
 /// out, and nowhere else.
 pub(crate) fn chromium_draws(path: &Path) -> bool {
-    pdf_full_mode() && crate::readers::pdf_preview::is_pdf_file(path)
+    pdf_full_mode() && viewer_pdf_for(path).is_some()
 }
 
 /// Whether a placement is owed for this pin's band rather than one already made — the one question the
@@ -1563,6 +1723,113 @@ mod tests {
         }
     }
 
+    /// A page resolves to itself, and a document or a book nothing has converted yet resolves
+    /// to nothing: the resolver starts nothing, so the second answer is a cache that holds no
+    /// whole PDF for the file under either name — the pin then stays on its engine's one page.
+    #[test]
+    fn a_page_resolves_to_itself_and_an_unconverted_document_to_nothing() {
+        let page = Path::new("report.pdf");
+
+        assert_eq!(viewer_pdf_for(page), Some(page.to_path_buf()));
+
+        for name in [
+            "pin-viewer-unconverted.docx",
+            "pin-viewer-unconverted.epub",
+            "drawing-pin-viewer-unconverted.wpd",
+        ] {
+            assert_eq!(
+                viewer_pdf_for(Path::new(name)),
+                None,
+                "{name} holds no cached whole PDF to open"
+            );
+        }
+    }
+
+    /// A one-page PDF a dimensions probe can read: what a stored whole document is made of
+    /// in the test below, whose xref offsets are this byte string's own.
+    const ONE_PAGE_PDF: &str = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /ProcSet [/PDF] >> >>\nendobj\n4 0 obj\n<< /Length 21 >>\nstream\nq 0 0 612 792 re f Q\nendstream\nendobj\nxref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000235 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n305\n%%EOF\n";
+
+    /// A hover's first page is never the whole document a pin opens: where an engine ranges
+    /// its hover, the resolver asks the `-full` artifact only, a hover page alone in the
+    /// cache resolves to nothing (the pin stands on that page and is owed the whole
+    /// conversion), and the whole conversion landed — or turned down — ends the owing.
+    #[test]
+    fn a_hover_first_page_is_not_the_whole_document_a_pin_opens() {
+        use crate::engines::document_cache;
+
+        // The dimensions probe is WinRT, which this thread takes the way a loader does.
+        crate::readers::pdf_preview::initialize_apartment();
+
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let source = folder.join("pin-viewer-whole-and-first.wpd");
+        std::fs::write(&source, b"a document").expect("a written document");
+
+        let libre = OfficeEngine::LibreOffice.as_str();
+        let whole = document_cache::whole_engine(libre);
+
+        // The hover's page is in hand and the whole conversion has not been asked for: the
+        // pin is owed it, and the resolver holds nothing to open.
+        document_cache::store(
+            &source,
+            libre,
+            document_cache::PageKind::Pdf,
+            b"%PDF-1.7 a page",
+        )
+        .expect("a kept hover page");
+        assert!(
+            whole_pdf_is_owed(&source),
+            "a ranged hover alone still owes the pin its whole document"
+        );
+        assert_eq!(
+            viewer_pdf_for(&source),
+            None,
+            "the hover's one page is never opened as the whole document"
+        );
+
+        // The whole conversion lands: the resolver answers it, and nothing is owed. The
+        // hover's page beside it is untouched — it is what a hover reads.
+        let kept = document_cache::store(
+            &source,
+            &whole,
+            document_cache::PageKind::Pdf,
+            ONE_PAGE_PDF.as_bytes(),
+        )
+        .expect("a kept whole document");
+        assert_eq!(
+            viewer_pdf_for(&source),
+            Some(kept.path.clone()),
+            "the whole document is the file the viewer is given"
+        );
+        assert!(
+            !whole_pdf_is_owed(&source),
+            "and a whole document in hand is owed nothing"
+        );
+        assert!(
+            crate::engines::libreoffice_render::rendered_page(&source).is_some(),
+            "the hover's page still stands beside it"
+        );
+
+        document_cache::forget(&source, &whole);
+        document_cache::forget(&source, libre);
+        let _ = std::fs::remove_file(&source);
+
+        // Turned down, the owing ends the same way: a pin told the whole conversion is not
+        // coming keeps the hover's page rather than waiting on it for good.
+        let refused = folder.join("pin-viewer-whole-refused.wpd");
+        std::fs::write(&refused, b"a document").expect("a written document");
+        assert!(whole_pdf_is_owed(&refused), "nothing asked for yet is owed");
+        document_cache::refuse(&refused, &whole);
+        assert!(
+            !whole_pdf_is_owed(&refused),
+            "a whole turns down ends the owing"
+        );
+        assert_eq!(viewer_pdf_for(&refused), None, "and opens nothing");
+
+        document_cache::forget(&refused, &whole);
+        let _ = std::fs::remove_file(&refused);
+    }
+
     /// It is revealed exactly once, and only by a document that arrived **at a box its pin published
     /// after the viewer was created**: the box it was created with is the band that stood before the
     /// pin was taken up on this file, and a window put up there is a second window beside the pin.
@@ -1888,6 +2155,113 @@ mod tests {
             let_go_of_the_ask(&mut asks, pdf, 22),
             0,
             "the last ask ends the thread"
+        );
+    }
+
+    /// Closing by a document's own name lets go of the viewer opened on its converted PDF:
+    /// an ask is keyed on the resolved file (`open`), so a close asked for by the source
+    /// name — the take-down a swap makes when the incoming file is a film or a picture —
+    /// resolves the same way, or it lets go of nothing and leaves the viewer standing
+    /// over the file that replaced the document. Where the artifact is gone, the owner's
+    /// asks go whole.
+    #[test]
+    fn closing_by_the_documents_name_lets_go_of_its_viewer() {
+        use crate::engines::document_cache;
+
+        crate::readers::pdf_preview::initialize_apartment();
+
+        let owner = 0xC105E;
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let source = folder.join("viewer-close-by-source.wpd");
+        std::fs::write(&source, b"a document").expect("a written document");
+
+        let whole = document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
+        let kept = document_cache::store(
+            &source,
+            &whole,
+            document_cache::PageKind::Pdf,
+            ONE_PAGE_PDF.as_bytes(),
+        )
+        .expect("a kept whole document");
+        assert_eq!(
+            viewer_pdf_for(&source),
+            Some(kept.path.clone()),
+            "the document resolves to its converted PDF, as at `open`"
+        );
+
+        // The ask stands under the resolved name, as `open` left it.
+        ASKED
+            .lock()
+            .expect("the asks")
+            .push((kept.path.clone(), owner));
+
+        close(&source, owner);
+
+        let still_asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !still_asked,
+            "closing by the document's name let go of the ask on its PDF"
+        );
+
+        // And where the artifact is no longer there to resolve to, the owner's ask goes
+        // whole rather than standing.
+        let gone = folder.join("viewer-close-artifact-gone.wpd");
+        std::fs::write(&gone, b"a document").expect("a written document");
+        ASKED
+            .lock()
+            .expect("the asks")
+            .push((kept.path.clone(), owner));
+        close(&gone, owner);
+        let still_asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !still_asked,
+            "and an unresolvable close still lets go of the pin's viewer"
+        );
+
+        document_cache::forget(&source, &whole);
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&gone);
+    }
+
+    /// Nothing is opened where there is no resolved file: a document whose whole conversion
+    /// has not landed — a cold pin anticipated as a document before its page exists whole —
+    /// answers no and leaves no ask behind, rather than handing Chromium the document
+    /// itself to open. The placement road asks again once the whole document lands.
+    #[test]
+    fn nothing_is_opened_without_a_resolved_file() {
+        let owner = 0xC105F;
+        let source = Path::new("viewer-open-unconverted.wpd");
+
+        assert!(
+            !open(
+                source,
+                owner,
+                Area {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            "an unconverted document opens nothing"
+        );
+        let asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !asked,
+            "and it leaves no ask behind for the placement road to mistake"
         );
     }
 

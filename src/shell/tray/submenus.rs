@@ -14,9 +14,10 @@
 
 use super::commands::open_link;
 use super::ids::{
-    AFK_TIMER_CHOICES_SECS, AUDIO_SCALE_CHOICES, AUDIO_SEEK_CHOICES, AVOID_CHOICES,
-    BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
-    ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
+    AFK_TIMER_CHOICES_SECS, ART_CRAFT_ENGINES, AUDIO_SCALE_CHOICES, AUDIO_SEEK_CHOICES,
+    AVOID_CHOICES, BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES,
+    DOCUMENT_SCALE_CHOICES, ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE,
+    ID_TRAY_ARTCRAFT_ENABLED, ID_TRAY_ARTCRAFT_PATH_BASE, ID_TRAY_AUDIO_SEEK_BASE,
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE, ID_TRAY_INSTALL_BASE,
     ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
@@ -1476,13 +1477,14 @@ pub(super) fn video_path_items(
 ///
 /// Every engine is listed, whether this machine has it or not. Microsoft Office is a flat
 /// row: it is reached through its own registration, so there is no program to point at.
-/// LibreOffice and the two command-line converters are popups instead, because each has a
-/// choice of its own under it: which program it runs, the one found on this machine or one
-/// the user points at. A Windows radio bullet cannot cross from a submenu to its parent
-/// row, so a popup engine carries no bullet of its own: when one is the engine, the bullet
-/// is on neither flat row and the single bullet sits on its active path row below, and an
-/// engine that is not in force has no bullet on either of its path rows at all (see
-/// `append_office_path_menu`).
+/// LibreOffice and ONLYOFFICE are popups instead, because each has a choice of its own
+/// under it: which program it runs, the one found on this machine or one the user points
+/// at. ArtCraft is a popup of its own below them (`append_artcraft_menu`), whose `Enabled`
+/// row carries its bullet inside the submenu. A Windows radio bullet cannot cross from a
+/// submenu to its parent row, so a popup engine carries no bullet of its own: when one is
+/// the engine, the bullet is on neither flat row and the single bullet sits on its active
+/// path row below, and an engine that is not in force has no bullet on either of its path
+/// rows at all (see `append_office_path_menu`).
 pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.office_engine;
 
@@ -1514,6 +1516,8 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     for engine in OFFICE_PATH_ENGINES {
         append_office_path_menu(office_menu, snap, engine);
     }
+
+    append_artcraft_menu(office_menu, snap);
 
     if selected == OfficeEngine::MicrosoftOffice {
         let _ = unsafe {
@@ -1590,7 +1594,7 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
 }
 
 /// One Office engine with a program of its own: the engine itself, and under it where that
-/// program comes from — LibreOffice's `soffice.exe` and the two converters alike.
+/// program comes from — LibreOffice's `soffice.exe` and ONLYOFFICE's alike.
 ///
 /// The parent row is plain — no bullet, no glyph in its label — because a bullet cannot cross
 /// from these rows to it. The bullet is here instead, and only where this engine is the one
@@ -1680,6 +1684,132 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
         for id in [base, base + 1] {
             let _ = unsafe { CheckMenuItem(menu, id as u32, (MF_BYCOMMAND | MF_UNCHECKED).0) };
         }
+    }
+
+    let label: Vec<u16> = engine
+        .label()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
+}
+
+/// The ArtCraft trio under one name: the `Enabled` row that chooses the trio as the
+/// Office engine, and under it each member's own two path rows.
+///
+/// `Enabled` is a bullet, not a switch of its own: it is checked exactly while ArtCraft
+/// is the engine in force, clicking it makes ArtCraft the engine, and the only way the
+/// bullet leaves it is choosing another engine in the menu above — there is no per-engine
+/// on/off beside the choice itself, for this engine any more than for the others. The
+/// member rows under it only say which program that member runs (see
+/// `append_artcraft_path_menu`); picking one never makes the trio the engine.
+///
+/// The row is greyed where no member's program is here at all: there is nothing to
+/// enable. The pickers under it stay reachable either way, the way every engine's does,
+/// because pointing one at a program is what gives it one to run.
+fn append_artcraft_menu(parent: HMENU, snap: &AppConfig) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+
+    append_labeled_item(
+        menu,
+        MF_STRING
+            | if OfficeEngine::ArtCraft.installed_in(snap) {
+                MF_ENABLED
+            } else {
+                MF_GRAYED
+            },
+        ID_TRAY_ARTCRAFT_ENABLED,
+        "Enabled",
+    );
+
+    if snap.office_engine == OfficeEngine::ArtCraft {
+        let _ = unsafe {
+            CheckMenuItem(
+                menu,
+                ID_TRAY_ARTCRAFT_ENABLED as u32,
+                (MF_BYCOMMAND | MF_CHECKED).0,
+            )
+        };
+    }
+
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+
+    for engine in ART_CRAFT_ENGINES {
+        append_artcraft_path_menu(menu, snap, engine);
+    }
+
+    let _ = menu_guard.append_to(parent, MF_STRING, w!("ArtCraft"));
+}
+
+/// One ArtCraft member's path rows: the detected program and the picker, saying only
+/// which `.exe` the member runs.
+///
+/// Unlike an engine row above, the bullet here is not the in-force mark — `Enabled`
+/// carries that — but the row naming the program in use, detected or pointed at,
+/// marked whether the trio is the engine or not, because choosing between the two
+/// programs is all these rows are for. Where neither is there, no row is marked and
+/// the detected row is greyed, exactly as an engine's own rows read.
+fn append_artcraft_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+
+    let Some(position) = ART_CRAFT_ENGINES
+        .iter()
+        .position(|listed| *listed == engine)
+    else {
+        return;
+    };
+    let base = ID_TRAY_ARTCRAFT_PATH_BASE + (position * OFFICE_PATH_ITEMS) as u16;
+
+    let manual_path = match engine {
+        OfficeEngine::WordCraft => snap.wordcraft_path.trim(),
+        OfficeEngine::GridCraft => snap.gridcraft_path.trim(),
+        OfficeEngine::DeckCraft => snap.deckcraft_path.trim(),
+        _ => "",
+    };
+
+    let manual = !manual_path.is_empty() && Path::new(manual_path).is_file();
+    let detected = cli_office_render::detected_program(engine);
+    let detected_label = detected
+        .as_deref()
+        .map(|path| path_row_label(path, OFFICE_LABEL_BUDGET))
+        .unwrap_or_else(|| "Not detected".to_string());
+    let manual_label = if manual_path.is_empty() {
+        "(…)".to_string()
+    } else {
+        path_row_label(Path::new(manual_path), OFFICE_LABEL_BUDGET)
+    };
+
+    append_labeled_item(
+        menu,
+        MF_STRING
+            | if detected.is_none() {
+                MF_GRAYED
+            } else {
+                MF_ENABLED
+            },
+        base,
+        &detected_label,
+    );
+    append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
+
+    if manual || detected.is_some() {
+        let chosen = if manual { base + 1 } else { base };
+        let _ = unsafe {
+            CheckMenuRadioItem(
+                menu,
+                base as u32,
+                (base + 1) as u32,
+                chosen as u32,
+                MF_BYCOMMAND.0,
+            )
+        };
     }
 
     let label: Vec<u16> = engine

@@ -1058,6 +1058,46 @@ impl PinArc {
     }
 }
 
+/// How often a pin load waiting on a whole-document conversion looks for it: the conversion
+/// runs on an engine thread of its own and answers in the document cache, so the wait is a
+/// cache read on this thread — often enough that the swap lands within a frame or so of the
+/// conversion, and no oftener than the hover's own wait for a page is floored at (see
+/// `engine_page_answer`).
+const WHOLE_PDF_POLL: Duration = Duration::from_millis(100);
+
+/// Wait, on a pin load's own thread, for the whole document a pin of `path` is owed — and
+/// answer whether the load goes on.
+///
+/// A pin of a document whose engine ranges its hover owes the whole document where the row
+/// asks for it and the conversion has neither landed nor been turned down
+/// (`pdf_viewer::whole_pdf_is_owed`): the conversion is commissioned here, where the load is
+/// — one ask, on this thread, for every road a pin load starts on — and waited on in the
+/// cache it answers in. Landed, the load that follows answers the document and the swap is
+/// one step from what stood there to Chromium's page. Turned down, the wait ends the same
+/// way and the load that follows answers the hover's first page instead: the fallback is a
+/// page the pin already had or can read, never the mark for a file nothing could show.
+///
+/// `false` is a wait put down — the flag a dropped load sets (see `PinLoadCancel`): the
+/// thread answers nothing, because the receiver went with the load that set it.
+fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
+    if !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
+        return true;
+    }
+
+    crate::engines::pdf_viewer::request_the_whole_pdf(path);
+
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        if !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
+            return true;
+        }
+
+        std::thread::sleep(WHOLE_PDF_POLL);
+    }
+}
+
 /// Load the frame a pinned window is about to show, on a thread of its own.
 ///
 /// This is the whole of what a swap can be waited for: everything the file is drawn *by* — the
@@ -1094,6 +1134,17 @@ pub(super) fn pin_media_load(
         // for is decoded by the codec Windows has, and this is a thread of its own either way.
         pdf_preview::initialize_apartment();
         wic_image::initialize_apartment();
+
+        // **A document whose whole conversion a pin is owed waits for the whole document
+        // before it is loaded at all** (see `wait_for_the_whole_document`): what stands on
+        // screen until this load answers — the outgoing file on a walk, the stand-in arc on
+        // a cold pin, the hover's page behind a settled take-up's second wait — is the pin's
+        // until the answer lands, and the answer is then the document in one swap rather
+        // than a page followed by the document. Where the wait is put down, nothing is
+        // answered: the load it belonged to is gone with the flag that put it down.
+        if !wait_for_the_whole_document(&path, &cancel) {
+            return;
+        }
 
         // A panic in a decoder is a file with no preview rather than a thread this app's own
         // that takes the window down with it, which is what the hover's loader answers the same
@@ -2632,6 +2683,23 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
         _ => {}
     }
 
+    // A document or a book already converted whole is a page pin the load will answer with the
+    // kind alone (see `load_media_of_kind`), so the stand-in anticipates that kind rather than
+    // the engine's raster it will never carry: Full Mode off, or nothing converted yet, keeps
+    // the anticipation the match below names. A document whose whole conversion is still owed
+    // (see `pdf_viewer::whole_pdf_is_owed`) anticipates it too: the window rose on its first
+    // page, the load behind it waits for the whole document, and the band the document holds
+    // is the one the arc turns in meanwhile — a stand-in of the raster kind would be corrected
+    // at the swap either way, and the document's frame is the truer wait.
+    if matches!(
+        routed,
+        PreviewType::Document | PreviewType::Libre | PreviewType::Calibre
+    ) && (crate::engines::pdf_viewer::chromium_draws(path)
+        || crate::engines::pdf_viewer::whole_pdf_is_owed(path))
+    {
+        return Some(MediaType::Pdf);
+    }
+
     Some(match routed {
         PreviewType::Videos => match video_route(path) {
             VideoRoute::MediaEngine => MediaType::NativeVideo,
@@ -2866,5 +2934,51 @@ pub(super) fn take_a_cold_pins_answer(
 
             true
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait a pin load spends on a whole document ends where the owing ends: a whole
+    /// conversion turned down (the `-full` mark) and a whole document already in hand both
+    /// let the load go on at once — to the document where it landed, to the hover's first
+    /// page where it was turned down — and neither asks the engine for anything. The file is
+    /// a LibreOffice kind's, whose whole artifact is the `-full` name here under test
+    /// (see `pdf_viewer::whole_pdf_is_owed`).
+    #[test]
+    fn the_whole_document_wait_ends_where_the_owing_ends() {
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let cancel = AtomicBool::new(false);
+        let whole =
+            crate::engines::document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
+
+        let refused = folder.join("pin-load-whole-refused.wpd");
+        std::fs::write(&refused, b"a document").expect("a written document");
+        crate::engines::document_cache::refuse(&refused, &whole);
+        assert!(
+            wait_for_the_whole_document(&refused, &cancel),
+            "a whole turned down ends the wait and the load goes on to the hover's page"
+        );
+        crate::engines::document_cache::forget(&refused, &whole);
+        let _ = std::fs::remove_file(&refused);
+
+        let landed = folder.join("pin-load-whole-landed.wpd");
+        std::fs::write(&landed, b"a document").expect("a written document");
+        crate::engines::document_cache::store(
+            &landed,
+            &whole,
+            crate::engines::document_cache::PageKind::Pdf,
+            b"%PDF-1.7 the whole document",
+        )
+        .expect("a kept whole document");
+        assert!(
+            wait_for_the_whole_document(&landed, &cancel),
+            "a whole in hand was never owed, and the load goes on to it"
+        );
+        crate::engines::document_cache::forget(&landed, &whole);
+        let _ = std::fs::remove_file(&landed);
     }
 }

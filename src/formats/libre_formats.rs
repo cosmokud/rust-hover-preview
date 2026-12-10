@@ -76,7 +76,13 @@ pub fn engine_page_kind(path: &Path) -> Option<PreviewType> {
     // fallback is not for (see `office_formats::page_engine`).
     matches!(
         crate::formats::office_formats::page_engine(path),
-        Some(OfficeEngine::LibreOffice | OfficeEngine::OnlyOffice | OfficeEngine::WordCraft)
+        Some(
+            OfficeEngine::LibreOffice
+                | OfficeEngine::OnlyOffice
+                | OfficeEngine::WordCraft
+                | OfficeEngine::GridCraft
+                | OfficeEngine::DeckCraft
+        )
     )
     .then_some(PreviewType::Document)
 }
@@ -306,6 +312,36 @@ mod tests {
                  the format is not installed"
             );
         }
+
+        // The ArtCraft choice asks its member for the family, and a member's document is
+        // the engine's in exactly the same way — asked of the file here, so a workbook or
+        // a deck whose member is here is owed a page rather than waiting for one nothing
+        // was asked to draw (the X mark a hover ends on where this answered no).
+        if let Ok(mut config) = CONFIG.lock() {
+            config.office_engine = OfficeEngine::ArtCraft;
+        }
+        crate::config::config::latch_engines();
+
+        for (name, member) in [
+            ("report.docx", OfficeEngine::WordCraft),
+            ("ledger.xlsx", OfficeEngine::GridCraft),
+            ("talk.pptx", OfficeEngine::DeckCraft),
+        ] {
+            let path = folder.join(name);
+
+            if crate::engines::cli_office_render::available(member) {
+                assert_eq!(
+                    engine_page_kind(&path),
+                    Some(PreviewType::Document),
+                    "`{name}`: with its ArtCraft member here, the choice asks that member"
+                );
+            }
+        }
+
+        if let Ok(mut config) = CONFIG.lock() {
+            config.office_engine = OfficeEngine::MicrosoftOffice;
+        }
+        crate::config::config::latch_engines();
 
         let _ = std::fs::remove_dir_all(&folder);
     }

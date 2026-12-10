@@ -314,6 +314,14 @@ pub fn run_preview_window() {
         // arrives on one of the next. The wait is painted as the same arc a load's is,
         // because it is the same wait to the person looking at it (see `PinWait`).
         let mut pin_walk_wait: Option<PinWait> = None;
+        // The wait for a picked file's box — the read, probe or engine page a pick is
+        // awaiting before it can be laid out (see `pin_awaiting_box`). It is held here for
+        // the same reason a load is, and painted with the same arc: the pin keeps showing
+        // the file it has while this wait is out, and the arc over it is the only sign the
+        // pick is being worked on rather than lost. Its start is carried into the load the
+        // box lands for, so the arc turns through both phases without coming down between
+        // them (see the pick arm).
+        let mut pin_box_wait: Option<PinArc> = None;
         // Whether an arc was ever put up for a walk, so that the one put up for it comes
         // down when the walk lands or is given up on rather than turning for a question
         // nobody is asking any more.
@@ -1161,7 +1169,7 @@ pub fn run_preview_window() {
                     // The arc is published as the wait comes due rather than as it starts, so
                     // a load that answers inside the delay never shows one — which is the
                     // whole of what the delay is for.
-                    pin_arc_set(Some(load.arc.started.elapsed()));
+                    pin_arc_set(Some(load.arc.started));
                     load.arc.spun();
 
                     // The paint just happened, so the bar's own clock starts again here: a
@@ -1179,7 +1187,7 @@ pub fn run_preview_window() {
                 // here, where the loop knows what has been asked this tick; whether it is
                 // still unanswered is settled further down, where the drain below is.
                 if let Some(wait) = pin_walk_wait.as_mut().filter(|wait| wait.due()) {
-                    pin_arc_set(Some(wait.started.elapsed()));
+                    pin_arc_set(Some(wait.started));
                     wait.spun();
                     pin_walk_wait_seen = true;
 
@@ -1196,8 +1204,34 @@ pub fn run_preview_window() {
                 // phase and the arc does not appear to stall where the hold began (see
                 // `PinSwapHold`).
                 if let Some(hold) = pin_swap_hold.as_mut().filter(|hold| hold.arc.due()) {
-                    pin_arc_set(Some(hold.arc.started.elapsed()));
+                    pin_arc_set(Some(hold.arc.started));
                     hold.arc.spun();
+
+                    last_pin_repaint = Instant::now();
+
+                    render_layered_preview(hwnd);
+                }
+
+                // A pick the pin is still waiting for a box of is the same wait, painted the
+                // same way: the file it was asked for has no box yet — an engine still owes
+                // it a page, a probe or a read is still out — and nothing else in this tick
+                // is looking for a paint, so without an arc the pin stands on its old file
+                // saying nothing about the pick in hand. The wait is let go where the box is
+                // no longer awaited: landed, it is carried into the load that follows (see
+                // the pick arm); refused or overtaken, the arc it put up comes down here
+                // once, because the session's awaiting mark is what says the wait is over.
+                if pin_box_wait.is_some() && session.pin_awaiting_box().is_none() {
+                    let seen = pin_box_wait
+                        .take()
+                        .is_some_and(|wait| wait.turned.is_some());
+                    if seen {
+                        pin_arc_set(None);
+                        render_layered_preview(hwnd);
+                    }
+                }
+                if let Some(wait) = pin_box_wait.as_mut().filter(|wait| wait.due()) {
+                    pin_arc_set(Some(wait.started));
+                    wait.spun();
 
                     last_pin_repaint = Instant::now();
 
@@ -3659,6 +3693,10 @@ pub fn run_preview_window() {
                 // it (see `PinWait`).
                 pin_walk_wait = None;
                 pin_walk_wait_seen = false;
+                // And neither is a pick's wait for a box: the file it was waiting for
+                // belongs to the window that has gone, and an arc left armed would hand
+                // its start — and its already-waited delay — to the next pin's first pick.
+                pin_box_wait = None;
                 // A file picked behind a pin that is over is not owed to the pin that follows it:
                 // what the key brings a bubble back on is what was picked while *that* bubble was
                 // down, and a file nobody is holding any more is a swap nothing asked for (see
@@ -3812,6 +3850,14 @@ pub fn run_preview_window() {
                                         video_probe_due(&hover) as u8
                                     );
                                     session.mark_pin_awaiting_box(path.clone());
+                                    // The wait for this box is painted over the file the pin
+                                    // keeps (see `pin_box_wait`): armed here, where the wait
+                                    // is first out, and left standing — not restarted — where a
+                                    // second pick arrives while it runs, because it is still a
+                                    // wait for a file to come.
+                                    if pin_box_wait.is_none() {
+                                        pin_box_wait = Some(PinArc::new());
+                                    }
                                     // The file the pin is waiting for a box of is the file it has
                                     // been asked for, so a second press on it is nobody's new pick
                                     // (see `THE_FILE_IN_FLIGHT`).
@@ -3882,6 +3928,16 @@ pub fn run_preview_window() {
                             note_the_pin_file_in_flight(Some(&path));
                             note_the_pick(road, &path);
                             pin_load = Some(PinLoad::start(&path, update, walk));
+                            // The wait for this file's box hands its arc to the load that
+                            // follows it: one wait to the person looking at the pin, from the
+                            // click to the file on screen, so the arc neither comes down
+                            // between the phases nor waits out the spinner delay again —
+                            // it has already waited it out (see `pin_box_wait`).
+                            if let Some(wait) = pin_box_wait.take() {
+                                if let Some(load) = pin_load.as_mut() {
+                                    load.arc.started = wait.started;
+                                }
+                            }
                         } else if refused {
                             // A file the pin cannot be shown is stepped over rather than stopped
                             // at: one press of a caption button is one gesture, and the gesture
@@ -4711,9 +4767,19 @@ pub fn run_preview_window() {
                         // hover's own raster of page one, which the document standing in the band then
                         // covers — and which the band's paint must never be filled from (see
                         // `the_document_holds_the_band`). The pinned page's media is the kind alone (see
-                        // `a_documents_media`).
-                        if current_media_type() == Some(MediaType::Pdf)
-                            && crate::engines::pdf_viewer::chromium_draws(&path)
+                        // `a_documents_media`). A document or a book an engine converted whole is
+                        // taken up on its engine's raster the same way and swapped the same way:
+                        // `chromium_draws` (see `pdf_viewer::viewer_pdf_for`) is the file's answer,
+                        // and the kinds named here are the ones that raster arrives under.
+                        if matches!(
+                            current_media_type(),
+                            Some(
+                                MediaType::Pdf
+                                    | MediaType::Office
+                                    | MediaType::Libre
+                                    | MediaType::Calibre
+                            )
+                        ) && crate::engines::pdf_viewer::chromium_draws(&path)
                         {
                             if let Ok(mut current) = CURRENT_MEDIA.lock() {
                                 *current = Some(a_documents_media());
@@ -4954,6 +5020,31 @@ pub fn run_preview_window() {
 
                         place_pinned_siblings();
                         publish_pointer_hold(pinned_window());
+
+                        // **A document whose whole conversion is still owed is waited for behind
+                        // the page this take-up installed** (see `pdf_viewer::whole_pdf_is_owed`):
+                        // the hover that was taken up paid for a first page only, so the pin stands
+                        // on that page — with the arc turning over it once the wait outlives the
+                        // delay — while the whole conversion runs, and the load asked for here is
+                        // the wait that replaces it: its thread waits for the whole document and
+                        // answers the document in one swap when it lands, or the page again where
+                        // the conversion was turned down, which is no swap at all over a page
+                        // already standing (see `wait_for_the_whole_document`).
+                        //
+                        // Asked only where no load is already running for this pin: a take-up that
+                        // follows a swap's install is the install's own answer coming back through
+                        // here, and the wait it answered needs no second asking — landed or turned
+                        // down, `whole_pdf_is_owed` answers no either way.
+                        if pin_load.is_none()
+                            && crate::engines::pdf_viewer::whole_pdf_is_owed(&path)
+                        {
+                            let update = PinUpdate {
+                                content,
+                                dpi: dpi_at(content.0, content.1),
+                                volume: pinned_level(drawn_as_audio(&path)),
+                            };
+                            pin_load = Some(PinLoad::start(&path, update, None));
+                        }
 
                         // **A pin taken up from a hover by a mouse button wears the press that made
                         // it, and a press on a file row is Explorer's.** A middle press is a click
