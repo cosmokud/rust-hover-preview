@@ -1324,6 +1324,63 @@ fn pin_scaling_mode_defaults_and_round_trips_through_ini() {
     );
 }
 
+/// The Preview Mode submenu's three answers and the toggle key's three targets, each from its
+/// own key, with the mode the gate in front of both switches and the target naming what the
+/// toggle key flips under it. A file written before either existed reads as `Both` and a hover
+/// target — the run every older file was already having.
+#[test]
+fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
+    let defaults = AppConfig::default();
+    assert_eq!(defaults.preview_mode, PreviewMode::Both);
+    assert_eq!(defaults.toggle_key_target, ToggleKeyTarget::HoverOnly);
+    assert!(defaults.hover_gate_allows() && defaults.pin_gate_allows());
+
+    let mut unknown = Ini::new();
+    unknown.set(CONFIG_SECTION, "preview_mode", Some("nope".to_string()));
+    unknown.set(
+        CONFIG_SECTION,
+        "toggle_key_target",
+        Some("nope".to_string()),
+    );
+    let read_unknown = read_file(&mut unknown);
+    assert_eq!(read_unknown.preview_mode, DEFAULT_PREVIEW_MODE);
+    assert_eq!(read_unknown.toggle_key_target, DEFAULT_TOGGLE_KEY_TARGET);
+
+    let config = AppConfig {
+        preview_mode: PreviewMode::PinOnly,
+        toggle_key_target: ToggleKeyTarget::Both,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&config.to_ini());
+    let mut read_back = Ini::new();
+    read_back.read(text).expect("valid ini");
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "preview_mode"),
+        Some("pin_only".to_string())
+    );
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "toggle_key_target"),
+        Some("both".to_string())
+    );
+    let read_back = read_file(&mut read_back);
+    assert_eq!(read_back.preview_mode, PreviewMode::PinOnly);
+    assert_eq!(read_back.toggle_key_target, ToggleKeyTarget::Both);
+
+    // The mode is the gate in front: solo pin answers no hover whatever the toggle gate holds,
+    // and a gate flipped off answers no either way round the mode.
+    assert!(!read_back.hover_gate_allows() && read_back.pin_gate_allows());
+    let hover_off = AppConfig {
+        preview_enabled: false,
+        ..AppConfig::default()
+    };
+    assert!(!hover_off.hover_gate_allows() && hover_off.pin_gate_allows());
+    let pin_off = AppConfig {
+        pin_enabled: false,
+        ..AppConfig::default()
+    };
+    assert!(pin_off.hover_gate_allows() && !pin_off.pin_gate_allows());
+}
+
 /// What a pin collapsed into its bubble does with what it is playing is two settings, each
 /// read from its own key: a video behind one and a sound behind the other, so a file that
 /// turns one off leaves the other where it was. Both hold what is playing unless the file

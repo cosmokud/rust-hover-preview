@@ -818,6 +818,8 @@ const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("pin_nav_image", "all"),
     ("pin_nav_others", "category"),
     ("pin_nav_video", "all"),
+    ("preview_mode", "pin_only"),
+    ("toggle_key_target", "both"),
     ("text_scale", "50"),
     ("theme", "dark"),
     ("trigger_key_mode", "enable"),

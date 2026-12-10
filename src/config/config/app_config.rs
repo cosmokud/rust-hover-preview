@@ -31,14 +31,14 @@ use super::defaults::{
 };
 use super::setting_types::{
     AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, OfficeFallback,
-    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale, TextTheme,
-    TransparentBackground, TriggerKeyMode, VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE,
-    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT,
-    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
-    DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND,
-    DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE,
-    DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
-    DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
+    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewMode, PreviewScale,
+    TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine,
+    DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
+    DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
+    DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
+    DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
+    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
@@ -46,8 +46,9 @@ use super::setting_types::{
     DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
     DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE,
     DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP, DEFAULT_PIN_UPDATE_ON_HOVER,
-    DEFAULT_TEXT_SCALE, DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND,
-    DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
+    DEFAULT_PREVIEW_MODE, DEFAULT_TEXT_SCALE, DEFAULT_TOGGLE_KEY_TARGET,
+    DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
+    DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
 };
 
 #[derive(Debug, Clone)]
@@ -83,7 +84,14 @@ pub struct AppConfig {
     /// DEFAULT_UPDATE_CHECK_HOURS.
     pub update_check_hours: u64,
     pub hover_delay_ms: u64,
+    /// The hover half of the toggle key's gate: the switch the toggle key flips (per
+    /// `toggle_key_target`) and the tray's **Enable Preview** row writes. It stands *after* the
+    /// mode: a hover is raised only where `preview_mode` allows one and this is on (see
+    /// `hover_gate_allows`).
     pub preview_enabled: bool,
+    /// What this run shows at all, before either gate under it is asked — both hovers and pins,
+    /// only hovers, or only pins (see `PreviewMode`).
+    pub preview_mode: PreviewMode,
     /// Whether a preview is made where a **browse dialog** is showing — the Common Item Dialog
     /// another program draws for itself (see the `Preview Settings → General → Enable in Browse
     /// Dialogs` row and `DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED`).
@@ -112,6 +120,9 @@ pub struct AppConfig {
     /// The key that turns previews on or off while File Explorer is the foreground window,
     /// by the same spellings the trigger and pin keys accept.
     pub toggle_key: String,
+    /// What that key turns on and off: both gates, the hover gate, or the pin gate — a gate
+    /// after the mode, flipped and kept until it is pressed again (see `ToggleKeyTarget`).
+    pub toggle_key_target: ToggleKeyTarget,
     /// The modifier the trigger key watches, by name.
     pub trigger_key: String,
     /// What holding it does: stop previews, or allow them.
@@ -126,9 +137,10 @@ pub struct AppConfig {
     /// Preview` mode the setting speaks for; the reverse mode is left as it is (see the
     /// `Timing → Trigger Key` submenu).
     pub trigger_key_affect_pin_mode: bool,
-    /// Whether the pin key is watched: a preview on screen when it is pressed becomes
-    /// a window of its own — captioned, movable, always on top — and previews stay
-    /// quiet until that window is closed (see `pin_key`).
+    /// The pin half of the toggle key's gate (
+    /// the switch the toggle key flips where it names pins, and no tray row of its own): the pin
+    /// key is watched only where `preview_mode` allows a pin and this is on (see
+    /// `pin_gate_allows`).
     pub pin_enabled: bool,
     /// Whether a pinned window stays always on top of other windows.
     pub pin_always_on_top: bool,
@@ -934,10 +946,12 @@ impl Default for AppConfig {
             update_check_hours: DEFAULT_UPDATE_CHECK_HOURS,
             hover_delay_ms: DEFAULT_HOVER_DELAY_MS,
             preview_enabled: true,
+            preview_mode: DEFAULT_PREVIEW_MODE,
             browse_dialog_preview_enabled: DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED,
             everything_previews: DEFAULT_EVERYTHING_PREVIEWS,
             q_dir_previews: DEFAULT_Q_DIR_PREVIEWS,
             toggle_key: DEFAULT_TOGGLE_KEY.to_string(),
+            toggle_key_target: DEFAULT_TOGGLE_KEY_TARGET,
             trigger_key: "alt".to_string(),
             trigger_key_mode: TriggerKeyMode::Disable,
             trigger_key_enabled: true,
@@ -1092,6 +1106,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Whether a hover may be raised: the mode allows one and the toggle key's hover gate is on.
+    ///
+    /// The two gates are one answer asked in one place because every reader of `preview_enabled`
+    /// is asking whether a preview may appear, and the mode is the gate before it: solo pin mode
+    /// answers no here whatever the gate still holds for when the mode comes back.
+    pub fn hover_gate_allows(&self) -> bool {
+        self.preview_mode.allows_hover() && self.preview_enabled
+    }
+
+    /// Whether a pin may be taken up: the mode allows one and the toggle key's pin gate is on.
+    pub fn pin_gate_allows(&self) -> bool {
+        self.preview_mode.allows_pin() && self.pin_enabled
+    }
+
     /// This configuration with every extension list at what this build ships it with.
     ///
     /// The lists are not written out here one field each, which is what they used to be: what

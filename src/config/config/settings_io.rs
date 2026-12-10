@@ -111,10 +111,12 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "pin_update_on_hover",
             "elevate_hand_offs",
             "preview_enabled",
+            "preview_mode",
             "run_as_administrator",
             "run_at_startup",
             "theme",
             "toggle_key",
+            "toggle_key_target",
         ],
     ),
     // Where a pin put away by its own minimize goes — the `Pin Mode → Minimize`

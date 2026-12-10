@@ -23,8 +23,8 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewScale,
-    TextTheme, TransparentBackground, TriggerKeyMode, VideoEngine,
+    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewMode,
+    PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -101,6 +101,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "preview_mode",
+            Some(self.preview_mode.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "browse_dialog_preview_enabled",
             Some(self.browse_dialog_preview_enabled.to_string()),
         );
@@ -115,6 +120,11 @@ impl AppConfig {
             Some(self.q_dir_previews.to_string()),
         );
         ini.set(CONFIG_SECTION, "toggle_key", Some(self.toggle_key.clone()));
+        ini.set(
+            CONFIG_SECTION,
+            "toggle_key_target",
+            Some(self.toggle_key_target.as_str().to_string()),
+        );
         ini.set(
             CONFIG_SECTION,
             "trigger_key",
@@ -796,6 +806,11 @@ impl AppConfig {
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "preview_enabled") {
             self.preview_enabled = value;
         }
+        if let Some(value) = ini.get(CONFIG_SECTION, "preview_mode") {
+            if let Some(mode) = PreviewMode::from_str(&value) {
+                self.preview_mode = mode;
+            }
+        }
         // Whether a preview is made in a browse dialog. A file written before the switch existed
         // has no key for it, so it is read as where it starts — on, the dialog being a listing the
         // shell draws its own rows in (see `browse_dialog_preview_enabled`).
@@ -821,6 +836,11 @@ impl AppConfig {
             let value = value.trim();
             if !value.is_empty() {
                 self.toggle_key = value.to_string();
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "toggle_key_target") {
+            if let Some(target) = ToggleKeyTarget::from_str(&value) {
+                self.toggle_key_target = target;
             }
         }
         // The key the trigger watches, by name. A file that names it says what it is; a name an

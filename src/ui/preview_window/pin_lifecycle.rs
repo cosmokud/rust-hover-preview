@@ -508,11 +508,12 @@ pub(crate) enum PinCommand {
 // state, beside the window they are about (see `pin_window::ask_pin` and
 // `pin_window::take_pin_commands`).
 
-/// Whether the pin key is watched, as the configuration has it.
+/// Whether the pin key is watched, as the configuration has it: the mode allows a pin and the
+/// toggle key's pin gate is on (see `AppConfig::pin_gate_allows`).
 pub fn pin_enabled() -> bool {
     CONFIG
         .lock()
-        .map(|config| config.pin_enabled)
+        .map(|config| config.pin_gate_allows())
         .unwrap_or(true)
 }
 

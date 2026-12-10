@@ -504,7 +504,7 @@ pub(crate) fn refresh() {
     let (wanted, toggle_wanted, trigger_wanted) = CONFIG
         .lock()
         .map(|config| {
-            let pin = if config.pin_enabled {
+            let pin = if config.pin_gate_allows() {
                 let binding = crate::shell::key_binding::parse_or_default_saying(
                     &config.pin_key,
                     crate::shell::key_binding::DEFAULT_PIN_KEY,
