@@ -39,6 +39,28 @@ impl Drop for MenuSettings {
     }
 }
 
+/// `PDF → Pin Mode → Full Mode`, put where a test asks and put back when the guard is
+/// dropped: whether a pinned document is handed whole to Chromium's viewer or stays the
+/// one page this app draws itself (see `pdf_viewer::chromium_draws`).
+struct FullModePutBack(bool);
+
+impl FullModePutBack {
+    fn put(on: bool) -> Self {
+        let mut config = CONFIG.lock().expect("the configuration");
+        let was = config.pdf_full_mode;
+        config.pdf_full_mode = on;
+        Self(was)
+    }
+}
+
+impl Drop for FullModePutBack {
+    fn drop(&mut self) {
+        if let Ok(mut config) = CONFIG.lock() {
+            config.pdf_full_mode = self.0;
+        }
+    }
+}
+
 /// The app's own configuration file while a test has it: a folder of the test's own holding
 /// it, taken away when the guard is dropped. A press on a menu's check row writes the
 /// configuration the way every setting this app's own menus write is, and the machine's own
@@ -921,6 +943,52 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         pin_right_click_answer(200, caption + 5, 400, false, false),
         Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
         "and with the switch off it is the page's own menu, as it always was"
+    );
+
+    // A document handed whole to the PDF viewer: the band is the menu's in every zone,
+    // because the document is worked in there — and the same file as the one page this
+    // app draws itself (Full Mode off) navigates as a picture does. A Microsoft Office
+    // page never resolves to a viewer file, so it navigates with Full Mode on too: it is
+    // literally just an image.
+    let _full = FullModePutBack::put(true);
+    let _no_text = TextHoldingPutBack::put(false);
+    let _kind = MediaKindPutBack::put(MediaType::Pdf);
+    let mut document = PinnedPreview::for_test();
+    document.path = std::path::PathBuf::from("document.pdf");
+    let caption = document.caption;
+    stand_pin(Some(document));
+    let body = caption + 10;
+    assert_eq!(
+        pin_right_click_answer(200, body, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Body)),
+        "a plain right-click in a full viewer's band asks for the menu, not the maximize"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, body, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Body)),
+        "and its left ninth does not walk away from the document"
+    );
+    {
+        let _off = FullModePutBack::put(false);
+        assert_eq!(
+            pin_right_click_answer(200, body, 400, false, true),
+            Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+            "with Full Mode off the same file is one page this app drew, and navigates"
+        );
+        assert_eq!(
+            pin_right_click_answer(390, body, 400, false, true),
+            Some(PinRightClickAnswer::Command(PinCommand::NextFile)),
+            "in its zones, as a picture's band does"
+        );
+    }
+    let _office = MediaKindPutBack::put(MediaType::Office);
+    let mut office = PinnedPreview::for_test();
+    office.path = std::path::PathBuf::from("document.docx");
+    stand_pin(Some(office));
+    assert_eq!(
+        pin_right_click_answer(200, body, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+        "a Microsoft Office page resolves to no viewer file, so it navigates even with Full Mode on"
     );
 }
 

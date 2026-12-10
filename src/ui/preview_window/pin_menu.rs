@@ -1552,8 +1552,12 @@ pub(super) fn pin_right_click_zone(x: i32, width: i32) -> PinCommand {
 /// (Select All / Copy / Find) wherever in the text the press lands, as an editor's
 /// right-click does. A model's picture never reaches here at all: the window
 /// procedure hands that band to the model viewer first, switch or no switch (see
-/// `pin_band_is_the_models`). Only the `Body` page — a picture, a film above its
-/// transport bar, a document's raster — navigates.
+/// `pin_band_is_the_models`). A document's band navigates only while what stands in it is
+/// one page this app drew itself — a picture, a film above its transport bar, a raster:
+/// a pin handed whole to Chromium's PDF viewer (`chromium_draws`: Full Mode on and a
+/// whole document resolved for the file) asks for its menu instead, wherever in the band
+/// the press lands, because a document is worked in there and a right-click on it is the
+/// menu's, as it is on the caption above it.
 pub(super) fn pin_right_click_answer(
     x: i32,
     y: i32,
@@ -1572,6 +1576,19 @@ pub(super) fn pin_right_click_answer(
     // pinned page: both are the window's and the page's own to answer, and neither
     // walks or maximizes from a right-click.
     if page != PinMenuPage::Body {
+        return Some(PinRightClickAnswer::Menu(page));
+    }
+
+    // A `Body` press on a pin handed whole to the PDF viewer is the menu's too: the
+    // viewer's own window takes the presses inside it, and the frame around it is this
+    // window's — a right-click there walking or maximizing would take the document out
+    // from under a reader who asked for its menu. A one-page raster navigates as it
+    // always did: Full Mode off, a Microsoft Office page, a comic's plate and a whole
+    // conversion still owed all answer `chromium_draws` no, because no viewer is handed
+    // the file on any of those roads.
+    let handed_to_the_viewer = current_media_type_try() == Some(MediaType::Pdf)
+        && pinned_path().is_some_and(|path| crate::engines::pdf_viewer::chromium_draws(&path));
+    if handed_to_the_viewer {
         return Some(PinRightClickAnswer::Menu(page));
     }
 
