@@ -1599,8 +1599,8 @@ fn a_pinned_archive_is_a_page_of_text() {
 
     assert_eq!(kind, MediaType::Archive, "the kind is still the archive's");
     assert_eq!(
-        scrollable, 4,
-        "the page holds the header and every row of the listing"
+        scrollable, 5,
+        "the page holds the header, the blank line under it, and every row of the listing"
     );
     assert!(
         painted

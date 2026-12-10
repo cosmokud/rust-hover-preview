@@ -559,12 +559,13 @@ fn the_listing_as_text_is_the_header_and_its_rows() {
                 glyph(ICON_ARCHIVE),
                 format_size(10 + 2048 + 3)
             ),
+            String::new(),
             format!("{}docs", glyph(ICON_FOLDER)),
             format!("   {}photo.png  {}", glyph(ICON_IMAGE), format_size(2048)),
             format!("   {}report.txt  {}", glyph(ICON_FILE), format_size(10)),
             format!("{}readme.txt  {}", glyph(ICON_FILE), format_size(3)),
         ],
-        "the header a reader sees, then its folders and files with their sizes"
+        "the header a reader sees on its own line, then its folders and files with their sizes"
     );
     if icon_face().is_some() {
         assert!(

@@ -159,7 +159,9 @@ pub(crate) fn listing_text(path: &Path) -> Option<String> {
     if glyphs {
         header = format!("{ICON_ARCHIVE}  {header}");
     }
-    let mut lines: Vec<String> = vec![header];
+    // The blank line under the header is the rule the painted page draws under it: the
+    // title stands on its own line, clear of the rows, in the text as on the card.
+    let mut lines: Vec<String> = vec![header, String::new()];
 
     for row in tree.every_row() {
         let mut line = " ".repeat(INDENT_SPACES as usize * row.depth);
