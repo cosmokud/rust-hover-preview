@@ -1006,8 +1006,9 @@ fn icon_glyph(is_dir: bool, name: &str) -> char {
 
 /// The icon face this machine has, decided once. A preview without an icon is
 /// still a preview; a preview drawn in a face that does not exist would be a row
-/// of boxes.
-fn icon_face() -> Option<&'static str> {
+/// of boxes. The pinned listing's page asks it too, to set its glyphs in the same
+/// face the hover draws them in (see the text preview's listing producer).
+pub(crate) fn icon_face() -> Option<&'static str> {
     *ICON_FACE
 }
 

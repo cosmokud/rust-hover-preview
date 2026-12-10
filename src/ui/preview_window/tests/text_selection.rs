@@ -1612,6 +1612,12 @@ fn a_pinned_archive_is_a_page_of_text() {
         painted.iter().any(|line| line.contains("report.txt")),
         "and its rows are on the page: {painted:?}"
     );
+    if crate::text::archive_preview::icon_face().is_some() {
+        assert!(
+            painted.iter().any(|line| line.contains('\u{E8B7}')),
+            "with the folder glyph standing on its row, as the hover draws it: {painted:?}"
+        );
+    }
     let copied = copied.expect("a copy out of a pinned archive");
     assert!(
         copied.contains("sample.zip") && copied.contains("report.txt"),

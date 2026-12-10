@@ -2145,12 +2145,12 @@ fn a_registered_listing_is_the_document_of_its_path() {
     let path = dir.join("sample.zip");
     fs::write(&path, b"PK\x03\x04 not text at all").expect("an archive to post as a document");
 
-    register_listing_text(&path, "listed one\nlisted two\n".to_string());
+    register_listing_text(&path, "\u{E8B7}  listed one\nlisted two\n".to_string());
 
     let lines = drawn_lines_held(&path, options());
     assert_eq!(
         lines.as_slice(),
-        ["listed one", "listed two"],
+        ["\u{E8B7}  listed one", "listed two"],
         "the document at the archive's path is its listing, not its bytes"
     );
 
@@ -2163,8 +2163,43 @@ fn a_registered_listing_is_the_document_of_its_path() {
         },
     )
     .expect("a copy out of the listing");
-    assert_eq!(copied, "listed one\r\nlisted two", "copied whole");
+    assert_eq!(
+        copied, "\u{E8B7}  listed one\r\nlisted two",
+        "copied whole, glyph and all"
+    );
 
     let found = find_all(&path, options(), "two", false, false);
     assert_eq!(found.len(), 1, "and searched as a document is");
+
+    // The glyph is set in the icon face the hover's card draws it in — the text face has
+    // no glyph for it, so a listing styled plain would show empty boxes for its icons —
+    // and the words after it stay in the text face, as a text file's page sets them.
+    if let Some(face) = crate::text::archive_preview::icon_face() {
+        let document = super::document::document(&path, options()).expect("the listing document");
+        let theme = crate::text::text_theme::loaded(options().theme).expect("the theme");
+        let window = super::document::styled_window(&document.key, &document, theme, 0, 2)
+            .expect("a styled window");
+
+        let first = window.line(0).expect("the listing's first row");
+        assert_eq!(
+            first.spans[0].text, "\u{E8B7}",
+            "its glyph stands on its own"
+        );
+        assert_eq!(
+            first.spans[0].style.face, face,
+            "in the icon face, as the hover draws it"
+        );
+        assert_eq!(
+            first.spans[1].style.face,
+            crate::text::text_paint::FONT_FACE,
+            "and the words after it in the text face"
+        );
+
+        let second = window.line(1).expect("a row with no glyph");
+        assert_eq!(
+            second.spans.len(),
+            1,
+            "a line with no glyph is one span, as plain text styles it"
+        );
+    }
 }

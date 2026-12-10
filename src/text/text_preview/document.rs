@@ -15,7 +15,7 @@ use super::frame::{is_word_character, Selection, TextPreviewOptions};
 use super::markdown::{rendered_line_count, window_markdown};
 use super::source::{push_ansi_spans, read_source, strip_rtf, AnsiPalette};
 use crate::config::config::{MarkdownMode, TextTheme};
-use crate::text::text_paint::{text_style, TextStyle, BODY_LEVEL};
+use crate::text::text_paint::{blend, rgb, text_style, TextStyle, BODY_LEVEL};
 use crate::text::text_theme::{self, LoadedTheme};
 use once_cell::sync::Lazy;
 use std::cell::RefCell;
@@ -76,13 +76,14 @@ pub(super) struct TextDoc {
 }
 
 impl TextDoc {
-    /// A document whose text is already in hand and needs no coloring of its own: the listing
-    /// of an archive, registered by the loader that lists it (see `register_listing_text`).
-    fn plain(text: String) -> Self {
+    /// An archive's listing, already in hand as lines and needing no coloring of its
+    /// own beyond its glyphs: the text of `register_listing_text`, taken at an archive's
+    /// own stat.
+    fn listing(text: String) -> Self {
         Self {
             line_starts: line_starts(&text),
             rendered_lines: None,
-            producer: Producer::Plain,
+            producer: Producer::Listing,
             read_truncated: false,
             text,
         }
@@ -123,6 +124,11 @@ enum Producer {
     Markdown,
     /// Text that needs no coloring of its own, such as an RTF's stripped text.
     Plain,
+    /// An archive's listing as lines: the page's own words in the text style, with the
+    /// icon glyph a row stands on set in the icon face the hover's card draws it in —
+    /// the text font has no glyph for those code points, so a listing styled plain
+    /// would show a row of empty boxes where its icons stand (see `window_listing`).
+    Listing,
     /// Text carrying ANSI color escapes.
     Ansi,
 }
@@ -450,7 +456,7 @@ pub(super) fn document(path: &Path, options: TextPreviewOptions) -> Option<Arc<C
         // file: the archive's bytes are a container, and its listing is the text (see
         // `register_listing_text`).
         doc: match listing_text_for(path, key.modified, key.len) {
-            Some(text) => TextDoc::plain((*text).clone()),
+            Some(text) => TextDoc::listing((*text).clone()),
             None => build_document(path, options)?,
         },
         windows: Mutex::new(WindowCache::default()),
@@ -886,6 +892,7 @@ pub(super) fn styled_window(
         // A line of plain text or ANSI art is styled on its own, so only the
         // window's own lines are touched.
         Producer::Plain => window_plain(&document.doc, theme, first, last),
+        Producer::Listing => window_listing(&document.doc, theme, first, last),
         Producer::Ansi => window_ansi(&document.doc, theme, first, last),
     };
 
@@ -1084,6 +1091,74 @@ fn window_plain(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -
     }
 
     TextWindow { first, lines }
+}
+
+/// A listing's lines: the words in the text style, and the icon glyph a row stands on
+/// in the icon face, muted as the hover's card sets it.
+///
+/// The glyph is the first character of the line that is not a space — the indent before
+/// it is the tree's, and the two spaces after it are the copy's — where that character is
+/// one of the icon font's own code points. A listing registered on a machine with no icon
+/// face carries no glyphs to set (see `listing_text`), and a line with none is a plain
+/// line, styled as `window_plain` styles it.
+fn window_listing(doc: &TextDoc, theme: &LoadedTheme, first: usize, last: usize) -> TextWindow {
+    let base = text_style(&theme.style_for_scopes(&["source"]), BODY_LEVEL);
+    let mut glyph = base;
+    if let Some(face) = crate::text::archive_preview::icon_face() {
+        glyph.face = face;
+        glyph.foreground = blend(base.foreground, rgb(theme.background()), 0.45);
+    }
+
+    let mut lines = Vec::with_capacity(last.saturating_sub(first));
+    for index in first..last.min(doc.total_lines()) {
+        lines.push(DocLine {
+            spans: listing_spans(doc.line(index), base, glyph),
+            block: LineBlock::Plain,
+            indent: 0,
+        });
+    }
+
+    TextWindow { first, lines }
+}
+
+/// One listing line as spans: its indent in the text style, its glyph in the icon
+/// style where it has one, and the rest of its words in the text style again.
+fn listing_spans(text: &str, base: TextStyle, glyph: TextStyle) -> Vec<Span> {
+    let plain = |text: &str| {
+        vec![Span {
+            text: text.to_string(),
+            style: base,
+        }]
+    };
+    let Some(at) = text.find(|c: char| c != ' ') else {
+        return plain(text);
+    };
+    let Some(glyph_char) = text[at..].chars().next() else {
+        return plain(text);
+    };
+    if !('\u{E000}'..='\u{F8FF}').contains(&glyph_char) {
+        return plain(text);
+    }
+
+    let mut spans = Vec::with_capacity(3);
+    if at > 0 {
+        spans.push(Span {
+            text: text[..at].to_string(),
+            style: base,
+        });
+    }
+    spans.push(Span {
+        text: glyph_char.to_string(),
+        style: glyph,
+    });
+    let rest = &text[at + glyph_char.len_utf8()..];
+    if !rest.is_empty() {
+        spans.push(Span {
+            text: rest.to_string(),
+            style: base,
+        });
+    }
+    spans
 }
 
 /// ANSI art: the escapes are consumed per line, so the window is self-contained.
