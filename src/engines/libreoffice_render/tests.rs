@@ -111,6 +111,23 @@ fn reads_coreldraw_and_the_formats_beside_it() {
     }
 }
 
+/// A hover asks the engine for its first page only, and a pin for the whole document: the
+/// range is the typed-JSON option form, because the plain forms are silently ignored and
+/// convert the whole document anyway — a range nobody can tell did not range.
+#[test]
+fn a_hover_asks_for_the_first_page_and_a_pin_for_the_whole_document() {
+    assert_eq!(
+        convert_filter(false),
+        "pdf:draw_pdf_Export:{\"PageRange\":{\"type\":\"string\",\"value\":\"1\"}}",
+        "the hover's conversion stops at page 1"
+    );
+    assert_eq!(
+        convert_filter(true),
+        "pdf:draw_pdf_Export",
+        "a pin's conversion is the whole document"
+    );
+}
+
 /// What a kept engine is waited for is the document it holds being *open* — the lock file
 /// LibreOffice writes beside it — and a wait answers as soon as that is there.
 #[test]
@@ -258,7 +275,7 @@ fn engine_warmth_probe() {
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());
     let_go();
     let started = Instant::now();
-    let first = convert(&program, &source);
+    let first = convert(&program, &source, true);
     println!(
         "first document: {} in {:?} — the engine started and handed the page",
         first.is_some(),
@@ -268,7 +285,7 @@ fn engine_warmth_probe() {
     // And the same document again, with the engine the first one started.
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());
     let started = Instant::now();
-    let next = convert(&program, &source);
+    let next = convert(&program, &source, true);
     println!(
         "next document: {} in {:?} — the engine kept, the page handed to it",
         next.is_some(),

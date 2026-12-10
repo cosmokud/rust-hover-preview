@@ -129,13 +129,38 @@ fn engine_page(path: &Path) -> Option<PathBuf> {
 /// drawn again by this engine. Nothing is read under any other engine's name: Microsoft
 /// Office's page is the tier's (`usable_page`), and every other engine's is its own key's.
 pub(crate) fn engine_page_for(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
+    page_for(path, engine, false)
+}
+
+/// The whole document `engine` has converted for this document, where it has one that can be
+/// read: the artifact a pin opens in the PDF viewer, kept apart from the hover's first page
+/// where the engine ranges its hover (see `document_cache::whole_engine`).
+///
+/// The same reading as [`engine_page_for`], of the whole artifact: a whole PDF nothing can be
+/// read out of is a miss, given up under the whole name so the pin's conversion is asked for
+/// again without the hover's first page being touched.
+pub(crate) fn whole_page_for(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
+    page_for(path, engine, true)
+}
+
+fn page_for(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
     let page = match engine {
-        OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path)?,
+        OfficeEngine::LibreOffice => {
+            if whole {
+                libreoffice_render::whole_rendered_page(path)?
+            } else {
+                libreoffice_render::rendered_page(path)?
+            }
+        }
         engine @ (OfficeEngine::OnlyOffice
         | OfficeEngine::WordCraft
         | OfficeEngine::GridCraft
         | OfficeEngine::DeckCraft) => {
-            crate::engines::cli_office_render::rendered_page(path, engine)?
+            if whole {
+                crate::engines::cli_office_render::whole_rendered_page(path, engine)?
+            } else {
+                crate::engines::cli_office_render::rendered_page(path, engine)?
+            }
         }
         // The tier's page is read through `usable_page`, and the trio choice is expanded to
         // its member before a page is ever asked of it — neither is drawn here.
@@ -143,7 +168,12 @@ pub(crate) fn engine_page_for(path: &Path, engine: OfficeEngine) -> Option<PathB
     };
 
     if pdf_preview::page_dimensions(&page).is_none() {
-        document_cache::forget(path, engine.as_str());
+        let name = if whole && engine.ranges_hover() {
+            document_cache::whole_engine(engine.as_str())
+        } else {
+            engine.as_str().to_owned()
+        };
+        document_cache::forget(path, &name);
         return None;
     }
 

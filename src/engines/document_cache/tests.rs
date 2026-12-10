@@ -84,6 +84,51 @@ fn keeps_reads_and_forgets_a_page() {
     let _ = std::fs::remove_file(&source);
 }
 
+/// A hover's ranged first page and the whole document a pin opens are two artifacts of one
+/// version of one document, kept apart under the `-full` name: neither is read back as the
+/// other, and giving one up leaves the other standing (see `whole_engine`).
+#[test]
+fn keeps_a_whole_document_apart_from_the_first_page() {
+    let source = document("whole-and-first.docx");
+    let whole = whole_engine(libre());
+
+    let first = store(&source, libre(), PageKind::Pdf, b"%PDF-1.7 the first page")
+        .expect("a kept first page");
+    let everything = store(
+        &source,
+        &whole,
+        PageKind::Pdf,
+        b"%PDF-1.7 the whole document",
+    )
+    .expect("a kept whole document");
+
+    assert_ne!(first.path, everything.path, "two artifacts, two names");
+    assert_eq!(
+        page(&source, libre()).expect("the first page").path,
+        first.path,
+        "the hover reads its own page back"
+    );
+    assert_eq!(
+        page(&source, &whole).expect("the whole document").path,
+        everything.path,
+        "the pin reads the whole document back"
+    );
+
+    forget(&source, &whole);
+    assert!(
+        page(&source, &whole).is_none(),
+        "the whole document given up is gone"
+    );
+    assert_eq!(
+        page(&source, libre()).expect("the first page still").path,
+        first.path,
+        "and the first page it stood beside is untouched"
+    );
+
+    forget(&source, libre());
+    let _ = std::fs::remove_file(&source);
+}
+
 /// A mark left for a document an engine would not draw is read as one, and a mark past its
 /// age is dropped rather than believed for good.
 #[test]

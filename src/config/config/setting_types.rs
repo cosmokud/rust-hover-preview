@@ -254,6 +254,21 @@ impl OfficeEngine {
         )
     }
 
+    /// Whether a hover of this engine's is a ranged first page — the first slide, sheet or
+    /// page — with the whole document converted apart for a pin (see
+    /// `document_cache::whole_engine`).
+    ///
+    /// LibreOffice and the ArtCraft trio can each be asked for one page; ONLYOFFICE's
+    /// Document Builder has no page selection to ask for, so its one conversion is both.
+    /// Microsoft Office exports one page already and keeps no whole document to convert, and
+    /// `ArtCraft` is a choice rather than an engine: neither is ranged.
+    pub(crate) fn ranges_hover(self) -> bool {
+        matches!(
+            self,
+            Self::LibreOffice | Self::WordCraft | Self::GridCraft | Self::DeckCraft
+        )
+    }
+
     /// The engine a `config.ini` value names, or `None` for one that is neither: a value the
     /// app cannot read leaves the setting where it is, and the file is written back with the
     /// value the app is actually using (see `differs`).

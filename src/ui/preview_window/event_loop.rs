@@ -4965,6 +4965,31 @@ pub fn run_preview_window() {
                         place_pinned_siblings();
                         publish_pointer_hold(pinned_window());
 
+                        // **A document whose whole conversion is still owed is waited for behind
+                        // the page this take-up installed** (see `pdf_viewer::whole_pdf_is_owed`):
+                        // the hover that was taken up paid for a first page only, so the pin stands
+                        // on that page — with the arc turning over it once the wait outlives the
+                        // delay — while the whole conversion runs, and the load asked for here is
+                        // the wait that replaces it: its thread waits for the whole document and
+                        // answers the document in one swap when it lands, or the page again where
+                        // the conversion was turned down, which is no swap at all over a page
+                        // already standing (see `wait_for_the_whole_document`).
+                        //
+                        // Asked only where no load is already running for this pin: a take-up that
+                        // follows a swap's install is the install's own answer coming back through
+                        // here, and the wait it answered needs no second asking — landed or turned
+                        // down, `whole_pdf_is_owed` answers no either way.
+                        if pin_load.is_none()
+                            && crate::engines::pdf_viewer::whole_pdf_is_owed(&path)
+                        {
+                            let update = PinUpdate {
+                                content,
+                                dpi: dpi_at(content.0, content.1),
+                                volume: pinned_level(drawn_as_audio(&path)),
+                            };
+                            pin_load = Some(PinLoad::start(&path, update, None));
+                        }
+
                         // **A pin taken up from a hover by a mouse button wears the press that made
                         // it, and a press on a file row is Explorer's.** A middle press is a click
                         // on the item under it — it selects, and it raises the listing — and that
