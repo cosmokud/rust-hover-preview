@@ -945,6 +945,20 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "and with the switch off it is the page's own menu, as it always was"
     );
 
+    // An archive's listing pinned is that same page: worked in as text, its right-click
+    // asks for the page's own menu in every zone, under either archive kind, and the
+    // menu page a panel opened on it keeps over those kinds (see `PinMenuPage::over`).
+    // (The holding fact is stood as the tick publishes it for a page with state.)
+    let _archive = MediaKindPutBack::put(MediaType::Archive);
+    let archive_pin = PinnedPreview::for_test();
+    let caption = archive_pin.caption;
+    stand_pin(Some(archive_pin));
+    assert_eq!(
+        pin_right_click_answer(10, caption + 5, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "a plain right-click in a pinned archive's listing is the page's menu, not a walk"
+    );
+
     // A document handed whole to the PDF viewer: the band is the menu's in every zone,
     // because the document is worked in there — and the same file as the one page this
     // app draws itself (Full Mode off) navigates as a picture does. A Microsoft Office

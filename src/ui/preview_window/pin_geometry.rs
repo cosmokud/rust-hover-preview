@@ -82,7 +82,9 @@ pub(super) fn pin_frame(kind: Option<MediaType>) -> PinFrame {
         // gives a PDF its strips — the caption becomes a band above the viewer rather than chrome
         // painted over a page, which is the one road a viewer standing in the band leaves (see
         // `pin_overlay_chrome`).
-        Some(MediaType::Pdf) | Some(MediaType::Text) | Some(MediaType::Archive) => PinFrame::Free,
+        Some(MediaType::Pdf)
+        | Some(MediaType::Text)
+        | Some(MediaType::Archive | MediaType::Peazip) => PinFrame::Free,
         _ => PinFrame::Shaped,
     }
 }

@@ -2134,3 +2134,37 @@ fn a_code_page_page_is_not_read_as_unicode() {
         );
     }
 }
+
+/// A registered listing is the document of its archive's path: the bytes at that path are
+/// a container, but every road that asks for the document — a scroll's redraw, a copy, a
+/// search — reads the listing that was registered for the path at its stat, through the
+/// same door a text file's document comes through (see `register_listing_text`).
+#[test]
+fn a_registered_listing_is_the_document_of_its_path() {
+    let dir = scratch("listing-document");
+    let path = dir.join("sample.zip");
+    fs::write(&path, b"PK\x03\x04 not text at all").expect("an archive to post as a document");
+
+    register_listing_text(&path, "listed one\nlisted two\n".to_string());
+
+    let lines = drawn_lines_held(&path, options());
+    assert_eq!(
+        lines.as_slice(),
+        ["listed one", "listed two"],
+        "the document at the archive's path is its listing, not its bytes"
+    );
+
+    let copied = text_of(
+        &path,
+        options(),
+        Selection {
+            anchor: (0, 0),
+            caret: (1, usize::MAX),
+        },
+    )
+    .expect("a copy out of the listing");
+    assert_eq!(copied, "listed one\r\nlisted two", "copied whole");
+
+    let found = find_all(&path, options(), "two", false, false);
+    assert_eq!(found.len(), 1, "and searched as a document is");
+}

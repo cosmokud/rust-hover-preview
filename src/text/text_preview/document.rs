@@ -76,6 +76,18 @@ pub(super) struct TextDoc {
 }
 
 impl TextDoc {
+    /// A document whose text is already in hand and needs no coloring of its own: the listing
+    /// of an archive, registered by the loader that lists it (see `register_listing_text`).
+    fn plain(text: String) -> Self {
+        Self {
+            line_starts: line_starts(&text),
+            rendered_lines: None,
+            producer: Producer::Plain,
+            read_truncated: false,
+            text,
+        }
+    }
+
     /// Lines there are to show, in the space a frame is drawn in.
     pub(super) fn total_lines(&self) -> usize {
         self.rendered_lines.unwrap_or(self.line_starts.len())
@@ -265,6 +277,63 @@ type DocumentCache = crate::cache::BoundedCache<DocKey, Arc<CachedDocument>>;
 static DOCUMENTS: Lazy<Mutex<DocumentCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DOC_CACHE_MAX_ENTRIES)));
 
+/// The text of a listing document, by the archive it was listed from and the stat that
+/// listing was taken at: what a pinned archive is worked in as a page of text (see
+/// `register_listing_text`).
+///
+/// Bounded small, and a copy of the string rather than of the listing it was built from:
+/// the listing itself is already held by the archive cache under its own budget, and this
+/// holds the words of it once, for as long as its archive is the one being worked in.
+/// Entries the bound puts out are simply listed again the next time their archive is
+/// loaded — which is every load, registration included.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ListingKey {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+static LISTING_TEXTS: Lazy<Mutex<crate::cache::BoundedCache<ListingKey, Arc<String>>>> =
+    Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(16)));
+
+/// Hand `text` to [`document`] as the document of `path`: the listing of the archive at
+/// `path`, taken at the stat `path` has now.
+///
+/// A listing is not read off the disk the way a text file is — the archive's own bytes are
+/// a container, and what a reader works in is its table of contents as lines. Registering
+/// those lines under the archive's own stat is what lets every road that asks `document`
+/// for `path` — the first paint, a scroll, a copy, a search, a redraw at another theme —
+/// get the listing's document through the one door a text file's document comes through,
+/// rather than each of them learning that this path is an archive. An archive replaced
+/// under the pin answers a new stat and so a new listing at its next load, the way a text
+/// file edited under a pin is a new document at its next load.
+pub(crate) fn register_listing_text(path: &Path, text: String) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let key = ListingKey {
+        path: path.to_path_buf(),
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    };
+    if let Ok(mut texts) = LISTING_TEXTS.lock() {
+        texts.insert(key, Arc::new(text));
+    }
+}
+
+/// The registered listing text of `path` at this stat, if the archive there was listed.
+fn listing_text_for(path: &Path, modified: Option<SystemTime>, len: u64) -> Option<Arc<String>> {
+    let key = ListingKey {
+        path: path.to_path_buf(),
+        modified,
+        len,
+    };
+    LISTING_TEXTS
+        .lock()
+        .ok()
+        .and_then(|mut texts| texts.get(&key).cloned())
+}
+
 /// What one parsed document costs to hold, as an estimate measured from the parts that make it up:
 /// its own text, the offset of every line in it, and — once anything has drawn it — every line as
 /// it is drawn, which is a copy of the text in its own runs.
@@ -377,7 +446,13 @@ pub(super) fn document(path: &Path, options: TextPreviewOptions) -> Option<Arc<C
 
     let document = Arc::new(CachedDocument {
         key: key.clone(),
-        doc: build_document(path, options)?,
+        // A registered listing is this path's document where it has one, ahead of the
+        // file: the archive's bytes are a container, and its listing is the text (see
+        // `register_listing_text`).
+        doc: match listing_text_for(path, key.modified, key.len) {
+            Some(text) => TextDoc::plain((*text).clone()),
+            None => build_document(path, options)?,
+        },
         windows: Mutex::new(WindowCache::default()),
         drawn: Mutex::new(None),
     });

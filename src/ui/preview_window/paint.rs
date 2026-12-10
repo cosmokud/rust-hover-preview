@@ -1140,20 +1140,16 @@ pub(super) struct PinnedPaint {
 
 /// Whether the pin is showing a page of text, which is the one kind whose caption says **Read only**.
 ///
-/// It is the media's kind and not the file's name: a page of text is the only thing this app draws
-/// that a reader can move a caret through without being able to change a character of it, and a
-/// picture, a film, a sound's card and a bubble all carry no such mark (see
-/// `pin_chrome::Caption::read_only`). The media is the same answer the page's own keys are read
+/// It is the page being worked in and not the file's kind: a page of text is the only thing this app
+/// draws that a reader can move a caret through without being able to change a character of it —
+/// and a pinned archive's listing is such a page now, worked in as text — and a picture, a film, a
+/// sound's card and a bubble all carry no such mark (see `pin_chrome::Caption::read_only`). The media is the same answer the page's own keys are read
 /// against, so a caption cannot say a page is read-only while the keys are walking the folder.
 fn pinned_read_only() -> bool {
     CURRENT_MEDIA
         .lock()
         .ok()
-        .and_then(|media| {
-            media
-                .as_ref()
-                .map(|media| media.media_type == MediaType::Text && media.text_state.is_some())
-        })
+        .and_then(|media| media.as_ref().map(|media| media.text_state.is_some()))
         .unwrap_or(false)
 }
 

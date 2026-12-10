@@ -4902,13 +4902,18 @@ pub fn run_preview_window() {
                         // comes up in full mode, which is the scrollbar, the selection, and the
                         // keys that copy it all out (see `current_text_options`). That is the
                         // media laid out again, and it can only be asked for once the pin is up,
-                        // because being pinned is the whole of what full mode is read from.
+                        // because being pinned is the whole of what full mode is read from. An
+                        // archive listing is the same page: a hover's painted tree becomes the
+                        // listing worked in as text, which is likewise only asked for here.
                         //
                         // A sound's card is the other: a pin is measured again at the take-up (see
                         // `pinned_audio_card_box`) and the card has to be drawn into the box that
                         // came of it rather than into the hover's, or the window is one box and
                         // the card another.
-                        if kind == Some(MediaType::Text) {
+                        if matches!(
+                            kind,
+                            Some(MediaType::Text | MediaType::Archive | MediaType::Peazip)
+                        ) {
                             if let Some((path, dpi)) = pinned_media_owner() {
                                 // A take-up is a box this window has not been given before, so
                                 // the relayout asked for here is asked for the file the pin is

@@ -719,7 +719,6 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media
                 .as_ref()
-                .filter(|media| media.media_type == MediaType::Text)
                 .and_then(|media| media.text_state.as_ref())
                 .map(|state| {
                     (

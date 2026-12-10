@@ -134,7 +134,9 @@ impl PinMenuPage {
     /// rows wherever the walk lands (see `pinned_menu_paint` and `shared_menu_press`).
     fn over(self, kind: Option<MediaType>) -> Self {
         match (self, kind) {
-            (PinMenuPage::Text, Some(MediaType::Text)) => PinMenuPage::Text,
+            (PinMenuPage::Text, Some(MediaType::Text | MediaType::Archive | MediaType::Peazip)) => {
+                PinMenuPage::Text
+            }
             (PinMenuPage::Chrome, _) => PinMenuPage::Chrome,
             _ => PinMenuPage::Body,
         }

@@ -130,6 +130,56 @@ pub(crate) fn render(
     Some((surface.pixels(), surface.width, surface.height))
 }
 
+/// The listing as plain text, one line per row of the tree: the header line, every row
+/// there is (not the hundred a hover's card is capped at), and the note where the listing
+/// itself stopped early.
+///
+/// This is the text a pinned archive is worked in as (see the loader's pinned arm in
+/// `load_archive_preview`): the same words the painted page shows — the header's own
+/// pieces, each row's indent, name, its `(encrypted)` mark where there is one and its size
+/// — with the icons left out, because an icon glyph is decoration a copy would carry into
+/// whatever it is pasted in. Nothing here is cut to a box: a name too long for the window
+/// wraps in the page the way a long line of a text file does, and a copy takes the whole
+/// line either way.
+pub(crate) fn listing_text(path: &Path) -> Option<String> {
+    let listing = archive_listing::listing_for(path, None)?;
+    let name = file_name(path);
+
+    let tree = Tree::build(&listing.entries);
+    let (files, folders) = tree.counts();
+
+    let mut lines: Vec<String> = vec![header_parts(&listing, &name, files, folders)
+        .iter()
+        .map(|part| part.text.as_str())
+        .collect()];
+
+    for row in tree.every_row() {
+        let mut line = " ".repeat(INDENT_SPACES as usize * row.depth);
+        line.push_str(&row.name);
+        if row.encrypted {
+            line.push_str(ENCRYPTED_MARK);
+        }
+        if !row.is_dir {
+            line.push_str("  ");
+            line.push_str(&format_size(row.size));
+        }
+        lines.push(line);
+    }
+
+    // The note a hover's card ends on where the listing itself holds less than the
+    // archive: stopped early, encrypted, or empty. Rows past the card's hundred are not
+    // a note here — they are lines of the page, below.
+    if listing.scan_capped
+        || listing.read_truncated
+        || listing.encrypted_headers
+        || listing.entries.is_empty()
+    {
+        lines.push(note_text(&listing, 0));
+    }
+
+    Some(lines.join("\n"))
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -268,21 +318,33 @@ impl Tree {
     /// The rows to draw, in the order they are drawn: the walk descends into a
     /// folder before moving on, so a folder is followed by what it holds.
     fn rows(&self) -> Vec<TreeRow> {
+        self.rows_up_to(MAX_ROWS)
+    }
+
+    /// Every row there is, for a reader who is going to work in the listing
+    /// rather than glance at it: a pinned archive is a page of text, and a page
+    /// a search can be made of holds the entries past the first hundred as well
+    /// as the ones a hover's card shows (see `listing_text`).
+    fn every_row(&self) -> Vec<TreeRow> {
+        self.rows_up_to(usize::MAX)
+    }
+
+    fn rows_up_to(&self, limit: usize) -> Vec<TreeRow> {
         let mut rows = Vec::new();
-        self.walk(0, 0, &mut rows);
+        self.walk(0, 0, limit, &mut rows);
 
         rows
     }
 
-    fn walk(&self, index: usize, depth: usize, rows: &mut Vec<TreeRow>) {
+    fn walk(&self, index: usize, depth: usize, limit: usize, rows: &mut Vec<TreeRow>) {
         for child in self.nodes[index].children.clone() {
-            if rows.len() >= MAX_ROWS {
+            if rows.len() >= limit {
                 return;
             }
 
             if self.nodes[child].is_dir {
                 let end = self.push_chain(child, depth, rows);
-                self.walk(end, depth + 1, rows);
+                self.walk(end, depth + 1, limit, rows);
             } else {
                 let node = &self.nodes[child];
                 rows.push(TreeRow {
@@ -682,88 +744,93 @@ fn header_runs(
     x += cell;
 
     let scale = metrics.scale;
-    let mut push = |runs: &mut Vec<PageRun>, text: &str, bold: bool, color: [u8; 3]| {
+    for part in header_parts(listing, name, files, folders) {
         let mut style = plain_style(HEADER_LEVEL);
-        style.bold = bold;
-        style.foreground = color;
+        style.bold = part.bold;
+        style.foreground = if part.muted { muted } else { foreground };
         // The header is a line of prose about the archive, and the archive's own name can hold a
         // Chinese glyph: measured, so a run after it is not placed inside its ink.
-        let width = text_width(&style, text, advance, scale);
+        let width = text_width(&style, &part.text, advance, scale);
         runs.push(PageRun {
-            text: text.to_string(),
+            text: part.text,
             x,
             width,
             style,
         });
         x += width;
-    };
+    }
 
-    push(&mut runs, name, true, foreground);
-    push(&mut runs, " · ", false, muted);
-    push(
-        &mut runs,
-        &count_label(files, "file", "files"),
-        false,
-        foreground,
-    );
-    push(&mut runs, " · ", false, muted);
-    push(
-        &mut runs,
-        &count_label(folders, "folder", "folders"),
-        false,
-        foreground,
-    );
-    push(&mut runs, " · ", false, muted);
-    push(
-        &mut runs,
-        &format_size(listing.total_size),
-        false,
-        foreground,
-    );
+    runs
+}
+
+/// One piece of the header line: what it says, and whether it is set bold or in the muted ink.
+///
+/// The pieces are the header as text, which is what `listing_text` copies and what the painted
+/// header is measured out of — one list, so the words a reader can select are the words the
+/// page shows.
+struct HeaderPart {
+    text: String,
+    bold: bool,
+    muted: bool,
+}
+
+/// The summary line as its pieces: what the file is called, what is in it, how much that takes,
+/// and anything about the archive the reader could tell.
+fn header_parts(listing: &Listing, name: &str, files: usize, folders: usize) -> Vec<HeaderPart> {
+    let part = |text: String, bold: bool, muted: bool| HeaderPart { text, bold, muted };
+    let separator = || part(" · ".to_string(), false, true);
+
+    let mut parts = vec![
+        part(name.to_string(), true, false),
+        separator(),
+        part(count_label(files, "file", "files"), false, false),
+        separator(),
+        part(count_label(folders, "folder", "folders"), false, false),
+        separator(),
+        part(format_size(listing.total_size), false, false),
+    ];
 
     if let Some(packed) = listing.packed_total {
         let total = listing.total_size;
         if total > 0 && packed < total {
             let saved = 100 - (packed.saturating_mul(100) / total) as u32;
-            push(&mut runs, " · ", false, muted);
-            push(
-                &mut runs,
-                &format!("{} packed ({saved}% smaller)", format_size(packed)),
+            parts.push(separator());
+            parts.push(part(
+                format!("{} packed ({saved}% smaller)", format_size(packed)),
                 false,
-                muted,
-            );
+                true,
+            ));
         }
     } else if listing.file_size > 0 && listing.file_size < listing.total_size {
         // A format that cannot say what one member takes can still say what the
         // whole archive takes, which is the part of the comparison it knows.
-        push(&mut runs, " · ", false, muted);
-        push(
-            &mut runs,
-            &format!("{} on disk", format_size(listing.file_size)),
+        parts.push(separator());
+        parts.push(part(
+            format!("{} on disk", format_size(listing.file_size)),
             false,
-            muted,
-        );
+            true,
+        ));
     }
 
     if listing.encrypted_headers {
-        push(&mut runs, " · ", false, muted);
-        push(&mut runs, "encrypted", false, muted);
+        parts.push(separator());
+        parts.push(part("encrypted".to_string(), false, true));
     } else if listing.entries.iter().any(|entry| entry.encrypted) {
-        push(&mut runs, " · ", false, muted);
-        push(&mut runs, "some entries encrypted", false, muted);
+        parts.push(separator());
+        parts.push(part("some entries encrypted".to_string(), false, true));
     }
 
     if listing.multi_volume {
-        push(&mut runs, " · ", false, muted);
-        push(&mut runs, "first volume of a set", false, muted);
+        parts.push(separator());
+        parts.push(part("first volume of a set".to_string(), false, true));
     }
 
     if listing.scan_capped || listing.read_truncated {
-        push(&mut runs, " · ", false, muted);
-        push(&mut runs, "listing stopped early", false, muted);
+        parts.push(separator());
+        parts.push(part("listing stopped early".to_string(), false, true));
     }
 
-    runs
+    parts
 }
 
 /// A count with the right word after it, because a header reads `1 folder` and

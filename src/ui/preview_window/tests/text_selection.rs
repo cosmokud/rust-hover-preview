@@ -1499,3 +1499,127 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
         "a page with no pin over it is left as the hover drew it"
     );
 }
+
+/// A pinned archive is worked in as a page of text: the same load a hover makes as the
+/// painted tree card comes out of a pin as the listing's lines in full mode — selectable,
+/// copyable and searchable through the one text page machinery a text file's pin uses,
+/// while the kind on screen stays the archive's (see `load_archive_preview`).
+#[test]
+fn a_pinned_archive_is_a_page_of_text() {
+    use std::io::Write as _;
+
+    let _room = the_room_to_itself();
+    let _pin = PinPutBack::take();
+
+    let folder = std::env::temp_dir().join("rust-hover-preview-archive-page");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let path = folder.join("sample.zip");
+    {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).expect("a zip"));
+        writer
+            .start_file("docs/report.txt", options)
+            .expect("a member");
+        writer.write_all(b"x").expect("bytes");
+        writer.start_file("readme.txt", options).expect("a member");
+        writer.write_all(b"yy").expect("bytes");
+        writer.finish().expect("a finished zip");
+    }
+
+    // A hover's load is the tree card it always was: no page state to work in.
+    stand_pin(None);
+    let cancel = AtomicBool::new(false);
+    let hover = load_archive_preview(
+        &path,
+        400,
+        300,
+        96,
+        current_archive_options(),
+        MediaType::Archive,
+        &cancel,
+    )
+    .expect("a hover's archive card");
+    assert_eq!(
+        hover.media_type,
+        MediaType::Archive,
+        "the hover's card is an archive's"
+    );
+    assert!(
+        hover.text_state.is_none(),
+        "and a hover has no page to select in"
+    );
+
+    // Pinned, the same load is the listing as a page of text.
+    stand_pin(Some(PinnedPreview::for_test()));
+    let pinned_page = load_archive_preview(
+        &path,
+        400,
+        300,
+        96,
+        current_archive_options(),
+        MediaType::Archive,
+        &cancel,
+    )
+    .expect("a pinned archive page");
+
+    let (kind, options, scrollable, painted) = {
+        let state = pinned_page
+            .text_state
+            .as_ref()
+            .expect("a pinned archive keeps a page's state");
+        let painted: Vec<String> = state
+            .lines
+            .iter()
+            .map(|line| {
+                line.runs
+                    .iter()
+                    .map(|run| run.text.as_str())
+                    .collect::<String>()
+            })
+            .collect();
+        (
+            pinned_page.media_type,
+            state.options,
+            state.scrollable_lines,
+            painted,
+        )
+    };
+
+    // Stood in the media slot, its copy and its search are the page's own roads.
+    let was = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(pinned_page);
+    }
+    let copied = text_preview_clipboard_text();
+    let found = text_preview::find_all(&path, options, "report", false, false);
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = was;
+    }
+
+    assert_eq!(kind, MediaType::Archive, "the kind is still the archive's");
+    assert_eq!(
+        scrollable, 4,
+        "the page holds the header and every row of the listing"
+    );
+    assert!(
+        painted
+            .first()
+            .is_some_and(|line| line.starts_with("sample.zip")),
+        "painted from the listing's header: {painted:?}"
+    );
+    assert!(
+        painted.iter().any(|line| line.contains("report.txt")),
+        "and its rows are on the page: {painted:?}"
+    );
+    let copied = copied.expect("a copy out of a pinned archive");
+    assert!(
+        copied.starts_with("sample.zip") && copied.contains("report.txt"),
+        "a copy with nothing selected is the whole listing: {copied:?}"
+    );
+    assert_eq!(
+        found.len(),
+        1,
+        "and the find bar's search reads the listing as a document"
+    );
+}

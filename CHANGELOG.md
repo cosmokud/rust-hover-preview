@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **A pinned archive is worked in as a page of text.** Pinning any archive — one this app lists itself or one PeaZip lists — now steps the listing up from the hover's painted tree card to the text page a pinned text file gets: every row rather than a hundred, with the scrollbar, drag/word/line selection, the caret and its keys, `Ctrl`+`C`/`Ctrl`+`A`, the page's own menu rows, and the find bar (`Ctrl`+`F`, `F3`) searching the whole listing. The listing's lines are registered as the archive path's document (see `register_listing_text`), so the copy and the search read the words on the page through the same machinery a text file's pin uses, and a plain right-click there asks for the page's menu rather than navigating, as it does in text. A hover is unchanged: still the capped tree card.
+
 ### Fixed
 
+- **`Plain Right Click Navigates` leaves a full-viewer document alone.** With the switch on, a plain right-click on this window's frame around a pin handed whole to Chromium's PDF viewer walked or maximized, taking the document out from under a reader who asked for its menu. The band of such a pin now always asks for the menu; a one-page raster still navigates in its zones — Full Mode off, a Microsoft Office page, and a whole conversion still owed all resolve to no viewer file, so they stay exactly what they were.
 - **`Engine → Office Engine → Fallback` names the ArtCraft trio, not WordCraft alone.** The fallback list was left behind when the engine choice became the trio: its one named ArtCraft-era row was WordCraft, so a workbook or a presentation falling back to it found no engine that reads its family — GridCraft and DeckCraft were never asked behind a named fallback, however installed. The named row is now **ArtCraft**, expanded per family like the choice itself (WordCraft / GridCraft / DeckCraft, keyed by the member), greyed where none of the three programs is here and put back to `Best` where the trio is gone. An old `office_fallback=wordcraft` in `config.ini` is read as `artcraft`. `Best` is unchanged: it already walked all three members.
 
 ## [0.6.8] - 2026-12-10

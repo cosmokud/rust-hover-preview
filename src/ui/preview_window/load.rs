@@ -747,6 +747,27 @@ pub(super) fn load_text_preview(
 ) -> Option<MediaData> {
     let frame = text_preview::render_scrolled(path, 0, width, height, dpi, options, None, None)?;
 
+    Some(painted_text_media(
+        path,
+        frame,
+        options,
+        dpi,
+        MediaType::Text,
+    ))
+}
+
+/// A painted text frame as media: the frame, and its state in full mode.
+///
+/// The one construction both pages of text share — a file's own text and an archive's
+/// listing worked in as text (see `load_archive_preview`) — so the state a selection,
+/// a caret and a find bar live in is built in one place however the page was read.
+pub(super) fn painted_text_media(
+    path: &Path,
+    frame: text_preview::TextFrame,
+    options: TextPreviewOptions,
+    dpi: u32,
+    media_type: MediaType,
+) -> MediaData {
     // Any text preview in full mode keeps its state, scrollable or not: the
     // pointer rests on it, its text can be selected, and a document that happens to
     // fit is simply one that cannot be scrolled.
@@ -780,14 +801,14 @@ pub(super) fn load_text_preview(
 
     let frame = ImageFrame::new(frame.pixels, frame.width, frame.height, 0);
 
-    Some(MediaData {
+    MediaData {
         frames: vec![Arc::new(frame)],
         shared_frames: None,
         all_frames_loaded: None,
         known_total_frames: None,
         current_frame: 0,
         last_frame_time: Instant::now(),
-        media_type: MediaType::Text,
+        media_type,
         stream_cancel: None,
         video_process: None,
         loading_start: None,
@@ -796,7 +817,7 @@ pub(super) fn load_text_preview(
         animation: AnimationPlayback::default(),
         paused: false,
         shown_for_the_hand: None,
-    })
+    }
 }
 
 /// Load an archive's contents as a page of its own, the way a text preview is
@@ -806,6 +827,16 @@ pub(super) fn load_text_preview(
 /// two of them: an archive this app read itself is shown under `Archives`, and one an engine
 /// listed under `Peazip` — the same reader of the same listing and the same painted frame, with
 /// only the gate over the preview on screen differing between them.
+///
+/// **A pin works in the listing the way it works in a page of text.** A hover is a card to
+/// glance at — the painted tree, capped at a hundred rows — but a pin is where a reader
+/// stays, so a pinned archive is loaded as a page of text in full mode: the listing as
+/// lines (`archive_preview::listing_text`, registered as this path's document, see
+/// `text_preview::register_listing_text`), painted by the text page's own layout with its
+/// scrollbar, its selection, its caret and its find bar, exactly as a text file's pin is.
+/// The kind stays the caller's — an archive is an archive in the pin's walk and chrome —
+/// and only the page it is drawn as changes with the pin, the way a text file's does
+/// (see `current_text_options`).
 pub(super) fn load_archive_preview(
     path: &Path,
     width: u32,
@@ -815,6 +846,27 @@ pub(super) fn load_archive_preview(
     media_type: MediaType,
     cancel: &AtomicBool,
 ) -> Option<MediaData> {
+    if pinned() {
+        let text_options = current_text_options();
+        let text = archive_preview::listing_text(path)?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        text_preview::register_listing_text(path, text);
+        let frame =
+            text_preview::render_scrolled(path, 0, width, height, dpi, text_options, None, None)?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        return Some(painted_text_media(
+            path,
+            frame,
+            text_options,
+            dpi,
+            media_type,
+        ));
+    }
+
     let (pixels, width, height) = archive_preview::render(path, width, height, dpi, options)?;
     if cancel.load(Ordering::Acquire) {
         return None;

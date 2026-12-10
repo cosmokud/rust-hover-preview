@@ -1653,7 +1653,7 @@ pub(super) fn relayout_pinned_media(
     // decode that lands is the place the *next* ask carries from the media installed by it (see
     // `pin_media_load`). It is read before the scale because the scale is a question about the kind
     // as well as the road.
-    let (kind, held, place) = CURRENT_MEDIA
+    let (kind, held, place, has_page) = CURRENT_MEDIA
         .lock()
         .ok()
         .and_then(|media| {
@@ -1662,10 +1662,15 @@ pub(super) fn relayout_pinned_media(
                     Some(media.media_type),
                     Some((media.current_width(), media.current_height())),
                     media.current_frame_of_file().unwrap_or(0),
+                    // Whether what is on screen is a page being worked in, which is what
+                    // decides the box-change arm for a listing below: an archive still
+                    // standing as its hover's painted tree has no page for the seat to
+                    // lay out, and its box change is owed the read like any frame's.
+                    media.text_state.is_some(),
                 )
             })
         })
-        .unwrap_or((None, None, 0));
+        .unwrap_or((None, None, 0, false));
 
     // What the box is a box *of*, which the road and the kind decide between them (see
     // `the_scale_a_road_lays_out_at`). A zoom past the size the file holds has nothing left to
@@ -1764,6 +1769,15 @@ pub(super) fn relayout_pinned_media(
         // with the gutter, and the take-up's own arm asks for exactly that (see
         // `PinRelayoutRoad::TakeUp`). And a zoom never reaches a page at all.
         Some(MediaType::Text) if matches!(road, PinRelayoutRoad::BoxChange) => None,
+        // An archive's listing in a pin is such a page now (see `load_archive_preview`), and
+        // takes this arm while it is one — its seat has laid it out for the box. Before its
+        // take-up read has landed it is still the hover's painted tree, which no seat lays
+        // out, so its box change falls through to the read below like any frame's.
+        Some(MediaType::Archive | MediaType::Peazip)
+            if has_page && matches!(road, PinRelayoutRoad::BoxChange) =>
+        {
+            None
+        }
         // **And a frame that plays is not laid out again by a zoom, whatever box the picture has
         // been taken out to.** A decode begins the file at its first frame, so the frame a relayout
         // installs over an animation is the animation *started again*: where it had got to is the

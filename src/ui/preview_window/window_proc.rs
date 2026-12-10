@@ -912,9 +912,10 @@ pub(super) unsafe extern "system" fn window_proc(
             //
             // **With `Pin Mode -> QoL` on, a plain right-click navigates instead** and the
             // menu is `Ctrl`+right-click's, except where the press is the chrome's or
-            // the page's own: the caption, a sound's whole card and the text of a
-            // pinned page always ask for the menu, a seek bar keeps its own press,
-            // and a model's picture keeps the model's (see
+            // the page's own: the caption, a sound's whole card, the text of a pinned
+            // page (an archive's listing included) and the band of a document handed
+            // whole to the PDF viewer always ask for the menu, a seek bar keeps its own
+            // press, and a model's picture keeps the model's (see
             // `pin_right_click_answer`, which is the one place that answers for all of it).
             if pinned() {
                 let (x, y) = message_point(lparam);

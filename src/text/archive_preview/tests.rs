@@ -490,3 +490,75 @@ fn draws_the_pages() {
     write_zip(&many, &borrowed);
     render_fixture(&dir, "many-dark", &many, TextTheme::Dark, 1_920);
 }
+
+/// The rows past a hover's hundred are still rows: the card a hover shows is capped at
+/// `MAX_ROWS`, and the text a pinned archive is worked in holds every entry the listing
+/// read (see `listing_text`).
+#[test]
+fn every_row_holds_what_a_hover_cuts_off() {
+    use crate::readers::archive_listing::ArchiveEntry;
+
+    let entries: Vec<ArchiveEntry> = (0..150)
+        .map(|index| ArchiveEntry {
+            name: format!("entry{index:03}.txt"),
+            size: 10,
+            packed: None,
+            is_dir: false,
+            encrypted: false,
+        })
+        .collect();
+
+    let tree = Tree::build(&entries);
+
+    assert_eq!(
+        tree.rows().len(),
+        MAX_ROWS,
+        "a hover's card still stops at a hundred rows"
+    );
+    assert_eq!(
+        tree.every_row().len(),
+        150,
+        "and the listing as text holds them all"
+    );
+}
+
+/// The listing as text is the header and every row the painted page shows — indent, name
+/// and size, with no icon glyph for a copy to carry away — so a pinned archive can be
+/// selected, copied and searched exactly as it is read on screen.
+#[test]
+fn the_listing_as_text_is_the_header_and_its_rows() {
+    let dir = scratch("listing-text");
+    let path = dir.join("sample.zip");
+    write_zip(
+        &path,
+        &[
+            ("docs/report.txt", 10),
+            ("docs/photo.png", 2048),
+            ("readme.txt", 3),
+        ],
+    );
+
+    let text = listing_text(&path).expect("a listing as text");
+    let lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
+
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "sample.zip · 3 files · 1 folder · {}",
+                format_size(10 + 2048 + 3)
+            ),
+            "docs".to_string(),
+            format!("   photo.png  {}", format_size(2048)),
+            format!("   report.txt  {}", format_size(10)),
+            format!("readme.txt  {}", format_size(3)),
+        ],
+        "the header a reader sees, then its folders and files with their sizes"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))),
+        "no icon glyph rides along in the text: {lines:?}"
+    );
+}
