@@ -35,10 +35,12 @@ pin_update_enabled=true
 pin_update_on_hover=false
 pin_update_move_to_top=true
 preview_enabled=true
+preview_mode=both
 run_at_startup=true
 silent_auto_update=false
 theme=light
 toggle_key=f7
+toggle_key_target=hover_only
 update_check_hours=6
 
 ; Minimize
@@ -318,9 +320,11 @@ volume=100
 - `toggle_key`: the key that turns previews on or off while File Explorer is the foreground window. Default `f7`; it takes the same spellings and alternatives as `pin_key` (`ctrl+f7`, `f7,f8`, …).
   - The key is not a global hotkey: it is only acted on when Explorer is in front, and it is never swallowed, so it still reaches Explorer and other programs as usual.
   - Holding it down is one toggle, not one per keyboard repeat. The tray's **Enable Preview** row names the configured key.
+- `preview_mode`: what this run shows at all, the gate in front of both toggle gates: `both` (default), `hover_only`, or `pin_only`.
+- `toggle_key_target`: what the toggle key turns on and off under the mode: `hover_only` (default), `both`, or `pin_only`. The flip is kept in the file until the key is pressed again; in a solo mode the key turns the one gate standing there.
 - `trigger_key_affect_pin_mode`: whether the trigger key reaches a pinned preview. Default `false` — the key is not read while a preview is pinned, up or collapsed into its bubble, since a pin is a window you put there rather than a hover for the key to hold back. `true` lets holding the key bring the pin down with the previews it stops. It speaks for `disable`; the `enable` mode is left as it is.
 - `pin_key` / `pin_enabled`: the key that pins the preview on screen (`mouse3,space` by default — the same spellings the trigger key takes: `alt`, `f8`, `a`, `space`, …), and whether it is watched. See **Pin Mode** above for what a pin does.
-  - `pin_enabled` is the row that says whether a pin may stand, and it is independent of `preview_enabled`: with previews off the key names the file under the pointer and pins it directly, with no hover ever raised, and a pin that is already standing is left alone by `Enable Preview`. Only `pin_enabled` off, the pin's own close button, or its media going away end one.
+  - `pin_enabled` is the toggle key's pin gate — there is no tray row for it any more: whether a pin may stand is the mode (`preview_mode`) and this gate together, and it is independent of the hover gate: with hovers off the key names the file under the pointer and pins it directly, with no hover ever raised, and a pin that is already standing is left alone by the hover gate. Only the pin gate closing (a mode away from pins, or the toggle key turning it off under `both`), the pin's own close button, or its media going away end one.
   - A binding may name alternatives and chords: `,` separates alternatives (either one matches) and `+` joins keys that must all be held. The last key of a chord is the one whose press counts.
     - `pin_key=space,page_down` — either key pins.
     - `pin_key=ctrl+space` — Space pins while Ctrl is held; `ctrl+alt+space` needs both.

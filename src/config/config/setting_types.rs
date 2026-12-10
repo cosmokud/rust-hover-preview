@@ -1139,7 +1139,7 @@ pub const DEFAULT_BYPASS_PLACEMENT: bool = false;
 /// off, which is where the app starts — a pin is a window the user put there, and the key that
 /// stops hovers is not read while one is up — and on, the key is what brings a pin down with the
 /// previews it stops. It is `Hold to Disable Preview` the setting speaks for; the reverse mode is
-/// left as it is (see the `Timing → Trigger Key` submenu).
+/// left as it is (see the `Preview Mode → Trigger Key` submenu).
 pub const DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE: bool = false;
 
 /// Whether a pinned window stays always on top of other windows by default.

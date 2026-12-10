@@ -409,7 +409,7 @@ pub(crate) fn trim_caches() {
     crate::others_cache::trim();
 }
 
-/// The tray's `Pin Mode → Enable` row was clicked, or the configuration that decides whether
+/// The mode or the toggle key's pin gate was turned, or the configuration that decides whether
 /// the key is watched was reloaded. Whether there is a pin to take down is a question
 /// only the preview thread can answer — the window and the media under it are its own
 /// — so the answer is left to it.

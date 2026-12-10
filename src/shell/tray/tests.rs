@@ -317,10 +317,9 @@ fn the_seven_halves_of_the_background_submenu_carry_different_ids() {
     }
 }
 
-/// The rows of the `Pin Mode` submenu are ids of their own, and neither is the row of the
-/// pin itself: the three hang from one submenu and are clicked in the same place, so a
-/// collision here is a click that switches previews off where it meant to leave a pin
-/// following the listing.
+/// The rows of the `Pin Mode` submenu are ids of their own: they hang from one submenu and are
+/// clicked in the same place, so a collision here is a click that switches previews off where
+/// it meant to leave a pin following the listing.
 ///
 /// What each switch starts at is the answer the tray draws its ticks from, so it is checked
 /// with them: a row whose setting starts one way and whose id is read another is a switch
@@ -328,19 +327,13 @@ fn the_seven_halves_of_the_background_submenu_carry_different_ids() {
 #[test]
 fn the_pin_mode_rows_are_ids_of_their_own() {
     for (row, other) in [
-        (ID_TRAY_PIN, ID_TRAY_PIN_UPDATE),
-        (ID_TRAY_PIN, ID_TRAY_PIN_UPDATE_HOVER),
         (ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER),
-        (ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_PIN),
         (ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_PIN_UPDATE_HOVER),
-        (ID_TRAY_PIN, ID_TRAY_ENABLE),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_ENABLE),
-        (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE_HOVER),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE_TOP),
-        (ID_TRAY_PIN, ID_TRAY_TRIGGER_ENABLED),
         (ID_TRAY_PIN_UPDATE, ID_TRAY_TRIGGER_ENABLED),
         (ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_TRIGGER_ENABLED),
         (ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY),
@@ -353,17 +346,12 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_AUDIO_ALL),
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_OTHERS_ALL),
         (ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_OTHERS_ALL),
-        (ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN),
-        (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN),
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_UPDATE_HOVER),
-        (ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN),
-        (ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN),
         (ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_PAUSE_AUDIO),
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_PAUSE_AUDIO),
         (ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_PAUSE_VIDEO),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR),
-        (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_UPDATE_HOVER),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_NAV_IMAGE_ALL),
@@ -372,7 +360,6 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_NAV_OTHERS_ALL),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_PAUSE_AUDIO),
         (ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_PAUSE_VIDEO),
-        (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN),
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_UPDATE_HOVER),
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_NAV_IMAGE_ALL),
@@ -539,7 +526,6 @@ fn the_trigger_keys_pin_row_starts_off_and_is_an_id_of_its_own() {
         ID_TRAY_TRIGGER_ENABLED,
         ID_TRAY_TRIGGER_DISABLE,
         ID_TRAY_TRIGGER_ENABLE,
-        ID_TRAY_PIN,
     ] {
         assert_ne!(
             ID_TRAY_TRIGGER_AFFECT_PIN, row,
@@ -1311,6 +1297,25 @@ fn the_renamed_rows_say_what_they_do() {
     assert_eq!(remember_volume_label(), "Remember Level");
     assert_eq!(update_available_label("0.3.4"), "Update Available (v0.3.4)");
     assert_eq!(system_menu_label("0.4.0"), "System (v0.4.0)");
+    assert_eq!(preview_mode_label(PreviewMode::Both), "Both Mode (Default)");
+    assert_eq!(
+        preview_mode_label(PreviewMode::HoverOnly),
+        "Hover Preview Only"
+    );
+    assert_eq!(preview_mode_label(PreviewMode::PinOnly), "Pin Mode Only");
+    assert_eq!(
+        toggle_key_target_label(ToggleKeyTarget::Both),
+        "Toggle Both Modes"
+    );
+    assert_eq!(
+        toggle_key_target_label(ToggleKeyTarget::HoverOnly),
+        "Toggle Hover Preview Only (Default)"
+    );
+    assert_eq!(
+        toggle_key_target_label(ToggleKeyTarget::PinOnly),
+        "Toggle Pin Mode Only"
+    );
+    assert_eq!(toggle_key_menu_label("f7"), "Toggle Key (F7)");
 }
 
 /// The `Audio` range sits in the stretch between the volume
@@ -1500,7 +1505,6 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_STARTUP,
             ID_TRAY_UPDATE,
             ID_TRAY_ENABLE,
-            ID_TRAY_PIN,
             ID_TRAY_PIN_UPDATE,
             ID_TRAY_PIN_UPDATE_HOVER,
             ID_TRAY_PIN_UPDATE_TOP,
@@ -2553,6 +2557,148 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     );
 
     let _ = unsafe { DestroyMenu(menu) };
+}
+
+/// The tray leads **Enable Preview**, **Preview Mode**, **Pin Mode**; the middle one reads its
+/// three modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
+/// row is greyed while a solo mode stands, there being only the one gate under it to flip.
+#[test]
+fn the_preview_mode_submenu_leads_with_its_three_modes_then_the_two_keys() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
+        HMENU, MFS_GRAYED, MF_BYPOSITION,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if written == 0 {
+                rows.push(None);
+                continue;
+            }
+            rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    for (mode, toggle_greyed) in [
+        (PreviewMode::Both, false),
+        (PreviewMode::PinOnly, true),
+        (PreviewMode::HoverOnly, true),
+    ] {
+        let snap = crate::config::config::AppConfig {
+            preview_mode: mode,
+            ..crate::config::config::AppConfig::default()
+        };
+        let menu = unsafe { CreatePopupMenu().unwrap() };
+        assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+
+        let root = rows_of(menu);
+        assert_eq!(
+            &root[..3],
+            &[
+                Some("Enable Preview (F7)".to_string()),
+                Some("Preview Mode".to_string()),
+                Some("Pin Mode".to_string()),
+            ],
+            "the root leads with the switch, the mode, then the pin's own submenu ({mode:?})"
+        );
+
+        let preview_mode_menu =
+            submenu_named(menu, "Preview Mode").expect("the tray has a Preview Mode submenu");
+        assert_eq!(
+            rows_of(preview_mode_menu),
+            vec![
+                Some("Both Mode (Default)".to_string()),
+                Some("Hover Preview Only".to_string()),
+                Some("Pin Mode Only".to_string()),
+                None,
+                Some("Trigger Key (Alt)".to_string()),
+                Some("Toggle Key (F7)".to_string()),
+            ],
+            "the three modes, a rule, then the two keys ({mode:?})"
+        );
+
+        let toggle_menu = submenu_named(preview_mode_menu, "Toggle Key (F7)")
+            .expect("Preview Mode has a Toggle Key submenu");
+        assert_eq!(
+            rows_of(toggle_menu),
+            vec![
+                Some("Toggle Both Modes".to_string()),
+                Some("Toggle Hover Preview Only (Default)".to_string()),
+                Some("Toggle Pin Mode Only".to_string()),
+            ],
+            "what the key turns under the mode ({mode:?})"
+        );
+
+        let toggle_state = unsafe { GetMenuState(preview_mode_menu, 5, MF_BYPOSITION) };
+        assert_eq!(
+            toggle_state & MFS_GRAYED.0 != 0,
+            toggle_greyed,
+            "the toggle key's row is greyed exactly while a solo mode stands ({mode:?})"
+        );
+
+        let _ = unsafe { DestroyMenu(menu) };
+    }
+}
+
+/// One press of the toggle key flips the gate it names under the mode standing, and in a solo
+/// mode the one gate standing there is, whatever target the last `Both` left named.
+#[test]
+fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    let flipped = |preview: bool, pin: bool, mode: PreviewMode, target: ToggleKeyTarget| {
+        crate::config::commit_config(|config| {
+            config.preview_enabled = preview;
+            config.pin_enabled = pin;
+            config.preview_mode = mode;
+            config.toggle_key_target = target;
+        });
+        super::toggle_by_the_toggle_key();
+        let snap = crate::config::snapshot();
+        (snap.preview_enabled, snap.pin_enabled)
+    };
+
+    assert_eq!(
+        flipped(true, true, PreviewMode::Both, ToggleKeyTarget::HoverOnly),
+        (false, true),
+        "in Both with a hover target, the hover gate alone turns off and the pin gate stands"
+    );
+    assert_eq!(
+        flipped(true, true, PreviewMode::Both, ToggleKeyTarget::Both),
+        (false, false),
+        "in Both with both named, both gates turn"
+    );
+    assert_eq!(
+        flipped(false, true, PreviewMode::Both, ToggleKeyTarget::PinOnly),
+        (false, false),
+        "in Both with a pin target, the pin gate alone turns"
+    );
+    assert_eq!(
+        flipped(true, true, PreviewMode::PinOnly, ToggleKeyTarget::Both),
+        (true, false),
+        "in solo pin the key turns the pin gate, whatever target is still named"
+    );
+    assert_eq!(
+        flipped(true, true, PreviewMode::HoverOnly, ToggleKeyTarget::PinOnly),
+        (false, true),
+        "in solo hover the key turns the hover gate, whatever target is still named"
+    );
 }
 
 #[test]

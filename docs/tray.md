@@ -3,9 +3,24 @@
 
 A setting marked `(Default)` is what an untouched setting would be. The check or radio mark shows what is set now.
 
-- **Enable Preview** — Turn previews on or off. The row names the shortcut that throws the same switch while File Explorer is in front — `Enable Preview (F7)` unless `toggle_key` names another key.
+- **Enable Preview** — Turn the hover gate on or off. The row names the shortcut that throws the same switch while File Explorer is in front — `Enable Preview (F7)` unless `toggle_key` names another key.
+- **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates.
+  - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
+  - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
+  - **Pin Mode Only** — No hover is raised, whatever the hover gate holds; the pin key names the file under the pointer and pins it directly.
+  - **Trigger Key (Alt)** — The key is named in the item.
+    - **Enable Trigger Key** — Whether the key is watched.
+    - **Affect Pin Mode** — Off by default, and off at the start.
+      - A pinned window is one you put there, so the key that holds back hovers is not read while one is up.
+      - On, holding it brings the pin down along with the previews it stops.
+      - It speaks for **Hold to Disable Preview**.
+    - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
+  - **Toggle Key (F7)** — What one press of the key turns on and off under the mode: a gate after the mode, kept in the file until pressed again. Greyed while a solo mode stands, there being only the one gate under it to flip.
+    - **Toggle Both Modes** — Both gates turn together.
+    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it.
+    - **Toggle Pin Mode Only** — Only the pin gate turns.
 - **Pin Mode** — Everything about pinning, in one place.
-  - **Enable (Mouse3, Space)** — Turn pinning on or off.
+  - The pin key (**Mouse3, Space** by default, set by `pin_key`) —
     - Pressing the key while a preview is up turns it into a window of its own: captioned, movable, resizable, always on top unless **Always on Top** is off, and still there when the pointer leaves.
     - The caption carries **Previous**, **Next**, **Open With**, and **Open With...**.
       - **Previous** / **Next** — Step the pin through the sibling files in the folder it was taken up in, in the order the listing is showing them; step over any one that will not open rather than stopping there.
@@ -144,13 +159,6 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - The file under a pointer that has not been moved does not preview of its own while the keyboard is driving Explorer, so pressing a key onto a file with no preview of its own behaves like pressing one onto a file that has a preview.
     - The pointer takes the screen back when it is moved, when the wheel is turned, or when a folder change hands it over.
     - Off, the pointer's own hover always wins.
-  - **Trigger Key (Alt)** — The key is named in the item.
-    - **Enable Trigger Key** — Whether the key is watched.
-    - **Affect Pin Mode** — Off by default, and off at the start.
-      - A pinned window is one you put there, so the key that holds back hovers is not read while one is up.
-      - On, holding it brings the pin down along with the previews it stops.
-      - It speaks for **Hold to Disable Preview**.
-    - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
   - **Hover Delay** — How long the pointer rests before a preview opens: `0 ms` at the top down to `1000 ms` at the bottom. Default `0 ms`.
   - **Rehover Delay** — Wait before the same file can preview again. Default `200 ms`.
   - **Settling Delay** — How still the pointer must be before previewing what it is on.

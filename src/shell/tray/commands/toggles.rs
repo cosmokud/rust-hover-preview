@@ -24,7 +24,7 @@ use crate::app::seam::{
     the_rings_are_the_road, PreviewMessage,
 };
 use crate::app::startup;
-use crate::config::config::PreviewType;
+use crate::config::config::{PreviewMode, PreviewType, ToggleKeyTarget};
 use crate::config::{commit_config, publish_config_change};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -435,13 +435,36 @@ pub(in super::super) fn toggle_silent_auto_update() {
     }
 }
 
-/// Whether the pin key is watched is a setting rather than a view of one, and two
-/// things have to be told about a change to it: the hook procedure that watches the
-/// key reads a number rather than the configuration, and a preview that is pinned
-/// when the feature is switched off is a window nothing would ever take down again.
-pub(in super::super) fn toggle_pin_enabled() {
+/// One press of the toggle key: the gate after the mode, turned the other way round.
+///
+/// What it flips is what the **Preview Mode → Toggle Key** submenu names — both gates, the hover
+/// gate, or the pin gate — and the flip is kept in the file like every other switch, so it
+/// survives a restart and lasts until the key is pressed again. In a solo mode there is only the
+/// one gate standing under the mode to flip, so the key turns that one whatever the target still
+/// names from the last time `Both` stood; that is also why the target row is greyed there.
+///
+/// Two things have to be told about a flip that may close the pin gate: the hook procedure that
+/// watches the pin key reads a number rather than the configuration, and a preview that is pinned
+/// when its gate closes is a window nothing would ever take down again.
+pub(crate) fn toggle_by_the_toggle_key() {
     commit_config(|config| {
-        config.pin_enabled = !config.pin_enabled;
+        let target = match config.preview_mode {
+            PreviewMode::Both => config.toggle_key_target,
+            PreviewMode::HoverOnly => ToggleKeyTarget::HoverOnly,
+            PreviewMode::PinOnly => ToggleKeyTarget::PinOnly,
+        };
+        match target {
+            ToggleKeyTarget::Both => {
+                config.preview_enabled = !config.preview_enabled;
+                config.pin_enabled = !config.pin_enabled;
+            }
+            ToggleKeyTarget::HoverOnly => {
+                config.preview_enabled = !config.preview_enabled;
+            }
+            ToggleKeyTarget::PinOnly => {
+                config.pin_enabled = !config.pin_enabled;
+            }
+        }
     });
     crate::shell::key_input::refresh();
     refresh_pin();

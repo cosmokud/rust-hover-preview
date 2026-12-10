@@ -34,13 +34,13 @@ use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
     AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinMinimizeTo,
-    PinNavFileTypes, PinScalingMode, PreviewScale, TransparentBackground, VideoEngine,
-    DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK,
-    DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_MINIMIZE_TO,
-    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
-    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE,
-    DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS,
-    DEFAULT_VIDEO_ENGINE,
+    PinNavFileTypes, PinScalingMode, PreviewMode, PreviewScale, ToggleKeyTarget,
+    TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
+    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE,
+    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
+    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
+    DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
+    DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -298,6 +298,33 @@ pub(super) fn avoid_label(mode: AvoidMode) -> String {
 /// asserted in one place (see `tests`).
 pub(super) fn pin_update_label() -> &'static str {
     "Follow Selection"
+}
+
+/// What a **Preview Mode** answer is called: what the run shows at all, before either gate under
+/// it is asked. The default carries its mark the way every other default row in this menu does,
+/// whether it is the answer in force or not (see `PreviewMode`).
+pub(super) fn preview_mode_label(mode: PreviewMode) -> &'static str {
+    match mode {
+        PreviewMode::Both => "Both Mode (Default)",
+        PreviewMode::HoverOnly => "Hover Preview Only",
+        PreviewMode::PinOnly => "Pin Mode Only",
+    }
+}
+
+/// What the toggle key's target is called: the modes of the *gate after the mode* — what one
+/// press of the key turns on and off under whichever mode is standing (see `ToggleKeyTarget`).
+pub(super) fn toggle_key_target_label(target: ToggleKeyTarget) -> &'static str {
+    match target {
+        ToggleKeyTarget::Both => "Toggle Both Modes",
+        ToggleKeyTarget::HoverOnly => "Toggle Hover Preview Only (Default)",
+        ToggleKeyTarget::PinOnly => "Toggle Pin Mode Only",
+    }
+}
+
+/// The **Toggle Key** submenu's own label, naming the key it is about the way **Enable Preview**
+/// and **Trigger Key** name theirs.
+pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
+    format!("Toggle Key ({})", pin_key_label(toggle_key))
 }
 
 /// What the two walks a pin's own **Previous** and **Next** take are called:

@@ -2931,8 +2931,8 @@ pub fn run_preview_window() {
                     // the pid recorded when the player was started (see
                     // `kill_stray_video_process`).
                     PreviewMessage::KillStrayPlayer => kill_stray_video_process(),
-                    // The tray's `Pin Mode → Enable` row, and the configuration behind it having
-                    // been reloaded. Whether there is a pin to take down is a question only this
+                    // The mode or the toggle key's pin gate having turned, and the configuration
+                    // behind it having been reloaded. Whether there is a pin to take down is a question only this
                     // thread can answer, and a pin left standing by a feature that was switched
                     // off is a window nothing would ever take down again — so it comes down the
                     // way its own close button takes it.

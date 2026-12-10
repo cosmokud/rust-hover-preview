@@ -277,7 +277,8 @@ pub fn run_explorer_hook() {
             note_engine_page_drag(session.engine_page_drag);
             // **A pin is not a hover, so a setting about hovers is not the pin's end.** `Pin Mode →
             // Enable` is what says whether a pin may stand, with the trigger key's own row beside it: a pin
-            // the user put up comes down on its own close button, on `Pin Mode → Enable` off, on the key the
+            // the user put up comes down on its own close button, on the pin gate closing (the mode, or
+            // the toggle key under it), on the key the
             // row asks for, or on its media going away. `Enable Preview` says that nothing may be *raised*
             // here, which is why the pin stays (see `request_pin_end`).
             let pin_is_up = crate::app::seam::the_pin_is_up();
@@ -1860,7 +1861,7 @@ pub(crate) fn answer_what_the_preview_side_asked() {
                 crate::shell::tray::toggle_pin_always_on_top()
             }
             crate::app::seam::TrayMessage::TogglePreviewEnabled => {
-                crate::shell::tray::toggle_preview_enabled()
+                crate::shell::tray::toggle_by_the_toggle_key()
             }
             crate::app::seam::TrayMessage::PinClick(line) => {
                 probe_trace::note_a_pin_click_line(&line)
@@ -1882,10 +1883,11 @@ pub(super) fn previews_are_held_back(previews_allowed: bool, preview_enabled: bo
 }
 
 /// Whether a pin may stand, and whether the file under the pointer is resolved for the press that names
-/// it: **`Pin Mode → Enable` is the whole of the setting it speaks for** (see `the_key_takes_the_pin_down`
+/// it: **the pin gate is the whole of the setting it speaks for** — the mode and the toggle key's
+/// pin gate already ANDed together by the caller (see `the_key_takes_the_pin_down`
 /// for the trigger key's own half of it, which is asked beside this one).
 ///
-/// Neither `Enable Preview` nor a key the row for pin mode does not reach takes a standing pin down — that
+/// Neither the hover gate nor a key the row for pin mode does not reach takes a standing pin down — that
 /// window is the user's — and a run that raises no previews is still one with a pin key (see
 /// `request_pin_end` and `publish_the_pointer_file`).
 pub(super) fn a_pin_may_stand(pin_enabled: bool) -> bool {

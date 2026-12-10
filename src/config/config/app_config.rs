@@ -135,10 +135,10 @@ pub struct AppConfig {
     /// while a preview is pinned, up or collapsed into its bubble, since a pin is a window the
     /// user put there rather than a hover for the key to hold back. It is the `Hold to Disable
     /// Preview` mode the setting speaks for; the reverse mode is left as it is (see the
-    /// `Timing → Trigger Key` submenu).
+    /// `Preview Mode → Trigger Key` submenu).
     pub trigger_key_affect_pin_mode: bool,
-    /// The pin half of the toggle key's gate (
-    /// the switch the toggle key flips where it names pins, and no tray row of its own): the pin
+    /// The pin half of the toggle key's gate (the switch the toggle key flips where it names
+    /// pins, and no tray row of its own): the pin
     /// key is watched only where `preview_mode` allows a pin and this is on (see
     /// `pin_gate_allows`).
     pub pin_enabled: bool,

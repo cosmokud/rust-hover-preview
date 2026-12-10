@@ -32,14 +32,16 @@ use super::super::submenus::{
 
 use crate::app::dialogs;
 use crate::app::seam::{
-    refresh_preview, refresh_preview_types, send_preview, trim_subtitle_cache, PreviewMessage,
+    refresh_pin, refresh_preview, refresh_preview_types, send_preview, trim_subtitle_cache,
+    PreviewMessage,
 };
 use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_document_cache_mb,
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_image_disk_cache_mb,
     sanitize_others_cache_mb, sanitize_text_font_scale_percent, sanitize_tick_ms, AudioSeek,
     AvoidMode, MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinScalingMode,
-    PreviewScale, PreviewType, TextTheme, TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
+    PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode,
+    VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
 use crate::engines::cli_office_render;
@@ -852,6 +854,30 @@ pub(in super::super) fn set_pin_minimize_to(target: PinMinimizeTo) {
 pub(in super::super) fn set_pin_scaling_mode(mode: PinScalingMode) {
     commit_config(|config| {
         config.pin_scaling_mode = mode;
+    });
+}
+
+/// What this run shows at all: both hovers and pins, only hovers, or only pins.
+///
+/// The mode is the gate in front of the toggle key's two gates, so writing it can close either
+/// gate's road with the gates themselves still on — and two things have to be told, as they were
+/// when the pin switch was its own row: the hook procedure that watches the pin key reads a
+/// number rather than the configuration, and a pin standing when its road closes is a window
+/// nothing would ever take down again.
+pub(in super::super) fn set_preview_mode(mode: PreviewMode) {
+    commit_config(|config| {
+        config.preview_mode = mode;
+    });
+    crate::shell::key_input::refresh();
+    refresh_pin();
+}
+
+/// What the toggle key turns on and off under the mode: both gates, the hover gate, or the pin
+/// gate. Written only; the key reads it the next time it is pressed, and nothing is rebuilt by
+/// the change itself.
+pub(in super::super) fn set_toggle_key_target(target: ToggleKeyTarget) {
+    commit_config(|config| {
+        config.toggle_key_target = target;
     });
 }
 

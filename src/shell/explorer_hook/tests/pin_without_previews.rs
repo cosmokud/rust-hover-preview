@@ -1,12 +1,13 @@
 use super::*;
 
-/// **`Enable Preview` off is not `Pin Mode` off.** The two settings are different rows, and what the tick
+/// **The hover gate off is not the pin gate off.** The two gates are different settings, and what the tick
 /// does when no preview may be raised is the housekeeping a hover would have had — with the pin left
 /// standing, because that window is the user's, and with the file under the pointer still resolved, because
 /// the pin key names it (see `previews_are_held_back` and `publish_the_pointer_file`).
 ///
-/// What ends a pin is `Pin Mode → Enable` off, its own close button, or its media going away — and nothing
-/// here may end it for the other row. And what may stand and is up is followed on such a tick too:
+/// What ends a pin is the pin gate closing (a mode away from pins, or the toggle key's pin gate
+/// turned off), its own close button, or its media going away — and nothing here may end it for
+/// the other gate. And what may stand and is up is followed on such a tick too:
 /// the pin's own tick below the held-back branch is where `Update Preview` lives, so a held-back
 /// tick that ended at that branch left the pin standing and deaf (see `a_standing_pin_is_followed`).
 #[test]
@@ -26,11 +27,11 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
 
     assert!(
         !a_pin_may_stand(false),
-        "`Pin Mode → Enable` off refuses the press and takes the pin down"
+        "the hover gate off refuses the press and takes the pin down"
     );
     assert!(
         a_pin_may_stand(true),
-        "and a pin enabled is a pin the tick resolves a file for, whatever the row above says"
+        "and a pin gate open is a pin the tick resolves a file for, whatever the mode above says"
     );
 
     assert!(
@@ -45,8 +46,8 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
     );
     assert!(
         !a_standing_pin_is_followed(false, true),
-        "and a pin that may not stand is being ended, not followed — `Pin Mode → Enable` off and \
-         the trigger key's own row keep that answer whatever `Enable Preview` says"
+        "and a pin that may not stand is being ended, not followed — the pin gate closed and \
+         the trigger key's own row keep that answer whatever the hover gate says"
     );
     assert!(
         !a_standing_pin_is_followed(false, false),

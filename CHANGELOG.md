@@ -2,6 +2,10 @@
 
 ## [0.6.9] - Unreleased
 
+### Added
+
+- **`Preview Mode` at the top of the tray, and the toggle key as a gate after it.** The root menu now leads **Enable Preview**, **Preview Mode**, **Pin Mode**. The new submenu's three bullet rows — **Both Mode** (default), **Hover Preview Only**, **Pin Mode Only** — are the gate in front: solo pin mode raises no hover whatever the hover gate holds, solo hover takes no pin up. Below a separator sit **Trigger Key (Alt)** (moved out of **Timing**, unchanged) and **Toggle Key (F7)**, whose **Toggle Both Modes** / **Toggle Hover Preview Only** (default) / **Toggle Pin Mode Only** rows name what one press of the key turns on and off under the mode — a second gate after the first, kept in the file until pressed again, so in `Both` mode F7 can turn the hover off while the pin key still works. In a solo mode the toggle row is greyed and the key turns the one gate standing there. **Pin Mode → Enable** is gone (its switch is now the toggle key's pin gate, with no tray row), and **Restore Pin Mode** is renamed **Restore Pin Mode Window** and moved under the separator above **System (v0.6.9)**.
+
 ### Fixed
 
 - **Pin Mode works with `Enable Preview` off.** A pin taken up by Space or the middle button in a run with previews switched off stood on screen but followed nothing behind it: `Pin Mode → Update Preview` never showed it the next file picked in the listing — by click, by keyboard, by the listing's selection, or into its bubble — and an outside press never put its menu away. The Explorer hook's no-previews tick ended before the pin's own tick, which is the only place those answers are made, so the pin was kept alive by the tick that refused to follow it. That tick now falls through to the pin's own where a pin may stand and one is up, so a spacebar-only run follows picks exactly as a hover run does; `Pin Mode → Enable` off and the trigger key's `Affect Pin Mode` row still end a pin as before, and turning previews back on changes nothing about a standing pin.

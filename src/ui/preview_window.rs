@@ -357,10 +357,10 @@ pub(crate) use mpv_resident::shut_down_the_resident;
 pub(crate) use pin_drag::publish_pin_media_press;
 pub(crate) use pin_lifecycle::band_place;
 pub(crate) use pin_lifecycle::pin_always_on_top;
-/// Whether the tray's **Pin Mode → Enable** row has pinning switched on.
+/// Whether a pin may be taken up at all: the mode allows one and the toggle key's pin gate is on.
 ///
 /// Asked by a detached window's own configuration watch, which must not hand itself the message the
-/// tray's row sends for a switch that is about taking pins from a listing rather than about a window
+/// tray's switches send for a change that is about taking pins from a listing rather than about a window
 /// that was taken long ago (see `watch_the_configuration` and `PreviewMessage::PinChanged`).
 pub(crate) use pin_lifecycle::pin_enabled as pin_mode_is_enabled;
 pub(crate) use pin_lifecycle::pin_holds_the_front;

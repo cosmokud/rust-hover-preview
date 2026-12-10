@@ -1,13 +1,13 @@
 //! The one row that asks the pin for something rather than writing a setting: the tray's
-//! `Restore Pin Mode` (see `ID_TRAY_PIN_RESTORE`).
+//! `Restore Pin Mode Window` (see `ID_TRAY_PIN_RESTORE`).
 //!
 //! A pin is the preview thread's — its window, the band it stands in and the caret it answers keys
 //! with are all that thread's to ask — so the row sends the ask across the seam rather than reaching
 //! into the window itself (see `PreviewMessage::PinRestore` and `pin_lifecycle::restore_the_pin_from_the_tray`).
 //!
 //! It is behind the same catch as every other row (`tray_window_proc`), and it writes no setting:
-//! the row is a command, not a switch, which is why it hangs beside `Enable Preview` and `Pin Mode`
-//! rather than inside either of them.
+//! the row is a command, not a switch, which is why it hangs under the separator above `System`
+//! rather than inside `Pin Mode`.
 
 use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 

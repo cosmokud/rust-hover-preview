@@ -24,21 +24,21 @@ use super::commands::{
     set_office_engine_idle, set_office_engine_path, set_office_fallback, set_others_cache_mb,
     set_pin_end_of_file, set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio,
     set_pin_nav_image, set_pin_nav_others, set_pin_nav_video, set_pin_scaling_mode,
-    set_preview_scale, set_same_file_rehover_delay, set_settling_delay, set_text_font_scale,
-    set_text_scale, set_theme, set_theme_from_menu, set_tick_ms, set_trigger_key_mode,
-    set_vector_background, set_vector_scale, set_video_engine, set_video_scale, set_video_volume,
-    set_webview_idle, set_zoom_background, toggle_browse_dialog_preview, toggle_bypass_placement,
-    toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
-    toggle_everything_previews, toggle_loop, toggle_metadata, toggle_normalize_video_volume,
-    toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
-    toggle_pin_camera_follows, toggle_pin_ctrl_right_click_menu, toggle_pin_enabled,
-    toggle_pin_pause_audio, toggle_pin_pause_video, toggle_pin_playlist_always_open,
-    toggle_pin_shuffle, toggle_pin_update_enabled, toggle_pin_update_move_to_top,
-    toggle_pin_update_on_hover, toggle_preview_enabled, toggle_preview_type,
-    toggle_prioritize_keyboard, toggle_q_dir_previews, toggle_remember_audio_volume,
-    toggle_remember_video_volume, toggle_render_html, toggle_respect_away_timer,
-    toggle_run_as_administrator, toggle_silent_auto_update, toggle_startup,
-    toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
+    set_preview_mode, set_preview_scale, set_same_file_rehover_delay, set_settling_delay,
+    set_text_font_scale, set_text_scale, set_theme, set_theme_from_menu, set_tick_ms,
+    set_toggle_key_target, set_trigger_key_mode, set_vector_background, set_vector_scale,
+    set_video_engine, set_video_scale, set_video_volume, set_webview_idle, set_zoom_background,
+    toggle_browse_dialog_preview, toggle_bypass_placement, toggle_check_for_updates,
+    toggle_custom_preview_enabled, toggle_elevate_hand_offs, toggle_everything_previews,
+    toggle_loop, toggle_metadata, toggle_normalize_video_volume, toggle_normalize_volume,
+    toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
+    toggle_pin_camera_follows, toggle_pin_ctrl_right_click_menu, toggle_pin_pause_audio,
+    toggle_pin_pause_video, toggle_pin_playlist_always_open, toggle_pin_shuffle,
+    toggle_pin_update_enabled, toggle_pin_update_move_to_top, toggle_pin_update_on_hover,
+    toggle_preview_enabled, toggle_preview_type, toggle_prioritize_keyboard, toggle_q_dir_previews,
+    toggle_remember_audio_volume, toggle_remember_video_volume, toggle_render_html,
+    toggle_respect_away_timer, toggle_run_as_administrator, toggle_silent_auto_update,
+    toggle_startup, toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
     toggle_trigger_key_affect_pin_mode, toggle_trigger_key_enabled, toggle_video_engine_fallback,
     toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily, PinShuffle,
 };
@@ -68,7 +68,7 @@ use super::ids::{
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_BASE,
     ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG,
-    ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN,
+    ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
     ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU, ID_TRAY_PIN_MINIMIZE_BUBBLE,
     ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
     ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE, ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
@@ -79,13 +79,15 @@ use super::ids::{
     ID_TRAY_PIN_PAUSE_VIDEO, ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED,
     ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER,
     ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST, ID_TRAY_POSITION_FOLLOW,
+    ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER, ID_TRAY_PREVIEW_MODE_PIN,
     ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE,
     ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME, ID_TRAY_RENDER_HTML,
     ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
     ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE, ID_TRAY_SETTLING_DELAY_BASE,
     ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
     ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE,
-    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TRIGGER_AFFECT_PIN,
+    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TOGGLE_KEY_BOTH,
+    ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN, ID_TRAY_TRIGGER_AFFECT_PIN,
     ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE, ID_TRAY_TRIGGER_ENABLED,
     ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN, ID_TRAY_TYPE_DOCUMENT,
     ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES, ID_TRAY_TYPE_MODELS,
@@ -105,8 +107,8 @@ use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
 
 use crate::app::{dialogs, updates, winget};
 use crate::config::config::{
-    MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewType,
-    TextTheme, TriggerKeyMode, VOLUME_CHOICES,
+    MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewMode,
+    PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
 };
 use crate::shell::explorer_hook;
 use crate::{StartupTrace, RUNNING};
@@ -286,6 +288,16 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_ENABLE => {
                         toggle_preview_enabled();
                     }
+                    // The `Preview Mode` submenu's three answers: what this run shows at all,
+                    // the gate in front of the toggle key's two gates (see `set_preview_mode`).
+                    ID_TRAY_PREVIEW_MODE_BOTH => set_preview_mode(PreviewMode::Both),
+                    ID_TRAY_PREVIEW_MODE_HOVER => set_preview_mode(PreviewMode::HoverOnly),
+                    ID_TRAY_PREVIEW_MODE_PIN => set_preview_mode(PreviewMode::PinOnly),
+                    // And what the toggle key turns on and off under the mode, in the `Toggle Key`
+                    // submenu below the trigger key's (see `set_toggle_key_target`).
+                    ID_TRAY_TOGGLE_KEY_BOTH => set_toggle_key_target(ToggleKeyTarget::Both),
+                    ID_TRAY_TOGGLE_KEY_HOVER => set_toggle_key_target(ToggleKeyTarget::HoverOnly),
+                    ID_TRAY_TOGGLE_KEY_PIN => set_toggle_key_target(ToggleKeyTarget::PinOnly),
                     // The `Preview Settings → General → Enable in Browse Dialogs` row: whether a preview is
                     // made where a browse dialog is showing. It writes no window of its own and takes none
                     // down of a folder's — a dialog is nobody's Explorer window — and the preview on screen
@@ -308,14 +320,11 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_Q_DIR_PREVIEWS => {
                         toggle_q_dir_previews();
                     }
-                    // The `Restore Pin Mode` row between it and the `Pin Mode` submenu: a command
-                    // rather than a switch, and one that writes nothing — the pin that is up is put
-                    // back over everything and given the keyboard (see `restore_pin_mode`).
+                    // The `Restore Pin Mode Window` row above `System`: a command rather than a
+                    // switch, and one that writes nothing — the pin that is up is put back over
+                    // everything and given the keyboard (see `restore_pin_mode`).
                     ID_TRAY_PIN_RESTORE => {
                         restore_pin_mode();
-                    }
-                    ID_TRAY_PIN => {
-                        toggle_pin_enabled();
                     }
                     ID_TRAY_PIN_ALWAYS_ON_TOP => {
                         toggle_pin_always_on_top();

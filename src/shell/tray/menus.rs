@@ -27,19 +27,21 @@ use super::ids::{
     ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE,
     ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
     ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
-    ID_TRAY_PIN, ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE,
-    ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
-    ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE, ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
-    ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE, ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO,
-    ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS,
-    ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
-    ID_TRAY_POSITION_FOLLOW, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
+    ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
+    ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
+    ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE,
+    ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO, ID_TRAY_PIN_RESTORE,
+    ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE,
+    ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
+    ID_TRAY_POSITION_FOLLOW, ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER,
+    ID_TRAY_PREVIEW_MODE_PIN, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
     ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME,
     ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
     ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE, ID_TRAY_SETTLING_DELAY_BASE,
     ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
     ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE,
-    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TRIGGER_AFFECT_PIN,
+    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TOGGLE_KEY_BOTH,
+    ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN, ID_TRAY_TRIGGER_AFFECT_PIN,
     ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE, ID_TRAY_TRIGGER_ENABLED,
     ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN, ID_TRAY_TYPE_DOCUMENT,
     ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES, ID_TRAY_TYPE_MODELS,
@@ -57,29 +59,30 @@ use super::submenus::{
     append_metadata_menu, append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
     append_pin_qol_menu, append_pin_seek_menu_renamed, append_playlist_menu,
     append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_video_engine_menu,
-    cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_key_label,
-    pin_minimize_label, pin_scaling_label, pin_update_label, remember_volume_label,
-    system_menu_label, timing_delay_menu, update_available_label, MenuGuard, MF_RADIOCHECK,
+    cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
+    pin_scaling_label, pin_update_label, preview_mode_label, remember_volume_label,
+    system_menu_label, timing_delay_menu, toggle_key_menu_label, toggle_key_target_label,
+    update_available_label, MenuGuard, MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
 use crate::app::updates;
 use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_others_cache_mb,
-    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinScalingMode, PreviewType,
-    TextTheme, TriggerKeyMode, VideoEngine, DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP,
-    DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
-    DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
-    DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE,
-    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HOVER_DELAY_MS, DEFAULT_HTML_BACKGROUND,
-    DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
-    DEFAULT_MODEL_SCALE, DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
-    DEFAULT_PIN_MODE_AUDIO_END_OF_FILE, DEFAULT_PIN_MODE_AUDIO_SHUFFLE,
-    DEFAULT_PIN_MODE_IMAGE_SHUFFLE, DEFAULT_PIN_MODE_VIDEO_END_OF_FILE,
-    DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PREVIEW_SCALE, DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
-    DEFAULT_SETTLING_DELAY_MS, DEFAULT_TEXT_SCALE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
-    DEFAULT_VIDEO_LOOP, DEFAULT_VIDEO_SCALE, DEFAULT_VIDEO_VOLUME, DEFAULT_ZOOM_BACKGROUND,
-    VOLUME_CHOICES,
+    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinScalingMode, PreviewMode,
+    PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine, DEFAULT_ANIMATED_SCALE,
+    DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME, DEFAULT_DDS_BACKGROUND,
+    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_CACHE_MB,
+    DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND,
+    DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HOVER_DELAY_MS,
+    DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB,
+    DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_MODEL_SCALE, DEFAULT_OTHERS_CACHE_MB,
+    DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
+    DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
+    DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PREVIEW_SCALE,
+    DEFAULT_SAME_FILE_REHOVER_DELAY_MS, DEFAULT_SETTLING_DELAY_MS, DEFAULT_TEXT_SCALE,
+    DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_VIDEO_SCALE,
+    DEFAULT_VIDEO_VOLUME, DEFAULT_ZOOM_BACKGROUND, VOLUME_CHOICES,
 };
 use crate::config::theme_files;
 use crate::engines::webview_preview;
@@ -192,30 +195,185 @@ pub(super) unsafe fn populate_context_menu(
         &enable_preview_label(toggle_key),
     );
 
-    // The `Restore Pin Mode` row between the two, and only while a pin is actually alive: clicking
-    // it brings the pin's window back over everything, whether it was put away as a bubble, minimized
-    // into the taskbar, or left standing under the program the user moved on to. A row that is there
-    // with no pin to restore would be a click that does nothing, so it is not appended at all — and
-    // `the_pin_is_up` is the seam's published answer rather than the tray's own, which is what makes
-    // a pin a detached window of its own count as alive (see `ID_TRAY_PIN_RESTORE`).
-    if crate::app::seam::the_pin_is_up() {
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            ID_TRAY_PIN_RESTORE as usize,
-            w!("Restore Pin Mode"),
-        );
-    }
+    // The `Preview Mode` submenu under it: what this run shows at all — both hovers and pins,
+    // only hovers, or only pins — the gate in front of the toggle key's two gates, and below a
+    // separator the two keys that hold previews back and turn them on and off under it. The three
+    // answers are one setting shown with a bullet: exactly one of them is in force.
+    let preview_mode = snap.preview_mode;
+    let preview_mode_menu_guard = MenuGuard::new()?;
+    let preview_mode_menu = preview_mode_menu_guard.handle();
+    append_labeled_item(
+        preview_mode_menu,
+        MF_STRING,
+        ID_TRAY_PREVIEW_MODE_BOTH,
+        preview_mode_label(PreviewMode::Both),
+    );
+    append_labeled_item(
+        preview_mode_menu,
+        MF_STRING,
+        ID_TRAY_PREVIEW_MODE_HOVER,
+        preview_mode_label(PreviewMode::HoverOnly),
+    );
+    append_labeled_item(
+        preview_mode_menu,
+        MF_STRING,
+        ID_TRAY_PREVIEW_MODE_PIN,
+        preview_mode_label(PreviewMode::PinOnly),
+    );
+    let _ = CheckMenuRadioItem(
+        preview_mode_menu,
+        ID_TRAY_PREVIEW_MODE_BOTH as u32,
+        ID_TRAY_PREVIEW_MODE_PIN as u32,
+        match preview_mode {
+            PreviewMode::Both => ID_TRAY_PREVIEW_MODE_BOTH as u32,
+            PreviewMode::HoverOnly => ID_TRAY_PREVIEW_MODE_HOVER as u32,
+            PreviewMode::PinOnly => ID_TRAY_PREVIEW_MODE_PIN as u32,
+        },
+        MF_BYCOMMAND.0,
+    );
+    let _ = AppendMenuW(preview_mode_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // And the "Pin Mode" submenu below it, which is the pin's own business: whether the key is
-    // watched at all, whether a pin that is up is shown another file while the user picks one,
-    // and where a pin the minimize button puts away goes. The key's row names
-    // the key that pins the way the trigger key's own submenu names its own: the key is a
-    // setting, so the row says which one is watched rather than only whether one is (see
-    // `key_input`).
-    let pin_enabled = snap.pin_enabled;
+    // Add the "Trigger Key (Alt)" submenu: whether the key is watched at all, the
+    // key it watches, and what holding it does. Which of the two modes is active is
+    // shown with radio marks, because only one of them can be.
+    let trigger_key = snap.trigger_key.as_str();
+    let trigger_key_mode = snap.trigger_key_mode;
+    let trigger_key_enabled = snap.trigger_key_enabled;
+    let trigger_menu_guard = MenuGuard::new()?;
+    let trigger_menu = trigger_menu_guard.handle();
+
+    let mut trigger_key_chars = trigger_key.chars();
+    let trigger_key_display = match trigger_key_chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + trigger_key_chars.as_str(),
+        None => trigger_key.to_string(),
+    };
+    let trigger_label = format!("Trigger Key ({trigger_key_display})");
+    let trigger_label_wide: Vec<u16> = trigger_label
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // The key itself first: with it off, nothing watches it, and the two items
+    // below say what holding it would do.
+    let _ = AppendMenuW(
+        trigger_menu,
+        MF_STRING
+            | if trigger_key_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_TRIGGER_ENABLED as usize,
+        w!("Enable Trigger Key"),
+    );
+
+    // The second switch: whether the key reaches a pin. Off, which is where it starts, a pinned
+    // preview is not the key's to take down — the key is not read while one is up, collapsed into
+    // its bubble or not — and the two rows below are about hovers alone.
+    let trigger_key_affect_pin_mode = snap.trigger_key_affect_pin_mode;
+    let _ = AppendMenuW(
+        trigger_menu,
+        MF_STRING
+            | if trigger_key_affect_pin_mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_TRIGGER_AFFECT_PIN as usize,
+        w!("Affect Pin Mode"),
+    );
+    let _ = AppendMenuW(trigger_menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let _ = AppendMenuW(
+        trigger_menu,
+        MF_STRING,
+        ID_TRAY_TRIGGER_DISABLE as usize,
+        w!("Hold to Disable Preview"),
+    );
+    let _ = AppendMenuW(
+        trigger_menu,
+        MF_STRING,
+        ID_TRAY_TRIGGER_ENABLE as usize,
+        w!("Hold to Enable Preview"),
+    );
+    let _ = CheckMenuRadioItem(
+        trigger_menu,
+        ID_TRAY_TRIGGER_DISABLE as u32,
+        ID_TRAY_TRIGGER_ENABLE as u32,
+        match trigger_key_mode {
+            TriggerKeyMode::Disable => ID_TRAY_TRIGGER_DISABLE as u32,
+            TriggerKeyMode::Enable => ID_TRAY_TRIGGER_ENABLE as u32,
+        },
+        MF_BYCOMMAND.0,
+    );
+
+    let _ = trigger_menu_guard.append_to(
+        preview_mode_menu,
+        MF_STRING,
+        PCWSTR(trigger_label_wide.as_ptr()),
+    );
+
+    // The `Toggle Key (F7)` submenu: what one press of the key turns on and off under the mode —
+    // both gates, the hover gate, or the pin gate — shown with a bullet, exactly one in force.
+    // Greyed while a solo mode stands: there is only the one gate under it to flip, so the choice
+    // has nothing to choose between and the key turns that gate either way (see
+    // `toggle_by_the_toggle_key`).
+    let toggle_key_target = snap.toggle_key_target;
+    let toggle_menu_guard = MenuGuard::new()?;
+    let toggle_menu = toggle_menu_guard.handle();
+    append_labeled_item(
+        toggle_menu,
+        MF_STRING,
+        ID_TRAY_TOGGLE_KEY_BOTH,
+        toggle_key_target_label(ToggleKeyTarget::Both),
+    );
+    append_labeled_item(
+        toggle_menu,
+        MF_STRING,
+        ID_TRAY_TOGGLE_KEY_HOVER,
+        toggle_key_target_label(ToggleKeyTarget::HoverOnly),
+    );
+    append_labeled_item(
+        toggle_menu,
+        MF_STRING,
+        ID_TRAY_TOGGLE_KEY_PIN,
+        toggle_key_target_label(ToggleKeyTarget::PinOnly),
+    );
+    let _ = CheckMenuRadioItem(
+        toggle_menu,
+        ID_TRAY_TOGGLE_KEY_BOTH as u32,
+        ID_TRAY_TOGGLE_KEY_PIN as u32,
+        match toggle_key_target {
+            ToggleKeyTarget::Both => ID_TRAY_TOGGLE_KEY_BOTH as u32,
+            ToggleKeyTarget::HoverOnly => ID_TRAY_TOGGLE_KEY_HOVER as u32,
+            ToggleKeyTarget::PinOnly => ID_TRAY_TOGGLE_KEY_PIN as u32,
+        },
+        MF_BYCOMMAND.0,
+    );
+    let toggle_label = toggle_key_menu_label(toggle_key);
+    let toggle_label_wide: Vec<u16> = toggle_label
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let toggle_flags = MF_STRING
+        | if preview_mode == PreviewMode::Both {
+            MF_ENABLED
+        } else {
+            MF_GRAYED
+        };
+    let _ = toggle_menu_guard.append_to(
+        preview_mode_menu,
+        toggle_flags,
+        PCWSTR(toggle_label_wide.as_ptr()),
+    );
+
+    let _ = preview_mode_menu_guard.append_to(menu, MF_STRING, w!("Preview Mode"));
+
+    // And the "Pin Mode" submenu below it, which is the pin's own business: whether a pin that is
+    // up is shown another file while the user picks one, and where a pin the minimize button puts
+    // away goes. Whether a pin may be taken up at all is the mode's and the toggle key's gates
+    // (`Preview Mode` above), so there is no Enable row of its own here any more.
     let pin_always_on_top = snap.pin_always_on_top;
-    let pin_key = snap.pin_key.as_str();
     let pin_minimize_to = snap.pin_minimize_to;
     let pin_scaling_mode = snap.pin_scaling_mode;
     let pin_update = snap.pin_update_enabled;
@@ -225,22 +383,8 @@ pub(super) unsafe fn populate_context_menu(
     let pin_nav_video = snap.pin_nav_video;
     let pin_nav_audio = snap.pin_nav_audio;
     let pin_nav_others = snap.pin_nav_others;
-    let pin_key_display = pin_key_label(pin_key);
-    let pin_label = format!("Enable ({pin_key_display})");
-    let pin_label_wide: Vec<u16> = pin_label.encode_utf16().chain(std::iter::once(0)).collect();
     let pin_menu_guard = MenuGuard::new()?;
     let pin_menu = pin_menu_guard.handle();
-    let _ = AppendMenuW(
-        pin_menu,
-        MF_STRING
-            | if pin_enabled {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            },
-        ID_TRAY_PIN as usize,
-        PCWSTR(pin_label_wide.as_ptr()),
-    );
     let _ = AppendMenuW(
         pin_menu,
         MF_STRING
@@ -1021,8 +1165,8 @@ pub(super) unsafe fn populate_context_menu(
 
     // Add the "Timing" submenu: whether the keyboard's turn holds the pointer back, how long
     // a hover waits before its preview opens, how long the same file is held off after its
-    // preview was dismissed, how long the pointer must be still before anything previews at
-    // all, and what the trigger key does.
+    // preview was dismissed, and how long the pointer must be still before anything previews at
+    // all. What the trigger key does is the `Preview Mode` submenu's now, above.
     let timing_menu_guard = MenuGuard::new()?;
     let timing_menu = timing_menu_guard.handle();
 
@@ -1042,83 +1186,6 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PRIORITIZE_KEYBOARD as usize,
         w!("Prioritize Keyboard"),
     );
-
-    // Add the "Trigger Key (Alt)" submenu: whether the key is watched at all, the
-    // key it watches, and what holding it does. Which of the two modes is active is
-    // shown with radio marks, because only one of them can be.
-    let trigger_key = snap.trigger_key.as_str();
-    let trigger_key_mode = snap.trigger_key_mode;
-    let trigger_key_enabled = snap.trigger_key_enabled;
-    let trigger_menu_guard = MenuGuard::new()?;
-    let trigger_menu = trigger_menu_guard.handle();
-
-    let mut trigger_key_chars = trigger_key.chars();
-    let trigger_key_display = match trigger_key_chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + trigger_key_chars.as_str(),
-        None => trigger_key.to_string(),
-    };
-    let trigger_label = format!("Trigger Key ({trigger_key_display})");
-    let trigger_label_wide: Vec<u16> = trigger_label
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // The key itself first: with it off, nothing watches it, and the two items
-    // below say what holding it would do.
-    let _ = AppendMenuW(
-        trigger_menu,
-        MF_STRING
-            | if trigger_key_enabled {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            },
-        ID_TRAY_TRIGGER_ENABLED as usize,
-        w!("Enable Trigger Key"),
-    );
-
-    // The second switch: whether the key reaches a pin. Off, which is where it starts, a pinned
-    // preview is not the key's to take down — the key is not read while one is up, collapsed into
-    // its bubble or not — and the two rows below are about hovers alone.
-    let trigger_key_affect_pin_mode = snap.trigger_key_affect_pin_mode;
-    let _ = AppendMenuW(
-        trigger_menu,
-        MF_STRING
-            | if trigger_key_affect_pin_mode {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            },
-        ID_TRAY_TRIGGER_AFFECT_PIN as usize,
-        w!("Affect Pin Mode"),
-    );
-    let _ = AppendMenuW(trigger_menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-    let _ = AppendMenuW(
-        trigger_menu,
-        MF_STRING,
-        ID_TRAY_TRIGGER_DISABLE as usize,
-        w!("Hold to Disable Preview"),
-    );
-    let _ = AppendMenuW(
-        trigger_menu,
-        MF_STRING,
-        ID_TRAY_TRIGGER_ENABLE as usize,
-        w!("Hold to Enable Preview"),
-    );
-    let _ = CheckMenuRadioItem(
-        trigger_menu,
-        ID_TRAY_TRIGGER_DISABLE as u32,
-        ID_TRAY_TRIGGER_ENABLE as u32,
-        match trigger_key_mode {
-            TriggerKeyMode::Disable => ID_TRAY_TRIGGER_DISABLE as u32,
-            TriggerKeyMode::Enable => ID_TRAY_TRIGGER_ENABLE as u32,
-        },
-        MF_BYCOMMAND.0,
-    );
-
-    let _ =
-        trigger_menu_guard.append_to(timing_menu, MF_STRING, PCWSTR(trigger_label_wide.as_ptr()));
 
     // Add the "Hover Delay" submenu: how long the pointer rests on a file
     // before a preview is put up for it.
@@ -2036,6 +2103,22 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_RESET_LISTS as usize,
         w!("Reset Extension Lists…"),
     );
+
+    // The `Restore Pin Mode Window` row under the separator above `System`, and only while a pin
+    // is actually alive: clicking it brings the pin's window back over everything, whether it was
+    // put away as a bubble, minimized into the taskbar, or left standing under the program the
+    // user moved on to. A row that is there with no pin to restore would be a click that does
+    // nothing, so it is not appended at all — and `the_pin_is_up` is the seam's published answer
+    // rather than the tray's own, which is what makes a pin a detached window of its own count as
+    // alive (see `ID_TRAY_PIN_RESTORE`).
+    if crate::app::seam::the_pin_is_up() {
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_TRAY_PIN_RESTORE as usize,
+            w!("Restore Pin Mode Window"),
+        );
+    }
 
     let system_label = system_menu_label(env!("CARGO_PKG_VERSION"));
     let system_label_wide: Vec<u16> = system_label

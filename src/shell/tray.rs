@@ -27,8 +27,8 @@ mod ids;
 mod menus;
 mod submenus;
 
+pub(crate) use commands::toggle_by_the_toggle_key;
 pub(crate) use commands::toggle_pin_always_on_top;
-pub(crate) use commands::toggle_preview_enabled;
 // What an engine install, and an update the app put on without asking, say back to the tray
 // window: one `WM_APP`-style message onto the window that owns the loop it ends or settles (see
 // `app::winget`, `app::updates`).
@@ -43,10 +43,10 @@ pub(crate) use ids::FONT_SIZE_CHOICES;
 // names the submenus and commands answer a click with.
 #[cfg(test)]
 use crate::config::config::{
-    AudioSeek, AvoidMode, EngineIdle, PinMinimizeTo, PinScalingMode, PreviewScale,
-    TransparentBackground, VideoEngine, DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_SCALE,
-    DEFAULT_AUDIO_SEEK, DEFAULT_AUDIO_VOLUME, DEFAULT_AVOID_MODE, DEFAULT_DDS_BACKGROUND,
-    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
+    AudioSeek, AvoidMode, EngineIdle, PinMinimizeTo, PinScalingMode, PreviewMode, PreviewScale,
+    ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_ANIMATED_SCALE,
+    DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AUDIO_VOLUME, DEFAULT_AVOID_MODE,
+    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HOVER_DELAY_MS, DEFAULT_HTML_BACKGROUND,
     DEFAULT_IMAGE_BACKGROUND, DEFAULT_OTHERS_CACHE_MB, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_END_OF_FILE, DEFAULT_PIN_MODE_AUDIO_SEEK,
@@ -78,7 +78,7 @@ use ids::{
     ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE, ID_TRAY_INSTALL_BASE,
     ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_BASE,
     ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
-    ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PIN, ID_TRAY_PIN_MINIMIZE_BUBBLE,
+    ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PIN_MINIMIZE_BUBBLE,
     ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL,
     ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY,
     ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL,
@@ -110,8 +110,9 @@ use submenus::{
     document_scale_label, enable_preview_label, end_of_file_label, engine_idle_at,
     engine_idle_label, html_background_at, install_row, pin_key_label, pin_minimize_label,
     pin_mode_audio_seek_label, pin_nav_label, pin_scaling_label, pin_update_label,
-    remember_volume_label, system_menu_label, timing_delay_menu, update_available_label,
-    video_engine_label, video_path_items, zoom_background_at, MF_RADIOCHECK,
+    preview_mode_label, remember_volume_label, system_menu_label, timing_delay_menu,
+    toggle_key_menu_label, toggle_key_target_label, update_available_label, video_engine_label,
+    video_path_items, zoom_background_at, MF_RADIOCHECK,
 };
 
 #[cfg(test)]

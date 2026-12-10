@@ -138,11 +138,11 @@ pub(crate) enum Reason {
     /// and the browser under it.
     Closed,
     /// Something outside the loop asked for it: previews were turned off, the trigger key is
-    /// holding them back, the tray's `Pin Mode → Enable` row was switched off, or the machine
+    /// holding them back, the pin gate was closed, or the machine
     /// resumed from sleep. The request is not the take-down — what a pin *is* belongs to the
     /// loop — so the loop is what ends it, on its next tick.
     Asked,
-    /// The kind behind the pin, or the pin's own key, was switched off in the tray.
+    /// The kind behind the pin, or the pin's own gate, was switched off.
     SwitchedOff,
     /// The thing the pin is a window onto came apart: the player's process is gone, or the
     /// engine took a document and never drew it. This is the half of "until it is closed, or it
