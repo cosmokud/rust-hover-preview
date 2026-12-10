@@ -383,7 +383,16 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area) -> bool {
     // A document an engine converted whole (see `viewer_pdf_for`) is asked for by its source name
     // everywhere in the pin and opened by its cached PDF here, so the ask and the seat are keyed on
     // the resolved file: a walk's navigation then compares resolved files with resolved files.
-    let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
+    //
+    // **Nothing is opened where there is no resolved file.** A pin anticipated as a document
+    // while its whole conversion is still owed (a cold pin's stand-in) reaches this ask with the
+    // document's own name: opening that would hand Chromium the presentation itself, so the ask
+    // answers no and leaves no ask behind — the placement road asks again on its tick once the
+    // whole document has landed, which is what `a_placement_is_owed` is for (see
+    // `whole_pdf_is_owed`).
+    let Some(resolved) = viewer_pdf_for(path) else {
+        return false;
+    };
     let path = resolved.as_path();
 
     // The placement road asks on every box change, and one pin's placement asks nothing of another
@@ -689,9 +698,33 @@ fn a_viewer_is_owed(owner: isize) -> bool {
 /// Let go of **this pin's** viewer for `path`, and — where it was the last one owed — of the browser
 /// and the thread. The same document pinned twice is two viewers, and one pin closing says nothing
 /// about the other (see `Close`).
+///
+/// **The file is resolved the way `open` resolved it.** An ask is keyed on the file the viewer was
+/// opened on — the cached PDF an engine converted, not the document it was converted from — so a
+/// close asked for by the document's own name (see `take_down_pinned_media`) is let go of under
+/// the resolved name, or it lets go of nothing and leaves the viewer standing over the file that
+/// replaced it. Where the resolved artifact is no longer there to resolve to (given up, or past
+/// the cache's budget), the owner's asks are let go of whole: one pin holds one document, so the
+/// ask that is not this file's name is still this pin's viewer to close.
 pub(crate) fn close(path: &Path, owner: isize) {
-    let left = match ASKED.lock() {
-        Ok(mut asked) => let_go_of_the_ask(&mut asked, path, owner),
+    let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
+
+    let (files, left) = match ASKED.lock() {
+        Ok(mut asked) => {
+            let before = asked.len();
+            let left = let_go_of_the_ask(&mut asked, &resolved, owner);
+            if left < before {
+                (vec![resolved], left)
+            } else {
+                let files: Vec<PathBuf> = asked
+                    .iter()
+                    .filter(|(_, asked_owner)| *asked_owner == owner)
+                    .map(|(asked_path, _)| asked_path.clone())
+                    .collect();
+                asked.retain(|(_, asked_owner)| *asked_owner != owner);
+                (files, asked.len())
+            }
+        }
         Err(_) => return,
     };
 
@@ -704,10 +737,9 @@ pub(crate) fn close(path: &Path, owner: isize) {
         return;
     };
 
-    let _ = held.sender.send(Command::Close {
-        path: path.to_path_buf(),
-        owner,
-    });
+    for file in files {
+        let _ = held.sender.send(Command::Close { path: file, owner });
+    }
 
     if left == 0 {
         // Dropping the channel is what ends the thread: it closes what it still holds — controller,
@@ -2123,6 +2155,113 @@ mod tests {
             let_go_of_the_ask(&mut asks, pdf, 22),
             0,
             "the last ask ends the thread"
+        );
+    }
+
+    /// Closing by a document's own name lets go of the viewer opened on its converted PDF:
+    /// an ask is keyed on the resolved file (`open`), so a close asked for by the source
+    /// name — the take-down a swap makes when the incoming file is a film or a picture —
+    /// resolves the same way, or it lets go of nothing and leaves the viewer standing
+    /// over the file that replaced the document. Where the artifact is gone, the owner's
+    /// asks go whole.
+    #[test]
+    fn closing_by_the_documents_name_lets_go_of_its_viewer() {
+        use crate::engines::document_cache;
+
+        crate::readers::pdf_preview::initialize_apartment();
+
+        let owner = 0xC105E;
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let source = folder.join("viewer-close-by-source.wpd");
+        std::fs::write(&source, b"a document").expect("a written document");
+
+        let whole = document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
+        let kept = document_cache::store(
+            &source,
+            &whole,
+            document_cache::PageKind::Pdf,
+            ONE_PAGE_PDF.as_bytes(),
+        )
+        .expect("a kept whole document");
+        assert_eq!(
+            viewer_pdf_for(&source),
+            Some(kept.path.clone()),
+            "the document resolves to its converted PDF, as at `open`"
+        );
+
+        // The ask stands under the resolved name, as `open` left it.
+        ASKED
+            .lock()
+            .expect("the asks")
+            .push((kept.path.clone(), owner));
+
+        close(&source, owner);
+
+        let still_asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !still_asked,
+            "closing by the document's name let go of the ask on its PDF"
+        );
+
+        // And where the artifact is no longer there to resolve to, the owner's ask goes
+        // whole rather than standing.
+        let gone = folder.join("viewer-close-artifact-gone.wpd");
+        std::fs::write(&gone, b"a document").expect("a written document");
+        ASKED
+            .lock()
+            .expect("the asks")
+            .push((kept.path.clone(), owner));
+        close(&gone, owner);
+        let still_asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !still_asked,
+            "and an unresolvable close still lets go of the pin's viewer"
+        );
+
+        document_cache::forget(&source, &whole);
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&gone);
+    }
+
+    /// Nothing is opened where there is no resolved file: a document whose whole conversion
+    /// has not landed — a cold pin anticipated as a document before its page exists whole —
+    /// answers no and leaves no ask behind, rather than handing Chromium the document
+    /// itself to open. The placement road asks again once the whole document lands.
+    #[test]
+    fn nothing_is_opened_without_a_resolved_file() {
+        let owner = 0xC105F;
+        let source = Path::new("viewer-open-unconverted.wpd");
+
+        assert!(
+            !open(
+                source,
+                owner,
+                Area {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+            ),
+            "an unconverted document opens nothing"
+        );
+        let asked = ASKED
+            .lock()
+            .expect("the asks")
+            .iter()
+            .any(|(_, asked_owner)| *asked_owner == owner);
+        assert!(
+            !asked,
+            "and it leaves no ask behind for the placement road to mistake"
         );
     }
 

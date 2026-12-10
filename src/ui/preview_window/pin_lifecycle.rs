@@ -3743,11 +3743,24 @@ pub(super) fn place_pinned_siblings() {
     // pin's own frame (see `the_documents_area`).
     let document_dpi = dpi_at(content.0, content.1);
 
+    // A viewer owed, up or arriving for this pin while its band is not a document's is a stray:
+    // the swap that moved the band off the document let go of it (see `take_down_pinned_media`),
+    // and this is the net under that road for the roads that reach here without it — a pin
+    // brought back from its bubble on another file, say. Asked before the branches so the close
+    // below is one road whichever of the two answers brought us here.
+    let pin_window = pinned_window();
+    let stray_viewer = !pin_window.is_invalid()
+        && crate::engines::pdf_viewer::a_placement_is_owed(
+            pin_window.0 as isize,
+            the_documents_area(content, document_dpi),
+            false,
+        );
+
     if the_bands_pdf_viewer_is_owed() {
         if let Some((path, _)) = pinned_media_owner() {
             open_the_pins_pdf_viewer(Some(MediaType::Pdf), &path, content, document_dpi);
         }
-    } else if the_band_is_a_pdfs() {
+    } else if the_band_is_a_pdfs() || stray_viewer {
         // **A band that has gone back to being a page rather than a document holds no viewer**, which
         // is `PDF → Pin Mode → Full Mode` turned off under a pin that is up: the window, the controller
         // and the browser behind it are this road's to let go of, and the band is the single page this
@@ -3755,9 +3768,10 @@ pub(super) fn place_pinned_siblings() {
         // `engines::pdf_viewer::close_the_pin`). The paint that replaces it is owed on the change the
         // viewer thread publishes as it closes.
         //
-        // Asked of the file rather than of the row so that a pin on another kind of file asks nothing:
-        // a viewer standing in a band that has moved on to a film is the swap's to close, not this
-        // road's.
+        // The stray half is the same close for a band that has moved on to another kind — a film or
+        // a picture picked in the listing while a document's viewer stood in the band: the swap's
+        // take-down is what lets go of it, and this net catches the roads that reach a placement
+        // without one, so no viewer is ever left standing over a file that is not a document.
         let pin = pinned_window();
 
         if !pin.is_invalid() {
