@@ -67,6 +67,14 @@ text_show_extensionless=false
 pdf_autofocus=true
 pdf_full_mode=true
 
+; Metadata
+metadata_c2pa=false
+metadata_exif=true
+metadata_icc=false
+metadata_iptc=false
+metadata_maker_notes=false
+metadata_xmp=false
+
 ; Timing
 hover_delay_ms=0
 prioritize_keyboard=true
@@ -254,6 +262,13 @@ volume=100
 - `hdr_tone_map`: how HDR/EXR light becomes screen values: `reinhard` default, `aces`, `srgb`, or `off`. PNG/JPEG are not affected.
 - `hdr_exposure`: stops shifted before that curve. Default `0`, range `-10` to `10`.
 
+### Metadata
+
+- `metadata_exif` / `metadata_iptc` / `metadata_xmp` / `metadata_c2pa` / `metadata_icc` / `metadata_maker_notes`: which of a picture's six metadata families are read, listed on a pin's **Details...** card and applied to the picture — the tray's **Preview Settings → Image → Apply Metadata** switches. EXIF is on by default, because orientation lives there; the other five are off.
+  - Only two things a family can do change the pixels, and only those two are applied: orientation (from EXIF, or from XMP where EXIF is off) turns the stored samples the way the camera meant them, and an embedded ICC profile is converted to sRGB. Exposure compensation and XMP develop settings are never applied — they are already baked into a rendered picture, or are a raw developer's recipe for one.
+  - The image cache is keyed on the families that can change a pixel (EXIF, XMP, ICC), so switching one re-decodes the picture rather than handing back the frame the old setting made.
+  - C2PA is noticed and measured on the card, never called verified: the card says `Verified: no`, because checking a manifest's signature and asset hash is a job of its own.
+
 ### Waiting and engines
 
 - `spinner_delay_ms`: wait before showing the loading spinner. Default `250`; `0` shows it immediately.
@@ -364,6 +379,7 @@ volume=100
 - `pin_nav_file_types`: gone. Use `pin_nav_image`, `pin_nav_video`, `pin_nav_audio` and `pin_nav_others`; a file holding only the old key seeds all four with it.
 - `video_jump_enabled` / `audio_jump_enabled`: gone. Use `video_loop` / `audio_loop`.
 - `pin_mode_video_jump_enabled`, `pin_mode_audio_jump_enabled`, `pin_mode_video_jump`, `pin_mode_audio_jump` and `pin_mode_audio_loop`: gone, replaced by `pin_mode_video_end_of_file`/`pin_mode_audio_end_of_file` beside `pin_mode_video_shuffle`/`pin_mode_audio_shuffle`. A file holding one is read once into the settings that replaced it — `…_jump_enabled = false` as `pause`, `…_jump = shuffle` as `continue` with shuffle on, an old `…_loop` as `continue` — and the retired keys are dropped on the next save.
+- `libreoffice_idle`: no longer written. Read once into `office_engine_idle` where that key is absent, not read where both are named, and dropped on the next save.
 - `office_engine_persistent`, `libreoffice_persistent` and `webview_persistent`: no longer written and read only once — `false` reads as `away`, `true` as that engine's `*_idle`, or `indefinitely` where it names nothing — and a save drops them.
 - No `magick_idle`, `peazip_idle`, or `calibre_idle`. ImageMagick, PeaZip, and Calibre are converters, not engines kept open. A second hover usually costs only a cache hit.
 
