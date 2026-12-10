@@ -314,6 +314,14 @@ pub fn run_preview_window() {
         // arrives on one of the next. The wait is painted as the same arc a load's is,
         // because it is the same wait to the person looking at it (see `PinWait`).
         let mut pin_walk_wait: Option<PinWait> = None;
+        // The wait for a picked file's box — the read, probe or engine page a pick is
+        // awaiting before it can be laid out (see `pin_awaiting_box`). It is held here for
+        // the same reason a load is, and painted with the same arc: the pin keeps showing
+        // the file it has while this wait is out, and the arc over it is the only sign the
+        // pick is being worked on rather than lost. Its start is carried into the load the
+        // box lands for, so the arc turns through both phases without coming down between
+        // them (see the pick arm).
+        let mut pin_box_wait: Option<PinArc> = None;
         // Whether an arc was ever put up for a walk, so that the one put up for it comes
         // down when the walk lands or is given up on rather than turning for a question
         // nobody is asking any more.
@@ -1198,6 +1206,32 @@ pub fn run_preview_window() {
                 if let Some(hold) = pin_swap_hold.as_mut().filter(|hold| hold.arc.due()) {
                     pin_arc_set(Some(hold.arc.started));
                     hold.arc.spun();
+
+                    last_pin_repaint = Instant::now();
+
+                    render_layered_preview(hwnd);
+                }
+
+                // A pick the pin is still waiting for a box of is the same wait, painted the
+                // same way: the file it was asked for has no box yet — an engine still owes
+                // it a page, a probe or a read is still out — and nothing else in this tick
+                // is looking for a paint, so without an arc the pin stands on its old file
+                // saying nothing about the pick in hand. The wait is let go where the box is
+                // no longer awaited: landed, it is carried into the load that follows (see
+                // the pick arm); refused or overtaken, the arc it put up comes down here
+                // once, because the session's awaiting mark is what says the wait is over.
+                if pin_box_wait.is_some() && session.pin_awaiting_box().is_none() {
+                    let seen = pin_box_wait
+                        .take()
+                        .is_some_and(|wait| wait.turned.is_some());
+                    if seen {
+                        pin_arc_set(None);
+                        render_layered_preview(hwnd);
+                    }
+                }
+                if let Some(wait) = pin_box_wait.as_mut().filter(|wait| wait.due()) {
+                    pin_arc_set(Some(wait.started));
+                    wait.spun();
 
                     last_pin_repaint = Instant::now();
 
@@ -3659,6 +3693,10 @@ pub fn run_preview_window() {
                 // it (see `PinWait`).
                 pin_walk_wait = None;
                 pin_walk_wait_seen = false;
+                // And neither is a pick's wait for a box: the file it was waiting for
+                // belongs to the window that has gone, and an arc left armed would hand
+                // its start — and its already-waited delay — to the next pin's first pick.
+                pin_box_wait = None;
                 // A file picked behind a pin that is over is not owed to the pin that follows it:
                 // what the key brings a bubble back on is what was picked while *that* bubble was
                 // down, and a file nobody is holding any more is a swap nothing asked for (see
@@ -3812,6 +3850,14 @@ pub fn run_preview_window() {
                                         video_probe_due(&hover) as u8
                                     );
                                     session.mark_pin_awaiting_box(path.clone());
+                                    // The wait for this box is painted over the file the pin
+                                    // keeps (see `pin_box_wait`): armed here, where the wait
+                                    // is first out, and left standing — not restarted — where a
+                                    // second pick arrives while it runs, because it is still a
+                                    // wait for a file to come.
+                                    if pin_box_wait.is_none() {
+                                        pin_box_wait = Some(PinArc::new());
+                                    }
                                     // The file the pin is waiting for a box of is the file it has
                                     // been asked for, so a second press on it is nobody's new pick
                                     // (see `THE_FILE_IN_FLIGHT`).
@@ -3882,6 +3928,16 @@ pub fn run_preview_window() {
                             note_the_pin_file_in_flight(Some(&path));
                             note_the_pick(road, &path);
                             pin_load = Some(PinLoad::start(&path, update, walk));
+                            // The wait for this file's box hands its arc to the load that
+                            // follows it: one wait to the person looking at the pin, from the
+                            // click to the file on screen, so the arc neither comes down
+                            // between the phases nor waits out the spinner delay again —
+                            // it has already waited it out (see `pin_box_wait`).
+                            if let Some(wait) = pin_box_wait.take() {
+                                if let Some(load) = pin_load.as_mut() {
+                                    load.arc.started = wait.started;
+                                }
+                            }
                         } else if refused {
                             // A file the pin cannot be shown is stepped over rather than stopped
                             // at: one press of a caption button is one gesture, and the gesture
