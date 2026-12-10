@@ -2682,7 +2682,18 @@ fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
     assert_eq!(
         flipped(true, true, PreviewMode::Both, ToggleKeyTarget::Both),
         (false, false),
-        "in Both with both named, both gates turn"
+        "in Both with both named and both on, both gates turn off together"
+    );
+    assert_eq!(
+        flipped(false, true, PreviewMode::Both, ToggleKeyTarget::Both),
+        (true, true),
+        "and with either gate off, a both press turns both back on rather than flipping each: \
+         the gates cannot stay anti-phased, pin off by an earlier pin-only press included"
+    );
+    assert_eq!(
+        flipped(true, false, PreviewMode::Both, ToggleKeyTarget::Both),
+        (true, true),
+        "the pin gate off alone is the same resync, not a hover turned off to pay for it"
     );
     assert_eq!(
         flipped(false, true, PreviewMode::Both, ToggleKeyTarget::PinOnly),
@@ -2699,6 +2710,30 @@ fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
         (false, true),
         "in solo hover the key turns the hover gate, whatever target is still named"
     );
+}
+
+/// Changing the mode is a fresh start for the gates under it: both toggle gates come back on,
+/// so a gate turned off under the old mode cannot keep its half of the new one off unseen.
+#[test]
+fn changing_the_mode_turns_both_toggle_gates_back_on() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    crate::config::commit_config(|config| {
+        config.preview_enabled = false;
+        config.pin_enabled = false;
+        config.preview_mode = PreviewMode::PinOnly;
+    });
+    super::commands::set_preview_mode(PreviewMode::Both);
+
+    let snap = crate::config::snapshot();
+    assert_eq!(snap.preview_mode, PreviewMode::Both);
+    assert!(
+        snap.preview_enabled && snap.pin_enabled,
+        "both gates stand again: {} {}",
+        snap.preview_enabled,
+        snap.pin_enabled
+    );
+    assert!(snap.hover_gate_allows() && snap.pin_gate_allows());
 }
 
 #[test]

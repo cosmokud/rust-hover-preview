@@ -443,6 +443,12 @@ pub(in super::super) fn toggle_silent_auto_update() {
 /// one gate standing under the mode to flip, so the key turns that one whatever the target still
 /// names from the last time `Both` stood; that is also why the target row is greyed there.
 ///
+/// `Both` is one switch over the pair rather than two flips: it turns both on, unless both are
+/// already on, in which case it turns both off. Independent flips could leave the gates
+/// anti-phased — pin off by a pin-only press, then a both press turning the hover off as it
+/// turned the pin back on — with no press that ever had both on again, and resyncing is the
+/// recovery the key itself owes.
+///
 /// Two things have to be told about a flip that may close the pin gate: the hook procedure that
 /// watches the pin key reads a number rather than the configuration, and a preview that is pinned
 /// when its gate closes is a window nothing would ever take down again.
@@ -455,8 +461,9 @@ pub(crate) fn toggle_by_the_toggle_key() {
         };
         match target {
             ToggleKeyTarget::Both => {
-                config.preview_enabled = !config.preview_enabled;
-                config.pin_enabled = !config.pin_enabled;
+                let turn_on = !(config.preview_enabled && config.pin_enabled);
+                config.preview_enabled = turn_on;
+                config.pin_enabled = turn_on;
             }
             ToggleKeyTarget::HoverOnly => {
                 config.preview_enabled = !config.preview_enabled;

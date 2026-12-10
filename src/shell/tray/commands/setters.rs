@@ -859,6 +859,11 @@ pub(in super::super) fn set_pin_scaling_mode(mode: PinScalingMode) {
 
 /// What this run shows at all: both hovers and pins, only hovers, or only pins.
 ///
+/// Changing the mode also turns both of the toggle key's gates back on. A gate turned off under
+/// the old mode is a switch nobody can see from here, and left standing it would keep its half
+/// of the new mode off with the mode itself saying on — the pin gate off in `Both` reads exactly
+/// like pin mode being broken. A mode is a fresh start for the gates under it.
+///
 /// The mode is the gate in front of the toggle key's two gates, so writing it can close either
 /// gate's road with the gates themselves still on — and two things have to be told, as they were
 /// when the pin switch was its own row: the hook procedure that watches the pin key reads a
@@ -867,6 +872,8 @@ pub(in super::super) fn set_pin_scaling_mode(mode: PinScalingMode) {
 pub(in super::super) fn set_preview_mode(mode: PreviewMode) {
     commit_config(|config| {
         config.preview_mode = mode;
+        config.preview_enabled = true;
+        config.pin_enabled = true;
     });
     crate::shell::key_input::refresh();
     refresh_pin();
