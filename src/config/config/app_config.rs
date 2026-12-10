@@ -1106,11 +1106,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Whether a hover may be raised: the mode allows one and the toggle key's hover gate is on.
+    /// Whether a hover may be *raised*: the mode allows one and the toggle key's hover gate is on.
     ///
-    /// The two gates are one answer asked in one place because every reader of `preview_enabled`
-    /// is asking whether a preview may appear, and the mode is the gate before it: solo pin mode
-    /// answers no here whatever the gate still holds for when the mode comes back.
+    /// An invocation answer, asked where a preview would be raised — never by the machinery
+    /// behind one already up, which reads the gates as written (see `pin_enabled` in the
+    /// preview window). The mode is the gate before the toggle gate: solo pin mode answers no
+    /// here whatever the gate still holds for when the mode comes back.
     pub fn hover_gate_allows(&self) -> bool {
         self.preview_mode.allows_hover() && self.preview_enabled
     }

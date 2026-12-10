@@ -508,9 +508,26 @@ pub(crate) enum PinCommand {
 // state, beside the window they are about (see `pin_window::ask_pin` and
 // `pin_window::take_pin_commands`).
 
-/// Whether the pin key is watched, as the configuration has it: the mode allows a pin and the
-/// toggle key's pin gate is on (see `AppConfig::pin_gate_allows`).
+/// Whether the pin key is watched, as the configuration has it.
+///
+/// This is the machinery's answer — the persisted pin gate on its own — and the roads that keep
+/// a hovered film in its host or take a detachee's word for it ask this one. Whether a press
+/// may *raise* a pin is the invocation gate beside it (`pin_invocation_allowed`): the mode and
+/// this gate together. The distinction is the whole of the solo modes: their machinery is the
+/// both-modes machinery, only the raising of anything is refused.
 pub fn pin_enabled() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_enabled)
+        .unwrap_or(true)
+}
+
+/// Whether the pin key may raise a pin: the mode allows one and the pin gate is on.
+///
+/// The invocation gate, asked where a press is answered and where a standing pin is ended for
+/// the gate having closed — never by the machinery that serves a pin or a hover already up
+/// (see `pin_enabled`).
+pub(super) fn pin_invocation_allowed() -> bool {
     CONFIG
         .lock()
         .map(|config| config.pin_gate_allows())

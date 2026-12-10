@@ -227,7 +227,12 @@ pub fn run_explorer_hook() {
         }
 
         let config = cached_config.current();
-        let preview_enabled = config.preview_enabled;
+        // The mode gates *invocation* here and nowhere else in the machinery: a hover is raised
+        // only where the mode allows one and its toggle gate is on, and the pointer file is
+        // resolved for the pin key only where the mode allows a pin and its gate is on. Behind
+        // those two doors everything runs as it always did — a standing pin is followed and a
+        // hover's film is kept the way the gates as written say (see `AppConfig::hover_gate_allows`).
+        let preview_enabled = config.preview_enabled && config.preview_mode.allows_hover();
         let hover_delay_ms = config.hover_delay_ms;
         let trigger_key_mode = config.trigger_key_mode;
         let same_file_rehover_delay_ms = config.same_file_rehover_delay_ms;
@@ -236,7 +241,7 @@ pub fn run_explorer_hook() {
         let trigger_key_enabled = config.trigger_key_enabled;
         let trigger_key_affect_pin_mode = config.trigger_key_affect_pin_mode;
         let tick_ms = config.tick_ms;
-        let pin_enabled = config.pin_enabled;
+        let pin_enabled = config.pin_enabled && config.preview_mode.allows_pin();
 
         // One question, two settings: the key either stops previews while it is
         // held, or is the only thing that lets them happen. Either way, what is left

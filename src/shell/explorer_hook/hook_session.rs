@@ -36,13 +36,14 @@ impl Drop for ComGuard {
 
 /// Named configuration fields consumed by the Explorer hook loop and `PinUpdateWatch`.
 ///
-/// `preview_enabled` and `pin_enabled` here are the *effective* gates — the mode and the toggle
-/// key's gates already ANDed together (`AppConfig::hover_gate_allows` /
-/// `AppConfig::pin_gate_allows`) — because the loop asks whether a hover may be raised and
-/// whether a pin may stand, never which gate said no.
+/// The two gates here are the persisted toggle gates as written, and `preview_mode` beside
+/// them: the loop ANDs them itself where it *raises* something — a hover, or the pointer file
+/// a cold pin is built from — because the mode is an invocation gate only and the machinery
+/// behind a standing pin or preview reads the gates as they are (see `AppConfig::hover_gate_allows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HookConfigSnapshot {
     pub(super) preview_enabled: bool,
+    pub(super) preview_mode: PreviewMode,
     pub(super) hover_delay_ms: u64,
     pub(super) trigger_key_mode: TriggerKeyMode,
     pub(super) same_file_rehover_delay_ms: u64,
@@ -59,7 +60,8 @@ pub(super) struct HookConfigSnapshot {
 impl HookConfigSnapshot {
     pub(super) fn from_config(c: &AppConfig) -> Self {
         Self {
-            preview_enabled: c.hover_gate_allows(),
+            preview_enabled: c.preview_enabled,
+            preview_mode: c.preview_mode,
             hover_delay_ms: c.hover_delay_ms,
             trigger_key_mode: c.trigger_key_mode,
             same_file_rehover_delay_ms: c.same_file_rehover_delay_ms,
@@ -68,7 +70,7 @@ impl HookConfigSnapshot {
             trigger_key_enabled: c.trigger_key_enabled,
             trigger_key_affect_pin_mode: c.trigger_key_affect_pin_mode,
             tick_ms: c.tick_ms,
-            pin_enabled: c.pin_gate_allows(),
+            pin_enabled: c.pin_enabled,
             pin_update_enabled: c.pin_update_enabled,
             pin_update_on_hover: c.pin_update_on_hover,
         }

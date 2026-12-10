@@ -628,7 +628,7 @@ pub fn run_preview_window() {
             // The key is drained whether or not it is watched, so that a press made while the
             // feature was off is not acted on when it comes back on.
             let pin_presses = crate::app::seam::take_presses();
-            if pin_presses > 0 && pin_enabled() {
+            if pin_presses > 0 && pin_invocation_allowed() {
                 if pinned() {
                     // The key no longer hides a window that is up. A pin the user has not pressed
                     // is a pin they are not in, and a key pressed at a window nobody is in is not a
@@ -2941,7 +2941,7 @@ pub fn run_preview_window() {
                             if pin_always_on_top() || !pin_update_move_to_top() {
                                 PIN_FRONT_OWED.store(false, Ordering::SeqCst);
                             }
-                            if !pin_enabled() {
+                            if !pin_invocation_allowed() {
                                 pin_request = Some(end_pin_state(Reason::SwitchedOff));
                             } else {
                                 apply_pin_topmost_change(hwnd);

@@ -74,7 +74,7 @@ use crate::app::seam::{
     take_pin_handed_off, take_pin_menu_pressed, take_pin_resumed, update_pinned_preview,
     PreviewCursorHover, PreviewMessage,
 };
-use crate::config::config::{AvoidMode, TriggerKeyMode};
+use crate::config::config::{AvoidMode, PreviewMode, TriggerKeyMode};
 use crate::engines::webview_preview;
 use crate::formats::video_formats::is_video_file;
 use crate::shell::wheel_input;
