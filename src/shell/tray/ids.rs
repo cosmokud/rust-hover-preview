@@ -84,7 +84,7 @@ pub(super) const OFFICE_FALLBACK_CHOICES: [OfficeFallback; 5] = [
     OfficeFallback::MicrosoftOffice,
     OfficeFallback::LibreOffice,
     OfficeFallback::OnlyOffice,
-    OfficeFallback::WordCraft,
+    OfficeFallback::ArtCraft,
 ];
 
 pub(super) const AUDIO_SEEK_CHOICES: [AudioSeek; 4] = [

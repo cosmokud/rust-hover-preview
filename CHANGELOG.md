@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **`Engine → Office Engine → Fallback` names the ArtCraft trio, not WordCraft alone.** The fallback list was left behind when the engine choice became the trio: its one named ArtCraft-era row was WordCraft, so a workbook or a presentation falling back to it found no engine that reads its family — GridCraft and DeckCraft were never asked behind a named fallback, however installed. The named row is now **ArtCraft**, expanded per family like the choice itself (WordCraft / GridCraft / DeckCraft, keyed by the member), greyed where none of the three programs is here and put back to `Best` where the trio is gone. An old `office_fallback=wordcraft` in `config.ini` is read as `artcraft`. `Best` is unchanged: it already walked all three members.
+
 ## [0.6.8] - 2026-12-10
 
 ### Added

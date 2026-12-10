@@ -190,9 +190,9 @@ pub const DEFAULT_TEXT_SCALE: PreviewScale = PreviewScale::FitToScreen;
 /// document's family (`wordcraft-cli.exe`, `gridcraft-cli.exe`, `deckcraft-cli.exe`). What the
 /// last three are for is a machine where the application draws a page badly or not at all, or
 /// one whose user would rather every document of the kind came out of the engine they know
-/// (see `office_formats::page_engine`). The trio's members are engines in their own right — a
-/// fallback can name one, and a page is always keyed by the member that drew it — where
-/// `ArtCraft` itself is only a choice and is never asked to draw anything.
+/// (see `office_formats::page_engine`). The trio's members are engines in their own right —
+/// a page is always keyed by the member that drew it — where `ArtCraft` itself is only a
+/// choice and is never asked to draw anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeEngine {
     /// Word, Excel or PowerPoint, and the render engine as the fallback for a family this
@@ -291,10 +291,13 @@ impl OfficeEngine {
 /// Which engine is asked when the chosen Office engine cannot read a document, as the tray's
 /// `Engine → Office Engine → Fallback` lists it.
 ///
-/// `Best` is the machine's own answer: Microsoft Office first, then LibreOffice, then the two
-/// command-line converters, each skipped where it is not installed. The others name one engine
-/// plainly. The fallback is only reached for a document the engine in front of it does not read
-/// at all (see `office_formats::for_document`), not for one it reads and then fails on.
+/// `Best` is the machine's own answer: Microsoft Office first, then LibreOffice, then
+/// ONLYOFFICE and the ArtCraft trio's members, each skipped where it is not installed. The
+/// others name one engine plainly — `ArtCraft` being the trio as one choice, expanded to
+/// the member for the document's family wherever it stands in the chain, exactly as it is
+/// when the trio is the chosen engine (see `office_formats::for_document`). The fallback
+/// is only reached for a document the engine in front of it does not read at all (see
+/// `office_formats::for_document`), not for one it reads and then fails on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeFallback {
     /// The first engine this machine has, in the order the app prefers them.
@@ -302,7 +305,11 @@ pub enum OfficeFallback {
     MicrosoftOffice,
     LibreOffice,
     OnlyOffice,
-    WordCraft,
+    /// The ArtCraft trio as one fallback choice: the member for the document's family is
+    /// asked instead (see `office_formats::for_document`), so a workbook falls back to
+    /// GridCraft and a presentation to DeckCraft, not only a word-processing document to
+    /// WordCraft as the fallback this replaces did.
+    ArtCraft,
 }
 
 impl OfficeFallback {
@@ -312,7 +319,7 @@ impl OfficeFallback {
             Self::MicrosoftOffice => "microsoft_office",
             Self::LibreOffice => "libreoffice",
             Self::OnlyOffice => "onlyoffice",
-            Self::WordCraft => "wordcraft",
+            Self::ArtCraft => "artcraft",
         }
     }
 
@@ -323,7 +330,7 @@ impl OfficeFallback {
             Self::MicrosoftOffice => "Microsoft Office",
             Self::LibreOffice => "LibreOffice",
             Self::OnlyOffice => "ONLYOFFICE",
-            Self::WordCraft => "WordCraft",
+            Self::ArtCraft => "ArtCraft",
         }
     }
 
@@ -334,7 +341,7 @@ impl OfficeFallback {
             Self::MicrosoftOffice => Some(OfficeEngine::MicrosoftOffice),
             Self::LibreOffice => Some(OfficeEngine::LibreOffice),
             Self::OnlyOffice => Some(OfficeEngine::OnlyOffice),
-            Self::WordCraft => Some(OfficeEngine::WordCraft),
+            Self::ArtCraft => Some(OfficeEngine::ArtCraft),
         }
     }
 
@@ -347,7 +354,11 @@ impl OfficeFallback {
             }
             "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
             "onlyoffice" | "only office" => Some(Self::OnlyOffice),
-            "wordcraft" | "word craft" => Some(Self::WordCraft),
+            // A member's name alone is the trio choice now, as an old `wordcraft` value
+            // is read for `office_engine`: the fallback this replaces named WordCraft
+            // alone, so a workbook or a deck falling back found no engine at all.
+            "artcraft" | "art craft" | "wordcraft" | "word craft" | "gridcraft" | "grid craft"
+            | "deckcraft" | "deck craft" => Some(Self::ArtCraft),
             _ => None,
         }
     }
@@ -1410,9 +1421,16 @@ mod tests {
             OfficeFallback::MicrosoftOffice,
             OfficeFallback::LibreOffice,
             OfficeFallback::OnlyOffice,
-            OfficeFallback::WordCraft,
+            OfficeFallback::ArtCraft,
         ] {
             assert_eq!(OfficeFallback::from_str(fallback.as_str()), Some(fallback));
         }
+        // The fallback this replaced named WordCraft alone: its old value now reads as
+        // the trio, so a file written before the conversion falls back to the member
+        // for the document's family instead of to WordCraft for every family.
+        assert_eq!(
+            OfficeFallback::from_str("wordcraft"),
+            Some(OfficeFallback::ArtCraft)
+        );
     }
 }

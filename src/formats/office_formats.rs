@@ -242,7 +242,7 @@ impl OfficeEngine {
 /// A choice naming an engine that is not here — WordCraft set as the engine and then
 /// uninstalled is the case that asked for this — is answered with the first engine that is
 /// here, in the order `Best` prefers them (Microsoft Office, LibreOffice, ONLYOFFICE,
-/// WordCraft), and with the default where none is: a choice has to name something, and the
+/// ArtCraft), and with the default where none is: a choice has to name something, and the
 /// default is the row the tray greys where even it is not here. A named fallback naming a
 /// missing engine goes back to `Best`, which is the walk of what is here.
 ///
@@ -604,6 +604,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// The ArtCraft fallback asks the trio member for the document's family, behind
+    /// whatever engine stands first: a workbook whose own application is not here falls
+    /// back to GridCraft and a deck to DeckCraft, where the WordCraft-only fallback this
+    /// replaced asked nothing of either family at all. Each answer is written from this
+    /// machine's own installations, like the choice test above.
+    #[test]
+    fn the_artcraft_fallback_asks_the_member_for_the_family() {
+        let folder = std::env::temp_dir()
+            .join("rust-hover-preview-office-tests")
+            .join("artcraft-fallback");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+
+        let cases = [
+            ("report.docx", OfficeEngine::WordCraft),
+            ("book.xlsx", OfficeEngine::GridCraft),
+            ("slides.pptx", OfficeEngine::DeckCraft),
+        ];
+
+        for (name, member) in cases {
+            let document = folder.join(name);
+            std::fs::write(&document, b"PK\x03\x04\x00\x00\x00\x00").expect("a written document");
+
+            let asked = OfficeEngine::for_document(
+                &AppConfig::default(),
+                OfficeEngine::MicrosoftOffice,
+                OfficeFallback::ArtCraft,
+                &document,
+            );
+
+            assert_ne!(
+                asked,
+                Some(OfficeEngine::ArtCraft),
+                "{name} is never asked of the fallback choice itself"
+            );
+
+            if crate::engines::cli_office_render::available(member) && !app_installed(&document) {
+                assert_eq!(
+                    asked,
+                    Some(member),
+                    "and {name} falls back to its family's member where that program is here \
+                     and the application that owns the format is not"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Asking which engine draws a document while the configuration's lock is already held —
     /// the way [`page_engine`] asks it — answers rather than deadlocking on that lock.
     ///
@@ -637,11 +685,11 @@ mod tests {
         );
 
         // The choice being put right under the same held lock, which is where a reload puts
-        // it: WordCraft named as both choice and fallback, as a machine that uninstalled it
-        // holds it.
+        // it: WordCraft named as the choice and ArtCraft as the fallback, as a machine that
+        // uninstalled it holds them.
         let mut expected_reset = AppConfig {
             office_engine: OfficeEngine::WordCraft,
-            office_fallback: OfficeFallback::WordCraft,
+            office_fallback: OfficeFallback::ArtCraft,
             ..AppConfig::default()
         };
         reset_unavailable_choices(&mut expected_reset);
@@ -655,7 +703,7 @@ mod tests {
         std::thread::spawn(move || {
             let mut reset = AppConfig {
                 office_engine: OfficeEngine::WordCraft,
-                office_fallback: OfficeFallback::WordCraft,
+                office_fallback: OfficeFallback::ArtCraft,
                 ..config.clone()
             };
             reset_unavailable_choices(&mut reset);
@@ -703,12 +751,10 @@ mod tests {
                 OfficeEngine::MicrosoftOffice => OfficeFallback::MicrosoftOffice,
                 OfficeEngine::LibreOffice => OfficeFallback::LibreOffice,
                 OfficeEngine::OnlyOffice => OfficeFallback::OnlyOffice,
-                OfficeEngine::WordCraft => OfficeFallback::WordCraft,
-                // The fallback list names no GridCraft, DeckCraft or ArtCraft choice:
-                // `Best` stands in for them here, which a reset leaves where it is.
-                OfficeEngine::GridCraft | OfficeEngine::DeckCraft | OfficeEngine::ArtCraft => {
-                    OfficeFallback::Best
-                }
+                OfficeEngine::WordCraft
+                | OfficeEngine::GridCraft
+                | OfficeEngine::DeckCraft
+                | OfficeEngine::ArtCraft => OfficeFallback::ArtCraft,
             }
         }
 
@@ -752,7 +798,9 @@ mod tests {
             );
             assert_eq!(
                 config.office_fallback,
-                if present {
+                if named(engine).engine().is_some_and(|fallback_engine| {
+                    fallback_engine.installed_in(&AppConfig::default())
+                }) {
                     named(engine)
                 } else {
                     OfficeFallback::Best
@@ -785,8 +833,15 @@ mod tests {
         );
 
         assert_eq!(
-            engine_chain(OfficeEngine::WordCraft, OfficeFallback::WordCraft),
-            vec![OfficeEngine::WordCraft],
+            engine_chain(OfficeEngine::MicrosoftOffice, OfficeFallback::ArtCraft),
+            vec![OfficeEngine::MicrosoftOffice, OfficeEngine::ArtCraft],
+            "a named ArtCraft fallback is the trio as one candidate, expanded to the member \
+             for the document's family where the chain is walked (see `for_document`)"
+        );
+
+        assert_eq!(
+            engine_chain(OfficeEngine::ArtCraft, OfficeFallback::ArtCraft),
+            vec![OfficeEngine::ArtCraft],
             "an engine is never listed twice"
         );
     }
