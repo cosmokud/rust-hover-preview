@@ -170,6 +170,18 @@ pub(super) fn load_media_of_kind(
             MediaType::Archive,
             &cancel,
         ),
+        // **A pinned document or book an engine converted whole is a page Chromium draws**, for
+        // the same reason the Ebook arm above is: the converted PDF is already in the document
+        // cache from the hover that asked for its first page, so the raster this arm would read
+        // from it is a page the browser is about to draw over. `chromium_draws` answers only
+        // where a whole PDF is cached under the engine in force — Microsoft Office's one-page
+        // export never resolves there — so a document still converting, or one the tier draws,
+        // falls through to its own arm below and is pinned as it was.
+        Some(PreviewType::Document | PreviewType::Libre | PreviewType::Calibre)
+            if pinned() && crate::engines::pdf_viewer::chromium_draws(path) =>
+        {
+            Some(a_documents_media())
+        }
         Some(PreviewType::Document) => {
             load_office_preview(path, max_width, max_height, preview_scale, &cancel)
                 .or_else(|| load_engine_page_for_office(path, max_width, max_height, preview_scale))

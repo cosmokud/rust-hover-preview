@@ -2632,6 +2632,18 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
         _ => {}
     }
 
+    // A document or a book already converted whole is a page pin the load will answer with the
+    // kind alone (see `load_media_of_kind`), so the stand-in anticipates that kind rather than
+    // the engine's raster it will never carry: Full Mode off, or nothing converted yet, keeps
+    // the anticipation the match below names.
+    if matches!(
+        routed,
+        PreviewType::Document | PreviewType::Libre | PreviewType::Calibre
+    ) && crate::engines::pdf_viewer::chromium_draws(path)
+    {
+        return Some(MediaType::Pdf);
+    }
+
     Some(match routed {
         PreviewType::Videos => match video_route(path) {
             VideoRoute::MediaEngine => MediaType::NativeVideo,

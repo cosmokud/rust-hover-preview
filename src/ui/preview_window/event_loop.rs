@@ -4711,9 +4711,19 @@ pub fn run_preview_window() {
                         // hover's own raster of page one, which the document standing in the band then
                         // covers — and which the band's paint must never be filled from (see
                         // `the_document_holds_the_band`). The pinned page's media is the kind alone (see
-                        // `a_documents_media`).
-                        if current_media_type() == Some(MediaType::Pdf)
-                            && crate::engines::pdf_viewer::chromium_draws(&path)
+                        // `a_documents_media`). A document or a book an engine converted whole is
+                        // taken up on its engine's raster the same way and swapped the same way:
+                        // `chromium_draws` (see `pdf_viewer::viewer_pdf_for`) is the file's answer,
+                        // and the kinds named here are the ones that raster arrives under.
+                        if matches!(
+                            current_media_type(),
+                            Some(
+                                MediaType::Pdf
+                                    | MediaType::Office
+                                    | MediaType::Libre
+                                    | MediaType::Calibre
+                            )
+                        ) && crate::engines::pdf_viewer::chromium_draws(&path)
                         {
                             if let Ok(mut current) = CURRENT_MEDIA.lock() {
                                 *current = Some(a_documents_media());

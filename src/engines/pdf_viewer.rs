@@ -84,12 +84,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::engine_processes;
+use crate::config::config::{OfficeEngine, PreviewType};
 use crate::engines::webview_host::{
     self, create_controller, create_environment, file_url, new_browser_pids, pump_messages,
     register_navigation_completed, snapshot_browser_pids, wide, Area, PlacementSync,
     RevealState as Life, RevealStep as Step, StaApartment, WebView2Host,
 };
 use crate::engines::webview_preview::trace;
+use crate::formats::{calibre_formats, libre_formats, office_formats};
+use crate::readers::office_preview;
 
 /// The window class every viewer window is made of. It is asked of the desktop by the wheel seam
 /// (see `the_window_under`), which may take no lock, so the answer is a class name rather than a
@@ -375,6 +378,13 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area) -> bool {
     if path.as_os_str().is_empty() || owner == 0 {
         return false;
     }
+
+    // **The file asked for is the file Chromium opens, which is not always the file asked about.**
+    // A document an engine converted whole (see `viewer_pdf_for`) is asked for by its source name
+    // everywhere in the pin and opened by its cached PDF here, so the ask and the seat are keyed on
+    // the resolved file: a walk's navigation then compares resolved files with resolved files.
+    let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
+    let path = resolved.as_path();
 
     // The placement road asks on every box change, and one pin's placement asks nothing of another
     // pin's file: the pair is what says whether a viewer is owed (see `the_ask_is_the_first`).
@@ -1147,13 +1157,50 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(showing: &Path, coming: 
     chromium_draws(showing) && chromium_draws(coming)
 }
 
-/// Whether this file is one a pin hands to Chromium's viewer: a page, and `PDF → Pin Mode → Full
-/// Mode` on (see `pdf_full_mode`).
+/// The file Chromium is given for `path`, where this app hands a pin to its viewer: the file
+/// itself for a page, and the whole-document PDF an engine already cached for a document or a
+/// book one converted. Nothing is started and nothing is waited on here — the answer is a read
+/// of the document cache, so a file whose conversion has not landed answers `None` and is pinned
+/// the way it was pinned before this road existed (its engine's one page, drawn here).
+///
+/// Only engines that convert whole are asked: LibreOffice and the two command-line converters
+/// for an Office document, LibreOffice for its own list, and the book engine for a book. Microsoft
+/// Office is not among them — its tier exports one page by design, and a page another engine drew
+/// is never opened as this engine's work, so an Office document in Microsoft Office's hands
+/// answers `None` here even where a stale converted PDF sits in the cache under another name.
+pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
+    if crate::readers::pdf_preview::is_pdf_file(path) {
+        return Some(path.to_path_buf());
+    }
+
+    if let Some(engine) = office_formats::page_engine(path) {
+        return match engine {
+            OfficeEngine::MicrosoftOffice => None,
+            engine => office_preview::engine_page_for(path, engine),
+        };
+    }
+
+    if libre_formats::engine_page_kind(path) == Some(PreviewType::Libre) {
+        return crate::engines::libreoffice_render::rendered_page(path);
+    }
+
+    if calibre_formats::is_engine_ebook(path) {
+        let page = crate::engines::calibre_render::rendered_page(path)?;
+        return crate::readers::pdf_preview::page_dimensions(&page)
+            .is_some()
+            .then_some(page);
+    }
+
+    None
+}
+
+/// Whether this file is one a pin hands to Chromium's viewer: a file `viewer_pdf_for` resolves,
+/// and `PDF → Pin Mode → Full Mode` on (see `pdf_full_mode`).
 ///
 /// Read where a walk asks whether its browser is kept and where a pinned document's frame is worked
 /// out, and nowhere else.
 pub(crate) fn chromium_draws(path: &Path) -> bool {
-    pdf_full_mode() && crate::readers::pdf_preview::is_pdf_file(path)
+    pdf_full_mode() && viewer_pdf_for(path).is_some()
 }
 
 /// Whether a placement is owed for this pin's band rather than one already made — the one question the
@@ -1560,6 +1607,28 @@ mod tests {
             assert_eq!(life.navigated(false, placed), Step::Close);
             assert!(life.is_closed());
             assert!(!life.is_up());
+        }
+    }
+
+    /// A page resolves to itself, and a document or a book nothing has converted yet resolves
+    /// to nothing: the resolver starts nothing, so the second answer is a cache that holds no
+    /// whole PDF for the file under either name — the pin then stays on its engine's one page.
+    #[test]
+    fn a_page_resolves_to_itself_and_an_unconverted_document_to_nothing() {
+        let page = Path::new("report.pdf");
+
+        assert_eq!(viewer_pdf_for(page), Some(page.to_path_buf()));
+
+        for name in [
+            "pin-viewer-unconverted.docx",
+            "pin-viewer-unconverted.epub",
+            "drawing-pin-viewer-unconverted.wpd",
+        ] {
+            assert_eq!(
+                viewer_pdf_for(Path::new(name)),
+                None,
+                "{name} holds no cached whole PDF to open"
+            );
         }
     }
 
