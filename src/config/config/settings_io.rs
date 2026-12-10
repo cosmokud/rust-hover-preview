@@ -244,9 +244,11 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
         "Engine",
         &[
             "afk_timer_seconds",
+            "deckcraft_path",
             "f3d_idle",
             "f3d_path",
             "ffmpeg_path",
+            "gridcraft_path",
             "libreoffice_path",
             "mpv_path",
             "office_engine",

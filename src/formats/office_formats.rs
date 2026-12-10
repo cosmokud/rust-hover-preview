@@ -138,6 +138,17 @@ impl OfficeEngine {
         // the answer this had before there was a chain: the application where it is here,
         // and LibreOffice otherwise.
         for candidate in engine_chain(engine, fallback) {
+            // **ArtCraft is a choice, not a converter**: the candidate it stands for is the
+            // trio member for this document's family, and it is that member which is asked
+            // and keyed by — a page is never keyed `artcraft` (see `artcraft_member`).
+            let candidate = match candidate {
+                Self::ArtCraft => match artcraft_member(path) {
+                    Some(member) => member,
+                    None => continue,
+                },
+                candidate => candidate,
+            };
+
             if candidate.reads(path) && candidate.available_for(config, path) {
                 return Some(candidate);
             }
@@ -161,6 +172,12 @@ impl OfficeEngine {
             // WordCraft is a word processor: the workbook and presentation families are not
             // its documents, whatever a command-line flag might do with them.
             Self::WordCraft => app_for(path) == Some(OfficeApp::Word),
+            Self::GridCraft => app_for(path) == Some(OfficeApp::Excel),
+            Self::DeckCraft => app_for(path) == Some(OfficeApp::PowerPoint),
+            // Asked of a choice, never of a document — `for_document` expands the trio to
+            // its member before `reads` is consulted — and answered true so the choice
+            // itself never reads as a converter that knows nothing.
+            Self::ArtCraft => true,
         }
     }
 
@@ -173,9 +190,13 @@ impl OfficeEngine {
             // on the same thread — a deadlock reached only once the walk gets past an engine
             // that is not here, which is what uninstalling the chosen one did.
             Self::LibreOffice => crate::engines::libreoffice_render::available_in(config),
-            Self::OnlyOffice | Self::WordCraft => {
+            Self::OnlyOffice | Self::WordCraft | Self::GridCraft | Self::DeckCraft => {
                 crate::engines::cli_office_render::available_in(config, self)
             }
+            Self::ArtCraft => match artcraft_member(path) {
+                Some(member) => member.available_for(config, path),
+                None => false,
+            },
         }
     }
 
@@ -195,8 +216,14 @@ impl OfficeEngine {
         match self {
             Self::MicrosoftOffice => any_app_installed(),
             Self::LibreOffice => crate::engines::libreoffice_render::available_in(config),
-            Self::OnlyOffice | Self::WordCraft => {
+            Self::OnlyOffice | Self::WordCraft | Self::GridCraft | Self::DeckCraft => {
                 crate::engines::cli_office_render::available_in(config, self)
+            }
+            // The trio as one choice is here where any of its three programs is.
+            Self::ArtCraft => {
+                Self::WordCraft.installed_in(config)
+                    || Self::GridCraft.installed_in(config)
+                    || Self::DeckCraft.installed_in(config)
             }
         }
     }
@@ -228,13 +255,20 @@ impl OfficeEngine {
 /// It asks only of the configuration handed in — registry reads and `is_file` checks, no
 /// lock of its own — because a reload runs with the configuration's lock held.
 pub(crate) fn reset_unavailable_choices(config: &mut AppConfig) {
+    // A choice naming WordCraft alone is the trio choice now: WordCraft keeps working as
+    // the member a word-processing document is asked of, and the tray's one ArtCraft row
+    // is where the choice is made and shown.
+    if config.office_engine == OfficeEngine::WordCraft {
+        config.office_engine = OfficeEngine::ArtCraft;
+    }
+
     let chosen = config.office_engine;
     if !chosen.installed_in(config) {
         config.office_engine = [
             OfficeEngine::MicrosoftOffice,
             OfficeEngine::LibreOffice,
             OfficeEngine::OnlyOffice,
-            OfficeEngine::WordCraft,
+            OfficeEngine::ArtCraft,
         ]
         .iter()
         .copied()
@@ -263,6 +297,8 @@ fn engine_chain(engine: OfficeEngine, fallback: OfficeFallback) -> Vec<OfficeEng
             OfficeEngine::LibreOffice,
             OfficeEngine::OnlyOffice,
             OfficeEngine::WordCraft,
+            OfficeEngine::GridCraft,
+            OfficeEngine::DeckCraft,
         ]),
         named => {
             if let Some(candidate) = named.engine() {
@@ -277,6 +313,19 @@ fn engine_chain(engine: OfficeEngine, fallback: OfficeFallback) -> Vec<OfficeEng
         }
         unique
     })
+}
+
+/// The ArtCraft trio member for a document's family: its word processor for a Word
+/// document, its spreadsheet for a workbook, its presentation app for a deck, and nothing
+/// for a name no family claims. The choice `ArtCraft` is expanded to this member wherever
+/// a document is asked of it (see `for_document`).
+fn artcraft_member(path: &Path) -> Option<OfficeEngine> {
+    match app_for(path) {
+        Some(OfficeApp::Word) => Some(OfficeEngine::WordCraft),
+        Some(OfficeApp::Excel) => Some(OfficeEngine::GridCraft),
+        Some(OfficeApp::PowerPoint) => Some(OfficeEngine::DeckCraft),
+        None => None,
+    }
 }
 
 /// The Office names ONLYOFFICE's Document Builder reads, as its own supported-formats table
@@ -510,6 +559,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
+    /// The ArtCraft choice asks the trio member for the document's family, and never the
+    /// choice itself: a page is keyed by the member that drew it. Each answer is written
+    /// from this machine's own installations, like the choice test above.
+    #[test]
+    fn the_artcraft_choice_asks_the_member_for_the_family() {
+        let folder = std::env::temp_dir()
+            .join("rust-hover-preview-office-tests")
+            .join("artcraft-choice");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+
+        let cases = [
+            ("report.docx", OfficeEngine::WordCraft),
+            ("book.xlsx", OfficeEngine::GridCraft),
+            ("slides.pptx", OfficeEngine::DeckCraft),
+        ];
+
+        for (name, member) in cases {
+            let document = folder.join(name);
+            std::fs::write(&document, b"PK\x03\x04\x00\x00\x00\x00").expect("a written document");
+
+            let asked = OfficeEngine::for_document(
+                &AppConfig::default(),
+                OfficeEngine::ArtCraft,
+                OfficeFallback::Best,
+                &document,
+            );
+
+            assert_ne!(
+                asked,
+                Some(OfficeEngine::ArtCraft),
+                "{name} is never asked of the choice itself"
+            );
+
+            if crate::engines::cli_office_render::available(member) {
+                assert_eq!(
+                    asked,
+                    Some(member),
+                    "and {name} is asked of its family's member where that program is here"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Asking which engine draws a document while the configuration's lock is already held —
     /// the way [`page_engine`] asks it — answers rather than deadlocking on that lock.
     ///
@@ -610,6 +704,11 @@ mod tests {
                 OfficeEngine::LibreOffice => OfficeFallback::LibreOffice,
                 OfficeEngine::OnlyOffice => OfficeFallback::OnlyOffice,
                 OfficeEngine::WordCraft => OfficeFallback::WordCraft,
+                // The fallback list names no GridCraft, DeckCraft or ArtCraft choice:
+                // `Best` stands in for them here, which a reset leaves where it is.
+                OfficeEngine::GridCraft | OfficeEngine::DeckCraft | OfficeEngine::ArtCraft => {
+                    OfficeFallback::Best
+                }
             }
         }
 
@@ -617,9 +716,19 @@ mod tests {
             OfficeEngine::MicrosoftOffice,
             OfficeEngine::LibreOffice,
             OfficeEngine::OnlyOffice,
-            OfficeEngine::WordCraft,
+            OfficeEngine::ArtCraft,
+            OfficeEngine::GridCraft,
+            OfficeEngine::DeckCraft,
         ];
-        let first_present = engines
+        // The order a missing choice is put back by (see `reset_unavailable_choices`):
+        // the trio there is the one choice, however many of its programs are here.
+        let preferred = [
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::ArtCraft,
+        ];
+        let first_present = preferred
             .iter()
             .copied()
             .find(|engine| engine.installed_in(&AppConfig::default()))
@@ -663,6 +772,8 @@ mod tests {
                 OfficeEngine::MicrosoftOffice,
                 OfficeEngine::LibreOffice,
                 OfficeEngine::WordCraft,
+                OfficeEngine::GridCraft,
+                OfficeEngine::DeckCraft,
             ],
             "Best is the app's own order, with the engine already at the front left out"
         );
@@ -688,6 +799,15 @@ mod tests {
         assert!(OfficeEngine::WordCraft.reads(Path::new("report.docx")));
         assert!(OfficeEngine::WordCraft.reads(Path::new("letter.doc")));
         assert!(!OfficeEngine::WordCraft.reads(Path::new("book.xlsx")));
+
+        assert!(OfficeEngine::GridCraft.reads(Path::new("book.xlsx")));
+        assert!(OfficeEngine::GridCraft.reads(Path::new("book.xls")));
+        assert!(!OfficeEngine::GridCraft.reads(Path::new("report.docx")));
+        assert!(!OfficeEngine::GridCraft.reads(Path::new("slides.pptx")));
+
+        assert!(OfficeEngine::DeckCraft.reads(Path::new("slides.pptx")));
+        assert!(!OfficeEngine::DeckCraft.reads(Path::new("book.xlsx")));
+        assert!(!OfficeEngine::DeckCraft.reads(Path::new("report.docx")));
 
         assert!(OfficeEngine::OnlyOffice.reads(Path::new("book.xlsx")));
         assert!(OfficeEngine::OnlyOffice.reads(Path::new("report.docx")));

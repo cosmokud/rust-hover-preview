@@ -1163,8 +1163,9 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(showing: &Path, coming: 
 /// of the document cache, so a file whose conversion has not landed answers `None` and is pinned
 /// the way it was pinned before this road existed (its engine's one page, drawn here).
 ///
-/// Only engines that convert whole are asked: LibreOffice and the two command-line converters
-/// for an Office document, LibreOffice for its own list, and the book engine for a book. Microsoft
+/// Only engines that convert whole are asked: LibreOffice and the command-line converters
+/// (ONLYOFFICE and the ArtCraft trio) for an Office document, LibreOffice for its own list,
+/// and the book engine for a book. Microsoft
 /// Office is not among them — its tier exports one page by design, and a page another engine drew
 /// is never opened as this engine's work, so an Office document in Microsoft Office's hands
 /// answers `None` here even where a stale converted PDF sits in the cache under another name.

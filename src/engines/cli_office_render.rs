@@ -1,9 +1,9 @@
 //! Office documents rendered by a command-line converter.
 //!
-//! Two of the Office engines are converters rather than applications: ONLYOFFICE's Document
-//! Builder and WordCraft's CLI each read a document, write a page and exit. What they have in
-//! common is the whole of the work here, so they share one implementation and differ only in
-//! the program asked and the arguments it is given.
+//! ONLYOFFICE's Document Builder and the three ArtCraft CLIs (WordCraft, GridCraft and
+//! DeckCraft, one per Office family) are converters rather than applications: each reads a
+//! document, writes a page and exits. What they have in common is the whole of the work here, so they share one implementation and differ
+//! only in the program asked and the arguments it is given.
 //!
 //! Nothing is bundled with this app and nothing is linked against: the engine is the user's own
 //! installation, looked for where it installs, and run as the user runs it. A conversion is a
@@ -46,6 +46,8 @@ fn exe_name(engine: OfficeEngine) -> &'static str {
     match engine {
         OfficeEngine::OnlyOffice => "docbuilder.exe",
         OfficeEngine::WordCraft => "wordcraft-cli.exe",
+        OfficeEngine::GridCraft => "gridcraft-cli.exe",
+        OfficeEngine::DeckCraft => "deckcraft-cli.exe",
         _ => "",
     }
 }
@@ -55,6 +57,8 @@ fn engine_folder(engine: OfficeEngine) -> &'static str {
     match engine {
         OfficeEngine::OnlyOffice => "onlyoffice",
         OfficeEngine::WordCraft => "wordcraft",
+        OfficeEngine::GridCraft => "gridcraft",
+        OfficeEngine::DeckCraft => "deckcraft",
         _ => "",
     }
 }
@@ -64,6 +68,8 @@ fn manual_path(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
     let path = match engine {
         OfficeEngine::OnlyOffice => &config.onlyoffice_path,
         OfficeEngine::WordCraft => &config.wordcraft_path,
+        OfficeEngine::GridCraft => &config.gridcraft_path,
+        OfficeEngine::DeckCraft => &config.deckcraft_path,
         _ => return None,
     };
 
@@ -105,18 +111,21 @@ fn candidates(engine: OfficeEngine) -> Vec<PathBuf> {
                 found.push(root.join("ONLYOFFICE").join("DocumentBuilder").join(name));
             }
         }
-        OfficeEngine::WordCraft => {
+        OfficeEngine::WordCraft | OfficeEngine::GridCraft | OfficeEngine::DeckCraft => {
+            // The ArtCraft installers put each app in a folder of its own name under
+            // `ArtCraft`, per-user by default and for every user where so installed.
+            let app = engine.label();
             if let Some(folder) = local_app_data.as_ref() {
                 found.push(
                     folder
                         .join("Programs")
                         .join("ArtCraft")
-                        .join("WordCraft")
+                        .join(app)
                         .join(name),
                 );
             }
             for root in program_files() {
-                found.push(root.join("ArtCraft").join("WordCraft").join(name));
+                found.push(root.join("ArtCraft").join(app).join(name));
             }
         }
         _ => {}
@@ -302,8 +311,26 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine) -> Option<Page> 
             std::fs::write(&script, onlyoffice_script(source, &output)).ok()?;
             command.arg(&script);
         }
-        OfficeEngine::WordCraft => {
+        OfficeEngine::WordCraft | OfficeEngine::DeckCraft => {
+            // Both CLIs convert a whole document to the format the output extension names,
+            // PDF included: a deck's slides, a word document's pages.
             command.arg("convert").arg(source).arg(&output);
+        }
+        OfficeEngine::GridCraft => {
+            // `gridcraft-cli convert` writes the active sheet only, so the workbook is
+            // exported whole through its command surface instead: every sheet, honoring
+            // each sheet's Page Setup (verified against a two-sheet workbook). The path
+            // is a JSON string, escaped the way the Document Builder script's paths are.
+            let export = format!(
+                "file.exportPdf={{\"path\":{},\"sheets\":\"all\"}}",
+                js_string(&output)
+            );
+            command
+                .arg("run")
+                .arg("--in")
+                .arg(source)
+                .arg("--cmd")
+                .arg(export);
         }
         _ => return None,
     }

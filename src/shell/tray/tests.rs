@@ -1510,6 +1510,7 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_TRIGGER_ENABLED,
             ID_TRAY_TRIGGER_AFFECT_PIN,
             ID_TRAY_ENGINE_OFFICE_MS,
+            ids::ID_TRAY_ARTCRAFT_ENABLED,
             ID_TRAY_VIDEO_ENGINE_FALLBACK,
             ID_TRAY_POSITION_FOLLOW,
             ID_TRAY_POSITION_BEST,
@@ -2221,6 +2222,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "(OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS) as u16" => {
                 Some((ids::OFFICE_PATH_ENGINES.len() * ids::OFFICE_PATH_ITEMS) as u16)
             }
+            "(ART_CRAFT_ENGINES.len() * OFFICE_PATH_ITEMS) as u16" => {
+                Some((ids::ART_CRAFT_ENGINES.len() * ids::OFFICE_PATH_ITEMS) as u16)
+            }
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
             }
@@ -2682,7 +2686,8 @@ fn a_pointed_at_office_program_is_written_and_cleared() {
 }
 
 /// The Office Engine submenu is the four engines and then the fallback, after the separator:
-/// the order the user reads, and the ids the click is resolved against.
+/// the order the user reads, and the ids the click is resolved against. The fourth engine
+/// is ArtCraft, whose submenu is `Enabled` and its three members' path rows.
 #[test]
 fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
     use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ITEMS};
@@ -2698,10 +2703,10 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
     assert_eq!(
         unsafe { GetMenuItemCount(menu) },
         6,
-        "Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, a separator and Fallback"
+        "Microsoft Office, LibreOffice, ONLYOFFICE, ArtCraft, a separator and Fallback"
     );
 
-    for row in 1..=3 {
+    for row in 1..=2 {
         let submenu = unsafe { GetSubMenu(menu, row) };
         assert!(
             !submenu.is_invalid(),
@@ -2711,6 +2716,25 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
             unsafe { GetMenuItemCount(submenu) },
             OFFICE_PATH_ITEMS as i32,
             "the detected program and the picker"
+        );
+    }
+
+    let artcraft = unsafe { GetSubMenu(menu, 3) };
+    assert!(
+        !artcraft.is_invalid(),
+        "the ArtCraft row opens the trio's submenu"
+    );
+    assert_eq!(
+        unsafe { GetMenuItemCount(artcraft) },
+        5,
+        "Enabled, a separator, and one path submenu per trio member"
+    );
+    for row in 2..=4 {
+        let submenu = unsafe { GetSubMenu(artcraft, row) };
+        assert_eq!(
+            unsafe { GetMenuItemCount(submenu) },
+            OFFICE_PATH_ITEMS as i32,
+            "each member: the detected program and the picker"
         );
     }
 
@@ -2785,6 +2809,31 @@ fn an_office_engine_row_is_greyed_where_the_engine_is_not_here() {
         );
     }
 
+    let artcraft = unsafe { GetSubMenu(menu, 3) };
+    assert_eq!(
+        greyed(artcraft, 0),
+        !crate::config::config::OfficeEngine::ArtCraft.installed_in(&config),
+        "Enabled is greyed exactly where no trio program is here to run"
+    );
+    for (index, engine) in crate::shell::tray::ids::ART_CRAFT_ENGINES
+        .iter()
+        .enumerate()
+    {
+        let submenu = unsafe { GetSubMenu(artcraft, 2 + index as i32) };
+        let detected = crate::engines::cli_office_render::detected_program(*engine);
+        assert_eq!(
+            greyed(submenu, 0),
+            detected.is_none(),
+            "{}: the detected row is greyed exactly where nothing was detected",
+            engine.label()
+        );
+        assert!(
+            !greyed(submenu, 1),
+            "{}: the picker row is never greyed, so a program can always be pointed at",
+            engine.label()
+        );
+    }
+
     let fallback = unsafe { GetSubMenu(menu, 5) };
     for (index, choice) in OFFICE_FALLBACK_CHOICES.iter().enumerate() {
         let expected = choice
@@ -2818,10 +2867,14 @@ fn a_converter_row_names_the_program_it_runs() {
     );
 }
 
-/// One bullet for the engine in force, and none anywhere else: a popup engine's parent row is
-/// plain, the bullet sits on its active path row, and another engine's submenu has no bullet
-/// at all. A bullet cannot cross from a submenu to its parent, so this is the only shape the
-/// mark can take — and the fallback keeps its own, in its own submenu.
+/// One bullet for the engine in force, and none anywhere else above its own submenu: a
+/// popup engine's parent row is plain, the bullet sits on its active path row, and
+/// another engine's submenu has no bullet at all. ArtCraft is the one shape with a
+/// bullet of its own — its `Enabled` row, inside its submenu, checked exactly while the
+/// trio is in force — and its members' path rows carry their own source bullet whether
+/// the trio is in force or not, because choosing a program is all those rows do. A
+/// bullet cannot cross from a submenu to its parent, so this is the only shape the mark
+/// can take — and the fallback keeps its own, in its own submenu.
 #[test]
 fn only_the_engine_in_force_carries_a_bullet() {
     use submenus::append_office_engine_menu;
@@ -2843,6 +2896,14 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let picked = std::env::temp_dir().join("rust-hover-preview-wordcraft-picked.exe");
     std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
 
+    /// Which of a trio member's two rows is bulleted: the pointed-at program where one
+    /// is there, else the detected one where one was found, else neither — from this
+    /// machine's own answers, like the greying test above.
+    fn trio_rows(engine: OfficeEngine, manual: bool) -> [bool; 2] {
+        let detected = crate::engines::cli_office_render::detected_program(engine).is_some();
+        [detected && !manual, manual]
+    }
+
     let cases = [
         (
             crate::config::config::AppConfig {
@@ -2853,7 +2914,8 @@ fn only_the_engine_in_force_carries_a_bullet() {
             [false, false, false, false],
             [false, true],
             [false, false],
-            [false, false],
+            false,
+            false,
         ),
         (
             crate::config::config::AppConfig {
@@ -2863,29 +2925,32 @@ fn only_the_engine_in_force_carries_a_bullet() {
             [false, false, false, false],
             [false, false],
             [true, false],
-            [false, false],
+            false,
+            false,
         ),
         (
             crate::config::config::AppConfig {
-                office_engine: OfficeEngine::WordCraft,
+                office_engine: OfficeEngine::ArtCraft,
                 wordcraft_path: picked.to_string_lossy().into_owned(),
                 ..Default::default()
             },
             [false, false, false, false],
             [false, false],
             [false, false],
-            [false, true],
+            true,
+            true,
         ),
         (
             crate::config::config::AppConfig::default(),
             [true, false, false, false],
             [false, false],
             [false, false],
-            [false, false],
+            false,
+            false,
         ),
     ];
 
-    for (config, top, libreoffice, onlyoffice, wordcraft) in cases {
+    for (config, top, libreoffice, onlyoffice, artcraft_enabled, wordcraft_manual) in cases {
         let parent = unsafe { CreatePopupMenu().unwrap() };
         append_office_engine_menu(parent, &config);
         let menu = unsafe { GetSubMenu(parent, 0) };
@@ -2900,7 +2965,7 @@ fn only_the_engine_in_force_carries_a_bullet() {
         }
         assert_eq!(text(menu, 1), "LibreOffice", "the parent row is plain");
         assert_eq!(text(menu, 2), "ONLYOFFICE", "the parent row is plain");
-        assert_eq!(text(menu, 3), "WordCraft", "the parent row is plain");
+        assert_eq!(text(menu, 3), "ArtCraft", "the parent row is plain");
         assert!(!checked(menu, 5), "the Fallback parent row is plain");
 
         let libreoffice_menu = unsafe { GetSubMenu(menu, 1) };
@@ -2923,14 +2988,30 @@ fn only_the_engine_in_force_carries_a_bullet() {
             );
         }
 
-        let wordcraft_menu = unsafe { GetSubMenu(menu, 3) };
-        for (position, expected) in wordcraft.iter().enumerate() {
-            assert_eq!(
-                checked(wordcraft_menu, position as u32),
-                *expected,
-                "WordCraft path row {position} under {:?}",
-                config.office_engine
-            );
+        let artcraft_menu = unsafe { GetSubMenu(menu, 3) };
+        assert_eq!(
+            checked(artcraft_menu, 0),
+            artcraft_enabled,
+            "Enabled carries the bullet exactly while the trio is the engine, under {:?}",
+            config.office_engine
+        );
+
+        let members = [
+            (OfficeEngine::WordCraft, wordcraft_manual),
+            (OfficeEngine::DeckCraft, false),
+            (OfficeEngine::GridCraft, false),
+        ];
+        for (index, (member, manual)) in members.iter().enumerate() {
+            let member_menu = unsafe { GetSubMenu(artcraft_menu, 2 + index as i32) };
+            for (position, expected) in trio_rows(*member, *manual).iter().enumerate() {
+                assert_eq!(
+                    checked(member_menu, position as u32),
+                    *expected,
+                    "{} path row {position} under {:?}",
+                    member.label(),
+                    config.office_engine
+                );
+            }
         }
 
         let fallback_menu = unsafe { GetSubMenu(menu, 5) };

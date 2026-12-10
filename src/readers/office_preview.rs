@@ -131,10 +131,15 @@ fn engine_page(path: &Path) -> Option<PathBuf> {
 pub(crate) fn engine_page_for(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
     let page = match engine {
         OfficeEngine::LibreOffice => libreoffice_render::rendered_page(path)?,
-        engine @ (OfficeEngine::OnlyOffice | OfficeEngine::WordCraft) => {
+        engine @ (OfficeEngine::OnlyOffice
+        | OfficeEngine::WordCraft
+        | OfficeEngine::GridCraft
+        | OfficeEngine::DeckCraft) => {
             crate::engines::cli_office_render::rendered_page(path, engine)?
         }
-        OfficeEngine::MicrosoftOffice => return None,
+        // The tier's page is read through `usable_page`, and the trio choice is expanded to
+        // its member before a page is ever asked of it — neither is drawn here.
+        OfficeEngine::MicrosoftOffice | OfficeEngine::ArtCraft => return None,
     };
 
     if pdf_preview::page_dimensions(&page).is_none() {

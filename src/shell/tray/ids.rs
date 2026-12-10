@@ -28,17 +28,24 @@ pub(super) const DUE_TICK_MS: u32 = 1000;
 pub(super) const CODEC_COMMANDS: u16 = 64;
 pub(super) const MPV_COMMANDS: u16 = 16;
 pub(super) const FFMPEG_COMMANDS: u16 = 16;
-pub(super) const INSTALL_COMMANDS: u16 = 7;
+pub(super) const INSTALL_COMMANDS: u16 = 10;
 
 /// The Office engines with a program of their own to point at, in the order the Office
-/// Engine submenu lists them — LibreOffice first, then the two command-line converters —
-/// and how many rows each one's path submenu has: the detected program and the picker.
-pub(super) const OFFICE_PATH_ENGINES: [OfficeEngine; 3] = [
-    OfficeEngine::LibreOffice,
-    OfficeEngine::OnlyOffice,
-    OfficeEngine::WordCraft,
-];
+/// Engine submenu lists them as popups of their own — LibreOffice, then ONLYOFFICE — and
+/// how many rows each one's path submenu has: the detected program and the picker. The
+/// ArtCraft trio has its own rows under one name instead (see `ART_CRAFT_ENGINES`).
+pub(super) const OFFICE_PATH_ENGINES: [OfficeEngine; 2] =
+    [OfficeEngine::LibreOffice, OfficeEngine::OnlyOffice];
 pub(super) const OFFICE_PATH_ITEMS: usize = 2;
+
+/// The ArtCraft trio, in the order the ArtCraft popup lists them: each has the same two
+/// path rows as an engine above (see `OFFICE_PATH_ITEMS`), under the one `Enabled` row
+/// that chooses the trio as the Office engine.
+pub(super) const ART_CRAFT_ENGINES: [OfficeEngine; 3] = [
+    OfficeEngine::WordCraft,
+    OfficeEngine::DeckCraft,
+    OfficeEngine::GridCraft,
+];
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
 
 pub(super) const VIDEO_ENGINE_CHOICES: [VideoEngine; 5] = [
@@ -340,6 +347,7 @@ define_tray_ids! {
     // Engine choices (Microsoft Office is a flat radio row; the engines with a program of
     // their own carry their bullet on a path row inside their submenu instead)
     ID_TRAY_ENGINE_OFFICE_MS : 1,
+    ID_TRAY_ARTCRAFT_ENABLED : 1,
     ID_TRAY_VIDEO_ENGINE_FALLBACK : 1,
 
     // Submenu ranges
@@ -389,6 +397,7 @@ define_tray_ids! {
     ID_TRAY_MPV_BASE : MPV_COMMANDS,
     ID_TRAY_FFMPEG_PATH_BASE : FFMPEG_COMMANDS,
     ID_TRAY_OFFICE_PATH_BASE : OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS,
+    ID_TRAY_ARTCRAFT_PATH_BASE : ART_CRAFT_ENGINES.len() * OFFICE_PATH_ITEMS,
     ID_TRAY_OFFICE_FALLBACK_BASE : OFFICE_FALLBACK_CHOICES.len(),
     ID_TRAY_INSTALL_BASE : INSTALL_COMMANDS,
     ID_TRAY_THEME_CUSTOM_BASE : MAX_TRAY_CUSTOM_THEMES,

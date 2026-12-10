@@ -8,12 +8,13 @@ use super::defaults::{
     DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_FPS_MAX, DEFAULT_ANIMATED_SCALE_PERCENT,
     DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_MARK_OFFSET_Y, DEFAULT_AUDIO_VOLUME,
     DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED, DEFAULT_CHECK_FOR_UPDATES,
-    DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECODE_BUDGET_GB, DEFAULT_DOCUMENT_CACHE_MB,
-    DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH,
-    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP,
-    DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
-    DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA, DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC,
-    DEFAULT_METADATA_IPTC, DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
+    DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECK_CRAFT_PATH, DEFAULT_DECODE_BUDGET_GB,
+    DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS,
+    DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH, DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GRID_CRAFT_PATH,
+    DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
+    DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA,
+    DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
+    DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_OFFICE_ENGINE,
     DEFAULT_OFFICE_FALLBACK, DEFAULT_ONLYOFFICE_PATH, DEFAULT_OTHERS_CACHE_MB,
     DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE, DEFAULT_PIN_ZOOM_BOUNCE_GATE,
@@ -699,6 +700,14 @@ pub struct AppConfig {
     /// What is pointed at here is the program, whatever its install folder, and a path that
     /// has gone is not fatal either; what is installed is used instead.
     pub wordcraft_path: String,
+    /// The `gridcraft-cli.exe` a workbook is converted by, which is empty until one is
+    /// picked: the first installation `cli_office_render::program` finds is then the one run,
+    /// and a path that has gone is not fatal either.
+    pub gridcraft_path: String,
+    /// The `deckcraft-cli.exe` a presentation is converted by, which is empty until one is
+    /// picked: the first installation `cli_office_render::program` finds is then the one run,
+    /// and a path that has gone is not fatal either.
+    pub deckcraft_path: String,
     /// Whether an explicitly chosen engine that cannot play a given file falls through to the
     /// others, which is the `Fallback` switch at the top of the same submenu. It is read only
     /// where the choice names an engine rather than `Best`, since `Best` is a walk of the same
@@ -1028,6 +1037,8 @@ impl Default for AppConfig {
             libreoffice_path: DEFAULT_LIBREOFFICE_PATH.to_string(),
             onlyoffice_path: DEFAULT_ONLYOFFICE_PATH.to_string(),
             wordcraft_path: DEFAULT_WORDCRAFT_PATH.to_string(),
+            gridcraft_path: DEFAULT_GRID_CRAFT_PATH.to_string(),
+            deckcraft_path: DEFAULT_DECK_CRAFT_PATH.to_string(),
             video_engine_fallback: DEFAULT_VIDEO_ENGINE_FALLBACK,
             video_subtitles: DEFAULT_VIDEO_SUBTITLES,
             video_engine_idle: EngineIdle::Away,

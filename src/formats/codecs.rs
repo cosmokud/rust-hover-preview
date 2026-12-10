@@ -145,6 +145,8 @@ const WEBP_PAGE: &str = "https://apps.microsoft.com/detail/9PG2DK419DRG";
 const RAW_PAGE: &str = "https://apps.microsoft.com/detail/9NCTDW2W1BH8";
 const LIBREOFFICE_PAGE: &str = "https://www.libreoffice.org/download/";
 const WORDCRAFT_PAGE: &str = "https://getartcraft.com/apps/wordcraft";
+const GRID_CRAFT_PAGE: &str = "https://getartcraft.com/apps/gridcraft";
+const DECK_CRAFT_PAGE: &str = "https://getartcraft.com/apps/deckcraft";
 const IMAGEMAGICK_PAGE: &str = "https://imagemagick.org/download/";
 const PEAZIP_PAGE: &str = "https://peazip.github.io/peazip-64bit.html";
 const CALIBRE_PAGE: &str = "https://calibre-ebook.com/download_windows";
@@ -161,6 +163,8 @@ const MPV_WINGET: &str = "shinchiro.mpv";
 const FFMPEG_WINGET: &str = "Gyan.FFmpeg";
 const LIBREOFFICE_WINGET: &str = "TheDocumentFoundation.LibreOffice";
 const WORDCRAFT_WINGET: &str = "ArtCraft.WordCraft";
+const GRID_CRAFT_WINGET: &str = "ArtCraft.GridCraft";
+const DECK_CRAFT_WINGET: &str = "ArtCraft.DeckCraft";
 const IMAGEMAGICK_WINGET: &str = "ImageMagick.ImageMagick";
 const PEAZIP_WINGET: &str = "Giorgiotani.Peazip";
 const CALIBRE_WINGET: &str = "calibre.calibre";
@@ -453,6 +457,20 @@ pub fn engines() -> Vec<Row> {
                 || installed_by_winget(WORDCRAFT_WINGET),
             link: Some(WORDCRAFT_PAGE),
             winget: Some(WORDCRAFT_WINGET),
+        },
+        Row {
+            name: "GridCraft",
+            available: crate::engines::cli_office_render::available(OfficeEngine::GridCraft)
+                || installed_by_winget(GRID_CRAFT_WINGET),
+            link: Some(GRID_CRAFT_PAGE),
+            winget: Some(GRID_CRAFT_WINGET),
+        },
+        Row {
+            name: "DeckCraft",
+            available: crate::engines::cli_office_render::available(OfficeEngine::DeckCraft)
+                || installed_by_winget(DECK_CRAFT_WINGET),
+            link: Some(DECK_CRAFT_PAGE),
+            winget: Some(DECK_CRAFT_WINGET),
         },
         Row {
             name: "ImageMagick",
@@ -1551,6 +1569,8 @@ mod tests {
                 "FFmpeg (ffplay)",
                 "LibreOffice",
                 "WordCraft",
+                "GridCraft",
+                "DeckCraft",
                 "ImageMagick",
                 "PeaZip",
                 "Calibre",
@@ -1621,6 +1641,8 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "ArtCraft.DeckCraft",
+                "ArtCraft.GridCraft",
                 "ArtCraft.WordCraft",
                 "Giorgiotani.Peazip",
                 "Gyan.FFmpeg",

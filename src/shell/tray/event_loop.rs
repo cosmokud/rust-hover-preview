@@ -12,22 +12,22 @@
 //! icon, and pumps messages until the window is destroyed.
 
 use super::commands::{
-    browse_ffmpeg_path, browse_mpv_path, browse_office_engine_path, open_config_file,
-    reset_lists_from_tray, reset_settings_from_tray, restore_pin_mode, set_afk_timer,
-    set_animated_scale, set_animated_webp_budget_mb, set_audio_scale, set_audio_seek,
-    set_audio_volume, set_avoid_mode, set_dds_background, set_decode_budget_gb,
-    set_design_background, set_design_scale, set_document_cache_mb, set_document_scale,
-    set_ebook_scale, set_f3d_idle, set_ffmpeg_path, set_follow_cursor, set_font_background,
-    set_font_scale, set_general_disk_cache_mb, set_hover_delay, set_html_background,
-    set_image_background, set_image_cache_mb, set_image_disk_cache_mb, set_markdown_mode,
-    set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine, set_office_engine_idle,
-    set_office_engine_path, set_office_fallback, set_others_cache_mb, set_pin_end_of_file,
-    set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio, set_pin_nav_image,
-    set_pin_nav_others, set_pin_nav_video, set_pin_scaling_mode, set_preview_scale,
-    set_same_file_rehover_delay, set_settling_delay, set_text_font_scale, set_text_scale,
-    set_theme, set_theme_from_menu, set_tick_ms, set_trigger_key_mode, set_vector_background,
-    set_vector_scale, set_video_engine, set_video_scale, set_video_volume, set_webview_idle,
-    set_zoom_background, toggle_browse_dialog_preview, toggle_bypass_placement,
+    browse_artcraft_engine_path, browse_ffmpeg_path, browse_mpv_path, browse_office_engine_path,
+    open_config_file, reset_lists_from_tray, reset_settings_from_tray, restore_pin_mode,
+    set_afk_timer, set_animated_scale, set_animated_webp_budget_mb, set_artcraft_engine_path,
+    set_audio_scale, set_audio_seek, set_audio_volume, set_avoid_mode, set_dds_background,
+    set_decode_budget_gb, set_design_background, set_design_scale, set_document_cache_mb,
+    set_document_scale, set_ebook_scale, set_f3d_idle, set_ffmpeg_path, set_follow_cursor,
+    set_font_background, set_font_scale, set_general_disk_cache_mb, set_hover_delay,
+    set_html_background, set_image_background, set_image_cache_mb, set_image_disk_cache_mb,
+    set_markdown_mode, set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine,
+    set_office_engine_idle, set_office_engine_path, set_office_fallback, set_others_cache_mb,
+    set_pin_end_of_file, set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio,
+    set_pin_nav_image, set_pin_nav_others, set_pin_nav_video, set_pin_scaling_mode,
+    set_preview_scale, set_same_file_rehover_delay, set_settling_delay, set_text_font_scale,
+    set_text_scale, set_theme, set_theme_from_menu, set_tick_ms, set_trigger_key_mode,
+    set_vector_background, set_vector_scale, set_video_engine, set_video_scale, set_video_volume,
+    set_webview_idle, set_zoom_background, toggle_browse_dialog_preview, toggle_bypass_placement,
     toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_loop, toggle_metadata, toggle_normalize_video_volume,
     toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
@@ -42,27 +42,28 @@ use super::commands::{
     toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily, PinShuffle,
 };
 use super::ids::{
-    AFK_TIMER_CHOICES_SECS, ANIMATED_WEBP_BUDGET_CHOICES_MB, AUDIO_SCALE_CHOICES,
-    AUDIO_SEEK_CHOICES, AVOID_CHOICES, BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, CODEC_COMMANDS,
-    DDS_BACKGROUND_CHOICES, DECODE_BUDGET_CHOICES_GB, DISK_CACHE_SIZE_CHOICES_MB,
-    DOCUMENT_SCALE_CHOICES, DUE_TICK_MS, ENGINE_IDLE_CHOICES, FFMPEG_COMMANDS,
-    HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_ANIMATED_SCALE_BASE,
-    ID_TRAY_ANIMATED_WEBP_BUDGET_BASE, ID_TRAY_AUDIO_LOOP, ID_TRAY_AUDIO_SCALE_BASE,
-    ID_TRAY_AUDIO_SEEK_BASE, ID_TRAY_AUDIO_SHUFFLE, ID_TRAY_AUDIO_VOLUME_BASE, ID_TRAY_AVOID_BASE,
-    ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED, ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_CHECK_UPDATES,
-    ID_TRAY_CODEC_BASE, ID_TRAY_CUSTOM_PREVIEW_EDIT, ID_TRAY_CUSTOM_PREVIEW_ENABLE,
-    ID_TRAY_DDS_BACKGROUND_BASE, ID_TRAY_DECODE_BUDGET_BASE, ID_TRAY_DELAY_BASE,
-    ID_TRAY_DESIGN_BACKGROUND_BASE, ID_TRAY_DESIGN_SCALE_BASE, ID_TRAY_DOCUMENT_CACHE_BASE,
-    ID_TRAY_DOCUMENT_SCALE_BASE, ID_TRAY_EBOOK_SCALE_BASE, ID_TRAY_ELEVATE_HAND_OFFS,
-    ID_TRAY_ENABLE, ID_TRAY_ENGINE_IDLE_BASE, ID_TRAY_ENGINE_OFFICE_MS,
-    ID_TRAY_EVERYTHING_PREVIEWS, ID_TRAY_EXIT, ID_TRAY_F3D_IDLE_BASE, ID_TRAY_FFMPEG_PATH_BASE,
-    ID_TRAY_FONT_100, ID_TRAY_FONT_110, ID_TRAY_FONT_125, ID_TRAY_FONT_150, ID_TRAY_FONT_175,
-    ID_TRAY_FONT_200, ID_TRAY_FONT_250, ID_TRAY_FONT_300, ID_TRAY_FONT_400, ID_TRAY_FONT_70,
-    ID_TRAY_FONT_80, ID_TRAY_FONT_90, ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE,
-    ID_TRAY_GENERAL_DISK_CACHE_BASE, ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE,
-    ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE,
-    ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
+    AFK_TIMER_CHOICES_SECS, ANIMATED_WEBP_BUDGET_CHOICES_MB, ART_CRAFT_ENGINES,
+    AUDIO_SCALE_CHOICES, AUDIO_SEEK_CHOICES, AVOID_CHOICES, BACKGROUND_CHOICES,
+    BITMAP_SCALE_CHOICES, CODEC_COMMANDS, DDS_BACKGROUND_CHOICES, DECODE_BUDGET_CHOICES_GB,
+    DISK_CACHE_SIZE_CHOICES_MB, DOCUMENT_SCALE_CHOICES, DUE_TICK_MS, ENGINE_IDLE_CHOICES,
+    FFMPEG_COMMANDS, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_ANIMATED_SCALE_BASE,
+    ID_TRAY_ANIMATED_WEBP_BUDGET_BASE, ID_TRAY_ARTCRAFT_ENABLED, ID_TRAY_ARTCRAFT_PATH_BASE,
+    ID_TRAY_AUDIO_LOOP, ID_TRAY_AUDIO_SCALE_BASE, ID_TRAY_AUDIO_SEEK_BASE, ID_TRAY_AUDIO_SHUFFLE,
+    ID_TRAY_AUDIO_VOLUME_BASE, ID_TRAY_AVOID_BASE, ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED,
+    ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_CHECK_UPDATES, ID_TRAY_CODEC_BASE,
+    ID_TRAY_CUSTOM_PREVIEW_EDIT, ID_TRAY_CUSTOM_PREVIEW_ENABLE, ID_TRAY_DDS_BACKGROUND_BASE,
+    ID_TRAY_DECODE_BUDGET_BASE, ID_TRAY_DELAY_BASE, ID_TRAY_DESIGN_BACKGROUND_BASE,
+    ID_TRAY_DESIGN_SCALE_BASE, ID_TRAY_DOCUMENT_CACHE_BASE, ID_TRAY_DOCUMENT_SCALE_BASE,
+    ID_TRAY_EBOOK_SCALE_BASE, ID_TRAY_ELEVATE_HAND_OFFS, ID_TRAY_ENABLE, ID_TRAY_ENGINE_IDLE_BASE,
+    ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_EVERYTHING_PREVIEWS, ID_TRAY_EXIT, ID_TRAY_F3D_IDLE_BASE,
+    ID_TRAY_FFMPEG_PATH_BASE, ID_TRAY_FONT_100, ID_TRAY_FONT_110, ID_TRAY_FONT_125,
+    ID_TRAY_FONT_150, ID_TRAY_FONT_175, ID_TRAY_FONT_200, ID_TRAY_FONT_250, ID_TRAY_FONT_300,
+    ID_TRAY_FONT_400, ID_TRAY_FONT_70, ID_TRAY_FONT_80, ID_TRAY_FONT_90,
+    ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE, ID_TRAY_GENERAL_DISK_CACHE_BASE,
+    ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE, ID_TRAY_IMAGE_CACHE_BASE,
+    ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE, ID_TRAY_INSTALL_BASE,
+    ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_METADATA_C2PA,
+    ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_BASE,
     ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG,
@@ -356,6 +357,7 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_TRIGGER_AFFECT_PIN => toggle_trigger_key_affect_pin_mode(),
                     ID_TRAY_PRIORITIZE_KEYBOARD => toggle_prioritize_keyboard(),
                     ID_TRAY_ENGINE_OFFICE_MS => set_office_engine(OfficeEngine::MicrosoftOffice),
+                    ID_TRAY_ARTCRAFT_ENABLED => set_office_engine(OfficeEngine::ArtCraft),
                     // The rows under an engine's name, by the engine they are under and
                     // which of its two rows was picked: the detected program or the picker.
                     cmd if (ID_TRAY_OFFICE_PATH_BASE
@@ -370,6 +372,23 @@ unsafe extern "system" fn tray_window_proc(
                             set_office_engine_path(engine, None);
                         } else {
                             browse_office_engine_path(engine);
+                        }
+                    }
+                    // The rows under an ArtCraft member's name, by the member they are
+                    // under and which of its two rows was picked: a program choice only,
+                    // never the engine choice (see `set_artcraft_engine_path`).
+                    cmd if (ID_TRAY_ARTCRAFT_PATH_BASE
+                        ..ID_TRAY_ARTCRAFT_PATH_BASE
+                            + (ART_CRAFT_ENGINES.len() * OFFICE_PATH_ITEMS) as u16)
+                        .contains(&cmd) =>
+                    {
+                        let offset = cmd - ID_TRAY_ARTCRAFT_PATH_BASE;
+                        let engine =
+                            ART_CRAFT_ENGINES[(offset / OFFICE_PATH_ITEMS as u16) as usize];
+                        if offset.is_multiple_of(OFFICE_PATH_ITEMS as u16) {
+                            set_artcraft_engine_path(engine, None);
+                        } else {
+                            browse_artcraft_engine_path(engine);
                         }
                     }
                     // Which engine is asked behind the chosen one, by the position the

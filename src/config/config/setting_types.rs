@@ -182,14 +182,17 @@ pub const DEFAULT_TEXT_SCALE: PreviewScale = PreviewScale::FitToScreen;
 /// Which engine an Office document's page is asked of, as the tray's
 /// `Engine → Office Engine` lists it.
 ///
-/// There are four engines to ask, and the choice between them is one setting: the application
+/// There are four choices to ask, and the choice between them is one setting: the application
 /// that owns the format, which is what a page of one has always been drawn by; the render
 /// engine beside it — an installed LibreOffice — which draws every Office document whether the
-/// application is here or not; and two more command-line converters, ONLYOFFICE's Document
-/// Builder and WordCraft's CLI, which draw the Office documents they are pointed at. What the
+/// application is here or not; ONLYOFFICE's Document Builder; and the ArtCraft trio as one
+/// choice, which resolves to its word-processing, spreadsheet or presentation converter by the
+/// document's family (`wordcraft-cli.exe`, `gridcraft-cli.exe`, `deckcraft-cli.exe`). What the
 /// last three are for is a machine where the application draws a page badly or not at all, or
 /// one whose user would rather every document of the kind came out of the engine they know
-/// (see `office_formats::page_engine`).
+/// (see `office_formats::page_engine`). The trio's members are engines in their own right — a
+/// fallback can name one, and a page is always keyed by the member that drew it — where
+/// `ArtCraft` itself is only a choice and is never asked to draw anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OfficeEngine {
     /// Word, Excel or PowerPoint, and the render engine as the fallback for a family this
@@ -203,6 +206,16 @@ pub enum OfficeEngine {
     /// WordCraft's command-line converter, which writes a page with `wordcraft-cli.exe`
     /// (see `cli_office_render`).
     WordCraft,
+    /// GridCraft's command-line converter, which writes a workbook's page with
+    /// `gridcraft-cli.exe` (see `cli_office_render`).
+    GridCraft,
+    /// DeckCraft's command-line converter, which writes a presentation's page with
+    /// `deckcraft-cli.exe` (see `cli_office_render`).
+    DeckCraft,
+    /// The ArtCraft trio as one choice: the member for the document's family is asked
+    /// instead (see `office_formats::for_document`), so this name is a choice the tray
+    /// makes and never an engine a page is keyed by.
+    ArtCraft,
 }
 
 impl OfficeEngine {
@@ -212,6 +225,9 @@ impl OfficeEngine {
             Self::LibreOffice => "libreoffice",
             Self::OnlyOffice => "onlyoffice",
             Self::WordCraft => "wordcraft",
+            Self::GridCraft => "gridcraft",
+            Self::DeckCraft => "deckcraft",
+            Self::ArtCraft => "artcraft",
         }
     }
 
@@ -222,6 +238,9 @@ impl OfficeEngine {
             Self::LibreOffice => "LibreOffice",
             Self::OnlyOffice => "ONLYOFFICE",
             Self::WordCraft => "WordCraft",
+            Self::GridCraft => "GridCraft",
+            Self::DeckCraft => "DeckCraft",
+            Self::ArtCraft => "ArtCraft",
         }
     }
 
@@ -229,7 +248,10 @@ impl OfficeEngine {
     /// driven through its own interface. The two share a pipeline and differ only in the
     /// program asked and the arguments it is given.
     pub fn is_cli(self) -> bool {
-        matches!(self, Self::OnlyOffice | Self::WordCraft)
+        matches!(
+            self,
+            Self::OnlyOffice | Self::WordCraft | Self::GridCraft | Self::DeckCraft
+        )
     }
 
     /// The engine a `config.ini` value names, or `None` for one that is neither: a value the
@@ -243,6 +265,9 @@ impl OfficeEngine {
             "libreoffice" | "libre" | "soffice" => Some(Self::LibreOffice),
             "onlyoffice" | "only office" => Some(Self::OnlyOffice),
             "wordcraft" | "word craft" => Some(Self::WordCraft),
+            "gridcraft" | "grid craft" => Some(Self::GridCraft),
+            "deckcraft" | "deck craft" => Some(Self::DeckCraft),
+            "artcraft" | "art craft" => Some(Self::ArtCraft),
             _ => None,
         }
     }
