@@ -914,8 +914,12 @@ pub(super) fn take_down_pinned_media(showing: &Path, coming: &Path) {
     // `a_walk_between_documents_keeps_the_viewer`). `showing` is the file the media being taken down is
     // of, and `coming` the file this take-down makes room for — the file on a caller's hand rather than
     // the pin's, because the pin is not on the new file yet (see `swap_pinned_media`).
-    let keeping_the_viewer =
-        crate::engines::pdf_viewer::a_walk_between_documents_keeps_the_viewer(showing, coming);
+    // The pin's own mode, rather than the setting's: a pin turned back to the page it draws
+    // itself lets its viewer go on a walk however the setting stands, and one turned whole
+    // keeps its browser navigated however it stands (see `the_pinned_document_is_full`).
+    let keeping_the_viewer = the_pinned_document_is_full()
+        && crate::engines::pdf_viewer::viewer_pdf_for(showing).is_some()
+        && crate::engines::pdf_viewer::viewer_pdf_for(coming).is_some();
 
     if !keeping_the_viewer {
         // Keyed by the pin as well as the file: the same document pinned twice is two viewers, and

@@ -267,7 +267,7 @@ pub fn run_preview_window() {
         let mut cold_promote_owed: Option<(PathBuf, Instant)> = None;
         // A standing document pin being taken up again on its file through its hover, because
         // its mode was switched from its own menu: the file it named, the instant it named it,
-        // and whether the hover for it has been raised yet. The pin is ended first — the same
+        // the document mode its take-up starts in, and whether the hover for it has been raised yet. The pin is ended first — the same
         // end its own close button makes — and the file is then loaded exactly as a hover of
         // it loads and promoted back into a pin the moment that hover settles, so the mode the
         // setting now holds is the one the take-up answers with, by the road every take-up
@@ -275,7 +275,7 @@ pub fn run_preview_window() {
         // `pin_bubble::switch_document_mode`). Unlike a cold press this owes no invocation:
         // the pin is already up, and a mode that would refuse a new press may not strand the
         // file this one was standing on.
-        let mut repin_owed: Option<(PathBuf, Instant)> = None;
+        let mut repin_owed: Option<(PathBuf, Instant, bool)> = None;
         let mut repin_hover_raised = false;
         // A file a pinned window is loading, and the wait it is. The load is a thread's work,
         // so the pin keeps the file it is showing until the answer lands, and a wait that has
@@ -659,15 +659,15 @@ pub fn run_preview_window() {
             // message is put to the match below as the tick's newest thing, where a hover
             // raised alongside it would be overwritten unread.
             let mut repin_just_ended = false;
-            if let Some(path) = crate::app::seam::take_the_repin_ask() {
+            if let Some((path, full)) = crate::app::seam::take_the_repin_ask() {
                 if pinned() && pinned_path().as_deref() == Some(path.as_path()) {
-                    repin_owed = Some((path, Instant::now()));
+                    repin_owed = Some((path, Instant::now(), full));
                     repin_hover_raised = false;
                     repin_just_ended = true;
                     pin_request = Some(end_pin_state(Reason::Asked));
                 }
             }
-            if let Some((owed_path, owed_at)) = repin_owed.clone() {
+            if let Some((owed_path, owed_at, owed_full)) = repin_owed.clone() {
                 if pinned() {
                     // The pin is up again — a press promoted the hover itself, or another pin
                     // took its place — and the file this ask was for is being shown or is no
@@ -683,6 +683,11 @@ pub fn run_preview_window() {
                     pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
                 {
                     if pin_request_path(&request) == Some(&owed_path) {
+                        // The take-up this promotion makes is the one the ask was for: the
+                        // mode it starts in is noted before the request is put to the match
+                        // below, so the pin it builds starts whole or as the page from here
+                        // rather than from the setting (see `begin_a_take_up`).
+                        note_the_next_pins_document_mode(owed_full);
                         pin_request = Some(request);
                         repin_owed = None;
                         repin_hover_raised = false;
@@ -695,6 +700,7 @@ pub fn run_preview_window() {
                 {
                     repin_owed = None;
                     repin_hover_raised = false;
+                    note_the_next_pins_document_mode(owed_full);
                     pin_request = Some(PreviewMessage::PinCold { path: owed_path });
                 }
             }
@@ -4822,6 +4828,10 @@ pub fn run_preview_window() {
                         // way the listing would and this preview goes: the user asked for the
                         // file, not for a picture of it (see `custom_preview::open_fully`).
                         if custom_preview::open_fully(&path) {
+                            // No take-up follows for a preset's file, so a mode noted for one
+                            // (a repin's) is given back here rather than left for the next pin
+                            // (see `clear_the_next_pins_document_mode`).
+                            clear_the_next_pins_document_mode();
                             publish_current_preview_hover();
                             if pinned() {
                                 request_pin_end();
@@ -4842,6 +4852,7 @@ pub fn run_preview_window() {
                                 pin_trace::path_name(&path)
                             );
                             session.clear_pin_awaiting_box();
+                            clear_the_next_pins_document_mode();
                             continue;
                         }
 
@@ -4932,6 +4943,15 @@ pub fn run_preview_window() {
                         // taken up on its engine's raster the same way and swapped the same way:
                         // `chromium_draws` (see `pdf_viewer::viewer_pdf_for`) is the file's answer,
                         // and the kinds named here are the ones that raster arrives under.
+                        // The mode asked here is the take-up's own: a standing pin's where one
+                        // stands (a swap), and the mode this take-up starts in where none does
+                        // — the setting, or a repin's ask (see `begin_a_take_up`, which the
+                        // take-up below calls to make the same decision its own).
+                        let document_is_full = if pinned() {
+                            the_pinned_document_is_full()
+                        } else {
+                            the_next_take_ups_document_mode()
+                        };
                         if matches!(
                             current_media_type(),
                             Some(
@@ -4940,7 +4960,8 @@ pub fn run_preview_window() {
                                     | MediaType::Libre
                                     | MediaType::Calibre
                             )
-                        ) && crate::engines::pdf_viewer::chromium_draws(&path)
+                        ) && document_is_full
+                            && crate::engines::pdf_viewer::viewer_pdf_for(&path).is_some()
                         {
                             if let Ok(mut current) = CURRENT_MEDIA.lock() {
                                 *current = Some(a_documents_media());
@@ -5202,6 +5223,7 @@ pub fn run_preview_window() {
                         // here, and the wait it answered needs no second asking — landed or turned
                         // down, `whole_pdf_is_owed` answers no either way.
                         if pin_load.is_none()
+                            && the_pinned_document_is_full()
                             && crate::engines::pdf_viewer::whole_pdf_is_owed(&path)
                         {
                             let update = PinUpdate {
@@ -5259,6 +5281,7 @@ pub fn run_preview_window() {
                         // opened by that program rather than pinned (see
                         // `custom_preview::open_fully`).
                         if custom_preview::open_fully(&path) {
+                            clear_the_next_pins_document_mode();
                             continue;
                         }
                         let at = cursor_screen_point().unwrap_or_default();
@@ -5267,6 +5290,7 @@ pub fn run_preview_window() {
                         // raised one raises nothing more, and a press whose wait is still out raised nothing
                         // at all, so the file it named is the one the answer lands for (see `pin_cold_wait`).
                         if !a_cold_press_raises_a_window() {
+                            clear_the_next_pins_document_mode();
                             continue;
                         }
 
@@ -6151,6 +6175,11 @@ unsafe fn apply_config_reload_diff(
     }
     if diff.pdf_full_mode_turned_off {
         crate::engines::pdf_viewer::close_the_pins();
+        // The setting turned off under a standing pin puts the pin itself back to the page
+        // it draws itself, however its own menu had turned it whole: a pin whose mode is
+        // whole again at the next placement would ask for a viewer the setting just let go
+        // of (see `the_pinned_document_is_full`).
+        set_the_pins_document_full(false);
     }
     if let Some(replay) = session.on_config_changed(
         diff.scales_changed || diff.metadata_changed,

@@ -343,7 +343,7 @@ fn current_media_pixels() -> Option<(Vec<u8>, u32, u32)> {
     ) {
         return None;
     }
-    if media.media_type == MediaType::Pdf && crate::engines::pdf_viewer::pdf_full_mode() {
+    if media.media_type == MediaType::Pdf && the_pinned_document_is_full() {
         return None;
     }
 
@@ -398,7 +398,7 @@ fn capture_window_pixels(source: HWND) -> Option<(Vec<u8>, u32, u32)> {
     if is_own_preview {
         let kind = current_media_type();
         let is_engine_or_full_pdf = kind.is_some_and(|k| {
-            k.is_engine() || (k == MediaType::Pdf && crate::engines::pdf_viewer::pdf_full_mode())
+            k.is_engine() || (k == MediaType::Pdf && the_pinned_document_is_full())
         });
         if is_engine_or_full_pdf {
             let engine = HWND(webview_preview::showing_hwnd() as *mut _);

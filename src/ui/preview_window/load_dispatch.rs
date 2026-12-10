@@ -145,7 +145,9 @@ pub(super) fn load_media_of_kind(
         // raster is the hover's whole answer — and `chromium_draws` is the pin's own question, asked
         // where its placement asks it too (see `pinned`).
         Some(PreviewType::Ebook)
-            if pinned() && crate::engines::pdf_viewer::chromium_draws(path) =>
+            if pinned()
+                && the_pinned_document_is_full()
+                && crate::engines::pdf_viewer::viewer_pdf_for(path).is_some() =>
         {
             Some(a_documents_media())
         }
@@ -178,7 +180,9 @@ pub(super) fn load_media_of_kind(
         // export never resolves there — so a document still converting, or one the tier draws,
         // falls through to its own arm below and is pinned as it was.
         Some(PreviewType::Document | PreviewType::Libre | PreviewType::Calibre)
-            if pinned() && crate::engines::pdf_viewer::chromium_draws(path) =>
+            if pinned()
+                && the_pinned_document_is_full()
+                && crate::engines::pdf_viewer::viewer_pdf_for(path).is_some() =>
         {
             Some(a_documents_media())
         }

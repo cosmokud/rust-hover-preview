@@ -966,6 +966,97 @@ unsafe fn take_the_band_and_give_it_back(hwnd: HWND, why: &str) {
 /// last click left it in rather than what this one is owed.
 pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the standing pin holds its documents whole in Chromium's viewer — the pin's own
+/// mode, which is `Document → Pin Mode → Full Mode` at its take-up and the pin menu's to turn
+/// over for that pin alone (see `pin_bubble::switch_document_mode`).
+///
+/// **A fact of the pin's session rather than a field of it, and rather than the setting**: a
+/// pin is one window per process, so its mode is one process-wide answer, and the setting is
+/// only where the mode starts — a pin turned back to the single page it draws itself keeps
+/// doing so however the setting stands, and one turned whole to the viewer is a reader however
+/// the setting stands, until the setting itself is turned off under it (a `ConfigChanged` that
+/// turned Full Mode off puts every standing pin back to the page, see
+/// `apply_config_reload_diff`). Read through `the_pinned_document_is_full`, which is the one
+/// question every road that would place, paint or load a document for the pin asks.
+///
+/// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
+/// the mode a repin asked for where one is owed, and the setting where none is.
+pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
+
+/// The mode the next take-up starts in, where a repin has asked for one (see
+/// `note_the_next_pins_document_mode`): taken by the take-up that follows it, so an ordinary
+/// pin taken up between a repin's ending and its promotion is the one case this must not leak
+/// into — the repin sets it in the same tick it promotes, and the promotion's own take-up is
+/// the next one made (see the preview loop's repin ask).
+pub(super) static PIN_FULL_MODE_NEXT: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Whether the pin that is up holds its documents whole in Chromium's viewer: its own mode
+/// (see `PIN_DOCUMENT_FULL`).
+///
+/// **The fact alone, asked of no lock**: this is read from the menu's paint and the pin's
+/// paint, where the pin's own lock is already held by the caller, and from a load thread
+/// holding the media's — a question that took the pin's lock here would deadlock against
+/// both. The fact is written at every take-up before any of those roads can ask it of the
+/// pin being built, and every caller that asks it of a pin not yet standing asks
+/// `the_next_take_ups_document_mode` instead (see the take-up's placeholder swap in the
+/// preview loop).
+///
+/// Asked where a document would be loaded as a page rather than a raster, placed, painted or
+/// kept across a walk, in place of the setting it was read from while every pin held the
+/// setting's mode (see `engines::pdf_viewer::chromium_draws`, which stays the setting's own
+/// question for the roads that are not a pin's).
+pub(super) fn the_pinned_document_is_full() -> bool {
+    PIN_DOCUMENT_FULL.load(Ordering::Acquire)
+}
+
+/// The mode the next take-up starts in, without taking it: the mode a repin has asked for
+/// where one is owed, and the setting where none is (see `PIN_FULL_MODE_NEXT`).
+pub(super) fn the_next_take_ups_document_mode() -> bool {
+    PIN_FULL_MODE_NEXT
+        .lock()
+        .ok()
+        .and_then(|next| *next)
+        .unwrap_or_else(crate::engines::pdf_viewer::pdf_full_mode)
+}
+
+/// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
+/// written by a take-up beginning, by the setting being turned off under a pin, and by the
+/// tests that stand a pin in a mode.
+pub(super) fn set_the_pins_document_full(full: bool) {
+    PIN_DOCUMENT_FULL.store(full, Ordering::Release);
+}
+
+/// Ask for the next take-up to start in `full` rather than in the setting's mode: a repin,
+/// whose pin is ended and taken up again through its hover in the other mode (see
+/// `note_the_next_pins_document_mode`'s caller in the preview loop).
+pub(super) fn note_the_next_pins_document_mode(full: bool) {
+    if let Ok(mut next) = PIN_FULL_MODE_NEXT.lock() {
+        *next = Some(full);
+    }
+}
+
+/// Give back a mode noted for the next take-up, where that take-up is not made: a promotion
+/// refused (a preset claimed the file, a pin that ended between the ask and the install)
+/// must not leave its mode standing for the next pin this process takes up, which starts in
+/// the setting's mode like every pin that was not asked for (see `PIN_FULL_MODE_NEXT`).
+pub(super) fn clear_the_next_pins_document_mode() {
+    if let Ok(mut next) = PIN_FULL_MODE_NEXT.lock() {
+        *next = None;
+    }
+}
+
+/// Begin a take-up: the pin's document mode becomes the mode this take-up starts in — the
+/// mode a repin asked for where one is owed, taken here so it answers exactly one take-up,
+/// and the setting where none is (see `PIN_FULL_MODE_NEXT` and `the_pinned_document_is_full`).
+pub(super) fn begin_a_take_up() {
+    let full = PIN_FULL_MODE_NEXT
+        .lock()
+        .ok()
+        .and_then(|mut next| next.take())
+        .unwrap_or_else(crate::engines::pdf_viewer::pdf_full_mode);
+    set_the_pins_document_full(full);
+}
+
 /// The topmost band is being held for a pick's press: taken with the press, and given back when the
 /// grace the press began has run out (see `raise_pinned_preview` and `give_the_band_back`).
 ///
@@ -3710,13 +3801,14 @@ pub(super) fn the_documents_area(
 /// window of its own standing in the band, and every road that raises, shows or re-boxes the pin has
 /// to put it there (see `place_pinned_siblings` and `engines::pdf_viewer`).
 ///
-/// **And whether the pin hands a document to a browser at all**, which is `Document → Pin Mode → Full Mode`
-/// (see `pdf_full_mode`). Off, this answers no on every road it is asked — no viewer is asked for, and
+/// **And whether the pin hands a document to a browser at all**, which is the pin's own mode —
+/// `Document → Pin Mode → Full Mode` at its take-up, turned over per pin since (see
+/// `the_pinned_document_is_full`). Off for this pin, this answers no on every road it is asked — no viewer is asked for, and
 /// the one a pin is holding is let go of by the next placement — so a pinned document is the single
 /// page a hover of the same file is, drawn in the band by this app.
 pub(super) fn the_bands_pdf_viewer_is_owed() -> bool {
     pinned_content().is_some()
-        && crate::engines::pdf_viewer::pdf_full_mode()
+        && the_pinned_document_is_full()
         && CURRENT_MEDIA
             .lock()
             .ok()
@@ -3804,7 +3896,7 @@ pub(super) fn the_pins_document_is_not_where_it_belongs() -> bool {
     crate::engines::pdf_viewer::a_placement_is_owed(
         owner.0 as isize,
         area,
-        crate::engines::pdf_viewer::pdf_full_mode(),
+        the_pinned_document_is_full(),
     )
 }
 

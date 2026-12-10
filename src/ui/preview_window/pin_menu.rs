@@ -1585,11 +1585,13 @@ pub(super) fn pin_right_click_answer(
     // viewer's own window takes the presses inside it, and the frame around it is this
     // window's — a right-click there walking or maximizing would take the document out
     // from under a reader who asked for its menu. A one-page raster navigates as it
-    // always did: Full Mode off, a Microsoft Office page, a comic's plate and a whole
-    // conversion still owed all answer `chromium_draws` no, because no viewer is handed
+    // always did: this pin in the page it draws itself, a Microsoft Office page, a comic's plate
+    // and a whole conversion still owed all answer no here, because no viewer is handed
     // the file on any of those roads.
     let handed_to_the_viewer = current_media_type_try() == Some(MediaType::Pdf)
-        && pinned_path().is_some_and(|path| crate::engines::pdf_viewer::chromium_draws(&path));
+        && the_pinned_document_is_full()
+        && pinned_path()
+            .is_some_and(|path| crate::engines::pdf_viewer::viewer_pdf_for(&path).is_some());
     if handed_to_the_viewer {
         return Some(PinRightClickAnswer::Menu(page));
     }

@@ -152,28 +152,23 @@ fn a_standing_document_pin_opens_on_its_mode() {
         "and a pin of this process's own carries it live"
     );
 
-    let was = CONFIG
-        .lock()
-        .map(|config| config.pdf_full_mode)
-        .unwrap_or(true);
-    if let Ok(mut config) = CONFIG.lock() {
-        config.pdf_full_mode = true;
+    // The label follows this pin's own mode, however the setting stands: the guard stands
+    // both layers together, so a pin of either mode is the one asked here.
+    {
+        let _full = PdfFullMode::stood_at(true);
+        assert_eq!(
+            bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
+            "Preview Mode",
+            "a pin holding its document whole names the page a press switches to"
+        );
     }
-    assert_eq!(
-        bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
-        "Preview Mode",
-        "with Full Mode on the row names the page a press switches to"
-    );
-    if let Ok(mut config) = CONFIG.lock() {
-        config.pdf_full_mode = false;
-    }
-    assert_eq!(
-        bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
-        "Full Mode",
-        "and with it off the row names the viewer a press switches to"
-    );
-    if let Ok(mut config) = CONFIG.lock() {
-        config.pdf_full_mode = was;
+    {
+        let _preview = PdfFullMode::stood_at(false);
+        assert_eq!(
+            bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
+            "Full Mode",
+            "and a pin standing as the page names the viewer a press switches to"
+        );
     }
 }
 

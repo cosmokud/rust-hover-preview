@@ -1080,7 +1080,10 @@ const WHOLE_PDF_POLL: Duration = Duration::from_millis(100);
 /// `false` is a wait put down — the flag a dropped load sets (see `PinLoadCancel`): the
 /// thread answers nothing, because the receiver went with the load that set it.
 fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
-    if !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
+    // The pin's own mode gates the wait as it gates the placement: a pin turned back to the
+    // page it draws itself is not waited on for a whole document nobody will open, however
+    // the setting stands (see `the_pinned_document_is_full`).
+    if !the_pinned_document_is_full() || !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
         return true;
     }
 
@@ -1272,6 +1275,12 @@ pub(super) fn take_up_pinned_window_with_facts(
     // stands on the frame the last hand left it on, and never plays again (see
     // `hold_the_picture_on_its_frame`). Every take-up road passes here, the cold pin's included.
     hold_the_picture_on_its_frame(false);
+
+    // The mode this pin starts a document in: the setting's, or the mode a repin asked this
+    // take-up to start in where the pin is being taken up again through its hover in the
+    // other mode (see `begin_a_take_up`). Every road that would load, place or paint this
+    // pin's document asks it from there rather than from the setting.
+    begin_a_take_up();
 
     let hover = hover
         .filter(|facts| facts.probe.path() == path)
@@ -1810,7 +1819,7 @@ pub(super) fn relayout_pinned_media(
         // pixel of no picture at all, so a decode is a whole file read for a frame nothing will paint
         // (see `paint::the_document_holds_the_band` and `a_documents_media`). Off, it is the page this
         // app draws and the arm below is the one that reads it.
-        Some(MediaType::Pdf) if crate::engines::pdf_viewer::pdf_full_mode() => None,
+        Some(MediaType::Pdf) if the_pinned_document_is_full() => None,
         // A frame this app draws for itself: the media is read and decoded again at the box it
         // is now shown in, which is the same call a hover's own load makes — and the same
         // wait one is, on a thread of its own. The decode used to run here, inline, which
@@ -2714,8 +2723,9 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
     if matches!(
         routed,
         PreviewType::Document | PreviewType::Libre | PreviewType::Calibre
-    ) && (crate::engines::pdf_viewer::chromium_draws(path)
-        || crate::engines::pdf_viewer::whole_pdf_is_owed(path))
+    ) && the_pinned_document_is_full()
+        && (crate::engines::pdf_viewer::viewer_pdf_for(path).is_some()
+            || crate::engines::pdf_viewer::whole_pdf_is_owed(path))
     {
         return Some(MediaType::Pdf);
     }

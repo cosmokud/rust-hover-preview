@@ -312,22 +312,28 @@ impl Drop for DoubleClickSettings {
 /// The row decides whether a pinned document's band is Chromium's or this app's own page, which is the
 /// one question the paint of a `MediaType::Pdf` turns on, so a test about either road has to say which
 /// it is rather than take the machine's setting (see `the_document_holds_the_band`).
-struct PdfFullMode(bool);
+struct PdfFullMode(bool, bool);
 
 impl PdfFullMode {
     fn stood_at(full: bool) -> Self {
+        // Both layers are stood: the setting a take-up starts from, and the standing pin's
+        // own mode, which is the one the paint now asks where a pin stands (see
+        // `the_pinned_document_is_full`).
+        let pin_was = the_pinned_document_is_full();
+        set_the_pins_document_full(full);
         if let Ok(mut config) = crate::CONFIG.lock() {
             let was = config.pdf_full_mode;
             config.pdf_full_mode = full;
-            return Self(was);
+            return Self(was, pin_was);
         }
 
-        Self(full)
+        Self(full, pin_was)
     }
 }
 
 impl Drop for PdfFullMode {
     fn drop(&mut self) {
+        set_the_pins_document_full(self.1);
         if let Ok(mut config) = crate::CONFIG.lock() {
             config.pdf_full_mode = self.0;
         }

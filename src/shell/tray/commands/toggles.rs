@@ -855,7 +855,7 @@ pub(in super::super) fn toggle_metadata(family: MetadataFamily) {
 ///
 /// The pin is not laid out again for it: a box, a size and a file are the same ones either way, and
 /// what changed is which window fills the band.
-pub(crate) fn toggle_pdf_full_mode() {
+pub(in super::super) fn toggle_pdf_full_mode() {
     let full = commit_config(|config| {
         config.pdf_full_mode = !config.pdf_full_mode;
         config.pdf_full_mode

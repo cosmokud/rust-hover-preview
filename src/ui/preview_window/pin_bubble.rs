@@ -318,14 +318,15 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
     }
 }
 
-/// Turn `Document → Pin Mode → Full Mode` over from a standing document pin's own menu, by
-/// taking the pin up again on its file through a hover.
+/// Turn this pin's document mode over from its own menu, by taking the pin up again on its
+/// file through a hover — **for this pin alone, with the setting left standing**.
 ///
-/// **The setting is the tray row's, turned over by the tray row's own function**
-/// (`crate::shell::tray::toggle_pdf_full_mode`): one publication — `commit_config`, with the
-/// viewer let go of across the seam going off — rather than a second copy of it here. Going
-/// off, that is also the whole of closing Full Mode down: the viewer the pin is holding is let
-/// go of at once.
+/// **The setting is not touched.** `Document → Pin Mode → Full Mode` is where a pin's mode
+/// starts, and this row is a way to read this document in the other mode from where it stands:
+/// turning the setting over here would move every pin that follows, and would fight this
+/// pin's own ending and reloading with a configuration reload and a viewer close of its own
+/// in the same ticks. So the mode is the pin's (see `the_pinned_document_is_full`), the ask
+/// carries the other one, and the take-up it makes starts in it.
 ///
 /// **The pin itself is not converted where it stands.** A live swap has no road under it: with
 /// Full Mode on the pin holds a one-pixel placeholder rather than a page (see
@@ -333,14 +334,13 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
 /// asks Chromium for a standing window whose chrome was settled around a page this app drew.
 /// So the pin is ended and its file loaded again exactly as a hover of it loads, and promoted
 /// back to a pin the moment that hover settles — the road every pin taken up on a preview
-/// arrives by, with the mode the setting now holds deciding what the take-up hands the
-/// document to (see `pin_lifecycle::pin_what_is_on_screen` and the loop's repin ask).
+/// arrives by, with the mode this ask carries deciding what the take-up hands the document to
+/// (see `pin_lifecycle::pin_what_is_on_screen` and the loop's repin ask).
 fn switch_document_mode() {
     let Some(path) = pinned_path() else {
         return;
     };
-    crate::shell::tray::toggle_pdf_full_mode();
-    crate::app::seam::ask_for_a_repin(path);
+    crate::app::seam::ask_for_a_repin(path, !the_pinned_document_is_full());
 }
 
 /// What a press on one of the rows a bubble's menu and a pinned window's menu answer does, where
@@ -448,7 +448,7 @@ pub(super) fn bubble_menu_row_label(
         // The document's mode named for the other one: `Preview Mode` while Full Mode holds the
         // document in Chromium's viewer — the single page this app draws — and `Full Mode`
         // while it stands as that page, so the row says what a press will do (see `FullMode`).
-        BubbleMenuRow::FullMode if crate::engines::pdf_viewer::pdf_full_mode() => "Preview Mode",
+        BubbleMenuRow::FullMode if the_pinned_document_is_full() => "Preview Mode",
         BubbleMenuRow::FullMode => "Full Mode",
         BubbleMenuRow::NextFile => "Next File",
         BubbleMenuRow::PreviousFile => "Previous File",

@@ -246,7 +246,7 @@ pub(super) fn a_documents_band_is_the_viewers(media: MediaType, owner: isize) ->
 /// is the single page this app reads and draws itself, exactly as before.
 pub(super) fn the_document_holds_the_band(media: MediaType, owner: isize) -> bool {
     let _ = owner;
-    media == MediaType::Pdf && crate::engines::pdf_viewer::pdf_full_mode()
+    media == MediaType::Pdf && the_pinned_document_is_full()
 }
 
 /// Whether the chrome's own rows of a pinned window are the pin's claim rather than its chrome:
