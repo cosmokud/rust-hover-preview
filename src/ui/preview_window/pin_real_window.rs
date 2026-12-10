@@ -34,11 +34,11 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowLongPtrW, IsWindowVisible, MoveWindow, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, ICON_BIG, ICON_SMALL,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, MoveWindow,
+    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+    ICON_BIG, ICON_SMALL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use super::window_proc;
@@ -286,6 +286,31 @@ pub(super) unsafe fn hide_real_pin_window() {
     }
 }
 
+/// Take the pin's own window down for good: destroyed rather than hidden, so the next pin
+/// that stands in a window of its own is standing in one made fresh at its take-up — new
+/// handle, new chrome strips, no surface or still of the pin that stood in it before.
+///
+/// **The exception to keeping the window between pins** (`hide_real_pin_window`): a pin
+/// switched from holding its document whole in Chromium's viewer back to the page this app
+/// draws itself starts fresh, exactly as a pin taken up on a hover after the last one was
+/// closed by hand — the window the viewer stood in, and everything made with it or into it
+/// for that pin, goes with the mode rather than being repainted into the next pin, whose
+/// every regression a kept window would carry is the full pin's own (see the preview loop's
+/// repin ask). Asked only where the pin it stood for has ended, and only on the thread that
+/// made it: the loop's own, which is where a take-up makes the next one.
+///
+/// # Safety
+///
+/// The handle is this app's own window, made on the calling thread; destroying it and
+/// clearing the slot are the whole of it, and a take-up that finds no window stands one
+/// again (`real_pin_window_at`), strips and all.
+pub(super) unsafe fn destroy_real_pin_window() {
+    if let Some(hwnd) = real_pin_window() {
+        let _ = DestroyWindow(hwnd);
+        REAL_PIN_HWND.store(0, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::the_room_to_itself;
@@ -338,6 +363,42 @@ mod tests {
             WINDOW_EX_STYLE::default(),
             "the band is the setting's to put on, not the style's to start in"
         );
+    }
+
+    /// A window destroyed for a fresh start is made again at the next take-up: the slot is
+    /// cleared with it, and the road that stands a pin's window (`real_pin_window_at`) makes
+    /// the next one where there is none, as it does for the first pin of a run.
+    #[test]
+    fn a_destroyed_pin_window_is_made_again_at_the_next_take_up() {
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        let _room = the_room_to_itself();
+
+        let box_ = (-20000, -20000, -19680, -19760);
+        let hwnd = unsafe { real_pin_window_at(box_) }.expect("the pin's own window");
+
+        unsafe { destroy_real_pin_window() };
+
+        assert!(
+            real_pin_window().is_none(),
+            "the slot is cleared with the window, so no road is answered with a handle that is gone"
+        );
+        assert!(
+            !unsafe { IsWindow(hwnd) }.as_bool(),
+            "and the window itself is gone, not hidden: nothing of it is left standing"
+        );
+
+        let made_again =
+            unsafe { real_pin_window_at(box_) }.expect("the pin's own window, made again");
+        assert!(
+            unsafe { IsWindow(made_again) }.as_bool(),
+            "and the next take-up stands in a window made fresh, the way the first pin's was"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(made_again);
+        }
+        REAL_PIN_HWND.store(0, Ordering::SeqCst);
     }
 
     /// A pin that is taken down is a window taken off the screen, and the style a take-down writes is

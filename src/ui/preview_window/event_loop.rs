@@ -665,6 +665,21 @@ pub fn run_preview_window() {
                     repin_hover_raised = false;
                     repin_just_ended = true;
                     pin_request = Some(end_pin_state(Reason::Asked));
+                    // **Leaving Full Mode closes the window itself, and the pin that follows
+                    // starts fresh in a window made new at its take-up.** The window a
+                    // whole document stood in is kept between pins like every pin's, and
+                    // everything made with it for that pin — its chrome strips, its surface,
+                    // the still its taskbar button wears — is the full pin's own, repainted
+                    // into the next pin rather than left behind by it: the regressions of
+                    // the mode being left, carried into the mode being taken up. Destroying
+                    // it here, with the pin ended, is the one road that leaves nothing of
+                    // it standing; the hover that follows is a normal hover preview's, and
+                    // the pin promoted from it stands in a window made at that take-up, as
+                    // a pin taken up on a hover after a close by hand does (see
+                    // `pin_real_window::destroy_real_pin_window`).
+                    if !full {
+                        pin_real_window::destroy_real_pin_window();
+                    }
                 }
             }
             if let Some((owed_path, owed_at, owed_full)) = repin_owed.clone() {
