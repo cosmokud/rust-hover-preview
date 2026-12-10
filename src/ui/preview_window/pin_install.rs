@@ -2608,10 +2608,11 @@ pub(super) unsafe fn take_up_a_cold_pin(
     // transparent but for its arc, so a window shown on it is the backdrop showing through —
     // an empty frame for as long as the decode takes, which a large picture, a text parse or
     // an audio probe make long enough to read as a window with nothing in it. The load's
-    // install shows the window with the frame in hand instead, and a load outlasting the
-    // spinner delay shows it with the arc at that point (see the loop's arc road), so the
-    // press is answered either way. `Some(shown)` says which of the two this take-up did, so a
-    // caller with no load to install over it can still put the window up.
+    // install shows the window with the frame in hand instead (see `the_pin_owes_a_show` for
+    // the tick restore that must also leave it down until then), so the press is answered by
+    // the window arriving complete rather than by an empty one arriving first. `Some(shown)`
+    // says which of the two this take-up did, so a caller with no load to install over it can
+    // still put the window up.
     let shown = cold_pin_window_comes_up_at_take_up(engine_media_present);
     if shown {
         show_pinned_window(hwnd);

@@ -1884,6 +1884,18 @@ pub(super) fn the_pin_came_back(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     true
 }
 
+/// Whether the pin standing is still stood in by the loading frame its take-up gave it: the
+/// media in the slot is a wait's, marked by the instant its loading began and by nothing the
+/// file itself drew. A real frame — installed, swapped in, or inherited from a hover that had
+/// finished — carries no such mark (see `create_loading_media`).
+fn pin_awaits_its_first_frame() -> bool {
+    CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| media.as_ref().and_then(|media| media.loading_start))
+        .is_some()
+}
+
 /// Whether the tick is to put a pin's window back on the screen: the pin is up, its window is away, and
 /// the user is back in a window rather than looking at the desktop.
 ///
@@ -1913,6 +1925,14 @@ pub(super) fn the_pin_owes_a_show(hwnd: HWND, foreground: HWND) -> bool {
     // the handover and on no earlier tick, so the restore leaves it down (see
     // `pin_film_host::settle_pin_handover`).
     if pin_film_host::pin_handover_armed() {
+        return false;
+    }
+
+    // **A pin still stood in by its loading frame is down on purpose too**: a cold pin of a kind
+    // this app draws holds its window for its first frame, and this restore putting it up would
+    // stand the backdrop showing through the stand-in where the frame belongs. The install that
+    // lands the frame shows it (see `take_up_a_cold_pin`).
+    if pin_awaits_its_first_frame() {
         return false;
     }
 
@@ -2190,8 +2210,11 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
     // its own to stand in for the surface, so the pin stays down and the tick's own restore asks
     // again rather than standing an empty frame where the hover was (see `the_pin_owes_a_show`).
     // A window already on the screen is shown whatever the paint answered: its last frame is the
-    // one the hand sees, and hiding it would be the blink the whole road is for.
-    if !render_pinned_preview_at(hwnd, window.0, window.1) && created_now {
+    // one the hand sees, and hiding it would be the blink the whole road is for. A window that
+    // is down — a cold pin held for its first frame, whatever its paint answered — is the first
+    // case with the screen in place of the making: nothing of its own is on it to fall back on,
+    // and the surface it holds is the stand-in's, checker and all.
+    if !render_pinned_preview_at(hwnd, window.0, window.1) && (created_now || !on_the_screen) {
         return;
     }
 

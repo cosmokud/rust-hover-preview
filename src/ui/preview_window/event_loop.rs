@@ -1172,16 +1172,6 @@ pub fn run_preview_window() {
                     pin_arc_set(Some(load.arc.started));
                     load.arc.spun();
 
-                    // A cold pin of a kind this app draws is still down at this point: its window
-                    // was held for its frame (see `take_up_a_cold_pin`), and a load outlasting
-                    // the delay is a load the press is owed an answer for — so the window comes
-                    // up now, with the arc turning in it, rather than the press reading as
-                    // nothing at all for the length of the decode.
-                    if !pin_is_collapsed() && the_pin_window_is_down(hwnd) {
-                        show_pinned_window(hwnd);
-                        place_pinned_siblings();
-                    }
-
                     // The paint just happened, so the bar's own clock starts again here: a
                     // window with a transport bar would otherwise be painted twice within a
                     // turn, once for the arc and once for the playhead.

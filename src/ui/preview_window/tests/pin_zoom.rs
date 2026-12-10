@@ -2275,6 +2275,28 @@ fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
         "a pin whose window was hidden is one the tick puts back up"
     );
 
+    // Except while the pin is still stood in by its loading frame: a cold pin of a kind this app
+    // draws holds its window for its first frame on purpose, and the restore putting it up would
+    // stand the backdrop showing through the stand-in where the frame belongs. The frame landing
+    // (its loading mark gone) is what makes the window owed again.
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = Some(create_loading_media(320, 240));
+    }
+    assert!(
+        !the_pin_owes_a_show(pin_hwnd, foreground),
+        "a pin awaiting its first frame is down on purpose, and the restore leaves it down"
+    );
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        if let Some(media) = current.as_mut() {
+            media.loading_start = None;
+        }
+    }
+    assert!(
+        the_pin_owes_a_show(pin_hwnd, foreground),
+        "and with the frame landed the window is owed again"
+    );
+
     // And the show it makes on that answer, which is the whole of what the question is for: the pin comes
     // back on the screen and at the box it stands in.
     unsafe { show_pinned_window(pinned_window()) };
@@ -2284,6 +2306,9 @@ fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
         box_,
         "and it comes back where it stood rather than wherever the Shell left it minimized"
     );
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        *current = previous_media;
+    }
 
     // Safety: both windows are this test's own, and every global written here is put back.
     pin_real_window::stand_real_pin_window_for_a_test(previous_window);
