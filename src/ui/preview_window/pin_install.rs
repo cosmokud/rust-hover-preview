@@ -2936,3 +2936,49 @@ pub(super) fn take_a_cold_pins_answer(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wait a pin load spends on a whole document ends where the owing ends: a whole
+    /// conversion turned down (the `-full` mark) and a whole document already in hand both
+    /// let the load go on at once — to the document where it landed, to the hover's first
+    /// page where it was turned down — and neither asks the engine for anything. The file is
+    /// a LibreOffice kind's, whose whole artifact is the `-full` name here under test
+    /// (see `pdf_viewer::whole_pdf_is_owed`).
+    #[test]
+    fn the_whole_document_wait_ends_where_the_owing_ends() {
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let cancel = AtomicBool::new(false);
+        let whole =
+            crate::engines::document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
+
+        let refused = folder.join("pin-load-whole-refused.wpd");
+        std::fs::write(&refused, b"a document").expect("a written document");
+        crate::engines::document_cache::refuse(&refused, &whole);
+        assert!(
+            wait_for_the_whole_document(&refused, &cancel),
+            "a whole turned down ends the wait and the load goes on to the hover's page"
+        );
+        crate::engines::document_cache::forget(&refused, &whole);
+        let _ = std::fs::remove_file(&refused);
+
+        let landed = folder.join("pin-load-whole-landed.wpd");
+        std::fs::write(&landed, b"a document").expect("a written document");
+        crate::engines::document_cache::store(
+            &landed,
+            &whole,
+            crate::engines::document_cache::PageKind::Pdf,
+            b"%PDF-1.7 the whole document",
+        )
+        .expect("a kept whole document");
+        assert!(
+            wait_for_the_whole_document(&landed, &cancel),
+            "a whole in hand was never owed, and the load goes on to it"
+        );
+        crate::engines::document_cache::forget(&landed, &whole);
+        let _ = std::fs::remove_file(&landed);
+    }
+}
