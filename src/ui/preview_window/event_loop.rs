@@ -259,6 +259,12 @@ pub fn run_preview_window() {
         // behind it is walking through files. The key is what brings the window back up on it
         // (see `pin_key_restores_bubble`).
         let mut pin_bubble_pick: Option<PathBuf> = None;
+        // A cold press being promoted through its hover: the file it named and the instant it
+        // named it. The press raises the hover that file would have had (see the synthetic show
+        // in the tick's input pass) and this is owed a promotion the moment that hover settles —
+        // the pin then arrives by the road every pinned hover arrives by, with its frame already
+        // decoded, instead of by the cold road's own measure and load at the pin's size.
+        let mut cold_promote_owed: Option<(PathBuf, Instant)> = None;
         // A file a pinned window is loading, and the wait it is. The load is a thread's work,
         // so the pin keeps the file it is showing until the answer lands, and a wait that has
         // run for `spinner_delay_ms` puts an arc in the middle of the pin's media (see
@@ -405,6 +411,10 @@ pub fn run_preview_window() {
             // buttons, or the media behind it having come apart. It is held for the drain
             // below, which is where a hover's own messages are turned into a preview.
             let mut pin_request: Option<PreviewMessage> = None;
+            // The synthetic hover a cold press raised this tick (see `cold_promote_owed`), held
+            // for the drain below, which is where a hover's own messages are turned into a
+            // preview: put to that machinery it is indistinguishable from the hook having sent it.
+            let mut synthetic_show: Option<PreviewMessage> = None;
             // The file the key asked a bubble to be brought back up on, answered further down the
             // tick by the ordinary swap rather than here, so that a bubble is shown a file the
             // same way a window is (see `pin_bubble_pick`).
@@ -625,6 +635,34 @@ pub fn run_preview_window() {
                 crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled);
             }
 
+            // A cold press owing a promotion through its hover (see `cold_promote_owed`): the
+            // moment the hover it raised settles — its file on screen, no load in hand — the
+            // press is answered by the pin arriving off that preview, which is the road every
+            // pin taken up on a hover arrives by. A hover that never settles on the file (a kind
+            // switched off, a preset claiming it, a measure nothing answers) is fallen back to
+            // the cold road after a grace of three spinner delays, which refuses it the same
+            // way and sooner than a stuck wait reads as a lost press.
+            if let Some((owed_path, owed_at)) = cold_promote_owed.clone() {
+                if pinned() || !pin_invocation_allowed() {
+                    cold_promote_owed = None;
+                } else if let Some(request) =
+                    pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
+                {
+                    if show_path(&request) == Some(&owed_path) {
+                        pin_request = Some(request);
+                        cold_promote_owed = None;
+                    }
+                } else if owed_at.elapsed() > Duration::from_millis(750)
+                    && session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
+                    && pending_load.is_none()
+                    && !measure_waiting(&owed_path)
+                    && !page_is_on_the_way(&owed_path)
+                {
+                    cold_promote_owed = None;
+                    pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                }
+            }
+
             // The key is drained whether or not it is watched, so that a press made while the
             // feature was off is not acted on when it comes back on.
             let pin_presses = crate::app::seam::take_presses();
@@ -680,13 +718,28 @@ pub fn run_preview_window() {
                 {
                     pin_request = Some(request);
                 } else if let Some(path) = take_the_cold_pins_file() {
-                    // **A press with nothing on screen names the file under the hand**, and the hook is what
-                    // wrote that name down: the pointer is resolved by the side that watches the listing, and
-                    // what a pin is built from is this side's (see `PreviewMessage::PinCold`). The file is
-                    // taken at the press rather than from the message, so that the box is measured on the
-                    // tick the press is answered on and the name cannot go stale between the two.
-                    if !crate::app::seam::the_pin_is_up() || pinned() {
-                        pin_request = Some(PreviewMessage::PinCold { path });
+                    // **A press with nothing on screen names the file under the hand**, and the hook
+                    // is what wrote that name down: the pointer is resolved by the side that watches
+                    // the listing. It is answered the way a hover over that file would have been,
+                    // promoted the moment it settles (see `cold_promote_owed` above): the hover's
+                    // own measure, load and cache at the hover's size, then the pin arriving off
+                    // the frame it decoded — the road every pin taken up on a preview arrives by,
+                    // at that preview's speed. The cold road below it is the fallback for a file
+                    // no hover would settle on (see `PreviewMessage::PinCold`).
+                    if cold_promote_owed.is_none()
+                        && (!crate::app::seam::the_pin_is_up() || pinned())
+                    {
+                        if session.current_show().is_none() {
+                            let at = cursor_screen_point().unwrap_or_default();
+                            synthetic_show =
+                                Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
+                            cold_promote_owed = Some((path, Instant::now()));
+                        } else {
+                            // A hover is already up but unsettled (its load in hand, its screen
+                            // not settled): the press is answered the way it always was, over
+                            // that hover, rather than by raising a second one for the same file.
+                            pin_request = Some(PreviewMessage::PinCold { path });
+                        }
                     }
                 }
             }
@@ -4288,6 +4341,14 @@ pub fn run_preview_window() {
                     swap_at.elapsed().as_millis(),
                     pinned() as u8
                 );
+            }
+
+            // The synthetic hover a cold press raised this tick (see `cold_promote_owed`): put
+            // to the match below only where the drain brought no hover message of its own — in
+            // solo pin mode the hook sends none, and in a both-modes run the hook's own Show for
+            // the same file is the same hover and needs no twin.
+            if latest_preview_msg.is_none() {
+                latest_preview_msg = synthetic_show.take();
             }
 
             // The pin's request, if it made one, is the newest thing that happened and speaks
