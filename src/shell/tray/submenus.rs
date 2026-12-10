@@ -17,8 +17,8 @@ use super::ids::{
     AFK_TIMER_CHOICES_SECS, AUDIO_SCALE_CHOICES, AUDIO_SEEK_CHOICES, AVOID_CHOICES,
     BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES, DOCUMENT_SCALE_CHOICES,
     ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_AUDIO_SEEK_BASE,
-    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA,
-    ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
+    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE, ID_TRAY_INSTALL_BASE,
+    ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
     ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL,
@@ -1256,29 +1256,48 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
     for (index, engine) in VIDEO_ENGINE_CHOICES.iter().enumerate() {
-        // A row is greyed for an engine this machine has not got: `Best` and `Native` are always
-        // here, the FFmpeg-based choices need `ffplay`, and mpv needs `mpv.exe` (see
-        // `VideoEngine::installed`).
-        let unavailable = !engine.installed();
+        match engine {
+            // MPV and FFmpeg are popups, like the Office engines with a program of their
+            // own: each is one player among however many this machine has, plus one picked
+            // in a file dialog, and that choice is made under its name (see
+            // `append_video_path_menu`). Their parent rows are plain — a bullet cannot
+            // cross from a submenu to its parent — and never greyed, because the picker
+            // that could give them a program stays reachable where detection found none.
+            VideoEngine::Mpv | VideoEngine::Ffmpeg => {
+                append_video_path_menu(menu, snap, *engine);
+            }
+            _ => {
+                // A flat row is greyed for an engine this machine has not got: `Best` and
+                // `Native` are always here, and `Hybrid` needs `ffplay` (see
+                // `VideoEngine::installed_in`).
+                let unavailable = !engine.installed_in(snap);
 
-        append_labeled_item(
-            menu,
-            MF_STRING | if unavailable { MF_GRAYED } else { MF_ENABLED },
-            ID_TRAY_VIDEO_ENGINE_BASE + index as u16,
-            &video_engine_label(*engine),
-        );
+                append_labeled_item(
+                    menu,
+                    MF_STRING | if unavailable { MF_GRAYED } else { MF_ENABLED },
+                    ID_TRAY_VIDEO_ENGINE_BASE + index as u16,
+                    &video_engine_label(*engine),
+                );
+            }
+        }
     }
 
-    if let Some(index) = VIDEO_ENGINE_CHOICES.iter().position(|e| *e == selected) {
-        let _ = unsafe {
-            CheckMenuRadioItem(
-                menu,
-                ID_TRAY_VIDEO_ENGINE_BASE as u32,
-                (ID_TRAY_VIDEO_ENGINE_BASE + VIDEO_ENGINE_CHOICES.len() as u16 - 1) as u32,
-                (ID_TRAY_VIDEO_ENGINE_BASE + index as u16) as u32,
-                MF_BYCOMMAND.0,
-            )
-        };
+    // The bullet at this level, where the engine in force is a flat row: a popup engine's
+    // bullet sits on its active path row instead, and the flat rows carry none (see
+    // `append_office_engine_menu`, which puts the same mark the same way). Each flat row
+    // is marked on its own, there being no contiguous range of them to mark at once.
+    for (index, engine) in VIDEO_ENGINE_CHOICES.iter().enumerate() {
+        if matches!(engine, VideoEngine::Mpv | VideoEngine::Ffmpeg) {
+            continue;
+        }
+        let id = ID_TRAY_VIDEO_ENGINE_BASE + index as u16;
+        if selected == *engine {
+            let _ = unsafe {
+                CheckMenuRadioItem(menu, id as u32, id as u32, id as u32, MF_BYCOMMAND.0)
+            };
+        } else {
+            let _ = unsafe { CheckMenuItem(menu, id as u32, (MF_BYCOMMAND | MF_UNCHECKED).0) };
+        }
     }
 
     let _ = menu_guard.append_to(parent, MF_STRING, w!("Video Engine"));
@@ -1294,6 +1313,133 @@ pub(super) fn video_engine_label(engine: VideoEngine) -> String {
         VideoEngine::Hybrid => "Native (FFmpeg above 3.2MP)",
     };
     default_label(label, engine == DEFAULT_VIDEO_ENGINE)
+}
+
+/// One video engine with programs of its own: the engine itself, and under it where its
+/// program comes from — every installation detected on this machine, and the one the user
+/// points at.
+///
+/// MPV is one program, so its rows are `mpv.exe` paths. FFmpeg is three programs in one
+/// folder, so its rows are folders written as the `ffplay.exe` that stands for each one;
+/// its picker takes any of the three as the pointer and keeps the folder's `ffplay.exe`
+/// (see `codecs::ffmpeg_installation_of`).
+///
+/// The parent row is plain, for the reason the Office popup engines' are: the bullet for
+/// the engine in force sits on its active path row below, and only there. Picking either a
+/// detected row or the picker also makes this engine the one films are asked of, the way
+/// picking an Office path row makes that engine the one documents are asked of.
+fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) {
+    let installs = match engine {
+        VideoEngine::Mpv => codecs::mpv_installs(),
+        VideoEngine::Ffmpeg => codecs::ffmpeg_installs(),
+        _ => return,
+    };
+    let base = match engine {
+        VideoEngine::Mpv => ID_TRAY_MPV_BASE,
+        _ => ID_TRAY_FFMPEG_PATH_BASE,
+    };
+    let chosen_text = match engine {
+        VideoEngine::Mpv => snap.mpv_path.trim(),
+        _ => snap.ffmpeg_path.trim(),
+    };
+    let chosen = (!chosen_text.is_empty()).then(|| Path::new(chosen_text));
+    let in_use = match engine {
+        VideoEngine::Mpv => codecs::resolve_mpv(chosen, &installs),
+        _ => codecs::resolve_ffmpeg(chosen, &installs),
+    };
+
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+
+    let items = video_path_items(&installs, chosen_text, in_use.as_deref());
+
+    // With nothing detected the first row says so, greyed, and the picker follows it: the
+    // two rows are the `Not detected` row and the picker the Office engines have, with the
+    // picker never greyed — pointing at a program that is there is what gives an
+    // undetected engine a program to run.
+    let mut rows: Vec<(u16, &str, MENU_ITEM_FLAGS)> = Vec::new();
+    if installs.is_empty() {
+        rows.push((base, "Not detected", MF_STRING | MF_GRAYED));
+    }
+    for (index, (label, _)) in items.iter().enumerate() {
+        let offset = video_path_row_offset(installs.len(), index);
+        rows.push((base + offset as u16, label, MF_STRING));
+    }
+    for (id, label, flags) in &rows {
+        append_labeled_item(menu, *flags, *id, label);
+    }
+
+    // The only bullet in this engine's submenu, and only when it is the engine in force:
+    // on the row naming the program in use — its detected installation, or the picked one
+    // where detection does not know it.
+    if snap.video_engine == engine {
+        if let Some(index) = items.iter().position(|(_, marked)| *marked) {
+            let id = base + video_path_row_offset(installs.len(), index) as u16;
+            let last = base + video_path_row_offset(installs.len(), items.len() - 1) as u16;
+            let _ = unsafe {
+                CheckMenuRadioItem(menu, base as u32, last as u32, id as u32, MF_BYCOMMAND.0)
+            };
+        }
+    }
+
+    let label: Vec<u16> = video_engine_label(engine)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
+}
+
+/// The command offset of a path submenu's `index`-th item, where the submenu has
+/// `installs` detected rows: past a `Not detected` row where there is nothing detected,
+/// at the item's own position otherwise. The picker is the last item either way, and a
+/// click is resolved against this same offset (see `event_loop`).
+pub(super) fn video_path_row_offset(installs: usize, index: usize) -> usize {
+    index + usize::from(installs == 0)
+}
+
+/// What a video engine's path submenu lists: one item per detected installation, in the
+/// order they were found, and the picker last — `(…)` until a program outside detection is
+/// pointed at, and that path after, shortened from the front like the Office engines'.
+///
+/// The second value of each item is whether it is the one in use: a detected row where the
+/// resolution lands on an installation, the picker where it lands on a path detection does
+/// not know — which is how a picked install (a value detection also finds) still marks its
+/// detected row rather than the picker. With no installations the picker is the only item.
+pub(super) fn video_path_items(
+    installs: &[PathBuf],
+    chosen: &str,
+    in_use: Option<&Path>,
+) -> Vec<(String, bool)> {
+    let chosen = chosen.trim();
+    let chosen_path = (!chosen.is_empty()).then(|| Path::new(chosen));
+    let picked_outside = chosen_path
+        .is_some_and(|picked| !installs.iter().any(|install| install.as_path() == picked));
+
+    let mut items: Vec<(String, bool)> = installs
+        .iter()
+        .map(|install| {
+            (
+                path_row_label(install, OFFICE_LABEL_BUDGET),
+                Some(install.as_path()) == in_use,
+            )
+        })
+        .collect();
+
+    let custom_label = if picked_outside {
+        path_row_label(chosen_path.unwrap(), OFFICE_LABEL_BUDGET)
+    } else {
+        "(\u{2026})".to_string()
+    };
+    let custom_in_use = in_use.is_some()
+        && !installs
+            .iter()
+            .any(|install| Some(install.as_path()) == in_use);
+    items.push((custom_label, custom_in_use));
+
+    items
 }
 
 /// The `Engine → Office Engine` submenu: which engine an Office document's page is asked of,
@@ -1671,7 +1817,7 @@ pub(super) fn append_engine_idle_menu(
 /// present are made inert by having no id at all rather than by being disabled, and the
 /// mark they carry is a glyph rather than the checkmark column a menu item can draw —
 /// those are the same trade the other way round (see `codec_row_label`).
-pub(super) fn append_codecs_menu(menu: HMENU, snap: &AppConfig) {
+pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
     let Some(codecs_menu_guard) = MenuGuard::new() else {
         return;
     };
@@ -1688,23 +1834,10 @@ pub(super) fn append_codecs_menu(menu: HMENU, snap: &AppConfig) {
     let images_base = audio_base + audio.len() as u16;
     let engines_base = images_base + images.len() as u16;
 
-    let mpv_path = snap.mpv_path.as_str();
-    append_codec_group(
-        codecs_menu,
-        w!("Videos"),
-        video,
-        ID_TRAY_CODEC_BASE,
-        mpv_path,
-    );
-    append_codec_group(codecs_menu, w!("Audio"), audio, audio_base, mpv_path);
-    append_codec_group(codecs_menu, w!("Images"), images, images_base, mpv_path);
-    append_codec_group(
-        codecs_menu,
-        w!("Engines"),
-        codecs::engines(),
-        engines_base,
-        mpv_path,
-    );
+    append_codec_group(codecs_menu, w!("Videos"), video, ID_TRAY_CODEC_BASE);
+    append_codec_group(codecs_menu, w!("Audio"), audio, audio_base);
+    append_codec_group(codecs_menu, w!("Images"), images, images_base);
+    append_codec_group(codecs_menu, w!("Engines"), codecs::engines(), engines_base);
 
     // Offered only where there is a `winget` to install with: without one the submenu is absent
     // rather than empty, and every row above is the link it has always been.
@@ -1806,20 +1939,15 @@ pub(super) fn install_engine(index: u16) {
 
 /// One group of the `Components` submenu, with a row per engine or codec in it.
 ///
-/// `base` is where this group's commands begin in the numbering above. The row named `MPV` is
-/// the one that can open a submenu of its own (see `is_mpv_row` and `append_mpv_row`).
-fn append_codec_group(parent: HMENU, label: PCWSTR, rows: Vec<Row>, base: u16, mpv_path: &str) {
+/// `base` is where this group's commands begin in the numbering above.
+fn append_codec_group(parent: HMENU, label: PCWSTR, rows: Vec<Row>, base: u16) {
     let Some(group_guard) = MenuGuard::new() else {
         return;
     };
     let group = group_guard.handle();
 
     for (index, row) in rows.iter().enumerate() {
-        if is_mpv_row(row) {
-            append_mpv_row(group, row, index as u16, base, mpv_path);
-        } else {
-            append_codec_row(group, row, index as u16, base);
-        }
+        append_codec_row(group, row, index as u16, base);
     }
 
     let _ = group_guard.append_to(parent, MF_STRING, label);
@@ -1842,102 +1970,6 @@ fn append_codec_row(group: HMENU, row: &Row, index: u16, base: u16) {
     let id = if pickable { base + index } else { 0 };
 
     append_labeled_item(group, flags, id, &codec_row_label(row));
-}
-
-/// Whether a codec row is the one that opens the submenu of mpv installs: the row the tray names
-/// `MPV`, matched on the name rather than on the position it holds — the position is a fact of
-/// whatever the `Videos` list looks like today, the name is what the row is.
-pub(super) fn is_mpv_row(row: &Row) -> bool {
-    row.name == "MPV"
-}
-
-/// The `MPV` row of a codec group, found by its name rather than by where it is listed: where
-/// this machine has more than one install to pick between it opens a submenu of them, and with
-/// one, or none, it is the row it has always been (see `is_mpv_row`).
-///
-/// It is a *normal* popup rather than the inert greyed row an available codec gets, because a
-/// greyed popup cannot be opened — the row that offers a choice has to be pickable. The children
-/// carry the id range `ID_TRAY_MPV_BASE` hands out, and a click re-enumerates the installs in the
-/// same order rather than remembering the menu (see `set_mpv_path`).
-fn append_mpv_row(group: HMENU, row: &Row, index: u16, base: u16, chosen: &str) {
-    let installs = codecs::mpv_installs();
-
-    if installs.len() < 2 {
-        append_codec_row(group, row, index, base);
-        return;
-    }
-
-    let in_use = codecs::resolve_mpv(
-        (!chosen.trim().is_empty()).then_some(Path::new(chosen)),
-        &installs,
-    );
-
-    let Some(menu_guard) = MenuGuard::new() else {
-        return;
-    };
-    let menu = menu_guard.handle();
-
-    let items = mpv_menu_items(&installs, in_use.as_deref());
-
-    for (index, (label, _)) in items.iter().enumerate() {
-        append_labeled_item(menu, MF_STRING, ID_TRAY_MPV_BASE + index as u16, label);
-    }
-
-    // One install is in use and the others are not, so one item carries the radio mark — the
-    // same shape, and the same `CheckMenuRadioItem` call, as the `Engine → Video Engine` rows
-    // (see `append_video_engine_menu`). It clears the others, so a rebuild leaves no stale mark
-    // on an install that was in use before.
-    if let Some(index) = items.iter().position(|(_, marked)| *marked) {
-        let _ = unsafe {
-            CheckMenuRadioItem(
-                menu,
-                ID_TRAY_MPV_BASE as u32,
-                (ID_TRAY_MPV_BASE + items.len() as u16 - 1) as u32,
-                (ID_TRAY_MPV_BASE + index as u16) as u32,
-                MF_BYCOMMAND.0,
-            )
-        };
-    }
-
-    let label: Vec<u16> = codec_row_label(row)
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let _ = menu_guard.append_to(group, MF_STRING, PCWSTR(label.as_ptr()));
-}
-
-/// What the `MPV` row's submenu lists: one item per install, in the order they were found, with
-/// the one in use marked — and nothing at all where there is no choice to make, which is what
-/// leaves the row the row it is today.
-///
-/// It is pure so the two-install answer is testable without depending on what this machine has
-/// installed; the one in use is `resolve_mpv`'s answer rather than a second reading of the
-/// setting.
-pub(super) fn mpv_menu_items(installs: &[PathBuf], in_use: Option<&Path>) -> Vec<(String, bool)> {
-    if installs.len() < 2 {
-        return Vec::new();
-    }
-
-    installs
-        .iter()
-        .map(|install| (mpv_row_label(install), Some(install.as_path()) == in_use))
-        .collect()
-}
-
-/// The most characters an `MPV` row's label may take, the house ellipsis and the separator after
-/// it included. A path that does not fit is shortened from the front, whole components kept from
-/// the end so no folder is cut in half (`…\SVP 4\mpv64\mpv.exe`).
-///
-/// The tray has no measuring helper — the pin caption's `longest_prefix_that_fits` measures
-/// against a DC — so this is a count of characters: upgrade to measuring if a menu label ever
-/// needs one.
-pub(super) const MPV_LABEL_BUDGET: usize = 21;
-
-/// What one install reads as in the `MPV` row's submenu: the path as it stands under the budget,
-/// and the tail of it after the house ellipsis past it.
-pub(super) fn mpv_row_label(path: &Path) -> String {
-    path_row_label(path, MPV_LABEL_BUDGET)
 }
 
 /// The same for any row that names a program: the path as it stands under `budget` characters,

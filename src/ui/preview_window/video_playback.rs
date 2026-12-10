@@ -749,7 +749,9 @@ fn start_video_playback_where(
     }
 
     // Use ffplay for video playback - borderless, positioned at preview location
-    let mut cmd = engine_processes::hidden_command("ffplay");
+    let mut cmd = engine_processes::hidden_command(
+        codecs::ffplay_program().unwrap_or_else(|| PathBuf::from("ffplay")),
+    );
 
     // **Where this film's picture is drawn, before the command is built.** FFmpeg's player has no
     // switch that names a window and SDL has no embed one on Windows, so it makes a window of its

@@ -89,7 +89,7 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
 
         // FFmpeg's player, where it is installed: the one reader preferred over the engine
         // Windows has, and the reason a video is a chain rather than a reader (see `codecs`).
-        Reader::Ffmpeg => codecs::ffplay_available(),
+        Reader::Ffmpeg => codecs::ffplay_available_in(config),
 
         // The browser engine, which draws what neither of the two others can: a metafile is
         // not this reader's at all, but a document drawn by it is nothing if it is missing.

@@ -697,13 +697,16 @@ fn copy_out(args: &[String], workdir: &Path, extraction: &Extraction) -> bool {
         return false;
     }
 
-    let child = engine_processes::hidden_command("ffmpeg")
-        .args(args)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    let child = engine_processes::hidden_command(
+        crate::formats::codecs::ffmpeg_program()
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg")),
+    )
+    .args(args)
+    .current_dir(workdir)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn();
 
     let Ok(mut child) = child else {
         return false;

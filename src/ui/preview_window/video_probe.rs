@@ -110,7 +110,9 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
     // is waiting for. The wait that follows is bounded rather than the plain one, so
     // that a file this probe cannot finish with is answered rather than waited on
     // (see `wait_bounded`).
-    let child = engine_processes::hidden_command("ffprobe")
+    let child = engine_processes::hidden_command(
+        codecs::ffprobe_program().unwrap_or_else(|| PathBuf::from("ffprobe")),
+    )
         .args([
             "-v",
             "error",
@@ -454,29 +456,31 @@ pub(super) fn collect_video_crop_candidates(path: &PathBuf) -> HashMap<(u32, u32
     // Spawned rather than run through `Command::output` for the same reason the
     // ffprobe next to it is: a probe that is in the job is one a crash cannot leave
     // reading a file with nobody waiting for it.
-    let child = match engine_processes::hidden_command("ffmpeg")
-        .args([
-            "-v",
-            "info",
-            "-err_detect",
-            "ignore_err",
-            "-fflags",
-            "+genpts+discardcorrupt+igndts",
-            "-i",
-        ])
-        .arg(path)
-        .args([
-            "-frames:v",
-            VIDEO_CROPDETECT_FRAMES,
-            "-vf",
-            &filter,
-            "-f",
-            "null",
-            "-",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+    let child = match engine_processes::hidden_command(
+        codecs::ffmpeg_program().unwrap_or_else(|| PathBuf::from("ffmpeg")),
+    )
+    .args([
+        "-v",
+        "info",
+        "-err_detect",
+        "ignore_err",
+        "-fflags",
+        "+genpts+discardcorrupt+igndts",
+        "-i",
+    ])
+    .arg(path)
+    .args([
+        "-frames:v",
+        VIDEO_CROPDETECT_FRAMES,
+        "-vf",
+        &filter,
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
     {
         Ok(child) => child,
         Err(_) => return HashMap::new(),

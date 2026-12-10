@@ -21,7 +21,7 @@
 //! version query. A probe that started a program would cost more than the answer is worth,
 //! and the one for Office would leave an application running behind a menu.
 
-use crate::config::config::OfficeEngine;
+use crate::config::config::{AppConfig, OfficeEngine};
 use once_cell::sync::Lazy;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -530,10 +530,6 @@ pub fn refresh() {
         *cached = None;
     }
 
-    if let Ok(mut cached) = FFMPEG.lock() {
-        *cached = None;
-    }
-
     if let Ok(mut cached) = MPV.lock() {
         *cached = None;
     }
@@ -562,6 +558,51 @@ pub fn ffmpeg_disabled() -> bool {
     is_truthy("RHP_DISABLE_FFMPEG") || is_truthy("DISABLE_FFMPEG")
 }
 
+/// The path a setting names, where it names one: trimmed the way `config.ini` is read, and
+/// empty for nobody's pick.
+fn chosen_path(text: &str) -> Option<&Path> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| Path::new(text))
+}
+
+/// The `ffmpeg_path` in force now, for a caller with no configuration in hand: the one lock
+/// the plain answers below take, dropped before the machine is asked anything.
+fn ffmpeg_path_now() -> String {
+    crate::CONFIG
+        .lock()
+        .map(|config| config.ffmpeg_path.clone())
+        .unwrap_or_default()
+}
+
+/// The `mpv_path` in force now, the way [`ffmpeg_path_now`] asks it.
+fn mpv_path_now() -> String {
+    crate::CONFIG
+        .lock()
+        .map(|config| config.mpv_path.clone())
+        .unwrap_or_default()
+}
+
+/// The kept answer to a question asked under `key`, where the kept answer is one asked under
+/// that same key: a pick is a different question from the default it replaced.
+fn cached_answer(slot: &Mutex<Option<(String, bool)>>, key: &str) -> Option<bool> {
+    if let Ok(cached) = slot.lock() {
+        if let Some((asked, answer)) = &*cached {
+            if asked == key {
+                return Some(*answer);
+            }
+        }
+    }
+
+    None
+}
+
+/// Keep an answer, under the key it was asked with.
+fn remember_answer(slot: &Mutex<Option<(String, bool)>>, key: &str, answer: bool) {
+    if let Ok(mut cached) = slot.lock() {
+        *cached = Some((key.to_string(), answer));
+    }
+}
+
 /// Whether `ffplay.exe` is on this machine, and so whether a video preview is played by
 /// FFmpeg rather than by the engine Windows has.
 ///
@@ -569,21 +610,31 @@ pub fn ffmpeg_disabled() -> bool {
 /// the `PATH` is a list of directories rather than a question. [`refresh`] is what asks it
 /// again.
 pub fn ffplay_available() -> bool {
+    ffplay_available_for(&ffmpeg_path_now())
+}
+
+/// Whether `ffplay.exe` is on this machine under `config`: the picked folder where it holds
+/// the player, the detected installations otherwise.
+///
+/// It exists for a caller already holding the configuration — the routing question and the
+/// engine walk at a reload — because asking [`ffplay_available`] there would take the lock
+/// again (see `libreoffice_render::available_in`).
+pub fn ffplay_available_in(config: &AppConfig) -> bool {
+    ffplay_available_for(&config.ffmpeg_path)
+}
+
+fn ffplay_available_for(chosen: &str) -> bool {
     if ffmpeg_disabled() {
         return false;
     }
 
-    if let Ok(cached) = FFPLAY.lock() {
-        if let Some(answer) = *cached {
-            return answer;
-        }
+    if let Some(answer) = cached_answer(&FFPLAY, chosen) {
+        return answer;
     }
 
-    let answer = find_ffplay().is_some();
+    let answer = ffmpeg_named_program(chosen_path(chosen), FFPLAY_NAME).is_some();
 
-    if let Ok(mut cached) = FFPLAY.lock() {
-        *cached = Some(answer);
-    }
+    remember_answer(&FFPLAY, chosen, answer);
 
     answer
 }
@@ -596,21 +647,21 @@ pub fn ffplay_available() -> bool {
 /// card and refused the file a preview for the whole run, on a machine that could read the file
 /// perfectly well. Kept between hovers and cleared by [`refresh`] the way the player's is.
 pub fn ffprobe_available() -> bool {
+    ffprobe_available_for(&ffmpeg_path_now())
+}
+
+fn ffprobe_available_for(chosen: &str) -> bool {
     if ffmpeg_disabled() {
         return false;
     }
 
-    if let Ok(cached) = FFPROBE.lock() {
-        if let Some(answer) = *cached {
-            return answer;
-        }
+    if let Some(answer) = cached_answer(&FFPROBE, chosen) {
+        return answer;
     }
 
-    let answer = find_program(FFPROBE_NAME).is_some();
+    let answer = ffmpeg_named_program(chosen_path(chosen), FFPROBE_NAME).is_some();
 
-    if let Ok(mut cached) = FFPROBE.lock() {
-        *cached = Some(answer);
-    }
+    remember_answer(&FFPROBE, chosen, answer);
 
     answer
 }
@@ -622,17 +673,24 @@ pub fn ffprobe_available() -> bool {
 /// is asked for every video a pointer lands on, and the places it is asked about are a list of
 /// directories rather than a question. [`refresh`] is what asks it again.
 pub fn mpv_available() -> bool {
-    if let Ok(cached) = MPV.lock() {
-        if let Some(answer) = *cached {
-            return answer;
-        }
+    mpv_available_for(&mpv_path_now())
+}
+
+/// Whether mpv is on this machine under `config`: the picked `mpv.exe` while it is still a
+/// file — a portable copy detection does not know is installed in every sense that matters
+/// here — and the detected installations otherwise (see [`ffplay_available_in`]).
+pub fn mpv_available_in(config: &AppConfig) -> bool {
+    mpv_available_for(&config.mpv_path)
+}
+
+fn mpv_available_for(chosen: &str) -> bool {
+    if let Some(answer) = cached_answer(&MPV, chosen) {
+        return answer;
     }
 
-    let answer = !mpv_installs().is_empty();
+    let answer = resolve_mpv(chosen_path(chosen), &mpv_installs()).is_some();
 
-    if let Ok(mut cached) = MPV.lock() {
-        *cached = Some(answer);
-    }
+    remember_answer(&MPV, chosen, answer);
 
     answer
 }
@@ -651,52 +709,22 @@ pub fn mpv_available() -> bool {
 /// arrives while the app is running is picked up by the next opening of the menu rather than at
 /// the next restart (see [`refresh`]).
 pub fn normalize_available() -> bool {
-    if ffmpeg_disabled() {
-        return false;
-    }
-
-    if let Ok(cached) = NORMALIZE.lock() {
-        if let Some(answer) = *cached {
-            return answer;
-        }
-    }
-
-    let answer = find_ffplay().is_some() && find_program(FFMPEG_NAME).is_some();
-
-    if let Ok(mut cached) = NORMALIZE.lock() {
-        *cached = Some(answer);
-    }
-
-    answer
+    normalize_available_for(&ffmpeg_path_now())
 }
 
-/// Whether `ffmpeg.exe` itself is on the machine, which is the one program a film's route still asks
-/// for beyond a player: the loudness meter (see [`normalize_available`]), and mpv's own frames where a
-/// film's player has none to hand over.
-///
-/// It is asked apart from `ffplay_available` for the reason `ffprobe_available` is: a build can ship
-/// the meter and the player apart, and a question about a measurement is not a question about which
-/// engine plays a film. Kept between hovers and cleared by [`refresh`] the way the others are.
-///
-/// **Nothing that can answer without FFmpeg asks this.** What is left on it is the loudness meter, and
-/// a film's frame where no player can be asked for one — a `ffplay` preview's bubble, which the player
-/// itself cannot hand a picture over from (see `bubble_stream`).
-pub fn ffmpeg_available() -> bool {
+fn normalize_available_for(chosen: &str) -> bool {
     if ffmpeg_disabled() {
         return false;
     }
 
-    if let Ok(cached) = FFMPEG.lock() {
-        if let Some(answer) = *cached {
-            return answer;
-        }
+    if let Some(answer) = cached_answer(&NORMALIZE, chosen) {
+        return answer;
     }
 
-    let answer = find_program(FFMPEG_NAME).is_some();
+    let answer = ffmpeg_named_program(chosen_path(chosen), FFPLAY_NAME).is_some()
+        && ffmpeg_named_program(chosen_path(chosen), FFMPEG_NAME).is_some();
 
-    if let Ok(mut cached) = FFMPEG.lock() {
-        *cached = Some(answer);
-    }
+    remember_answer(&NORMALIZE, chosen, answer);
 
     answer
 }
@@ -771,16 +799,162 @@ fn initialize_apartment() {
     });
 }
 
-/// Where `ffplay.exe` is, asked the way `Command::new("ffplay")` asks it: the folder this
-/// app runs from first, then every folder on the `PATH`.
+/// The folder an FFmpeg program is taken from, where the setting points at one: the folder
+/// of any of the three programs in it, or the folder itself where the setting names a folder
+/// — both spellings a hand-edited `config.ini` can carry.
+fn ffmpeg_folder_of(chosen: &Path) -> Option<PathBuf> {
+    if chosen.is_dir() {
+        return Some(chosen.to_path_buf());
+    }
+
+    chosen.parent().map(Path::to_path_buf)
+}
+
+/// One of FFmpeg's three programs, by its name: the one in the folder `chosen` points at
+/// where that folder holds it, and the first detected one otherwise.
 ///
-/// Spawning the player to ask whether it exists would be a program started to answer a
-/// question about a program, and the `PATH` already holds the answer.
-fn find_ffplay() -> Option<PathBuf> {
-    if ffmpeg_disabled() {
+/// The folder is asked per program rather than once for the install: a build can ship
+/// `ffprobe` and no player (see [`ffprobe_available`]), so a folder holding the probe and
+/// not the player still answers probe questions while the player comes from detection — and
+/// a folder that has lost a program since it was picked degrades that way rather than
+/// refusing the install whole. A picked folder is accepted for use as it stands at launch;
+/// the tray's picker is the stricter gate, refusing a folder that does not hold all three.
+///
+/// `RHP_DISABLE_FFMPEG` disables the picked folder with the detected ones: it is a switch
+/// about FFmpeg, not about where FFmpeg was found.
+pub fn ffmpeg_named_program(chosen: Option<&Path>, name: &str) -> Option<PathBuf> {
+    if ffmpeg_disabled() && matches!(name, FFMPEG_NAME | FFPLAY_NAME | FFPROBE_NAME) {
         return None;
     }
-    find_program(FFPLAY_NAME)
+
+    if let Some(folder) = chosen.and_then(ffmpeg_folder_of) {
+        let program = folder.join(name);
+        if program.is_file() {
+            return Some(program);
+        }
+    }
+
+    ffmpeg_folders()
+        .into_iter()
+        .map(|folder| folder.join(name))
+        .find(|program| program.is_file())
+}
+
+/// The `ffplay.exe` a launch runs here and now: the picked folder's player where it has
+/// one, the first detected installation's otherwise (see [`ffmpeg_named_program`]).
+pub fn ffplay_program() -> Option<PathBuf> {
+    ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFPLAY_NAME)
+}
+
+/// The `ffprobe.exe` a launch runs here and now, the way [`ffplay_program`] asks it.
+pub fn ffprobe_program() -> Option<PathBuf> {
+    ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFPROBE_NAME)
+}
+
+/// The `ffmpeg.exe` a launch runs here and now, the way [`ffplay_program`] asks it.
+pub fn ffmpeg_program() -> Option<PathBuf> {
+    ffmpeg_named_program(chosen_path(&ffmpeg_path_now()), FFMPEG_NAME)
+}
+
+/// Every FFmpeg installation this machine has where this app knows to look, by the
+/// `ffplay.exe` in each one's folder, in the order they are looked for and with no folder
+/// twice.
+///
+/// The player is the pointer because it is the program a video preview is played by and the
+/// one the FFmpeg engine choice is asked of (see `VideoEngine::installed`): a folder holding
+/// the probe or the meter alone is a partial build, not an install a film can be handed to,
+/// and its programs are still found per name by [`ffmpeg_named_program`] where detection
+/// asks for them. The folders are the app's own, then the `PATH`'s, then the one folder a
+/// `winget` install writes and the `PATH` may not carry yet (see `ffmpeg_folders`).
+pub fn ffmpeg_installs() -> Vec<PathBuf> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut installs = Vec::new();
+
+    for folder in ffmpeg_folders() {
+        let program = folder.join(FFPLAY_NAME);
+        if !program.is_file() {
+            continue;
+        }
+        // The same folder reached twice — the app's folder on the `PATH`, a `winget` bin
+        // the installer also put on the `PATH` — is one install, however it was spelled:
+        // the canonical path is the key where the machine answers it, and the folded
+        // spelling where it does not.
+        let key = program
+            .canonicalize()
+            .unwrap_or(program.clone())
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            installs.push(program);
+        }
+    }
+
+    installs
+}
+
+/// The folders an FFmpeg program may be in, in the order they are looked in: beside the app
+/// first, then every folder on the `PATH`, then the `bin` folder of a `winget` FFmpeg
+/// install.
+///
+/// Beside the app and the `PATH` keep the order `find_program` already used, so a machine
+/// where FFmpeg was already found keeps running the same programs. The `winget` folder is
+/// last for the same reason `mpv_installs` puts its installers' folders last.
+fn ffmpeg_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = Vec::new();
+
+    if let Some(own_folder) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        folders.push(own_folder);
+    }
+
+    if let Some(path) = std::env::var_os("PATH") {
+        folders.extend(std::env::split_paths(&path));
+    }
+
+    if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+        folders.extend(winget_ffmpeg_bins(
+            &Path::new(&root).join(r"Microsoft\WinGet\Packages"),
+        ));
+    }
+
+    folders
+}
+
+/// The `bin` folders of the `Gyan.FFmpeg` packages `winget` has installed under
+/// `packages`: each package's own `bin` where it has one at its root, and the `bin` of each
+/// version folder under it — the layout the package ships, named for its version, which is
+/// the part that changes between builds.
+///
+/// One level of reading each way and nothing walked: a package folder either is the
+/// install's root or holds it, and listing the packages folder is the whole of the search.
+fn winget_ffmpeg_bins(packages: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(packages) else {
+        return Vec::new();
+    };
+
+    let mut bins = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.starts_with("gyan.ffmpeg") {
+            continue;
+        }
+
+        let package = entry.path();
+        bins.push(package.join("bin"));
+
+        if let Ok(versions) = std::fs::read_dir(&package) {
+            for version in versions.flatten() {
+                if version.path().is_dir() {
+                    bins.push(version.path().join("bin"));
+                }
+            }
+        }
+    }
+
+    bins
 }
 
 /// Every `mpv.exe` this machine has where this app knows to look, in the order it is looked for.
@@ -868,6 +1042,53 @@ pub fn resolve_mpv(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<PathBu
         Some(chosen) if chosen.is_file() => Some(chosen.to_path_buf()),
         _ => installs.first().cloned(),
     }
+}
+
+/// Which `ffplay.exe` a launch runs: the chosen one while it is usable, and the first
+/// install otherwise, the way [`resolve_mpv`] asks it of mpv.
+///
+/// The tray's `FFmpeg` row asks it which install to mark, and it is the player half of what
+/// [`ffmpeg_named_program`] runs: the other two programs are taken from the chosen folder
+/// by name there, so a choice naming any of the three in one folder still runs that
+/// folder's player here.
+pub fn resolve_ffmpeg(chosen: Option<&Path>, installs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(chosen) = chosen {
+        if chosen.is_file() {
+            return Some(chosen.to_path_buf());
+        }
+        if let Some(folder) = ffmpeg_folder_of(chosen) {
+            let player = folder.join(FFPLAY_NAME);
+            if player.is_file() {
+                return Some(player);
+            }
+        }
+    }
+
+    installs.first().cloned()
+}
+
+/// The installation a picked FFmpeg program belongs to, as the `ffplay.exe` that stands for
+/// it: the picked file where it is one of the three programs and its folder holds all
+/// three, and nothing where it is not.
+///
+/// Any of the three may be the pointer — the folder is what is chosen, and which of its
+/// programs the dialog happened to name is the user's accident: a folder picked by its
+/// `ffmpeg.exe` is the same install picked by its `ffplay.exe`. All three have to be there
+/// for the pick to be taken: a folder holding one program of three is a partial build or a
+/// stray copy, and pointing the whole install at it would leave the other two to detection
+/// from a different folder — two installs read as one, which is the answer no row can show.
+pub fn ffmpeg_installation_of(picked: &Path) -> Option<PathBuf> {
+    let name = picked.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if !matches!(name.as_str(), FFMPEG_NAME | FFPLAY_NAME | FFPROBE_NAME) {
+        return None;
+    }
+
+    let folder = picked.parent()?;
+    let whole = [FFMPEG_NAME, FFPLAY_NAME, FFPROBE_NAME]
+        .iter()
+        .all(|program| folder.join(program).is_file());
+
+    whole.then(|| folder.join(FFPLAY_NAME))
 }
 
 /// Where a program is, by the name it is installed under — FFmpeg's and f3d's alike: the same two
@@ -1254,22 +1475,21 @@ fn winrt_class_registered(class: &str) -> bool {
 /// The media stack, started once for the process or never.
 static MEDIA_FOUNDATION: OnceLock<bool> = OnceLock::new();
 
-/// Whether FFmpeg is installed, kept between hovers and cleared by [`refresh`].
-static FFPLAY: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
+/// Whether FFmpeg is installed, kept between hovers and cleared by [`refresh`]: the answer and
+/// the `ffmpeg_path` it was asked under, so a picked folder re-asks rather than answering
+/// for the folder it replaced.
+static FFPLAY: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
 /// Whether FFmpeg's probe is installed, kept and cleared the way the player's own answer is.
-static FFPROBE: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
-
-/// Whether `ffmpeg.exe` itself is installed, kept and cleared the way the player's own answer is.
-static FFMPEG: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
+static FFPROBE: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
 /// Whether mpv is installed, kept between hovers and cleared by [`refresh`].
-static MPV: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
+static MPV: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
 /// Whether both of FFmpeg's programs a sound's loudness needs are here — the meter that measures it
 /// and the player that applies it — kept the way the player's own answer is and cleared by the
 /// same [`refresh`].
-static NORMALIZE: Lazy<Mutex<Option<bool>>> = Lazy::new(|| Mutex::new(None));
+static NORMALIZE: Lazy<Mutex<Option<(String, bool)>>> = Lazy::new(|| Mutex::new(None));
 
 /// One answer the machine's own media stack has been asked for, named by what was
 /// asked of it: the decoder registered for one video or audio format, or the picture
@@ -1536,6 +1756,130 @@ mod tests {
             resolve_mpv(Some(Path::new("a-path-that-is-not-there")), &[]),
             None,
             "a chosen path that has gone with nothing installed is nothing to run"
+        );
+    }
+
+    /// A folder holding all three of FFmpeg's programs is an installation whichever of the
+    /// three was picked in it, and what stands for it is its `ffplay.exe`; a folder short a
+    /// program, or a pick that is none of the three, is not one.
+    #[test]
+    fn a_picked_ffmpeg_program_stands_for_its_whole_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-hover-preview-ffmpeg-pick-{}",
+            std::process::id()
+        ));
+        let whole = root.join("whole");
+        let partial = root.join("partial");
+        std::fs::create_dir_all(&whole).expect("a whole folder");
+        std::fs::create_dir_all(&partial).expect("a partial folder");
+        for program in [FFMPEG_NAME, FFPLAY_NAME, FFPROBE_NAME] {
+            std::fs::write(whole.join(program), b"").expect("a program");
+        }
+        std::fs::write(partial.join(FFPROBE_NAME), b"").expect("a program");
+
+        for pointer in [FFMPEG_NAME, FFPLAY_NAME, FFPROBE_NAME] {
+            assert_eq!(
+                ffmpeg_installation_of(&whole.join(pointer)),
+                Some(whole.join(FFPLAY_NAME)),
+                "{pointer} picked in a whole folder stands for the folder's player"
+            );
+        }
+        assert_eq!(
+            ffmpeg_installation_of(&partial.join(FFPROBE_NAME)),
+            None,
+            "a folder holding the probe alone is not an installation to point at"
+        );
+        assert_eq!(
+            ffmpeg_installation_of(&whole.join("something-else.exe")),
+            None,
+            "and a pick that is none of the three programs is not one either"
+        );
+
+        // The folder a launch takes its programs from, per program: the picked folder's own
+        // where it holds the program, detection where it does not — which is how the probe in
+        // a partial folder still answers while the player comes from what is installed.
+        assert_eq!(
+            ffmpeg_named_program(Some(&whole.join(FFMPEG_NAME)), FFPROBE_NAME),
+            Some(whole.join(FFPROBE_NAME)),
+            "the meter picked, the probe beside it is the one run"
+        );
+        assert_ne!(
+            ffmpeg_named_program(Some(&partial.join(FFPROBE_NAME)), FFPLAY_NAME),
+            Some(partial.join(FFPLAY_NAME)),
+            "a folder with no player in it lends none: detection answers instead"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The `winget` FFmpeg packages under a packages folder: each version folder's `bin` is
+    /// a candidate, another package's folder is not, and a packages folder that is not there
+    /// is nothing.
+    #[test]
+    fn the_winget_ffmpeg_bins_are_the_version_folders_bin() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-hover-preview-winget-packages-{}",
+            std::process::id()
+        ));
+        let bin = root
+            .join("Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe")
+            .join("ffmpeg-7.1-full_build")
+            .join("bin");
+        std::fs::create_dir_all(&bin).expect("a package bin folder");
+        std::fs::create_dir_all(root.join("SomeOther.Package_1.0").join("bin"))
+            .expect("another package");
+
+        let bins = winget_ffmpeg_bins(&root);
+
+        assert!(
+            bins.contains(&bin),
+            "the FFmpeg package's version bin is among the candidates: {bins:?}"
+        );
+        assert!(
+            bins.iter()
+                .all(
+                    |candidate| candidate
+                        .strip_prefix(&root)
+                        .ok()
+                        .is_some_and(|relative| relative.components().next().is_some_and(
+                            |first| first
+                                .as_os_str()
+                                .to_string_lossy()
+                                .starts_with("Gyan.FFmpeg")
+                        ))
+                ),
+            "and nothing from another package is: {bins:?}"
+        );
+        assert!(
+            winget_ffmpeg_bins(&root.join("not-there")).is_empty(),
+            "a packages folder that is not there has no candidates"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Which `ffplay.exe` a launch runs: the chosen folder's player where the choice names
+    /// one of the three there, the first install where the choice has gone, and nothing
+    /// where neither is there — the way `resolve_mpv` answers for mpv.
+    #[test]
+    fn a_chosen_ffmpeg_folder_is_the_player_used() {
+        let chosen = std::env::current_exe().expect("this test's own executable");
+        let installs = vec![PathBuf::from("first"), PathBuf::from("second")];
+
+        assert_eq!(
+            resolve_ffmpeg(Some(&chosen), &installs),
+            Some(chosen.clone()),
+            "a chosen player that is still a file wins over the installs"
+        );
+        assert_eq!(
+            resolve_ffmpeg(None, &installs),
+            Some(PathBuf::from("first")),
+            "no choice uses the first install"
+        );
+        assert_eq!(
+            resolve_ffmpeg(Some(Path::new("a-path-that-is-not-there")), &[]),
+            None,
+            "and a gone choice with no installs is nothing to run"
         );
     }
 

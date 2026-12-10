@@ -9,7 +9,7 @@ use super::defaults::{
     DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_MARK_OFFSET_Y, DEFAULT_AUDIO_VOLUME,
     DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED, DEFAULT_CHECK_FOR_UPDATES,
     DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECODE_BUDGET_GB, DEFAULT_DOCUMENT_CACHE_MB,
-    DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH,
+    DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH,
     DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP,
     DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB,
     DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA, DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC,
@@ -659,7 +659,7 @@ pub struct AppConfig {
     /// draws a small film here and hands a large one over where FFmpeg is installed — and the other
     /// three name an engine, or a rule between two, plainly. See `video_hw::resolve_video_engine`.
     pub video_engine: VideoEngine,
-    /// The `mpv.exe` a launch runs, which is what the tray's `Components → Videos → MPV` submenu picks
+    /// The `mpv.exe` a launch runs, which is what the tray's `Engine → Video Engine → MPV` submenu picks
     /// between when this machine has more than one.
     ///
     /// It is the only setting that holds a path — every other one is a value of this app's own —
@@ -667,6 +667,16 @@ pub struct AppConfig {
     /// machine with one mpv reads it as. A path that has gone is not fatal either: the first
     /// install is used instead and the submenu re-marks it (see `codecs::resolve_mpv`).
     pub mpv_path: String,
+    /// The `ffplay.exe` beside which an FFmpeg launch's three programs are taken, which is what
+    /// the tray's `Engine → Video Engine → FFmpeg` submenu picks: any of `ffmpeg.exe`,
+    /// `ffplay.exe` or `ffprobe.exe` may be the picked file, and what is kept is the
+    /// `ffplay.exe` in its folder, so the three programs are one install's (see
+    /// `codecs::ffmpeg_installation_of`).
+    ///
+    /// Empty means the first installation `codecs::ffmpeg_installs` finds. A folder that has
+    /// lost one of its three programs is not fatal either: that program falls back to the
+    /// detected installation, and the submenu re-marks the path in use.
+    pub ffmpeg_path: String,
     /// The `f3d.exe` a model is drawn by, which is empty until one is picked: the first
     /// installation `f3d_render::program` finds is then the one run — beside the app, on the
     /// `PATH`, or in the folder the Windows installer writes. A path that has gone is not fatal
@@ -1013,6 +1023,7 @@ impl Default for AppConfig {
             office_fallback: DEFAULT_OFFICE_FALLBACK,
             video_engine: DEFAULT_VIDEO_ENGINE,
             mpv_path: DEFAULT_MPV_PATH.to_string(),
+            ffmpeg_path: DEFAULT_FFMPEG_PATH.to_string(),
             f3d_path: DEFAULT_F3D_PATH.to_string(),
             libreoffice_path: DEFAULT_LIBREOFFICE_PATH.to_string(),
             onlyoffice_path: DEFAULT_ONLYOFFICE_PATH.to_string(),

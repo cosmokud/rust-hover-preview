@@ -12,11 +12,12 @@
 //! icon, and pumps messages until the window is destroyed.
 
 use super::commands::{
-    browse_office_engine_path, open_config_file, reset_lists_from_tray, reset_settings_from_tray,
-    restore_pin_mode, set_afk_timer, set_animated_scale, set_animated_webp_budget_mb,
-    set_audio_scale, set_audio_seek, set_audio_volume, set_avoid_mode, set_dds_background,
-    set_decode_budget_gb, set_design_background, set_design_scale, set_document_cache_mb,
-    set_document_scale, set_ebook_scale, set_f3d_idle, set_follow_cursor, set_font_background,
+    browse_ffmpeg_path, browse_mpv_path, browse_office_engine_path, open_config_file,
+    reset_lists_from_tray, reset_settings_from_tray, restore_pin_mode, set_afk_timer,
+    set_animated_scale, set_animated_webp_budget_mb, set_audio_scale, set_audio_seek,
+    set_audio_volume, set_avoid_mode, set_dds_background, set_decode_budget_gb,
+    set_design_background, set_design_scale, set_document_cache_mb, set_document_scale,
+    set_ebook_scale, set_f3d_idle, set_ffmpeg_path, set_follow_cursor, set_font_background,
     set_font_scale, set_general_disk_cache_mb, set_hover_delay, set_html_background,
     set_image_background, set_image_cache_mb, set_image_disk_cache_mb, set_markdown_mode,
     set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine, set_office_engine_idle,
@@ -44,16 +45,17 @@ use super::ids::{
     AFK_TIMER_CHOICES_SECS, ANIMATED_WEBP_BUDGET_CHOICES_MB, AUDIO_SCALE_CHOICES,
     AUDIO_SEEK_CHOICES, AVOID_CHOICES, BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, CODEC_COMMANDS,
     DDS_BACKGROUND_CHOICES, DECODE_BUDGET_CHOICES_GB, DISK_CACHE_SIZE_CHOICES_MB,
-    DOCUMENT_SCALE_CHOICES, DUE_TICK_MS, ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES,
-    ID_TRAY_AFK_TIMER_BASE, ID_TRAY_ANIMATED_SCALE_BASE, ID_TRAY_ANIMATED_WEBP_BUDGET_BASE,
-    ID_TRAY_AUDIO_LOOP, ID_TRAY_AUDIO_SCALE_BASE, ID_TRAY_AUDIO_SEEK_BASE, ID_TRAY_AUDIO_SHUFFLE,
-    ID_TRAY_AUDIO_VOLUME_BASE, ID_TRAY_AVOID_BASE, ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED,
-    ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_CHECK_UPDATES, ID_TRAY_CODEC_BASE,
-    ID_TRAY_CUSTOM_PREVIEW_EDIT, ID_TRAY_CUSTOM_PREVIEW_ENABLE, ID_TRAY_DDS_BACKGROUND_BASE,
-    ID_TRAY_DECODE_BUDGET_BASE, ID_TRAY_DELAY_BASE, ID_TRAY_DESIGN_BACKGROUND_BASE,
-    ID_TRAY_DESIGN_SCALE_BASE, ID_TRAY_DOCUMENT_CACHE_BASE, ID_TRAY_DOCUMENT_SCALE_BASE,
-    ID_TRAY_EBOOK_SCALE_BASE, ID_TRAY_ELEVATE_HAND_OFFS, ID_TRAY_ENABLE, ID_TRAY_ENGINE_IDLE_BASE,
-    ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_EVERYTHING_PREVIEWS, ID_TRAY_EXIT, ID_TRAY_F3D_IDLE_BASE,
+    DOCUMENT_SCALE_CHOICES, DUE_TICK_MS, ENGINE_IDLE_CHOICES, FFMPEG_COMMANDS,
+    HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE, ID_TRAY_ANIMATED_SCALE_BASE,
+    ID_TRAY_ANIMATED_WEBP_BUDGET_BASE, ID_TRAY_AUDIO_LOOP, ID_TRAY_AUDIO_SCALE_BASE,
+    ID_TRAY_AUDIO_SEEK_BASE, ID_TRAY_AUDIO_SHUFFLE, ID_TRAY_AUDIO_VOLUME_BASE, ID_TRAY_AVOID_BASE,
+    ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED, ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_CHECK_UPDATES,
+    ID_TRAY_CODEC_BASE, ID_TRAY_CUSTOM_PREVIEW_EDIT, ID_TRAY_CUSTOM_PREVIEW_ENABLE,
+    ID_TRAY_DDS_BACKGROUND_BASE, ID_TRAY_DECODE_BUDGET_BASE, ID_TRAY_DELAY_BASE,
+    ID_TRAY_DESIGN_BACKGROUND_BASE, ID_TRAY_DESIGN_SCALE_BASE, ID_TRAY_DOCUMENT_CACHE_BASE,
+    ID_TRAY_DOCUMENT_SCALE_BASE, ID_TRAY_EBOOK_SCALE_BASE, ID_TRAY_ELEVATE_HAND_OFFS,
+    ID_TRAY_ENABLE, ID_TRAY_ENGINE_IDLE_BASE, ID_TRAY_ENGINE_OFFICE_MS,
+    ID_TRAY_EVERYTHING_PREVIEWS, ID_TRAY_EXIT, ID_TRAY_F3D_IDLE_BASE, ID_TRAY_FFMPEG_PATH_BASE,
     ID_TRAY_FONT_100, ID_TRAY_FONT_110, ID_TRAY_FONT_125, ID_TRAY_FONT_150, ID_TRAY_FONT_175,
     ID_TRAY_FONT_200, ID_TRAY_FONT_250, ID_TRAY_FONT_300, ID_TRAY_FONT_400, ID_TRAY_FONT_70,
     ID_TRAY_FONT_80, ID_TRAY_FONT_90, ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE,
@@ -96,7 +98,7 @@ use super::ids::{
     WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE, WM_TRAY_UPDATE_INSTALLED, ZOOM_BACKGROUND_CHOICES,
 };
 use super::menus::show_context_menu;
-use super::submenus::{install_engine, open_codec_page};
+use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
 
 use crate::app::{dialogs, updates, winget};
 use crate::config::config::{
@@ -595,12 +597,33 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         install_engine(cmd - ID_TRAY_INSTALL_BASE)
                     }
-                    // An mpv in the `Components → Videos → MPV` submenu, by the position its install
-                    // was listed at: the installs are re-enumerated in the same order the menu
-                    // listed them, so the id means the same thing on both sides (see
-                    // `set_mpv_path`).
+                    // A row of the `Engine → Video Engine → MPV` submenu, by the position it was
+                    // listed at: a detected install, or the picker after them. The installs are
+                    // re-enumerated in the same order the menu listed them, so the id means the
+                    // same thing on both sides (see `set_mpv_path`, `browse_mpv_path`).
                     cmd if (ID_TRAY_MPV_BASE..ID_TRAY_MPV_BASE + MPV_COMMANDS).contains(&cmd) => {
-                        set_mpv_path(cmd - ID_TRAY_MPV_BASE)
+                        let installs = crate::formats::codecs::mpv_installs().len();
+                        let offset = (cmd - ID_TRAY_MPV_BASE) as usize;
+                        if offset == video_path_row_offset(installs, installs) {
+                            browse_mpv_path();
+                        } else {
+                            set_mpv_path((offset - usize::from(installs == 0)) as u16);
+                        }
+                    }
+                    // A row of the `Engine → Video Engine → FFmpeg` submenu, the same way: a
+                    // detected installation, or the picker after them (see `set_ffmpeg_path`,
+                    // `browse_ffmpeg_path`).
+                    cmd if (ID_TRAY_FFMPEG_PATH_BASE
+                        ..ID_TRAY_FFMPEG_PATH_BASE + FFMPEG_COMMANDS)
+                        .contains(&cmd) =>
+                    {
+                        let installs = crate::formats::codecs::ffmpeg_installs().len();
+                        let offset = (cmd - ID_TRAY_FFMPEG_PATH_BASE) as usize;
+                        if offset == video_path_row_offset(installs, installs) {
+                            browse_ffmpeg_path();
+                        } else {
+                            set_ffmpeg_path((offset - usize::from(installs == 0)) as u16);
+                        }
                     }
                     // How large a picture is drawn, by the position its item was listed at.
                     cmd if (ID_TRAY_SCALE_BASE

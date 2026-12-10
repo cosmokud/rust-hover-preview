@@ -359,12 +359,12 @@ fn stream_command(path: &Path, at: f64, side: u32) -> (PathBuf, Vec<String>) {
 
     // **A machine with no `ffmpeg.exe` is a stream that cannot be begun at all**, which is the refusal
     // the bubble already has an answer for: it keeps its still. Asking is what keeps a process from
-    // being spawned for a name that is not there (see `codecs::ffmpeg_available`).
-    if !crate::formats::codecs::ffmpeg_available() {
-        return (PathBuf::new(), Vec::new());
+    // being spawned for a name that is not there (see `codecs::ffmpeg_program`).
+    if let Some(program) = crate::formats::codecs::ffmpeg_program() {
+        return (program, stream_args(path, at, side));
     }
 
-    (PathBuf::from("ffmpeg"), stream_args(path, at, side))
+    (PathBuf::new(), Vec::new())
 }
 
 /// The command mpv is given to write a film's frames: the film from the second the player is at, cut

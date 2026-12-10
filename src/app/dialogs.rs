@@ -259,6 +259,17 @@ pub(crate) fn report_install_failure(name: &str, code: i32) {
     report(&text);
 }
 
+/// What picking an incomplete FFmpeg folder says: the three programs are taken from one
+/// folder, so a folder holding fewer than the three is not an installation to point at —
+/// and any one of the three is the pointer that finds it.
+pub(crate) fn report_ffmpeg_folder_incomplete() {
+    report(
+        "That is not a whole FFmpeg installation.\n\n\
+         ffmpeg.exe, ffplay.exe and ffprobe.exe are taken from one folder, so all three have to be in the folder that was picked — any one of the three may be the pick.\n\n\
+         Nothing was changed.",
+    );
+}
+
 /// What the `Run at Startup` row says when the machine would not take the entry.
 ///
 /// It is said out loud rather than left to a checkmark that flips back: a `Run` key a policy holds,

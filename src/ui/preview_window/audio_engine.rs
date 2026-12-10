@@ -457,7 +457,8 @@ pub(super) fn ffprobe_audio_track(path: &Path) -> Option<audio_track::Track> {
     // Spawned rather than run through `Command::output` so that the probe is in the job before
     // it is waited on, and waited for under a cap rather than for as long as it takes — the
     // same arrangement the video path's own probes have (see `wait_bounded`).
-    let child = engine_processes::hidden_command("ffprobe")
+    let program = codecs::ffprobe_program()?;
+    let child = engine_processes::hidden_command(program)
         .args([
             "-v",
             "error",
@@ -767,7 +768,8 @@ pub(super) fn measure_audio_loudness(path: &Path) -> Option<f64> {
     // Spawned and waited for under a cap, the arrangement every probe here has: a meter left
     // behind by a crash is one the job ends, and one that has not answered by the deadline is
     // killed rather than waited for (see `wait_bounded`).
-    let child = engine_processes::hidden_command("ffmpeg")
+    let program = codecs::ffmpeg_program()?;
+    let child = engine_processes::hidden_command(program)
         .args(["-v", "info", "-nostdin", "-hide_banner"])
         .arg("-i")
         .arg(path)
@@ -1056,7 +1058,9 @@ pub(super) fn start_audio_player(
     gain: Option<f64>,
     loop_: bool,
 ) -> Option<PlayerProcess> {
-    let mut command = engine_processes::hidden_command("ffplay");
+    let mut command = engine_processes::hidden_command(
+        codecs::ffplay_program().unwrap_or_else(|| std::path::PathBuf::from("ffplay")),
+    );
     command.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);
 
     // The file's own measured gain, where one was, and nothing else: the app's level reaches the

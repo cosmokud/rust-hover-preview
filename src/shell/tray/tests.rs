@@ -1888,11 +1888,11 @@ fn the_subtitles_row_is_named_for_the_engine_that_plays() {
     );
 }
 
-/// The `MPV` row's submenu lists one item per install, in the order the machine found them, with
-/// the one in use marked — and lists nothing at all where this machine has one mpv or none, which
-/// is what leaves the row the row it is today.
+/// A video engine's path submenu lists every detected installation, in the order found, with
+/// the one in use marked, and the picker after them: `(…)` while nothing outside detection is
+/// pointed at, and the picked path — marked, where it is the one in use — where one is.
 #[test]
-fn the_mpv_submenu_lists_the_installs_with_the_one_in_use_marked() {
+fn the_video_path_submenu_lists_the_installs_and_the_picker() {
     let first = PathBuf::from("program-files")
         .join("MPV Player")
         .join("mpv.exe");
@@ -1901,87 +1901,163 @@ fn the_mpv_submenu_lists_the_installs_with_the_one_in_use_marked() {
         .join("SVP 4")
         .join("mpv64")
         .join("mpv.exe");
-
     let installs = vec![first.clone(), second.clone()];
 
     assert_eq!(
-        mpv_menu_items(&installs, Some(first.as_path())),
+        video_path_items(&installs, "", Some(first.as_path())),
         vec![
-            (mpv_row_label(&first), true),
-            (mpv_row_label(&second), false),
+            (
+                submenus::path_row_label(&first, submenus::OFFICE_LABEL_BUDGET),
+                true
+            ),
+            (
+                submenus::path_row_label(&second, submenus::OFFICE_LABEL_BUDGET),
+                false
+            ),
+            ("(\u{2026})".to_string(), false),
         ],
-        "one item per install, in the order found, with the one in use marked"
+        "one item per install, in the order found, and the picker last"
     );
 
-    // One install is no choice: the row is the row it is today.
-    assert!(mpv_menu_items(&installs[..1], Some(first.as_path())).is_empty());
-    assert!(mpv_menu_items(&[], None).is_empty());
-}
-
-/// Which row opens the `MPV` submenu: the row named `MPV`, wherever the `Videos` list puts it,
-/// not whichever row that list happens to open with — the position is a fact of the list today
-/// and the name is what the row is. Asserted over every group, so no other group's row opens it
-/// just by being the one it lists first.
-#[test]
-fn the_mpv_submenu_opens_from_the_row_named_mpv() {
-    let groups = [
-        crate::formats::codecs::video(),
-        crate::formats::codecs::audio(),
-        crate::formats::codecs::images(),
-        crate::formats::codecs::engines(),
-    ];
-
-    let opening: Vec<&str> = groups
-        .iter()
-        .flatten()
-        .filter(|row| is_mpv_row(row))
-        .map(|row| row.name)
-        .collect();
-
+    // A picked path detection does not know is the picker's item, and the marked one where the
+    // resolution lands on it: a portable copy is in use without being an install.
+    let picked = PathBuf::from(r"C:\Tools\mpv\mpv.exe");
+    let items = video_path_items(
+        &installs,
+        picked.to_str().expect("a picked path"),
+        Some(picked.as_path()),
+    );
     assert_eq!(
-        opening,
-        ["MPV"],
-        "only the row named `MPV` opens the submenu"
+        items.last(),
+        Some(&(
+            submenus::path_row_label(&picked, submenus::OFFICE_LABEL_BUDGET),
+            true
+        )),
+        "the picker carries the picked path, marked"
     );
     assert!(
-        !is_mpv_row(&crate::formats::codecs::audio()[0]),
-        "a row that is not named `MPV` does not open it, even from the top of its group"
+        items[..2].iter().all(|(_, marked)| !marked),
+        "and no detected row is marked beside it"
+    );
+
+    // Nothing detected and nothing picked: the picker is the only item there is.
+    assert_eq!(
+        video_path_items(&[], "", None),
+        vec![("(\u{2026})".to_string(), false)]
     );
 }
 
-/// An mpv path is shortened from the front past the budget, keeping the tail — the folder and the
-/// file's own name — under the house ellipsis; one under the budget is the path as it stands. The
-/// two installs a Windows machine has differ in their labels, which is what makes the submenu
-/// worth having.
+/// The `Engine → Video Engine` submenu is the `Fallback` switch, a separator, and the five
+/// engines in their order — `Best`, `Native` and `Hybrid` flat, `MPV` and `FFmpeg` opening
+/// their path submenus like the Office engines with a program of their own. The bullet at
+/// this level sits on a flat row where one is in force, and on the active path row inside a
+/// popup engine's submenu where one of those is: no bullet crosses to a parent row, and no
+/// flat row is marked beside it.
 #[test]
-fn mpv_labels_keep_the_tail_and_shorten_from_the_front() {
-    let short = PathBuf::from("an-install").join("mpv.exe");
+fn the_video_engine_menu_opens_the_mpv_and_ffmpeg_path_submenus() {
+    use submenus::{append_video_engine_menu, video_path_row_offset};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetSubMenu, HMENU,
+        MFS_CHECKED, MF_BYPOSITION,
+    };
+
+    fn checked(menu: HMENU, position: u32) -> bool {
+        (unsafe { GetMenuState(menu, position, MF_BYPOSITION) } & MFS_CHECKED.0) != 0
+    }
+
+    // Nothing picked: `Best` carries the bullet, and both popup engines open a submenu of at
+    // least a detected row (or `Not detected`) and the picker.
+    let parent = unsafe { CreatePopupMenu().unwrap() };
+    append_video_engine_menu(parent, &crate::config::config::AppConfig::default());
+    let menu = unsafe { GetSubMenu(parent, 0) };
 
     assert_eq!(
-        mpv_row_label(&short),
-        short.display().to_string(),
-        "a path under the budget is written as it is"
+        unsafe { GetMenuItemCount(menu) },
+        7,
+        "Fallback, a separator, Best, MPV, FFmpeg, Native and Hybrid"
+    );
+    for row in [3, 4] {
+        let submenu = unsafe { GetSubMenu(menu, row) };
+        assert!(!submenu.is_invalid(), "row {row} opens its path submenu");
+        assert!(
+            unsafe { GetMenuItemCount(submenu) } >= 2,
+            "row {row}: a detected row (or `Not detected`) and the picker"
+        );
+    }
+    assert!(
+        checked(menu, 2),
+        "`Best` is in force and carries the bullet"
+    );
+    assert!(!checked(menu, 5), "`Native` carries none");
+    assert!(!checked(menu, 6), "`Hybrid` carries none");
+    unsafe {
+        let _ = DestroyMenu(parent);
+    }
+
+    // MPV in force on a picked program outside detection: no flat row carries the bullet,
+    // and the picker's row inside MPV's submenu does.
+    let picked = std::env::temp_dir().join("rust-hover-preview-mpv-picked.exe");
+    std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
+    let config = crate::config::config::AppConfig {
+        video_engine: VideoEngine::Mpv,
+        mpv_path: picked.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+
+    let parent = unsafe { CreatePopupMenu().unwrap() };
+    append_video_engine_menu(parent, &config);
+    let menu = unsafe { GetSubMenu(parent, 0) };
+
+    assert!(
+        !checked(menu, 2),
+        "no flat row is marked under a popup engine"
+    );
+    assert!(
+        !checked(menu, 5),
+        "no flat row is marked under a popup engine"
+    );
+    assert!(
+        !checked(menu, 6),
+        "no flat row is marked under a popup engine"
     );
 
-    let long = PathBuf::from("a-long-root")
+    let installs = crate::formats::codecs::mpv_installs().len();
+    let picker = video_path_row_offset(installs, installs) as u32;
+    let mpv_menu = unsafe { GetSubMenu(menu, 3) };
+    assert!(
+        checked(mpv_menu, picker),
+        "the bullet sits on the picker row, the picked program being in use"
+    );
+    if installs > 0 {
+        assert!(!checked(mpv_menu, 0), "and on no detected row beside it");
+    }
+
+    unsafe {
+        let _ = DestroyMenu(parent);
+    }
+    let _ = std::fs::remove_file(&picked);
+}
+
+/// A path row is shortened from the front past the budget, keeping the tail — the folder and
+/// the file's own name — under the house ellipsis; the installs a Windows machine has differ
+/// in their labels, which is what makes the submenu worth having.
+#[test]
+fn video_path_labels_keep_the_tail_and_stay_in_the_budget() {
+    let long = PathBuf::from("a-very-long-root-folder")
         .join("Program Files (x86)")
         .join("SVP 4")
         .join("mpv64")
         .join("mpv.exe");
-    let label = mpv_row_label(&long);
+    let items = video_path_items(&[long], "", None);
+    let label = &items[0].0;
 
     assert_eq!(
-        label, "\u{2026}\\SVP 4\\mpv64\\mpv.exe",
+        label, "\u{2026}\\Program Files (x86)\\SVP 4\\mpv64\\mpv.exe",
         "the shortened label keeps the whole trailing components under the house ellipsis"
     );
     assert!(
-        label.chars().count() <= MPV_LABEL_BUDGET,
+        label.chars().count() <= submenus::OFFICE_LABEL_BUDGET,
         "the label is kept inside the budget: {label}"
-    );
-    assert_ne!(
-        mpv_row_label(&short),
-        label,
-        "the two installs' labels differ, which is what the submenu is for"
     );
 }
 
@@ -2136,6 +2212,7 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "CODEC_COMMANDS" => Some(CODEC_COMMANDS),
             "INSTALL_COMMANDS" => Some(INSTALL_COMMANDS),
             "MPV_COMMANDS" => Some(MPV_COMMANDS),
+            "FFMPEG_COMMANDS" => Some(ids::FFMPEG_COMMANDS),
             "(OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS) as u16" => {
                 Some((ids::OFFICE_PATH_ENGINES.len() * ids::OFFICE_PATH_ITEMS) as u16)
             }

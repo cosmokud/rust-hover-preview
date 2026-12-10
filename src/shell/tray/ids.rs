@@ -26,7 +26,8 @@ pub(super) const TIMER_DUE: usize = 2;
 pub(super) const DUE_TICK_MS: u32 = 1000;
 
 pub(super) const CODEC_COMMANDS: u16 = 64;
-pub(super) const MPV_COMMANDS: u16 = 8;
+pub(super) const MPV_COMMANDS: u16 = 16;
+pub(super) const FFMPEG_COMMANDS: u16 = 16;
 pub(super) const INSTALL_COMMANDS: u16 = 7;
 
 /// The Office engines with a program of their own to point at, in the order the Office
@@ -386,6 +387,7 @@ define_tray_ids! {
     ID_TRAY_F3D_IDLE_BASE : ENGINE_IDLE_CHOICES.len(),
     ID_TRAY_CODEC_BASE : CODEC_COMMANDS,
     ID_TRAY_MPV_BASE : MPV_COMMANDS,
+    ID_TRAY_FFMPEG_PATH_BASE : FFMPEG_COMMANDS,
     ID_TRAY_OFFICE_PATH_BASE : OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS,
     ID_TRAY_OFFICE_FALLBACK_BASE : OFFICE_FALLBACK_CHOICES.len(),
     ID_TRAY_INSTALL_BASE : INSTALL_COMMANDS,

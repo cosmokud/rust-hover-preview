@@ -1230,7 +1230,10 @@ pub(super) fn grab_a_frame(
         return None;
     }
 
-    let mut command = engine_processes::hidden_command("ffmpeg");
+    let mut command = engine_processes::hidden_command(
+        crate::formats::codecs::ffmpeg_program()
+            .unwrap_or_else(|| std::path::PathBuf::from("ffmpeg")),
+    );
     command
         .arg("-v")
         .arg("error")

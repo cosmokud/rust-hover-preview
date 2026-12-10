@@ -578,6 +578,11 @@ impl AppConfig {
         );
         // The one setting that holds a path: written as it stands, trimmed on the way back in.
         ini.set(CONFIG_SECTION, "mpv_path", Some(self.mpv_path.clone()));
+        ini.set(
+            CONFIG_SECTION,
+            "ffmpeg_path",
+            Some(self.ffmpeg_path.clone()),
+        );
         ini.set(CONFIG_SECTION, "f3d_path", Some(self.f3d_path.clone()));
         ini.set(
             CONFIG_SECTION,
@@ -1431,6 +1436,9 @@ impl AppConfig {
         // pick, which is the empty path the setting starts at (see `DEFAULT_MPV_PATH`).
         if let Some(value) = ini.get(CONFIG_SECTION, "mpv_path") {
             self.mpv_path = sanitize_program_path(&value);
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "ffmpeg_path") {
+            self.ffmpeg_path = sanitize_program_path(&value);
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "f3d_path") {
             self.f3d_path = sanitize_program_path(&value);

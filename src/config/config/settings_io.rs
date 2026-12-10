@@ -246,6 +246,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "afk_timer_seconds",
             "f3d_idle",
             "f3d_path",
+            "ffmpeg_path",
             "libreoffice_path",
             "mpv_path",
             "office_engine",
@@ -567,7 +568,7 @@ impl Drop for ConfigFolderOfItsOwn {
 fn reset_engine_choices(config: &mut AppConfig) {
     crate::formats::codecs::refresh();
 
-    if !config.video_engine.installed() {
+    if !config.video_engine.installed_in(config) {
         config.video_engine = DEFAULT_VIDEO_ENGINE;
     }
 

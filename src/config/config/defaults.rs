@@ -535,13 +535,19 @@ pub const DEFAULT_VIDEO_ENGINE: VideoEngine = VideoEngine::Best;
 /// Whether an explicitly chosen engine that cannot play a file falls through to the others:
 /// on, so a film no media-engine decoder reaches is still played rather than shown as nothing.
 pub const DEFAULT_VIDEO_ENGINE_FALLBACK: bool = true;
-/// The mpv a launch runs, by the path the user picked in the tray's `Components → Videos → MPV`
+/// The mpv a launch runs, by the path the user picked in the tray's `Engine → Video Engine → MPV`
 /// submenu. It is empty until one is picked, which means the first install `codecs::mpv_installs`
 /// finds — the one the router would have used anyway (see `codecs::resolve_mpv`).
 ///
 /// It is the only setting that holds a path, which is why it has no shared shape with the
 /// others: what it names is a file on the machine rather than one of this app's own values.
 pub const DEFAULT_MPV_PATH: &str = "";
+/// The folder's `ffplay.exe` an FFmpeg launch runs beside, by the path the user picked in the
+/// tray's `Engine → Video Engine → FFmpeg` submenu: the `ffplay.exe` in the folder that holds
+/// the whole install, from which `ffmpeg.exe` and `ffprobe.exe` beside it are taken (see
+/// `codecs::ffmpeg_program_in`). It is empty until one is picked, which means the first
+/// installation found.
+pub const DEFAULT_FFMPEG_PATH: &str = "";
 /// The `f3d.exe` a model is drawn by, which is nobody's pick until one is written: the first
 /// installation found is the one run (see `f3d_render::program`).
 pub const DEFAULT_F3D_PATH: &str = "";

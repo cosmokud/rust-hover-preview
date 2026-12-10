@@ -397,12 +397,19 @@ pub(in super::super) fn browse_office_engine_path(engine: OfficeEngine) {
 
 /// The file dialog behind the picker, started at whatever program is in use now.
 fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
-    let mut buffer = vec![0u16; 32 * 1024];
-
     let current = match engine {
         OfficeEngine::LibreOffice => crate::engines::libreoffice_render::program(),
         _ => cli_office_render::program(engine),
     };
+    let title = format!("Choose the program {} runs", engine.label());
+
+    pick_program_file(current, &title)
+}
+
+/// The file dialog a program is pointed at with, started at `current` where there is one.
+fn pick_program_file(current: Option<PathBuf>, title: &str) -> Option<PathBuf> {
+    let mut buffer = vec![0u16; 32 * 1024];
+
     if let Some(current) = current {
         for (slot, unit) in buffer
             .iter_mut()
@@ -415,10 +422,7 @@ fn pick_program(engine: OfficeEngine) -> Option<PathBuf> {
     let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = format!("Choose the program {} runs", engine.label())
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -459,15 +463,18 @@ pub(in super::super) fn set_video_engine(engine: VideoEngine) {
     });
 }
 
-/// Which `mpv.exe` a launch runs, from `Components → Videos → MPV`, by the position its install was
-/// listed at.
+/// Which `mpv.exe` a launch runs, from `Engine → Video Engine → MPV`, by the position its
+/// install was listed at.
 ///
 /// The installs are asked of the machine again rather than remembered from the menu build, so an
 /// id means the same thing on both sides: the same list, in the same order, is what the menu
 /// listed (see `codecs::mpv_installs`). A position with no install behind it — the machine
 /// changed between the menu opening and the click — writes nothing.
 ///
-/// Nothing on screen is rebuilt: the next launch reads the setting, and a film already playing
+/// Choosing a detected install also makes mpv the engine films are asked of, the way choosing
+/// a path under an Office engine's name makes that engine the one documents are asked of:
+/// the rows are under the engine's name, so a click there is a click on the engine. Nothing
+/// on screen is rebuilt: the next launch reads the setting, and a film already playing
 /// belongs to the player that started it.
 pub(in super::super) fn set_mpv_path(index: u16) {
     let installs = codecs::mpv_installs();
@@ -477,7 +484,73 @@ pub(in super::super) fn set_mpv_path(index: u16) {
     };
 
     commit_config(|config| {
+        config.video_engine = VideoEngine::Mpv;
         config.mpv_path = install.to_string_lossy().into_owned();
+    });
+}
+
+/// Which `ffplay.exe` a launch runs beside, from `Engine → Video Engine → FFmpeg`, by the
+/// position its installation was listed at — asked of the machine again, the way
+/// `set_mpv_path` asks it, so an id means the same install on both sides.
+///
+/// Choosing one also makes FFmpeg the engine films are asked of, as `set_mpv_path` does.
+pub(in super::super) fn set_ffmpeg_path(index: u16) {
+    let installs = codecs::ffmpeg_installs();
+
+    let Some(install) = installs.get(index as usize) else {
+        return;
+    };
+
+    commit_config(|config| {
+        config.video_engine = VideoEngine::Ffmpeg;
+        config.ffmpeg_path = install.to_string_lossy().into_owned();
+    });
+}
+
+/// Ask the user for the `mpv.exe` a film is played by, and use it.
+///
+/// mpv is one program, so the picked file is the whole answer: whatever folder it is in,
+/// it is the player a launch runs.
+pub(in super::super) fn browse_mpv_path() {
+    let current = {
+        let config = snapshot();
+        let chosen =
+            (!config.mpv_path.trim().is_empty()).then(|| PathBuf::from(config.mpv_path.trim()));
+        codecs::resolve_mpv(chosen.as_deref(), &codecs::mpv_installs())
+    };
+
+    let Some(path) = pick_program_file(current, "Choose the mpv.exe a film is played by") else {
+        return;
+    };
+
+    commit_config(|config| {
+        config.video_engine = VideoEngine::Mpv;
+        config.mpv_path = path.to_string_lossy().into_owned();
+    });
+}
+
+/// Ask the user for an FFmpeg installation, and use it.
+///
+/// Any of the three programs may be the pick — the folder is what is chosen — and the
+/// folder is taken only where all three are in it: `ffmpeg_installation_of` answers the
+/// folder's `ffplay.exe` then, and nothing where the folder is short a program, which is
+/// said rather than taken quietly.
+pub(in super::super) fn browse_ffmpeg_path() {
+    let Some(path) = pick_program_file(
+        codecs::ffplay_program(),
+        "Choose ffmpeg.exe, ffplay.exe or ffprobe.exe",
+    ) else {
+        return;
+    };
+
+    let Some(install) = codecs::ffmpeg_installation_of(&path) else {
+        dialogs::report_ffmpeg_folder_incomplete();
+        return;
+    };
+
+    commit_config(|config| {
+        config.video_engine = VideoEngine::Ffmpeg;
+        config.ffmpeg_path = install.to_string_lossy().into_owned();
     });
 }
 

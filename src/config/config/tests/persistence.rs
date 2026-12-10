@@ -330,6 +330,52 @@ fn the_picked_mpv_path_round_trips_through_the_file() {
     );
 }
 
+/// The picked FFmpeg folder is written as its `ffplay.exe` and read back the same, trimmed
+/// the way the picked mpv is; an empty one is nobody's pick, which means the first
+/// installation found.
+#[test]
+fn the_picked_ffmpeg_path_round_trips_through_the_file() {
+    let config = AppConfig {
+        ffmpeg_path: r"an-install\bin\ffplay.exe".to_string(),
+        ..Default::default()
+    };
+
+    let mut ini = Ini::new();
+    ini.read(ordered_text(&config.to_ini()))
+        .expect("a file this app wrote");
+
+    let mut read_back = AppConfig::default();
+    read_back.apply_ini(&ini);
+
+    assert_eq!(
+        read_back.ffmpeg_path, config.ffmpeg_path,
+        "the path the file holds is the path the app read"
+    );
+    assert!(
+        !read_back.differs(&ini),
+        "and it is a file there is nothing to write"
+    );
+
+    let mut ini = written_file();
+    ini.set(
+        CONFIG_SECTION,
+        "ffmpeg_path",
+        Some(r"   an-install\bin\ffplay.exe   ".to_string()),
+    );
+
+    assert_eq!(
+        read_file(&mut ini).ffmpeg_path,
+        r"an-install\bin\ffplay.exe",
+        "a value written with spaces around it is the path it names"
+    );
+
+    assert_eq!(
+        AppConfig::default().ffmpeg_path,
+        DEFAULT_FFMPEG_PATH,
+        "nothing picked is an empty path, which is the first installation"
+    );
+}
+
 /// The machine's own configuration file is one file, and the tests that reach it reach it
 /// one at a time — the turn is the folder of a test's own (`ConfigFolderOfItsOwn`).
 ///

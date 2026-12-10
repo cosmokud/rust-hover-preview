@@ -363,6 +363,19 @@ impl VideoEngine {
         }
     }
 
+    /// Whether this machine has the engine this choice names under `config` — the picked
+    /// `mpv.exe` or FFmpeg folder where one is set, the detected installations otherwise —
+    /// asked of the configuration in hand rather than of the lock behind it, for the reason
+    /// `OfficeEngine::installed_in` is: a caller holding the configuration (the walk that
+    /// puts an unavailable choice back at a reload) would deadlock on [`installed`].
+    pub(crate) fn installed_in(self, config: &AppConfig) -> bool {
+        match self {
+            Self::Best | Self::Native => true,
+            Self::Ffmpeg | Self::Hybrid => codecs::ffplay_available_in(config),
+            Self::Mpv => codecs::mpv_available_in(config),
+        }
+    }
+
     /// The engine a `config.ini` value names, or `None` for one that names no player: a value
     /// the app cannot read leaves the setting where it is (see `OfficeEngine::from_str`).
     pub(crate) fn from_str(value: &str) -> Option<Self> {
