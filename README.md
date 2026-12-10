@@ -53,7 +53,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 - **Broad format coverage out of the box:** Previews images, videos, audio, ebooks, PDFs, Office documents, design files (PSD, AI, Figma, Sketch, XD), syntax-highlighted text and code, archives, camera RAW, vector drawings (SVG, EPS, WMF/EMF), fonts, and 3D models.
 - **Flexible scaling & placement:** Independent sizing (fit-to-screen, percentage-based, or 25%–400% native scale) across all 11 file categories, **Best Position** vs **Follow Cursor** with filename avoidance, and **Bypass Placement** to size against the whole screen.
 - **Lightweight native tray app & plain `config.ini`:** System tray controls alongside a hand-editable `config.ini`; DPI-aware, single-instance, sleep/resume resilient, and light on idle CPU.
-- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, ONLYOFFICE, WordCraft, Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled.
+- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, ONLYOFFICE, the ArtCraft trio (WordCraft, GridCraft, DeckCraft), Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled.
 - **Custom preview with your own programs:** Open `Tray → Custom Preview → Edit` to map any file extension to a program of your choice — with your own arguments and path spelling, how far it may walk into the program's processes, which of its windows is the picture, and an optional forced placement — preview that window live on hover with its own scaling and volume, and open or promote it cleanly when pinned.
 - **Privacy-first & safe by default:** Local-first with zero telemetry, skips OneDrive/SharePoint/Dropbox online-only placeholders without downloading, and blocks `.env`, SSH keys, and other secret files by default — see [Privacy](#privacy).
 
@@ -115,7 +115,7 @@ A secret or credential file is never previewed while **Don't Preview Secret File
 
 | Engine                                                                                                                             | `config.ini` | Default extensions                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ---------------------------------------------------------------------------------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Microsoft Office; [ONLYOFFICE or WordCraft](#optional-enable-onlyoffice-or-wordcraft-for-office-documents) where picked in the tray; falling back to [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice) where none is | `[office]`   | doc, docm, docx, dot, dotm, dotx, pot, potm, potx, pps, ppsm, ppsx, ppt, pptm, pptx, xls, xlsb, xlsm, xlsx, xlt, xltm, xltx                                                                                                                                                                                                                                                                                                     |
+| Microsoft Office; [ONLYOFFICE or the ArtCraft trio](#optional-enable-onlyoffice-or-artcraft-for-office-documents) where picked in the tray; falling back to [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice) where none is | `[office]`   | doc, docm, docx, dot, dotm, dotx, pot, potm, potx, pps, ppsm, ppsx, ppt, pptm, pptx, xls, xlsb, xlsm, xlsx, xlt, xltm, xltx                                                                                                                                                                                                                                                                                                     |
 | [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice)                                                          | `[libre]`    | 123, 602, abw, cdr, cgm, cmx, cwk, dbf, dif, dxf, fodg, fodp, fodt, gnm, gnumeric, hwp, key, lwp, mcw, met, mw, numbers, odb, odc, odf, odg, odm, odp, ods, odt, oth, otg, otm, otp, ots, ott, pages, pcd, pct, pcx, pdb, pm6, pmd, psw, pub, ras, sda, sdc, sdd, sdw, slk, stc, std, sti, stw, svm, sxd, sxg, sxi, sxm, sxw, vdx, vsd, vsdm, vsdx, vstx, wb2, wk1, wk3, wk4, wks, wpg, wq1, wq2, wpd, wps, wri, xlw, zabw, zmf |
 
 ### Vector
@@ -263,15 +263,17 @@ Or download the official installer from [https://www.libreoffice.org/download/](
 
 `dxf` is in this list and in the `[f3d]` one, because the two engines draw different halves of the format: LibreOffice imports a drafting sheet whole, and f3d reads only the 3D geometry it holds. Which of them a file is, is decided by the file rather than by the name — see [3D Models](#optional-enable-3d-models-f3d).
 
-### Optional: Enable ONLYOFFICE or WordCraft for Office Documents
+### Optional: Enable ONLYOFFICE or ArtCraft for Office Documents
 
-Install **WordCraft** with winget:
+Install the **ArtCraft** apps with winget — WordCraft for word-processing documents, GridCraft for workbooks, DeckCraft for presentations:
 
 ```text
 winget install -e --id ArtCraft.WordCraft
+winget install -e --id ArtCraft.GridCraft
+winget install -e --id ArtCraft.DeckCraft
 ```
 
-Or download it from [WordCraft](https://getartcraft.com/apps/wordcraft) and run the suggested `.msi` (or unpack the portable zip).
+Or download them from [WordCraft](https://getartcraft.com/apps/wordcraft), [GridCraft](https://getartcraft.com/apps/gridcraft) and [DeckCraft](https://getartcraft.com/apps/deckcraft) and run the suggested `.msi` (or unpack a portable zip). In the tray, **Engine → Office Engine → ArtCraft → Enabled** chooses the trio; each member's submenu only picks which `.exe` it runs.
 
 **ONLYOFFICE** has no winget package for the part this app uses: Document Builder is an SDK archive, not an installer. Download the Windows x64 zip from [ONLYOFFICE Document Builder](https://api.onlyoffice.com/docs/document-builder/), unpack it anywhere convenient, and point the app at its `docbuilder.exe` with `(…)` under `Engine → Office Engine → ONLYOFFICE` in the tray. Its free build watermarks what it writes.
 
@@ -325,7 +327,7 @@ Or download the official Windows build from [https://github.com/f3d-app/f3d/rele
 >
 > `winget source reset --force` is not the way back from this: it re-adds and re-downloads the whole index, so it fails for every network and certificate reason as well, and — since the sources live in your profile — running it elevated changes nothing at all.
 
-The tray does the install for you where it can: right-click the tray icon and pick the engine under `Components → Install` — mpv, FFmpeg, LibreOffice, WordCraft, ImageMagick, PeaZip, Calibre and f3d — which opens a console window showing the same `winget` command run without administrator rights and re-checks the machine when it is done.
+The tray does the install for you where it can: right-click the tray icon and pick the engine under `Components → Install` — mpv, FFmpeg, LibreOffice, WordCraft, GridCraft, DeckCraft, ImageMagick, PeaZip, Calibre and f3d — which opens a console window showing the same `winget` command run without administrator rights and re-checks the machine when it is done.
 
 ## Usage
 
@@ -392,7 +394,7 @@ cargo build            # debug
 cargo build --release  # release
 ```
 
-The release binary is written to `target/release/rust-hover-preview.exe`. A release build ends a running copy first, since Windows will not let the linker replace an open binary. Debug builds are left alone.
+The release binary is written to `target/release/rust-hover-preview.exe`. The final-build scripts (`scripts/build-release.ps1`, `build-installers.ps1`) end a running copy first, since Windows will not let the linker replace an open binary; a plain `cargo build --release` does not, and `cargo test --release` never touches a running copy.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, test commands, and hooks.
 
