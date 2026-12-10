@@ -1009,19 +1009,6 @@ pub(super) fn the_pinned_document_is_full() -> bool {
     PIN_DOCUMENT_FULL.load(Ordering::Acquire)
 }
 
-/// The document mode a take-up in flight starts in: the standing pin's own where one
-/// stands (a swap), and the mode the next take-up starts in where none does — the setting,
-/// or a repin's ask (see `the_pinned_document_is_full` and `the_next_take_ups_document_mode`).
-/// Asked where a pin is being built and its own fact is not written yet: the placeholder
-/// swap at its take-up, and the kind a cold pin's stand-in anticipates for it.
-pub(super) fn the_take_ups_document_mode() -> bool {
-    if pinned() {
-        the_pinned_document_is_full()
-    } else {
-        the_next_take_ups_document_mode()
-    }
-}
-
 /// The mode the next take-up starts in, without taking it: the mode a repin has asked for
 /// where one is owed, and the setting where none is (see `PIN_FULL_MODE_NEXT`).
 pub(super) fn the_next_take_ups_document_mode() -> bool {

@@ -1345,12 +1345,8 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
     }
 }
 
-/// Whether a pin of `path` is still owed the whole document: `full` — the mode that pin
-/// itself stands in, which is the setting at its take-up and its menu's to turn over since
-/// (see `the_pinned_document_is_full`) — a ranged engine draws the file, and its whole
-/// conversion is neither landed nor turned down. Asked with the pin's mode rather than the
-/// setting's, so a pin switched whole from its own menu commissions the conversion it is
-/// owed however the setting stands, and one switched back to the page does not wait on one.
+/// Whether a pin of `path` is still owed the whole document: the row is on, a ranged engine
+/// draws the file, and its whole conversion is neither landed nor turned down.
 ///
 /// This is the wait behind a pin of such a file — a settled take-up stands on the hover's
 /// first page, a cold pin or a walk stands on what it had, and the whole conversion runs
@@ -1358,10 +1354,11 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
 /// its page for the document in one step; turned down, it keeps the page and the wait comes
 /// down, because a document whose whole conversion failed is still a document the hover
 /// could show.
-pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
-    full && ranged_engine_for(path).is_some_and(|engine| {
-        !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
-    })
+pub(crate) fn whole_pdf_is_owed(path: &Path) -> bool {
+    pdf_full_mode()
+        && ranged_engine_for(path).is_some_and(|engine| {
+            !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
+        })
 }
 
 /// Ask the engine for the whole document for `path`, where a pin is owed one
@@ -1848,7 +1845,7 @@ mod tests {
         )
         .expect("a kept hover page");
         assert!(
-            whole_pdf_is_owed(&source, true),
+            whole_pdf_is_owed(&source),
             "a ranged hover alone still owes the pin its whole document"
         );
         assert_eq!(
@@ -1872,7 +1869,7 @@ mod tests {
             "the whole document is the file the viewer is given"
         );
         assert!(
-            !whole_pdf_is_owed(&source, true),
+            !whole_pdf_is_owed(&source),
             "and a whole document in hand is owed nothing"
         );
         assert!(
@@ -1888,13 +1885,10 @@ mod tests {
         // coming keeps the hover's page rather than waiting on it for good.
         let refused = folder.join("pin-viewer-whole-refused.wpd");
         std::fs::write(&refused, b"a document").expect("a written document");
-        assert!(
-            whole_pdf_is_owed(&refused, true),
-            "nothing asked for yet is owed"
-        );
+        assert!(whole_pdf_is_owed(&refused), "nothing asked for yet is owed");
         document_cache::refuse(&refused, &whole);
         assert!(
-            !whole_pdf_is_owed(&refused, true),
+            !whole_pdf_is_owed(&refused),
             "a whole turns down ends the owing"
         );
         assert_eq!(viewer_pdf_for(&refused), None, "and opens nothing");

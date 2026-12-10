@@ -4987,7 +4987,11 @@ pub fn run_preview_window() {
                         // stands (a swap), and the mode this take-up starts in where none does
                         // — the setting, or a repin's ask (see `begin_a_take_up`, which the
                         // take-up below calls to make the same decision its own).
-                        let document_is_full = the_take_ups_document_mode();
+                        let document_is_full = if pinned() {
+                            the_pinned_document_is_full()
+                        } else {
+                            the_next_take_ups_document_mode()
+                        };
                         if matches!(
                             current_media_type(),
                             Some(
@@ -5259,10 +5263,8 @@ pub fn run_preview_window() {
                         // here, and the wait it answered needs no second asking — landed or turned
                         // down, `whole_pdf_is_owed` answers no either way.
                         if pin_load.is_none()
-                            && crate::engines::pdf_viewer::whole_pdf_is_owed(
-                                &path,
-                                the_pinned_document_is_full(),
-                            )
+                            && the_pinned_document_is_full()
+                            && crate::engines::pdf_viewer::whole_pdf_is_owed(&path)
                         {
                             let update = PinUpdate {
                                 content,
