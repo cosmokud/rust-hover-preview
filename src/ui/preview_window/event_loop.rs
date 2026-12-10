@@ -1161,7 +1161,7 @@ pub fn run_preview_window() {
                     // The arc is published as the wait comes due rather than as it starts, so
                     // a load that answers inside the delay never shows one — which is the
                     // whole of what the delay is for.
-                    pin_arc_set(Some(load.arc.started.elapsed()));
+                    pin_arc_set(Some(load.arc.started));
                     load.arc.spun();
 
                     // The paint just happened, so the bar's own clock starts again here: a
@@ -1179,7 +1179,7 @@ pub fn run_preview_window() {
                 // here, where the loop knows what has been asked this tick; whether it is
                 // still unanswered is settled further down, where the drain below is.
                 if let Some(wait) = pin_walk_wait.as_mut().filter(|wait| wait.due()) {
-                    pin_arc_set(Some(wait.started.elapsed()));
+                    pin_arc_set(Some(wait.started));
                     wait.spun();
                     pin_walk_wait_seen = true;
 
@@ -1196,7 +1196,7 @@ pub fn run_preview_window() {
                 // phase and the arc does not appear to stall where the hold began (see
                 // `PinSwapHold`).
                 if let Some(hold) = pin_swap_hold.as_mut().filter(|hold| hold.arc.due()) {
-                    pin_arc_set(Some(hold.arc.started.elapsed()));
+                    pin_arc_set(Some(hold.arc.started));
                     hold.arc.spun();
 
                     last_pin_repaint = Instant::now();
