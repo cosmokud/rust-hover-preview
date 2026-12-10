@@ -961,9 +961,11 @@ pub(super) unsafe fn populate_context_menu(
     // reader or a picture of a page, and the top row is which (see `pdf_full_mode`); everything below
     // it is about the reader.
     //
-    // It hangs under `PDF` rather than under `Ebook`, which is the gate the pages this app reads
-    // are listed at: a pinned document is not read by this app at all, and `Ebook` is the name of the
-    // reader rather than of the file.
+    // It hangs under `Document` rather than `PDF`: the rows govern every pin handed to the
+    // viewer, and most of those files are not PDFs — an office document or a book an engine
+    // converted whole opens in the same viewer from its cached PDF, while a PDF file is only
+    // one of the documents it can hold, and `Ebook` is the name of the reader gate for the
+    // pages this app reads itself rather than of the pin's document.
     let pdf_autofocus = snap.pdf_autofocus;
     let pdf_full_mode = snap.pdf_full_mode;
     let pdf_pin_mode_guard = MenuGuard::new()?;
@@ -996,12 +998,12 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_PDF_AUTOFOCUS,
-        &default_label("Autofocus on PDF", DEFAULT_PDF_AUTOFOCUS),
+        &default_label("Get Focused", DEFAULT_PDF_AUTOFOCUS),
     );
     let pdf_menu_guard = MenuGuard::new()?;
     let pdf_menu = pdf_menu_guard.handle();
     let _ = pdf_pin_mode_guard.append_to(pdf_menu, MF_STRING, w!("Pin Mode"));
-    let _ = pdf_menu_guard.append_to(preview_settings, MF_STRING, w!("PDF"));
+    let _ = pdf_menu_guard.append_to(preview_settings, MF_STRING, w!("Document"));
 
     // The theme no longer hangs on the top menu beside the text preview it themes: it is
     // moved into `System`, between the two rows about this app's own place in the machine and

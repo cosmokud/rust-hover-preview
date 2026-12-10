@@ -365,7 +365,7 @@ pub(super) fn pin_keyboard_wanted_back(claimed: bool, has_focus: bool) -> bool {
 /// typed into it eaten by the pin's own table. So a document's band answers nothing here.
 pub(super) unsafe fn pin_ask_keyboard_back(hwnd: HWND) -> bool {
     // **Only where the row has put the caret in the document, which is the row this answers.** With
-    // `PDF → Pin Mode → Autofocus on PDF` on, a viewer revealed into the pin's band is the window the
+    // `Document → Pin Mode → Get Focused` on, a viewer revealed into the pin's band is the window the
     // keyboard is for — so asking the pin's own window for it back is this app taking it off the page
     // it has just put it in. With the row off, nothing put the caret in the document at all, and the
     // pin claiming it back is the whole of what the row is for: the arrows walk the folder, and a

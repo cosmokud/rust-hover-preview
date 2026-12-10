@@ -754,8 +754,8 @@ pub(in super::super) fn toggle_text_dont_preview_secrets() {
     );
 }
 
-/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → PDF →
-/// Pin Mode → Autofocus on PDF`.
+/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →
+/// Pin Mode → Get Focused`.
 ///
 /// **Nothing on screen is rebuilt for it, and nothing is told.** The row is read where a viewer is
 /// revealed and where one is resumed, which is the pin's or the browser's to do and not this
@@ -810,7 +810,7 @@ pub(in super::super) fn toggle_metadata(family: MetadataFamily) {
     );
 }
 
-/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin Mode →
+/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode →
 /// Full Mode`.
 ///
 /// **The row is the whole of what a pin does with a document, so it is answered where the pin is.**

@@ -233,7 +233,7 @@ pub(super) fn a_documents_band_is_the_viewers(media: MediaType, owner: isize) ->
 
 /// Whether the pin's band is a document's to fill on every road this window draws it.
 ///
-/// **It is the row and the file's kind, and nothing about a viewer.** `PDF → Pin Mode → Full Mode` hands
+/// **It is the row and the file's kind, and nothing about a viewer.** `Document → Pin Mode → Full Mode` hands
 /// every pinned page to Chromium, so the band is the document's from the moment the pin is taken up
 /// rather than from the moment a browser arrives: a frame filled from a raster of page one there is a
 /// page standing where a document is about to be, which is the two-loads flicker a walk used to read

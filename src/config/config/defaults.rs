@@ -260,8 +260,8 @@ pub const MAX_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS: f32 = 1000.0;
 pub const DEFAULT_TEXT_SHOW_EXTENSIONLESS: bool = false;
 /// Whether to refuse previewing secret and sensitive files by default.
 pub const DEFAULT_TEXT_DONT_PREVIEW_SECRETS: bool = true;
-/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → PDF →
-/// Pin Mode → Autofocus on PDF`, on where the app starts.
+/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →
+/// Pin Mode → Get Focused`, on where the app starts.
 ///
 /// **On is the document being worked in**: the viewer asks Chromium for the focus, so a notch over
 /// the page scrolls it and `Ctrl` zooms it rather than being posted here by the wheel seam, and the
@@ -289,7 +289,7 @@ pub const DEFAULT_METADATA_C2PA: bool = false;
 pub const DEFAULT_METADATA_ICC: bool = false;
 pub const DEFAULT_METADATA_MAKER_NOTES: bool = false;
 
-/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin Mode
+/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode
 /// → Full Mode`, on where the app starts.
 ///
 /// **On, a pinned document is worked in.** `engines::pdf_viewer` asks the browser for a window of its

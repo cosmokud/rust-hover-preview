@@ -3655,7 +3655,7 @@ pub(super) fn the_documents_area(
 /// window of its own standing in the band, and every road that raises, shows or re-boxes the pin has
 /// to put it there (see `place_pinned_siblings` and `engines::pdf_viewer`).
 ///
-/// **And whether the pin hands a document to a browser at all**, which is `PDF → Pin Mode → Full Mode`
+/// **And whether the pin hands a document to a browser at all**, which is `Document → Pin Mode → Full Mode`
 /// (see `pdf_full_mode`). Off, this answers no on every road it is asked — no viewer is asked for, and
 /// the one a pin is holding is let go of by the next placement — so a pinned document is the single
 /// page a hover of the same file is, drawn in the band by this app.
@@ -3715,7 +3715,7 @@ pub(super) fn open_the_pins_pdf_viewer(
 /// lost placement leaves is a document standing beside the pin it belongs to, with nothing of the
 /// pin's left to ask again until a box change the hand has to cause.
 ///
-/// **It is also the row, both ways.** With `PDF → Pin Mode → Full Mode` turned off under a pin that is
+/// **It is also the row, both ways.** With `Document → Pin Mode → Full Mode` turned off under a pin that is
 /// up, the answer is a placement owed — the one that lets go of the viewer — and with it turned back on
 /// it is the placement that asks for one: nothing of the pin's own is re-boxed for either.
 ///
@@ -3785,7 +3785,7 @@ pub(super) fn place_pinned_siblings() {
         }
     } else if the_band_is_a_pdfs() || stray_viewer {
         // **A band that has gone back to being a page rather than a document holds no viewer**, which
-        // is `PDF → Pin Mode → Full Mode` turned off under a pin that is up: the window, the controller
+        // is `Document → Pin Mode → Full Mode` turned off under a pin that is up: the window, the controller
         // and the browser behind it are this road's to let go of, and the band is the single page this
         // app draws from here rather than a document nothing asks about (see
         // `engines::pdf_viewer::close_the_pin`). The paint that replaces it is owed on the change the

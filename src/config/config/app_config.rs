@@ -813,7 +813,7 @@ pub struct AppConfig {
     /// Whether to refuse previewing secret and sensitive files.
     pub text_dont_preview_secrets: bool,
     /// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings →
-    /// PDF → Pin Mode → Autofocus on PDF`, and it is about the *pin* rather than about the hover: a
+    /// Document → Pin Mode → Get Focused`, and it is about the *pin* rather than about the hover: a
     /// document is a window of Chromium's standing in the pin's band, and what decides whose the
     /// keyboard is is whether that window is one the user is meant to work in (see
     /// `DEFAULT_PDF_AUTOFOCUS`).
@@ -828,7 +828,7 @@ pub struct AppConfig {
     /// It is read where a viewer is revealed rather than written into one, which is the rule a row
     /// moved under a pin that is up follows: the next reveal or resume is the first reader of it.
     pub pdf_autofocus: bool,
-    /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin
+    /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin
     /// Mode → Full Mode`, and it is about the *pin* rather than about the hover: a hovered document
     /// is the single page this app reads and draws itself, and the row decides whether pinning one
     /// asks a browser for a window of its own (see `DEFAULT_PDF_FULL_MODE`).

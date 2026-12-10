@@ -4137,7 +4137,7 @@ pub fn run_preview_window() {
             // no road of the pin's own asks again. This is that ask, so the tail a lost placement used to
             // cost is one tick rather than the next box change the hand has to cause.
             //
-            // **It is the row as well, both ways**: `PDF → Pin Mode → Full Mode` off leaves a placement
+            // **It is the row as well, both ways**: `Document → Pin Mode → Full Mode` off leaves a placement
             // owed until the viewer is let go of, and on leaves one owed until it is asked for, so a row
             // moved under a pin that is up takes effect on this tick rather than at the next take-up
             // (see `the_pins_document_is_not_where_it_belongs` and

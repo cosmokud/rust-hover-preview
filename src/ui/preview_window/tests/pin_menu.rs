@@ -39,7 +39,7 @@ impl Drop for MenuSettings {
     }
 }
 
-/// `PDF → Pin Mode → Full Mode`, put where a test asks and put back when the guard is
+/// `Document → Pin Mode → Full Mode`, put where a test asks and put back when the guard is
 /// dropped: whether a pinned document is handed whole to Chromium's viewer or stays the
 /// one page this app draws itself (see `pdf_viewer::chromium_draws`).
 struct FullModePutBack(bool);

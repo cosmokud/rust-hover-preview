@@ -1805,7 +1805,7 @@ pub(super) fn relayout_pinned_media(
         // repaint copies a frame bigger than the box it fills; upgrade to a decode at the settled box
         // if that ever shows as a stutter while an edge is under the hand.
         Some(kind) if box_is_covered(kind, road, held, width, height) => None,
-        // **A pinned page owes no read here, whatever the row says.** `PDF → Pin Mode → Full Mode` on, the
+        // **A pinned page owes no read here, whatever the row says.** `Document → Pin Mode → Full Mode` on, the
         // box is Chromium's and the page is laid out by the browser: what this app holds is a kind and a
         // pixel of no picture at all, so a decode is a whole file read for a frame nothing will paint
         // (see `paint::the_document_holds_the_band` and `a_documents_media`). Off, it is the page this

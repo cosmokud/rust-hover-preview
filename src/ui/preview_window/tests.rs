@@ -306,7 +306,7 @@ impl Drop for DoubleClickSettings {
     }
 }
 
-/// `PDF → Pin Mode → Full Mode`, stood where a test asks and put back when the guard is dropped —
+/// `Document → Pin Mode → Full Mode`, stood where a test asks and put back when the guard is dropped —
 /// the house pattern (see `PausePreviewSettings`).
 ///
 /// The row decides whether a pinned document's band is Chromium's or this app's own page, which is the

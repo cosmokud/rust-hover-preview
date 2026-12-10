@@ -1171,7 +1171,7 @@ pub(super) fn engine_font_media() -> MediaData {
 /// A pinned page read by Chromium's own viewer as `MediaData`: the kind, and no frame of this app's
 /// at all.
 ///
-/// **It is a page the pin does not draw.** `PDF → Pin Mode → Full Mode` hands a pinned document to the
+/// **It is a page the pin does not draw.** `Document → Pin Mode → Full Mode` hands a pinned document to the
 /// browser standing in the band (see `engines::pdf_viewer`), and what is on screen there is Chromium's
 /// window over this app's frame: nothing of the file is rasterised here, so what this carries is the
 /// kind the pin's chrome is worked out by and a frame that stands for "the browser's page". A single

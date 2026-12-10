@@ -78,9 +78,10 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::WinRT::EventRegistrationToken;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, IsIconic, IsWindowVisible,
-    PostMessageW, WindowFromPoint, GA_ROOT, SWP_NOACTIVATE, SWP_NOZORDER, WHEEL_DELTA,
-    WINDOW_EX_STYLE,
+    DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, GetForegroundWindow, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowPos, WindowFromPoint, GA_ROOT,
+    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WHEEL_DELTA, WINDOW_EX_STYLE,
 };
 
 use crate::app::engine_processes;
@@ -1040,6 +1041,51 @@ impl Host {
             return;
         }
 
+        // **A reveal that lands on a pin sitting behind the listing asks for a caret in a
+        // window nobody can see, and gets nothing.** `MoveFocus` on an inactive host does
+        // not bring it forward, and the ordinary band is the one band Windows will not let a
+        // background process raise a window into (`HWND_TOP` is refused to a process that is
+        // not in the foreground) — so the pin is put over the listing first, the way the
+        // pin's own raise puts it there: the topmost band taken and given straight back
+        // leaves it at the front of the ordinary band whatever the foreground lock says, and
+        // the foreground is then asked for in case Windows grants it. The late reveal is the
+        // ordinary one for a document still owed its whole conversion at the take-up — a
+        // deck converted whole arrives long after the press that pinned it, where a cached
+        // whole document reveals under that press with the pin already in front.
+        let owner = self.owner();
+        let foreground = unsafe { GetForegroundWindow() };
+        if !owner.0.is_null()
+            && a_reveal_must_raise_its_owner(true, pin_always_on_top(), foreground == owner)
+            && self.the_document_is_on_the_screen()
+        {
+            unsafe {
+                let _ = SetWindowPos(
+                    owner,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    owner,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            note("pdf: reveal raised its pin over the listing");
+        }
+        if !owner.0.is_null() && foreground != owner {
+            unsafe {
+                let _ = SetForegroundWindow(owner);
+            }
+        }
+
         unsafe {
             let _ = self
                 .surface
@@ -1149,8 +1195,29 @@ fn configure(webview: &ICoreWebView2) {
     }
 }
 
-/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → PDF →
-/// Pin Mode → Autofocus on PDF`, on where the app starts (see `DEFAULT_PDF_AUTOFOCUS`).
+/// Whether a reveal that asks for the caret must first put its owner in front of the
+/// listing: the row is on, the pin stands in the ordinary band rather than the topmost
+/// one (which nothing can cover), and the foreground window is not the pin's (see
+/// `Host::take_the_caret`).
+fn a_reveal_must_raise_its_owner(
+    autofocus: bool,
+    always_on_top: bool,
+    owner_is_the_foreground: bool,
+) -> bool {
+    autofocus && !always_on_top && !owner_is_the_foreground
+}
+
+/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top`, on where the
+/// app starts (see `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
+fn pin_always_on_top() -> bool {
+    crate::CONFIG
+        .lock()
+        .map(|config| config.pin_always_on_top)
+        .unwrap_or(true)
+}
+
+/// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →
+/// Pin Mode → Get Focused`, on where the app starts (see `DEFAULT_PDF_AUTOFOCUS`).
 ///
 /// Read where a viewer is revealed and where one is resumed, and nowhere else: it is a question about
 /// the keyboard of a window that is about to be put on the screen, so a row moved while a viewer is
@@ -1162,7 +1229,7 @@ pub(crate) fn pdf_autofocus() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → PDF → Pin Mode
+/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode
 /// → Full Mode`, on where the app starts (see `DEFAULT_PDF_FULL_MODE`).
 ///
 /// **Off, there is no viewer on any road**: the band is the single page this app reads and draws
@@ -1308,7 +1375,7 @@ pub(crate) fn request_the_whole_pdf(path: &Path) {
 }
 
 /// Whether this file is one a pin hands to Chromium's viewer: a file `viewer_pdf_for` resolves,
-/// and `PDF → Pin Mode → Full Mode` on (see `pdf_full_mode`).
+/// and `Document → Pin Mode → Full Mode` on (see `pdf_full_mode`).
 ///
 /// Read where a walk asks whether its browser is kept and where a pinned document's frame is worked
 /// out, and nowhere else.
@@ -1846,6 +1913,32 @@ mod tests {
         assert_eq!(life.navigated(true, true), Step::Reveal);
         assert_eq!(life.navigated(true, true), Step::Nothing);
         assert!(life.is_up());
+    }
+
+    /// A reveal that lands while its pin is behind the listing must put the pin in front
+    /// before it asks for the caret: the ask is made on an inactive host and takes
+    /// nothing, and a pin left behind the listing is a document nobody can see. The late
+    /// reveal is the ordinary one for a document still owed its whole conversion at the
+    /// take-up — a deck converted whole arrives long after the press that pinned it put
+    /// this process in front, where a cached whole document reveals under that press.
+    #[test]
+    fn a_late_reveal_raises_its_owner_before_asking_for_the_caret() {
+        assert!(
+            a_reveal_must_raise_its_owner(true, false, false),
+            "autofocus on, the ordinary band, and the listing in front: raise it"
+        );
+        assert!(
+            !a_reveal_must_raise_its_owner(true, false, true),
+            "its pin already the foreground window: nothing to raise"
+        );
+        assert!(
+            !a_reveal_must_raise_its_owner(true, true, false),
+            "the topmost band needs no flip to stand over the listing"
+        );
+        assert!(
+            !a_reveal_must_raise_its_owner(false, false, false),
+            "with the row off nothing asks for the caret, so nothing raises for it"
+        );
     }
 
     /// A pin whose window goes off the screen is suspended rather than closed, and a pin that comes

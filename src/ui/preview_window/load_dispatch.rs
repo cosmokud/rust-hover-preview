@@ -133,7 +133,7 @@ pub(super) fn load_media_of_kind(
         Some(PreviewType::Videos) => {
             load_video_thumbnail(path, max_width, max_height, preview_scale)
         }
-        // **A page Chromium draws has no page of this app's to read.** `PDF → Pin Mode → Full Mode`
+        // **A page Chromium draws has no page of this app's to read.** `Document → Pin Mode → Full Mode`
         // hands a pinned document to the browser standing in the band, so the raster of page one is a
         // decode of the file that is then thrown away — a walk to the next document read the whole
         // thing twice, once for an image nothing showed and once for the document itself (see
