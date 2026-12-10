@@ -980,7 +980,8 @@ pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 /// question every road that would place, paint or load a document for the pin asks.
 ///
 /// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
-/// the mode a repin asked for where one is owed, and the setting where none is.
+/// the mode a repin asked for where one is owed, the standing pin's own where one stands and
+/// none is owed (a swap's second take-up of the same pin), and the setting where no pin stands.
 pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
 
 /// The mode the next take-up starts in, where a repin has asked for one (see
@@ -1059,14 +1060,29 @@ pub(super) fn clear_the_next_pins_document_mode() {
 }
 
 /// Begin a take-up: the pin's document mode becomes the mode this take-up starts in — the
-/// mode a repin asked for where one is owed, taken here so it answers exactly one take-up,
-/// and the setting where none is (see `PIN_FULL_MODE_NEXT` and `the_pinned_document_is_full`).
+/// mode a repin asked for where one is owed, taken here so it answers exactly one take-up;
+/// the standing pin's own where none is owed and a pin already stands; and the setting where
+/// no pin stands (see `PIN_FULL_MODE_NEXT` and `the_pinned_document_is_full`).
+///
+/// **The standing pin's own, where one stands**: a swap's install queues a second take-up
+/// (`PreviewMessage::Pin`) for the file it has just installed onto the pin that is up, and
+/// that take-up arrives with nothing noted — the repin's ask, where there was one, was taken
+/// by the take-up that began the swap. Reading the setting there again would turn a pin a
+/// press switched whole (at the setting off) back to the page under the transparent media
+/// its load answered, and a pin switched back to the page (at the setting on) whole under
+/// its raster: the same pin's session continuing, not a new pin starting. The setting being
+/// turned off under a standing pin clears this fact itself (`apply_config_reload_diff`),
+/// so keeping it here keeps the page it put the pin back to and resurrects nothing.
 pub(super) fn begin_a_take_up() {
-    let full = PIN_FULL_MODE_NEXT
+    let noted = PIN_FULL_MODE_NEXT
         .lock()
         .ok()
-        .and_then(|mut next| next.take())
-        .unwrap_or_else(crate::engines::pdf_viewer::pdf_full_mode);
+        .and_then(|mut next| next.take());
+    let full = match noted {
+        Some(full) => full,
+        None if pinned() => the_pinned_document_is_full(),
+        None => crate::engines::pdf_viewer::pdf_full_mode(),
+    };
     set_the_pins_document_full(full);
 }
 

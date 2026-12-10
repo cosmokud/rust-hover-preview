@@ -971,8 +971,11 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
     }
 
     // The take-up that ask makes, as the loop makes it: noted, begun, and begun whole with
-    // the setting where it stood — and a take-up with no ask noted after it begins as the
-    // page again, which is the setting's own mode where no repin asked for one.
+    // the setting where it stood — and a second take-up with no ask noted, over the pin
+    // still standing, keeps the mode that take-up began in (a swap's install queues exactly
+    // such a second take-up, see `begin_a_take_up`); only once the pin is down does a
+    // take-up with no ask noted begin as the page again, which is the setting's own mode
+    // where no pin stands and no repin asked for one.
     let generation_before = crate::app::seam::config_generation();
     note_the_next_pins_document_mode(true);
     begin_a_take_up();
@@ -989,10 +992,119 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
 
     begin_a_take_up();
     assert!(
+        the_pinned_document_is_full(),
+        "and a second take-up over the standing pin, no repin asked for one, keeps the pin \
+         whole at the setting off"
+    );
+    assert_setting_off_untouched("taken up again over the standing pin at the setting off");
+
+    stand_pin(None);
+    begin_a_take_up();
+    assert!(
         !the_pinned_document_is_full(),
-        "and a take-up no repin asked for starts as the page at the setting off"
+        "and a take-up with no pin standing and no repin asking starts as the page at the \
+         setting off"
     );
     assert_setting_off_untouched("taken up plain at the setting off");
+}
+
+/// A swap's install queues a second take-up for the file it has just installed onto the pin
+/// that is up (`install_pinned_media`'s `PreviewMessage::Pin`), and that second take-up
+/// begins with nothing noted: the repin's ask was taken by the take-up that began the swap
+/// (see `begin_a_take_up`). The second take-up must therefore keep the mode the first began
+/// in — however the setting stands — or a pin forced whole at the setting off comes back as
+/// the page under the transparent media its load answered (the band's checkerboard), and one
+/// forced back to the page at the setting on comes back whole under its raster. The pin
+/// being stood here is what makes the second take-up a swap's rather than a new pin's: with
+/// no pin standing, a take-up with nothing noted starts in the setting's mode, either way.
+#[test]
+fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _full = FullModePutBack::put(false);
+    let _kind = MediaKindPutBack::put(MediaType::Pdf);
+    stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
+    clear_the_next_pins_document_mode();
+    assert!(
+        pinned(),
+        "the pin this test stands its second take-ups over is up"
+    );
+
+    // The setting alone, moved without the pin's fact: `FullModePutBack::put` stands both,
+    // and it is the setting standing apart from the pin's mode that this test is about.
+    let set_setting = |on: bool| {
+        if let Ok(mut config) = CONFIG.lock() {
+            config.pdf_full_mode = on;
+        }
+    };
+    let setting_is_on = || {
+        CONFIG
+            .lock()
+            .map(|config| config.pdf_full_mode)
+            .unwrap_or(false)
+    };
+
+    // At the setting off: a forced-whole take-up, then the swap's second take-up over the
+    // standing pin with nothing noted, which keeps the pin whole.
+    note_the_next_pins_document_mode(true);
+    begin_a_take_up();
+    assert!(
+        the_pinned_document_is_full(),
+        "and the take-up the ask noted stands the pin whole at the setting off"
+    );
+    assert!(!setting_is_on(), "with the setting itself still off");
+    begin_a_take_up();
+    assert!(
+        the_pinned_document_is_full(),
+        "and the swap's second take-up over the standing pin keeps it whole, however the \
+         setting stands"
+    );
+
+    // The setting turned off under a standing pin clears the pin's fact itself
+    // (`apply_config_reload_diff`), so a take-up after that clearing keeps the page it put
+    // the pin back to rather than resurrecting the whole mode from before it.
+    set_the_pins_document_full(false);
+    begin_a_take_up();
+    assert!(
+        !the_pinned_document_is_full(),
+        "and after the setting-off clearing, the standing pin's take-up keeps the page"
+    );
+
+    // Symmetrically at the setting on: a forced-page take-up, then the swap's second
+    // take-up over the standing pin with nothing noted, which keeps the pin as the page.
+    set_setting(true);
+    note_the_next_pins_document_mode(false);
+    begin_a_take_up();
+    assert!(
+        !the_pinned_document_is_full(),
+        "and the take-up the ask noted stands the pin as the page at the setting on"
+    );
+    assert!(setting_is_on(), "with the setting itself still on");
+    begin_a_take_up();
+    assert!(
+        !the_pinned_document_is_full(),
+        "and the swap's second take-up over the standing pin keeps it as the page, however \
+         the setting stands"
+    );
+
+    // With no pin standing there is no pin's own mode to keep: a take-up with nothing noted
+    // starts in the setting's mode, at either standing of the setting — the fact left behind
+    // by the pin that stood here (the page, above) is not carried into it.
+    stand_pin(None);
+    assert!(!pinned(), "and now no pin stands");
+    begin_a_take_up();
+    assert!(
+        the_pinned_document_is_full(),
+        "and with no pin standing, a take-up with nothing noted starts whole at the setting on"
+    );
+    set_setting(false);
+    begin_a_take_up();
+    assert!(
+        !the_pinned_document_is_full(),
+        "and with no pin standing, a take-up with nothing noted starts as the page at the \
+         setting off"
+    );
 }
 
 /// Which page of its own menu a right-click asks a pinned window for: the window's rows on a

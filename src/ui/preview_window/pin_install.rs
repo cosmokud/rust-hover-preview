@@ -1276,10 +1276,12 @@ pub(super) fn take_up_pinned_window_with_facts(
     // `hold_the_picture_on_its_frame`). Every take-up road passes here, the cold pin's included.
     hold_the_picture_on_its_frame(false);
 
-    // The mode this pin starts a document in: the setting's, or the mode a repin asked this
-    // take-up to start in where the pin is being taken up again through its hover in the
-    // other mode (see `begin_a_take_up`). Every road that would load, place or paint this
-    // pin's document asks it from there rather than from the setting.
+    // The mode this pin starts a document in: the setting's where no pin stands, the mode a
+    // repin asked this take-up to start in where the pin is being taken up again through its
+    // hover in the other mode, and the standing pin's own where a swap's install takes the
+    // same pin up again on the file it just installed (see `begin_a_take_up`). Every road
+    // that would load, place or paint this pin's document asks it from there rather than
+    // from the setting.
     begin_a_take_up();
 
     let hover = hover
