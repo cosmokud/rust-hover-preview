@@ -132,6 +132,14 @@ pub(super) fn bubble_click_restores(was_focused: bool, moved: bool) -> bool {
 /// answered the same way on both wherever the two meet (see `shared_menu_row_press`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BubbleMenuRow {
+    /// Hand a pinned document to Chromium's viewer whole, or take it back to the single page this
+    /// app draws itself — `Preview Settings → Document → Pin Mode → Full Mode` turned over from
+    /// the pin's own menu. It stands at the top of a **standing document pin's** menu, over a rule,
+    /// on the chrome's page and on the media's alike, and on no other menu: a bubble has no
+    /// document standing in it to convert, and a kind no document stands behind has no use for
+    /// the row (see `bubble_menu_rows`). It is named for the mode a press switches to, the way
+    /// the maximize is named for what it will do (see `bubble_menu_row_label`).
+    FullMode,
     /// Maximize the window, or restore one that is maximized — one row the way the caption carries
     /// one button: it leaves the same ask with the loop the caption's own maximize button does, so
     /// the two roads reach the same box (see `toggle_pin_maximized`). A collapsed pin has no window
@@ -193,13 +201,25 @@ pub(super) enum BubbleMenuRow {
 /// two places a minimize can put the pin. A pinned window's own menu asks for them only from its
 /// chrome: a right-click out on the media is a hand that has come for the file, and the window's
 /// settings are a strip away rather than in the way of that (see `pin_menu::PinMenuPage`). A
-/// bubble has no chrome to divide, so its menu holds them everywhere.
+/// bubble has no chrome to divide, so its menu holds them everywhere. The document's mode row
+/// above the walk is the one exception: it stands on a standing document pin's menu whichever
+/// page opened it, because the conversion it asks for is a question about the document under
+/// the hand on either page (see `BubbleMenuRow::FullMode`).
 pub(super) fn bubble_menu_rows(
     kind: Option<MediaType>,
     standing: bool,
     settings: bool,
 ) -> Vec<BubbleMenuRow> {
     let mut rows = Vec::with_capacity(14);
+    // A standing document pin's menu opens on the mode the document is held in, over its rule:
+    // the one setting row the media's page carries as well as the chrome's, because a document
+    // is worked in on both — a right-click on the caption and one on the frame around the
+    // viewer ask for the same conversion. A bubble holds no document standing in it, so its
+    // menu opens as it always has (see `FullMode`).
+    if standing && a_document_kind(kind) {
+        rows.push(BubbleMenuRow::FullMode);
+        rows.push(BubbleMenuRow::Separator);
+    }
     // The walk tops every standing window's menu, so the file after this one is one row off the top
     // of it. A bubble has no caption to maximize and no window under the walk, so its hold opens
     // the menu instead.
@@ -243,6 +263,18 @@ pub(super) fn bubble_menu_rows(
     rows
 }
 
+/// Whether a kind is a document a pin can hold whole in Chromium's viewer — a PDF file, an
+/// Office or engine-drawn document, or a book an engine converted whole — and so has the mode
+/// row a standing pin's menu opens on (see `BubbleMenuRow::FullMode`). Asked of the kind alone
+/// rather than of whether a viewer stands there now, so the row is there with Full Mode off
+/// too: off is the state the row switches out of.
+fn a_document_kind(kind: Option<MediaType>) -> bool {
+    matches!(
+        kind,
+        Some(MediaType::Pdf | MediaType::Office | MediaType::Libre | MediaType::Calibre)
+    )
+}
+
 /// What the kind behind the bubble has the `Pause on Minimize` switch at, or nothing where the
 /// kind has no switch: whether a pin the minimize button puts away holds what it is playing
 /// where it stands is a question a film and a sound have an answer to and nothing else has.
@@ -284,6 +316,34 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
     }
 }
 
+/// Turn `Document → Pin Mode → Full Mode` over from a standing document pin's own menu: the
+/// same setting the tray's row writes, published the same way — under the configuration's lock
+/// through `commit_config`, so `ConfigChanged` (and the generation a viewer in another process
+/// watches) precedes everything that follows it, and going off lets go of the standing viewer
+/// at once (`ClosePdfPins` across the seam, `close_the_pins` where this process holds the
+/// pins) while going on is answered by the tick asking for a viewer for the file already
+/// standing (see `shell::tray::commands::toggle_pdf_full_mode`, whose publication this
+/// repeats because that row is the tray's own). Nothing is laid out again for it: a box, a size
+/// and a file are the same ones either way, and what changed is which window fills the band.
+fn toggle_pdf_full_mode() {
+    let full = crate::config::commit_config(|config| {
+        config.pdf_full_mode = !config.pdf_full_mode;
+        config.pdf_full_mode
+    });
+
+    if !full {
+        // In-process mode closes local PDF pins immediately; two-process mode propagates across
+        // the seam (serving viewer receives ClosePdfPins; detached viewers observe
+        // config_generation) — the tray row's own split, for the same reason.
+        if !crate::app::seam::the_rings_are_the_road() {
+            crate::engines::pdf_viewer::close_the_pins();
+        }
+        crate::app::seam::send_preview(PreviewMessage::ClosePdfPins);
+    }
+
+    refresh_preview();
+}
+
 /// What a press on one of the rows a bubble's menu and a pinned window's menu answer does, where
 /// the two answer it the same way — which is every row they both hold but `ToBubble` and `ToTaskbar`,
 /// whose roads are handed in because the two menus walk them differently: a pin already collapsed
@@ -314,6 +374,13 @@ pub(super) fn shared_menu_row_press(
         }
         BubbleMenuRow::NextFile => {
             ask_pin(PinCommand::NextFile);
+            false
+        }
+        // The document's mode turned over with the tray row's own publication, and the menu
+        // goes away with the pick so the pin is seen converting — the viewer let go of going
+        // off, asked for on the next tick going on (see `toggle_pdf_full_mode`).
+        BubbleMenuRow::FullMode => {
+            toggle_pdf_full_mode();
             false
         }
         BubbleMenuRow::PreviousFile => {
@@ -360,7 +427,8 @@ pub(super) fn shared_menu_row_press(
 
 /// What a row of the bubble's menu says: the maximize named for what it will do — the same word
 /// the caption's button answers to, which restores a window it maximized — the hold named the same
-/// way, the two walks named for the file they step to, the switch spelled the way the tray spells
+/// way, a document's mode named for the other one, the two walks named for the file they step
+/// to, the switch spelled the way the tray spells
 /// it, the two places a minimize can put the pin under the words the panel has room for, and the
 /// ways out the same way, both of them named for where they go. A rule carries nothing at all,
 /// because there is nothing on one to read.
@@ -374,6 +442,11 @@ pub(super) fn bubble_menu_row_label(
         BubbleMenuRow::Maximize => "Maximize",
         BubbleMenuRow::Toggle if playing => "Pause",
         BubbleMenuRow::Toggle => "Play",
+        // The document's mode named for the other one: `Preview Mode` while Full Mode holds the
+        // document in Chromium's viewer — the single page this app draws — and `Full Mode`
+        // while it stands as that page, so the row says what a press will do (see `FullMode`).
+        BubbleMenuRow::FullMode if crate::engines::pdf_viewer::pdf_full_mode() => "Preview Mode",
+        BubbleMenuRow::FullMode => "Full Mode",
         BubbleMenuRow::NextFile => "Next File",
         BubbleMenuRow::PreviousFile => "Previous File",
         BubbleMenuRow::Separator => "",

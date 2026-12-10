@@ -105,6 +105,65 @@ fn the_bubble_menu_holds_only_what_has_playback() {
     }
 }
 
+/// A standing document pin's menu opens on the document's mode over a rule — on the chrome's
+/// page and on the media's alike — while a bubble's menu and another kind's menu open as they
+/// always have, and the row is named for the mode a press switches to.
+#[test]
+fn a_standing_document_pin_opens_on_its_mode() {
+    let _room = the_room_to_itself();
+
+    for kind in [
+        MediaType::Pdf,
+        MediaType::Office,
+        MediaType::Libre,
+        MediaType::Calibre,
+    ] {
+        for settings in [true, false] {
+            let rows = bubble_menu_rows(Some(kind), true, settings);
+            assert_eq!(
+                rows[..2],
+                [BubbleMenuRow::FullMode, BubbleMenuRow::Separator],
+                "a {kind:?} pin's menu opens on the mode over a rule, settings {settings}"
+            );
+        }
+        assert!(
+            !bubble_menu_rows(Some(kind), false, true).contains(&BubbleMenuRow::FullMode),
+            "a {kind:?} bubble holds no document standing in it, so its menu opens as it always has"
+        );
+    }
+
+    for kind in [MediaType::StaticImage, MediaType::Video, MediaType::Text] {
+        assert!(
+            !bubble_menu_rows(Some(kind), true, true).contains(&BubbleMenuRow::FullMode),
+            "a {kind:?} pin has no document for the mode to hold"
+        );
+    }
+
+    let was = CONFIG
+        .lock()
+        .map(|config| config.pdf_full_mode)
+        .unwrap_or(true);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pdf_full_mode = true;
+    }
+    assert_eq!(
+        bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
+        "Preview Mode",
+        "with Full Mode on the row names the page a press switches to"
+    );
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pdf_full_mode = false;
+    }
+    assert_eq!(
+        bubble_menu_row_label(BubbleMenuRow::FullMode, false, false),
+        "Full Mode",
+        "and with it off the row names the viewer a press switches to"
+    );
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pdf_full_mode = was;
+    }
+}
+
 /// The menu names the hold for what it will do, the walk for the file it steps to, and the way
 /// out for where it goes: Pause while playing and Play while held, and the taskbar spelled the
 /// way the tray spells it.
