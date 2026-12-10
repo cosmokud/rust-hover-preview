@@ -1083,7 +1083,7 @@ fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
     // The pin's own mode gates the wait as it gates the placement: a pin turned back to the
     // page it draws itself is not waited on for a whole document nobody will open, however
     // the setting stands (see `the_pinned_document_is_full`).
-    if !the_pinned_document_is_full() || !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
+    if !crate::engines::pdf_viewer::whole_pdf_is_owed(path, the_pinned_document_is_full()) {
         return true;
     }
 
@@ -1093,7 +1093,7 @@ fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
         if cancel.load(Ordering::Acquire) {
             return false;
         }
-        if !crate::engines::pdf_viewer::whole_pdf_is_owed(path) {
+        if !crate::engines::pdf_viewer::whole_pdf_is_owed(path, the_pinned_document_is_full()) {
             return true;
         }
 
@@ -2723,9 +2723,9 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
     if matches!(
         routed,
         PreviewType::Document | PreviewType::Libre | PreviewType::Calibre
-    ) && the_pinned_document_is_full()
+    ) && the_take_ups_document_mode()
         && (crate::engines::pdf_viewer::viewer_pdf_for(path).is_some()
-            || crate::engines::pdf_viewer::whole_pdf_is_owed(path))
+            || crate::engines::pdf_viewer::whole_pdf_is_owed(path, the_take_ups_document_mode()))
     {
         return Some(MediaType::Pdf);
     }

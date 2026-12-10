@@ -572,4 +572,4 @@ use video_retire::*;
 use window_proc::*;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

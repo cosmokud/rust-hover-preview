@@ -228,6 +228,9 @@ enum Command {
         /// viewer fills. A handle rather than the type because this crosses a thread.
         owner: isize,
         area: Area,
+        /// The mode this pin stands in (see `open`): carried so a walk asks it of the seat
+        /// rather than of the setting, which is only where a pin's mode starts.
+        full: bool,
     },
     /// **That a box is published for a viewer, and the box itself travels in the cells beside the
     /// channel**: a drag asks on every pointer move and only the last one is a box to be in (see
@@ -375,7 +378,7 @@ fn let_go_of_the_ask(asks: &mut Vec<(PathBuf, isize)>, path: &Path, owner: isize
 /// a navigation, both of which are the viewer thread's and neither of which the caller waits for.
 /// A second ask for the file already asked for is nothing at all — the placement road asks on every
 /// box change, and a viewer is one thing per pin rather than one per move.
-pub(crate) fn open(path: &Path, owner: isize, area: Area) -> bool {
+pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     if path.as_os_str().is_empty() || owner == 0 {
         return false;
     }
@@ -431,6 +434,7 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area) -> bool {
                 path: path.to_path_buf(),
                 owner,
                 area,
+                full,
             })
             .is_ok()
     });
@@ -772,16 +776,20 @@ pub(crate) fn close_all() {
 struct Seat {
     path: PathBuf,
     owner: isize,
+    /// The pin's own document mode when this seat was asked for (see `Command::Open`): a walk
+    /// keeps the viewer only where the pin stands whole on both sides of the step.
+    full: bool,
     life: Life,
     placement: PlacementSync,
     arrived: bool,
 }
 
 impl Seat {
-    fn create(path: &Path, owner: isize, area: Area) -> Self {
+    fn create(path: &Path, owner: isize, area: Area, full: bool) -> Self {
         Self {
             path: path.to_path_buf(),
             owner,
+            full,
             life: Life::Arriving,
             placement: PlacementSync::new(area),
             arrived: false,
@@ -792,11 +800,11 @@ impl Seat {
         self.placement.record(area);
     }
 
-    fn a_walk_keeps_it(&self, path: &Path, owner: isize) -> bool {
+    fn a_walk_keeps_it(&self, path: &Path, owner: isize, full: bool) -> bool {
         self.owner == owner
             && self.path != path
             && self.life == Life::Shown
-            && a_walk_between_documents_keeps_the_viewer(&self.path, path)
+            && a_walk_between_documents_keeps_the_viewer(&self.path, path, self.full, full)
     }
 
     fn replaced_by(&self, path: &Path, owner: isize) -> bool {
@@ -823,6 +831,7 @@ impl Host {
         path: &Path,
         owner: isize,
         area: Area,
+        full: bool,
     ) -> Option<Self> {
         register_class();
 
@@ -881,7 +890,7 @@ impl Host {
         trace(&format!("pdf: navigating to {}", path.display()));
 
         Some(Self {
-            seat: Seat::create(path, owner, area),
+            seat: Seat::create(path, owner, area, full),
             surface,
             deadline,
             answer,
@@ -1248,12 +1257,18 @@ pub(crate) fn pdf_full_mode() -> bool {
 /// begun — which is the whole of what makes a step of a walk read as one document replacing another
 /// rather than as a band emptied and filled again (see `Host::navigates_to`).
 ///
-/// **Both files, and the row.** The viewer is kept only where the *next* file is one this app hands to
-/// Chromium and the one it is showing is one too: a step off a document onto a picture is a browser
-/// that has to go, and the file arriving is the pin's own window from there. A band that is not a
-/// document's at all (the row off) holds no viewer for a walk to keep.
-pub(crate) fn a_walk_between_documents_keeps_the_viewer(showing: &Path, coming: &Path) -> bool {
-    chromium_draws(showing) && chromium_draws(coming)
+/// **Both files, and both modes.** The viewer is kept only where the *next* file is one this app hands to
+/// Chromium and the one it is showing is one too, in the pin's own mode on both sides of the
+/// step: a step off a document onto a picture is a browser that has to go, and the file arriving is
+/// the pin's own window from there. A band that is not a document's at all (the pin standing as the
+/// page) holds no viewer for a walk to keep.
+pub(crate) fn a_walk_between_documents_keeps_the_viewer(
+    showing: &Path,
+    coming: &Path,
+    showing_full: bool,
+    coming_full: bool,
+) -> bool {
+    chromium_draws(showing, showing_full) && chromium_draws(coming, coming_full)
 }
 
 /// The file Chromium is given for `path`, where this app hands a pin to its viewer: the file
@@ -1345,8 +1360,12 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
     }
 }
 
-/// Whether a pin of `path` is still owed the whole document: the row is on, a ranged engine
-/// draws the file, and its whole conversion is neither landed nor turned down.
+/// Whether a pin of `path` is still owed the whole document: `full` — the mode that pin
+/// itself stands in, which is the setting at its take-up and its menu's to turn over since
+/// (see `the_pinned_document_is_full`) — a ranged engine draws the file, and its whole
+/// conversion is neither landed nor turned down. Asked with the pin's mode rather than the
+/// setting's, so a pin switched whole from its own menu commissions the conversion it is
+/// owed however the setting stands, and one switched back to the page does not wait on one.
 ///
 /// This is the wait behind a pin of such a file — a settled take-up stands on the hover's
 /// first page, a cold pin or a walk stands on what it had, and the whole conversion runs
@@ -1354,11 +1373,10 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
 /// its page for the document in one step; turned down, it keeps the page and the wait comes
 /// down, because a document whose whole conversion failed is still a document the hover
 /// could show.
-pub(crate) fn whole_pdf_is_owed(path: &Path) -> bool {
-    pdf_full_mode()
-        && ranged_engine_for(path).is_some_and(|engine| {
-            !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
-        })
+pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
+    full && ranged_engine_for(path).is_some_and(|engine| {
+        !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
+    })
 }
 
 /// Ask the engine for the whole document for `path`, where a pin is owed one
@@ -1375,12 +1393,15 @@ pub(crate) fn request_the_whole_pdf(path: &Path) {
 }
 
 /// Whether this file is one a pin hands to Chromium's viewer: a file `viewer_pdf_for` resolves,
-/// and `Document → Pin Mode → Full Mode` on (see `pdf_full_mode`).
+/// and `full` — the pin's own mode, the setting at its take-up and its menu's to turn over
+/// since. Asked with the pin's mode rather than the setting's, so a pin switched whole from
+/// its own menu walks as a reader however the setting stands.
 ///
-/// Read where a walk asks whether its browser is kept and where a pinned document's frame is worked
-/// out, and nowhere else.
-pub(crate) fn chromium_draws(path: &Path) -> bool {
-    pdf_full_mode() && viewer_pdf_for(path).is_some()
+/// Read where a walk asks whether its browser is kept, on the viewer thread, which is the
+/// road that has no pin of its own to ask: the mode travels with the ask (`Command::Open`)
+/// and stands on the seat it made.
+pub(crate) fn chromium_draws(path: &Path, full: bool) -> bool {
+    full && viewer_pdf_for(path).is_some()
 }
 
 /// Whether a placement is owed for this pin's band rather than one already made — the one question the
@@ -1534,7 +1555,12 @@ fn viewer_thread(commands: Receiver<Command>) {
 
         match commands.recv_timeout(wait) {
             Ok(Command::Shutdown) => break,
-            Ok(Command::Open { path, owner, area }) => {
+            Ok(Command::Open {
+                path,
+                owner,
+                area,
+                full,
+            }) => {
                 // **A walk between two documents is a navigation rather than a newborn viewer.** The
                 // standing browser is stepped onto the file that arrived and the band is never empty
                 // in between: what the pin shows while the next page comes is the page before it (see
@@ -1544,7 +1570,7 @@ fn viewer_thread(commands: Receiver<Command>) {
                 let stepped = {
                     match hosts
                         .iter_mut()
-                        .find(|host| host.seat.a_walk_keeps_it(&path, owner))
+                        .find(|host| host.seat.a_walk_keeps_it(&path, owner, full))
                     {
                         Some(host) => host.navigates_to(&path),
                         None => false,
@@ -1580,9 +1606,9 @@ fn viewer_thread(commands: Receiver<Command>) {
                         }
                     }
 
-                    let host = environment
-                        .as_ref()
-                        .and_then(|environment| Host::create(environment, &path, owner, area));
+                    let host = environment.as_ref().and_then(|environment| {
+                        Host::create(environment, &path, owner, area, full)
+                    });
 
                     if host.is_none() {
                         trace(&format!("pdf: no viewer for {}", path.display()));
@@ -1845,7 +1871,7 @@ mod tests {
         )
         .expect("a kept hover page");
         assert!(
-            whole_pdf_is_owed(&source),
+            whole_pdf_is_owed(&source, true),
             "a ranged hover alone still owes the pin its whole document"
         );
         assert_eq!(
@@ -1869,7 +1895,7 @@ mod tests {
             "the whole document is the file the viewer is given"
         );
         assert!(
-            !whole_pdf_is_owed(&source),
+            !whole_pdf_is_owed(&source, true),
             "and a whole document in hand is owed nothing"
         );
         assert!(
@@ -1885,16 +1911,229 @@ mod tests {
         // coming keeps the hover's page rather than waiting on it for good.
         let refused = folder.join("pin-viewer-whole-refused.wpd");
         std::fs::write(&refused, b"a document").expect("a written document");
-        assert!(whole_pdf_is_owed(&refused), "nothing asked for yet is owed");
+        assert!(
+            whole_pdf_is_owed(&refused, true),
+            "nothing asked for yet is owed"
+        );
         document_cache::refuse(&refused, &whole);
         assert!(
-            !whole_pdf_is_owed(&refused),
+            !whole_pdf_is_owed(&refused, true),
             "a whole turns down ends the owing"
         );
         assert_eq!(viewer_pdf_for(&refused), None, "and opens nothing");
 
         document_cache::forget(&refused, &whole);
         let _ = std::fs::remove_file(&refused);
+    }
+
+    /// The whole conversion is owed to the pin's own mode, however the setting stands: with
+    /// `Document → Pin Mode → Full Mode` off a pin switched whole from its own menu is owed
+    /// the conversion its viewer will open, and with it on a pin switched back to the page
+    /// is owed nothing — for a ranged LibreOffice or ArtCraft document (`.docx`, `.doc`,
+    /// `.pptx`, `.xlsx` and the render engine's own list alike) exactly as for a page.
+    ///
+    /// What a kind resolves to once the whole conversion has landed is per kind and is the
+    /// rest of the matrix: a ranged engine's whole document under the `-full` name, a
+    /// cached-whole engine's (ONLYOFFICE's one conversion, a book engine's) under its own,
+    /// a page to itself — and Microsoft Office, whose tier exports one page by design, to
+    /// nothing in either mode, so a pin standing whole on such a document holds its flag
+    /// and its menu row and no viewer, exactly as it does with the setting on.
+    #[test]
+    fn the_whole_conversion_is_owed_to_the_pins_mode_not_the_settings() {
+        use crate::engines::document_cache;
+
+        // The choice and the setting this test seeds are process-wide ones other tests
+        // read — the latched engine choice above all — so it takes the suite's room like
+        // the window tests that seed them do: one at a time with every test that stands a
+        // pin or seeds the configuration (see `preview_window::tests::the_room_to_itself`).
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+
+        // The dimensions probe is WinRT, which this thread takes the way a loader does:
+        // a stored whole document resolves only where the probe can read it (see
+        // `a_hover_first_page_is_not_the_whole_document_a_pin_opens`).
+        crate::readers::pdf_preview::initialize_apartment();
+
+        // The setting and the engine choice, put where this test asks and put back when it
+        // is done: the setting because the pin's mode must not be read from it, the choice
+        // because `office_formats::page_engine` answers from the latched one (see
+        // `libre_formats`'s own seeding of the same pair).
+        let (setting_was, engine_was) = {
+            let config = crate::CONFIG.lock().expect("the configuration");
+            (config.pdf_full_mode, config.office_engine)
+        };
+        let put = |setting: bool, engine: OfficeEngine| {
+            if let Ok(mut config) = crate::CONFIG.lock() {
+                config.pdf_full_mode = setting;
+                config.office_engine = engine;
+            }
+            crate::config::config::latch_engines();
+        };
+        let forget_every_engine = |path: &Path| {
+            for engine in [
+                OfficeEngine::MicrosoftOffice,
+                OfficeEngine::LibreOffice,
+                OfficeEngine::OnlyOffice,
+                OfficeEngine::WordCraft,
+                OfficeEngine::GridCraft,
+                OfficeEngine::DeckCraft,
+            ] {
+                document_cache::forget(path, engine.as_str());
+                document_cache::forget(path, &document_cache::whole_engine(engine.as_str()));
+            }
+        };
+
+        let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+
+        // A ranged document of the render engine's own list: owed exactly when the pin
+        // stands whole, at the setting either way.
+        let ranged = folder.join("pin-viewer-mode-owed.wpd");
+        std::fs::write(&ranged, b"a document").expect("a written document");
+        forget_every_engine(&ranged);
+        for setting in [false, true] {
+            put(setting, engine_was);
+            assert!(
+                whole_pdf_is_owed(&ranged, true),
+                "setting {setting}: a pin standing whole is owed the whole conversion"
+            );
+            assert!(
+                !whole_pdf_is_owed(&ranged, false),
+                "setting {setting}: a pin standing as the page is owed nothing"
+            );
+        }
+        forget_every_engine(&ranged);
+        let _ = std::fs::remove_file(&ranged);
+
+        // The Office families, under every engine the choice can name: owed exactly where
+        // the engine in effect ranges its hover, at the setting off — the forced-whole pin
+        // this is for — and never where the pin stands as the page.
+        for name in [
+            "mode-owed.docx",
+            "mode-owed.doc",
+            "mode-owed.pptx",
+            "mode-owed.xlsx",
+        ] {
+            let source = folder.join(name);
+            std::fs::write(&source, b"a document").expect("a written document");
+            for engine in [
+                OfficeEngine::MicrosoftOffice,
+                OfficeEngine::LibreOffice,
+                OfficeEngine::OnlyOffice,
+                OfficeEngine::ArtCraft,
+            ] {
+                forget_every_engine(&source);
+                put(false, engine);
+                let in_effect = crate::formats::office_formats::page_engine(&source);
+                let ranged = in_effect.is_some_and(|engine| engine.ranges_hover());
+                assert_eq!(
+                    whole_pdf_is_owed(&source, true),
+                    ranged,
+                    "{name} under {engine:?} (in effect {in_effect:?}), setting off: owed \
+                     exactly where the engine ranges its hover"
+                );
+                assert!(
+                    !whole_pdf_is_owed(&source, false),
+                    "{name} under {engine:?}: a pin standing as the page is owed nothing"
+                );
+
+                // What the pin resolves to once a whole PDF is in the cache, per kind.
+                match in_effect {
+                    Some(OfficeEngine::MicrosoftOffice) => {
+                        // By design in both modes: a page another engine drew is never
+                        // opened as this engine's work, however the pin stands.
+                        let whole =
+                            document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
+                        document_cache::store(
+                            &source,
+                            &whole,
+                            document_cache::PageKind::Pdf,
+                            ONE_PAGE_PDF.as_bytes(),
+                        )
+                        .expect("a kept whole document");
+                        assert_eq!(
+                            viewer_pdf_for(&source),
+                            None,
+                            "{name}: Microsoft Office resolves to no viewer file"
+                        );
+                        assert!(
+                            !chromium_draws(&source, true),
+                            "{name}: and so no mode hands it to Chromium"
+                        );
+                    }
+                    Some(engine) if engine.ranges_hover() => {
+                        let whole = document_cache::whole_engine(engine.as_str());
+                        let kept = document_cache::store(
+                            &source,
+                            &whole,
+                            document_cache::PageKind::Pdf,
+                            ONE_PAGE_PDF.as_bytes(),
+                        )
+                        .expect("a kept whole document");
+                        assert_eq!(
+                            viewer_pdf_for(&source),
+                            Some(kept.path.clone()),
+                            "{name}: a ranged whole conversion landed is the file the viewer is given"
+                        );
+                        assert!(
+                            chromium_draws(&source, true),
+                            "{name}: and a pin standing whole hands it to Chromium, setting off"
+                        );
+                        assert!(
+                            !chromium_draws(&source, false),
+                            "{name}: while a pin standing as the page does not"
+                        );
+                    }
+                    Some(OfficeEngine::OnlyOffice) => {
+                        // No page selection to ask for: the one conversion is whole already
+                        // and is kept under the engine's own name, owed nothing.
+                        let kept = document_cache::store(
+                            &source,
+                            OfficeEngine::OnlyOffice.as_str(),
+                            document_cache::PageKind::Pdf,
+                            ONE_PAGE_PDF.as_bytes(),
+                        )
+                        .expect("a kept whole document");
+                        assert_eq!(
+                            viewer_pdf_for(&source),
+                            Some(kept.path.clone()),
+                            "{name}: ONLYOFFICE's cached conversion is the file the viewer is given"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            forget_every_engine(&source);
+            let _ = std::fs::remove_file(&source);
+        }
+
+        // The kinds that are whole already owe nothing in either mode: a page resolves to
+        // itself, and a book nothing has converted yet resolves to nothing.
+        put(false, engine_was);
+        let page = Path::new("mode-owed-page.pdf");
+        assert!(
+            !whole_pdf_is_owed(page, true),
+            "a page is owed no conversion"
+        );
+        assert!(
+            chromium_draws(page, true),
+            "and a pin standing whole hands a page to Chromium, setting off"
+        );
+        assert!(
+            !chromium_draws(page, false),
+            "while a pin standing as the page does not"
+        );
+        let book = Path::new("mode-owed-book.epub");
+        assert!(
+            !whole_pdf_is_owed(book, true),
+            "a book's conversion is whole already: nothing is owed"
+        );
+        assert_eq!(
+            viewer_pdf_for(book),
+            None,
+            "and an unconverted book resolves to nothing"
+        );
+
+        put(setting_was, engine_was);
     }
 
     /// It is revealed exactly once, and only by a document that arrived **at a box its pin published
@@ -2344,6 +2583,7 @@ mod tests {
                     width: 100,
                     height: 100,
                 },
+                true,
             ),
             "an unconverted document opens nothing"
         );
@@ -2394,7 +2634,7 @@ mod tests {
         fn open(seats: &mut Vec<Seat>, path: &str, owner: isize, area: Area) -> bool {
             let stepped = seats
                 .iter_mut()
-                .find(|seat| seat.a_walk_keeps_it(Path::new(path), owner));
+                .find(|seat| seat.a_walk_keeps_it(Path::new(path), owner, true));
 
             if let Some(seat) = stepped {
                 seat.path = PathBuf::from(path);
@@ -2405,7 +2645,7 @@ mod tests {
             }
 
             seats.retain(|seat| !seat.replaced_by(Path::new(path), owner));
-            seats.push(Seat::create(Path::new(path), owner, area));
+            seats.push(Seat::create(Path::new(path), owner, area, true));
 
             false
         }
@@ -2458,7 +2698,7 @@ mod tests {
         // **A step onto a file that is not a page of Chromium's is not one it keeps.** The viewer is
         // taken down and another document asked for, which is the road a walk off a document onto a
         // picture has always been.
-        let mut seats = vec![Seat::create(Path::new("b.pdf"), pin, the_inset_band)];
+        let mut seats = vec![Seat::create(Path::new("b.pdf"), pin, the_inset_band, true)];
         seats[0].life = Life::Shown;
         assert!(!open(&mut seats, "c.png", pin, the_band_before));
         assert_eq!(
@@ -2469,7 +2709,7 @@ mod tests {
         assert_eq!(seats[0].path, Path::new("c.png"));
 
         // Another pin's document is another document, and no file of this pin's takes it down.
-        let other = Seat::create(Path::new("b.pdf"), 9_100_012, the_inset_band);
+        let other = Seat::create(Path::new("b.pdf"), 9_100_012, the_inset_band, true);
         assert!(!other.replaced_by(Path::new("c.pdf"), pin));
         assert!(!other.replaced_by(Path::new("b.pdf"), other.owner));
         assert!(other.replaced_by(Path::new("c.pdf"), other.owner));

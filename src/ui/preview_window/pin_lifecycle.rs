@@ -1003,10 +1003,23 @@ pub(super) static PIN_FULL_MODE_NEXT: Mutex<Option<bool>> = Mutex::new(None);
 ///
 /// Asked where a document would be loaded as a page rather than a raster, placed, painted or
 /// kept across a walk, in place of the setting it was read from while every pin held the
-/// setting's mode (see `engines::pdf_viewer::chromium_draws`, which stays the setting's own
-/// question for the roads that are not a pin's).
+/// setting's mode. The one road that is not a pin's — the viewer thread's walk, which has no
+/// pin to ask — is handed the mode with the ask instead (`engines::pdf_viewer::open`).
 pub(super) fn the_pinned_document_is_full() -> bool {
     PIN_DOCUMENT_FULL.load(Ordering::Acquire)
+}
+
+/// The document mode a take-up in flight starts in: the standing pin's own where one
+/// stands (a swap), and the mode the next take-up starts in where none does — the setting,
+/// or a repin's ask (see `the_pinned_document_is_full` and `the_next_take_ups_document_mode`).
+/// Asked where a pin is being built and its own fact is not written yet: the placeholder
+/// swap at its take-up, and the kind a cold pin's stand-in anticipates for it.
+pub(super) fn the_take_ups_document_mode() -> bool {
+    if pinned() {
+        the_pinned_document_is_full()
+    } else {
+        the_next_take_ups_document_mode()
+    }
 }
 
 /// The mode the next take-up starts in, without taking it: the mode a repin has asked for
@@ -3848,7 +3861,12 @@ pub(super) fn open_the_pins_pdf_viewer(
         return;
     }
 
-    crate::engines::pdf_viewer::open(path, window.0 as isize, the_documents_area(content, dpi));
+    crate::engines::pdf_viewer::open(
+        path,
+        window.0 as isize,
+        the_documents_area(content, dpi),
+        the_pinned_document_is_full(),
+    );
 }
 
 /// Whether the pair — the pin's band and the document that belongs in it — has come apart, which is a

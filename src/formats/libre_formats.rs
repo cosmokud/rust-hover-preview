@@ -286,6 +286,11 @@ mod tests {
     /// this app's, and it is what this asserts.
     #[test]
     fn an_office_document_is_one_engine_or_the_others() {
+        // The choice seeded below is process-wide and latched, and other tests seed it too:
+        // the suite's room keeps one seeder at a time (see
+        // `preview_window::tests::the_room_to_itself`).
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+
         // What the app's own `config.ini` holds is not what this test is about: it asks the
         // machine, and the setting is pinned to the one that asks the machine.
         if let Ok(mut config) = CONFIG.lock() {

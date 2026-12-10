@@ -566,7 +566,7 @@ thread_local! {
 /// # Panics
 ///
 /// If this thread is already inside the room (see `two_window_tests_at_once`).
-pub(super) fn the_room_to_itself() -> RoomToItself {
+pub(crate) fn the_room_to_itself() -> RoomToItself {
     // Asked before the lock and not after it: a second take on one thread blocks for ever on
     // `std::sync::Mutex` rather than telling anyone what it did, so the question has to be put
     // where the answer still costs nothing.
@@ -607,7 +607,7 @@ pub(super) fn the_room_to_itself() -> RoomToItself {
 /// What `the_room_to_itself` hands out, held for the length of the test's body and put down when
 /// it goes out of scope — including when the body panics, which is what keeps one failure from
 /// becoming every window test after it.
-pub(super) struct RoomToItself {
+pub(crate) struct RoomToItself {
     /// Held for the length of the body and never read: the field is the exclusion, and its `Drop`
     /// is what lets the next test in. A `Drop` of the type's own runs before the field's does, so
     /// the record above it is cleared while the lock is still held, and no test can find the room
