@@ -9,16 +9,10 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
-    // A release build links over `rust-hover-preview.exe`, which Windows will
-    // not allow while the app is up: the link fails with "Access is denied"
-    // and the build has to be run again. Ending a running copy here, before
-    // the crate is compiled and linked, is what lets `cargo build --release`
-    // replace the binary in one pass. Watching `src` above is what brings this
-    // script back for the rebuilds that need it.
-    #[cfg(target_os = "windows")]
-    if env::var("PROFILE").as_deref() == Ok("release") {
-        stop_running_app();
-    }
+    // No process-killing here: ending a running app belongs to the scripts that build
+    // the final binary (`scripts/build-release.ps1`, `build-installers.ps1`). A build
+    // script cannot tell `cargo test --release` from `cargo build --release` — both
+    // arrive as `PROFILE=release` — so killing here would murder the app on tests too.
 
     // The commit this build is of, stamped into the executable so that a binary can be told from
     // the one another checkout linked over it at the shared target dir (see
@@ -116,28 +110,5 @@ fn the_commit() -> String {
         "unknown".to_owned()
     } else {
         commit
-    }
-}
-
-/// Ends a running copy of the app so a release build can replace its binary.
-/// Nothing is reported when the app is not running, which is the usual case.
-#[cfg(target_os = "windows")]
-fn stop_running_app() {
-    use std::os::windows::process::CommandExt;
-
-    /// CREATE_NO_WINDOW, so a build started from an IDE shows no console flash.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    let image = concat!(env!("CARGO_PKG_NAME"), ".exe");
-    let stopped = Command::new("taskkill")
-        .args(["/F", "/IM", image])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .is_ok_and(|status| status.success());
-
-    if stopped {
-        println!("cargo:warning=Stopped the running {image} before rebuilding");
     }
 }

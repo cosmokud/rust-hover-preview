@@ -3,6 +3,17 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
+# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
+# running binary, so the link would fail with "Access is denied" at the very end of the
+# build. Lives here rather than in `build.rs` because a build script cannot tell a final
+# binary build from `cargo test --release`, and tests must not kill the app.
+function Stop-RunningApp {
+    $null = & taskkill /F /IM rust-hover-preview.exe 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "Stopped the running rust-hover-preview.exe so the link can replace it."
+    }
+}
+
 if (-not (Get-Command cargo-packager -ErrorAction SilentlyContinue)) {
     Write-Host "cargo-packager not found. Installing with cargo..."
     cargo install cargo-packager --locked --version 0.11.8
@@ -45,6 +56,7 @@ Write-Host "Building NSIS installer..."
 # shared target dir is opted out of here rather than followed. CI is unaffected: there the
 # default target dir is this same directory.
 $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
+Stop-RunningApp
 cargo packager --profile github --formats nsis
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE

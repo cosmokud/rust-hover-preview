@@ -13,6 +13,10 @@
 # read again and a mismatch is an error rather than a binary to launch: an exe that cannot say it
 # is this checkout's is the bug this script exists for.
 #
+# Stopping a running copy so the link can replace its exe lives here (and in
+# `build-installers.ps1`), not in `build.rs`: a build script cannot tell this build from
+# `cargo test --release`, and tests must not kill the app.
+#
 # Nothing here is interactive: `cargo metadata` and `git` answer into variables, cargo's own output
 # is the console's, and `-Run` starts the app in place of a shell one-liner.
 [CmdletBinding()]
@@ -67,6 +71,16 @@ function Get-Stamp([string]$Path) {
     return "" + (Get-Item -LiteralPath $Path).VersionInfo.Comments
 }
 
+# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
+# running binary, so the link would fail with "Access is denied" at the very end of the
+# build. Nothing is reported when no copy is running, which is the usual case.
+function Stop-RunningApp {
+    $null = & taskkill /F /IM rust-hover-preview.exe 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "build-release: stopped the running rust-hover-preview.exe so the link can replace it"
+    }
+}
+
 $metadata = & cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
@@ -88,6 +102,7 @@ if ($stamp -ne $head) {
     (Get-Item -LiteralPath (Join-Path $repoRoot "src\main.rs")).LastWriteTime = Get-Date
     (Get-Item -LiteralPath (Join-Path $repoRoot "build.rs")).LastWriteTime = Get-Date
 }
+Stop-RunningApp
 
 $clock = [System.Diagnostics.Stopwatch]::StartNew()
 & cargo build --release @Rest | Out-Host
