@@ -673,6 +673,102 @@ mod tests {
         );
     }
 
+    /// The hover and whole conversions through the worker, against the installed CLIs:
+    /// `RHP_CLI_PROBE="deckcraft=C:\\docs\\talk.pptx;gridcraft=C:\\docs\\book.xlsx;wordcraft=C:\\docs\\report.docx"`
+    /// then `cargo test -- --ignored --nocapture cli_conversion_probe`. Each engine named is
+    /// asked first for its hover page and then for the whole document, and what came back is
+    /// printed with its page count, which is the whole of what the split keys promise: the
+    /// hover's artifact is one page, the whole's is the document.
+    #[test]
+    #[ignore = "starts the installed ArtCraft CLIs for the files named in RHP_CLI_PROBE"]
+    fn cli_conversion_probe() {
+        let Ok(list) = std::env::var("RHP_CLI_PROBE") else {
+            println!("set RHP_CLI_PROBE to engine=path pairs, separated by ';'");
+            return;
+        };
+
+        for pair in list
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+        {
+            let Some((name, file)) = pair.split_once('=') else {
+                continue;
+            };
+            let engine = match name.trim() {
+                "wordcraft" => OfficeEngine::WordCraft,
+                "gridcraft" => OfficeEngine::GridCraft,
+                "deckcraft" => OfficeEngine::DeckCraft,
+                other => {
+                    println!("{other}: not an ArtCraft engine name");
+                    continue;
+                }
+            };
+            let path = Path::new(file.trim());
+            println!("\n--- {name} {} ---", path.display());
+
+            if !available(engine) {
+                println!("{name}: no program installed");
+                continue;
+            }
+
+            let asked = |whole: bool, started: &std::time::Instant| {
+                if whole {
+                    request_whole(path, engine);
+                } else {
+                    request(path, engine);
+                }
+                loop {
+                    let page = if whole {
+                        whole_rendered_page(path, engine)
+                    } else {
+                        rendered_page(path, engine)
+                    };
+                    if let Some(page) = page {
+                        return Some(page);
+                    }
+                    let refused = if whole {
+                        whole_refused(path, engine)
+                    } else {
+                        refused(path, engine)
+                    };
+                    if refused || started.elapsed() > Duration::from_secs(90) {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            };
+
+            for whole in [false, true] {
+                let label = if whole { "whole" } else { "hover" };
+                let started = std::time::Instant::now();
+                match asked(whole, &started) {
+                    Some(page) => {
+                        let bytes = std::fs::read(&page).unwrap_or_default();
+                        let text = String::from_utf8_lossy(&bytes);
+                        let pages: Vec<&str> = text
+                            .split("/Count ")
+                            .skip(1)
+                            .take(2)
+                            .map(|rest| {
+                                rest.split(|c: char| !c.is_ascii_digit())
+                                    .next()
+                                    .unwrap_or("")
+                            })
+                            .collect();
+                        println!(
+                            "{label}: {} ({} bytes) in {:?}, /Count {pages:?}",
+                            page.display(),
+                            bytes.len(),
+                            started.elapsed()
+                        );
+                    }
+                    None => println!("{label}: nothing — refused or timed out"),
+                }
+            }
+        }
+    }
+
     /// Every engine this module draws for is a CLI engine with a program of its own.
     #[test]
     fn every_listed_engine_is_a_cli_engine_with_its_own_program() {
