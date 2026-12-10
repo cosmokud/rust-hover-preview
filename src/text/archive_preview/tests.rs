@@ -522,9 +522,9 @@ fn every_row_holds_what_a_hover_cuts_off() {
     );
 }
 
-/// The listing as text is the header and every row the painted page shows — indent, name
-/// and size, with no icon glyph for a copy to carry away — so a pinned archive can be
-/// selected, copied and searched exactly as it is read on screen.
+/// The listing as text is the header and every row the painted page shows — each row's
+/// icon glyph, indent, name and size — so a pinned archive can be selected, copied and
+/// searched exactly as it is read on screen, glyphs kept.
 #[test]
 fn the_listing_as_text_is_the_header_and_its_rows() {
     let dir = scratch("listing-text");
@@ -538,6 +538,16 @@ fn the_listing_as_text_is_the_header_and_its_rows() {
         ],
     );
 
+    // A row's glyph stands in front of its name, the header's before the archive's name,
+    // where the machine has an icon face to draw them in — the painted page's condition.
+    let glyph = |c: char| {
+        if icon_face().is_some() {
+            format!("{c}  ")
+        } else {
+            String::new()
+        }
+    };
+
     let text = listing_text(&path).expect("a listing as text");
     let lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
 
@@ -545,20 +555,21 @@ fn the_listing_as_text_is_the_header_and_its_rows() {
         lines,
         [
             format!(
-                "sample.zip · 3 files · 1 folder · {}",
+                "{}sample.zip · 3 files · 1 folder · {}",
+                glyph(ICON_ARCHIVE),
                 format_size(10 + 2048 + 3)
             ),
-            "docs".to_string(),
-            format!("   photo.png  {}", format_size(2048)),
-            format!("   report.txt  {}", format_size(10)),
-            format!("readme.txt  {}", format_size(3)),
+            format!("{}docs", glyph(ICON_FOLDER)),
+            format!("   {}photo.png  {}", glyph(ICON_IMAGE), format_size(2048)),
+            format!("   {}report.txt  {}", glyph(ICON_FILE), format_size(10)),
+            format!("{}readme.txt  {}", glyph(ICON_FILE), format_size(3)),
         ],
         "the header a reader sees, then its folders and files with their sizes"
     );
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))),
-        "no icon glyph rides along in the text: {lines:?}"
-    );
+    if icon_face().is_some() {
+        assert!(
+            lines.iter().any(|line| line.contains(ICON_FOLDER)),
+            "the folder row kept its glyph: {lines:?}"
+        );
+    }
 }

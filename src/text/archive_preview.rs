@@ -136,11 +136,11 @@ pub(crate) fn render(
 ///
 /// This is the text a pinned archive is worked in as (see the loader's pinned arm in
 /// `load_archive_preview`): the same words the painted page shows — the header's own
-/// pieces, each row's indent, name, its `(encrypted)` mark where there is one and its size
-/// — with the icons left out, because an icon glyph is decoration a copy would carry into
-/// whatever it is pasted in. Nothing here is cut to a box: a name too long for the window
-/// wraps in the page the way a long line of a text file does, and a copy takes the whole
-/// line either way.
+/// pieces, each row's indent, name, its `(encrypted)` mark where there is one and its
+/// size — with the row's icon glyph in front of it, the same glyph the painted page
+/// draws, on the machines that have an icon face to draw it in. Nothing here is cut to
+/// a box: a name too long for the window wraps in the page the way a long line of a text
+/// file does, and a copy takes the whole line either way.
 pub(crate) fn listing_text(path: &Path) -> Option<String> {
     let listing = archive_listing::listing_for(path, None)?;
     let name = file_name(path);
@@ -148,13 +148,25 @@ pub(crate) fn listing_text(path: &Path) -> Option<String> {
     let tree = Tree::build(&listing.entries);
     let (files, folders) = tree.counts();
 
-    let mut lines: Vec<String> = vec![header_parts(&listing, &name, files, folders)
+    // The glyphs are the painted page's, kept: a row's icon stands where the painted row
+    // stands it, before its name, and the header's archive glyph before its name — on a
+    // machine with no icon face neither page draws one, and neither text carries one.
+    let glyphs = icon_face().is_some();
+    let mut header: String = header_parts(&listing, &name, files, folders)
         .iter()
         .map(|part| part.text.as_str())
-        .collect()];
+        .collect();
+    if glyphs {
+        header = format!("{ICON_ARCHIVE}  {header}");
+    }
+    let mut lines: Vec<String> = vec![header];
 
     for row in tree.every_row() {
         let mut line = " ".repeat(INDENT_SPACES as usize * row.depth);
+        if glyphs {
+            line.push(icon_glyph(row.is_dir, &row.name));
+            line.push_str("  ");
+        }
         line.push_str(&row.name);
         if row.encrypted {
             line.push_str(ENCRYPTED_MARK);

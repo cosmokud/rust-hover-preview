@@ -1605,7 +1605,7 @@ fn a_pinned_archive_is_a_page_of_text() {
     assert!(
         painted
             .first()
-            .is_some_and(|line| line.starts_with("sample.zip")),
+            .is_some_and(|line| line.contains("sample.zip")),
         "painted from the listing's header: {painted:?}"
     );
     assert!(
@@ -1614,7 +1614,7 @@ fn a_pinned_archive_is_a_page_of_text() {
     );
     let copied = copied.expect("a copy out of a pinned archive");
     assert!(
-        copied.starts_with("sample.zip") && copied.contains("report.txt"),
+        copied.contains("sample.zip") && copied.contains("report.txt"),
         "a copy with nothing selected is the whole listing: {copied:?}"
     );
     assert_eq!(
