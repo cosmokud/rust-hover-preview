@@ -680,6 +680,7 @@ fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
 fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() {
     let _room = the_room_to_itself();
 
+    let _config_file = ConfigFilePutBack::take();
     let _put_back = PutBack(take_pin_for_a_test());
     let _full = FullModePutBack::put(true);
     let _kind = MediaKindPutBack::put(MediaType::Pdf);
@@ -691,6 +692,34 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
             .lock()
             .map(|config| config.pdf_full_mode)
             .unwrap_or(false)
+    };
+
+    // The setting's own file, seeded at on in this test's own folder: a press or a take-up
+    // that went through the road the tray's `Document → Pin Mode → Full Mode` takes
+    // (`commit_config`) would rewrite it, bump the configuration generation and publish
+    // `ConfigChanged` — so the file's bytes, the tray's snapshot, the generation and the
+    // preview channel are all read around every press and take-up below, and none may move.
+    let config_file = crate::config::config::AppConfig::config_path()
+        .expect("the test's own config folder names a file");
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        config.save();
+    }
+    let config_on_disk = std::fs::read(&config_file).expect("the seeded configuration was written");
+    let assert_setting_untouched = |place: &str| {
+        assert!(
+            full_mode(),
+            "{place}: the setting itself is untouched: still on in the configuration"
+        );
+        assert!(
+            crate::config::snapshot().pdf_full_mode,
+            "{place}: and still on in the snapshot the tray menu is painted from"
+        );
+        assert_eq!(
+            std::fs::read(&config_file).expect("the configuration file is there"),
+            config_on_disk,
+            "{place}: and the file on disk was never rewritten"
+        );
     };
 
     // From the chrome: `Preview Mode` over a rule, and the press asks for the page — with the
@@ -708,27 +737,58 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
         "and a rule stands under it, parting it from the walk"
     );
     let (x, y) = menu_row_point(&paint, 0);
+    let (sender, published) = std::sync::mpsc::channel();
+    let previous_sender = crate::app::seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .replace(sender);
+    let generation_before = crate::app::seam::config_generation();
+    let pressed = unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) };
+    let generation_after = crate::app::seam::config_generation();
+    *crate::app::seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|held| held.into_inner()) = previous_sender;
+    assert!(pressed, "a hand on the mode row is the menu's own");
     assert!(
-        unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
-        "a hand on the mode row is the menu's own"
+        !published
+            .try_iter()
+            .any(|message| matches!(message, crate::app::seam::PreviewMessage::ConfigChanged)),
+        "and no ConfigChanged was published: the press is a per-pin ask, not a setting \\
+         the tray's row would publish"
+    );
+    assert_eq!(
+        generation_after, generation_before,
+        "and the configuration generation did not move: `commit_config` \\
+         (save, bump, publish) was never entered"
     );
     assert!(
         !pin_menu_is_open(),
         "and the menu goes away with the pick, so the pin is seen ending and coming back"
     );
-    assert!(
-        full_mode(),
-        "and the setting itself is untouched: still on, however this pin now stands"
-    );
+    assert_setting_untouched("from the chrome");
     assert_eq!(
         crate::app::seam::take_the_repin_ask(),
         Some((path.clone(), false)),
         "and the pin was asked to be taken up again on its file through a hover, starting as the page, never converted where it stands"
     );
 
-    // The take-up that ask makes would stand the pin in the mode it carries; stood here by
-    // hand, it is the pin the frame's press is made on.
-    set_the_pins_document_full(false);
+    // The take-up that ask makes, as the loop makes it: the mode the ask carries is noted
+    // and the take-up beginning consumes it into the pin's own mode (see
+    // `begin_a_take_up`), leaving the setting where it stood. It is the pin the frame's
+    // press below is made on.
+    let generation_before = crate::app::seam::config_generation();
+    note_the_next_pins_document_mode(false);
+    begin_a_take_up();
+    assert_eq!(
+        crate::app::seam::config_generation(),
+        generation_before,
+        "and the take-up bumped no generation either"
+    );
+    assert!(
+        !the_pinned_document_is_full(),
+        "and the take-up stands the pin as the page, for this pin alone"
+    );
+    assert_setting_untouched("from the chrome, taken up again");
 
     // From the frame: the media's page carries the row too, though it holds no other setting,
     // and now names the viewer a press switches back to.
@@ -748,20 +808,52 @@ fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() 
         "the frame menu still holds no other setting row"
     );
     let (x, y) = menu_row_point(&paint, 0);
+    let (sender, published) = std::sync::mpsc::channel();
+    let previous_sender = crate::app::seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .replace(sender);
+    let generation_before = crate::app::seam::config_generation();
+    let pressed = unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) };
+    let generation_after = crate::app::seam::config_generation();
+    *crate::app::seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|held| held.into_inner()) = previous_sender;
+    assert!(pressed, "a hand on the mode row is the frame menu's own");
     assert!(
-        unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
-        "a hand on the mode row is the frame menu's own"
+        !published
+            .try_iter()
+            .any(|message| matches!(message, crate::app::seam::PreviewMessage::ConfigChanged)),
+        "and no ConfigChanged was published from the frame either"
+    );
+    assert_eq!(
+        generation_after, generation_before,
+        "and the configuration generation did not move from the frame either"
     );
     assert!(!pin_menu_is_open(), "and the menu goes away with the pick");
-    assert!(
-        full_mode(),
-        "and the setting is still untouched: on, as it was before either press"
-    );
+    assert_setting_untouched("from the frame");
     assert_eq!(
         crate::app::seam::take_the_repin_ask(),
         Some((path, true)),
         "and the pin was asked to be taken up again on its file through a hover, starting whole"
     );
+
+    // That take-up, as the loop makes it: noted, begun, and begun in the mode the ask
+    // carried — with the setting, its file, its generation and its snapshot where the
+    // press found them (see `begin_a_take_up`).
+    let generation_before = crate::app::seam::config_generation();
+    note_the_next_pins_document_mode(true);
+    begin_a_take_up();
+    assert_eq!(
+        crate::app::seam::config_generation(),
+        generation_before,
+        "and the take-up back to whole bumped no generation either"
+    );
+    assert!(
+        the_pinned_document_is_full(),
+        "and the take-up stands the pin whole, for this pin alone"
+    );
+    assert_setting_untouched("from the frame, taken up again");
 }
 
 /// Which page of its own menu a right-click asks a pinned window for: the window's rows on a
