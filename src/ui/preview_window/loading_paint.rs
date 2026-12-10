@@ -122,6 +122,13 @@ pub(super) fn create_loading_media(width: u32, height: u32) -> MediaData {
 /// the kind so that a pin taken up cold asks its chrome — the caption, the bar, the band — of the file
 /// rather than of a spinner (see `take_up_a_cold_pin` and `take_up_pinned_window`).
 ///
+/// The frame is composited over an opaque fill before it is stood in: a pin window comes up on
+/// this stand-in at the press, and a transparent one would show the band's backdrop — the
+/// checkerboard, where that is the setting — through the whole window for as long as the load
+/// takes. Opaque, the wait reads as what it is: a solid window with the arc turning in it,
+/// which is the hover spinner's own answer at a pin's size. The hover's loading frame keeps
+/// its transparency: its box is sized to the arc, and there is no backdrop behind it to show.
+///
 /// `None` is a file nothing here names a kind for, which is the spinner as it always was; the install
 /// that follows renews the pin with the media the loader really answered, so a kind anticipated here
 /// and wrong is one frame of chrome and no more.
@@ -134,6 +141,24 @@ pub(super) fn create_loading_media_of_kind(
         Some(kind) => {
             let mut media = create_loading_media(width, height);
             media.media_type = kind;
+            // The fill the arc is composited over, in the frame's own BGRA order: a neutral
+            // dark, between the halo's shade and the arc's white, so neither edge of the ring
+            // is lost against it.
+            const FILL: [u32; 3] = [36, 36, 40];
+            if let Some(frame) = media.frames.first_mut().and_then(Arc::get_mut) {
+                for pixel in frame.pixels.as_chunks_mut::<4>().0 {
+                    let alpha = pixel[3] as u32;
+                    if alpha < 255 {
+                        let behind = 255 - alpha;
+                        for channel in 0..3 {
+                            pixel[channel] = (pixel[channel] as u32 * alpha / 255
+                                + FILL[channel] * behind / 255)
+                                as u8;
+                        }
+                        pixel[3] = 255;
+                    }
+                }
+            }
             media
         }
         None => create_loading_media(width, height),

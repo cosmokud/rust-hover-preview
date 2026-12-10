@@ -1928,10 +1928,10 @@ pub(super) fn the_pin_owes_a_show(hwnd: HWND, foreground: HWND) -> bool {
         return false;
     }
 
-    // **A pin still stood in by its loading frame is down on purpose too**: a cold pin of a kind
-    // this app draws holds its window for its first frame, and this restore putting it up would
-    // stand the backdrop showing through the stand-in where the frame belongs. The install that
-    // lands the frame shows it (see `take_up_a_cold_pin`).
+    // **A pin still stood in by its loading frame is left down too**: taken away (a `Win`+`D`, a
+    // minimize) while its first frame is still loading, bringing it back would stand the
+    // stand-in where the frame belongs — so it stays down until the frame lands, and the
+    // install that lands it is what shows it (see `take_up_a_cold_pin`).
     if pin_awaits_its_first_frame() {
         return false;
     }

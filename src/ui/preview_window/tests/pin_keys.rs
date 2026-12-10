@@ -1611,21 +1611,31 @@ fn a_cold_pin_is_the_load_the_wait_or_nothing_by_what_the_file_owes() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A cold pin's window comes up at the take-up only where an engine's own window is the
-/// picture.** Every other kind is stood in by a transparent loading frame, so a window shown on
-/// it is the backdrop showing through — an empty frame for as long as the decode takes. Those
-/// come up at their load's install instead, when the frame is in hand, or at the arc's due
-/// point for a load that outlasts the spinner delay (see `cold_pin_window_comes_up_at_take_up`).
+/// **A cold pin's stand-in is opaque, so no backdrop ever shows through it.** The window comes
+/// up at the press on this frame — a solid fill with the arc in it — and the load's install
+/// swaps the real frame in. A transparent stand-in instead stood the band's backdrop (the
+/// checkerboard, where that is the setting) in the window for as long as the decode took.
 #[test]
-fn a_cold_pin_comes_up_at_its_take_up_only_on_an_engine_window() {
+fn a_cold_pins_stand_in_is_opaque_so_no_backdrop_shows_through_it() {
+    let media = create_loading_media_of_kind(320, 240, Some(MediaType::StaticImage));
+    let frame = &media.frames[0];
     assert!(
-        cold_pin_window_comes_up_at_take_up(true),
-        "an engine's window is the picture: it comes up at the take-up, held by its own road \
-         until its page is on the screen"
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|pixel| pixel[3] == 255),
+        "every pixel of the stand-in is opaque: no backdrop can show through it"
     );
     assert!(
-        !cold_pin_window_comes_up_at_take_up(false),
-        "a kind this app draws is stood in by nothing but an arc: its window waits for the frame"
+        frame
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[0] > 200),
+        "and the arc is in it, bright over the fill"
     );
 }
 

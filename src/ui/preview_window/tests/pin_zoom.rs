@@ -2275,10 +2275,10 @@ fn the_tick_puts_up_a_pin_only_where_something_hid_its_window() {
         "a pin whose window was hidden is one the tick puts back up"
     );
 
-    // Except while the pin is still stood in by its loading frame: a cold pin of a kind this app
-    // draws holds its window for its first frame on purpose, and the restore putting it up would
-    // stand the backdrop showing through the stand-in where the frame belongs. The frame landing
-    // (its loading mark gone) is what makes the window owed again.
+    // Except while the pin is still stood in by its loading frame: taken away while its first
+    // frame is still loading, bringing it back would stand the stand-in where the frame
+    // belongs, so it stays down until the frame lands (see `pin_awaits_its_first_frame`). The
+    // frame landing (its loading mark gone) is what makes the window owed again.
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(create_loading_media(320, 240));

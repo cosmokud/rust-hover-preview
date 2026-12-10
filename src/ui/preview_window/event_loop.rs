@@ -5110,28 +5110,20 @@ pub fn run_preview_window() {
                         }
 
                         let room = work_area_at(at.0, at.1).room();
-                        if let Some(shown) = take_up_a_cold_pin(
+                        if take_up_a_cold_pin(
                             hwnd,
                             &path,
                             at,
                             current_generation,
                             room,
                             session.pin_cold_wait_mut(),
-                        ) {
+                        )
+                        .is_some()
+                        {
                             // The file is loaded on a thread of its own, as a swap's is: the window is
-                            // already up and the arc turns in it until the frame lands (see `PinLoad`) —
-                            // or, for a kind this app draws, it is still down and the install puts it
-                            // up with the frame (see `take_up_a_cold_pin`). A take-up with no load to
-                            // install over it puts its own window up either way.
-                            match a_cold_pins_plan(&path) {
-                                Some(update) => {
-                                    pin_load = Some(PinLoad::start(&path, update, None))
-                                }
-                                None if !shown => {
-                                    show_pinned_window(hwnd);
-                                    place_pinned_siblings();
-                                }
-                                None => {}
+                            // already up and the arc turns in it until the frame lands (see `PinLoad`).
+                            if let Some(update) = a_cold_pins_plan(&path) {
+                                pin_load = Some(PinLoad::start(&path, update, None));
                             }
                         }
                     }
