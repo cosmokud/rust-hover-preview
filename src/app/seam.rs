@@ -807,6 +807,35 @@ pub(crate) fn ask_the_pin_menu_to_come_down() {
     }
 }
 
+/// A standing pin was asked to be taken up again on `path` through a hover of it — a document
+/// pin switching between Chromium's viewer and the single page this app draws itself, from its
+/// own menu (see `pin_bubble::switch_document_mode`).
+///
+/// **This process's own slot rather than a block in the shared facts**: the ask is made by the
+/// pin's own window, which stands in the process that draws it, and the loop that answers it is
+/// that same process's — a path is also more than a fact's fixed room carries, and no other
+/// process has a use for the file. The loop takes it on its next tick and ends the pin through
+/// the same road its own close button takes, then promotes the hover it raises for the file
+/// back into a pin (see `take_the_repin_ask` in the preview loop).
+static PIN_REPIN_ASKED: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+
+/// Ask for the standing pin on `path` to be taken up again through its hover (see
+/// `PIN_REPIN_ASKED`).
+pub(crate) fn ask_for_a_repin(path: PathBuf) {
+    if let Ok(mut asked) = PIN_REPIN_ASKED.lock() {
+        *asked = Some(path);
+    }
+}
+
+/// The file a standing pin was asked to be taken up again on, cleared on read (see
+/// `PIN_REPIN_ASKED`).
+pub(crate) fn take_the_repin_ask() -> Option<PathBuf> {
+    PIN_REPIN_ASKED
+        .lock()
+        .ok()
+        .and_then(|mut asked| asked.take())
+}
+
 /// Open the shared section this run's facts live in, and publish into that from here on.
 ///
 /// **The section is named for this run, pid and all** (see `the_seam_name`), so a second run opens one of

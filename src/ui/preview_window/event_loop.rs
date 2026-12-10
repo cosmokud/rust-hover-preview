@@ -265,6 +265,18 @@ pub fn run_preview_window() {
         // the pin then arrives by the road every pinned hover arrives by, with its frame already
         // decoded, instead of by the cold road's own measure and load at the pin's size.
         let mut cold_promote_owed: Option<(PathBuf, Instant)> = None;
+        // A standing document pin being taken up again on its file through its hover, because
+        // its mode was switched from its own menu: the file it named, the instant it named it,
+        // and whether the hover for it has been raised yet. The pin is ended first — the same
+        // end its own close button makes — and the file is then loaded exactly as a hover of
+        // it loads and promoted back into a pin the moment that hover settles, so the mode the
+        // setting now holds is the one the take-up answers with, by the road every take-up
+        // arrives by rather than by a viewer swapped under a standing window (see
+        // `pin_bubble::switch_document_mode`). Unlike a cold press this owes no invocation:
+        // the pin is already up, and a mode that would refuse a new press may not strand the
+        // file this one was standing on.
+        let mut repin_owed: Option<(PathBuf, Instant)> = None;
+        let mut repin_hover_raised = false;
         // A file a pinned window is loading, and the wait it is. The load is a thread's work,
         // so the pin keeps the file it is showing until the answer lands, and a wait that has
         // run for `spinner_delay_ms` puts an arc in the middle of the pin's media (see
@@ -633,6 +645,58 @@ pub fn run_preview_window() {
             // the file write behind the setting happen on a thread that may wait.
             for _ in 0..crate::app::seam::take_preview_toggle_presses() {
                 crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled);
+            }
+
+            // A standing pin asked to be taken up again on its file through its hover (see
+            // `repin_owed`): the ask is taken here, beside the pin-end ask above, and the pin
+            // ends the way that one ends it — `end_pin_state` on this tick, its window taken
+            // down with the message that answers it. What follows is the cold press's own
+            // sequence with the invocation gates left out, for the reason `repin_owed` gives:
+            // the synthetic hover for the file, raised once the pin is down (a hover is
+            // refused while a pin stands), and the promotion the moment it settles, with the
+            // same grace and the same cold fallback where no hover settles on the file. The
+            // hover is raised on the tick after the end, not the tick of it: the end's own
+            // message is put to the match below as the tick's newest thing, where a hover
+            // raised alongside it would be overwritten unread.
+            let mut repin_just_ended = false;
+            if let Some(path) = crate::app::seam::take_the_repin_ask() {
+                if pinned() && pinned_path().as_deref() == Some(path.as_path()) {
+                    repin_owed = Some((path, Instant::now()));
+                    repin_hover_raised = false;
+                    repin_just_ended = true;
+                    pin_request = Some(end_pin_state(Reason::Asked));
+                }
+            }
+            if let Some((owed_path, owed_at)) = repin_owed.clone() {
+                if pinned() {
+                    // The pin is up again — a press promoted the hover itself, or another pin
+                    // took its place — and the file this ask was for is being shown or is no
+                    // longer this window's to take up.
+                    repin_owed = None;
+                    repin_hover_raised = false;
+                } else if !repin_hover_raised && !repin_just_ended {
+                    let at = cursor_screen_point().unwrap_or_default();
+                    synthetic_show =
+                        Some(PreviewMessage::Show(owed_path.clone(), at.0, at.1, None));
+                    repin_hover_raised = true;
+                } else if let Some(request) =
+                    pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
+                {
+                    if pin_request_path(&request) == Some(&owed_path) {
+                        pin_request = Some(request);
+                        repin_owed = None;
+                        repin_hover_raised = false;
+                    }
+                } else if owed_at.elapsed() > Duration::from_millis(750)
+                    && session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
+                    && pending_load.is_none()
+                    && !measure_waiting(&owed_path)
+                    && !page_is_on_the_way(&owed_path)
+                {
+                    repin_owed = None;
+                    repin_hover_raised = false;
+                    pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                }
             }
 
             // A cold press owing a promotion through its hover (see `cold_promote_owed`): the

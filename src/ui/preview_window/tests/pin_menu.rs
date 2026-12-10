@@ -665,6 +665,94 @@ fn a_standing_menu_opens_on_the_walk_and_the_maximize_under_it() {
     );
 }
 
+/// A standing document pin's menu opens on the document's mode — named for the other one, over
+/// a rule — from its chrome and from its frame alike, and a press on it turns `Full Mode` over
+/// through the tray row's own toggle and asks for the pin to be taken up again on its file
+/// through a hover, with the menu going away with the pick (see `BubbleMenuRow::FullMode` and
+/// `pin_bubble::switch_document_mode`).
+#[test]
+fn a_press_on_the_mode_row_turns_full_mode_over_from_the_chrome_and_the_frame() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    // The press writes the setting the way the tray's own row does, publication and all, so the
+    // configuration file it saves to is this test's own (see `ConfigFilePutBack`).
+    let _file = ConfigFilePutBack::take();
+    let _full = FullModePutBack::put(true);
+    let _kind = MediaKindPutBack::put(MediaType::Pdf);
+    stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
+    let path = pinned_path().expect("the pin is standing on a file");
+
+    let full_mode = || {
+        CONFIG
+            .lock()
+            .map(|config| config.pdf_full_mode)
+            .unwrap_or(false)
+    };
+
+    // From the chrome: `Preview Mode` over a rule, and the press turns Full Mode off.
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Chrome) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("a document pin's chrome menu is up")
+    };
+    assert_eq!(
+        paint.rows[0].label, "Preview Mode",
+        "with Full Mode on the top row names the page a press switches to"
+    );
+    assert!(
+        matches!(paint.rows[1].mark, pin_chrome::MenuMark::Separator),
+        "and a rule stands under it, parting it from the walk"
+    );
+    let (x, y) = menu_row_point(&paint, 0);
+    assert!(
+        unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
+        "a hand on the mode row is the menu's own"
+    );
+    assert!(
+        !pin_menu_is_open(),
+        "and the menu goes away with the pick, so the pin is seen converting"
+    );
+    assert!(
+        !full_mode(),
+        "and Full Mode is off: the same setting the tray's own row writes"
+    );
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some(path.clone()),
+        "and the pin was asked to be taken up again on its file through a hover, never converted where it stands"
+    );
+
+    // From the frame: the media's page carries the row too, though it holds no other setting,
+    // and now names the viewer a press switches back to.
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Body) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("a document pin's frame menu is up")
+    };
+    assert_eq!(
+        paint.rows[0].label, "Full Mode",
+        "with Full Mode off the frame menu's top row names the viewer a press switches to"
+    );
+    assert!(
+        paint
+            .rows
+            .iter()
+            .all(|row| row.label != "Minimize to Bubble"),
+        "the frame menu still holds no other setting row"
+    );
+    let (x, y) = menu_row_point(&paint, 0);
+    assert!(
+        unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
+        "a hand on the mode row is the frame menu's own"
+    );
+    assert!(!pin_menu_is_open(), "and the menu goes away with the pick");
+    assert!(full_mode(), "and Full Mode is on again");
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some(path),
+        "and the pin was asked to be taken up again on its file through a hover"
+    );
+}
+
 /// Which page of its own menu a right-click asks a pinned window for: the window's rows on a
 /// sound's card and on the title bar of a picture; the window's rows without the settings on the
 /// body of a picture and on the media of a film; the page's own commands over the text of a

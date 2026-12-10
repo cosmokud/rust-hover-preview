@@ -50,18 +50,19 @@ pub(super) use setters::{
     toggle_pin_playlist_always_open, toggle_pin_shuffle, PinShuffle,
 };
 pub(crate) use toggles::toggle_by_the_toggle_key;
+pub(crate) use toggles::toggle_pdf_full_mode;
 pub(crate) use toggles::toggle_pin_always_on_top;
 pub(crate) use toggles::toggle_preview_enabled;
 pub(super) use toggles::{
     toggle_browse_dialog_preview, toggle_check_for_updates, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_metadata, toggle_normalize_video_volume,
-    toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode,
-    toggle_pin_ctrl_right_click_menu, toggle_pin_pause_audio, toggle_pin_pause_video,
-    toggle_pin_update_enabled, toggle_pin_update_move_to_top, toggle_pin_update_on_hover,
-    toggle_preview_type, toggle_prioritize_keyboard, toggle_q_dir_previews,
-    toggle_remember_audio_volume, toggle_remember_video_volume, toggle_render_html,
-    toggle_respect_away_timer, toggle_run_as_administrator, toggle_silent_auto_update,
-    toggle_startup, toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
+    toggle_normalize_volume, toggle_pdf_autofocus, toggle_pin_ctrl_right_click_menu,
+    toggle_pin_pause_audio, toggle_pin_pause_video, toggle_pin_update_enabled,
+    toggle_pin_update_move_to_top, toggle_pin_update_on_hover, toggle_preview_type,
+    toggle_prioritize_keyboard, toggle_q_dir_previews, toggle_remember_audio_volume,
+    toggle_remember_video_volume, toggle_render_html, toggle_respect_away_timer,
+    toggle_run_as_administrator, toggle_silent_auto_update, toggle_startup,
+    toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
     toggle_trigger_key_affect_pin_mode, toggle_trigger_key_enabled, toggle_video_engine_fallback,
     toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily,
 };
