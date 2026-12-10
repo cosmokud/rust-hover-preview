@@ -487,7 +487,21 @@ pub(crate) enum PinCommand {
     /// to a window with no band up or a band with no row picked — the file is named by a press or by
     /// the arrows, so a `Return` names nothing a hand has not asked for (see
     /// `pin_playlist::play_the_pick`).
+    ///
+    /// **And it is the road the open key takes when the band has no pick.** `Return` is the open
+    /// key where the app starts (`pin_open_key`), so a `Return` with nothing picked falls through
+    /// in its own arm to handing the file in the window over — one key, two answers, and the pick
+    /// wins because a hand inside a list is asking about the list (see `pin_command_request`).
     PlayRow,
+    /// Hand the file the pin is showing to the program filed for it, and ask for the pin's end:
+    /// what the open key (`pin_open_key`) asks for in a focused pin, asked by the window procedure
+    /// and answered where the file is handed over elsewhere (see `open_the_pinned_file`).
+    ///
+    /// The end goes with the hand-over the way the caption's own button takes it — a preview over
+    /// the program it just started is in the way of it — and a window of its own spends that ask
+    /// without acting on it, so a detached window stays up over the program it opened its file in
+    /// (see `request_pin_end`).
+    OpenWithDefaultApp,
 }
 
 // The commands the window procedure has left for the preview loop are a field of the pin's own
@@ -508,6 +522,15 @@ pub fn pin_always_on_top() -> bool {
         .lock()
         .map(|config| config.pin_always_on_top)
         .unwrap_or(DEFAULT_PIN_ALWAYS_ON_TOP)
+}
+
+/// Whether a plain right-click navigates a pin and `Ctrl`+right-click asks for its menu, as
+/// the configuration has it (see `Pin Mode -> QoL`).
+pub(super) fn pin_ctrl_right_click_menu() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_ctrl_right_click_menu)
+        .unwrap_or(DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU)
 }
 
 /// Whether the pin's window belongs in the topmost band: the band `Always On Top` asks for, and

@@ -1146,6 +1146,28 @@ pub(super) unsafe fn open_path_with_default_app(path: &Path, hwnd: HWND) {
     }
 }
 
+/// Hand the file the pin is showing to its default app, and ask for the pin's end: what the
+/// open key (`pin_open_key`) asks for, on the loop's own turn (see `pin_command_request`).
+///
+/// The caption's own open button does the same three things at its press and is the shape
+/// this copies: the file handed over first, the hand-off noted so the hook does not raise a
+/// hover over the program just started, then the pin asked for its end — whatever the Shell
+/// answered, because a topmost preview left over the program it opened is in its way. A
+/// window of its own spends that ask without acting on it, so in detached mode the window
+/// stays up and only the program is new (see `request_pin_end`).
+///
+/// # Safety
+///
+/// As `open_path_with_default_app`: the buffers are that function's own, the path is this
+/// pin's own clone out of its state, and `hwnd` is the live preview window.
+pub(super) unsafe fn open_the_pinned_file(hwnd: HWND) {
+    if let Some(path) = pinned_path() {
+        open_path_with_default_app(&path, hwnd);
+        note_pin_handed_off();
+        request_pin_end();
+    }
+}
+
 /// Show a file where it lives: Windows Explorer comes up on the folder holding it **with the file
 /// picked out and scrolled to**, which is where the card's `Open Path` row takes a hand.
 ///

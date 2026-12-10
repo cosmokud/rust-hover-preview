@@ -213,6 +213,16 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "pin_ctrl_right_click_menu",
+            Some(self.pin_ctrl_right_click_menu.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_open_key",
+            Some(self.pin_open_key.clone()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "follow_cursor",
             Some(self.follow_cursor.to_string()),
         );
@@ -915,6 +925,15 @@ impl AppConfig {
             }
         } else if let Some(mode) = legacy {
             self.pin_nav_others = mode;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_ctrl_right_click_menu") {
+            self.pin_ctrl_right_click_menu = value;
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "pin_open_key") {
+            let value = value.trim();
+            if !value.is_empty() {
+                self.pin_open_key = value.to_string();
+            }
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "follow_cursor") {
             self.follow_cursor = value;

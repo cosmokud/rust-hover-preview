@@ -183,11 +183,16 @@ pub(super) fn hook_pin_win_chord(chord: u8) -> Option<PinCommand> {
 /// It is the mapping above, and one more question: is this message Windows repeating a key that
 /// is already down rather than pressing it again? A Space is the one command that cannot answer
 /// one — a preview flickering between playing and held for as long as the hand is on the key —
-/// while a walk is a thing a hand can sensibly hold down, so the arrows still repeat.
+/// while a walk is a thing a hand can sensibly hold down, so the arrows still repeat. A `Return`
+/// is the second: it plays a picked row, which a repeat asks for again to no end, and where the
+/// band has no pick it is the open key, which a held key would hand the file over again and
+/// again — in a detached window, which stays up for the asking, without limit.
 pub(super) fn pinned_key_down_command(vk: i32, lparam: isize) -> Option<PinCommand> {
     let command = pinned_key_command(vk)?;
 
-    (!matches!(command, PinCommand::TogglePlayback) || lparam & KEY_REPEAT == 0).then_some(command)
+    (!matches!(command, PinCommand::TogglePlayback | PinCommand::PlayRow)
+        || lparam & KEY_REPEAT == 0)
+        .then_some(command)
 }
 
 /// What one key message on a pinned window leaves for the loop, if anything, with the class of the
@@ -219,6 +224,49 @@ pub(super) fn pinned_key_message_command(
     }
 
     pinned_key_down_command(vk, lparam)
+}
+
+/// The open key's binding (`pin_open_key`), read from the configuration at the press.
+///
+/// Read here rather than packed by `key_input::refresh` the way the pin and toggle keys are,
+/// because this window's own procedure is where a press that reached it is answered and a lock
+/// of the configuration's own is free to take there: a key-down arrives once per press, and
+/// parsing one binding for it is nothing beside the paint that follows. A spelling nothing
+/// reads falls back to the default the setting starts at, as the other key settings do.
+pub(super) fn pin_open_binding() -> crate::shell::key_binding::Binding {
+    let configured = CONFIG
+        .lock()
+        .map(|config| config.pin_open_key.clone())
+        .unwrap_or_else(|_| crate::config::config::DEFAULT_PIN_OPEN_KEY.to_string());
+    crate::shell::key_binding::parse_or_default(
+        &configured,
+        crate::config::config::DEFAULT_PIN_OPEN_KEY,
+    )
+}
+
+/// Whether `vk` pressed now is the open key: the main key of an alternative whose companions
+/// are all held, asked of the keyboard state at the message rather than at the tick that
+/// answers it — a chord's hand may have let go by then.
+pub(super) fn pin_open_key_presses(vk: i32) -> bool {
+    crate::shell::key_binding::packed_binding(&pin_open_binding())
+        .iter()
+        .any(|&packed| crate::shell::key_binding::packed_press_matches(packed, vk))
+}
+
+/// Whether the open key as configured is a plain `Return` — the main key of an alternative
+/// with nothing held beside it.
+///
+/// This is the form the other road knows: a `Return` reaches the loop as `PlayRow` whether the
+/// caret was in this window or in a player's, and its arm falls through to the hand-over only
+/// for this spelling (see `pin_command_request`). A chorded `Return` is answered at the press
+/// instead, where its companions are still known to be held.
+pub(super) fn pin_open_includes_plain_enter() -> bool {
+    crate::shell::key_binding::packed_binding(&pin_open_binding())
+        .iter()
+        .any(|&packed| {
+            crate::shell::key_binding::packed_main(packed) == VK_RETURN.0 as i32
+                && (packed >> 8) & 0xF == 0
+        })
 }
 
 /// A mouse message's point in the coordinates the media of a pinned window is drawn in: the same
@@ -451,7 +499,29 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
-            if let Some(command) = pinned_key_message_command(
+            // **The open key (`pin_open_key`), asked here before the pin's own key table.**
+            // A press of it hands the file in the window to its default app and asks for the
+            // pin's end, in `pin_command_request`'s own arm. It is asked at the press rather
+            // than mapped like the keys above because it is a setting a person rebinds in
+            // `config.ini`, companions and all, and because a plain `Return` is excepted from
+            // it: that spelling reaches the loop as `PlayRow` on both roads and falls through
+            // to the same hand-over only where a playlist band has no pick to play (see
+            // `pin_command_request`). A held key is one press, as `pinned_key_down_command`
+            // answers it for the keys below. shortcut: a rebound open key is answered on this
+            // road only, where this window holds the caret; the hook's own table is fixed, so
+            // over a player's window only the plain `Return` spelling opens — upgrade by
+            // packing this binding into the hook the way the pin key's is.
+            let open_vk = wparam.0 as i32;
+            let open_pressed = lparam.0 & KEY_REPEAT == 0
+                && pin_open_key_presses(open_vk)
+                && !(open_vk == VK_RETURN.0 as i32 && pin_open_includes_plain_enter())
+                && !crate::shell::key_input::a_win_chord_takes(
+                    open_vk,
+                    crate::shell::explorer_hook::a_win_key_is_down(),
+                );
+            if open_pressed {
+                ask_pin(PinCommand::OpenWithDefaultApp);
+            } else if let Some(command) = pinned_key_message_command(
                 msg,
                 wparam.0 as i32,
                 lparam.0,
@@ -839,6 +909,12 @@ pub(super) unsafe extern "system" fn window_proc(
             // not dismiss the preview; a right-click on anything else is left to the
             // default procedure — a hover's window has no menu, and the text
             // preview's own opens on the release below.
+            //
+            // **With `Pin Mode -> QoL` on, a plain right-click navigates instead** and the
+            // menu is `Ctrl`+right-click's, except where the press is the chrome's or a
+            // seek bar's: the caption and a sound's title rows always ask for the menu, a
+            // seek bar keeps its own press, and a model's picture keeps the model's (see
+            // `pin_right_click_answer`, which is the one place that answers for all of it).
             if pinned() {
                 let (x, y) = message_point(lparam);
                 // The point on the screen, which is the window the card's menu's panels are
@@ -865,8 +941,21 @@ pub(super) unsafe extern "system" fn window_proc(
                     unsafe { f3d_player::press_the_models_band_with(hwnd, x, y, msg) };
                     return LRESULT(0);
                 }
-                if let Some(page) = pin_right_click_page(y) {
-                    open_pin_menu(hwnd, menu_x, menu_y, page);
+                let width = pinned_caption_geometry()
+                    .map(|caption| caption.width)
+                    .unwrap_or(0);
+                match pin_right_click_answer(
+                    x,
+                    y,
+                    width,
+                    text_selection::control_is_down(),
+                    pin_ctrl_right_click_menu(),
+                ) {
+                    Some(PinRightClickAnswer::Menu(page)) => {
+                        open_pin_menu(hwnd, menu_x, menu_y, page)
+                    }
+                    Some(PinRightClickAnswer::Command(command)) => ask_pin(command),
+                    None => {}
                 }
                 return LRESULT(0);
             }

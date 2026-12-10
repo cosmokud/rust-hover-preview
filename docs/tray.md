@@ -79,6 +79,8 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
       - A camera raw is a picture and a book is a document, because that is what you call them.
       - A kind switched off under **Preview Types**, or one with no engine installed on the machine, is not a step either way.
       - A file this build *could* preview but that will not open is a step the window steps over rather than one it stops on.
+  - **QoL** — Small tastes for a pin's own hand, under **Navigation**.
+    - **Ctrl + Right Click for Menu** — Off by default: a right-click on a pinned window opens its menu, as it always has. On, a plain right-click navigates instead — the left ninth of the frame walks to the previous file, the right ninth to the next, and the middle toggles between maximized and the box before it — and the menu is asked for with `Ctrl`+right-click. The caption and a title bar always ask for the menu, a seek bar keeps its own press, and a 3D model's picture stays the model viewer's. Written `pin_ctrl_right_click_menu`.
 - **Preview Types** — Choose which file kinds can preview: Image, Video, Audio, Text, Ebook, Archive, Document, Vector, Font, Design.
   - A switch is a switch over behaviour, not over files: the lists deciding which files are previewed are untouched, so switching a kind off and back on restores what was configured.
   - One switch covers both the original file and the engine-drawn preview.

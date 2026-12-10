@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`Pin Mode -> QoL -> Ctrl + Right Click for Menu` — a plain right-click navigates a pin, off by default.** With the switch on, the pin's menu is asked for with `Ctrl`+right-click and a plain right-click takes the three zones of the frame: the left ninth walks to the previous file, the right ninth to the next, and the middle toggles between maximized and the box before it. The caption (and a sound card's title and command rows) always ask for the menu, a seek bar keeps its own press, and a 3D model's picture stays the model viewer's. Written `pin_ctrl_right_click_menu` in `config.ini`.
+- **`pin_open_key` — `Enter` in a focused pin opens its file in the default app.** The pin comes down with the hand-over, as the caption's own open button takes it — except a detached window, which stays up. It is a `config.ini` key setting like `pin_key` (`enter` by default; `ctrl+enter`, `f5` and comma alternatives are read the same way), and while a sound's playlist band has a row picked, `Enter` still plays that row.
+
 ## [0.6.7] - 2026-12-10
 
 ### Added

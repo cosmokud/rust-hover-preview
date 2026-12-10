@@ -730,6 +730,169 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
     );
 }
 
+/// The `QoL` right-click navigation (`Pin Mode -> QoL`): a plain right-click walks or
+/// toggles the maximize in the media, `Ctrl`+right-click asks for the menu the press would
+/// have had, and the chrome — a caption, a sound card's title and command rows, a film's
+/// transport bar — is never navigation's (see `pin_right_click_answer`).
+#[test]
+fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _no_page = TextHoldingPutBack::put(false);
+
+    // The zones themselves: ninths of the width apiece, the middle everything between them.
+    assert_eq!(
+        pin_right_click_zone(0, 900),
+        PinCommand::PreviousFile,
+        "the frame's left edge walks back"
+    );
+    assert_eq!(
+        pin_right_click_zone(99, 900),
+        PinCommand::PreviousFile,
+        "and so does the whole left ninth"
+    );
+    assert_eq!(
+        pin_right_click_zone(100, 900),
+        PinCommand::Maximize,
+        "where the left ninth ends, the middle begins"
+    );
+    assert_eq!(
+        pin_right_click_zone(800, 900),
+        PinCommand::Maximize,
+        "and the right ninth begins past its own edge, not at it"
+    );
+    assert_eq!(
+        pin_right_click_zone(801, 900),
+        PinCommand::NextFile,
+        "the right ninth walks on"
+    );
+    assert_eq!(
+        pin_right_click_zone(899, 900),
+        PinCommand::NextFile,
+        "to the frame's right edge"
+    );
+    assert_eq!(
+        pin_right_click_zone(0, 8),
+        PinCommand::Maximize,
+        "a frame too narrow for a ninth has no zones to miss with, and answers as its middle"
+    );
+
+    // A picture: the caption is the menu's whatever the switch says, and the media under it
+    // navigates plain and asks plain with `Ctrl` held — and asks, as it always did, with the
+    // switch off.
+    let picture = PinnedPreview::for_test();
+    let caption = picture.caption;
+    stand_pin(Some(picture));
+    let body = caption + 10;
+    assert_eq!(
+        pin_right_click_answer(10, body, 400, false, false),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Body)),
+        "with the switch off a right-click on the media is the menu, as it always was"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, 0, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "the caption asks for its menu whatever the switch says"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, body, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::PreviousFile)),
+        "and a plain right-click in the media's left ninth walks back"
+    );
+    assert_eq!(
+        pin_right_click_answer(390, body, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::NextFile)),
+        "while the right ninth walks on"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, body, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+        "and the middle toggles the maximize"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, body, 400, true, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Body)),
+        "`Ctrl`+right-click is the menu's again, on the page the press is on"
+    );
+
+    // A film's transport bar: the seek bar's own press, prioritized over navigation — a
+    // right-click there asks for nothing in either answer, as it did before the switch.
+    let mut film = PinnedPreview::for_test();
+    film.transport_bar = true;
+    film.transport_live = true;
+    stand_pin(Some(film));
+    let bar = pinned_transport_geometry().expect("a film's window carries a transport bar");
+    assert_eq!(
+        pin_right_click_answer(200, bar.top, 400, false, true),
+        None,
+        "the bar's own rows are the seek bar's, and no zone is taken from under it"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, bar.top - 1, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+        "while the row above the bar navigates as the media does"
+    );
+
+    // A sound's card: its title rows and its command row (the seek bar and the buttons on it)
+    // ask for the menu, and the card between them navigates.
+    let sound = sound_pin();
+    let command_row =
+        pin_audio_command_bar_band(&sound).expect("a sound's card carries its command row");
+    let (band_top, _) = pinned_media_band_rows(&sound);
+    let title_bottom =
+        band_top + audio_preview::window_button_band(sound.dpi, pinned_audio_options(&sound));
+    stand_pin(Some(sound));
+    assert_eq!(
+        pin_right_click_answer(200, 0, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "the title rows of the card ask for its menu"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, command_row.0 + 1, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "and so does the command row the seek bar stands in"
+    );
+    let between = (title_bottom + command_row.0) / 2;
+    assert!(
+        between >= title_bottom && between < command_row.0,
+        "the card has rows between its title and its command row to be tested on: {between}"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, between, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+        "while the card between them navigates in its zones"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, between, 400, true, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "and `Ctrl`+right-click there is the card's menu again"
+    );
+
+    // A page of text: the text navigates plain — the walk, not the caret, as a chevron does —
+    // and asks for the page's own rows with `Ctrl` held.
+    let _page = TextHoldingPutBack::put(true);
+    let mut page = PinnedPreview::for_test();
+    page.caption = pinned_caption_height(96, Some(MediaType::Text));
+    let caption = page.caption;
+    stand_pin(Some(page));
+    assert_eq!(
+        pin_right_click_answer(200, caption + 5, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
+        "the text's middle navigates"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, caption + 5, 400, false, true),
+        Some(PinRightClickAnswer::Command(PinCommand::PreviousFile)),
+        "and its left ninth walks the folder, caret or no caret"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, caption + 5, 400, true, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "while `Ctrl`+right-click in the text is the page's own menu"
+    );
+}
+
 /// **A model's band is the engine's, and its caption the window's**: f3d holds every press on the
 /// picture — its own menu on a right press and its own pan on a middle one — so the window's menu is
 /// the strip above it and nothing else (see `pin_band_is_the_models`).

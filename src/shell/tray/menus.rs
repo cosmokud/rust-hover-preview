@@ -55,11 +55,11 @@ use super::submenus::{
     append_background_menu, append_bitmap_scale_menu, append_codecs_menu,
     append_document_scale_menu, append_engine_idle_menu, append_labeled_item, append_loop_item,
     append_metadata_menu, append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
-    append_pin_seek_menu_renamed, append_playlist_menu, append_seek_menu_renamed,
-    append_shuffle_item, append_tick_menu, append_video_engine_menu, cache_size_label,
-    decode_budget_label, default_label, enable_preview_label, pin_key_label, pin_minimize_label,
-    pin_scaling_label, pin_update_label, remember_volume_label, system_menu_label,
-    timing_delay_menu, update_available_label, MenuGuard, MF_RADIOCHECK,
+    append_pin_qol_menu, append_pin_seek_menu_renamed, append_playlist_menu,
+    append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_video_engine_menu,
+    cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_key_label,
+    pin_minimize_label, pin_scaling_label, pin_update_label, remember_volume_label,
+    system_menu_label, timing_delay_menu, update_available_label, MenuGuard, MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
@@ -379,6 +379,11 @@ pub(super) unsafe fn populate_context_menu(
         pin_nav_audio,
         pin_nav_others,
     );
+
+    // The `QoL` submenu below `Navigation`: the one taste for now, whether the menu is
+    // asked for with `Ctrl`+right-click and a plain right-click navigates instead (see
+    // `append_pin_qol_menu`).
+    append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
 
     let _ = pin_menu_guard.append_to(menu, MF_STRING, w!("Pin Mode"));
 

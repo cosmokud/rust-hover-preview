@@ -130,6 +130,7 @@ fn let_the_document_have_the_key(vk: i32, message: u32) {
     // And the pin's own play/pause flag, which the caret's loss is the only release of (see
     // `pin_toggle_held_after`).
     PIN_KEY_DOWN.store(false, Ordering::Release);
+    PIN_RETURN_DOWN.store(false, Ordering::Release);
 }
 
 /// The keys a standing pin answers, as the commands they mean, and the two questions asked of that
@@ -154,25 +155,46 @@ use crate::app::seam::{PIN_COMMAND_COUNT, PIN_KEY_COMMANDS};
 /// held `T` is a hand asking for the next track.
 const PIN_COMMAND_TOGGLE_PLAYBACK: usize = 3;
 
-/// Whether the toggle is held, which is what tells a Space press from a Space still held down.
+/// The command that means `PinCommand::PlayRow`, the second row whose repeats are not commands.
 ///
-/// One flag rather than one per key of `PIN_KEY_COMMANDS`, because the pin's own arrangement
-/// answers every repeat of every one of them but the toggle — so a flag per key would be a flag
-/// nothing reads.
-static PIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+/// A `Return` held down asks for its row again and again to no end, and where the band has no
+/// pick it is the open key (`pin_open_key`): a held one would hand the file over at the repeat
+/// rate, in a detached window that stays up for the asking without limit. The pin's own window
+/// answers its repeats the same way (see `pinned_key_down_command`).
+const PIN_COMMAND_PLAY_ROW: usize = 12;
 
-/// Whether a key-down is a command, from the command it means and whether the toggle was already
+/// Whether one of the two is held, which is what tells a press from a repeat.
+///
+/// One flag per suppressed key rather than one per key of `PIN_KEY_COMMANDS`, because the pin's
+/// own arrangement answers every repeat of every one of them but these two — so a flag per key
+/// would be a flag nothing reads.
+static PIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static PIN_RETURN_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The flag a suppressed command's held state stands in, or `None` for a command whose repeats
+/// are commands.
+fn pin_suppressed_down_flag(command: u8) -> Option<&'static AtomicBool> {
+    if command as usize == PIN_COMMAND_TOGGLE_PLAYBACK {
+        Some(&PIN_KEY_DOWN)
+    } else if command as usize == PIN_COMMAND_PLAY_ROW {
+        Some(&PIN_RETURN_DOWN)
+    } else {
+        None
+    }
+}
+
+/// Whether a key-down is a command, from the command it means and whether that key was already
 /// held when it arrived.
 ///
 /// The pin's own arrangement and not this hook's: every repeat of every key of
-/// `PIN_KEY_COMMANDS` is a command but the toggle's, because a Space is a play/pause and a hand
-/// resting on it would otherwise leave a film flickering between playing and held, while a held
-/// arrow is a hand walking the folder (see `pinned_key_down_command`).
+/// `PIN_KEY_COMMANDS` is a command but the toggle's and the play-row's, because a Space is a
+/// play/pause and a hand resting on it would otherwise leave a film flickering between playing
+/// and held, while a held arrow is a hand walking the folder (see `pinned_key_down_command`).
 ///
-/// The toggle's flag is only read for the toggle, because a flag read for an arrow would be a flag
-/// a left press cleared out from under a Space that was still down.
-fn pin_key_press_is_a_command(command: u8, toggle_was_down: bool) -> bool {
-    command as usize != PIN_COMMAND_TOGGLE_PLAYBACK || !toggle_was_down
+/// A suppressed key's flag is only read for that key, because a flag read for an arrow would be
+/// a flag a left press cleared out from under a Space that was still down.
+fn pin_key_press_is_a_command(command: u8, was_down: bool) -> bool {
+    pin_suppressed_down_flag(command).is_none() || !was_down
 }
 
 /// What a Win chord makes of one of the pin's arrows, while a pin's window is the window the user is in.
@@ -314,9 +336,10 @@ fn pin_toggle_held_after(
     owns_caret: bool,
     toggle_was_down: bool,
 ) -> bool {
-    // The flag is the toggle's own (see `pin_key_press_is_a_command`), so a message about any other
-    // key of the table says nothing about it — whether or not this hook took the key.
-    if command as usize != PIN_COMMAND_TOGGLE_PLAYBACK {
+    // The flag is a suppressed key's own (see `pin_key_press_is_a_command`), so a message about
+    // any other key of the table says nothing about it — whether or not this hook took the key.
+    // The play-row's flag is this one's twin for `Return`, answered the same way.
+    if pin_suppressed_down_flag(command).is_none() {
         return toggle_was_down;
     }
 
@@ -933,19 +956,18 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
             return LRESULT(1);
         }
 
-        // The toggle's flag is read and written once for the whole of this message, and it is the
-        // flag and not the counter that needs the caret asked of first: a Space released over a
-        // window that is not this pin's is a release this hook is never given (see
-        // `pin_toggle_held_after`).
-        let toggle_was_down = if command as usize == PIN_COMMAND_TOGGLE_PLAYBACK {
-            PIN_KEY_DOWN.load(Ordering::Acquire)
-        } else {
-            false
-        };
-        if command as usize == PIN_COMMAND_TOGGLE_PLAYBACK {
+        // The suppressed keys' flags are read and written once for the whole of this message,
+        // and they are the flags and not the counter that need the caret asked of first: a Space
+        // or a `Return` released over a window that is not this pin's is a release this hook is
+        // never given (see `pin_toggle_held_after`).
+        let pin_flag = pin_suppressed_down_flag(command);
+        let toggle_was_down = pin_flag
+            .map(|flag| flag.load(Ordering::Acquire))
+            .unwrap_or(false);
+        if let Some(flag) = pin_flag {
             let held = pin_toggle_held_after(command, message, owns_caret, toggle_was_down);
             if held != toggle_was_down {
-                PIN_KEY_DOWN.store(held, Ordering::Release);
+                flag.store(held, Ordering::Release);
             }
         }
 
@@ -1197,6 +1219,15 @@ mod tests {
             !pin_key_press_is_a_command(PIN_COMMAND_TOGGLE_PLAYBACK as u8, true),
             "a Space still held is not another hold, which would leave a film flickering"
         );
+        assert!(
+            pin_key_press_is_a_command(PIN_COMMAND_PLAY_ROW as u8, false),
+            "a Return press is one play of the picked row — or one hand-over where there is none"
+        );
+        assert!(
+            !pin_key_press_is_a_command(PIN_COMMAND_PLAY_ROW as u8, true),
+            "a Return still held is not another, which would hand the file over at the repeat rate \
+             — in a detached window, which stays up for the asking, without limit"
+        );
     }
 
     /// A Space released over a window that is not the pin's is a release the hook is never given, so
@@ -1243,6 +1274,19 @@ mod tests {
             !pin_toggle_held_after(0, WM_KEYDOWN, false, false),
             "and a walk's press leaves the flag exactly as it found it, which here is nothing \
              standing"
+        );
+
+        // The play-row's flag is the toggle's twin: `Return` answers its repeats to nothing for
+        // the same reason, and its release over another window is the same lost release.
+        let play_row = PIN_COMMAND_PLAY_ROW as u8;
+        assert!(
+            pin_toggle_held_after(play_row, WM_KEYDOWN, true, false),
+            "a first Return down stands, so its repeats are swallowed rather than answered"
+        );
+        assert!(
+            !pin_toggle_held_after(play_row, WM_KEYUP, false, true),
+            "and a Return released over the window behind the pin is let go for the same reason a \
+             Space's is: the next Return over the pin is a press, not a held key's repeat"
         );
     }
 

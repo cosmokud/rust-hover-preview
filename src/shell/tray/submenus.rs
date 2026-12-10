@@ -20,13 +20,13 @@ use super::ids::{
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE, ID_TRAY_INSTALL_BASE,
     ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
-    ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
-    ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL,
-    ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
-    ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_VIDEO_ENGINE_BASE,
-    ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS,
-    PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES,
-    ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+    ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
+    ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
+    ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
+    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES,
+    OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
+    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -401,6 +401,35 @@ pub(super) fn append_pin_nav_menu(
         DEFAULT_PIN_NAV_OTHERS,
     );
     let _ = menu_guard.append_to(parent, MF_STRING, w!("Navigation"));
+}
+
+/// What the `QoL` submenu's one row is called: the chord that now asks for the menu the
+/// plain right-click used to, which is the whole of what turning it on changes.
+pub(super) fn pin_ctrl_right_click_menu_label() -> &'static str {
+    "Ctrl + Right Click for Menu"
+}
+
+/// The `QoL` submenu: small quarters of a pin's own hand that are a taste rather than a
+/// behaviour, hung under `Pin Mode` below `Navigation`. Its one row for now: whether a
+/// plain right-click on a pin navigates — left ninth back, right ninth on, middle
+/// maximized and back — with the menu asked for by `Ctrl`+right-click instead.
+pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+    append_labeled_item(
+        menu,
+        MF_STRING
+            | if ctrl_right_click_menu {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+        pin_ctrl_right_click_menu_label(),
+    );
+    let _ = menu_guard.append_to(parent, MF_STRING, w!("QoL"));
 }
 
 /// What the two places a pinned window's minimize can put it are called, with the one the setting

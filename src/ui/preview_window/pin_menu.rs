@@ -1505,6 +1505,92 @@ pub(super) fn pin_right_click_page(y: i32) -> Option<PinMenuPage> {
     Some(PinMenuPage::Body)
 }
 
+/// What a right-click on a pinned window asks for: its menu on the page the press is on,
+/// or one of the loop's own commands — a walk, or the maximize toggle — asked by the
+/// `QoL` right-click navigation (see `Pin Mode -> QoL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PinRightClickAnswer {
+    /// The window's own menu, on this page of it.
+    Menu(PinMenuPage),
+    /// A command for the loop, asked the way a caption button asks for one.
+    Command(PinCommand),
+}
+
+/// The zone of the frame a point `x` of a window `width` wide is in, as the command a
+/// plain right-click there asks for under the `QoL` switch: the left ninth walks back,
+/// the right ninth walks on, and the middle toggles between maximized and the box
+/// before it.
+///
+/// A ninth apiece, as the image viewer this gesture comes from divides its own frame:
+/// wide enough to aim at on a pin of any size, and narrow enough that the middle — the
+/// press a hand makes most often, on the picture itself — is most of the frame. The
+/// walk is `PreviousFile`/`NextFile` and not the arrow keys' pair, because a press on
+/// the chrome is the folder's whatever the pin holds, as a chevron's is.
+pub(super) fn pin_right_click_zone(x: i32, width: i32) -> PinCommand {
+    let side = width.max(0) / 9;
+    if side > 0 && x < side {
+        PinCommand::PreviousFile
+    } else if side > 0 && x > width - side {
+        PinCommand::NextFile
+    } else {
+        PinCommand::Maximize
+    }
+}
+
+/// What a right-click at `(x, y)` of a pinned window `width` wide asks for, from whether
+/// `Ctrl` is held and whether the `QoL` switch (`pin_ctrl_right_click_menu`) is on.
+///
+/// **Off, and with `Ctrl` held, it is today's answer**: the menu on the page the press
+/// is on, and nothing at all on a transport bar (see `pin_right_click_page`).
+///
+/// **On, a plain right-click navigates — except where the press is the chrome's**, and
+/// the chrome is never navigation's: a caption strip asks for its menu whatever the
+/// switch says, and so does a sound card's title rows and the row its seek bar and
+/// buttons stand in, whose press is the card's own to answer before it is a zone's.
+/// A model's picture never reaches here at all: the window procedure hands that band
+/// to the model viewer first, switch or no switch (see `pin_band_is_the_models`).
+pub(super) fn pin_right_click_answer(
+    x: i32,
+    y: i32,
+    width: i32,
+    ctrl_down: bool,
+    ctrl_right_click_menu: bool,
+) -> Option<PinRightClickAnswer> {
+    let page = pin_right_click_page(y)?;
+
+    if !ctrl_right_click_menu || ctrl_down {
+        return Some(PinRightClickAnswer::Menu(page));
+    }
+
+    if page == PinMenuPage::Chrome {
+        let menu_only = pin_state().is_some_and(|pinned| {
+            let Some(pin) = pinned.pin() else {
+                return true;
+            };
+            if !pin_shows_an_audio_card(pin) {
+                // The caption strip, which is the whole of what a `Chrome` page is for a
+                // pin that is not a sound's card.
+                return true;
+            }
+            // A sound's card has no caption: its title rows are the band its window
+            // buttons stand in, and its seek bar stands in the card's command row. A
+            // right-click on either is the card's, as a right-click on a film's
+            // transport bar is the bar's — the menu, not a zone.
+            let (band_top, _) = pinned_media_band_rows(pin);
+            let title_band =
+                band_top + audio_preview::window_button_band(pin.dpi, pinned_audio_options(pin));
+            let in_command_row =
+                pin_audio_command_bar_band(pin).is_some_and(|(top, bottom)| y >= top && y < bottom);
+            y < title_band || in_command_row
+        });
+        if menu_only {
+            return Some(PinRightClickAnswer::Menu(page));
+        }
+    }
+
+    Some(PinRightClickAnswer::Command(pin_right_click_zone(x, width)))
+}
+
 /// Whether the card's menu is up: what an outside press is answered against
 /// before anything the press would otherwise do (see `window_proc`).
 pub(super) fn pin_menu_is_open() -> bool {

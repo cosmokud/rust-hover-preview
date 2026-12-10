@@ -36,17 +36,17 @@ use super::setting_types::{
     DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
     DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND,
     DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE,
-    DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
+    DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
     DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
     DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PIN_NAV_AUDIO,
-    DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_PAUSE_AUDIO,
-    DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_UPDATE_ENABLED,
-    DEFAULT_PIN_UPDATE_MOVE_TO_TOP, DEFAULT_PIN_UPDATE_ON_HOVER, DEFAULT_TEXT_SCALE,
-    DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
-    DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
+    DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
+    DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE,
+    DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP, DEFAULT_PIN_UPDATE_ON_HOVER,
+    DEFAULT_TEXT_SCALE, DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND,
+    DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
 };
 
 #[derive(Debug, Clone)]
@@ -191,6 +191,13 @@ pub struct AppConfig {
     pub pin_nav_audio: PinNavFileTypes,
     /// What a walk anchored on any other file steps through (see `DEFAULT_PIN_NAV_OTHERS`).
     pub pin_nav_others: PinNavFileTypes,
+    /// Whether the pin's menu is asked for with `Ctrl`+right-click rather than with a plain
+    /// right-click, which then navigates: off where the app starts, so a right-click is the menu
+    /// (see `DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU` and `Pin Mode -> QoL`).
+    pub pin_ctrl_right_click_menu: bool,
+    /// The key that opens the file a focused pin shows in its default app: `Enter` where the app
+    /// starts, by the same spellings the pin key accepts (see `DEFAULT_PIN_OPEN_KEY`).
+    pub pin_open_key: String,
     pub follow_cursor: bool,
     pub bypass_placement: bool,
     /// How far a preview is placed clear of the item it is about, so the file the
@@ -942,6 +949,8 @@ impl Default for AppConfig {
             pin_nav_video: DEFAULT_PIN_NAV_VIDEO,
             pin_nav_audio: DEFAULT_PIN_NAV_AUDIO,
             pin_nav_others: DEFAULT_PIN_NAV_OTHERS,
+            pin_ctrl_right_click_menu: DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+            pin_open_key: DEFAULT_PIN_OPEN_KEY.to_string(),
             follow_cursor: DEFAULT_FOLLOW_CURSOR,
             bypass_placement: DEFAULT_BYPASS_PLACEMENT,
             avoid_mode: DEFAULT_AVOID_MODE,

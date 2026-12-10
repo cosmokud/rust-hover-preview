@@ -1136,6 +1136,17 @@ pub const DEFAULT_PIN_PAUSE_VIDEO: bool = true;
 /// a preview that is heard where nothing of it is seen (see `DEFAULT_PIN_PAUSE_VIDEO`).
 pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 
+/// Whether a plain right-click on a pinned window navigates instead of opening its menu:
+/// off where the app starts, so a right-click is the menu, as it has always been.
+///
+/// On, the menu moves to `Ctrl`+right-click and the plain right-click takes the three
+/// zones the other image viewer this author wrote navigates by: the left ninth of the
+/// frame walks back, the right ninth walks on, and the middle toggles between maximized
+/// and the box before it. The caption and a seek bar are never navigation's: a
+/// right-click on either stays the menu's, and on a model's picture it stays the model's
+/// (see `Pin Mode -> QoL`).
+pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
+
 /// Which files a pinned window's own previous/next buttons step through.
 ///
 /// The pin walks its folder rather than its own kind, so the two answers are what the walk is
@@ -1187,6 +1198,11 @@ pub const DEFAULT_PIN_NAV_AUDIO: PinNavFileTypes = PinNavFileTypes::Category;
 /// What a walk anchored on any other file steps through: every previewable file, so a
 /// document walks end to end (see `Pin Mode → Navigation → Others`).
 pub const DEFAULT_PIN_NAV_OTHERS: PinNavFileTypes = PinNavFileTypes::All;
+
+/// The key that opens the file a focused pin is showing in its default app: `Enter` by
+/// default, so a pin read to its end hands the file over with the key a list answers
+/// with. The same spellings the pin and toggle keys accept.
+pub const DEFAULT_PIN_OPEN_KEY: &str = "enter";
 
 /// What a pinned window's minimize button puts it away as, unless the configuration says
 /// otherwise.

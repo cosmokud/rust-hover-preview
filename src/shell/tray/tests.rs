@@ -456,6 +456,16 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "a walk anchored elsewhere walks the whole folder"
     );
     assert_eq!(
+        defaults.pin_ctrl_right_click_menu,
+        crate::config::config::DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+        "a right-click is the menu until the `QoL` switch moves it to `Ctrl`+right-click"
+    );
+    assert_eq!(
+        defaults.pin_open_key,
+        crate::config::config::DEFAULT_PIN_OPEN_KEY,
+        "`Enter` opens the focused pin's file until `pin_open_key` is rebound in the file"
+    );
+    assert_eq!(
         defaults.pin_minimize_to, DEFAULT_PIN_MINIMIZE_TO,
         "a pin put away goes to the bubble on the desktop until it is told otherwise"
     );

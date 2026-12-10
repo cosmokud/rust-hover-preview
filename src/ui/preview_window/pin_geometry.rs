@@ -862,8 +862,23 @@ pub(super) unsafe fn pin_command_request(
             // answers a hand already inside it with. Nothing at all to a window with no band up, or to a
             // band with no row picked, so it is asked rather than assumed (see
             // `pin_playlist::play_the_pick`).
+            //
+            // **And a `Return` with no pick to play is the open key's**, where the open key is a
+            // plain `Return` (`pin_open_key`, as it starts): the pick wins because a hand inside the
+            // list is asking about the list, and with no pick the same key hands the file in the
+            // window over — the press that takes a pin to its own program. A `Return` the user has
+            // rebound the open key away from plays the pick and then does nothing, as it always did.
             PinCommand::PlayRow => {
-                pin_playlist::play_the_pick();
+                if !pin_playlist::play_the_pick() && pin_open_includes_plain_enter() {
+                    open_the_pinned_file(hwnd);
+                }
+                None
+            }
+            // The open key asked for where the pin's own window was in front: a key of any other
+            // spelling than a plain `Return`, which reaches this arm through `PlayRow` above on
+            // both roads rather than through here (see the window procedure's key arm).
+            PinCommand::OpenWithDefaultApp => {
+                open_the_pinned_file(hwnd);
                 None
             }
         };

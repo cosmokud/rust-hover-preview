@@ -553,6 +553,19 @@ pub(in super::super) fn toggle_pin_pause_audio() {
     });
 }
 
+/// Whether a plain right-click on a pin navigates and `Ctrl`+right-click asks for its menu,
+/// from `Pin Mode -> QoL -> Ctrl + Right Click for Menu`.
+///
+/// **Nothing on screen changes and nothing is told.** The switch is read at the press, on
+/// the preview loop, and a pin already up answers its next right-click the new way; a pin
+/// with the menu already up keeps the panel it has. Off, a right-click is the menu again,
+/// exactly as it was before the row existed.
+pub(in super::super) fn toggle_pin_ctrl_right_click_menu() {
+    commit_config(|config| {
+        config.pin_ctrl_right_click_menu = !config.pin_ctrl_right_click_menu;
+    });
+}
+
 /// Whether the key is watched is a setting rather than a view of one, so the preview
 /// on screen is rebuilt: switching the key off while it is held lets a preview
 /// through, and switching it back on while it is held takes one away.

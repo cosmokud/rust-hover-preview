@@ -254,6 +254,17 @@ fn a_key_this_app_is_still_holding_is_pressed_once() {
         Some(PinCommand::Previous),
         "while an arrow held still walks, which is what holding one is for"
     );
+    assert_eq!(
+        pinned_key_down_command(VK_RETURN.0 as i32, 0),
+        Some(PinCommand::PlayRow),
+        "a Return pressed plays the picked row — or, with no pick, is the open key"
+    );
+    assert_eq!(
+        pinned_key_down_command(VK_RETURN.0 as i32, held),
+        None,
+        "and a Return held is one press, not a hand-over at the repeat rate — in a detached \
+         window, which stays up for the asking, without limit"
+    );
 }
 
 /// A Space in a pin is the pause of the player the file on screen is played by, and that is
