@@ -2512,6 +2512,12 @@ pub(super) fn a_cold_press_raises_a_window() -> bool {
 /// the wait's own box is a window the spinner's size, which is neither the file's shape nor its `Scaling`
 /// row. A file nothing here draws — no kind for it, or a kind whose engine this machine has not got — is a
 /// press on something nothing can show: no window, no cross (see `a_cold_pins_file_is_owed`).
+/// Whether a cold pin's window comes up at the take-up: only where an engine's own window is
+/// the picture (see `take_up_a_cold_pin`).
+pub(super) fn cold_pin_window_comes_up_at_take_up(engine_media_present: bool) -> bool {
+    engine_media_present
+}
+
 pub(super) unsafe fn take_up_a_cold_pin(
     hwnd: HWND,
     path: &Path,
@@ -2519,7 +2525,7 @@ pub(super) unsafe fn take_up_a_cold_pin(
     generation: u64,
     room: (u32, u32),
     waiting: &mut Option<PathBuf>,
-) -> Option<()> {
+) -> Option<bool> {
     let hover = Arc::new(HoverFacts::read(path));
     let bounds = work_area_at(at.0, at.1);
     let dpi = dpi_at(at.0, at.1);
@@ -2566,14 +2572,15 @@ pub(super) unsafe fn take_up_a_cold_pin(
     // of a spinner, and the arc turns in that band until the load lands (see
     // `create_loading_media_of_kind` and `take_up_pinned_window`). The slot is written whole: what it held
     // was the last hover's, and the box just measured is this file's.
-    let stand_in = match pinned_engine_media(path) {
-        Some(engine) => engine,
-        None => create_loading_media_of_kind(
+    let engine_media = pinned_engine_media(path);
+    let engine_media_present = engine_media.is_some();
+    let stand_in = engine_media.unwrap_or_else(|| {
+        create_loading_media_of_kind(
             (content.2 - content.0).max(1) as u32,
             (content.3 - content.1).max(1) as u32,
             anticipated_kind,
-        ),
-    };
+        )
+    });
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(stand_in);
     }
@@ -2593,15 +2600,29 @@ pub(super) unsafe fn take_up_a_cold_pin(
     }
 
     // The engine's own window is placed in the pin's band, which is the road that draws it (see
-    // `place_pinned_siblings`).
-    show_pinned_window(hwnd);
-    place_pinned_siblings();
+    // `place_pinned_siblings`) — and shown with it, for the kinds an engine draws: their window
+    // is the picture, and `show_pinned_window` itself holds it back until the page is on the
+    // screen (see `the_pins_page_is_on_the_screen`).
+    //
+    // **A kind this app draws comes up when its frame does, not here.** The stand-in above is
+    // transparent but for its arc, so a window shown on it is the backdrop showing through —
+    // an empty frame for as long as the decode takes, which a large picture, a text parse or
+    // an audio probe make long enough to read as a window with nothing in it. The load's
+    // install shows the window with the frame in hand instead, and a load outlasting the
+    // spinner delay shows it with the arc at that point (see the loop's arc road), so the
+    // press is answered either way. `Some(shown)` says which of the two this take-up did, so a
+    // caller with no load to install over it can still put the window up.
+    let shown = cold_pin_window_comes_up_at_take_up(engine_media_present);
+    if shown {
+        show_pinned_window(hwnd);
+        place_pinned_siblings();
+    }
     publish_pointer_hold(pinned_window());
 
     note_the_pin_file_in_flight(Some(path));
     note_the_pick(PickRoad::Update, path);
 
-    Some(())
+    Some(shown)
 }
 
 /// The shape a cold pin's file is taken up at, and nothing where it has no box to be taken up at: a box still
@@ -2941,9 +2962,19 @@ pub(super) fn take_a_cold_pins_answer(
             });
 
             // What is loaded next is for the box the take-up just installed, and the plan is the one a swap
-            // begins with (see `a_cold_pins_plan`).
-            if matches!(raised, Some(Some(()))) {
-                *load = a_cold_pins_plan(path).map(|update| PinLoad::start(path, update, None));
+            // begins with (see `a_cold_pins_plan`). A take-up that held its window for the frame (see
+            // `take_up_a_cold_pin`) and has no load to install over it puts the window up here instead.
+            if let Some(shown) = raised.flatten() {
+                match a_cold_pins_plan(path) {
+                    Some(update) => *load = Some(PinLoad::start(path, update, None)),
+                    None if !shown => {
+                        // Safety: the take-up above is the loop's own and answers the window this
+                        // message arrived with; showing it is the same call the take-up makes.
+                        unsafe { show_pinned_window(hwnd) };
+                        place_pinned_siblings();
+                    }
+                    None => {}
+                }
             }
 
             true

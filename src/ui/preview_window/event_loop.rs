@@ -1172,6 +1172,16 @@ pub fn run_preview_window() {
                     pin_arc_set(Some(load.arc.started));
                     load.arc.spun();
 
+                    // A cold pin of a kind this app draws is still down at this point: its window
+                    // was held for its frame (see `take_up_a_cold_pin`), and a load outlasting
+                    // the delay is a load the press is owed an answer for — so the window comes
+                    // up now, with the arc turning in it, rather than the press reading as
+                    // nothing at all for the length of the decode.
+                    if !pin_is_collapsed() && the_pin_window_is_down(hwnd) {
+                        show_pinned_window(hwnd);
+                        place_pinned_siblings();
+                    }
+
                     // The paint just happened, so the bar's own clock starts again here: a
                     // window with a transport bar would otherwise be painted twice within a
                     // turn, once for the arc and once for the playhead.
@@ -5110,20 +5120,28 @@ pub fn run_preview_window() {
                         }
 
                         let room = work_area_at(at.0, at.1).room();
-                        if take_up_a_cold_pin(
+                        if let Some(shown) = take_up_a_cold_pin(
                             hwnd,
                             &path,
                             at,
                             current_generation,
                             room,
                             session.pin_cold_wait_mut(),
-                        )
-                        .is_some()
-                        {
+                        ) {
                             // The file is loaded on a thread of its own, as a swap's is: the window is
-                            // already up and the arc turns in it until the frame lands (see `PinLoad`).
-                            if let Some(update) = a_cold_pins_plan(&path) {
-                                pin_load = Some(PinLoad::start(&path, update, None));
+                            // already up and the arc turns in it until the frame lands (see `PinLoad`) —
+                            // or, for a kind this app draws, it is still down and the install puts it
+                            // up with the frame (see `take_up_a_cold_pin`). A take-up with no load to
+                            // install over it puts its own window up either way.
+                            match a_cold_pins_plan(&path) {
+                                Some(update) => {
+                                    pin_load = Some(PinLoad::start(&path, update, None))
+                                }
+                                None if !shown => {
+                                    show_pinned_window(hwnd);
+                                    place_pinned_siblings();
+                                }
+                                None => {}
                             }
                         }
                     }

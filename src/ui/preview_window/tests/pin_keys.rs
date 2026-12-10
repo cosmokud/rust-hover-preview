@@ -1611,6 +1611,24 @@ fn a_cold_pin_is_the_load_the_wait_or_nothing_by_what_the_file_owes() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// **A cold pin's window comes up at the take-up only where an engine's own window is the
+/// picture.** Every other kind is stood in by a transparent loading frame, so a window shown on
+/// it is the backdrop showing through — an empty frame for as long as the decode takes. Those
+/// come up at their load's install instead, when the frame is in hand, or at the arc's due
+/// point for a load that outlasts the spinner delay (see `cold_pin_window_comes_up_at_take_up`).
+#[test]
+fn a_cold_pin_comes_up_at_its_take_up_only_on_an_engine_window() {
+    assert!(
+        cold_pin_window_comes_up_at_take_up(true),
+        "an engine's window is the picture: it comes up at the take-up, held by its own road \
+         until its page is on the screen"
+    );
+    assert!(
+        !cold_pin_window_comes_up_at_take_up(false),
+        "a kind this app draws is stood in by nothing but an arc: its window waits for the frame"
+    );
+}
+
 /// **A cold pin's box is the pin's own rule, and a picture is the size it is at the share its `Scaling` row
 /// names rather than the 36-pixel spinner a hover waits in.**
 ///
