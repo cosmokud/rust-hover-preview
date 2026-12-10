@@ -1543,12 +1543,17 @@ pub(super) fn pin_right_click_zone(x: i32, width: i32) -> PinCommand {
 /// **Off, and with `Ctrl` held, it is today's answer**: the menu on the page the press
 /// is on, and nothing at all on a transport bar (see `pin_right_click_page`).
 ///
-/// **On, a plain right-click navigates — except where the press is the chrome's**, and
-/// the chrome is never navigation's: a caption strip asks for its menu whatever the
-/// switch says, and so does a sound card's title rows and the row its seek bar and
-/// buttons stand in, whose press is the card's own to answer before it is a zone's.
-/// A model's picture never reaches here at all: the window procedure hands that band
-/// to the model viewer first, switch or no switch (see `pin_band_is_the_models`).
+/// **On, a plain right-click navigates — except where the press is the chrome's or
+/// the page's own**, and neither is navigation's: a caption strip asks for its menu
+/// whatever the switch says, a sound's card asks for its menu on every row — the
+/// card is all controls (title, seek bar, buttons, and the playlist band under it
+/// whose rows a right-click names for the menu), so there is no row of it that is
+/// the picture's to walk from — and a pinned page of text asks for its own menu
+/// (Select All / Copy / Find) wherever in the text the press lands, as an editor's
+/// right-click does. A model's picture never reaches here at all: the window
+/// procedure hands that band to the model viewer first, switch or no switch (see
+/// `pin_band_is_the_models`). Only the `Body` page — a picture, a film above its
+/// transport bar, a document's raster — navigates.
 pub(super) fn pin_right_click_answer(
     x: i32,
     y: i32,
@@ -1562,30 +1567,12 @@ pub(super) fn pin_right_click_answer(
         return Some(PinRightClickAnswer::Menu(page));
     }
 
-    if page == PinMenuPage::Chrome {
-        let menu_only = pin_state().is_some_and(|pinned| {
-            let Some(pin) = pinned.pin() else {
-                return true;
-            };
-            if !pin_shows_an_audio_card(pin) {
-                // The caption strip, which is the whole of what a `Chrome` page is for a
-                // pin that is not a sound's card.
-                return true;
-            }
-            // A sound's card has no caption: its title rows are the band its window
-            // buttons stand in, and its seek bar stands in the card's command row. A
-            // right-click on either is the card's, as a right-click on a film's
-            // transport bar is the bar's — the menu, not a zone.
-            let (band_top, _) = pinned_media_band_rows(pin);
-            let title_band =
-                band_top + audio_preview::window_button_band(pin.dpi, pinned_audio_options(pin));
-            let in_command_row =
-                pin_audio_command_bar_band(pin).is_some_and(|(top, bottom)| y >= top && y < bottom);
-            y < title_band || in_command_row
-        });
-        if menu_only {
-            return Some(PinRightClickAnswer::Menu(page));
-        }
+    // The `Chrome` page is a caption strip — or, whole and on every row, a sound's
+    // card (see `pin_right_click_page`) — and the `Text` page is the text of a
+    // pinned page: both are the window's and the page's own to answer, and neither
+    // walks or maximizes from a right-click.
+    if page != PinMenuPage::Body {
+        return Some(PinRightClickAnswer::Menu(page));
     }
 
     Some(PinRightClickAnswer::Command(pin_right_click_zone(x, width)))

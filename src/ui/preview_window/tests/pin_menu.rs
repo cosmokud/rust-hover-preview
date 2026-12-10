@@ -199,6 +199,7 @@ fn the_menu_holds_the_settings_it_is_the_face_of() {
             "Open in Default App",
             "Open With...",
             "Open Path",
+            "Details...",
         ]
     );
     assert!(
@@ -410,6 +411,7 @@ fn a_right_click_opens_the_menu_at_the_point_on_an_audio_pin() {
             "Open in Default App",
             "Open With...",
             "Open Path",
+            "Details...",
         ]
     );
     assert!(
@@ -732,8 +734,8 @@ fn a_right_click_asks_for_the_page_its_row_of_the_window_holds() {
 
 /// The `QoL` right-click navigation (`Pin Mode -> QoL`): a plain right-click walks or
 /// toggles the maximize in the media, `Ctrl`+right-click asks for the menu the press would
-/// have had, and the chrome — a caption, a sound card's title and command rows, a film's
-/// transport bar — is never navigation's (see `pin_right_click_answer`).
+/// have had, and the chrome — a caption, a sound's whole card, a film's transport bar —
+/// and a pinned page of text are never navigation's (see `pin_right_click_answer`).
 #[test]
 fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     let _room = the_room_to_itself();
@@ -834,8 +836,10 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "while the row above the bar navigates as the media does"
     );
 
-    // A sound's card: its title rows and its command row (the seek bar and the buttons on it)
-    // ask for the menu, and the card between them navigates.
+    // A sound's card: every row of it asks for the menu — its title rows, the card
+    // between them and its command row (the seek bar and the buttons on it) alike —
+    // and so does a row below the command row, where the playlist band stands when
+    // it is open (its rows are named for the menu by the press, see `open_pin_menu`).
     let sound = sound_pin();
     let command_row =
         pin_audio_command_bar_band(&sound).expect("a sound's card carries its command row");
@@ -860,8 +864,23 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     );
     assert_eq!(
         pin_right_click_answer(200, between, 400, false, true),
-        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
-        "while the card between them navigates in its zones"
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "and the card between them is the menu's too — no zone is taken from a sound's card"
+    );
+    assert_eq!(
+        pin_right_click_answer(10, between, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "not in its left ninth either, where a picture would walk back"
+    );
+    assert_eq!(
+        pin_right_click_answer(390, between, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "nor in its right ninth, where a picture would walk on"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, command_row.1 + 20, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Chrome)),
+        "nor below the command row, where a sound's playlist band stands"
     );
     assert_eq!(
         pin_right_click_answer(200, between, 400, true, true),
@@ -869,8 +888,10 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
         "and `Ctrl`+right-click there is the card's menu again"
     );
 
-    // A page of text: the text navigates plain — the walk, not the caret, as a chevron does —
-    // and asks for the page's own rows with `Ctrl` held.
+    // A page of text: the text is the menu's plain — the page's own rows, as an
+    // editor's right-click is — in every zone, and asks for the same with
+    // `Ctrl` held. The walk is the chevrons' and the arrows' (where the caret
+    // does not hold them), never a right-click in the page.
     let _page = TextHoldingPutBack::put(true);
     let mut page = PinnedPreview::for_test();
     page.caption = pinned_caption_height(96, Some(MediaType::Text));
@@ -878,18 +899,28 @@ fn a_plain_right_click_navigates_only_where_the_press_is_not_the_chromes() {
     stand_pin(Some(page));
     assert_eq!(
         pin_right_click_answer(200, caption + 5, 400, false, true),
-        Some(PinRightClickAnswer::Command(PinCommand::Maximize)),
-        "the text's middle navigates"
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "the text's middle asks for the page's own menu rather than maximizing"
     );
     assert_eq!(
         pin_right_click_answer(10, caption + 5, 400, false, true),
-        Some(PinRightClickAnswer::Command(PinCommand::PreviousFile)),
-        "and its left ninth walks the folder, caret or no caret"
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "and its left ninth does not walk the folder under the caret"
+    );
+    assert_eq!(
+        pin_right_click_answer(390, caption + 5, 400, false, true),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "nor does its right ninth walk on"
     );
     assert_eq!(
         pin_right_click_answer(200, caption + 5, 400, true, true),
         Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
         "while `Ctrl`+right-click in the text is the page's own menu"
+    );
+    assert_eq!(
+        pin_right_click_answer(200, caption + 5, 400, false, false),
+        Some(PinRightClickAnswer::Menu(PinMenuPage::Text)),
+        "and with the switch off it is the page's own menu, as it always was"
     );
 }
 
@@ -1400,6 +1431,7 @@ fn a_press_on_the_jump_row_opens_its_flyout_and_keeps_the_menu_up() {
             "Open in Default App",
             "Open With...",
             "Open Path",
+            "Details...",
         ]
     );
 }
@@ -2038,6 +2070,7 @@ fn a_press_on_the_seek_row_opens_its_flyout_and_keeps_the_menu_up() {
             "Open in Default App",
             "Open With...",
             "Open Path",
+            "Details...",
         ]
     );
 }
