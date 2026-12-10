@@ -660,6 +660,22 @@ pub fn run_preview_window() {
             // raised alongside it would be overwritten unread.
             let mut repin_just_ended = false;
             if let Some((path, full)) = crate::app::seam::take_the_repin_ask() {
+                note_pin_trace!(
+                    "repin: ask {} full {} pinned {} on {} box {} bound {:?}",
+                    pin_trace::path_name(&path),
+                    full as u8,
+                    pinned() as u8,
+                    pinned_path()
+                        .as_deref()
+                        .map(pin_trace::path_name)
+                        .unwrap_or_else(|| "-".to_string()),
+                    pin_state()
+                        .and_then(|state| {
+                            state.pin().map(|pin| pin_trace::a_box(pin.window_box()))
+                        })
+                        .unwrap_or_else(|| "-".to_string()),
+                    pin_state().and_then(|state| state.pin().and_then(|pin| pin.bound))
+                );
                 if pinned() && pinned_path().as_deref() == Some(path.as_path()) {
                     repin_owed = Some((path, Instant::now(), full));
                     repin_hover_raised = false;
@@ -672,10 +688,23 @@ pub fn run_preview_window() {
                     // The pin is up again — a press promoted the hover itself, or another pin
                     // took its place — and the file this ask was for is being shown or is no
                     // longer this window's to take up.
+                    note_pin_trace!(
+                        "repin: owed {} dropped, a pin is up on {}",
+                        pin_trace::path_name(&owed_path),
+                        pinned_path()
+                            .as_deref()
+                            .map(pin_trace::path_name)
+                            .unwrap_or_else(|| "-".to_string())
+                    );
                     repin_owed = None;
                     repin_hover_raised = false;
                 } else if !repin_hover_raised && !repin_just_ended {
                     let at = cursor_screen_point().unwrap_or_default();
+                    note_pin_trace!(
+                        "repin: synthetic hover for {} at {:?}",
+                        pin_trace::path_name(&owed_path),
+                        at
+                    );
                     synthetic_show =
                         Some(PreviewMessage::Show(owed_path.clone(), at.0, at.1, None));
                     repin_hover_raised = true;
@@ -683,6 +712,11 @@ pub fn run_preview_window() {
                     pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
                 {
                     if pin_request_path(&request) == Some(&owed_path) {
+                        note_pin_trace!(
+                            "repin: promoted through its hover {} full {}",
+                            pin_trace::path_name(&owed_path),
+                            owed_full as u8
+                        );
                         // The take-up this promotion makes is the one the ask was for: the
                         // mode it starts in is noted before the request is put to the match
                         // below, so the pin it builds starts whole or as the page from here
@@ -698,6 +732,12 @@ pub fn run_preview_window() {
                     && !measure_waiting(&owed_path)
                     && !page_is_on_the_way(&owed_path)
                 {
+                    note_pin_trace!(
+                        "repin: no hover settled for {} in {:?}, cold road full {}",
+                        pin_trace::path_name(&owed_path),
+                        owed_at.elapsed(),
+                        owed_full as u8
+                    );
                     repin_owed = None;
                     repin_hover_raised = false;
                     note_the_next_pins_document_mode(owed_full);
