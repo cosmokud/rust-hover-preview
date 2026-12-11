@@ -215,6 +215,15 @@ pub fn run_preview_window() {
         spawn_pin_watchdog();
         let mut current_generation: u64 = 0;
         let mut seen_config_gen: u64 = crate::app::seam::config_generation();
+        // The `pdf_full_mode` this loop last applied, where a reload reads the setting it
+        // now holds against it: the tray's own commit mutates the shared `CONFIG` before
+        // the `ConfigChanged` it publishes is read here, so a reload that asked the
+        // setting before and after itself would see off already standing in both and
+        // never learn that Full Mode was turned off under a standing pin (see
+        // `reload_config_for_event_loop`). Seeded from the setting at the loop's start
+        // and put where the reload finds it on every reload, so the external-edit road
+        // (the watcher reloading `CONFIG` ahead of this loop) reads the same turn.
+        let mut last_applied_pdf_full_mode: bool = crate::config::snapshot().pdf_full_mode;
         let mut pending_load: Option<PendingLoad> = None;
         let mut pending_load_cancel: Option<Arc<AtomicBool>> = None;
         let mut last_stream_overlay_repaint = Instant::now();
@@ -264,7 +273,7 @@ pub fn run_preview_window() {
         // in the tick's input pass) and this is owed a promotion the moment that hover settles —
         // the pin then arrives by the road every pinned hover arrives by, with its frame already
         // decoded, instead of by the cold road's own measure and load at the pin's size.
-        let mut cold_promote_owed: Option<(PathBuf, Instant)> = None;
+        let mut cold_promote_owed: Option<(PathBuf, Instant, Option<bool>)> = None;
         // A standing document pin being taken up again on its file through its hover, because
         // its mode was switched from its own menu: the file it named, the instant it named it,
         // the document mode its take-up starts in, and whether the hover for it has been raised yet. The pin is ended first — the same
@@ -739,7 +748,7 @@ pub fn run_preview_window() {
             // supersedes the ask outright where it is drained below — an owed ask is a gate on
             // every later press, so neither may leave it standing for the rest of the run
             // (see `owed_promotion_fallback_due` and `supersede_owed_promotions`).
-            if let Some((owed_path, owed_at)) = cold_promote_owed.clone() {
+            if let Some((owed_path, owed_at, owed_mode)) = cold_promote_owed.clone() {
                 if pinned() || !pin_invocation_allowed() {
                     cold_promote_owed = None;
                 } else {
@@ -757,6 +766,15 @@ pub fn run_preview_window() {
                         // The request is a `Pin`, not a `Show`: `show_path` answers nothing for
                         // it, and comparing through that would leave the owed press unpromoted
                         // forever — the synthetic hover standing frameless where the pin belongs.
+                        //
+                        // A mode carried from a repin this press superseded (see the press
+                        // branches below) is noted here, at the settlement that makes this
+                        // take-up the repin's, and at no earlier tick: noted at the press it
+                        // would stand in `PIN_FULL_MODE_NEXT` for any take-up in between to
+                        // take (see `note_the_next_pins_document_mode`).
+                        if let Some(full) = owed_mode {
+                            note_the_next_pins_document_mode(full);
+                        }
                         pin_request = settled;
                         cold_promote_owed = None;
                     } else if owed_promotion_fallback_due(
@@ -771,6 +789,9 @@ pub fn run_preview_window() {
                         // (`HoverPromotion`) drops the press here instead: its hover never
                         // settled on the file, so there is nothing alive to promote.
                         if cold_pin_invocation_allowed() {
+                            if let Some(full) = owed_mode {
+                                note_the_next_pins_document_mode(full);
+                            }
                             pin_request = Some(PreviewMessage::PinCold { path: owed_path });
                         }
                     }
@@ -830,6 +851,17 @@ pub fn run_preview_window() {
                 } else if let Some(request) =
                     pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
                 {
+                    // A repin still owed on this very file keeps its mode: the press
+                    // promotes the hover the repin raised, so the take-up it makes is
+                    // the repin's take-up in every way but the road it arrived by. A
+                    // repin owed on another file keeps nothing — its mode is that
+                    // file's, and the repin block above lets the ask go where the pin
+                    // it promotes is up (see `repin_owed`).
+                    if let Some((repin_path, _, full)) = repin_owed.as_ref() {
+                        if pin_request_path(&request) == Some(repin_path) {
+                            note_the_next_pins_document_mode(*full);
+                        }
+                    }
                     pin_request = Some(request);
                 } else if !cold_pin_invocation_allowed() {
                     // **Promotion-only mode** (`Hover Preview + Promotion`): the cold road below
@@ -848,14 +880,21 @@ pub fn run_preview_window() {
                     // gating the next press too — one wedged hover owing for ever, every
                     // press after it doing nothing. Let go of, the ask is re-made below
                     // off whatever is on screen now, and the hard deadline bounds the
-                    // new one (see `supersede_owed_promotions`).
+                    // new one (see `supersede_owed_promotions`). A repin superseded on
+                    // the file this press re-owes keeps its mode with the ask below, to
+                    // be noted at that ask's settlement rather than now (see
+                    // `cold_promote_owed`).
+                    let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
                         if let Some(shown) =
                             session.current_show().as_ref().and_then(show_path).cloned()
                         {
-                            cold_promote_owed = Some((shown, Instant::now()));
+                            let mode = superseded_repin
+                                .filter(|(repin_path, _, _)| repin_path == &shown)
+                                .map(|(_, _, full)| full);
+                            cold_promote_owed = Some((shown, Instant::now(), mode));
                         }
                     }
                 } else if let Some(path) = take_the_cold_pins_file() {
@@ -875,7 +914,13 @@ pub fn run_preview_window() {
                     // after it did nothing until the run was restarted. The press is
                     // answered afresh below — off the hover on screen, or off a new one
                     // raised for the file under the hand — and the hard deadline bounds
-                    // the new ask (see `supersede_owed_promotions`).
+                    // the new ask (see `supersede_owed_promotions`). A repin superseded
+                    // on this press's own file keeps its mode: noted below where the
+                    // press answers at once by the cold road, and carried with the
+                    // owed promotion where it answers by a hover's settlement (see
+                    // `cold_promote_owed`), so a fresh press on the repin's file comes
+                    // up in the mode the repin asked for rather than the setting's.
+                    let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
@@ -883,11 +928,19 @@ pub fn run_preview_window() {
                             let at = cursor_screen_point().unwrap_or_default();
                             synthetic_show =
                                 Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
-                            cold_promote_owed = Some((path, Instant::now()));
+                            let mode = superseded_repin
+                                .filter(|(repin_path, _, _)| repin_path == &path)
+                                .map(|(_, _, full)| full);
+                            cold_promote_owed = Some((path, Instant::now(), mode));
                         } else {
                             // A hover is already up but unsettled (its load in hand, its screen
                             // not settled): the press is answered the way it always was, over
                             // that hover, rather than by raising a second one for the same file.
+                            if let Some((_, _, full)) =
+                                superseded_repin.filter(|(repin_path, _, _)| repin_path == &path)
+                            {
+                                note_the_next_pins_document_mode(full);
+                            }
                             pin_request = Some(PreviewMessage::PinCold { path });
                         }
                     }
@@ -2940,7 +2993,7 @@ pub fn run_preview_window() {
             let current_config_gen = crate::app::seam::config_generation();
             if current_config_gen != seen_config_gen {
                 seen_config_gen = current_config_gen;
-                let diff = reload_config_for_event_loop();
+                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
                 apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
             }
             // The newest file the user has picked while a preview was pinned, if any arrived this
@@ -3121,11 +3174,19 @@ pub fn run_preview_window() {
                     // new one (see `PreviewMessage::ConfigChanged`). Nothing on screen is rebuilt.
                     PreviewMessage::ConfigChanged => {
                         seen_config_gen = crate::app::seam::config_generation();
-                        let diff = reload_config_for_event_loop();
+                        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
                         apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
                     }
                     PreviewMessage::ClosePdfPins => {
                         crate::engines::pdf_viewer::close_the_pins();
+                        // Defence beside the reload's own turn-off road
+                        // (`apply_config_reload_diff`): this message is sent only where
+                        // Full Mode was turned off, so the pin's document fact goes back
+                        // to the page here too, and a mode noted for a take-up in flight
+                        // (a repin's) is given back with it — the setting this message
+                        // carries is the newest word on the mode a standing pin holds.
+                        set_the_pins_document_full(false);
+                        clear_the_next_pins_document_mode();
                     }
                     // A budget made smaller is trimmed here for the same reason: what a trim may
                     // not give up is this process's, and none of the tray's (see `trim_caches`).
@@ -5360,6 +5421,15 @@ pub fn run_preview_window() {
                             if let Some(update) = a_cold_pins_plan(&path) {
                                 pin_load = Some(PinLoad::start(&path, update, None));
                             }
+                        } else {
+                            // The cold take-up was refused before it began — no shape to
+                            // raise a window at — so no `begin_a_take_up` took the mode a
+                            // repin noted for this take-up: it is given back here (and in
+                            // `take_up_a_cold_pin` itself, for its other caller) rather
+                            // than left standing for the next pin this process takes up,
+                            // which starts in the setting's mode (see
+                            // `clear_the_next_pins_document_mode`).
+                            clear_the_next_pins_document_mode();
                         }
                     }
                     // The pinned window was given another box — maximized, restored, resized,
@@ -6151,11 +6221,22 @@ struct ConfigReloadDiff {
 
 /// Reload `CONFIG` from disk (recovering from a poisoned lock instead of dropping reload)
 /// and report live-applicable setting diffs.
-fn reload_config_for_event_loop() -> ConfigReloadDiff {
+///
+/// Full Mode's turn-off is read against `last_applied_pdf_full_mode` — the setting as this
+/// loop last applied it — and not against the `CONFIG` this reload starts from: the tray's
+/// own commit has already put the new value in the shared `CONFIG` (and on disk) before
+/// the `ConfigChanged` it publishes reaches this loop, so before-and-after here would
+/// both be off and the turn would never be seen, leaving a standing pin's document fact
+/// (`PIN_DOCUMENT_FULL`) whole for the rest of the session. The external-edit road reads
+/// the same way: the watcher there reloads `CONFIG` ahead of this loop, and it is this
+/// loop's last-applied value, not `CONFIG`'s, that still holds on. The applied value is
+/// put where the reload finds the setting on every reload, so a second reload in the
+/// same tick (the generation check above, then the `ConfigChanged` arm) does not report
+/// the same turn twice.
+fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> ConfigReloadDiff {
     let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     let before_text_font = config.text_font_scale_percent;
     let before_topmost = config.pin_always_on_top;
-    let before_pdf_full = config.pdf_full_mode;
     let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let before_scales = (
         HoverScales::of(&config),
@@ -6169,6 +6250,8 @@ fn reload_config_for_event_loop() -> ConfigReloadDiff {
     let after_text_font = config.text_font_scale_percent;
     let after_topmost = config.pin_always_on_top;
     let after_pdf_full = config.pdf_full_mode;
+    let pdf_full_mode_turned_off = *last_applied_pdf_full_mode && !after_pdf_full;
+    *last_applied_pdf_full_mode = after_pdf_full;
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
@@ -6178,7 +6261,7 @@ fn reload_config_for_event_loop() -> ConfigReloadDiff {
         audio_volume_changed,
         text_font_scale_changed: (after_text_font != before_text_font).then_some(after_text_font),
         pin_always_on_top_changed: after_topmost != before_topmost,
-        pdf_full_mode_turned_off: before_pdf_full && !after_pdf_full,
+        pdf_full_mode_turned_off,
         scales_changed: after_scales != before_scales,
         metadata_changed: after_metadata != before_metadata,
         after_scales: after_hover_scales,
@@ -6228,8 +6311,16 @@ unsafe fn apply_config_reload_diff(
         // The setting turned off under a standing pin puts the pin itself back to the page
         // it draws itself, however its own menu had turned it whole: a pin whose mode is
         // whole again at the next placement would ask for a viewer the setting just let go
-        // of (see `the_pinned_document_is_full`).
-        set_the_pins_document_full(false);
+        // of (see `the_pinned_document_is_full`). The pin's document mode is therefore put
+        // back to the setting's (`forget_the_pins_document_mode`, the reset a pin's end
+        // makes), and a mode noted for a take-up in flight — a repin promoted this tick,
+        // whose take-up has not begun — is given back rather than left to override the
+        // setting off: the turn-off is the newest word on both. Turning the setting back
+        // on makes no such turn here: a pin its own menu switched to the page stays as the
+        // page, and the setting is where a pin's mode starts, not a turn applied to one
+        // already standing (see `pin_lifecycle` on `PIN_DOCUMENT_FULL`).
+        forget_the_pins_document_mode();
+        clear_the_next_pins_document_mode();
     }
     if let Some(replay) = session.on_config_changed(
         diff.scales_changed || diff.metadata_changed,
@@ -6283,10 +6374,15 @@ mod config_reload_tests {
         .join();
         assert!(CONFIG.is_poisoned(), "CONFIG mutex should be poisoned");
 
-        let diff = reload_config_for_event_loop();
+        let mut last_applied_pdf_full_mode = true;
+        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
         assert_eq!(diff.text_font_scale_changed, Some(150));
         assert!(diff.pin_always_on_top_changed);
         assert!(diff.pdf_full_mode_turned_off);
+        assert!(
+            !last_applied_pdf_full_mode,
+            "and the loop's last-applied value is put where the reload found the setting"
+        );
         assert!(diff.scales_changed);
 
         // Verify CONFIG holds the reloaded values.
@@ -6295,5 +6391,96 @@ mod config_reload_tests {
         assert!(!reloaded.pin_always_on_top);
         assert!(!reloaded.pdf_full_mode);
         assert_eq!(reloaded.preview_scale, PreviewScale::Percent(50));
+    }
+
+    /// **Full Mode turned off under a standing pin, in the shape the tray's own toggle
+    /// reaches this loop**: the shared `CONFIG` (and the file) already hold off before
+    /// the reload runs — `commit_config` mutated both before publishing the
+    /// `ConfigChanged` this reload answers — so a before-and-after reading inside the
+    /// reload sees off on both sides and reports no turn. Against the loop's
+    /// last-applied value the turn is seen, and applying it puts the standing pin's
+    /// document fact back to the page and gives back a mode noted for a take-up in
+    /// flight. The external-edit shape beside it (`CONFIG` stale at on, the file
+    /// already off) turns the same way.
+    #[test]
+    fn full_mode_turned_off_puts_a_standing_pin_back_to_the_page_in_either_shape() {
+        let _folder = ConfigFolderOfItsOwn::take();
+        let setting_was = crate::config::snapshot().pdf_full_mode;
+        let fact_was = the_pinned_document_is_full();
+        clear_the_next_pins_document_mode();
+
+        let hwnd = HWND(0x1000 as *mut _);
+        let mut latest_preview_msg: Option<PreviewMessage> = None;
+        let mut session = HoverSession::new(current_hover_scales());
+
+        // The in-process shape: `CONFIG` and disk already off, as the tray's toggle
+        // left them before this loop was woken.
+        {
+            let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.pdf_full_mode = false;
+            cfg.save();
+        }
+        set_the_pins_document_full(true);
+        note_the_next_pins_document_mode(true);
+        assert!(
+            the_next_take_ups_document_mode(),
+            "and a mode is noted for the take-up in flight before the turn is applied"
+        );
+
+        let mut last_applied_pdf_full_mode = true;
+        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+        assert!(
+            diff.pdf_full_mode_turned_off,
+            "the turn is read against the last-applied value, not the CONFIG the reload starts from"
+        );
+        assert!(!last_applied_pdf_full_mode);
+
+        // Safety: the dummy handle is never dereferenced on this road — the turn-off
+        // close and fact reset are the whole of what applying it does here, and no
+        // other diff in it is set.
+        unsafe { apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session) };
+        assert!(
+            !the_pinned_document_is_full(),
+            "and the standing pin's document fact is put back to the page"
+        );
+        assert!(
+            !the_next_take_ups_document_mode(),
+            "and the mode noted for the take-up in flight is given back with the turn"
+        );
+
+        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+        assert!(
+            !diff.pdf_full_mode_turned_off,
+            "and a second reload in the same tick does not report the same turn twice"
+        );
+
+        // The external-edit shape: `CONFIG` stale at on, the file already off.
+        {
+            let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.pdf_full_mode = true;
+        }
+        {
+            let mut disk_cfg = crate::config::snapshot();
+            disk_cfg.pdf_full_mode = false;
+            disk_cfg.save();
+        }
+        set_the_pins_document_full(true);
+        note_the_next_pins_document_mode(true);
+
+        let mut last_applied_pdf_full_mode = true;
+        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+        assert!(diff.pdf_full_mode_turned_off);
+        // Safety: as above, the dummy handle rides only the turn-off road.
+        unsafe { apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session) };
+        assert!(!the_pinned_document_is_full());
+        assert!(!the_next_take_ups_document_mode());
+
+        clear_the_next_pins_document_mode();
+        set_the_pins_document_full(fact_was);
+        {
+            let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.pdf_full_mode = setting_was;
+            cfg.save();
+        }
     }
 }

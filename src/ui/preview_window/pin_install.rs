@@ -2553,7 +2553,18 @@ pub(super) unsafe fn take_up_a_cold_pin(
     );
 
     // A file still owed its box, and a file nothing here draws, are both the press that raises no window.
-    let shape = a_cold_pins_shape(measured, owed)?;
+    //
+    // The mode a repin noted for this take-up is given back on this refusal, here where the
+    // refusal is decided: no window is built, so no `begin_a_take_up` (inside
+    // `take_up_pinned_window_with_facts` below) ever takes it, and a note left standing
+    // would be taken by the next pin this process takes up — an ordinary pin coming up in
+    // a mode nobody asked for (see `clear_the_next_pins_document_mode`). The `PinCold`
+    // arm gives it back on the same refusal for its own road; the two clears are one
+    // answer, and this one also covers the cold-wait answer that calls here.
+    let Some(shape) = a_cold_pins_shape(measured, owed) else {
+        clear_the_next_pins_document_mode();
+        return None;
+    };
 
     let content = a_cold_pins_box_of(&hover, shape, bounds, dpi);
     let anticipated_kind = a_cold_pins_kind_of(&hover);

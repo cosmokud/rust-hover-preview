@@ -545,6 +545,13 @@ fn watch_the_configuration() {
             }
             if before.2 && !after.2 {
                 engines::pdf_viewer::close_the_pins();
+                // The pin's own document fact goes with the viewer: this window's loop
+                // is sent no `ConfigChanged` for an external edit, so nothing there
+                // puts the standing pin back to the page, and a fact left whole would
+                // be read by every road that would place, keep or paint its document
+                // for the rest of the session (see `apply_config_reload_diff`, whose
+                // turn-off road is the same answer where the message does reach).
+                ui::preview_window::put_the_pins_document_mode(false);
             }
         }
 

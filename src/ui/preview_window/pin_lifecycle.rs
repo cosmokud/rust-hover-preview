@@ -1036,9 +1036,11 @@ pub(super) fn the_next_take_ups_document_mode() -> bool {
 }
 
 /// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
-/// written by a take-up beginning, by the setting being turned off under a pin, by a pin
-/// ending (`forget_the_pins_document_mode`), and by the tests that stand a pin in a mode.
-pub(super) fn set_the_pins_document_full(full: bool) {
+/// written by a take-up beginning, by the setting being turned off under a pin (the
+/// reload's turn-off road and, in its own process, a detached window's configuration
+/// watch), by a pin ending (`forget_the_pins_document_mode`), and by the tests that
+/// stand a pin in a mode.
+pub(crate) fn set_the_pins_document_full(full: bool) {
     PIN_DOCUMENT_FULL.store(full, Ordering::Release);
 }
 

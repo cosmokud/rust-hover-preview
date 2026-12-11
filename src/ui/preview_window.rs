@@ -364,6 +364,11 @@ pub(crate) use pin_lifecycle::pin_always_on_top;
 /// that was taken long ago (see `watch_the_configuration` and `PreviewMessage::PinChanged`).
 pub(crate) use pin_lifecycle::pin_enabled as pin_mode_is_enabled;
 pub(crate) use pin_lifecycle::pin_holds_the_front;
+/// Put a standing pin's document mode where it now stands, for the detached window's own
+/// configuration watch: Full Mode turned off in `config.ini` under a detached pin puts
+/// the pin back to the page there, where no `ConfigChanged` reaches that window's loop to
+/// say it (see `watch_the_configuration` and `apply_config_reload_diff`).
+pub(crate) use pin_lifecycle::set_the_pins_document_full as put_the_pins_document_mode;
 pub(crate) use pin_lifecycle::PinCommand;
 pub(crate) use pin_lifecycle::PinSide;
 pub(crate) use pin_model::pin_is_focused;

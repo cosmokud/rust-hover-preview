@@ -1908,6 +1908,51 @@ fn a_cold_film_nothing_has_probed_raises_no_window_and_asks_for_the_probe() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// **A cold pin refused for want of a shape gives back the mode a repin noted for it.**
+///
+/// The repin deadline's fallback notes the mode and asks for the cold road
+/// (`PreviewMessage::PinCold`); where the file still owes its box, `take_up_a_cold_pin`
+/// refuses at its shape check, before the take-up that would take the note
+/// (`begin_a_take_up`) is ever reached — and the `PinCold` arm, inline in the loop,
+/// cannot be stood up here, so this test stands the note, the refusal, and the refusal's
+/// own clear (now made in `take_up_a_cold_pin` at the shape check and in the arm on the
+/// same refusal) in that order, honestly at the helper level. What follows the clear is
+/// the assertion that matters: the next ordinary pin reads the setting, not the mode
+/// the refused repin noted.
+#[test]
+fn a_cold_pin_refused_for_want_of_a_shape_gives_back_the_noted_mode() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let _full = PdfFullMode::stood_at(false);
+    clear_the_next_pins_document_mode();
+
+    note_the_next_pins_document_mode(true);
+    assert!(
+        the_next_take_ups_document_mode(),
+        "the repin's noted mode stands for the take-up the deadline fallback asks for"
+    );
+    assert_eq!(
+        a_cold_pins_shape(None, ColdPinOwed::TheBox),
+        None,
+        "and the file owing its box raises no window: the cold take-up refuses here"
+    );
+
+    // The refusal road's clear (see `take_up_a_cold_pin` and the `PinCold` arm).
+    clear_the_next_pins_document_mode();
+
+    assert!(
+        !the_next_take_ups_document_mode(),
+        "and the noted mode is given back, so the next pin reads the setting (off here)"
+    );
+    begin_a_take_up();
+    assert!(
+        !the_pinned_document_is_full(),
+        "and an ordinary take-up after the refusal starts as the page the setting names"
+    );
+
+    stand_pin(previous_pin);
+}
+
 /// **A press of the pin key is one window, however many times it is pressed.** With a pin up — standing, or
 /// put away as its bubble — the press is about the window that is there, and a cold take-up of the file under
 /// the hand would be a second window built over the first, a tick after it was built (see
