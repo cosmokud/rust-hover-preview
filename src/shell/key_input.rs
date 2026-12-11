@@ -77,6 +77,11 @@ static TRIGGER_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
 
 static TRIGGER_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
+/// The pin chords' own edge stamp, beside the trigger's: the tick's resync of a pin main
+/// key left marked down (see `resync_pin_main_down`) is asked only once the hook has been
+/// quiet about the pin key long enough for a missed release to be a release.
+static PIN_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// **A latch nobody lets go of is a preview nobody gets.** A key released while another program had
 /// the foreground, or a hook the OS removed without saying so, leaves a bit standing with nothing
 /// holding it, and the trigger key would hold every preview back for the rest of the run. So a bit
@@ -123,6 +128,9 @@ fn note_toggle_edge(vk: i32, down: bool) -> bool {
 fn let_the_document_have_the_key(vk: i32, message: u32) {
     if !matches!(message, WM_KEYUP | WM_SYSKEYUP) {
         return;
+    }
+    if pin_main_slots(vk) != 0 {
+        note_pin_edge();
     }
 
     let nothing = || false;
@@ -776,9 +784,77 @@ fn this_runs_ms() -> u64 {
 
 /// How long ago the hook last saw a trigger chord's edge, or `None` in a run that has seen none.
 fn the_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
-    match TRIGGER_LAST_EDGE_MS.load(Ordering::Acquire) {
+    edge_ago(&TRIGGER_LAST_EDGE_MS, now_ms)
+}
+
+/// How long ago the hook last saw a pin chord's edge, or `None` in a run that has seen none.
+fn the_pin_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
+    edge_ago(&PIN_LAST_EDGE_MS, now_ms)
+}
+
+/// How long ago an edge stamp was last written, or `None` where it never was.
+fn edge_ago(stamp: &AtomicU64, now_ms: u64) -> Option<u64> {
+    match stamp.load(Ordering::Acquire) {
         0 => None,
         seen_at => Some(now_ms.saturating_sub(seen_at)),
+    }
+}
+
+/// Stamp a pin chord edge — the hook's own clock, as the trigger's is stamped.
+fn note_pin_edge() {
+    PIN_LAST_EDGE_MS.store(this_runs_ms(), Ordering::Release);
+}
+
+/// The latched pin slots a poll the hook has been quiet about says are up: a main key's
+/// bit left marked down by a release nobody was given.
+///
+/// The trigger latch's question (see `the_latch_still_stands`) asked per slot against the
+/// pin's own table: the bit stands where the hook has seen an edge of the pin key
+/// recently — a hand it watched arrive, whatever a remap program keeps the poll from
+/// agreeing to — and is let go where the hook has been quiet long enough that the poll
+/// is the only hand left to ask, and it says the key is up. A key still held polls down
+/// and keeps its bit, repeats and all.
+fn pin_main_down_bits_to_resync(
+    down: u32,
+    chords: &[AtomicU64],
+    seen_ago_ms: Option<u64>,
+    is_down: impl Fn(i32) -> bool,
+) -> u32 {
+    chords.iter().enumerate().fold(0, |clear, (index, slot)| {
+        let bit = 1u32 << index;
+        let packed = slot.load(Ordering::Acquire);
+        if down & bit == 0 || packed == 0 {
+            return clear;
+        }
+        let main = crate::shell::key_binding::packed_main(packed);
+        if main == 0 || is_down(main) || the_latch_still_stands(seen_ago_ms, false) {
+            return clear;
+        }
+        clear | bit
+    })
+}
+
+/// Let go of any pin main key the poll says is up and the hook has been quiet about.
+///
+/// **A release this hook is never given leaves its bit standing, and a standing bit reads
+/// every later press of that key as a repeat** — the pin key counted nothing, on any
+/// file, for the rest of the run, which is the trigger latch's own failure (see
+/// `trigger_is_held`) at the pin key. The releases a document is sent are let go of
+/// where they are sent (see `let_the_document_have_the_key`); one lost any other way — the
+/// caret taken by a full viewer between the press and the release, the hook itself
+/// removed and put back — is this tick's to answer, against the same poll and the same
+/// quiet the trigger latch resyncs by. Asked of the Explorer hook's tick, beside the
+/// trigger read it already makes there, so a bit is only ever cleared where the hook has
+/// had its quiet: the next genuine press is then a first press again.
+pub(crate) fn resync_pin_main_down() {
+    let clear = pin_main_down_bits_to_resync(
+        PIN_MAIN_DOWN.load(Ordering::Acquire),
+        &PIN_CHORDS,
+        the_pin_hook_saw_an_edge_ago(this_runs_ms()),
+        crate::shell::key_binding::key_is_down,
+    );
+    if clear != 0 {
+        PIN_MAIN_DOWN.fetch_and(!clear, Ordering::AcqRel);
     }
 }
 
@@ -917,6 +993,9 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
 
     let main_slots = pin_main_slots(vk);
     if main_slots != 0 {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+            note_pin_edge();
+        }
         match message {
             // A held key repeats, and every repeat arrives as another key-down: what
             // makes one a press is that its main key was not already down (see
@@ -1047,6 +1126,44 @@ mod tests {
         );
         assert!(!the_latch_still_stands(None, false));
         assert!(the_latch_still_stands(None, true));
+    }
+
+    /// **A pin main bit left down by a release nobody gave the hook resyncs against the poll.**
+    /// Standing, with the hook quiet and the poll saying the key is up, the bit is let go:
+    /// the next press of the pin key is a first press again rather than a repeat counted
+    /// nowhere. A hand still on the key polls down and keeps its bit, and a bit the hook
+    /// has just seen an edge of stands whatever the poll says — a remap program between the
+    /// keyboard and the desktop keeps the poll from agreeing the key is down is the
+    /// trigger latch's own case (see `the_latch_still_stands`).
+    #[test]
+    fn a_pin_main_bit_left_down_by_a_missed_release_resyncs_when_the_hook_has_been_quiet() {
+        let packed = crate::shell::key_binding::packed_binding(
+            &crate::shell::key_binding::parse_binding("space").expect("a binding"),
+        );
+        let table: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
+            std::array::from_fn(|index| AtomicU64::new(packed[index]));
+        let down = 0b1;
+
+        assert_eq!(
+            pin_main_down_bits_to_resync(down, &table, Some(A_LATCH_RESYNCS_AFTER_MS), |_| false),
+            down,
+            "quiet hook, poll up: the bit a missed release left standing is let go"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(down, &table, Some(A_LATCH_RESYNCS_AFTER_MS), |_| true),
+            0,
+            "a hand still on the key polls down and keeps its bit"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(down, &table, Some(0), |_| false),
+            0,
+            "an edge the hook has just seen stands whatever the poll says"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(0, &table, Some(A_LATCH_RESYNCS_AFTER_MS), |_| false),
+            0,
+            "a bit that is not latched has nothing to resync"
+        );
     }
 
     /// The latch is a bit per slot against the packed table, main key only: the companions are the

@@ -302,12 +302,17 @@ static PIN_UP_HERE: AtomicBool = AtomicBool::new(false);
 
 /// Publish whether a pin is up, in both copies (see `PIN_UP_HERE`).
 ///
-/// The tray's copy is not written by a window of its own: that window took itself out of the tray's pin
-/// when it was detached, and a file stepped into it afterwards — a **Previous** in its own caption puts one
-/// there — does not put it back among the pins the tray drives.
+/// The tray's copy is not written `true` by a window of its own: that window took itself out
+/// of the tray's pin when it was detached, and a file stepped into it afterwards — a
+/// **Previous** in its own caption puts one there — does not put it back among the pins the
+/// tray drives. A `false` is written wherever the window stands, detached or not: ending a
+/// pin clears the tray's copy in the block this process serves, and a copy left standing
+/// there by any road is a pin the gates in the cold press read as up while no pin stands —
+/// every such press dropped for the rest of the run. Writing `false` to a window of its own,
+/// whose tray copy a detach already cleared, changes nothing it publishes.
 fn publish_pin_up(up: bool) {
     PIN_UP_HERE.store(up, Ordering::Release);
-    if !crate::app::detach::is_detached() {
+    if !up || !crate::app::detach::is_detached() {
         PIN_UP.store(up, Ordering::Release);
     }
 }
@@ -795,6 +800,12 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
     // `pin_lifecycle::forget_the_following_band`).
     super::pin_lifecycle::forget_the_following_band();
     publish_pin_up(false);
+    // The pin's own document mode goes with it, back to the setting's: no pin stands to have
+    // a mode of its own, and a mode left from the pin that ended is one a road between pins
+    // could read as a standing pin's. A repin's owed mode is noted afterwards, at its
+    // promotion, into `PIN_FULL_MODE_NEXT` (see `forget_the_pins_document_mode`), so this
+    // cannot overwrite the take-up that follows an end made for a swap of mode.
+    super::pin_lifecycle::forget_the_pins_document_mode();
     // A pin that is over is a pointer that is on something new: the file the pin was of is not
     // a hover the hook has already answered, and one is due the moment the pin is gone rather
     // than after the delay a re-hover of the same file is given (see `PIN_RESUMED`).

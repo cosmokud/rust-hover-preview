@@ -1944,3 +1944,71 @@ fn a_cold_press_raises_no_second_window_over_one_that_is_up() {
         "and the take-up is the next press's once the window has gone"
     );
 }
+
+/// **An owed promotion is never owed for ever.** Past the grace it falls back only where
+/// nothing still says a wait is running — a slow conversion is still promoted off its own
+/// frame, never hurried onto the cold road — and past the hard deadline it falls back
+/// whatever still says waiting, which is the state a wedged pending load, measure or page
+/// left the ask in, gating every later press behind it. The deadline stays clear of the
+/// longest wait a hover is given, so a merely slow conversion settles before it.
+#[test]
+fn an_owed_promotion_falls_back_at_its_deadline_whatever_still_says_waiting() {
+    assert!(
+        !owed_promotion_fallback_due(Duration::ZERO, true),
+        "nothing is owed a fallback the instant it is asked for"
+    );
+    assert!(
+        !owed_promotion_fallback_due(OWED_PROMOTION_GRACE, true),
+        "the grace itself is waited out in full"
+    );
+    assert!(
+        owed_promotion_fallback_due(OWED_PROMOTION_GRACE + Duration::from_millis(1), true),
+        "past the grace with nothing waiting, the fallback is taken"
+    );
+    assert!(
+        !owed_promotion_fallback_due(OWED_PROMOTION_GRACE + Duration::from_millis(1), false),
+        "past the grace with a wait still running, the hover is still waited for"
+    );
+    assert!(
+        owed_promotion_fallback_due(
+            OWED_PROMOTION_HARD_DEADLINE + Duration::from_millis(1),
+            false
+        ),
+        "past the hard deadline the fallback is taken whatever still says waiting"
+    );
+    assert!(
+        OWED_PROMOTION_HARD_DEADLINE > Duration::from_secs(OFFICE_RENDER_WAIT_SECS),
+        "the deadline stays clear of the longest wait a hover is legitimately given"
+    );
+}
+
+/// **A fresh press supersedes both owed promotions, and either alone.** The ask a press
+/// arrives under is let go of where the press is drained, so the press is answered afresh
+/// rather than dropped at the gate the ask stands at: after a mode swap's end and a close,
+/// a wedged repin or cold ask left standing would otherwise eat the next press, and every
+/// one after it, whole (loop-local state, so this is the helper the loop asks, at helper
+/// level).
+#[test]
+fn a_fresh_press_supersedes_an_owed_promotion_of_either_road() {
+    let path = PathBuf::from("listing/a document.docx");
+    let mut cold_promote_owed = Some((path.clone(), Instant::now()));
+    let mut repin_owed = Some((path.clone(), Instant::now(), false));
+
+    assert!(
+        supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed),
+        "a press arriving under an owed promotion supersedes it"
+    );
+    assert_eq!(cold_promote_owed, None, "and the cold ask is let go");
+    assert_eq!(repin_owed, None, "and the repin ask is let go with it");
+    assert!(
+        !supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed),
+        "and a press arriving under no ask supersedes nothing"
+    );
+
+    let mut repin_only = Some((path, Instant::now(), true));
+    assert!(
+        supersede_owed_promotions(&mut cold_promote_owed, &mut repin_only),
+        "a repin owed alone is superseded too"
+    );
+    assert_eq!(repin_only, None);
+}

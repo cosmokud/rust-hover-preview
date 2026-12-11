@@ -694,29 +694,37 @@ pub fn run_preview_window() {
                     synthetic_show =
                         Some(PreviewMessage::Show(owed_path.clone(), at.0, at.1, None));
                     repin_hover_raised = true;
-                } else if let Some(request) =
-                    pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
-                {
-                    if pin_request_path(&request) == Some(&owed_path) {
+                } else {
+                    // Settled on the owed file promotes it here; settled on any other file
+                    // does not shield the fallback below from being asked, as it did when
+                    // the fallback hung off the settled check's own `else` — a hover
+                    // standing on another file every tick left this ask owed forever.
+                    let settled =
+                        pin_what_is_on_screen(session.current_show(), pending_load.as_ref());
+                    if settled
+                        .as_ref()
+                        .is_some_and(|request| pin_request_path(request) == Some(&owed_path))
+                    {
                         // The take-up this promotion makes is the one the ask was for: the
                         // mode it starts in is noted before the request is put to the match
                         // below, so the pin it builds starts whole or as the page from here
                         // rather than from the setting (see `begin_a_take_up`).
                         note_the_next_pins_document_mode(owed_full);
-                        pin_request = Some(request);
+                        pin_request = settled;
                         repin_owed = None;
                         repin_hover_raised = false;
+                    } else if owed_promotion_fallback_due(
+                        owed_at.elapsed(),
+                        session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
+                            && pending_load.is_none()
+                            && !measure_waiting(&owed_path)
+                            && !page_is_on_the_way(&owed_path),
+                    ) {
+                        repin_owed = None;
+                        repin_hover_raised = false;
+                        note_the_next_pins_document_mode(owed_full);
+                        pin_request = Some(PreviewMessage::PinCold { path: owed_path });
                     }
-                } else if owed_at.elapsed() > Duration::from_millis(750)
-                    && session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
-                    && pending_load.is_none()
-                    && !measure_waiting(&owed_path)
-                    && !page_is_on_the_way(&owed_path)
-                {
-                    repin_owed = None;
-                    repin_hover_raised = false;
-                    note_the_next_pins_document_mode(owed_full);
-                    pin_request = Some(PreviewMessage::PinCold { path: owed_path });
                 }
             }
 
@@ -726,32 +734,45 @@ pub fn run_preview_window() {
             // pin taken up on a hover arrives by. A hover that never settles on the file (a kind
             // switched off, a preset claiming it, a measure nothing answers) is fallen back to
             // the cold road after a grace of three spinner delays, which refuses it the same
-            // way and sooner than a stuck wait reads as a lost press.
+            // way and sooner than a stuck wait reads as a lost press. Past a hard deadline the
+            // fallback is taken whatever still says a wait is running, and a fresh press
+            // supersedes the ask outright where it is drained below — an owed ask is a gate on
+            // every later press, so neither may leave it standing for the rest of the run
+            // (see `owed_promotion_fallback_due` and `supersede_owed_promotions`).
             if let Some((owed_path, owed_at)) = cold_promote_owed.clone() {
                 if pinned() || !pin_invocation_allowed() {
                     cold_promote_owed = None;
-                } else if let Some(request) =
-                    pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
-                {
-                    // The request is a `Pin`, not a `Show`: `show_path` answers nothing for
-                    // it, and comparing through that would leave the owed press unpromoted
-                    // forever — the synthetic hover standing frameless where the pin belongs.
-                    if pin_request_path(&request) == Some(&owed_path) {
-                        pin_request = Some(request);
+                } else {
+                    // As the repin's above: settled on another file, or on the owed file
+                    // unsettled, hanging the fallback off the settled check's own `else` left this ask
+                    // owed — and gating every later press — forever. The settled check and
+                    // the fallback are asked in turn here, and the hard deadline bounds the
+                    // fallback either way (see `owed_promotion_fallback_due`).
+                    let settled =
+                        pin_what_is_on_screen(session.current_show(), pending_load.as_ref());
+                    if settled
+                        .as_ref()
+                        .is_some_and(|request| pin_request_path(request) == Some(&owed_path))
+                    {
+                        // The request is a `Pin`, not a `Show`: `show_path` answers nothing for
+                        // it, and comparing through that would leave the owed press unpromoted
+                        // forever — the synthetic hover standing frameless where the pin belongs.
+                        pin_request = settled;
                         cold_promote_owed = None;
-                    }
-                } else if owed_at.elapsed() > Duration::from_millis(750)
-                    && session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
-                    && pending_load.is_none()
-                    && !measure_waiting(&owed_path)
-                    && !page_is_on_the_way(&owed_path)
-                {
-                    cold_promote_owed = None;
-                    // The fallback is the cold road, and a mode with no cold road
-                    // (`HoverPromotion`) drops the press here instead: its hover never
-                    // settled on the file, so there is nothing alive to promote.
-                    if cold_pin_invocation_allowed() {
-                        pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                    } else if owed_promotion_fallback_due(
+                        owed_at.elapsed(),
+                        session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
+                            && pending_load.is_none()
+                            && !measure_waiting(&owed_path)
+                            && !page_is_on_the_way(&owed_path),
+                    ) {
+                        cold_promote_owed = None;
+                        // The fallback is the cold road, and a mode with no cold road
+                        // (`HoverPromotion`) drops the press here instead: its hover never
+                        // settled on the file, so there is nothing alive to promote.
+                        if cold_pin_invocation_allowed() {
+                            pin_request = Some(PreviewMessage::PinCold { path: owed_path });
+                        }
                     }
                 }
             }
@@ -821,9 +842,16 @@ pub fn run_preview_window() {
                     // pointer file a held-back tick published is spent either way, so a name
                     // this press refused cannot answer a later one.
                     let _ = take_the_cold_pins_file();
-                    if cold_promote_owed.is_none()
-                        && (!crate::app::seam::the_pin_is_up() || pinned())
-                    {
+                    // **This press supersedes an owed promotion rather than being spent
+                    // on it.** The press has already been drained; keeping the ask it
+                    // arrived under would drop it at the gate below and leave that ask
+                    // gating the next press too — one wedged hover owing for ever, every
+                    // press after it doing nothing. Let go of, the ask is re-made below
+                    // off whatever is on screen now, and the hard deadline bounds the
+                    // new one (see `supersede_owed_promotions`).
+                    supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    repin_hover_raised = false;
+                    if !crate::app::seam::the_pin_is_up() || pinned() {
                         if let Some(shown) =
                             session.current_show().as_ref().and_then(show_path).cloned()
                         {
@@ -839,9 +867,18 @@ pub fn run_preview_window() {
                     // the frame it decoded — the road every pin taken up on a preview arrives by,
                     // at that preview's speed. The cold road below it is the fallback for a file
                     // no hover would settle on (see `PreviewMessage::PinCold`).
-                    if cold_promote_owed.is_none()
-                        && (!crate::app::seam::the_pin_is_up() || pinned())
-                    {
+                    //
+                    // **A fresh press supersedes an owed promotion** — a cold ask's or a
+                    // repin's — rather than being drained and dropped at its gate, as
+                    // this branch's own `cold_promote_owed.is_none()` check used to do:
+                    // an ask whose hover never settles wedged there, and every press
+                    // after it did nothing until the run was restarted. The press is
+                    // answered afresh below — off the hover on screen, or off a new one
+                    // raised for the file under the hand — and the hard deadline bounds
+                    // the new ask (see `supersede_owed_promotions`).
+                    supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    repin_hover_raised = false;
+                    if !crate::app::seam::the_pin_is_up() || pinned() {
                         if session.current_show().is_none() {
                             let at = cursor_screen_point().unwrap_or_default();
                             synthetic_show =

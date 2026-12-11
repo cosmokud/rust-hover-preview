@@ -267,6 +267,11 @@ pub fn run_explorer_hook() {
             // end the pin the box is in (see `a_documents_window`).
             && !a_documents_window(unsafe { GetForegroundWindow() })
             && crate::shell::key_input::trigger_is_held();
+        // The pin key's own latch, resynced against the poll beside the trigger read above:
+        // a release lost between ticks leaves `PIN_MAIN_DOWN` standing, and every later
+        // press of the pin key would read as a repeat and count nothing (see
+        // `key_input::resync_pin_main_down`).
+        crate::shell::key_input::resync_pin_main_down();
         let previews_allowed =
             !trigger_key_enabled || trigger_key_mode.allows_previews(trigger_key_down);
 

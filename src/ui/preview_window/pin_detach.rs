@@ -189,6 +189,44 @@ mod tests {
         );
     }
 
+    /// **Ending a window of its own's pin clears the tray's copy and the pin's document
+    /// mode, detached or not.** A window of its own never writes the tray copy `true` (see
+    /// the test above) — but a `true` standing in the block this process serves, by whatever
+    /// road it got there, is a pin the cold press's gates read as up while no pin stands,
+    /// and every press after it would be dropped. The end writes `false` unconditionally;
+    /// standing detached before the end changes nothing about it. The document mode goes
+    /// back to the setting's with the pin, where no pin stands to have one of its own.
+    #[test]
+    fn ending_a_detached_pin_clears_the_tray_copy_and_the_document_mode() {
+        let _room = the_room_to_itself();
+
+        install(PinnedPreview::for_test());
+        detach_the_pinned_window();
+        let _flipped = AWindowOfItsOwnNoLonger;
+
+        // The tray copy standing in this process's block, as a road that wrote it before
+        // the flip (or to another block than the detach cleared) would leave it.
+        PIN_UP.store(true, Ordering::Release);
+        assert!(
+            crate::app::seam::the_pin_is_up(),
+            "the tray copy stands before the end, whatever the window is"
+        );
+        let setting = crate::engines::pdf_viewer::pdf_full_mode();
+        super::super::pin_lifecycle::set_the_pins_document_full(!setting);
+
+        end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
+
+        assert!(
+            !crate::app::seam::the_pin_is_up(),
+            "and the end clears it, detached or not: no pin stands for it to name"
+        );
+        assert_eq!(
+            super::super::pin_lifecycle::the_pinned_document_is_full(),
+            setting,
+            "and the pin's document mode is the setting's again, where no pin stands"
+        );
+    }
+
     fn row_at(rows: &[crate::text::pin_chrome::MenuRow], label: &str) -> usize {
         rows.iter()
             .position(|row| row.label == label)

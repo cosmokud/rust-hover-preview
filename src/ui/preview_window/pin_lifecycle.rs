@@ -982,6 +982,8 @@ pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 /// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
 /// the mode a repin asked for where one is owed, the standing pin's own where one stands and
 /// none is owed (a swap's second take-up of the same pin), and the setting where no pin stands.
+/// Put back to the setting's mode at a pin's end (`forget_the_pins_document_mode`), where no
+/// pin stands to have a mode of its own.
 pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
 
 /// The mode the next take-up starts in, where a repin has asked for one (see
@@ -1034,10 +1036,23 @@ pub(super) fn the_next_take_ups_document_mode() -> bool {
 }
 
 /// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
-/// written by a take-up beginning, by the setting being turned off under a pin, and by the
-/// tests that stand a pin in a mode.
+/// written by a take-up beginning, by the setting being turned off under a pin, by a pin
+/// ending (`forget_the_pins_document_mode`), and by the tests that stand a pin in a mode.
 pub(super) fn set_the_pins_document_full(full: bool) {
     PIN_DOCUMENT_FULL.store(full, Ordering::Release);
+}
+
+/// Put the pin's document mode back to the setting's, where no pin stands.
+///
+/// Written at a pin's end (`pin_window::end_pin`), beside the published copies of whether
+/// a pin is up. **Order-checked against the repin**: a repin's ask ends the pin first and
+/// notes the mode its next take-up starts in only later, at its promotion, into
+/// `PIN_FULL_MODE_NEXT`, which `begin_a_take_up` takes — so this reset, which touches neither
+/// that note nor a standing pin, cannot overwrite an owed mode. A swap's second take-up is
+/// likewise untouched: no end intervenes between a swap's two take-ups, and the standing
+/// pin's own mode carries across it (see `begin_a_take_up`).
+pub(super) fn forget_the_pins_document_mode() {
+    set_the_pins_document_full(crate::engines::pdf_viewer::pdf_full_mode());
 }
 
 /// Ask for the next take-up to start in `full` rather than in the setting's mode: a repin,
@@ -1311,6 +1326,63 @@ fn note_the_pin_key_decided_nothing(reason: &str) {
     if std::env::var_os("RHP_SEAM_TRACE").is_some() {
         eprintln!("seam: pin key: nothing pinned — {reason}");
     }
+}
+
+/// How long an owed promotion waits for its hover to settle before the cold fallback is
+/// taken where nothing still says a wait is running (see the preview loop's owed asks).
+///
+/// Three spinner delays, as it has always been: a hover that is merely slow is promoted
+/// off its own frame, never hurried onto the cold road by this.
+pub(super) const OWED_PROMOTION_GRACE: Duration = Duration::from_millis(750);
+
+/// The hard bound on an owed promotion: past it the cold fallback is taken whatever still
+/// says a wait is running, so no wedged pending, measure or page state can keep an owed
+/// promotion — and with it every later pin-key press, which the owed ask gates — standing
+/// for the rest of the run.
+///
+/// Generous against the grace, and against the longest wait a hover is legitimately given
+/// (`OFFICE_RENDER_WAIT_SECS`, 25 s): a conversion merely being slow settles long before
+/// this and is promoted off its frame as ever. What reaches it is a wait nothing answers,
+/// where the cold road — which loads the file itself at the pin's size, behind its own
+/// waiting — is the press's remaining answer, and in a mode with no cold road the owed ask
+/// is simply let go, freeing the next press.
+pub(super) const OWED_PROMOTION_HARD_DEADLINE: Duration = Duration::from_secs(60);
+
+/// Whether an owed promotion falls back to the cold road now: past the grace with nothing
+/// still waiting (`grace_clear` — no load in hand, no measure running, no page on the way,
+/// and the file on screen is not the owed one), or past the hard deadline whatever still
+/// says waiting.
+///
+/// The deadline half is what `grace_clear` alone could never promise: every predicate in
+/// it is a state another road owns, and one of those roads wedged — a load nothing lands,
+/// a measure nothing ends, a page forever on the way, the owed file itself standing
+/// unsettled on screen — left the owed ask standing, and the gate on it ate each later
+/// press whole. Asked by the preview loop where it settles its owed asks, so the
+/// settled-on-another-file case reaches the deadline too rather than being shielded by
+/// the settled check that precedes it there.
+pub(super) fn owed_promotion_fallback_due(elapsed: Duration, grace_clear: bool) -> bool {
+    elapsed > OWED_PROMOTION_HARD_DEADLINE || (elapsed > OWED_PROMOTION_GRACE && grace_clear)
+}
+
+/// Let go of both owed promotions at once, answering whether either stood: a fresh pin-key
+/// press superseding the ask that gates it.
+///
+/// The press has already been drained by the time this is asked, beside the cold gates it
+/// would otherwise be dropped at: keeping the owed ask would spend that press on nothing
+/// and leave the gate standing for the next one, which is how one wedged ask swallowed
+/// every press after it. Letting go here lets the press be answered afresh — settled if
+/// its hover has settled in the meantime, the cold road if a hover is up unsettled, a
+/// newly raised hover and a newly owed promotion if nothing is on screen — and the hard
+/// deadline bounds the new ask the same way. Generic over the two asks' shapes (the cold
+/// press's file and instant, the repin's file, instant and mode) because they are the
+/// loop's own locals, which this file does not name.
+pub(super) fn supersede_owed_promotions<C, R>(
+    cold_promote_owed: &mut Option<C>,
+    repin_owed: &mut Option<R>,
+) -> bool {
+    let cold_taken = cold_promote_owed.take().is_some();
+    let repin_taken = repin_owed.take().is_some();
+    cold_taken || repin_taken
 }
 
 /// The pin a key press asks for, if there is anything on screen to pin: the file the preview
