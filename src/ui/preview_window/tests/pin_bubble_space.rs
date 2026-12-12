@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
     SendMessageW, ShowWindow, GW_HWNDPREV, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
     SW_SHOWNOACTIVATE, WA_ACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD,
-    WS_POPUP,
+    WS_EX_LAYERED, WS_POPUP,
 };
 
 /// A SPACE with a focused bubble holds a film or a sound, and nothing else.
@@ -634,10 +634,30 @@ unsafe fn a_window_inside(frame: HWND) -> HWND {
 ///
 /// The caller holds the pin tests' lock and puts back every global written here: the handle the pin
 /// is drawn by, the bubble's, the one saying a bubble was carried, the setting, and the pin itself.
+/// The pin's window is layered, as the window the app draws a pin in is: a showing whose window
+/// is down is gated on its paint reaching the window (`UpdateLayeredWindow`, which only a layered
+/// window can take), so a plain window of the test's own would hold the pin down where the restore
+/// is asked to put it up. A window of the suite's own is not used for it: that road lays its alpha
+/// down with `SetLayeredWindowAttributes`, a constant alpha `UpdateLayeredWindow` cannot paint
+/// over, and this window is to be painted by it.
 ///
 /// Safety: both windows are the caller's to destroy.
 unsafe fn a_pin_put_away_into_its_bubble() -> (HWND, HWND) {
-    let pin_hwnd = a_window_of_the_tests_own();
+    let pin_hwnd = CreateWindowExW(
+        WS_EX_LAYERED,
+        w!("STATIC"),
+        w!(""),
+        WS_POPUP,
+        NOWHERE,
+        NOWHERE,
+        320,
+        240,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a window of the test's own, layered");
     PREVIEW_HWND.store(pin_hwnd.0 as isize, Ordering::SeqCst);
     let in_front = a_window_of_the_tests_own();
     let _ = ShowWindow(pin_hwnd, SW_SHOWNOACTIVATE);
