@@ -39,7 +39,7 @@ use crate::shell::explorer_hook::{a_win_key_is_down, the_shift_key_is_down};
 use crate::CONFIG;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
@@ -52,7 +52,9 @@ static PIN_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
     [const { AtomicU64::new(0) }; crate::shell::key_binding::MAX_ALTERNATIVES];
 
 /// The chord the preview shortcut is bound to, packed the same way and read by the hook
-/// for the same reason.
+/// for the same reason — and by the toggle poll beside it (see `spawn_toggle_poll`), which
+/// samples each main key here through the same latch so a press the hook is never shown, or a
+/// release it is never shown, is answered by the poll instead.
 static TOGGLE_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
     [const { AtomicU64::new(0) }; crate::shell::key_binding::MAX_ALTERNATIVES];
 
@@ -526,55 +528,48 @@ fn spelled_key_to_vk(key: &str) -> Option<i32> {
 /// by the tray's own toggle — a low-level hook may not take a lock, so what it
 /// reads is this number rather than the configuration itself.
 pub(crate) fn refresh() {
-    let (wanted, toggle_wanted, trigger_wanted) = CONFIG
-        .lock()
-        .map(|config| {
-            let pin = if config.pin_gate_allows() {
-                let binding = crate::shell::key_binding::parse_or_default_saying(
-                    &config.pin_key,
-                    crate::shell::key_binding::DEFAULT_PIN_KEY,
-                    "pin_key",
-                );
-                crate::shell::key_binding::packed_binding(&binding)
-            } else {
-                [0; crate::shell::key_binding::MAX_ALTERNATIVES]
-            };
-            let toggle = crate::shell::key_binding::parse_or_default_saying(
-                &config.toggle_key,
-                crate::config::config::DEFAULT_TOGGLE_KEY,
-                "toggle_key",
+    // A poisoned `CONFIG` is another thread's panic, not a missing configuration: reading the
+    // bindings out of it with `into_inner` — the recovery the rest of the app reads `CONFIG`
+    // through — keeps the pin and toggle chords bound to what the file says, where refusing the
+    // lock bound nothing at all and the toggle key read as dead until the next refresh.
+    let (wanted, toggle_wanted, trigger_wanted) = {
+        let config = CONFIG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pin = if config.pin_gate_allows() {
+            let binding = crate::shell::key_binding::parse_or_default_saying(
+                &config.pin_key,
+                crate::shell::key_binding::DEFAULT_PIN_KEY,
+                "pin_key",
             );
-            // A trigger key switched off binds nothing, exactly as the pin key does when its feature
-            // is off: a key the user turned off holds nothing back, and the tick's own switch asks
-            // the setting again before it reads this (see `explorer_hook::main_loop`).
-            let trigger = if config.trigger_key_enabled {
-                let binding = crate::shell::key_binding::parse_or_default_saying(
-                    &config.trigger_key,
-                    crate::shell::key_binding::DEFAULT_TRIGGER_KEY,
-                    "trigger_key",
-                );
-                crate::shell::key_binding::packed_binding(&binding)
-            } else {
-                [0; crate::shell::key_binding::MAX_ALTERNATIVES]
-            };
-            (
-                pin,
-                crate::shell::key_binding::packed_binding(&toggle),
-                trigger,
-            )
-        })
-        .unwrap_or((
-            [0; crate::shell::key_binding::MAX_ALTERNATIVES],
-            [0; crate::shell::key_binding::MAX_ALTERNATIVES],
-            // The trigger key's own fallback rather than nothing: the setting was never read, so
-            // leave the run with the binding it would have had rather than with a dead key.
-            crate::shell::key_binding::packed_binding(
-                &crate::shell::key_binding::parse_or_default(
-                    "",
-                    crate::shell::key_binding::DEFAULT_TRIGGER_KEY,
-                ),
-            ),
-        ));
+            crate::shell::key_binding::packed_binding(&binding)
+        } else {
+            [0; crate::shell::key_binding::MAX_ALTERNATIVES]
+        };
+        let toggle = crate::shell::key_binding::parse_or_default_saying(
+            &config.toggle_key,
+            crate::config::config::DEFAULT_TOGGLE_KEY,
+            "toggle_key",
+        );
+        // A trigger key switched off binds nothing, exactly as the pin key does when its feature
+        // is off: a key the user turned off holds nothing back, and the tick's own switch asks
+        // the setting again before it reads this (see `explorer_hook::main_loop`).
+        let trigger = if config.trigger_key_enabled {
+            let binding = crate::shell::key_binding::parse_or_default_saying(
+                &config.trigger_key,
+                crate::shell::key_binding::DEFAULT_TRIGGER_KEY,
+                "trigger_key",
+            );
+            crate::shell::key_binding::packed_binding(&binding)
+        } else {
+            [0; crate::shell::key_binding::MAX_ALTERNATIVES]
+        };
+        (
+            pin,
+            crate::shell::key_binding::packed_binding(&toggle),
+            trigger,
+        )
+    };
 
     TRIGGER_CLOCK_ORIGIN.get_or_init(Instant::now);
     install_chords(&PIN_CHORDS, &PIN_MAIN_DOWN, wanted);
@@ -928,6 +923,94 @@ pub(crate) fn spawn_key_watcher() -> std::thread::JoinHandle<()> {
         Some(key_hook_proc),
         "keyboard",
     )
+}
+
+/// How often the toggle poll samples the keyboard, in milliseconds. Short enough that a human
+/// tap is still down at the next sample, long enough that the thread is a sleep with a read in
+/// it rather than a spin.
+const TOGGLE_POLL_INTERVAL_MS: u64 = 25;
+
+/// Whether the toggle poll thread has been begun: begun exactly once, by the tray run beside
+/// `spawn_key_watcher`, so a second ask cannot put a second hand between the hook and the latch.
+static TOGGLE_POLL_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The distinct main keys of a chord table, in slot order: the keys a poll of that table has to
+/// sample, each once however many alternatives name it.
+fn main_keys_of(chords: &[AtomicU64]) -> Vec<i32> {
+    let mut mains: Vec<i32> = Vec::new();
+    for slot in chords {
+        let packed = slot.load(Ordering::Acquire);
+        if packed == 0 {
+            continue;
+        }
+        let main = crate::shell::key_binding::packed_main(packed);
+        if main != 0 && !mains.contains(&main) {
+            mains.push(main);
+        }
+    }
+    mains
+}
+
+/// One poll of a chord table against `is_down`, fed through the same edge rule the hook feeds:
+/// a key the poll finds down that the latch does not yet hold is a press, a key it finds up lets
+/// its latch go, and companions are still asked inside `note_key_edge` — so a combo is counted
+/// only with its companions held, exactly as the hook counts it.
+///
+/// **This is the second hand the trigger key has, given to the toggle key as well.** The trigger
+/// key is held if either the hook's latch or `GetAsyncKeyState` says so, because a program
+/// between the keyboard and the desktop can deny either one the key. The toggle key used to have
+/// only the hook: a press an upstream low-level hook or remapper swallowed, a hook Windows
+/// removed for a slow callback, a hook that never installed, and a key-up nobody was given —
+/// leaving `TOGGLE_MAIN_DOWN` set so every later press read as a repeat — each took the key away
+/// for the rest of the run. Polling into the same latch answers all four: the latch is what
+/// dedupes the two hands (a press either hand counts, the other reads as its repeat), and a
+/// physical key-up the poll sees clears a latch a missed release left standing.
+fn poll_chords_with(
+    chords: &[AtomicU64],
+    main_down: &AtomicU32,
+    presses: Presses<'_>,
+    is_down: impl Fn(i32) -> bool,
+) -> bool {
+    let mut counted = false;
+    for vk in main_keys_of(chords) {
+        if note_key_edge(chords, main_down, presses, vk, is_down(vk), || true) {
+            counted = true;
+        }
+    }
+    counted
+}
+
+/// One poll of the toggle chords against the keyboard state Windows keeps.
+fn poll_toggle_once() -> bool {
+    poll_chords_with(
+        &TOGGLE_CHORDS,
+        &TOGGLE_MAIN_DOWN,
+        Presses::Once(&TOGGLE_PRESSES),
+        crate::shell::key_binding::key_is_down,
+    )
+}
+
+/// Starts the toggle poll thread — the tray process only, beside the keyboard hook it backs up;
+/// `main` joins the returned handle at shutdown, where `RUNNING` going false ends the loop
+/// within one interval. `None` where the poll is already standing: it is begun exactly once.
+///
+/// The binding is re-read from `TOGGLE_CHORDS` on every sample, so a `toggle_key` change through
+/// `refresh` moves the poll with it and needs no restart and no second thread.
+pub(crate) fn spawn_toggle_poll() -> Option<std::thread::JoinHandle<()>> {
+    if TOGGLE_POLL_STARTED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    Some(std::thread::spawn(|| {
+        while crate::RUNNING.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(TOGGLE_POLL_INTERVAL_MS));
+            if !crate::RUNNING.load(Ordering::Acquire) {
+                break;
+            }
+            if poll_toggle_once() {
+                crate::app::seam::wake_preview_loop();
+            }
+        }
+    }))
 }
 
 /// Wakes the hook thread's message pump so `main` can join it.
@@ -1741,6 +1824,58 @@ mod tests {
         );
         assert!(!note(false), "a release counts nothing");
         assert!(note(true), "and the next press toggles again");
+        assert_eq!(presses.load(Ordering::Acquire), 2);
+    }
+
+    /// **The toggle poll is the hook's second hand, through the same latch.** A press the hook
+    /// was never shown is counted by the poll; a press the hook did show is not counted twice,
+    /// because the latch already holds the key; and a key-up the hook missed is let go by the
+    /// poll seeing the key physically up, so the next press is a press again rather than a
+    /// repeat of one nobody is holding.
+    #[test]
+    fn the_toggle_poll_counts_a_press_the_hook_missed_and_lets_go_of_a_missed_release() {
+        let binding = crate::shell::key_binding::parse_binding("f7,f8").expect("two keys");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        let chords: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
+            std::array::from_fn(|index| AtomicU64::new(packed[index]));
+        let down = AtomicU32::new(0);
+        let presses = AtomicU32::new(0);
+        let poll = |is_down: fn(i32) -> bool| {
+            poll_chords_with(&chords, &down, Presses::Once(&presses), is_down)
+        };
+
+        assert_eq!(
+            main_keys_of(&chords),
+            vec![0x76, 0x77],
+            "each alternative's main key is sampled once"
+        );
+
+        // A press the hook never saw (swallowed upstream, or no hook at all): the poll counts it.
+        assert!(poll(|vk| vk == 0x76), "f7 down at the poll is a press");
+        assert_eq!(presses.load(Ordering::Acquire), 1);
+        // Still held at the next sample: a repeat, not another toggle — and a hook edge arriving
+        // in between (the same latch) is likewise not a second press.
+        assert!(!poll(|vk| vk == 0x76), "and holding it is one press");
+        assert!(!note_key_edge(
+            &chords,
+            &down,
+            Presses::Once(&presses),
+            0x76,
+            true,
+            || true
+        ));
+        assert_eq!(presses.load(Ordering::Acquire), 1);
+
+        // The release nobody gave the hook: the poll sees f7 physically up and lets the latch go.
+        assert!(!poll(|_| false), "a release counts nothing of its own");
+        assert_eq!(
+            down.load(Ordering::Acquire),
+            0,
+            "the latch a missed release left standing is cleared"
+        );
+
+        // So the next press — by either hand — toggles again.
+        assert!(poll(|vk| vk == 0x77), "the other alternative presses too");
         assert_eq!(presses.load(Ordering::Acquire), 2);
     }
 

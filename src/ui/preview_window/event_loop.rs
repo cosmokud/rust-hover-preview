@@ -652,8 +652,21 @@ pub fn run_preview_window() {
             // A press of the preview shortcut, counted by the hook wherever it was pressed.
             // It is drained here rather than acted on in the hook so that the lock and
             // the file write behind the setting happen on a thread that may wait.
-            for _ in 0..crate::app::seam::take_preview_toggle_presses() {
-                crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled);
+            // Each press is claimed one at a time and spent only once its tray message was
+            // carried: a send that found the tray ring full (or the fallback channel closed)
+            // puts its press back, and the next tick — at most the idle wait away — sends it
+            // again, where taking the whole count first lost it for good. The claim is what
+            // keeps a second loop standing here (a detached window's) from sending the same
+            // press twice.
+            for _ in 0..crate::app::seam::preview_toggle_presses_pending() {
+                if !crate::app::seam::claim_one_preview_toggle_press() {
+                    break;
+                }
+                if !crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled)
+                {
+                    crate::app::seam::requeue_one_preview_toggle_press();
+                    break;
+                }
             }
 
             // A standing pin asked to be taken up again on its file through its hover (see

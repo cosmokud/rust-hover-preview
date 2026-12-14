@@ -46,21 +46,40 @@ pub(crate) fn request_stop(thread_id: &AtomicU32) {
     }
 }
 
+/// How many times the install is attempted before the thread gives up, and the backoff between
+/// attempts in milliseconds times the attempt number. A failed `SetWindowsHookExW` used to end the
+/// thread on its first answer, with the thread id already published — so the readiness wait in
+/// `spawn` could pass for a hook that was never installed, and nothing ever retried it.
+const INSTALL_ATTEMPTS: u32 = 5;
+
 fn run(thread_id: &AtomicU32, hook_id: WINDOWS_HOOK_ID, proc: HOOKPROC, what: &str) {
     unsafe {
-        thread_id.store(GetCurrentThreadId(), Ordering::SeqCst);
-
         let module = GetModuleHandleW(None)
             .map(|handle| HINSTANCE(handle.0))
             .unwrap_or_default();
-        let hook = match SetWindowsHookExW(hook_id, proc, module, 0) {
-            Ok(hook) => hook,
-            Err(error) => {
-                eprintln!("Failed to install the {what} hook: {error:?}");
-                thread_id.store(0, Ordering::SeqCst);
-                return;
+        let mut hook = None;
+        for attempt in 0..INSTALL_ATTEMPTS {
+            match SetWindowsHookExW(hook_id, proc, module, 0) {
+                Ok(installed) => {
+                    hook = Some(installed);
+                    break;
+                }
+                Err(error) => {
+                    eprintln!("Failed to install the {what} hook: {error:?}");
+                    if attempt + 1 < INSTALL_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(100 * u64::from(attempt + 1)));
+                    }
+                }
             }
+        }
+        let Some(hook) = hook else {
+            return;
         };
+
+        // Published only once the hook is in: `spawn` waits on this id to call the thread ready
+        // (and `request_stop` posts to it), so a thread still retrying its install — or one that
+        // has just given up — must not read as ready.
+        thread_id.store(GetCurrentThreadId(), Ordering::SeqCst);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {}

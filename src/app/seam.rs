@@ -2738,30 +2738,39 @@ pub(crate) fn tray_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// Tell the tray side something, and wake it where it stands.
+/// Tell the tray side something, and wake it where it stands, answering whether the message was
+/// carried — as `send_preview_here` answers for the other direction.
 ///
 /// The send is signalled after the message is in the channel rather than before, so a wait that is
-/// already armed can only be woken by something there is to read.
-pub(crate) fn send_tray(message: TrayMessage) {
+/// already armed can only be woken by something there is to read. A ring with no room still
+/// signals either way — a reader woken by it drains what it has, which makes room for the next —
+/// but the answer is `false` there (and where the channel's own send fails), so a caller holding
+/// state behind the message, as the toggle drain holds a counted press, can keep that state until
+/// a send is carried rather than lose it to a full ring.
+pub(crate) fn send_tray(message: TrayMessage) -> bool {
     if the_rings_carry_messages() {
         // A notice the ring has no room for is dropped rather than waited on: a preview thread that
         // blocked on the tray would be a picture that stopped while a menu was open.
-        if let Some(slot) = SeamMessage::of_tray(&message) {
-            the_run_facts().tray_ring.push(slot, "tray");
-        }
+        let carried = SeamMessage::of_tray(&message)
+            .is_some_and(|slot| the_run_facts().tray_ring.push(slot, "tray"));
         // Safety: an event of this run's own, signalled: nothing here is dereferenced.
         unsafe {
             let _ = SetEvent(tray_channel_event());
         }
-        return;
+        return carried;
     }
 
-    if let Ok(sender) = TRAY_CHANNEL.sender.lock() {
-        let _ = sender.send(message);
+    let sender = TRAY_CHANNEL
+        .sender
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let carried = sender.send(message).is_ok();
+    if carried {
         unsafe {
             let _ = SetEvent(tray_channel_event());
         }
     }
+    carried
 }
 
 /// Everything the preview side has told the tray side since this was last called, in order.
@@ -3389,7 +3398,7 @@ pub(crate) static PIN_PRESSES: Fact<AtomicU32> = Fact::of(|facts| &facts.pin_pre
 ///
 /// The run's own rather than a block's: the setting a press turns is one setting, and a count in every
 /// block would be a preview loop reading it in each of the windows standing, which is finding the flip
-/// made twice (see `take_preview_toggle_presses`).
+/// made twice (see `preview_toggle_presses_pending`).
 pub(crate) static TOGGLE_PRESSES: RunFact<AtomicU32> = RunFact::of(|facts| &facts.toggle_presses);
 
 /// Wheel notches turned where no preview claimed them, counted by the run's one wheel hook.
@@ -3416,9 +3425,33 @@ pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
 }
 
-/// Preview-shortcut presses since this was last called (see `TOGGLE_PRESSES`).
-pub(crate) fn take_preview_toggle_presses() -> u32 {
-    TOGGLE_PRESSES.swap(0, Ordering::AcqRel)
+/// Preview-shortcut presses counted and not yet consumed (see `TOGGLE_PRESSES`).
+///
+/// The drain that sends one tray message per press bounds its pass by this count and claims
+/// each press one at a time (see `claim_one_preview_toggle_press`): taking the whole count
+/// first lost every press whose send found the tray ring full.
+pub(crate) fn preview_toggle_presses_pending() -> u32 {
+    TOGGLE_PRESSES.load(Ordering::Acquire)
+}
+
+/// Claim one counted preview-shortcut press, answering whether there was one to claim.
+///
+/// The claim is the atomic decrement the old whole-count swap made, one press at a time: a
+/// second preview loop standing (a detached window's) cannot claim the same press, so it
+/// cannot send its message twice. The drain sends for a claimed press and puts it back
+/// (`requeue_one_preview_toggle_press`) where the send was not carried, so a press is spent
+/// only once it is on its way to the tray and a failed send leaves it for the next tick.
+pub(crate) fn claim_one_preview_toggle_press() -> bool {
+    TOGGLE_PRESSES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            (pending != 0).then_some(pending - 1)
+        })
+        .is_ok()
+}
+
+/// Put one claimed preview-shortcut press back (see `claim_one_preview_toggle_press`).
+pub(crate) fn requeue_one_preview_toggle_press() {
+    TOGGLE_PRESSES.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The pin key's main keys that are held, as a bit per chord slot.
