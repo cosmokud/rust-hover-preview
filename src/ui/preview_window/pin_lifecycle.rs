@@ -508,6 +508,13 @@ pub(crate) enum PinCommand {
 // state, beside the window they are about (see `pin_window::ask_pin` and
 // `pin_window::take_pin_commands`).
 
+/// The answer the pin's gates give when another thread's panic left the configuration lock
+/// poisoned: they stay open rather than silently disarming, and every gate wrapper asks through
+/// this one helper so no road reads a different policy from another.
+fn a_pin_gate_answers_true(read: impl FnOnce(&AppConfig) -> bool) -> bool {
+    CONFIG.lock().map(|config| read(&config)).unwrap_or(true)
+}
+
 /// Whether the pin key is watched, as the configuration has it.
 ///
 /// This is the machinery's answer — the persisted pin gate on its own — and the roads that keep
@@ -516,10 +523,7 @@ pub(crate) enum PinCommand {
 /// this gate together. The distinction is the whole of the solo modes: their machinery is the
 /// both-modes machinery, only the raising of anything is refused.
 pub fn pin_enabled() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.pin_enabled)
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.pin_enabled)
 }
 
 /// Whether the pin key may raise a pin: the mode allows one and the pin gate is on.
@@ -528,10 +532,7 @@ pub fn pin_enabled() -> bool {
 /// the gate having closed — never by the machinery that serves a pin or a hover already up
 /// (see `pin_enabled`).
 pub(super) fn pin_invocation_allowed() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.pin_gate_allows())
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.pin_gate_allows())
 }
 
 /// Whether the pin key may raise a pin with nothing on screen to promote it from: the cold
@@ -542,10 +543,7 @@ pub(super) fn pin_invocation_allowed() -> bool {
 /// on screen pins nothing. Every other mode that watches the pin key at all allows the cold
 /// road as it always did.
 pub(super) fn cold_pin_invocation_allowed() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.cold_pin_gate_allows())
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
 }
 
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.
@@ -585,6 +583,19 @@ pub(crate) fn pin_holds_the_front() -> bool {
     pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND.load(Ordering::SeqCst))
 }
 
+/// Whether a pin that is up may hold the front: a pin that is up and not collapsed, whose
+/// `Always On Top` and `Move To Top` rows do not already answer for its band. One gate for the
+/// arrival's band hold and the front a take-up, a pick and a restore owe (see
+/// `hold_the_band_for_the_arrival` and `arm_pin_to_the_front`).
+pub(super) fn a_pin_may_hold_the_front(
+    pinned: bool,
+    always_on_top: bool,
+    collapsed: bool,
+    move_to_top: bool,
+) -> bool {
+    pinned && !always_on_top && !collapsed && move_to_top
+}
+
 /// Take the topmost band for a pin that is arriving, before the window showing it is put up.
 ///
 /// **An arriving pin's first show places its window in the band `band_place` names.** A hold taken
@@ -596,9 +607,14 @@ pub(crate) fn pin_holds_the_front() -> bool {
 ///
 /// The hold is the same one a pick's press takes, and the same debt gives it back: nothing is held
 /// for a pin that is `Always On Top`, collapsed, or whose `Move To Top` row is off, which is the
-/// gate `raise_pinned_preview` itself asks.
+/// gate `a_pin_may_hold_the_front` asks here and in `arm_pin_to_the_front`.
 pub(super) fn hold_the_band_for_the_arrival() {
-    if !pinned() || pin_always_on_top() || pin_is_collapsed() || !pin_update_move_to_top() {
+    if !a_pin_may_hold_the_front(
+        pinned(),
+        pin_always_on_top(),
+        pin_is_collapsed(),
+        pin_update_move_to_top(),
+    ) {
         return;
     }
 
@@ -1248,7 +1264,12 @@ pub(super) unsafe fn settle_the_step_band_hold() {
 /// itself what restores it, which is the same row's other answer (see
 /// `bring_a_put_away_pin_back`).
 pub(super) fn arm_pin_to_the_front() {
-    if !pinned() || pin_always_on_top() || !pin_update_move_to_top() || pin_is_collapsed() {
+    if !a_pin_may_hold_the_front(
+        pinned(),
+        pin_always_on_top(),
+        pin_is_collapsed(),
+        pin_update_move_to_top(),
+    ) {
         return;
     }
 

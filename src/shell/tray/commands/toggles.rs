@@ -454,18 +454,20 @@ pub(in super::super) fn toggle_silent_auto_update() {
 /// when its gate closes is a window nothing would ever take down again.
 pub(crate) fn toggle_by_the_toggle_key() {
     commit_config(|config| {
+        // The switch the tray's Enable Preview row shows is the one this throws, so the rule
+        // lives on `toggle_key_switch_is_on` alone and the two cannot drift apart.
         let target = config.toggle_key_target_in_effect();
+        let turn_on = !config.toggle_key_switch_is_on();
         match target {
             ToggleKeyTarget::Both => {
-                let turn_on = !(config.preview_enabled && config.pin_enabled);
                 config.preview_enabled = turn_on;
                 config.pin_enabled = turn_on;
             }
             ToggleKeyTarget::HoverOnly => {
-                config.preview_enabled = !config.preview_enabled;
+                config.preview_enabled = turn_on;
             }
             ToggleKeyTarget::PinOnly => {
-                config.pin_enabled = !config.pin_enabled;
+                config.pin_enabled = turn_on;
             }
         }
     });

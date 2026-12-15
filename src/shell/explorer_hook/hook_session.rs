@@ -36,14 +36,14 @@ impl Drop for ComGuard {
 
 /// Named configuration fields consumed by the Explorer hook loop and `PinUpdateWatch`.
 ///
-/// The two gates here are the persisted toggle gates as written, and `preview_mode` beside
-/// them: the loop ANDs them itself where it *raises* something — a hover, or the pointer file
-/// a cold pin is built from — because the mode is an invocation gate only and the machinery
-/// behind a standing pin or preview reads the gates as they are (see `AppConfig::hover_gate_allows`).
+/// The two gates here are the invocation answers (`AppConfig::hover_gate_allows` and
+/// `AppConfig::pin_gate_allows`), computed once when the snapshot is taken rather than
+/// re-derived in the loop: the mode and the toggle gates are one rule for the hook and the
+/// viewer alike, while the machinery behind a standing pin or preview reads the gates as
+/// they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HookConfigSnapshot {
-    pub(super) preview_enabled: bool,
-    pub(super) preview_mode: PreviewMode,
+    pub(super) hover_gate_allows: bool,
     pub(super) hover_delay_ms: u64,
     pub(super) trigger_key_mode: TriggerKeyMode,
     pub(super) same_file_rehover_delay_ms: u64,
@@ -52,7 +52,7 @@ pub(super) struct HookConfigSnapshot {
     pub(super) trigger_key_enabled: bool,
     pub(super) trigger_key_affect_pin_mode: bool,
     pub(super) tick_ms: u64,
-    pub(super) pin_enabled: bool,
+    pub(super) pin_gate_allows: bool,
     pub(super) pin_update_enabled: bool,
     pub(super) pin_update_on_hover: bool,
 }
@@ -60,8 +60,7 @@ pub(super) struct HookConfigSnapshot {
 impl HookConfigSnapshot {
     pub(super) fn from_config(c: &AppConfig) -> Self {
         Self {
-            preview_enabled: c.preview_enabled,
-            preview_mode: c.preview_mode,
+            hover_gate_allows: c.hover_gate_allows(),
             hover_delay_ms: c.hover_delay_ms,
             trigger_key_mode: c.trigger_key_mode,
             same_file_rehover_delay_ms: c.same_file_rehover_delay_ms,
@@ -70,7 +69,7 @@ impl HookConfigSnapshot {
             trigger_key_enabled: c.trigger_key_enabled,
             trigger_key_affect_pin_mode: c.trigger_key_affect_pin_mode,
             tick_ms: c.tick_ms,
-            pin_enabled: c.pin_enabled,
+            pin_gate_allows: c.pin_gate_allows(),
             pin_update_enabled: c.pin_update_enabled,
             pin_update_on_hover: c.pin_update_on_hover,
         }
@@ -751,6 +750,53 @@ mod tests {
         assert_eq!(updated.hover_delay_ms, new_delay);
         assert!(!updated.pin_update_enabled);
         assert!(updated.pin_update_on_hover);
+    }
+
+    /// The hook reads the same two invocation gates the viewer does, whatever the mode, the
+    /// toggle target, or the two gates stand at: the snapshot's booleans are the `AppConfig`
+    /// predicates themselves, so a change to either `allows_*` rule cannot drift the hook from
+    /// the viewer.
+    #[test]
+    fn the_hook_snapshot_gates_match_the_app_config_predicates() {
+        use crate::config::config::{PreviewMode, ToggleKeyTarget};
+
+        for preview_mode in [
+            PreviewMode::Both,
+            PreviewMode::HoverOnly,
+            PreviewMode::HoverPromotion,
+            PreviewMode::PinOnly,
+        ] {
+            for toggle_key_target in [
+                ToggleKeyTarget::HoverOnly,
+                ToggleKeyTarget::Both,
+                ToggleKeyTarget::PinOnly,
+            ] {
+                for preview_enabled in [false, true] {
+                    for pin_enabled in [false, true] {
+                        let config = AppConfig {
+                            preview_mode,
+                            toggle_key_target,
+                            preview_enabled,
+                            pin_enabled,
+                            ..Default::default()
+                        };
+                        let snapshot = HookConfigSnapshot::from_config(&config);
+                        assert_eq!(
+                            snapshot.hover_gate_allows,
+                            config.hover_gate_allows(),
+                            "hover gate for {preview_mode:?}/{toggle_key_target:?} \
+                             preview_enabled={preview_enabled} pin_enabled={pin_enabled}"
+                        );
+                        assert_eq!(
+                            snapshot.pin_gate_allows,
+                            config.pin_gate_allows(),
+                            "pin gate for {preview_mode:?}/{toggle_key_target:?} \
+                             preview_enabled={preview_enabled} pin_enabled={pin_enabled}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

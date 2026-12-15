@@ -1090,6 +1090,34 @@ fn an_update_brings_a_pin_put_away_into_its_bubble_back_on_top() {
     stand_pin(previous_pin);
 }
 
+/// **One gate decides whether a pin may hold the front**, for the arrival's band hold and the
+/// front a take-up, a pick and a restore owe alike: a pin that is up, not Always On Top, not
+/// collapsed and with `Move To Top` on. A road that asked its own copy could arm one half and not
+/// the other.
+#[test]
+fn a_pin_may_hold_the_front_asks_one_gate_for_the_arrival_and_the_arm() {
+    assert!(
+        a_pin_may_hold_the_front(true, false, false, true),
+        "an ordinary pin that is up may hold the front"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(false, false, false, true),
+        "a pin that is not up holds nothing"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, true, false, true),
+        "an Always On Top pin already owns its band"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, false, true, true),
+        "a collapsed pin has no window in any band"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, false, false, false),
+        "and with Move To Top off a pin owes nothing to the front"
+    );
+}
+
 /// A preview update brings a pin in front of the listing while the user is in it, and the band it
 /// keeps there is the one order neither the listing's activation nor a popup that program draws over
 /// its own rows can be put over (see `pin_holds_the_band_to_follow`).
@@ -2340,6 +2368,35 @@ fn a_pick_whose_band_the_desktop_did_not_give_is_still_owed_the_front() {
         config.pin_update_move_to_top = move_to_top;
     }
     stand_pin(previous_pin);
+}
+
+/// **A late file never moves an arrival's clocks backwards**: the long hold an arriving pin
+/// began keeps its `until`, and the band's own grace is left as it was (see
+/// `extend_pin_front_owed` and `PinFrontOwed`).
+#[test]
+fn an_arrivals_debt_is_never_shortened_by_a_late_file() {
+    let pressed = Instant::now();
+    let listing = HWND(ptr::null_mut());
+    let mut owed = Some(PinFrontOwed {
+        until: pressed + A_PRESS_BAND_IS_HELD_FOR,
+        band_until: pressed + PIN_RAISE_GRACE,
+        listing,
+        arriving: true,
+    });
+    let arrival_until = owed.expect("an arrival debt to extend").until;
+    let band_until = owed.expect("an arrival debt to extend").band_until;
+
+    extend_pin_front_owed(&mut owed);
+    let owed = owed.expect("the arrival debt is still owed");
+    assert_eq!(
+        owed.until, arrival_until,
+        "the arrival's long clock is not cut down to a pick's grace"
+    );
+    assert_eq!(
+        owed.band_until, band_until,
+        "and the band's own grace stays where the arrival set it"
+    );
+    assert!(owed.arriving, "the debt is still the arrival hold");
 }
 
 /// A band held for a pick is given back on the press's own clock, however long the file it named takes

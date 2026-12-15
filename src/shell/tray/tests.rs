@@ -2742,6 +2742,46 @@ fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
     );
 }
 
+/// **One press of the toggle key flips the switch the tray's Enable Preview row shows**, in
+/// every mode, target and gate combination: the checkmark and the action are one rule, so they
+/// cannot drift apart.
+#[test]
+fn every_press_of_the_toggle_key_flips_the_switch_it_shows() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    for mode in [
+        PreviewMode::Both,
+        PreviewMode::HoverOnly,
+        PreviewMode::HoverPromotion,
+        PreviewMode::PinOnly,
+    ] {
+        for target in [
+            ToggleKeyTarget::HoverOnly,
+            ToggleKeyTarget::Both,
+            ToggleKeyTarget::PinOnly,
+        ] {
+            for preview_enabled in [false, true] {
+                for pin_enabled in [false, true] {
+                    crate::config::commit_config(|config| {
+                        config.preview_mode = mode;
+                        config.toggle_key_target = target;
+                        config.preview_enabled = preview_enabled;
+                        config.pin_enabled = pin_enabled;
+                    });
+                    let before = crate::config::snapshot().toggle_key_switch_is_on();
+                    super::toggle_by_the_toggle_key();
+                    let after = crate::config::snapshot().toggle_key_switch_is_on();
+                    assert_ne!(
+                        before, after,
+                        "the switch flips under {mode:?}/{target:?} with preview={preview_enabled} \
+                         pin={pin_enabled}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Changing the mode is a fresh start for the gates under it: both toggle gates come back on,
 /// so a gate turned off under the old mode cannot keep its half of the new one off unseen.
 #[test]

@@ -1144,7 +1144,9 @@ impl AppConfig {
 
     /// Whether the switch the toggle key throws is on right now: what the tray's **Enable Preview**
     /// row checks, so the row and the key are one switch in every mode and target. `Both` is one
-    /// switch over the pair — on only while both gates are on (see `toggle_by_the_toggle_key`).
+    /// switch over the pair — on only while both gates are on. `toggle_by_the_toggle_key` throws
+    /// this same switch (`!this`) and writes its value to the gate(s) the target names, so the
+    /// checkmark and the action share this one rule.
     pub fn toggle_key_switch_is_on(&self) -> bool {
         match self.toggle_key_target_in_effect() {
             ToggleKeyTarget::Both => self.preview_enabled && self.pin_enabled,
