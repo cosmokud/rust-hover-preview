@@ -4,23 +4,7 @@
 A setting marked `(Default)` is what an untouched setting would be. The check or radio mark shows what is set now.
 
 - **Enable Preview** — Turn the toggle key's switch on or off: the gate(s) **Preview Mode** and **Toggle Key** name — the hover gate in **Hover Preview Only** / **Hover Preview + Promotion**, the pin gate in **Pin Mode Only**, and whatever target **Both Mode** names. The row names the shortcut that throws the same switch wherever it is pressed — `Enable Preview (F7)` unless `toggle_key` names another key.
-- **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates. Changing the mode turns both gates back on.
-  - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
-  - **Hover Preview + Promotion** — Hovers exactly as in **Hover Preview Only**, but the pin key still promotes one: pressed while a hover preview is alive (settled, or still loading — then the moment it settles) it turns that hover into the pin, custom previews included. Pressed with nothing on screen it pins nothing; there is no cold pin in this mode.
-  - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
-  - **Pin Mode Only** — Hovers are never raised by the pointer, whatever the hover gate holds; the pin key names the file under the pointer and pins it. A press with nothing on screen loads the hover that file would have had behind the pin and promotes it the moment it settles, as in every other mode that takes a cold pin, with the cold road kept only as the fallback for a file no hover settles on.
-  - **Trigger Key (Alt)** — The key is named in the item.
-    - **Enable Trigger Key** — Whether the key is watched.
-    - **Affect Pin Mode** — Off by default, and off at the start.
-      - A pinned window is one you put there, so the key that holds back hovers is not read while one is up.
-      - On, holding it brings the pin down along with the previews it stops.
-      - It speaks for **Hold to Disable Preview**.
-    - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
-  - **Toggle Key (F7)** — What one press of the key turns on and off under the mode: a gate after the mode, kept in the file until pressed again. Greyed while any mode but **Both Mode** stands, there being only the one gate under it to flip — in **Hover Preview + Promotion** the hover gate, so a pin already standing (or detached) stays up through it, but nothing can be promoted while hovers are off, there being no hover anywhere to promote.
-    - **Toggle Both Modes** — Both gates turn together: on, unless both are already on.
-    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it. Choosing this target under **Both Mode** restores a pin gate that was turned off under another target, which this target could not turn back on and no row would show.
-    - **Toggle Pin Mode Only** — Only the pin gate turns.
-- **Pin Mode (Space, Mouse3)** — Everything about pinning, in one place. The row names the pin key as **Enable Preview** and **Toggle Key** name theirs; where `pin_key` holds no alternative it is plain **Pin Mode**.
+- **Pin Mode** — Everything about pinning, in one place. The pin key is named on **Preview Mode → Pin Mode Only** instead; where `pin_key` holds no alternative that row is plain **Pin Mode Only**.
   - The pin key (**Mouse3, Space** by default, set by `pin_key`) —
     - Pressing the key while a preview is up turns it into a window of its own: captioned, movable, resizable, always on top unless **Always on Top** is off, and still there when the pointer leaves.
     - The caption carries **Previous**, **Next**, **Open With**, and **Open With...**.
@@ -61,7 +45,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - **Minimize** puts the window away, either into a round bubble on the desktop that can be dragged anywhere and clicked to bring the window back (a film's bubble keeps showing the film, and holds the frame it stopped on when it is paused; a right-click on the bubble opens its own menu: the same playback rows, then **Pause on Minimize** where the kind behind it plays something, then the ways out; **Play** there gives back a park the collapse made, without waiting for the window), or into the app's own taskbar button — see **Minimize** under **Pin Mode** below.
     - Clicking the window gives it the keyboard; then the arrow keys step it and `Escape` closes it.
     - The pin key itself only ever puts a pin up and brings back a bubble; it never hides one.
-    - The key is named in the item and can be changed in `config.ini` (`pin_key`).
+    - The key is named on **Preview Mode → Pin Mode Only** and can be changed in `config.ini` (`pin_key`).
   - **Always on Top** — On by default: a pin stays above every other window. Off, the pin is an ordinary window that other programs can cover — it keeps the place your own clicks gave it, and it wears this app's own taskbar button while it is up. The mark left of the window buttons is the same switch, and the wheel over such a pin is the pin's only while the pin is the window you are in.
   - **Update Preview** — Whether a pin that is up is shown the file you pick next.
     - **Follow Selection** — On by default.
@@ -97,6 +81,22 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
       - A file this build *could* preview but that will not open is a step the window steps over rather than one it stops on.
   - **QoL** — Small tastes for a pin's own hand, under **Navigation**.
     - **Plain Right Click Navigates** — Off by default: a right-click on a pinned window opens its menu, as it always has. On, a plain right-click navigates instead — the left ninth of the frame walks to the previous file, the right ninth to the next, and the middle toggles between maximized and the box before it — and the menu is asked for with `Ctrl`+right-click. The caption and a title bar always ask for the menu, and so does a sound's whole card, the text of a pinned page or archive listing, and the band of a document handed whole to the PDF viewer; a seek bar keeps its own press, and a 3D model's picture stays the model viewer's. Written `pin_ctrl_right_click_menu`.
+- **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates. Changing the mode turns both gates back on.
+  - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
+  - **Hover Preview + Promotion** — Hovers exactly as in **Hover Preview Only**, but the pin key still promotes one: pressed while a hover preview is alive (settled, or still loading — then the moment it settles) it turns that hover into the pin, custom previews included. Pressed with nothing on screen it pins nothing; there is no cold pin in this mode.
+  - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
+  - **Pin Mode Only (Space, Mouse3)** — Hovers are never raised by the pointer, whatever the hover gate holds; the pin key names the file under the pointer and pins it. A press with nothing on screen loads the hover that file would have had behind the pin and promotes it the moment it settles, as in every other mode that takes a cold pin, with the cold road kept only as the fallback for a file no hover settles on.
+  - **Trigger Key (Alt)** — The key is named in the item.
+    - **Enable Trigger Key** — Whether the key is watched.
+    - **Affect Pin Mode** — Off by default, and off at the start.
+      - A pinned window is one you put there, so the key that holds back hovers is not read while one is up.
+      - On, holding it brings the pin down along with the previews it stops.
+      - It speaks for **Hold to Disable Preview**.
+    - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
+  - **Toggle Key (F7)** — What one press of the key turns on and off under the mode: a gate after the mode, kept in the file until pressed again. Greyed while any mode but **Both Mode** stands, there being only the one gate under it to flip — in **Hover Preview + Promotion** the hover gate, so a pin already standing (or detached) stays up through it, but nothing can be promoted while hovers are off, there being no hover anywhere to promote.
+    - **Toggle Both Modes** — Both gates turn together: on, unless both are already on.
+    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it. Choosing this target under **Both Mode** restores a pin gate that was turned off under another target, which this target could not turn back on and no row would show.
+    - **Toggle Pin Mode Only** — Only the pin gate turns.
 - **Preview Types** — Choose which file kinds can preview: Image, Video, Audio, Text, Ebook, Archive, Document, Vector, Font, Design.
   - A switch is a switch over behaviour, not over files: the lists deciding which files are previewed are untouched, so switching a kind off and back on restores what was configured.
   - One switch covers both the original file and the engine-drawn preview.

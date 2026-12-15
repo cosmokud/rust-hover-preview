@@ -133,26 +133,26 @@ fn a_pin_key_is_named_with_each_alternative_capitalized() {
     assert_eq!(pin_key_label(""), "");
 }
 
-/// The top-level **Pin Mode** row names the pin key the way the settings hold it, with the
+/// The **Pin Mode Only** row names the pin key the way the settings hold it, with the
 /// keyboard alternatives before the mouse buttons, and a setting holding no alternative
 /// leaves the row plain rather than naming an empty bracket.
 #[test]
-fn the_pin_mode_row_names_the_pin_key() {
+fn the_pin_mode_only_row_names_the_pin_key() {
     assert_eq!(
-        pin_mode_menu_label("mouse3,space"),
-        "Pin Mode (Space, Mouse3)"
+        pin_only_mode_label("mouse3,space"),
+        "Pin Mode Only (Space, Mouse3)"
     );
-    assert_eq!(pin_mode_menu_label("space"), "Pin Mode (Space)");
+    assert_eq!(pin_only_mode_label("space"), "Pin Mode Only (Space)");
     assert_eq!(
-        pin_mode_menu_label("ctrl+space,mouse3"),
-        "Pin Mode (Ctrl+space, Mouse3)"
+        pin_only_mode_label("ctrl+space,mouse3"),
+        "Pin Mode Only (Ctrl+space, Mouse3)"
     );
     assert_eq!(
-        pin_mode_menu_label("mouse4,page_down"),
-        "Pin Mode (Page_down, Mouse4)"
+        pin_only_mode_label("mouse4,page_down"),
+        "Pin Mode Only (Page_down, Mouse4)"
     );
-    assert_eq!(pin_mode_menu_label(""), "Pin Mode");
-    assert_eq!(pin_mode_menu_label("  , ,"), "Pin Mode");
+    assert_eq!(pin_only_mode_label(""), "Pin Mode Only");
+    assert_eq!(pin_only_mode_label("  , ,"), "Pin Mode Only");
 }
 
 #[test]
@@ -2554,8 +2554,7 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
 
-    let pin_menu =
-        submenu_named(menu, "Pin Mode (Space, Mouse3)").expect("the tray has a Pin Mode submenu");
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
     let update =
         submenu_named(pin_menu, "Update Preview").expect("Pin Mode has an Update Preview submenu");
 
@@ -2586,7 +2585,7 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The tray leads **Enable Preview**, **Preview Mode**, **Pin Mode**; the middle one reads its
+/// The tray leads **Enable Preview**, **Pin Mode**, **Preview Mode**; the last one reads its
 /// four modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
 /// row is greyed while any mode but `Both` stands, there being only the one gate under it to
 /// flip (in `HoverPromotion`, the hover gate).
@@ -2638,13 +2637,14 @@ fn the_preview_mode_submenu_leads_with_its_four_modes_then_the_two_keys() {
 
         let root = rows_of(menu);
         assert_eq!(
-            &root[..3],
+            &root[..4],
             &[
                 Some("Enable Preview (F7)".to_string()),
+                Some("Pin Mode".to_string()),
                 Some("Preview Mode".to_string()),
-                Some("Pin Mode (Space, Mouse3)".to_string()),
+                Some("Preview Types".to_string()),
             ],
-            "the root leads with the switch, the mode, then the pin's own submenu ({mode:?})"
+            "the root leads with the switch, the pin's own submenu, the mode, then Preview Types ({mode:?})"
         );
 
         let preview_mode_menu =
@@ -2655,7 +2655,7 @@ fn the_preview_mode_submenu_leads_with_its_four_modes_then_the_two_keys() {
                 Some("Both Mode (Default)".to_string()),
                 Some("Hover Preview + Promotion".to_string()),
                 Some("Hover Preview Only".to_string()),
-                Some("Pin Mode Only".to_string()),
+                Some("Pin Mode Only (Space, Mouse3)".to_string()),
                 None,
                 Some("Trigger Key (Alt)".to_string()),
                 Some("Toggle Key (F7)".to_string()),

@@ -302,7 +302,8 @@ pub(super) fn pin_update_label() -> &'static str {
 
 /// What a **Preview Mode** answer is called: what the run shows at all, before either gate under
 /// it is asked. The default carries its mark the way every other default row in this menu does,
-/// whether it is the answer in force or not (see `PreviewMode`).
+/// whether it is the answer in force or not (see `PreviewMode`). The `Pin Mode Only` answer's
+/// row is named in full by `pin_only_mode_label`, which adds the pin key to this name.
 pub(super) fn preview_mode_label(mode: PreviewMode) -> &'static str {
     match mode {
         PreviewMode::Both => "Both Mode (Default)",
@@ -328,13 +329,14 @@ pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
     format!("Toggle Key ({})", pin_key_label(toggle_key))
 }
 
-/// The top-level **Pin Mode** submenu's own label, naming the key that takes a pin up the way
-/// **Toggle Key** and **Enable Preview** name theirs: the alternatives `pin_key` holds, each
-/// named as `pin_key_label` names them, with the keyboard alternatives first and the mouse
-/// buttons after them, so the default `mouse3,space` reads as `Pin Mode (Space, Mouse3)`.
-/// A setting holding no alternative at all names no key, and the row is plain `Pin Mode`
-/// rather than `Pin Mode ()`.
-pub(super) fn pin_mode_menu_label(pin_key: &str) -> String {
+/// The **Preview Mode** submenu's **Pin Mode Only** row, naming the key that takes a pin up
+/// the way **Toggle Key** and **Enable Preview** name theirs: the alternatives `pin_key`
+/// holds, each named as `pin_key_label` names them, with the keyboard alternatives first and
+/// the mouse buttons after them, so the default `mouse3,space` reads as
+/// `Pin Mode Only (Space, Mouse3)`. A setting holding no alternative at all names no key,
+/// and the row is plain `Pin Mode Only` rather than `Pin Mode Only ()`. The top-level
+/// **Pin Mode** row above it names no key.
+pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
     let mut keyboard: Vec<&str> = Vec::new();
     let mut mouse: Vec<&str> = Vec::new();
     for alternative in pin_key.split(',') {
@@ -354,9 +356,9 @@ pub(super) fn pin_mode_menu_label(pin_key: &str) -> String {
     }
     let alternatives: Vec<&str> = keyboard.into_iter().chain(mouse).collect();
     if alternatives.is_empty() {
-        return "Pin Mode".to_string();
+        return "Pin Mode Only".to_string();
     }
-    format!("Pin Mode ({})", pin_key_label(&alternatives.join(",")))
+    format!("Pin Mode Only ({})", pin_key_label(&alternatives.join(",")))
 }
 
 /// What the two walks a pin's own **Previous** and **Next** take are called:

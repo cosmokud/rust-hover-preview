@@ -60,7 +60,7 @@ use super::submenus::{
     append_pin_qol_menu, append_pin_seek_menu_renamed, append_playlist_menu,
     append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_video_engine_menu,
     cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
-    pin_mode_menu_label, pin_scaling_label, pin_update_label, preview_mode_label,
+    pin_only_mode_label, pin_scaling_label, pin_update_label, preview_mode_label,
     remember_volume_label, system_menu_label, timing_delay_menu, toggle_key_menu_label,
     toggle_key_target_label, update_available_label, MenuGuard, MF_RADIOCHECK,
 };
@@ -195,7 +195,8 @@ pub(super) unsafe fn populate_context_menu(
         &enable_preview_label(toggle_key),
     );
 
-    // The `Preview Mode` submenu under it: what this run shows at all — both hovers and pins,
+    // The `Preview Mode` submenu, built here and hung from the root below `Pin Mode` (see
+    // the pin's own submenu below): what this run shows at all — both hovers and pins,
     // hovers with pins taken up only by promoting a live hover, only hovers, or only pins — the
     // gate in front of the toggle key's two gates, and below a
     // separator the two keys that hold previews back and turn them on and off under it. The four
@@ -225,7 +226,7 @@ pub(super) unsafe fn populate_context_menu(
         preview_mode_menu,
         MF_STRING,
         ID_TRAY_PREVIEW_MODE_PIN,
-        preview_mode_label(PreviewMode::PinOnly),
+        &pin_only_mode_label(&snap.pin_key),
     );
     let _ = CheckMenuRadioItem(
         preview_mode_menu,
@@ -377,12 +378,11 @@ pub(super) unsafe fn populate_context_menu(
         PCWSTR(toggle_label_wide.as_ptr()),
     );
 
-    let _ = preview_mode_menu_guard.append_to(menu, MF_STRING, w!("Preview Mode"));
-
-    // And the "Pin Mode" submenu below it, which is the pin's own business: whether a pin that is
-    // up is shown another file while the user picks one, and where a pin the minimize button puts
-    // away goes. Whether a pin may be taken up at all is the mode's and the toggle key's gates
-    // (`Preview Mode` above), so there is no Enable row of its own here any more.
+    // And the "Pin Mode" submenu, hung from the root above `Preview Mode`, which is the pin's own
+    // business: whether a pin that is up is shown another file while the user picks one, and where
+    // a pin the minimize button puts away goes. Whether a pin may be taken up at all is the mode's
+    // and the toggle key's gates (`Preview Mode` below it), so there is no Enable row of its own
+    // here any more.
     let pin_always_on_top = snap.pin_always_on_top;
     let pin_minimize_to = snap.pin_minimize_to;
     let pin_scaling_mode = snap.pin_scaling_mode;
@@ -540,11 +540,13 @@ pub(super) unsafe fn populate_context_menu(
     // `append_pin_qol_menu`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
 
-    // The row names the key that takes a pin up, as **Enable Preview** and **Toggle Key**
-    // name theirs, so the shortcut is visible where the settings it pins are.
-    let pin_label = pin_mode_menu_label(&snap.pin_key);
-    let pin_label_wide: Vec<u16> = pin_label.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = pin_menu_guard.append_to(menu, MF_STRING, PCWSTR(pin_label_wide.as_ptr()));
+    // The row names no key: the pin key is named on **Preview Mode → Pin Mode Only** instead
+    // (see `pin_only_mode_label`).
+    let _ = pin_menu_guard.append_to(menu, MF_STRING, w!("Pin Mode"));
+
+    // `Preview Mode` below `Pin Mode`, above `Preview Types`: hung here, after the pin's own
+    // submenu, so the root reads in that order.
+    let _ = preview_mode_menu_guard.append_to(menu, MF_STRING, w!("Preview Mode"));
 
     // Add the "Preview Types" submenu: one gate per kind of preview, on by
     // default, in three groups — what is looked at and heard, what is
