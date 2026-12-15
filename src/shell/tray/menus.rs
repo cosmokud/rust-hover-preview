@@ -180,10 +180,10 @@ pub(super) unsafe fn populate_context_menu(
 ) -> Option<()> {
     // Add "Enable Preview" with checkmark, naming the key that throws the same switch from
     // Explorer so the shortcut is visible where the setting is.
-    let preview_enabled = snap.preview_enabled;
+    let enable_preview_checked = snap.toggle_key_switch_is_on();
     let toggle_key = snap.toggle_key.as_str();
     let enable_flags = MF_STRING
-        | if preview_enabled {
+        | if enable_preview_checked {
             MF_CHECKED
         } else {
             MF_UNCHECKED

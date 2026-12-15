@@ -84,10 +84,11 @@ pub struct AppConfig {
     /// DEFAULT_UPDATE_CHECK_HOURS.
     pub update_check_hours: u64,
     pub hover_delay_ms: u64,
-    /// The hover half of the toggle key's gate: the switch the toggle key flips (per
-    /// `toggle_key_target`) and the tray's **Enable Preview** row writes. It stands *after* the
-    /// mode: a hover is raised only where `preview_mode` allows one and this is on (see
-    /// `hover_gate_allows`).
+    /// The hover half of the toggle key's gate: the switch the toggle key flips when its
+    /// `toggle_key_target` names the hover gate (or under a hover solo mode) and the one the
+    /// tray's **Enable Preview** row turns where that is the switch in force (see
+    /// `toggle_key_switch_is_on`). It stands *after* the mode: a hover is raised only where
+    /// `preview_mode` allows one and this is on (see `hover_gate_allows`).
     pub preview_enabled: bool,
     /// What this run shows at all, before either gate under it is asked — both hovers and pins,
     /// hovers with promotion-only pins, only hovers, or only pins (see `PreviewMode`).
@@ -1147,6 +1148,28 @@ impl AppConfig {
     /// `cold_pin_gate_allows` and the loop's own synthetic show).
     pub fn cold_press_goes_direct(&self) -> bool {
         self.preview_mode.allows_hover() && !self.preview_enabled && self.cold_pin_gate_allows()
+    }
+
+    /// What the toggle key turns on and off under the mode: the target as written in `Both`, and
+    /// the one gate a solo mode stands under — the hover gate in `HoverOnly` and
+    /// `HoverPromotion`, the pin gate in `PinOnly` (see `toggle_by_the_toggle_key`).
+    pub fn toggle_key_target_in_effect(&self) -> ToggleKeyTarget {
+        match self.preview_mode {
+            PreviewMode::Both => self.toggle_key_target,
+            PreviewMode::HoverOnly | PreviewMode::HoverPromotion => ToggleKeyTarget::HoverOnly,
+            PreviewMode::PinOnly => ToggleKeyTarget::PinOnly,
+        }
+    }
+
+    /// Whether the switch the toggle key throws is on right now: what the tray's **Enable Preview**
+    /// row checks, so the row and the key are one switch in every mode and target. `Both` is one
+    /// switch over the pair — on only while both gates are on (see `toggle_by_the_toggle_key`).
+    pub fn toggle_key_switch_is_on(&self) -> bool {
+        match self.toggle_key_target_in_effect() {
+            ToggleKeyTarget::Both => self.preview_enabled && self.pin_enabled,
+            ToggleKeyTarget::HoverOnly => self.preview_enabled,
+            ToggleKeyTarget::PinOnly => self.pin_enabled,
+        }
     }
 
     /// This configuration with every extension list at what this build ships it with.

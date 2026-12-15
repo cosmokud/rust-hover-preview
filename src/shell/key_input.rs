@@ -451,7 +451,7 @@ pub(crate) fn pin_owns_foreground(block: &'static crate::app::seam::ViewerFacts)
 }
 
 /// Thread running the hook's message pump, published so shutdown can wake it.
-static KEY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static KEY_THREAD: super::hook_thread::HookThread = super::hook_thread::HookThread::new();
 
 /// The virtual key a configured name stands for, or `None` for a name no key of
 /// this app's is spelled like.
@@ -917,12 +917,7 @@ fn should_count_pin_press(pin_owns_caret: bool, is_pin_command: bool) -> bool {
 
 /// Starts the hook thread; `main` joins the returned handle after `request_stop`.
 pub(crate) fn spawn_key_watcher() -> std::thread::JoinHandle<()> {
-    super::hook_thread::spawn(
-        &KEY_THREAD_ID,
-        WH_KEYBOARD_LL,
-        Some(key_hook_proc),
-        "keyboard",
-    )
+    KEY_THREAD.spawn(WH_KEYBOARD_LL, Some(key_hook_proc), "keyboard")
 }
 
 /// How often the toggle poll samples the keyboard, in milliseconds. Short enough that a human
@@ -1015,7 +1010,7 @@ pub(crate) fn spawn_toggle_poll() -> Option<std::thread::JoinHandle<()>> {
 
 /// Wakes the hook thread's message pump so `main` can join it.
 pub(crate) fn request_stop() {
-    super::hook_thread::request_stop(&KEY_THREAD_ID)
+    KEY_THREAD.request_stop()
 }
 
 pub(crate) unsafe extern "system" fn key_hook_proc(

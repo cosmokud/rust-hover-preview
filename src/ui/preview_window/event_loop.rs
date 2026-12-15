@@ -436,6 +436,10 @@ pub fn run_preview_window() {
             // for the drain below, which is where a hover's own messages are turned into a
             // preview: put to that machinery it is indistinguishable from the hook having sent it.
             let mut synthetic_show: Option<PreviewMessage> = None;
+            // The newest hover message this tick, filled by the config reload below and by the
+            // drain further down; held here rather than beside the drain because a setting that
+            // turned must be read before the presses it decides are answered.
+            let mut latest_preview_msg: Option<PreviewMessage> = None;
             // The file the key asked a bubble to be brought back up on, answered further down the
             // tick by the ordinary swap rather than here, so that a bubble is shown a file the
             // same way a window is (see `pin_bubble_pick`).
@@ -647,6 +651,17 @@ pub fn run_preview_window() {
                     },
                     notches,
                 );
+            }
+
+            // Fast atomic generation check so serving and detached viewers reload config.ini
+            // immediately without waiting for the 1s mtime poll. **Asked before the presses are
+            // drained**, so a press that lands on the tick a setting turned is answered by the
+            // gates the setting now holds rather than the ones it replaced.
+            let current_config_gen = crate::app::seam::config_generation();
+            if current_config_gen != seen_config_gen {
+                seen_config_gen = current_config_gen;
+                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+                apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
             }
 
             // A press of the preview shortcut, counted by the hook wherever it was pressed.
@@ -3002,16 +3017,7 @@ pub fn run_preview_window() {
             // Check for our custom messages. Only the newest hover target matters;
             // collapse stale Show/Hide traffic so we do not spend time computing
             // layouts for files the cursor has already left.
-            let mut latest_preview_msg: Option<PreviewMessage> = None;
             let mut refresh_requested = false;
-            // Fast atomic generation check so serving and detached viewers reload config.ini
-            // immediately without waiting for the 1s mtime poll.
-            let current_config_gen = crate::app::seam::config_generation();
-            if current_config_gen != seen_config_gen {
-                seen_config_gen = current_config_gen;
-                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
-                apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
-            }
             // The newest file the user has picked while a preview was pinned, if any arrived this
             // tick: what the loop answers by showing the pin that file instead of the one it has
             // (see `PinUpdate`).
@@ -4579,10 +4585,13 @@ pub fn run_preview_window() {
             }
 
             // The synthetic hover a cold press raised this tick (see `cold_promote_owed`): put
-            // to the match below only where the drain brought no hover message of its own — in
-            // solo pin mode the hook sends none, and in a both-modes run the hook's own Show for
-            // the same file is the same hover and needs no twin.
-            if latest_preview_msg.is_none() {
+            // to the match below unless the drain already brought a hover message of its own —
+            // in solo pin mode the hook sends none, and in a both-modes run the hook's own Show
+            // for the same file is the same hover and needs no twin. Any other message on the
+            // tick (`Hide`, `ConfigChanged`, `Refresh`) is not a reason to drop the press's
+            // hover: the cold ask would then wait out its grace, or its hard deadline, for a
+            // hover that was thrown away.
+            if !latest_is_a_hover(&latest_preview_msg) {
                 latest_preview_msg = synthetic_show.take();
             }
 
@@ -6353,6 +6362,37 @@ fn publish_current_preview_hover() {
     let preview_hover = cursor_preview_hover();
     crate::app::seam::publish_preview_under_the_pointer(preview_hover.any());
     crate::app::seam::publish_preview_cursor_hover(preview_hover);
+}
+
+/// Whether a tick's newest preview message is already a hover: the synthetic hover a cold press
+/// raised is then a twin of it and is left to it.
+fn latest_is_a_hover(message: &Option<PreviewMessage>) -> bool {
+    matches!(
+        message,
+        Some(PreviewMessage::Show(..) | PreviewMessage::ShowKeyboard(..))
+    )
+}
+
+#[cfg(test)]
+mod synthetic_hover_tests {
+    use super::*;
+
+    /// **A cold press's synthetic hover is kept unless the tick already has a hover.** Another
+    /// message on the tick — a `Hide` from a mode turning over, a `ConfigChanged`, a `Refresh` —
+    /// is not a reason to throw the press's hover away and make it wait out its grace or its
+    /// hard deadline for a hover that never arrived.
+    #[test]
+    fn a_synthetic_hover_is_kept_unless_the_tick_already_has_a_hover() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let show = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let keyboard = PreviewMessage::ShowKeyboard(path, 10, 20, 1, 2, None, false);
+
+        assert!(!latest_is_a_hover(&None));
+        assert!(!latest_is_a_hover(&Some(PreviewMessage::Hide)));
+        assert!(!latest_is_a_hover(&Some(PreviewMessage::Refresh)));
+        assert!(latest_is_a_hover(&Some(show)));
+        assert!(latest_is_a_hover(&Some(keyboard)));
+    }
 }
 
 #[cfg(test)]

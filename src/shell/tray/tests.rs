@@ -2766,6 +2766,105 @@ fn changing_the_mode_turns_both_toggle_gates_back_on() {
     assert!(snap.hover_gate_allows() && snap.pin_gate_allows());
 }
 
+/// **A pin gate the hover-only target cannot turn is not left off.** In `Both`, turning both
+/// gates off with the both target and then naming the hover-only target left the pin gate off
+/// with no tray row to show it and no key press able to turn it back on: Space did nothing
+/// while the tray said Enable Preview was on. Choosing the hover-only target restores the pin
+/// gate and rebinds the pin key, while leaving the hover gate as it stood.
+#[test]
+fn choosing_the_hover_only_target_restores_a_stranded_pin_gate() {
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    crate::config::commit_config(|config| {
+        config.preview_mode = PreviewMode::Both;
+        config.toggle_key_target = ToggleKeyTarget::Both;
+        config.preview_enabled = false;
+        config.pin_enabled = false;
+    });
+    super::commands::set_toggle_key_target(ToggleKeyTarget::HoverOnly);
+    let snap = crate::config::snapshot();
+    assert_eq!(snap.toggle_key_target, ToggleKeyTarget::HoverOnly);
+    assert!(
+        snap.pin_enabled,
+        "the pin gate is restored, so the pin key is watched again"
+    );
+    assert!(
+        !snap.preview_enabled,
+        "and the hover gate keeps the state it had"
+    );
+    assert!(snap.pin_gate_allows() && snap.cold_pin_gate_allows());
+
+    // The pin-only target keeps a hover gate that was turned off: that gate has the tray's
+    // Enable Preview row of its own and is not stranded.
+    crate::config::commit_config(|config| {
+        config.preview_mode = PreviewMode::Both;
+        config.toggle_key_target = ToggleKeyTarget::HoverOnly;
+        config.preview_enabled = false;
+        config.pin_enabled = true;
+    });
+    super::commands::set_toggle_key_target(ToggleKeyTarget::PinOnly);
+    let snap = crate::config::snapshot();
+    assert!(
+        !snap.preview_enabled && snap.pin_enabled,
+        "a target that turns the pin gate leaves the hover gate alone: {} {}",
+        snap.preview_enabled,
+        snap.pin_enabled
+    );
+}
+
+/// The tray's **Enable Preview** row is the toggle key's switch in every mode and target: the
+/// checkmark follows the gate(s) one press of the key turns, not the raw hover gate.
+#[test]
+fn the_enable_preview_row_follows_the_switch_the_toggle_key_turns() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuState, MFS_CHECKED, MF_BYCOMMAND,
+    };
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    let checked = |snap: crate::config::config::AppConfig| -> bool {
+        let menu = unsafe { CreatePopupMenu().unwrap() };
+        assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+        let state = unsafe { GetMenuState(menu, ids::ID_TRAY_ENABLE as u32, MF_BYCOMMAND) };
+        let _ = unsafe { DestroyMenu(menu) };
+        state & MFS_CHECKED.0 != 0
+    };
+    let both = |preview_enabled, pin_enabled, toggle_key_target| crate::config::config::AppConfig {
+        preview_mode: PreviewMode::Both,
+        toggle_key_target,
+        preview_enabled,
+        pin_enabled,
+        ..Default::default()
+    };
+
+    assert!(checked(both(true, true, ToggleKeyTarget::Both)));
+    assert!(
+        !checked(both(true, false, ToggleKeyTarget::Both)),
+        "Both is one switch over the pair: either gate off reads as off"
+    );
+    assert!(
+        checked(both(false, true, ToggleKeyTarget::PinOnly)),
+        "a pin-only target checks the pin gate, not the hover gate"
+    );
+    assert!(!checked(both(true, false, ToggleKeyTarget::PinOnly)));
+    assert!(checked(both(true, false, ToggleKeyTarget::HoverOnly)));
+    assert!(!checked(both(false, true, ToggleKeyTarget::HoverOnly)));
+
+    let solo = |preview_mode, preview_enabled, pin_enabled| crate::config::config::AppConfig {
+        preview_mode,
+        preview_enabled,
+        pin_enabled,
+        ..Default::default()
+    };
+    assert!(
+        checked(solo(PreviewMode::PinOnly, false, true)),
+        "solo pin mode checks the gate its key turns"
+    );
+    assert!(!checked(solo(PreviewMode::PinOnly, true, false)));
+    assert!(checked(solo(PreviewMode::HoverOnly, true, false)));
+    assert!(!checked(solo(PreviewMode::HoverPromotion, false, true)));
+}
+
 #[test]
 fn toggle_pdf_full_mode_off_propagates_config_changed_before_close_pdf_pins() {
     use crate::app::seam::{self, PreviewMessage};
