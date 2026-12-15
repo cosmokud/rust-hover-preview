@@ -8,7 +8,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
   - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
   - **Hover Preview + Promotion** — Hovers exactly as in **Hover Preview Only**, but the pin key still promotes one: pressed while a hover preview is alive (settled, or still loading — then the moment it settles) it turns that hover into the pin, custom previews included. Pressed with nothing on screen it pins nothing; there is no cold pin in this mode.
   - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
-  - **Pin Mode Only** — No hover is raised, whatever the hover gate holds; the pin key names the file under the pointer and pins it directly.
+  - **Pin Mode Only** — Hovers are never raised by the pointer, whatever the hover gate holds; the pin key names the file under the pointer and pins it. A press with nothing on screen loads the hover that file would have had behind the pin and promotes it the moment it settles, as in every other mode that takes a cold pin, with the cold road kept only as the fallback for a file no hover settles on.
   - **Trigger Key (Alt)** — The key is named in the item.
     - **Enable Trigger Key** — Whether the key is watched.
     - **Affect Pin Mode** — Off by default, and off at the start.
