@@ -937,7 +937,7 @@ pub fn run_preview_window() {
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
-                        if session.current_show().is_none() {
+                        if session.current_show().is_none() && !a_cold_press_goes_direct() {
                             let at = cursor_screen_point().unwrap_or_default();
                             synthetic_show =
                                 Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
@@ -947,8 +947,11 @@ pub fn run_preview_window() {
                             cold_promote_owed = Some((path, Instant::now(), mode));
                         } else {
                             // A hover is already up but unsettled (its load in hand, its screen
-                            // not settled): the press is answered the way it always was, over
-                            // that hover, rather than by raising a second one for the same file.
+                            // not settled), or no hover may be raised at all — the hover gate
+                            // off in a mode that allows one, the pin gate standing
+                            // (`a_cold_press_goes_direct`): the press is answered the way it
+                            // always was, over the file it named, rather than by raising a
+                            // synthetic hover no run with the gate off would ever settle.
                             if let Some((_, _, full)) =
                                 superseded_repin.filter(|(repin_path, _, _)| repin_path == &path)
                             {
