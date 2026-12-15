@@ -328,6 +328,37 @@ pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
     format!("Toggle Key ({})", pin_key_label(toggle_key))
 }
 
+/// The top-level **Pin Mode** submenu's own label, naming the key that takes a pin up the way
+/// **Toggle Key** and **Enable Preview** name theirs: the alternatives `pin_key` holds, each
+/// named as `pin_key_label` names them, with the keyboard alternatives first and the mouse
+/// buttons after them, so the default `mouse3,space` reads as `Pin Mode (Space, Mouse3)`.
+/// A setting holding no alternative at all names no key, and the row is plain `Pin Mode`
+/// rather than `Pin Mode ()`.
+pub(super) fn pin_mode_menu_label(pin_key: &str) -> String {
+    let mut keyboard: Vec<&str> = Vec::new();
+    let mut mouse: Vec<&str> = Vec::new();
+    for alternative in pin_key.split(',') {
+        let alternative = alternative.trim();
+        if alternative.is_empty() {
+            continue;
+        }
+        // The last key of an alternative is its main key (see `key_binding`), so it is the
+        // one that says whether the alternative is a mouse button or a key: `ctrl+mouse4`
+        // is a mouse alternative and `mouse3+space` a keyboard one.
+        let main = alternative.rsplit('+').next().unwrap_or(alternative).trim();
+        if main.to_ascii_lowercase().starts_with("mouse") {
+            mouse.push(alternative);
+        } else {
+            keyboard.push(alternative);
+        }
+    }
+    let alternatives: Vec<&str> = keyboard.into_iter().chain(mouse).collect();
+    if alternatives.is_empty() {
+        return "Pin Mode".to_string();
+    }
+    format!("Pin Mode ({})", pin_key_label(&alternatives.join(",")))
+}
+
 /// What the two walks a pin's own **Previous** and **Next** take are called:
 /// every file this build can preview, or only the files of the kind of the
 /// pinned one.
