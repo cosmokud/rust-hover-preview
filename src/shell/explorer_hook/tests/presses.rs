@@ -65,6 +65,42 @@ fn a_press_the_pick_road_answers_does_not_put_us_behind() {
     crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
 }
 
+/// **The pin key's own mouse button is the pin key, not a click on the listing.** The press bit
+/// of a mouse button is read only on a pinned tick, so the middle press that took a pin up is
+/// still standing on the first pinned tick after `PIN_UP`; read as a click it sends the pick road
+/// after the very press that raised the pin — the pin is lowered behind the listing, or its
+/// arrival hold is cut to a pick's grace (see `FocusMoveInput.clicked`, `PreviewMessage::PinPress`
+/// and `the_pin_keys_own_mouse_button_is_no_pick_click`).
+///
+/// The left and right buttons stay pick clicks whatever the pin key is, and a middle button is
+/// still a pick click when the pin key is bound to a key rather than to the mouse — the rule is
+/// the bound button's and not one list's.
+#[test]
+fn the_pin_keys_own_mouse_button_is_no_pick_click() {
+    let mouse3 = [VK_MBUTTON.0 as i32];
+
+    assert!(
+        !a_press_is_a_pick_button(VK_MBUTTON, &mouse3),
+        "the middle button the pin key is bound to is the pin key, not a pick"
+    );
+    assert!(
+        a_press_is_a_pick_button(VK_LBUTTON, &mouse3),
+        "the left button still picks with the pin key on the middle one"
+    );
+    assert!(
+        a_press_is_a_pick_button(VK_RBUTTON, &mouse3),
+        "and so does the right button"
+    );
+    assert!(
+        a_press_is_a_pick_button(VK_MBUTTON, &[]),
+        "a middle button no pin key is bound to is a pick click exactly as it always was"
+    );
+    assert!(
+        a_press_is_a_pick_button(VK_MBUTTON, &[0]),
+        "and an unbound slot of the pin's table is no button"
+    );
+}
+
 /// **A press on a window of ours is the pin being used**, not the listing behind it being worked in: the
 /// pin's own chrome, its bubble, its menu, its film's host, its page, its stand-in. Nothing is asked.
 #[test]

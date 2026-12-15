@@ -2622,6 +2622,12 @@ pub(super) unsafe fn take_up_a_cold_pin(
     // itself where an engine's page is the picture, until the page is on the screen. The load's
     // install then swaps the real frame in — the press is answered at once, and at no point is
     // the backdrop standing where the file belongs.
+    //
+    // **The arrival's band is held before the show.** `show_pinned_window` places the window in the
+    // band `band_place` names, and a hold taken only after it would leave the stand-in's first
+    // placement in the ordinary band — under the listing the press was made in — and raise it only
+    // once the show had returned (see `hold_the_band_for_the_arrival` and `note_the_pin_arrived`).
+    hold_the_band_for_the_arrival();
     show_pinned_window(hwnd);
     // A film adopted cold is told whose setting governs its window now, as a hover's is
     // (see `settle_pinned_mpv_ontop`).

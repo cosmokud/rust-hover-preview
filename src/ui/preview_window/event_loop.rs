@@ -3320,13 +3320,15 @@ pub fn run_preview_window() {
                         raise_pinned_preview(pinned_window(), true);
                         // The two clocks the press begins, from the one moment it was read: how long the
                         // pick is answered for, and how long the band it took is held for. Only the first
-                        // is extended, by a file that reaches the window late (see `PinFrontOwed`).
+                        // is extended, by a file that reaches the window late (see `PinFrontOwed`), and a
+                        // pin still arriving keeps the long clock its arrival began (see
+                        // `the_picks_press_debt_at`).
                         let pressed = Instant::now();
-                        pin_front_owed = Some(PinFrontOwed {
-                            until: pressed + PIN_RAISE_GRACE,
-                            band_until: pressed + PIN_RAISE_GRACE,
-                            listing: HWND(window as *mut _),
-                        });
+                        pin_front_owed = Some(the_picks_press_debt_at(
+                            pressed,
+                            HWND(window as *mut _),
+                            pin_front_owed,
+                        ));
                     }
                     PreviewMessage::PinNoPick { window } => {
                         // A press that named no file was a click on the folder tree, the gap
@@ -3338,11 +3340,21 @@ pub fn run_preview_window() {
                         // foreground, which can still be the window they came from (see
                         // `pin_press_was_not_a_pick`).
                         //
+                        // **A pin still arriving is not lowered by it.** The press that raised the
+                        // pin is the press the arrival hold answers for, and a press that names no
+                        // file inside that hold must not end it and put the pin behind the listing
+                        // for the whole of its load (see `a_no_pick_press_gives_the_front_back`).
+                        //
                         // The window lowered is the pin's own, which for a picture is not the handle
                         // this loop holds: a lowering that moved the loop's window moved a window
                         // nobody can see while the pin stayed over the listing (see `pinned_window`).
-                        pin_front_owed = None;
-                        lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        if a_no_pick_press_gives_the_front_back(
+                            pin_front_owed.as_ref(),
+                            Instant::now(),
+                        ) {
+                            pin_front_owed = None;
+                            lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        }
                     }
                     PreviewMessage::OfficeRenderReady {
                         path,
@@ -4433,6 +4445,16 @@ pub fn run_preview_window() {
             match webview_preview::showing_path() {
                 Some(shown) if pinned_path().as_deref() == Some(shown.as_path()) => {
                     if session.note_pin_page_shown(shown) {
+                        // **A page that is the pin's first window is an arrival too.** An engine
+                        // pin waits for its page before any window of its own exists (see
+                        // `show_pinned_window`), so the hold its take-up began is taken again here,
+                        // ahead of the show: the window this reveal makes would otherwise be placed
+                        // in the ordinary band on its first frame. A pin whose window already stands
+                        // is a swap, not an arrival, and its debt is the pick's own (see
+                        // `hold_the_band_for_the_arrival`).
+                        if pin_real_window::real_pin_window().is_none() {
+                            hold_the_band_for_the_arrival();
+                        }
                         show_pinned_window(pinned_window());
                         place_pinned_siblings();
                     }
@@ -5370,6 +5392,13 @@ pub fn run_preview_window() {
                         // is the take-up it was owed for.
                         let came_back = pin_return_owed && bring_a_put_away_pin_back(&path);
                         pin_return_owed = false;
+                        // **An arriving pin's band is held before its window is shown**, whichever
+                        // window that is: the show places it in the band `band_place` names, and a
+                        // hold taken after it would be a first frame in the ordinary band (see
+                        // `hold_the_band_for_the_arrival` and `note_the_pin_arrived`).
+                        if arriving {
+                            hold_the_band_for_the_arrival();
+                        }
                         if !came_back {
                             show_pinned_window(hwnd);
                         }
@@ -6425,8 +6454,51 @@ fn the_arrival_debt_at(pressed: Instant, listing: HWND) -> (Instant, PinFrontOwe
             until: pressed + A_PRESS_BAND_IS_HELD_FOR,
             band_until: pressed + PIN_RAISE_GRACE,
             listing,
+            arriving: true,
         },
     )
+}
+
+/// Whether the debt in hand is the hold an arriving pin began and is still answering for: the
+/// long clock of `A_PRESS_BAND_IS_HELD_FOR` is still running on it (see `PinFrontOwed`).
+fn a_pin_is_still_arriving(owed: Option<&PinFrontOwed>, now: Instant) -> bool {
+    owed.is_some_and(|owed| owed.arriving && now < owed.until)
+}
+
+/// The debt a pick's press leaves: the pick's own grace, except that an arrival hold still
+/// running keeps its long clock (see `a_pin_is_still_arriving`).
+///
+/// **A pick's press does not shorten what a take-up began.** The press that raised the pin and
+/// the pick the pin is following can share the one hand, and the hold is there for the click the
+/// listing's activation ends in — a grace of `PIN_RAISE_GRACE` cut over it would hand the band
+/// back before that click landed (see `PinFrontOwed` and `keep_pin_at_the_front`).
+fn the_picks_press_debt_at(
+    pressed: Instant,
+    listing: HWND,
+    prior: Option<PinFrontOwed>,
+) -> PinFrontOwed {
+    let grace = pressed + PIN_RAISE_GRACE;
+    match prior {
+        Some(owed) if owed.arriving && pressed < owed.until => PinFrontOwed {
+            until: owed.until.max(grace),
+            band_until: grace,
+            listing,
+            arriving: true,
+        },
+        _ => PinFrontOwed {
+            until: grace,
+            band_until: grace,
+            listing,
+            arriving: false,
+        },
+    }
+}
+
+/// Whether a press that names no file gives the front back: it does, unless the pin is still
+/// arriving — the hold a take-up began is not ended by a press inside it (see
+/// `a_pin_is_still_arriving` and `lower_pinned_preview`).
+fn a_no_pick_press_gives_the_front_back(owed: Option<&PinFrontOwed>, now: Instant) -> bool {
+    !a_pin_is_still_arriving(owed, now)
 }
 
 /// **A pin that has just arrived holds the band across the press that made it**, whichever road
@@ -6475,6 +6547,87 @@ mod pin_arrival_tests {
         assert_eq!(owed.until, pressed + A_PRESS_BAND_IS_HELD_FOR);
         assert_eq!(owed.band_until, pressed + PIN_RAISE_GRACE);
         assert!(owed.listing == listing);
+        assert!(
+            owed.arriving,
+            "and the debt is the arrival hold every road reads as one"
+        );
+    }
+
+    /// **A pick's press does not shorten an arrival hold that is still running.** The press that
+    /// raised the pin and the pick it follows can share one hand, and the arrival's long clock is
+    /// what holds the band across the click the listing's activation ends in; a pick's own grace
+    /// over it would hand the band back before that click landed. Once the arrival hold has run out,
+    /// a pick's press is the pick's own grace again.
+    #[test]
+    fn a_picks_press_does_not_shorten_an_arrivals_hold() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let (_, arrival) = the_arrival_debt_at(pressed, listing);
+
+        let picked_inside_the_hold =
+            the_picks_press_debt_at(pressed + PIN_RAISE_GRACE, listing, Some(arrival));
+        assert_eq!(
+            picked_inside_the_hold.until, arrival.until,
+            "the arrival's long clock is not cut down to a pick's grace"
+        );
+        assert!(
+            picked_inside_the_hold.arriving,
+            "and the debt is still the arrival hold"
+        );
+        assert_eq!(
+            picked_inside_the_hold.band_until,
+            pressed + PIN_RAISE_GRACE + PIN_RAISE_GRACE,
+            "while the band keeps the new press's own grace"
+        );
+
+        let after_the_hold = arrival.until + Duration::from_millis(1);
+        let picked_after = the_picks_press_debt_at(after_the_hold, listing, Some(arrival));
+        assert_eq!(
+            picked_after.until,
+            after_the_hold + PIN_RAISE_GRACE,
+            "a pick after the arrival hold has ended starts its own grace"
+        );
+        assert!(
+            !picked_after.arriving,
+            "and it is a pick's debt rather than an arrival's"
+        );
+    }
+
+    /// **A press that names no file does not end a live arrival hold.** A press inside the hold
+    /// must not put the pin behind the listing for the whole of its load; once the hold has run out,
+    /// or for a debt that is a pick's own, the press lowers the pin exactly as before.
+    #[test]
+    fn a_no_pick_press_does_not_end_an_arrivals_hold() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let (_, arrival) = the_arrival_debt_at(pressed, listing);
+
+        assert!(
+            !a_no_pick_press_gives_the_front_back(Some(&arrival), pressed + PIN_RAISE_GRACE),
+            "a press that names no file leaves a live arrival hold standing"
+        );
+        assert!(
+            a_no_pick_press_gives_the_front_back(
+                Some(&arrival),
+                arrival.until + Duration::from_millis(1)
+            ),
+            "and once the arrival hold has run out it gives the front back"
+        );
+
+        let picks = PinFrontOwed {
+            until: pressed + PIN_RAISE_GRACE,
+            band_until: pressed + PIN_RAISE_GRACE,
+            listing,
+            arriving: false,
+        };
+        assert!(
+            a_no_pick_press_gives_the_front_back(Some(&picks), pressed),
+            "a pick's own grace is still ended by a press that names no file"
+        );
+        assert!(
+            a_no_pick_press_gives_the_front_back(None, pressed),
+            "and with no debt at all it always lowers the pin"
+        );
     }
 }
 

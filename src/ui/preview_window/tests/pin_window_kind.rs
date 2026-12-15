@@ -439,3 +439,66 @@ fn a_pin_that_arrives_is_never_asked_for_the_foreground() {
         config.pin_always_on_top = before;
     }
 }
+
+/// **An arriving pin's stand-in is placed in the topmost band on its first show.** The band hold the
+/// arrival takes is armed ahead of the window being shown, so `band_place` answers `HWND_TOPMOST` for
+/// that first placement — and the show keeps the band it was placed in rather than giving it back on
+/// the appearance, which would leave the stand-in's first frame in the ordinary band under the
+/// listing the press was made in (see `hold_the_band_for_the_arrival` and `show_pinned_window`).
+#[test]
+fn an_arrivals_hold_puts_the_first_show_in_the_topmost_band() {
+    use windows::Win32::UI::WindowsAndMessaging::{HWND_NOTOPMOST, HWND_TOPMOST};
+
+    let _room = the_room_to_itself();
+
+    let film = super::pin_film_host_window::StandingFilm::new();
+    let always_on_top = pin_always_on_top();
+    let move_to_top = CONFIG
+        .lock()
+        .map(|config| config.pin_update_move_to_top)
+        .unwrap_or(true);
+    let band_before = PIN_BAND_HELD.load(Ordering::SeqCst);
+    let following_before = PIN_FOLLOWING_BAND.swap(false, Ordering::SeqCst);
+
+    stand_pin(None);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = false;
+        config.pin_update_move_to_top = true;
+    }
+    install(take_up_pinned_window(
+        Path::new("a-cold-pins-arrival.mkv"),
+        film.box_,
+    ));
+    PIN_BAND_HELD.store(false, Ordering::SeqCst);
+    assert_eq!(
+        band_place(),
+        HWND_NOTOPMOST,
+        "with no hold taken the pin's placement is the ordinary band"
+    );
+
+    // The hold the arrival takes before its window is shown.
+    hold_the_band_for_the_arrival();
+    assert_eq!(
+        band_place(),
+        HWND_TOPMOST,
+        "the arrival's hold is what the first placement is asked of"
+    );
+
+    // Safety: the window is the stand's own, and every global written here is put back below.
+    unsafe { show_pinned_window(film.pin_hwnd) };
+    assert!(
+        unsafe { window_holds_the_topmost_band(film.pin_hwnd) },
+        "the stand-in's first frame is in the topmost band, over the listing the press was made in"
+    );
+    assert!(
+        PIN_BAND_HELD.load(Ordering::SeqCst),
+        "and the show keeps the band it was placed in rather than giving it back on the appearance"
+    );
+
+    PIN_BAND_HELD.store(band_before, Ordering::SeqCst);
+    PIN_FOLLOWING_BAND.store(following_before, Ordering::SeqCst);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = always_on_top;
+        config.pin_update_move_to_top = move_to_top;
+    }
+}

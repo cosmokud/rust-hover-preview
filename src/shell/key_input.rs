@@ -716,6 +716,24 @@ fn main_slots_of(chords: &[AtomicU64], vk: i32) -> u32 {
     })
 }
 
+/// Whether `vk` is the main key of any bound chord in `chords`.
+fn chords_bind_main(chords: &[AtomicU64], vk: i32) -> bool {
+    chords.iter().any(|slot| {
+        let packed = slot.load(Ordering::Acquire);
+        packed != 0 && crate::shell::key_binding::packed_main(packed) == vk
+    })
+}
+
+/// Whether a mouse button is the main key of a pin chord bound right now.
+///
+/// **The mouse half of the pin key is read off the very table that counts it.** The explorer
+/// hook's pick road asks this rather than the configuration, which a hook callback may not lock:
+/// the middle press that takes a pin up is the pin key and not a click in the listing under it
+/// (see `explorer_hook::input::a_press_is_a_pick_button`).
+pub(crate) fn a_mouse_button_is_the_pin_key(vk: i32) -> bool {
+    chords_bind_main(&PIN_CHORDS, vk)
+}
+
 /// Pure check of whether any latched trigger slot also has all companion modifiers held.
 fn latch_holds_a_trigger_chord_with(
     chords: &[AtomicU64],
@@ -1241,6 +1259,42 @@ mod tests {
             pin_main_down_bits_to_resync(0, &table, Some(A_LATCH_RESYNCS_AFTER_MS), |_| false),
             0,
             "a bit that is not latched has nothing to resync"
+        );
+    }
+
+    /// **The mouse half of the pin key is read off the pin chords.** The explorer hook's pick
+    /// road asks which press buttons are the pin key rather than reading the configuration, and
+    /// a hook callback may not lock: `a_press_is_a_pick_button` is handed the bound buttons, and
+    /// the one that took the pin up is not a click in the listing under it.
+    #[test]
+    fn a_mouse_pin_key_is_read_off_the_pin_chords() {
+        let binding =
+            crate::shell::key_binding::parse_binding("mouse3,space").expect("the built-in pin key");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        let table: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
+            std::array::from_fn(|index| AtomicU64::new(packed[index]));
+
+        assert!(
+            chords_bind_main(&table, 0x04),
+            "mouse3 is the main key of its own chord"
+        );
+        assert!(
+            !chords_bind_main(&table, 0x01) && !chords_bind_main(&table, 0x02),
+            "the left and right buttons are no pin key"
+        );
+        assert!(
+            !chords_bind_main(&table, 0x05),
+            "a button nothing binds is no pin key"
+        );
+
+        let keyboard_only =
+            crate::shell::key_binding::parse_binding("space").expect("a keyboard-only pin key");
+        let packed = crate::shell::key_binding::packed_binding(&keyboard_only);
+        let table: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
+            std::array::from_fn(|index| AtomicU64::new(packed[index]));
+        assert!(
+            !chords_bind_main(&table, 0x04),
+            "a press button nothing binds is no mouse pin key"
         );
     }
 

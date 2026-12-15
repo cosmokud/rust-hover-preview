@@ -1669,6 +1669,7 @@ fn a_pin_raised_for_a_pick_answers_for_the_front_while_the_grace_lasts() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: in_front,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), pin_hwnd) };
     assert!(
@@ -1730,6 +1731,7 @@ fn a_pin_raised_for_a_pick_answers_for_the_front_while_the_grace_lasts() {
         until: Instant::now(),
         band_until: Instant::now(),
         listing: in_front,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), in_front) };
     assert!(owed.is_none(), "a grace that has run out is dropped");
@@ -1837,6 +1839,7 @@ fn a_pick_chases_the_listing_when_the_activation_lands_after_its_raise() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pinned_window(), &mut owed, Instant::now(), listing) };
     unsafe { settle_z_order() };
@@ -1951,6 +1954,7 @@ fn a_pick_holds_the_pin_over_the_listing_until_the_click_activates_it() {
         until: pressed + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     unsafe {
         keep_pin_at_the_front(
@@ -2071,6 +2075,7 @@ fn a_band_held_for_a_pick_goes_back_behind_the_window_the_user_moved_to() {
         until: Instant::now(),
         band_until: Instant::now(),
         listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };
@@ -2301,6 +2306,7 @@ fn a_pick_whose_band_the_desktop_did_not_give_is_still_owed_the_front() {
         until: pressed + PIN_RAISE_GRACE + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     arm_pin_to_the_front();
     PIN_BAND_HELD.store(true, Ordering::SeqCst);
@@ -2402,6 +2408,7 @@ fn a_band_held_for_a_pick_is_given_back_on_the_presss_own_clock() {
         until: pressed + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     extend_pin_front_owed(&mut owed);
     let owed = owed.expect("a pick's grace is still owed for the file on its way");
@@ -2533,6 +2540,7 @@ fn a_pick_answers_only_the_listing_its_click_was_made_in() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: picked_in,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };
@@ -2622,6 +2630,7 @@ fn a_pick_whose_listing_is_gone_answers_for_nothing() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: closed_listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };

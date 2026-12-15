@@ -596,6 +596,26 @@ pub(crate) fn pin_holds_the_front() -> bool {
     pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND.load(Ordering::SeqCst))
 }
 
+/// Take the topmost band for a pin that is arriving, before the window showing it is put up.
+///
+/// **An arriving pin's first show places its window in the band `band_place` names.** A hold taken
+/// after that show is a first frame placed in the ordinary band — the cold pin's stand-in appears
+/// under the listing the press was made in and is raised only once the show has returned — so the
+/// hold is taken here, ahead of the show, and `show_pinned_window` keeps the band it holds rather
+/// than giving it back on the appearance (see `note_the_pin_arrived`, `PIN_BAND_HELD` and
+/// `keep_pin_at_the_front`).
+///
+/// The hold is the same one a pick's press takes, and the same debt gives it back: nothing is held
+/// for a pin that is `Always On Top`, collapsed, or whose `Move To Top` row is off, which is the
+/// gate `raise_pinned_preview` itself asks.
+pub(super) fn hold_the_band_for_the_arrival() {
+    if !pinned() || pin_always_on_top() || pin_is_collapsed() || !pin_update_move_to_top() {
+        return;
+    }
+
+    PIN_BAND_HELD.store(true, Ordering::SeqCst);
+}
+
 /// Whether the pin is following the listing it was picked in: `Pin Mode → Update Preview` on, its
 /// `Move To Top` row on, and a pin that is up rather than collapsed into its bubble (see
 /// `pin_update_enabled` and `pin_update_move_to_top`).
@@ -2491,7 +2511,11 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         // **A pin that follows its listing keeps the band it holds** rather than the flip below: the
         // band is the only order the listing's activation and its own popups cannot be put over, and
         // the placements above have already put the pair in it (see `pin_holds_the_band_to_follow`).
-        if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) {
+        // **And a band held for a press keeps it too**, whether the press is a pick's or the one an
+        // arriving pin is still answering for: the placement above already put the window in the
+        // topmost band, and giving it back here would be the first frame in the ordinary band (see
+        // `PIN_BAND_HELD` and `hold_the_band_for_the_arrival`).
+        if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) || PIN_BAND_HELD.load(Ordering::SeqCst) {
             note_pin_trace!("show: the pin keeps the band it holds over the listing");
         } else if showing_takes_the_band_to_appear(on_the_screen)
             || (on_the_screen && pin_is_its_own_window() && the_front_is_the_pin_or_a_listing)
@@ -3251,6 +3275,13 @@ pub(super) struct PinFrontOwed {
     /// kept stepping (see `keep_pin_at_the_front` and `give_the_band_back`).
     pub(super) band_until: Instant,
     pub(super) listing: HWND,
+    /// Whether this debt is the hold an arriving pin begins — the long clock of
+    /// `A_PRESS_BAND_IS_HELD_FOR` — rather than a pick's own grace (see `the_arrival_debt_at`).
+    ///
+    /// A pick's press and a press that names no file never shorten or end the arrival hold
+    /// while it runs: the press that raised the pin is the same hand the hold answers for
+    /// (see `the_picks_press_debt_at` and `a_no_pick_press_gives_the_front_back`).
+    pub(super) arriving: bool,
 }
 
 /// Ask the grace a pick began to last another `PIN_RAISE_GRACE` from now, where the file it was
@@ -3268,7 +3299,10 @@ pub(super) struct PinFrontOwed {
 /// through (see `PinFrontOwed`).
 pub(super) fn extend_pin_front_owed(owed: &mut Option<PinFrontOwed>) {
     if let Some(owed) = owed.as_mut() {
-        owed.until = Instant::now() + PIN_RAISE_GRACE;
+        // **A clock is only ever moved on.** An arrival's `until` is the long hold of
+        // `A_PRESS_BAND_IS_HELD_FOR`, and a file that lands while it runs must not cut it down to a
+        // pick's grace: the click the hold answers for can still be on its way (see `PinFrontOwed`).
+        owed.until = owed.until.max(Instant::now() + PIN_RAISE_GRACE);
     }
 }
 
@@ -3318,6 +3352,7 @@ pub(super) unsafe fn keep_pin_at_the_front(
         until,
         band_until,
         listing,
+        ..
     }) = *owed
     else {
         return;
