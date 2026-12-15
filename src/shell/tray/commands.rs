@@ -51,7 +51,6 @@ pub(super) use setters::{
 };
 pub(crate) use toggles::toggle_by_the_toggle_key;
 pub(crate) use toggles::toggle_pin_always_on_top;
-pub(crate) use toggles::toggle_preview_enabled;
 pub(super) use toggles::{
     toggle_browse_dialog_preview, toggle_check_for_updates, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_metadata, toggle_normalize_video_volume,

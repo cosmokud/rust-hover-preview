@@ -218,6 +218,8 @@ use super::pointer::{AvoidRegion, ScreenRegion};
 use super::preview_scale::{animated_scale_for, fit_reduced, HoverScales};
 use super::video_probe::cached_video_geometry;
 use crate::app::engine_processes;
+#[cfg(test)]
+use crate::config::config::AppConfig;
 use crate::config::config::{
     build_launch_args_with, custom_preset_for, CustomCaptureTechnique, CustomChildDepth,
     CustomChildScope, CustomPathMethod, CustomPictureWindow, CustomPlacement, CustomPreset,
@@ -1528,20 +1530,13 @@ fn maybe_trace_300ms_no_match(
 /// It answers whether a custom preview is what this hover is: `false` means no preset claims the
 /// file and the caller goes on to lay out and load it the way it always would.
 pub(super) fn show(path: &Path, at: Where) -> bool {
-    let Some(preset) = preset_for(path) else {
+    let Some((preset, exe)) = the_preset_that_draws(path) else {
         // A file no preset claims is not this road's, and one a preset no longer claims — a
-        // preset deleted while its preview was up — takes the preview down with it.
+        // preset deleted while its preview was up, or a program that is no longer installed —
+        // takes the preview down with it and leaves the hover to whatever else this app draws.
         if is_showing() {
             hide();
         }
-        return false;
-    };
-
-    let Some(exe) = preset.exe_path().and_then(resolved) else {
-        cp_trace!("show: exe_missing path={}", path_basename(path));
-        // A preset whose program is not there is one no preview can be made of, and the hover is
-        // left to whatever else this app would have done with the file.
-        hide();
         return false;
     };
 
@@ -2240,10 +2235,7 @@ where
 }
 
 pub(super) fn open_fully(path: &Path) -> bool {
-    let Some(preset) = preset_for(path) else {
-        return false;
-    };
-    let Some(exe) = preset.exe_path().map(str::to_string) else {
+    let Some((preset, exe)) = the_preset_that_draws(path) else {
         return false;
     };
 
@@ -2506,12 +2498,48 @@ fn hide_the_host() {
     }
 }
 
-/// The preset that claims `path`, read from the running configuration.
-fn preset_for(path: &Path) -> Option<CustomPreset> {
-    CONFIG
+/// Whether a custom preset claims `path` and can draw it: a cold press of such a file is
+/// answered by the cold road's `open_fully` rather than by a synthetic hover the preset's
+/// program claims before the hover can settle. A preset whose program does not resolve on this
+/// machine claims nothing here, matching `show`: the press takes the built-in hover road and the
+/// file falls back to the built-in preview in every mode.
+pub(super) fn a_preset_claims(path: &Path) -> bool {
+    the_preset_that_draws(path).is_some()
+}
+
+/// The preset that claims `path` and the full path of the program that draws it: the one question
+/// `show`, `open_fully` and `a_preset_claims` all ask, so a preset whose program is missing falls
+/// back to the built-in preview on every road rather than claiming a file it cannot draw.
+fn the_preset_that_draws(path: &Path) -> Option<(CustomPreset, String)> {
+    // Snapshot the claiming preset under the configuration lock and resolve its program after
+    // releasing it: the program lookup reads the filesystem and walks `PATH`, which is no work
+    // to hold the configuration's lock for.
+    let preset = CONFIG
         .lock()
         .ok()
-        .and_then(|config| custom_preset_for(&config, path).cloned())
+        .and_then(|config| custom_preset_for(&config, path).cloned())?;
+    let named_a_program = preset.exe_path().is_some();
+    let drawn = crate::formats::routing::resolve_a_custom_presets_program(preset, resolved);
+    if drawn.is_none() && named_a_program {
+        cp_trace!("preset: exe_missing path={}", path_basename(path));
+    }
+    drawn
+}
+
+/// The preset that claims `path` in `config`, with its program resolved through `resolve`.
+#[cfg(test)]
+fn the_preset_that_draws_with(
+    config: &AppConfig,
+    path: &Path,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Option<(CustomPreset, String)> {
+    let named_a_program =
+        custom_preset_for(config, path).is_some_and(|preset| preset.exe_path().is_some());
+    let drawn = crate::formats::routing::custom_preset_that_draws(path, config, resolve);
+    if drawn.is_none() && named_a_program {
+        cp_trace!("preset: exe_missing path={}", path_basename(path));
+    }
+    drawn
 }
 
 /// Whether the tray's `Placement → Position` follows the pointer rather than choosing the
@@ -10159,6 +10187,40 @@ mod tests {
             cursor,
             avoid: None,
         }
+    }
+
+    /// **A preset claims a file only when its program resolves on this machine.** The hover
+    /// (`show`) and the cold press routing (`a_preset_claims`) ask the one `the_preset_that_draws`
+    /// predicate, so a preset whose exe is missing falls back to the built-in preview on both
+    /// rather than claiming the file and opening nothing.
+    #[test]
+    fn a_preset_claims_only_when_its_program_resolves() {
+        let mut preset = CustomPreset::named("Art");
+        preset.exe = "art-viewer.exe".into();
+        preset.set_extensions_text("psd");
+        let config = AppConfig {
+            custom_presets: vec![preset],
+            custom_preview_enabled: true,
+            ..AppConfig::default()
+        };
+        let path = Path::new("listing/art.psd");
+
+        let drawn = the_preset_that_draws_with(&config, path, |exe| Some(exe.to_string()));
+        assert!(
+            drawn.is_some(),
+            "a preset whose program resolves claims the file"
+        );
+        assert!(
+            the_preset_that_draws_with(&config, path, |_| None).is_none(),
+            "a preset whose program does not resolve claims nothing, matching show"
+        );
+        assert!(
+            the_preset_that_draws_with(&config, Path::new("listing/art.txt"), |exe| Some(
+                exe.to_string()
+            ))
+            .is_none(),
+            "and an extension no preset names is not claimed even with the program present"
+        );
     }
 
     #[test]

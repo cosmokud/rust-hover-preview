@@ -26,8 +26,11 @@ pub(super) struct MouseButtons {
     /// the settle a press ends are both read of.
     pub(super) active: bool,
     /// Whether any of them was pressed since the previous pass: the transition, which is
-    /// what a click is known by and what a folder change is told apart from a held key by.
+    /// what a folder change is told apart from a held key by.
     pub(super) pressed: bool,
+    /// Whether a press button that picks in a listing — not one the pin key is bound to — was
+    /// pressed since the previous pass (see `a_press_is_a_pick_button`).
+    pub(super) picked: bool,
     /// Whether the left button is down on its own.
     left_down: bool,
     /// Whether the left button was pressed since the previous pass on its own.
@@ -46,6 +49,18 @@ static LEFT_BUTTON: AtomicU8 = AtomicU8::new(NOT_READ);
 /// with it and why that order is part of this function's contract.
 pub(super) fn mouse_buttons() -> MouseButtons {
     let mut state = MouseButtons::default();
+    // **The pin key's own mouse button is the pin key and not a pick click.** The press bit of
+    // a mouse button is read only on a pinned tick, so the middle press that took a pin up is
+    // still standing on the first pinned tick — and read as a click it would send the pick/no-pick
+    // road after the very press that raised the pin (see `a_press_is_a_pick_button`).
+    let pin_mouse_buttons = mouse_press_buttons().map(|key| {
+        let vk = key.0 as i32;
+        if crate::shell::key_input::a_mouse_button_is_the_pin_key(vk) {
+            vk
+        } else {
+            0
+        }
+    });
 
     for (index, &key) in mouse_press_buttons().iter().enumerate() {
         let raw = unsafe { GetAsyncKeyState(key.0 as i32) as u16 };
@@ -56,6 +71,9 @@ pub(super) fn mouse_buttons() -> MouseButtons {
         }
         if pressed {
             state.pressed = true;
+            if a_press_is_a_pick_button(key, &pin_mouse_buttons) {
+                state.picked = true;
+            }
         }
         if index == 0 {
             let down = is_key_down_state(raw);
@@ -301,6 +319,28 @@ pub(super) fn mouse_press_buttons() -> [windows::Win32::UI::Input::KeyboardAndMo
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
 }
 
+/// Whether a press of `vk` is a press that picks in a listing: one of the press buttons, and
+/// never a mouse button the pin key is bound to.
+///
+/// **The pin key's own mouse button is the key, not a click on the listing.** The hook reads the
+/// button press bits only on a pinned tick, so the middle press that took a pin up is still
+/// standing on the first pinned tick after `PIN_UP` — and read as a click it sends the pick/no-pick
+/// road after the very press that raised the pin: the pin is lowered behind the listing, or the
+/// arrival hold's long clock is cut to a pick's grace (see `FocusMoveInput.clicked`,
+/// `PreviewMessage::PinPress` and `PreviewMessage::PinNoPick`).
+///
+/// `pin_mouse_buttons` is the press buttons the pin key is bound to right now, as virtual keys
+/// with zero for a button nothing binds (see `mouse_buttons` and
+/// `key_input::a_mouse_button_is_the_pin_key`). An empty list leaves every press button a pick
+/// button, exactly as before.
+pub(super) fn a_press_is_a_pick_button(
+    vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
+    pin_mouse_buttons: &[i32],
+) -> bool {
+    (vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_MBUTTON)
+        && !pin_mouse_buttons.contains(&(vk.0 as i32))
+}
+
 /// Which of the two things that move the focus did so on one tick, as the rule that tells a pin's
 /// keyboard pick from a listing that changed under it reads them (see `focus_move_input` and
 /// `PinUpdateWatch::focus_moved_by_key`).
@@ -324,7 +364,8 @@ pub(super) struct FocusMoveInput {
     /// Something that moves the focus without a key having walked it did so.
     pub(super) moved_otherwise: bool,
     /// The pointer acted on the view, which is a click. It is read here because the press bit a
-    /// click is known by can only be read once a tick.
+    /// click is known by can only be read once a tick. A mouse button the pin key is bound to is
+    /// not a click here (see `a_press_is_a_pick_button`).
     pub(super) clicked: bool,
 }
 
@@ -364,6 +405,6 @@ pub(super) fn focus_move_input() -> FocusMoveInput {
             || is_key_down(VK_MENU_CODE)
             || is_key_down(VK_LWIN_CODE)
             || is_key_down(VK_RWIN_CODE),
-        clicked: mouse.pressed,
+        clicked: mouse.picked,
     }
 }

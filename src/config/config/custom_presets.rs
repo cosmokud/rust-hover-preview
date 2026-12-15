@@ -2043,7 +2043,7 @@ mod tests {
     fn master_toggle_off_bypasses_all_presets_and_routing() {
         let preset = CustomPreset {
             name: "Viewer".into(),
-            exe: "viewer.exe".into(),
+            exe: "cmd.exe".into(),
             extensions: vec!["png".into()],
             ..CustomPreset::default()
         };

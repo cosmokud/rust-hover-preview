@@ -84,10 +84,11 @@ pub struct AppConfig {
     /// DEFAULT_UPDATE_CHECK_HOURS.
     pub update_check_hours: u64,
     pub hover_delay_ms: u64,
-    /// The hover half of the toggle key's gate: the switch the toggle key flips (per
-    /// `toggle_key_target`) and the tray's **Enable Preview** row writes. It stands *after* the
-    /// mode: a hover is raised only where `preview_mode` allows one and this is on (see
-    /// `hover_gate_allows`).
+    /// The hover half of the toggle key's gate: the switch the toggle key flips when its
+    /// `toggle_key_target` names the hover gate (or under a hover solo mode) and the one the
+    /// tray's **Enable Preview** row turns where that is the switch in force (see
+    /// `toggle_key_switch_is_on`). It stands *after* the mode: a hover is raised only where
+    /// `preview_mode` allows one and this is on (see `hover_gate_allows`).
     pub preview_enabled: bool,
     /// What this run shows at all, before either gate under it is asked — both hovers and pins,
     /// hovers with promotion-only pins, only hovers, or only pins (see `PreviewMode`).
@@ -1128,6 +1129,50 @@ impl AppConfig {
     /// a pin there is only ever a hover that was already alive.
     pub fn cold_pin_gate_allows(&self) -> bool {
         self.preview_mode.allows_cold_pin() && self.pin_enabled
+    }
+
+    /// What the toggle key turns on and off under the mode: the target as written in `Both`, and
+    /// the one gate a solo mode stands under — the hover gate in `HoverOnly` and
+    /// `HoverPromotion`, the pin gate in `PinOnly` (see `toggle_by_the_toggle_key`).
+    pub fn toggle_key_target_in_effect(&self) -> ToggleKeyTarget {
+        match self.preview_mode {
+            PreviewMode::Both => self.toggle_key_target,
+            PreviewMode::HoverOnly | PreviewMode::HoverPromotion => ToggleKeyTarget::HoverOnly,
+            PreviewMode::PinOnly => ToggleKeyTarget::PinOnly,
+        }
+    }
+
+    /// Whether the switch the toggle key throws is on right now: what the tray's **Enable Preview**
+    /// row checks, so the row and the key are one switch in every mode and target. `Both` is one
+    /// switch over the pair — on only while both gates are on. `toggle_by_the_toggle_key` throws
+    /// this same switch (`!this`) and writes its value to the gate(s) the target names, so the
+    /// checkmark and the action share this one rule.
+    pub fn toggle_key_switch_is_on(&self) -> bool {
+        match self.toggle_key_target_in_effect() {
+            ToggleKeyTarget::Both => self.preview_enabled && self.pin_enabled,
+            ToggleKeyTarget::HoverOnly => self.preview_enabled,
+            ToggleKeyTarget::PinOnly => self.pin_enabled,
+        }
+    }
+
+    /// Whether the pin gate is stranded: `Both` with the hover-only target leaves the pin gate
+    /// off with no tray row of its own and no press of the toggle key that turns it, so no pin
+    /// can ever be taken up until the mode or the target is chosen again.
+    pub fn pin_gate_is_stranded(&self) -> bool {
+        self.preview_mode == PreviewMode::Both
+            && self.toggle_key_target == ToggleKeyTarget::HoverOnly
+            && !self.pin_enabled
+    }
+
+    /// Put a stranded pin gate back on, leaving the hover gate and the target as they stand:
+    /// true where the gate was restored.
+    pub fn repair_stranded_pin_gate(&mut self) -> bool {
+        if self.pin_gate_is_stranded() {
+            self.pin_enabled = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// This configuration with every extension list at what this build ships it with.

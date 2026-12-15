@@ -1174,6 +1174,36 @@ fn a_route_says_what_the_four_questions_it_is_made_of_say() {
     }
 }
 
+/// **A custom preset claims a file only when its program resolves on this machine.**
+/// `is_custom_preview` asks the same resolved-program rule `show` and the cold press roads do,
+/// so a preset whose `.exe` is missing does not claim a file it cannot draw.
+#[test]
+fn a_custom_preset_with_an_unresolved_exe_is_not_a_custom_preview() {
+    let mut missing = crate::config::config::CustomPreset::named("MissingExe");
+    missing.exe = "a program that is not installed.exe".into();
+    missing.set_extensions_text("png");
+    let path = Path::new("sample.png");
+    let config = AppConfig {
+        custom_presets: vec![missing],
+        custom_preview_enabled: true,
+        ..AppConfig::default()
+    };
+
+    assert!(custom_preset_for(path, &config).is_some());
+    assert!(
+        !is_custom_preview(path, &config),
+        "a preset whose program does not resolve claims nothing"
+    );
+    assert!(
+        custom_preset_that_draws(path, &config, |_| None).is_none(),
+        "and the shared resolved-program rule refuses it too"
+    );
+    assert!(
+        custom_preset_that_draws(path, &config, |exe| Some(exe.to_string())).is_some(),
+        "while the same preset claims the file once its program resolves"
+    );
+}
+
 #[test]
 fn extensionless_files_route_to_text_when_enabled() {
     let mut config = AppConfig::default();

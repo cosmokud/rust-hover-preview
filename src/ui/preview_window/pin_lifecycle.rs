@@ -508,6 +508,13 @@ pub(crate) enum PinCommand {
 // state, beside the window they are about (see `pin_window::ask_pin` and
 // `pin_window::take_pin_commands`).
 
+/// The answer the pin's gates give when another thread's panic left the configuration lock
+/// poisoned: they stay open rather than silently disarming, and every gate wrapper asks through
+/// this one helper so no road reads a different policy from another.
+fn a_pin_gate_answers_true(read: impl FnOnce(&AppConfig) -> bool) -> bool {
+    CONFIG.lock().map(|config| read(&config)).unwrap_or(true)
+}
+
 /// Whether the pin key is watched, as the configuration has it.
 ///
 /// This is the machinery's answer — the persisted pin gate on its own — and the roads that keep
@@ -516,10 +523,7 @@ pub(crate) enum PinCommand {
 /// this gate together. The distinction is the whole of the solo modes: their machinery is the
 /// both-modes machinery, only the raising of anything is refused.
 pub fn pin_enabled() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.pin_enabled)
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.pin_enabled)
 }
 
 /// Whether the pin key may raise a pin: the mode allows one and the pin gate is on.
@@ -528,10 +532,7 @@ pub fn pin_enabled() -> bool {
 /// the gate having closed — never by the machinery that serves a pin or a hover already up
 /// (see `pin_enabled`).
 pub(super) fn pin_invocation_allowed() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.pin_gate_allows())
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.pin_gate_allows())
 }
 
 /// Whether the pin key may raise a pin with nothing on screen to promote it from: the cold
@@ -542,10 +543,7 @@ pub(super) fn pin_invocation_allowed() -> bool {
 /// on screen pins nothing. Every other mode that watches the pin key at all allows the cold
 /// road as it always did.
 pub(super) fn cold_pin_invocation_allowed() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.cold_pin_gate_allows())
-        .unwrap_or(true)
+    a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
 }
 
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.
@@ -583,6 +581,44 @@ pub(super) fn pin_ctrl_right_click_menu() -> bool {
 /// time (see `put_pin_at_the_front`).
 pub(crate) fn pin_holds_the_front() -> bool {
     pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND.load(Ordering::SeqCst))
+}
+
+/// Whether a pin that is up may hold the front: a pin that is up and not collapsed, whose
+/// `Always On Top` and `Move To Top` rows do not already answer for its band. One gate for the
+/// arrival's band hold and the front a take-up, a pick and a restore owe (see
+/// `hold_the_band_for_the_arrival` and `arm_pin_to_the_front`).
+pub(super) fn a_pin_may_hold_the_front(
+    pinned: bool,
+    always_on_top: bool,
+    collapsed: bool,
+    move_to_top: bool,
+) -> bool {
+    pinned && !always_on_top && !collapsed && move_to_top
+}
+
+/// Take the topmost band for a pin that is arriving, before the window showing it is put up.
+///
+/// **An arriving pin's first show places its window in the band `band_place` names.** A hold taken
+/// after that show is a first frame placed in the ordinary band — the cold pin's stand-in appears
+/// under the listing the press was made in and is raised only once the show has returned — so the
+/// hold is taken here, ahead of the show, and `show_pinned_window` keeps the band it holds rather
+/// than giving it back on the appearance (see `note_the_pin_arrived`, `PIN_BAND_HELD` and
+/// `keep_pin_at_the_front`).
+///
+/// The hold is the same one a pick's press takes, and the same debt gives it back: nothing is held
+/// for a pin that is `Always On Top`, collapsed, or whose `Move To Top` row is off, which is the
+/// gate `a_pin_may_hold_the_front` asks here and in `arm_pin_to_the_front`.
+pub(super) fn hold_the_band_for_the_arrival() {
+    if !a_pin_may_hold_the_front(
+        pinned(),
+        pin_always_on_top(),
+        pin_is_collapsed(),
+        pin_update_move_to_top(),
+    ) {
+        return;
+    }
+
+    PIN_BAND_HELD.store(true, Ordering::SeqCst);
 }
 
 /// Whether the pin is following the listing it was picked in: `Pin Mode → Update Preview` on, its
@@ -1228,7 +1264,12 @@ pub(super) unsafe fn settle_the_step_band_hold() {
 /// itself what restores it, which is the same row's other answer (see
 /// `bring_a_put_away_pin_back`).
 pub(super) fn arm_pin_to_the_front() {
-    if !pinned() || pin_always_on_top() || !pin_update_move_to_top() || pin_is_collapsed() {
+    if !a_pin_may_hold_the_front(
+        pinned(),
+        pin_always_on_top(),
+        pin_is_collapsed(),
+        pin_update_move_to_top(),
+    ) {
         return;
     }
 
@@ -2480,7 +2521,11 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         // **A pin that follows its listing keeps the band it holds** rather than the flip below: the
         // band is the only order the listing's activation and its own popups cannot be put over, and
         // the placements above have already put the pair in it (see `pin_holds_the_band_to_follow`).
-        if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) {
+        // **And a band held for a press keeps it too**, whether the press is a pick's or the one an
+        // arriving pin is still answering for: the placement above already put the window in the
+        // topmost band, and giving it back here would be the first frame in the ordinary band (see
+        // `PIN_BAND_HELD` and `hold_the_band_for_the_arrival`).
+        if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) || PIN_BAND_HELD.load(Ordering::SeqCst) {
             note_pin_trace!("show: the pin keeps the band it holds over the listing");
         } else if showing_takes_the_band_to_appear(on_the_screen)
             || (on_the_screen && pin_is_its_own_window() && the_front_is_the_pin_or_a_listing)
@@ -3240,6 +3285,13 @@ pub(super) struct PinFrontOwed {
     /// kept stepping (see `keep_pin_at_the_front` and `give_the_band_back`).
     pub(super) band_until: Instant,
     pub(super) listing: HWND,
+    /// Whether this debt is the hold an arriving pin begins — the long clock of
+    /// `A_PRESS_BAND_IS_HELD_FOR` — rather than a pick's own grace (see `the_arrival_debt_at`).
+    ///
+    /// A pick's press and a press that names no file never shorten or end the arrival hold
+    /// while it runs: the press that raised the pin is the same hand the hold answers for
+    /// (see `the_picks_press_debt_at` and `a_no_pick_press_gives_the_front_back`).
+    pub(super) arriving: bool,
 }
 
 /// Ask the grace a pick began to last another `PIN_RAISE_GRACE` from now, where the file it was
@@ -3257,7 +3309,10 @@ pub(super) struct PinFrontOwed {
 /// through (see `PinFrontOwed`).
 pub(super) fn extend_pin_front_owed(owed: &mut Option<PinFrontOwed>) {
     if let Some(owed) = owed.as_mut() {
-        owed.until = Instant::now() + PIN_RAISE_GRACE;
+        // **A clock is only ever moved on.** An arrival's `until` is the long hold of
+        // `A_PRESS_BAND_IS_HELD_FOR`, and a file that lands while it runs must not cut it down to a
+        // pick's grace: the click the hold answers for can still be on its way (see `PinFrontOwed`).
+        owed.until = owed.until.max(Instant::now() + PIN_RAISE_GRACE);
     }
 }
 
@@ -3307,6 +3362,7 @@ pub(super) unsafe fn keep_pin_at_the_front(
         until,
         band_until,
         listing,
+        ..
     }) = *owed
     else {
         return;

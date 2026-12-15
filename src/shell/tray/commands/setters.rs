@@ -882,11 +882,18 @@ pub(in super::super) fn set_preview_mode(mode: PreviewMode) {
 
 /// What the toggle key turns on and off under the mode: both gates, the hover gate, or the pin
 /// gate. Written only; the key reads it the next time it is pressed, and nothing is rebuilt by
-/// the change itself.
+/// the change itself — except a pin gate left off under `Both` when the hover-only target is
+/// chosen: that gate is not the target's to turn and has no tray row of its own, so leaving it
+/// off would read as pin mode being broken with nothing to show it. Choosing the hover-only
+/// target restores it, and the pin key is rebound for it.
 pub(in super::super) fn set_toggle_key_target(target: ToggleKeyTarget) {
-    commit_config(|config| {
+    let pin_gate_restored = commit_config(|config| {
         config.toggle_key_target = target;
+        config.repair_stranded_pin_gate()
     });
+    if pin_gate_restored {
+        crate::shell::key_input::refresh();
+    }
 }
 
 pub(in super::super) fn set_video_volume(index: u16) {

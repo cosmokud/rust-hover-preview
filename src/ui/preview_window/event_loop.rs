@@ -258,11 +258,6 @@ pub fn run_preview_window() {
         // listing is activated then — over the pin (see `PIN_RAISE_GRACE`, `PinFrontOwed` and
         // `keep_pin_at_the_front`).
         let mut pin_front_owed: Option<PinFrontOwed> = None;
-        // How long the band a pin's take-up holds may stay held while the press that made it is still
-        // down: the click that took the pin up is Explorer's, and its activation lands when Explorer
-        // dispatches it rather than when this loop reads the press (see
-        // `A_PRESS_BAND_IS_HELD_FOR`).
-        let mut pin_press_band_until: Option<Instant> = None;
         // The file picked in Explorer while the pin is a bubble: held rather than shown, because a
         // pin that is a bubble has no window to show anything in, and what the user is doing
         // behind it is walking through files. The key is what brings the window back up on it
@@ -273,7 +268,7 @@ pub fn run_preview_window() {
         // in the tick's input pass) and this is owed a promotion the moment that hover settles —
         // the pin then arrives by the road every pinned hover arrives by, with its frame already
         // decoded, instead of by the cold road's own measure and load at the pin's size.
-        let mut cold_promote_owed: Option<(PathBuf, Instant, Option<bool>)> = None;
+        let mut cold_promote_owed: ColdPromoteOwed = None;
         // A standing document pin being taken up again on its file through its hover, because
         // its mode was switched from its own menu: the file it named, the instant it named it,
         // the document mode its take-up starts in, and whether the hover for it has been raised yet. The pin is ended first — the same
@@ -436,6 +431,10 @@ pub fn run_preview_window() {
             // for the drain below, which is where a hover's own messages are turned into a
             // preview: put to that machinery it is indistinguishable from the hook having sent it.
             let mut synthetic_show: Option<PreviewMessage> = None;
+            // The newest hover message this tick, filled by the config reload below and by the
+            // drain further down; held here rather than beside the drain because a setting that
+            // turned must be read before the presses it decides are answered.
+            let mut latest_preview_msg: Option<PreviewMessage> = None;
             // The file the key asked a bubble to be brought back up on, answered further down the
             // tick by the ordinary swap rather than here, so that a bubble is shown a file the
             // same way a window is (see `pin_bubble_pick`).
@@ -649,11 +648,35 @@ pub fn run_preview_window() {
                 );
             }
 
+            // Fast atomic generation check so serving and detached viewers reload config.ini
+            // immediately without waiting for the 1s mtime poll. **Asked before the presses are
+            // drained**, so a press that lands on the tick a setting turned is answered by the
+            // gates the setting now holds rather than the ones it replaced.
+            let current_config_gen = crate::app::seam::config_generation();
+            if current_config_gen != seen_config_gen {
+                seen_config_gen = current_config_gen;
+                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+                apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
+            }
+
             // A press of the preview shortcut, counted by the hook wherever it was pressed.
             // It is drained here rather than acted on in the hook so that the lock and
             // the file write behind the setting happen on a thread that may wait.
-            for _ in 0..crate::app::seam::take_preview_toggle_presses() {
-                crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled);
+            // Each press is claimed one at a time and spent only once its tray message was
+            // carried: a send that found the tray ring full (or the fallback channel closed)
+            // puts its press back, and the next tick — at most the idle wait away — sends it
+            // again, where taking the whole count first lost it for good. The claim is what
+            // keeps a second loop standing here (a detached window's) from sending the same
+            // press twice.
+            for _ in 0..crate::app::seam::preview_toggle_presses_pending() {
+                if !crate::app::seam::claim_one_preview_toggle_press() {
+                    break;
+                }
+                if !crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePreviewEnabled)
+                {
+                    crate::app::seam::requeue_one_preview_toggle_press();
+                    break;
+                }
             }
 
             // A standing pin asked to be taken up again on its file through its hover (see
@@ -750,7 +773,7 @@ pub fn run_preview_window() {
             // (see `owed_promotion_fallback_due` and `supersede_owed_promotions`).
             if let Some((owed_path, owed_at, owed_mode)) = cold_promote_owed.clone() {
                 if pinned() || !pin_invocation_allowed() {
-                    cold_promote_owed = None;
+                    set_cold_promote_owed(&mut cold_promote_owed, None);
                 } else {
                     // As the repin's above: settled on another file, or on the owed file
                     // unsettled, hanging the fallback off the settled check's own `else` left this ask
@@ -776,7 +799,7 @@ pub fn run_preview_window() {
                             note_the_next_pins_document_mode(full);
                         }
                         pin_request = settled;
-                        cold_promote_owed = None;
+                        set_cold_promote_owed(&mut cold_promote_owed, None);
                     } else if owed_promotion_fallback_due(
                         owed_at.elapsed(),
                         session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
@@ -784,7 +807,7 @@ pub fn run_preview_window() {
                             && !measure_waiting(&owed_path)
                             && !page_is_on_the_way(&owed_path),
                     ) {
-                        cold_promote_owed = None;
+                        set_cold_promote_owed(&mut cold_promote_owed, None);
                         // The fallback is the cold road, and a mode with no cold road
                         // (`HoverPromotion`) drops the press here instead: its hover never
                         // settled on the file, so there is nothing alive to promote.
@@ -886,6 +909,7 @@ pub fn run_preview_window() {
                     // `cold_promote_owed`).
                     let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    note_cold_promote_owed(&cold_promote_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
                         if let Some(shown) =
@@ -894,7 +918,10 @@ pub fn run_preview_window() {
                             let mode = superseded_repin
                                 .filter(|(repin_path, _, _)| repin_path == &shown)
                                 .map(|(_, _, full)| full);
-                            cold_promote_owed = Some((shown, Instant::now(), mode));
+                            set_cold_promote_owed(
+                                &mut cold_promote_owed,
+                                Some((shown, Instant::now(), mode)),
+                            );
                         }
                     }
                 } else if let Some(path) = take_the_cold_pins_file() {
@@ -922,20 +949,27 @@ pub fn run_preview_window() {
                     // up in the mode the repin asked for rather than the setting's.
                     let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    note_cold_promote_owed(&cold_promote_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
-                        if session.current_show().is_none() {
+                        if a_cold_press_raises_a_synthetic_hover(session.current_show().is_none())
+                            && !custom_preview::a_preset_claims(&path)
+                        {
                             let at = cursor_screen_point().unwrap_or_default();
                             synthetic_show =
                                 Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
                             let mode = superseded_repin
                                 .filter(|(repin_path, _, _)| repin_path == &path)
                                 .map(|(_, _, full)| full);
-                            cold_promote_owed = Some((path, Instant::now(), mode));
+                            set_cold_promote_owed(
+                                &mut cold_promote_owed,
+                                Some((path, Instant::now(), mode)),
+                            );
                         } else {
                             // A hover is already up but unsettled (its load in hand, its screen
-                            // not settled): the press is answered the way it always was, over
-                            // that hover, rather than by raising a second one for the same file.
+                            // not settled), or a custom preset claims the file: the press is
+                            // answered over the file it named, rather than by raising a
+                            // synthetic hover the shown one would be a twin of.
                             if let Some((_, _, full)) =
                                 superseded_repin.filter(|(repin_path, _, _)| repin_path == &path)
                             {
@@ -2258,11 +2292,17 @@ pub fn run_preview_window() {
                 // carries no placement, a newer hover is another generation, and a stale
                 // answer for a load already dropped is nothing to take down twice
                 // (see `HoverPlacement`).
-                if pending_load
-                    .as_ref()
-                    .is_some_and(|pl| pl.hide_epoch != hidden_epoch())
-                    || !pointer_on_the_hovered_item()
-                {
+                let answers_owed_cold_press =
+                    cold_promote_owed.as_ref().is_some_and(|(owed, ..)| {
+                        pending_load.as_ref().is_some_and(|pl| &pl.path == owed)
+                    });
+                if a_load_is_abandoned(
+                    pending_load
+                        .as_ref()
+                        .is_some_and(|pl| pl.hide_epoch != hidden_epoch()),
+                    !pointer_on_the_hovered_item(),
+                    answers_owed_cold_press,
+                ) {
                     let abandoned = pending_load.as_ref().is_some_and(|pl| {
                         pl.generation == result.generation && pl.placement.is_some()
                     });
@@ -2986,16 +3026,7 @@ pub fn run_preview_window() {
             // Check for our custom messages. Only the newest hover target matters;
             // collapse stale Show/Hide traffic so we do not spend time computing
             // layouts for files the cursor has already left.
-            let mut latest_preview_msg: Option<PreviewMessage> = None;
             let mut refresh_requested = false;
-            // Fast atomic generation check so serving and detached viewers reload config.ini
-            // immediately without waiting for the 1s mtime poll.
-            let current_config_gen = crate::app::seam::config_generation();
-            if current_config_gen != seen_config_gen {
-                seen_config_gen = current_config_gen;
-                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
-                apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
-            }
             // The newest file the user has picked while a preview was pinned, if any arrived this
             // tick: what the loop answers by showing the pin that file instead of the one it has
             // (see `PinUpdate`).
@@ -3298,13 +3329,15 @@ pub fn run_preview_window() {
                         raise_pinned_preview(pinned_window(), true);
                         // The two clocks the press begins, from the one moment it was read: how long the
                         // pick is answered for, and how long the band it took is held for. Only the first
-                        // is extended, by a file that reaches the window late (see `PinFrontOwed`).
+                        // is extended, by a file that reaches the window late (see `PinFrontOwed`), and a
+                        // pin still arriving keeps the long clock its arrival began (see
+                        // `the_picks_press_debt_at`).
                         let pressed = Instant::now();
-                        pin_front_owed = Some(PinFrontOwed {
-                            until: pressed + PIN_RAISE_GRACE,
-                            band_until: pressed + PIN_RAISE_GRACE,
-                            listing: HWND(window as *mut _),
-                        });
+                        pin_front_owed = Some(the_picks_press_debt_at(
+                            pressed,
+                            HWND(window as *mut _),
+                            pin_front_owed,
+                        ));
                     }
                     PreviewMessage::PinNoPick { window } => {
                         // A press that named no file was a click on the folder tree, the gap
@@ -3316,11 +3349,21 @@ pub fn run_preview_window() {
                         // foreground, which can still be the window they came from (see
                         // `pin_press_was_not_a_pick`).
                         //
+                        // **A pin still arriving is not lowered by it.** The press that raised the
+                        // pin is the press the arrival hold answers for, and a press that names no
+                        // file inside that hold must not end it and put the pin behind the listing
+                        // for the whole of its load (see `a_no_pick_press_gives_the_front_back`).
+                        //
                         // The window lowered is the pin's own, which for a picture is not the handle
                         // this loop holds: a lowering that moved the loop's window moved a window
                         // nobody can see while the pin stayed over the listing (see `pinned_window`).
-                        pin_front_owed = None;
-                        lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        if a_no_pick_press_gives_the_front_back(
+                            pin_front_owed.as_ref(),
+                            Instant::now(),
+                        ) {
+                            pin_front_owed = None;
+                            lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        }
                     }
                     PreviewMessage::OfficeRenderReady {
                         path,
@@ -3341,18 +3384,25 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = answer_a_cold_wait(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                                &mut pin_front_owed,
+                            );
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     PreviewMessage::VideoProbed { path, generation } => {
@@ -3368,7 +3418,7 @@ pub fn run_preview_window() {
                         } else if session.pin_cold_wait() == Some(path.as_path()) {
                             // The cold pin's file has the box the probe owed it: the pin is taken up at it here, and
                             // the wait is over (see `take_a_cold_pins_answer`).
-                            take_a_cold_pins_answer(
+                            answer_a_cold_wait(
                                 hwnd,
                                 &path,
                                 true,
@@ -3376,6 +3426,7 @@ pub fn run_preview_window() {
                                 session.pin_cold_wait_mut(),
                                 &mut pin_load,
                                 &mut pin_request,
+                                &mut pin_front_owed,
                             );
                         } else if latest_preview_msg.is_none() && video_probed.is_none() {
                             // Held apart the way a render's answer is: it is not a hover to
@@ -3486,7 +3537,7 @@ pub fn run_preview_window() {
                             // The measure a cold pin's file was owed has answered: a box is what the file is
                             // loaded for, and no box at all is a file nothing here will lay out (see
                             // `take_a_cold_pins_answer`).
-                            take_a_cold_pins_answer(
+                            answer_a_cold_wait(
                                 hwnd,
                                 &path,
                                 size.is_some(),
@@ -3494,6 +3545,7 @@ pub fn run_preview_window() {
                                 session.pin_cold_wait_mut(),
                                 &mut pin_load,
                                 &mut pin_request,
+                                &mut pin_front_owed,
                             );
                         } else if latest_preview_msg.is_none() && measure_probed.is_none() {
                             // And a measured box, held apart with the box itself: what is waiting
@@ -3524,18 +3576,25 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = answer_a_cold_wait(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                                &mut pin_front_owed,
+                            );
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     PreviewMessage::PeazipReady {
@@ -3552,18 +3611,25 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = answer_a_cold_wait(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                                &mut pin_front_owed,
+                            );
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     other => {
@@ -3678,7 +3744,7 @@ pub fn run_preview_window() {
             // pick (see `take_a_cold_pins_answer`).
             if let Some(path) = session.pin_cold_wait().map(Path::to_path_buf) {
                 if let Some(drawn) = engine_page_answer(&path) {
-                    take_a_cold_pins_answer(
+                    answer_a_cold_wait(
                         hwnd,
                         &path,
                         drawn,
@@ -3686,6 +3752,7 @@ pub fn run_preview_window() {
                         session.pin_cold_wait_mut(),
                         &mut pin_load,
                         &mut pin_request,
+                        &mut pin_front_owed,
                     );
                 }
             }
@@ -4366,8 +4433,27 @@ pub fn run_preview_window() {
             match webview_preview::showing_path() {
                 Some(shown) if pinned_path().as_deref() == Some(shown.as_path()) => {
                     if session.note_pin_page_shown(shown) {
+                        // **A page that is the pin's first window is an arrival too.** An engine
+                        // pin waits for its page before any window of its own exists (see
+                        // `show_pinned_window`), so the hold its take-up began is taken again here,
+                        // ahead of the show: the window this reveal makes would otherwise be placed
+                        // in the ordinary band on its first frame. Its arrival debt is begun again
+                        // with it, so a page that took longer than the long clock to be drawn still
+                        // keeps the band the hold it takes is for (see `note_the_pin_arrived` and
+                        // `the_arrival_debt_at`). A pin whose window already stands is a swap, not
+                        // an arrival, and its debt is the pick's own (see
+                        // `hold_the_band_for_the_arrival`).
+                        let makes_the_pins_first_window = a_revealed_page_is_an_arrival(
+                            pin_real_window::real_pin_window().is_some(),
+                        );
+                        if makes_the_pins_first_window {
+                            hold_the_band_for_the_arrival();
+                        }
                         show_pinned_window(pinned_window());
                         place_pinned_siblings();
+                        if makes_the_pins_first_window {
+                            note_the_pin_arrived(&mut pin_front_owed);
+                        }
                     }
                 }
                 // A page that is not the pin's file is nobody's show, and the pin's next page is one to
@@ -4442,15 +4528,15 @@ pub fn run_preview_window() {
             // One reading of the clock for the grace and for the two demotions below, which ask the same
             // moment about the same debt (see `the_band_is_nobodys`).
             let tick_now = Instant::now();
-            match (pin_front_owed.as_mut(), pin_press_band_until) {
-                (Some(owed), Some(until))
-                    if tick_now < until && crate::app::seam::the_pin_key_is_down() =>
-                {
-                    // The band's clock only: the answer's is already the long one, and it is the band
-                    // that must not go back under a hand still holding the key (see `PinFrontOwed`).
+            if crate::app::seam::the_pin_key_is_down()
+                && a_pin_is_still_arriving(pin_front_owed.as_ref(), tick_now)
+            {
+                if let Some(owed) = pin_front_owed.as_mut() {
+                    // The band's clock only: the answer's is already the long one, and it is the
+                    // band that must not go back under a hand still holding the key (see
+                    // `PinFrontOwed`).
                     owed.band_until = tick_now + PIN_RAISE_GRACE;
                 }
-                _ => pin_press_band_until = None,
             }
 
             // **The band a pin keeps for the listing the user is in is decided here, once a tick.** It
@@ -4563,12 +4649,13 @@ pub fn run_preview_window() {
             }
 
             // The synthetic hover a cold press raised this tick (see `cold_promote_owed`): put
-            // to the match below only where the drain brought no hover message of its own — in
-            // solo pin mode the hook sends none, and in a both-modes run the hook's own Show for
-            // the same file is the same hover and needs no twin.
-            if latest_preview_msg.is_none() {
-                latest_preview_msg = synthetic_show.take();
-            }
+            // to the match below unless the drain already brought a hover message of its own —
+            // in solo pin mode the hook sends none, and in a both-modes run the hook's own Show
+            // for the same file is the same hover and needs no twin. Any other message on the
+            // tick (`Hide`, `ConfigChanged`, `Refresh`) is not a reason to drop the press's
+            // hover: the cold ask would then wait out its grace, or its hard deadline, for a
+            // hover that was thrown away.
+            apply_synthetic_show(&mut latest_preview_msg, synthetic_show.take());
 
             // The pin's request, if it made one, is the newest thing that happened and speaks
             // for what is on screen: a key that was pressed, a button that was clicked, or the
@@ -5302,6 +5389,13 @@ pub fn run_preview_window() {
                         // is the take-up it was owed for.
                         let came_back = pin_return_owed && bring_a_put_away_pin_back(&path);
                         pin_return_owed = false;
+                        // **An arriving pin's band is held before its window is shown**, whichever
+                        // window that is: the show places it in the band `band_place` names, and a
+                        // hold taken after it would be a first frame in the ordinary band (see
+                        // `hold_the_band_for_the_arrival` and `note_the_pin_arrived`).
+                        if arriving {
+                            hold_the_band_for_the_arrival();
+                        }
                         if !came_back {
                             show_pinned_window(hwnd);
                         }
@@ -5353,31 +5447,14 @@ pub fn run_preview_window() {
                         // user presses something. A `Space` is no click and nothing follows it,
                         // which is why the same take-up from the keyboard stays in front.
                         //
-                        // So an arriving pin begins the grace a pick's press begins: the topmost
-                        // band is held for the one moment a click can undo this, and given back on
-                        // that clock with the pin placed where the user is (see `PIN_RAISE_GRACE`,
-                        // `PinFrontOwed` and `keep_pin_at_the_front`). Nothing is held past that
-                        // clock, and a pin `Always On Top` owns its band already.
+                        // So an arriving pin holds the band across the press that made it and owes
+                        // its front on the long arrival clock: the band is given back on the press's
+                        // own grace (`PIN_RAISE_GRACE`) with the pin placed where the user is, while
+                        // the answer itself is chased for `A_PRESS_BAND_IS_HELD_FOR` (see
+                        // `PinFrontOwed`, `the_arrival_debt_at` and `keep_pin_at_the_front`). A pin
+                        // `Always On Top` owns its band already.
                         if arriving {
-                            raise_pinned_preview(pinned_window(), true);
-                            let pressed = Instant::now();
-                            pin_press_band_until = Some(pressed + A_PRESS_BAND_IS_HELD_FOR);
-                            // The listing the press landed in, asked rather than read off the
-                            // foreground: see `the_listing_a_take_up_was_pressed_in`.
-                            let listing = the_listing_a_take_up_was_pressed_in(pinned_window());
-                            note_pin_trace!(
-                                "take-up holds the band for one press's grace, listing {}",
-                                pin_trace::window_name(listing)
-                            );
-                            pin_front_owed = Some(PinFrontOwed {
-                                // The answer's clock is the long one: a listing Explorer activates
-                                // after the band is gone is chased from the tick (see
-                                // `A_PRESS_BAND_IS_HELD_FOR`), while the band itself goes back on the
-                                // press's own grace — never moved on by the chase.
-                                until: pressed + A_PRESS_BAND_IS_HELD_FOR,
-                                band_until: pressed + PIN_RAISE_GRACE,
-                                listing,
-                            });
+                            note_the_pin_arrived(&mut pin_front_owed);
                         }
                     }
                     // The pin key's other answer: a press with no preview on screen — nothing hovered, and
@@ -5416,6 +5493,11 @@ pub fn run_preview_window() {
                         )
                         .is_some()
                         {
+                            // The cold road is an arrival too: the click that made the press
+                            // activates the listing after the show, so the pin holds the band
+                            // and owes the front exactly as a hover taken up does (see
+                            // `note_the_pin_arrived`).
+                            note_the_pin_arrived(&mut pin_front_owed);
                             // The file is loaded on a thread of its own, as a swap's is: the window is
                             // already up and the arc turns in it until the frame lands (see `PinLoad`).
                             if let Some(update) = a_cold_pins_plan(&path) {
@@ -6337,6 +6419,426 @@ fn publish_current_preview_hover() {
     let preview_hover = cursor_preview_hover();
     crate::app::seam::publish_preview_under_the_pointer(preview_hover.any());
     crate::app::seam::publish_preview_cursor_hover(preview_hover);
+}
+
+/// Whether a tick's newest preview message is already a hover: the synthetic hover a cold press
+/// raised is then a twin of it and is left to it.
+fn latest_is_a_hover(message: &Option<PreviewMessage>) -> bool {
+    matches!(
+        message,
+        Some(PreviewMessage::Show(..) | PreviewMessage::ShowKeyboard(..))
+    )
+}
+
+/// Put a cold press's synthetic hover to the tick's newest message. Only a synthetic hover that
+/// was actually raised is applied, and never over a hover the drain already brought; when there
+/// is none, the tick's own message — including a `Hide` that dismisses a hover under the pointer
+/// — is left untouched.
+fn apply_synthetic_show(latest: &mut Option<PreviewMessage>, synthetic: Option<PreviewMessage>) {
+    if let Some(synthetic) = synthetic {
+        if !latest_is_a_hover(latest) {
+            *latest = Some(synthetic);
+        }
+    }
+}
+
+/// Whether a cold press with nothing on screen rides the synthetic hover. It does in every
+/// mode and gate combination that may raise a cold pin: no mode or gate splits the press onto
+/// a second road (`Both` with the hover gate off takes the same road as `PinOnly`).
+fn a_cold_press_raises_a_synthetic_hover(nothing_on_screen: bool) -> bool {
+    nothing_on_screen
+}
+
+/// A cold press owed a promotion through the synthetic hover it raised (see `cold_promote_owed`).
+type ColdPromoteOwed = Option<(PathBuf, Instant, Option<bool>)>;
+
+/// Publish whether a cold press is owed a promotion through its synthetic hover, for the hook's
+/// held-back one-shot hide decision (see `COLD_PIN_PROMOTION_OWED`).
+fn note_cold_promote_owed(cold_promote_owed: &ColdPromoteOwed) {
+    crate::app::seam::publish_cold_pin_promotion_owed(cold_promote_owed.is_some());
+}
+
+/// Replace the owed cold promotion and publish its state beside it.
+fn set_cold_promote_owed(cold_promote_owed: &mut ColdPromoteOwed, owed: ColdPromoteOwed) {
+    *cold_promote_owed = owed;
+    note_cold_promote_owed(cold_promote_owed);
+}
+
+/// Whether a load answer is abandoned as a hover the pointer has left: a hide moved the epoch
+/// or the pointer crossed off the item. A load answering a cold press owed a pin is kept even
+/// then: its frame still installs for the promotion, and only the hover reveal is suppressed.
+fn a_load_is_abandoned(
+    hide_epoch_moved: bool,
+    pointer_left: bool,
+    answers_owed_cold_press: bool,
+) -> bool {
+    !answers_owed_cold_press && (hide_epoch_moved || pointer_left)
+}
+
+/// Take a page-shaped answer that was not the pin's for the hover it is waiting on: a cold
+/// wait the answer did not consume leaves its page ready unless a newer hover or another page
+/// is already standing (see `answer_a_cold_wait`). One choke point for the three page doors.
+fn note_a_page_ready(
+    page_ready: &mut Option<(PathBuf, u64, bool)>,
+    cold_answer: ColdPinAnswer,
+    latest_preview_msg: &Option<PreviewMessage>,
+    path: PathBuf,
+    generation: u64,
+    ok: bool,
+) {
+    if !cold_answer.answered() && latest_preview_msg.is_none() && page_ready.is_none() {
+        *page_ready = Some((path, generation, ok));
+    }
+}
+
+/// Take one deferred cold pin's answer and note the arrival it raised, through one choke point:
+/// every answer door goes through here so no road can raise a cold window and forget the band
+/// hold and front debt it begins (see `take_a_cold_pins_answer` and `note_the_pin_arrived`).
+#[allow(clippy::too_many_arguments)] // One parameter per reading the cold answer already takes.
+fn answer_a_cold_wait(
+    hwnd: HWND,
+    path: &Path,
+    ok: bool,
+    generation: u64,
+    waiting: &mut Option<PathBuf>,
+    load: &mut Option<PinLoad>,
+    request: &mut Option<PreviewMessage>,
+    pin_front_owed: &mut Option<PinFrontOwed>,
+) -> ColdPinAnswer {
+    let cold_answer = take_a_cold_pins_answer(hwnd, path, ok, generation, waiting, load, request);
+    if cold_answer.raised() {
+        note_the_pin_arrived(pin_front_owed);
+    }
+    cold_answer
+}
+
+/// The band hold and front debt an arriving pin begins from the one moment its arrival was
+/// read: the front is owed on the long clock (`A_PRESS_BAND_IS_HELD_FOR`), while the band
+/// itself goes back on the press's own grace (`PIN_RAISE_GRACE`) and is never moved on by the
+/// chase (`PinFrontOwed`).
+fn the_arrival_debt_at(pressed: Instant, listing: HWND) -> PinFrontOwed {
+    PinFrontOwed {
+        until: pressed + A_PRESS_BAND_IS_HELD_FOR,
+        band_until: pressed + PIN_RAISE_GRACE,
+        listing,
+        arriving: true,
+    }
+}
+
+/// Whether an engine page reveal is the pin's first window and therefore its arrival: the pin
+/// has no window of its own yet, so the reveal makes one and takes the arrival hold and debt
+/// again (see `hold_the_band_for_the_arrival` and `note_the_pin_arrived`). A pin whose window
+/// already stands is a swap rather than an arrival.
+fn a_revealed_page_is_an_arrival(has_a_real_pin_window: bool) -> bool {
+    !has_a_real_pin_window
+}
+
+/// Whether the debt in hand is the hold an arriving pin began and is still answering for: the
+/// long clock of `A_PRESS_BAND_IS_HELD_FOR` is still running on it (see `PinFrontOwed`).
+fn a_pin_is_still_arriving(owed: Option<&PinFrontOwed>, now: Instant) -> bool {
+    owed.is_some_and(|owed| owed.arriving && now < owed.until)
+}
+
+/// The debt a pick's press leaves: the pick's own grace, except that an arrival hold still
+/// running keeps its long clock (see `a_pin_is_still_arriving`).
+///
+/// **A pick's press does not shorten what a take-up began.** The press that raised the pin and
+/// the pick the pin is following can share the one hand, and the hold is there for the click the
+/// listing's activation ends in — a grace of `PIN_RAISE_GRACE` cut over it would hand the band
+/// back before that click landed (see `PinFrontOwed` and `keep_pin_at_the_front`).
+fn the_picks_press_debt_at(
+    pressed: Instant,
+    listing: HWND,
+    prior: Option<PinFrontOwed>,
+) -> PinFrontOwed {
+    let grace = pressed + PIN_RAISE_GRACE;
+    match prior {
+        Some(owed) if a_pin_is_still_arriving(Some(&owed), pressed) => PinFrontOwed {
+            until: owed.until.max(grace),
+            band_until: grace,
+            listing,
+            arriving: true,
+        },
+        _ => PinFrontOwed {
+            until: grace,
+            band_until: grace,
+            listing,
+            arriving: false,
+        },
+    }
+}
+
+/// Whether a press that names no file gives the front back: it does, unless the pin is still
+/// arriving — the hold a take-up began is not ended by a press inside it (see
+/// `a_pin_is_still_arriving` and `lower_pinned_preview`).
+fn a_no_pick_press_gives_the_front_back(owed: Option<&PinFrontOwed>, now: Instant) -> bool {
+    !a_pin_is_still_arriving(owed, now)
+}
+
+/// **A pin that has just arrived holds the band across the press that made it**, whichever road
+/// brought it up: the hover taken up, and every cold take-up that actually raised a window.
+///
+/// A middle press on a file row activates the listing after the hook counts it, so a pin shown
+/// without the band held is put under that listing and stays there until the user presses
+/// something; a `Space` is no click and nothing follows it, which is why the same take-up from
+/// the keyboard stays in front. So an arriving pin raises into the topmost band and owes the
+/// front on the long clock the tick chases, while the band itself goes back on the press's own
+/// grace (see `raise_pinned_preview`, `A_PRESS_BAND_IS_HELD_FOR`, `PIN_RAISE_GRACE`,
+/// `PinFrontOwed`, `the_arrival_debt_at` and `keep_pin_at_the_front`). A pin `Always On Top`
+/// owns its band already.
+fn note_the_pin_arrived(pin_front_owed: &mut Option<PinFrontOwed>) {
+    unsafe { raise_pinned_preview(pinned_window(), true) };
+    let pressed = Instant::now();
+    // The listing the press landed in, asked rather than read off the foreground: see
+    // `the_listing_a_take_up_was_pressed_in`.
+    let listing = the_listing_a_take_up_was_pressed_in(pinned_window());
+    let owed = the_arrival_debt_at(pressed, listing);
+    note_pin_trace!(
+        "take-up holds the band for the arrival's long clock, listing {}",
+        pin_trace::window_name(listing)
+    );
+    *pin_front_owed = Some(owed);
+}
+
+#[cfg(test)]
+mod pin_arrival_tests {
+    use super::*;
+
+    /// An arriving pin's front stays owed for the long press band bound while the band itself
+    /// goes back on the press's own grace: the two clocks begin at the same moment, and only the
+    /// band's clock is given back early.
+    #[test]
+    fn an_arriving_pin_holds_the_band_for_the_long_clock_and_gives_it_back_on_the_grace() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let owed = the_arrival_debt_at(pressed, listing);
+
+        assert_eq!(owed.until, pressed + A_PRESS_BAND_IS_HELD_FOR);
+        assert_eq!(owed.band_until, pressed + PIN_RAISE_GRACE);
+        assert!(owed.listing == listing);
+        assert!(
+            owed.arriving,
+            "and the debt is the arrival hold every road reads as one"
+        );
+    }
+
+    /// **An engine page revealed as the pin's first window begins the arrival again.** A page
+    /// that takes longer than the arrival's long clock to be drawn still gets the hold and a
+    /// fresh arrival debt at the reveal, so it is not demoted mid-arrival; a page revealed over a
+    /// pin window that already stands is a swap and keeps the pick's own debt.
+    #[test]
+    fn a_revealed_page_begins_the_arrival_only_when_no_pin_window_stands() {
+        assert!(
+            a_revealed_page_is_an_arrival(false),
+            "a reveal with no pin window of its own makes the pin's first window"
+        );
+        assert!(
+            !a_revealed_page_is_an_arrival(true),
+            "a reveal over a standing pin window is a swap, not an arrival"
+        );
+
+        let listing = HWND(ptr::null_mut());
+        let taken_up = Instant::now();
+        let revealed = taken_up + A_PRESS_BAND_IS_HELD_FOR + Duration::from_millis(1);
+        let take_up_debt = the_arrival_debt_at(taken_up, listing);
+        let revealed_debt = the_arrival_debt_at(revealed, listing);
+        assert!(
+            !a_pin_is_still_arriving(Some(&take_up_debt), revealed),
+            "the take-up's arrival clock has run out by a page revealed late"
+        );
+        assert!(
+            a_pin_is_still_arriving(Some(&revealed_debt), revealed),
+            "and the arrival debt begun at the reveal is live from that moment"
+        );
+        assert_eq!(
+            revealed_debt.until,
+            revealed + A_PRESS_BAND_IS_HELD_FOR,
+            "on the same long arrival clock the take-up began"
+        );
+    }
+
+    /// **A pick's press does not shorten an arrival hold that is still running.** The press that
+    /// raised the pin and the pick it follows can share one hand, and the arrival's long clock is
+    /// what holds the band across the click the listing's activation ends in; a pick's own grace
+    /// over it would hand the band back before that click landed. Once the arrival hold has run out,
+    /// a pick's press is the pick's own grace again.
+    #[test]
+    fn a_picks_press_does_not_shorten_an_arrivals_hold() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let arrival = the_arrival_debt_at(pressed, listing);
+
+        let picked_inside_the_hold =
+            the_picks_press_debt_at(pressed + PIN_RAISE_GRACE, listing, Some(arrival));
+        assert_eq!(
+            picked_inside_the_hold.until, arrival.until,
+            "the arrival's long clock is not cut down to a pick's grace"
+        );
+        assert!(
+            picked_inside_the_hold.arriving,
+            "and the debt is still the arrival hold"
+        );
+        assert_eq!(
+            picked_inside_the_hold.band_until,
+            pressed + PIN_RAISE_GRACE + PIN_RAISE_GRACE,
+            "while the band keeps the new press's own grace"
+        );
+
+        let after_the_hold = arrival.until + Duration::from_millis(1);
+        let picked_after = the_picks_press_debt_at(after_the_hold, listing, Some(arrival));
+        assert_eq!(
+            picked_after.until,
+            after_the_hold + PIN_RAISE_GRACE,
+            "a pick after the arrival hold has ended starts its own grace"
+        );
+        assert!(
+            !picked_after.arriving,
+            "and it is a pick's debt rather than an arrival's"
+        );
+    }
+
+    /// **A press that names no file does not end a live arrival hold.** A press inside the hold
+    /// must not put the pin behind the listing for the whole of its load; once the hold has run out,
+    /// or for a debt that is a pick's own, the press lowers the pin exactly as before.
+    #[test]
+    fn a_no_pick_press_does_not_end_an_arrivals_hold() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let arrival = the_arrival_debt_at(pressed, listing);
+
+        assert!(
+            !a_no_pick_press_gives_the_front_back(Some(&arrival), pressed + PIN_RAISE_GRACE),
+            "a press that names no file leaves a live arrival hold standing"
+        );
+        assert!(
+            a_no_pick_press_gives_the_front_back(
+                Some(&arrival),
+                arrival.until + Duration::from_millis(1)
+            ),
+            "and once the arrival hold has run out it gives the front back"
+        );
+
+        let picks = PinFrontOwed {
+            until: pressed + PIN_RAISE_GRACE,
+            band_until: pressed + PIN_RAISE_GRACE,
+            listing,
+            arriving: false,
+        };
+        assert!(
+            a_no_pick_press_gives_the_front_back(Some(&picks), pressed),
+            "a pick's own grace is still ended by a press that names no file"
+        );
+        assert!(
+            a_no_pick_press_gives_the_front_back(None, pressed),
+            "and with no debt at all it always lowers the pin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod synthetic_hover_tests {
+    use super::*;
+
+    /// **A cold press's synthetic hover is kept unless the tick already has a hover.** Another
+    /// message on the tick — a `Hide` from a mode turning over, a `ConfigChanged`, a `Refresh` —
+    /// is not a reason to throw the press's hover away and make it wait out its grace or its
+    /// hard deadline for a hover that never arrived.
+    #[test]
+    fn a_synthetic_hover_is_kept_unless_the_tick_already_has_a_hover() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let show = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let keyboard = PreviewMessage::ShowKeyboard(path, 10, 20, 1, 2, None, false);
+
+        assert!(!latest_is_a_hover(&None));
+        assert!(!latest_is_a_hover(&Some(PreviewMessage::Hide)));
+        assert!(!latest_is_a_hover(&Some(PreviewMessage::Refresh)));
+        assert!(latest_is_a_hover(&Some(show)));
+        assert!(latest_is_a_hover(&Some(keyboard)));
+    }
+
+    /// **A hook's `Hide` is not swallowed when no synthetic hover was raised.** The guard only
+    /// applies a synthetic hover that is `Some`; a tick whose newest message is the hook's
+    /// cursor-over-preview dismissal keeps that dismissal.
+    #[test]
+    fn a_pending_hide_survives_an_absent_synthetic_hover() {
+        let mut latest = Some(PreviewMessage::Hide);
+        apply_synthetic_show(&mut latest, None);
+        assert!(matches!(latest, Some(PreviewMessage::Hide)));
+    }
+
+    /// A synthetic hover still overrides a stale `Hide` on the tick (F4's cold-press latency).
+    #[test]
+    fn a_synthetic_hover_overrides_a_pending_hide() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let synthetic = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let mut latest = Some(PreviewMessage::Hide);
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
+    }
+
+    /// A synthetic hover never replaces a hover the tick already has.
+    #[test]
+    fn a_synthetic_hover_keeps_an_existing_hover() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let existing = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let synthetic =
+            PreviewMessage::Show(std::path::PathBuf::from("listing/other.png"), 30, 40, None);
+        let mut latest = Some(existing);
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
+    }
+
+    /// A synthetic hover fills an empty tick.
+    #[test]
+    fn a_synthetic_hover_fills_an_empty_tick() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let synthetic = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let mut latest = None;
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
+    }
+
+    /// **A cold press with nothing on screen always takes the synthetic road.** The predicate
+    /// takes no mode or gate, so `Both` with the hover gate off reaches the same synthetic
+    /// hover and owed promotion as `PinOnly`; only an unsettled hover already up answers over
+    /// itself instead.
+    #[test]
+    fn a_cold_press_with_nothing_on_screen_always_takes_the_synthetic_road() {
+        assert!(a_cold_press_raises_a_synthetic_hover(true));
+        assert!(!a_cold_press_raises_a_synthetic_hover(false));
+    }
+
+    /// **An owed cold press keeps its frame wanted because the hook's held-back hide is dropped.**
+    /// The hide never moves the count the load started under, so the reveal it asks against still
+    /// matches and the frame installs and shows for the promotion to take up; a hide that did run
+    /// moves the count and makes the frame unwanted.
+    #[test]
+    fn an_owed_cold_press_keeps_its_frame_wanted_while_the_hook_hide_is_dropped() {
+        assert!(!a_hide_moved_the_epoch(7, 7));
+        assert!(a_hide_moved_the_epoch(8, 7));
+    }
+
+    /// **A load answering an owed cold press is kept past a hide or pointer leave** so its
+    /// frame still installs for the promotion, while an ordinary hover load is abandoned
+    /// exactly when the epoch moved or the pointer left the item.
+    #[test]
+    fn an_owed_cold_press_keeps_its_load_past_a_hide_or_pointer_leave() {
+        for (hide_epoch_moved, pointer_left) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            assert!(
+                !a_load_is_abandoned(hide_epoch_moved, pointer_left, true),
+                "a load answering an owed cold press is kept (epoch moved {hide_epoch_moved}, \
+                 pointer left {pointer_left})"
+            );
+            assert_eq!(
+                a_load_is_abandoned(hide_epoch_moved, pointer_left, false),
+                hide_epoch_moved || pointer_left,
+                "an ordinary hover load is abandoned exactly when the hide moved the epoch \
+                 or the pointer left"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

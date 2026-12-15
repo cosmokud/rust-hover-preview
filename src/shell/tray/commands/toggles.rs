@@ -24,7 +24,7 @@ use crate::app::seam::{
     the_rings_are_the_road, PreviewMessage,
 };
 use crate::app::startup;
-use crate::config::config::{PreviewMode, PreviewType, ToggleKeyTarget};
+use crate::config::config::{PreviewType, ToggleKeyTarget};
 use crate::config::{commit_config, publish_config_change};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -394,12 +394,6 @@ pub(in super::super) fn toggle_elevate_hand_offs() {
     });
 }
 
-pub(crate) fn toggle_preview_enabled() {
-    commit_config(|config| {
-        config.preview_enabled = !config.preview_enabled;
-    });
-}
-
 /// Whether the app asks GitHub for a newer release on its own: the `System → Check
 /// for Updates` row, on where the app starts. Turning it on asks at once rather than
 /// at the next opening of the menu or the next turn of the tray's timer, so the row
@@ -435,7 +429,9 @@ pub(in super::super) fn toggle_silent_auto_update() {
     }
 }
 
-/// One press of the toggle key: the gate after the mode, turned the other way round.
+/// One throw of the toggle key's switch — one press of the key wherever it is pressed, or a
+/// click on the tray's **Enable Preview** row: the gate after the mode, turned the other way
+/// round.
 ///
 /// What it flips is what the **Preview Mode → Toggle Key** submenu names — both gates, the hover
 /// gate, or the pin gate — and the flip is kept in the file like every other switch, so it
@@ -458,22 +454,20 @@ pub(in super::super) fn toggle_silent_auto_update() {
 /// when its gate closes is a window nothing would ever take down again.
 pub(crate) fn toggle_by_the_toggle_key() {
     commit_config(|config| {
-        let target = match config.preview_mode {
-            PreviewMode::Both => config.toggle_key_target,
-            PreviewMode::HoverOnly | PreviewMode::HoverPromotion => ToggleKeyTarget::HoverOnly,
-            PreviewMode::PinOnly => ToggleKeyTarget::PinOnly,
-        };
+        // The switch the tray's Enable Preview row shows is the one this throws, so the rule
+        // lives on `toggle_key_switch_is_on` alone and the two cannot drift apart.
+        let target = config.toggle_key_target_in_effect();
+        let turn_on = !config.toggle_key_switch_is_on();
         match target {
             ToggleKeyTarget::Both => {
-                let turn_on = !(config.preview_enabled && config.pin_enabled);
                 config.preview_enabled = turn_on;
                 config.pin_enabled = turn_on;
             }
             ToggleKeyTarget::HoverOnly => {
-                config.preview_enabled = !config.preview_enabled;
+                config.preview_enabled = turn_on;
             }
             ToggleKeyTarget::PinOnly => {
-                config.pin_enabled = !config.pin_enabled;
+                config.pin_enabled = turn_on;
             }
         }
     });

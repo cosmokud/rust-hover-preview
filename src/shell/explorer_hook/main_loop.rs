@@ -229,14 +229,16 @@ pub fn run_explorer_hook() {
         let config = cached_config.current();
         // The mode gates *invocation* here and nowhere else in the machinery: a hover is raised
         // only where the mode allows one and its toggle gate is on, and the pointer file is
-        // resolved for the pin key only where the mode allows a pin and its gate is on. Behind
-        // those two doors everything runs as it always did — a standing pin is followed and a
-        // hover's film is kept the way the gates as written say (see `AppConfig::hover_gate_allows`).
-        // `HoverPromotion` passes both doors here — a pin may stand and be followed, and the
-        // pointer file is resolved — and its refusal of the cold press is the viewer's to make
-        // where the press is drained (`cold_pin_invocation_allowed`): the hook cannot tell a
-        // press over a live hover from one over nothing, and does not try.
-        let preview_enabled = config.preview_enabled && config.preview_mode.allows_hover();
+        // resolved for the pin key only where the mode allows a pin and its gate is on. Both
+        // answers come computed from the snapshot (`AppConfig::hover_gate_allows` and
+        // `pin_gate_allows`), so the hook and the viewer read one rule. Behind those two doors
+        // everything runs as it always did — a standing pin is followed and a hover's film is
+        // kept the way the gates as written say. `HoverPromotion` passes both doors here — a pin
+        // may stand and be followed, and the pointer file is resolved — and its refusal of the
+        // cold press is the viewer's to make where the press is drained
+        // (`cold_pin_invocation_allowed`): the hook cannot tell a press over a live hover from
+        // one over nothing, and does not try.
+        let preview_enabled = config.hover_gate_allows;
         let hover_delay_ms = config.hover_delay_ms;
         let trigger_key_mode = config.trigger_key_mode;
         let same_file_rehover_delay_ms = config.same_file_rehover_delay_ms;
@@ -245,7 +247,7 @@ pub fn run_explorer_hook() {
         let trigger_key_enabled = config.trigger_key_enabled;
         let trigger_key_affect_pin_mode = config.trigger_key_affect_pin_mode;
         let tick_ms = config.tick_ms;
-        let pin_enabled = config.pin_enabled && config.preview_mode.allows_pin();
+        let pin_enabled = config.pin_gate_allows;
 
         // One question, two settings: the key either stops previews while it is
         // held, or is the only thing that lets them happen. Either way, what is left
@@ -285,7 +287,15 @@ pub fn run_explorer_hook() {
         let pin_may_stand = a_pin_may_stand(pin_enabled) && !the_key_takes_the_pin_down;
 
         if previews_held_back {
-            if session.reset_for_hold_back() {
+            // The reset always runs, so its one-shot is spent even where the hide itself is
+            // dropped for an owed cold pin press below: a hide not sent here is not replayed later
+            // over the pin the press becomes.
+            let a_preview_was_showing = session.reset_for_hold_back();
+            if a_hold_back_hide_is_taken(
+                a_preview_was_showing,
+                a_cold_pin_promotion_is_owed(),
+                a_pin_press_is_undrained(),
+            ) {
                 hide_preview();
             }
             note_engine_page_drag(session.engine_page_drag);
@@ -1894,6 +1904,21 @@ pub(crate) fn answer_what_the_preview_side_asked() {
 /// hover, and whether a pin survives it is `a_pin_may_stand`'s answer.
 pub(super) fn previews_are_held_back(previews_allowed: bool, preview_enabled: bool) -> bool {
     !previews_allowed || !preview_enabled
+}
+
+/// Whether a held-back tick's one-shot hide is taken: a preview that was showing comes down,
+/// except while a cold pin press is owed a promotion through the synthetic hover it raised, or
+/// a counted pin press has not been drained by the viewer yet — the press is seen but the owed
+/// promotion that follows it is not published, so the hide would take down the hover it is
+/// about to raise. The reset that asks this has already spent the one-shot either way, so a
+/// hide dropped here is gone rather than replayed on a later tick (see
+/// `HookSession::reset_for_hold_back`, `COLD_PIN_PROMOTION_OWED` and `PIN_PRESSES`).
+pub(super) fn a_hold_back_hide_is_taken(
+    a_preview_was_showing: bool,
+    a_cold_pin_is_owed: bool,
+    a_pin_press_is_undrained: bool,
+) -> bool {
+    a_preview_was_showing && !a_cold_pin_is_owed && !a_pin_press_is_undrained
 }
 
 /// Whether a pin may stand, and whether the file under the pointer is resolved for the press that names

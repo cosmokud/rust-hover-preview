@@ -194,6 +194,10 @@ pub(crate) struct ViewerFacts {
     /// processes can read, which is the whole of why it is a wall clock rather than an `Instant` (see
     /// `preview_stall_ms`).
     preview_alive_unix_ms: AtomicU64,
+    /// Whether a cold pin press is owed a promotion through the synthetic hover it raised (see
+    /// `event_loop`'s `cold_promote_owed`). Published so the hook drops its held-back one-shot hide
+    /// before it runs rather than tearing the hover down before it can promote.
+    cold_pin_promotion_owed: AtomicBool,
     /// The boxes a standing pin's own buttons answer a press in, each packed whole, and `NO_REGION`
     /// for the ones this pin has no button in (see `pin_button_covers`).
     pin_buttons: [AtomicU64; PIN_BUTTONS],
@@ -264,6 +268,7 @@ impl ViewerFacts {
             pin_media_left_down: AtomicBool::new(false),
             pin_media_left_presses: AtomicU64::new(0),
             preview_alive_unix_ms: AtomicU64::new(0),
+            cold_pin_promotion_owed: AtomicBool::new(false),
             pin_buttons: [const { AtomicU64::new(NO_REGION) }; PIN_BUTTONS],
         }
     }
@@ -335,6 +340,7 @@ impl ViewerFacts {
         self.pin_media_left_down.store(false, Ordering::Relaxed);
         self.pin_media_left_presses.store(0, Ordering::Relaxed);
         self.preview_alive_unix_ms.store(0, Ordering::Relaxed);
+        self.cold_pin_promotion_owed.store(false, Ordering::Relaxed);
         for btn in &self.pin_buttons {
             btn.store(NO_REGION, Ordering::Relaxed);
         }
@@ -2738,30 +2744,39 @@ pub(crate) fn tray_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
-/// Tell the tray side something, and wake it where it stands.
+/// Tell the tray side something, and wake it where it stands, answering whether the message was
+/// carried — as `send_preview_here` answers for the other direction.
 ///
 /// The send is signalled after the message is in the channel rather than before, so a wait that is
-/// already armed can only be woken by something there is to read.
-pub(crate) fn send_tray(message: TrayMessage) {
+/// already armed can only be woken by something there is to read. A ring with no room still
+/// signals either way — a reader woken by it drains what it has, which makes room for the next —
+/// but the answer is `false` there (and where the channel's own send fails), so a caller holding
+/// state behind the message, as the toggle drain holds a counted press, can keep that state until
+/// a send is carried rather than lose it to a full ring.
+pub(crate) fn send_tray(message: TrayMessage) -> bool {
     if the_rings_carry_messages() {
         // A notice the ring has no room for is dropped rather than waited on: a preview thread that
         // blocked on the tray would be a picture that stopped while a menu was open.
-        if let Some(slot) = SeamMessage::of_tray(&message) {
-            the_run_facts().tray_ring.push(slot, "tray");
-        }
+        let carried = SeamMessage::of_tray(&message)
+            .is_some_and(|slot| the_run_facts().tray_ring.push(slot, "tray"));
         // Safety: an event of this run's own, signalled: nothing here is dereferenced.
         unsafe {
             let _ = SetEvent(tray_channel_event());
         }
-        return;
+        return carried;
     }
 
-    if let Ok(sender) = TRAY_CHANNEL.sender.lock() {
-        let _ = sender.send(message);
+    let sender = TRAY_CHANNEL
+        .sender
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let carried = sender.send(message).is_ok();
+    if carried {
         unsafe {
             let _ = SetEvent(tray_channel_event());
         }
     }
+    carried
 }
 
 /// Everything the preview side has told the tray side since this was last called, in order.
@@ -2855,6 +2870,24 @@ pub(crate) static PIN_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_up);
 /// the ring is a viewer with no pin on screen.
 pub(crate) fn the_pin_is_up() -> bool {
     the_pin_block().is_some()
+}
+
+/// Whether a cold pin press is owed a promotion through its synthetic hover (see
+/// `event_loop::cold_promote_owed`). The hook asks this before its held-back one-shot hide runs, so
+/// the hide cannot take the hover down — and move `HIDDEN_EPOCH` under its load — before that press
+/// settles into the pin it is owed.
+pub(crate) static COLD_PIN_PROMOTION_OWED: Fact<AtomicBool> =
+    Fact::of(|facts| &facts.cold_pin_promotion_owed);
+
+/// Publish whether a cold pin press is owed a promotion through its synthetic hover.
+pub(crate) fn publish_cold_pin_promotion_owed(owed: bool) {
+    COLD_PIN_PROMOTION_OWED.store(owed, Ordering::Release);
+}
+
+/// Whether a cold pin press is owed a promotion through its synthetic hover (see
+/// `COLD_PIN_PROMOTION_OWED`).
+pub(crate) fn a_cold_pin_promotion_is_owed() -> bool {
+    COLD_PIN_PROMOTION_OWED.load(Ordering::Acquire)
 }
 
 /// The block a pin is up in, or nothing where no pin is up: the block whose `pin_up` is set (see
@@ -3389,7 +3422,7 @@ pub(crate) static PIN_PRESSES: Fact<AtomicU32> = Fact::of(|facts| &facts.pin_pre
 ///
 /// The run's own rather than a block's: the setting a press turns is one setting, and a count in every
 /// block would be a preview loop reading it in each of the windows standing, which is finding the flip
-/// made twice (see `take_preview_toggle_presses`).
+/// made twice (see `preview_toggle_presses_pending`).
 pub(crate) static TOGGLE_PRESSES: RunFact<AtomicU32> = RunFact::of(|facts| &facts.toggle_presses);
 
 /// Wheel notches turned where no preview claimed them, counted by the run's one wheel hook.
@@ -3416,9 +3449,43 @@ pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
 }
 
-/// Preview-shortcut presses since this was last called (see `TOGGLE_PRESSES`).
-pub(crate) fn take_preview_toggle_presses() -> u32 {
-    TOGGLE_PRESSES.swap(0, Ordering::AcqRel)
+/// Whether a pin-key press has been counted and the viewer has not drained it yet (see
+/// `PIN_PRESSES`).
+///
+/// The hook reads this beside `a_cold_pin_promotion_is_owed`: a press counted between two
+/// viewer ticks has not raised its synthetic hover or published the owed promotion either, so
+/// it is a press the viewer still has to answer rather than one the hook may hide over.
+pub(crate) fn a_pin_press_is_undrained() -> bool {
+    PIN_PRESSES.load(Ordering::Acquire) != 0
+}
+
+/// Preview-shortcut presses counted and not yet consumed (see `TOGGLE_PRESSES`).
+///
+/// The drain that sends one tray message per press bounds its pass by this count and claims
+/// each press one at a time (see `claim_one_preview_toggle_press`): taking the whole count
+/// first lost every press whose send found the tray ring full.
+pub(crate) fn preview_toggle_presses_pending() -> u32 {
+    TOGGLE_PRESSES.load(Ordering::Acquire)
+}
+
+/// Claim one counted preview-shortcut press, answering whether there was one to claim.
+///
+/// The claim is the atomic decrement the old whole-count swap made, one press at a time: a
+/// second preview loop standing (a detached window's) cannot claim the same press, so it
+/// cannot send its message twice. The drain sends for a claimed press and puts it back
+/// (`requeue_one_preview_toggle_press`) where the send was not carried, so a press is spent
+/// only once it is on its way to the tray and a failed send leaves it for the next tick.
+pub(crate) fn claim_one_preview_toggle_press() -> bool {
+    TOGGLE_PRESSES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            (pending != 0).then_some(pending - 1)
+        })
+        .is_ok()
+}
+
+/// Put one claimed preview-shortcut press back (see `claim_one_preview_toggle_press`).
+pub(crate) fn requeue_one_preview_toggle_press() {
+    TOGGLE_PRESSES.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The pin key's main keys that are held, as a bit per chord slot.

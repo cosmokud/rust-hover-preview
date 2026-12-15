@@ -307,6 +307,14 @@ pub(super) fn hidden_epoch() -> u64 {
     }
 }
 
+/// Whether a hide has moved the count since a load was started: the one comparison that
+/// decides whether a load's frame is still wanted (see `HIDDEN_EPOCH`). The hook drops its
+/// held-back one-shot hide while a cold press is owed, so an owed press's load keeps the
+/// count it started under and its frame stays wanted for the promotion.
+pub(super) fn a_hide_moved_the_epoch(hidden_epoch: u64, load_epoch: u64) -> bool {
+    hidden_epoch != load_epoch
+}
+
 /// Whether a load is still the one the pointer asked for, `hidden` being the guard
 /// the caller is holding the answer under (see `HIDDEN_EPOCH`): a hide that has run
 /// since the load started is the pointer having left it, and the frame it lands
@@ -317,7 +325,7 @@ pub(super) fn hover_still_wanted(
 ) -> bool {
     hidden
         .as_ref()
-        .map(|epoch| **epoch == pl.hide_epoch)
+        .map(|epoch| !a_hide_moved_the_epoch(**epoch, pl.hide_epoch))
         .unwrap_or(true)
 }
 

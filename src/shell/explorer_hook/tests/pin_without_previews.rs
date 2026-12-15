@@ -54,3 +54,51 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
         "and neither may stand nor up is the plain no-previews run the cold pin is taken up in"
     );
 }
+
+/// **A held-back tick's one-shot hide is dropped while a cold pin press is owed a promotion.**
+/// The press's synthetic hover is not torn down before it promotes; the reset that asks this
+/// still runs and spends the one-shot, so no hide is replayed later at the pin. Every other
+/// held-back tick hides a preview that was showing as before.
+#[test]
+fn a_hold_back_hide_is_dropped_only_for_an_owed_cold_pin() {
+    assert!(
+        a_hold_back_hide_is_taken(true, false, false),
+        "a preview showing on a held-back tick is hidden when no cold pin is owed"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(true, true, false),
+        "the held-back one-shot hide is dropped while a cold pin press is owed its promotion"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(false, false, false),
+        "and with nothing showing there is no hide to send"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(false, true, false),
+        "nor while a cold pin is owed and the hook session had no hover state"
+    );
+}
+
+/// **A counted pin press the viewer has not drained is a press still to be answered.** The hook
+/// can read the owed flag as false between the press being counted and the viewer publishing its
+/// promotion, so an undrained press drops the held-back one-shot hide exactly as an owed one
+/// does: the hover is kept for the synthetic hover the viewer is about to raise.
+#[test]
+fn a_hold_back_hide_is_dropped_while_a_counted_pin_press_is_undrained() {
+    assert!(
+        !a_hold_back_hide_is_taken(true, false, true),
+        "a preview showing on a held-back tick stays while a counted pin press is undrained"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(true, true, true),
+        "and the same holds when the owed promotion is already published"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(false, false, true),
+        "with nothing showing there is still no hide to send"
+    );
+    assert!(
+        a_hold_back_hide_is_taken(true, false, false),
+        "once the press is drained the held-back hide is taken as before"
+    );
+}

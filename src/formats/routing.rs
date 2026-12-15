@@ -473,10 +473,40 @@ pub fn custom_preset_for<'a>(
     crate::config::config::custom_preset_for(config, path)
 }
 
+/// The custom preset that claims `path` and the full path of the program that draws it,
+/// resolved through `resolve`: the one rule `show`, `open_fully`, `a_preset_claims` and
+/// `is_custom_preview` all ask, so a preset whose program does not resolve claims nothing on
+/// every road.
+pub fn custom_preset_that_draws(
+    path: &Path,
+    config: &AppConfig,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Option<(crate::config::config::CustomPreset, String)> {
+    let preset = custom_preset_for(path, config)?.clone();
+    resolve_a_custom_presets_program(preset, resolve)
+}
+
+/// A custom preset already claimed, with the full path of its program resolved through
+/// `resolve` (see `custom_preset_that_draws`). Kept apart so a caller that snapshots the preset
+/// under the configuration's lock can release it before resolving the program.
+pub fn resolve_a_custom_presets_program(
+    preset: crate::config::config::CustomPreset,
+    resolve: impl FnOnce(&str) -> Option<String>,
+) -> Option<(crate::config::config::CustomPreset, String)> {
+    let exe = resolve(preset.exe_path()?)?;
+    Some((preset, exe))
+}
+
 /// Whether a custom preview is what a file is: the question the hook, the loader, the layout and
-/// the pin each ask before they ask anything else about it.
+/// the pin each ask before they ask anything else about it. A preset whose program does not
+/// resolve on this machine claims nothing, matching `show` and the cold press roads.
 pub fn is_custom_preview(path: &Path, config: &AppConfig) -> bool {
-    custom_preset_for(path, config).is_some()
+    custom_preset_that_draws(
+        path,
+        config,
+        crate::ui::preview_window::custom_preview_resolved_exe,
+    )
+    .is_some()
 }
 
 /// The same question, of a file whose directory entry the caller has already read.

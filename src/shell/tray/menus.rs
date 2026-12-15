@@ -60,9 +60,9 @@ use super::submenus::{
     append_pin_qol_menu, append_pin_seek_menu_renamed, append_playlist_menu,
     append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_video_engine_menu,
     cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
-    pin_scaling_label, pin_update_label, preview_mode_label, remember_volume_label,
-    system_menu_label, timing_delay_menu, toggle_key_menu_label, toggle_key_target_label,
-    update_available_label, MenuGuard, MF_RADIOCHECK,
+    pin_mode_menu_label, pin_scaling_label, pin_update_label, preview_mode_label,
+    remember_volume_label, system_menu_label, timing_delay_menu, toggle_key_menu_label,
+    toggle_key_target_label, update_available_label, MenuGuard, MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
@@ -180,10 +180,10 @@ pub(super) unsafe fn populate_context_menu(
 ) -> Option<()> {
     // Add "Enable Preview" with checkmark, naming the key that throws the same switch from
     // Explorer so the shortcut is visible where the setting is.
-    let preview_enabled = snap.preview_enabled;
+    let enable_preview_checked = snap.toggle_key_switch_is_on();
     let toggle_key = snap.toggle_key.as_str();
     let enable_flags = MF_STRING
-        | if preview_enabled {
+        | if enable_preview_checked {
             MF_CHECKED
         } else {
             MF_UNCHECKED
@@ -540,7 +540,11 @@ pub(super) unsafe fn populate_context_menu(
     // `append_pin_qol_menu`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
 
-    let _ = pin_menu_guard.append_to(menu, MF_STRING, w!("Pin Mode"));
+    // The row names the key that takes a pin up, as **Enable Preview** and **Toggle Key**
+    // name theirs, so the shortcut is visible where the settings it pins are.
+    let pin_label = pin_mode_menu_label(&snap.pin_key);
+    let pin_label_wide: Vec<u16> = pin_label.encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = pin_menu_guard.append_to(menu, MF_STRING, PCWSTR(pin_label_wide.as_ptr()));
 
     // Add the "Preview Types" submenu: one gate per kind of preview, on by
     // default, in three groups — what is looked at and heard, what is

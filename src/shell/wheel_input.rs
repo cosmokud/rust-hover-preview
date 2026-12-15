@@ -45,7 +45,7 @@ use crate::shell::explorer_hook::{
     a_press_puts_us_behind, a_window_of_ours_stands, our_window_stands_over_everything,
     press_is_inside_ours, the_pick_road_answers,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// Thread running the hook's message pump, published so shutdown can wake it.
-static WHEEL_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static WHEEL_THREAD: super::hook_thread::HookThread = super::hook_thread::HookThread::new();
 
 /// Whether a notch inside a region this app published is this app's to take (see
 /// `wheel_hook_proc`).
@@ -90,12 +90,7 @@ fn control_is_down() -> bool {
 
 /// Starts the hook thread; `main` joins the returned handle after `request_stop`.
 pub fn spawn_wheel_watcher() -> std::thread::JoinHandle<()> {
-    super::hook_thread::spawn(
-        &WHEEL_THREAD_ID,
-        WH_MOUSE_LL,
-        Some(wheel_hook_proc),
-        "mouse wheel",
-    )
+    WHEEL_THREAD.spawn(WH_MOUSE_LL, Some(wheel_hook_proc), "mouse wheel")
 }
 
 /// Zero-alloc stack `[u16; 64]` class-name equality check for low-level hook callbacks.
@@ -175,7 +170,7 @@ fn note_a_press(point: POINT) {
 
 /// Wakes the hook thread's message pump so `main` can join it.
 pub fn request_stop() {
-    super::hook_thread::request_stop(&WHEEL_THREAD_ID)
+    WHEEL_THREAD.request_stop()
 }
 
 /// The hook's own procedure, `pub(crate)` so that a test can hand it a wheel message the way the

@@ -3,12 +3,12 @@
 
 A setting marked `(Default)` is what an untouched setting would be. The check or radio mark shows what is set now.
 
-- **Enable Preview** — Turn the hover gate on or off. The row names the shortcut that throws the same switch wherever it is pressed — `Enable Preview (F7)` unless `toggle_key` names another key.
+- **Enable Preview** — Turn the toggle key's switch on or off: the gate(s) **Preview Mode** and **Toggle Key** name — the hover gate in **Hover Preview Only** / **Hover Preview + Promotion**, the pin gate in **Pin Mode Only**, and whatever target **Both Mode** names. The row names the shortcut that throws the same switch wherever it is pressed — `Enable Preview (F7)` unless `toggle_key` names another key.
 - **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates. Changing the mode turns both gates back on.
   - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
   - **Hover Preview + Promotion** — Hovers exactly as in **Hover Preview Only**, but the pin key still promotes one: pressed while a hover preview is alive (settled, or still loading — then the moment it settles) it turns that hover into the pin, custom previews included. Pressed with nothing on screen it pins nothing; there is no cold pin in this mode.
   - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
-  - **Pin Mode Only** — No hover is raised, whatever the hover gate holds; the pin key names the file under the pointer and pins it directly.
+  - **Pin Mode Only** — Hovers are never raised by the pointer, whatever the hover gate holds; the pin key names the file under the pointer and pins it. A press with nothing on screen loads the hover that file would have had behind the pin and promotes it the moment it settles, as in every other mode that takes a cold pin, with the cold road kept only as the fallback for a file no hover settles on.
   - **Trigger Key (Alt)** — The key is named in the item.
     - **Enable Trigger Key** — Whether the key is watched.
     - **Affect Pin Mode** — Off by default, and off at the start.
@@ -18,7 +18,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
   - **Toggle Key (F7)** — What one press of the key turns on and off under the mode: a gate after the mode, kept in the file until pressed again. Greyed while any mode but **Both Mode** stands, there being only the one gate under it to flip — in **Hover Preview + Promotion** the hover gate, so a pin already standing (or detached) stays up through it, but nothing can be promoted while hovers are off, there being no hover anywhere to promote.
     - **Toggle Both Modes** — Both gates turn together: on, unless both are already on.
-    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it.
+    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it. Choosing this target under **Both Mode** restores a pin gate that was turned off under another target, which this target could not turn back on and no row would show.
     - **Toggle Pin Mode Only** — Only the pin gate turns.
 - **Pin Mode** — Everything about pinning, in one place.
   - The pin key (**Mouse3, Space** by default, set by `pin_key`) —

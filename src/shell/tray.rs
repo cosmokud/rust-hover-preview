@@ -109,10 +109,10 @@ use submenus::{
     bitmap_scale_label, cache_size_label, dds_background_at, document_scale_at,
     document_scale_label, enable_preview_label, end_of_file_label, engine_idle_at,
     engine_idle_label, html_background_at, install_row, pin_key_label, pin_minimize_label,
-    pin_mode_audio_seek_label, pin_nav_label, pin_scaling_label, pin_update_label,
-    preview_mode_label, remember_volume_label, system_menu_label, timing_delay_menu,
-    toggle_key_menu_label, toggle_key_target_label, update_available_label, video_engine_label,
-    video_path_items, zoom_background_at, MF_RADIOCHECK,
+    pin_mode_audio_seek_label, pin_mode_menu_label, pin_nav_label, pin_scaling_label,
+    pin_update_label, preview_mode_label, remember_volume_label, system_menu_label,
+    timing_delay_menu, toggle_key_menu_label, toggle_key_target_label, update_available_label,
+    video_engine_label, video_path_items, zoom_background_at, MF_RADIOCHECK,
 };
 
 #[cfg(test)]

@@ -2622,7 +2622,16 @@ pub(super) unsafe fn take_up_a_cold_pin(
     // itself where an engine's page is the picture, until the page is on the screen. The load's
     // install then swaps the real frame in — the press is answered at once, and at no point is
     // the backdrop standing where the file belongs.
+    //
+    // **The arrival's band is held before the show.** `show_pinned_window` places the window in the
+    // band `band_place` names, and a hold taken only after it would leave the stand-in's first
+    // placement in the ordinary band — under the listing the press was made in — and raise it only
+    // once the show had returned (see `hold_the_band_for_the_arrival` and `note_the_pin_arrived`).
+    hold_the_band_for_the_arrival();
     show_pinned_window(hwnd);
+    // A film adopted cold is told whose setting governs its window now, as a hover's is
+    // (see `settle_pinned_mpv_ontop`).
+    settle_pinned_mpv_ontop();
     place_pinned_siblings();
     publish_pointer_hold(pinned_window());
 
@@ -2910,16 +2919,38 @@ pub(super) fn a_cold_pins_plan(path: &Path) -> Option<PinUpdate> {
 /// The answer whatever owed a cold pin's file its box has given, which is the pin arriving where the file really
 /// has a box.
 ///
-/// `false` is an answer that was not this file's, and the caller goes on to treat it as a hover's. Otherwise the
-/// file is asked what it still owes — the same question the press asked (see `a_cold_pins_file_is_owed`), of the
-/// box the measure now answers with — and what comes of it is one of three things: still a wait, so nothing is
-/// built and the wait goes on; nothing here draws the file, so nothing is built either; or a box is in hand, and
-/// **the pin is taken up at it** and loaded for it on the next tick (see `take_up_a_cold_pin` and `PinLoad`).
+/// `NotThisFiles` is an answer that was not this file's, and the caller goes on to treat it as a hover's.
+/// Otherwise the file is asked what it still owes — the same question the press asked (see
+/// `a_cold_pins_file_is_owed`), of the box the measure now answers with — and what comes of it is one of three
+/// things: still a wait, so nothing is built and the wait goes on; nothing here draws the file, so nothing is
+/// built either; or a box is in hand, and **the pin is taken up at it** and loaded for it on the next tick (see
+/// `take_up_a_cold_pin` and `PinLoad`).
 ///
 /// **Nothing was stood up while the wait was out**, so what this raises is the pin's first window and never a
 /// second one over a wait's own: a press answered here is a press over nothing, which is what
 /// `a_cold_press_raises_a_window` says, and a press that raised a window some other way is left alone rather
 /// than built over.
+///
+/// The answer says whether it was this file's and whether it actually raised a window, so the loop can hold
+/// the band for an arrival that came off the wait as it does for one the press raised directly (see
+/// `note_the_pin_arrived`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ColdPinAnswer {
+    NotThisFiles,
+    Answered,
+    Raised,
+}
+
+impl ColdPinAnswer {
+    pub(super) fn answered(self) -> bool {
+        !matches!(self, Self::NotThisFiles)
+    }
+
+    pub(super) fn raised(self) -> bool {
+        matches!(self, Self::Raised)
+    }
+}
+
 pub(super) fn take_a_cold_pins_answer(
     hwnd: HWND,
     path: &Path,
@@ -2928,9 +2959,9 @@ pub(super) fn take_a_cold_pins_answer(
     waiting: &mut Option<PathBuf>,
     load: &mut Option<PinLoad>,
     request: &mut Option<PreviewMessage>,
-) -> bool {
+) -> ColdPinAnswer {
     if waiting.as_deref() != Some(path) {
-        return false;
+        return ColdPinAnswer::NotThisFiles;
     }
 
     if !ok {
@@ -2941,7 +2972,7 @@ pub(super) fn take_a_cold_pins_answer(
         if pinned() {
             *request = Some(end_pin_state(Reason::MediaGone));
         }
-        return true;
+        return ColdPinAnswer::Answered;
     }
 
     // The display the pin is taken up on, read the way the press read it: a point under the hand is the
@@ -2953,29 +2984,30 @@ pub(super) fn take_a_cold_pins_answer(
     match a_cold_pins_file_is_owed(path, generation, bounds.room(), shape, waiting) {
         // A second reader still owes its box, and the wait the loop watches for is already out (see
         // `pin_cold_wait`).
-        ColdPinOwed::TheBox => true,
+        ColdPinOwed::TheBox => ColdPinAnswer::Answered,
         ColdPinOwed::Nothing => {
             if pinned() {
                 *request = Some(end_pin_state(Reason::MediaGone));
             }
-            true
+            ColdPinAnswer::Answered
         }
         ColdPinOwed::TheFile => {
             // A window that is already up is taken up by nothing: the take-up is the pin arriving, and one a
             // press raised some other way while the wait was out is shown the file it has (see
             // `a_cold_press_raises_a_window`).
-            let raised = a_cold_press_raises_a_window().then(|| {
+            let raised_window = a_cold_press_raises_a_window().then(|| {
                 // Safety: the take-up is the loop's own and answers the window this message arrived with.
                 unsafe { take_up_a_cold_pin(hwnd, path, at, generation, bounds.room(), waiting) }
             });
 
             // What is loaded next is for the box the take-up just installed, and the plan is the one a swap
             // begins with (see `a_cold_pins_plan`).
-            if matches!(raised, Some(Some(()))) {
+            if matches!(raised_window, Some(Some(()))) {
                 *load = a_cold_pins_plan(path).map(|update| PinLoad::start(path, update, None));
+                ColdPinAnswer::Raised
+            } else {
+                ColdPinAnswer::Answered
             }
-
-            true
         }
     }
 }
@@ -2983,6 +3015,26 @@ pub(super) fn take_a_cold_pins_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Each `ColdPinAnswer` says whether the wait was answered and whether a window was
+    /// raised.** `NotThisFiles` leaves the answer for the hover the message belongs to;
+    /// `Answered` spends the wait without a window; `Raised` spends it and notes the arrival.
+    #[test]
+    fn cold_pin_answers_map_to_their_answered_and_raised_handling() {
+        let cases = [
+            (ColdPinAnswer::NotThisFiles, false, false),
+            (ColdPinAnswer::Answered, true, false),
+            (ColdPinAnswer::Raised, true, true),
+        ];
+        for (answer, answered, raised) in cases {
+            assert_eq!(
+                answer.answered(),
+                answered,
+                "`{answer:?}` answered is {answered}"
+            );
+            assert_eq!(answer.raised(), raised, "`{answer:?}` raised is {raised}");
+        }
+    }
 
     /// The wait a pin load spends on a whole document ends where the owing ends: a whole
     /// conversion turned down (the `-full` mark) and a whole document already in hand both

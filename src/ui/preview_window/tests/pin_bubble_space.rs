@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
     SendMessageW, ShowWindow, GW_HWNDPREV, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
     SW_SHOWNOACTIVATE, WA_ACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD,
-    WS_POPUP,
+    WS_EX_LAYERED, WS_POPUP,
 };
 
 /// A SPACE with a focused bubble holds a film or a sound, and nothing else.
@@ -634,10 +634,30 @@ unsafe fn a_window_inside(frame: HWND) -> HWND {
 ///
 /// The caller holds the pin tests' lock and puts back every global written here: the handle the pin
 /// is drawn by, the bubble's, the one saying a bubble was carried, the setting, and the pin itself.
+/// The pin's window is layered, as the window the app draws a pin in is: a showing whose window
+/// is down is gated on its paint reaching the window (`UpdateLayeredWindow`, which only a layered
+/// window can take), so a plain window of the test's own would hold the pin down where the restore
+/// is asked to put it up. A window of the suite's own is not used for it: that road lays its alpha
+/// down with `SetLayeredWindowAttributes`, a constant alpha `UpdateLayeredWindow` cannot paint
+/// over, and this window is to be painted by it.
 ///
 /// Safety: both windows are the caller's to destroy.
 unsafe fn a_pin_put_away_into_its_bubble() -> (HWND, HWND) {
-    let pin_hwnd = a_window_of_the_tests_own();
+    let pin_hwnd = CreateWindowExW(
+        WS_EX_LAYERED,
+        w!("STATIC"),
+        w!(""),
+        WS_POPUP,
+        NOWHERE,
+        NOWHERE,
+        320,
+        240,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("a window of the test's own, layered");
     PREVIEW_HWND.store(pin_hwnd.0 as isize, Ordering::SeqCst);
     let in_front = a_window_of_the_tests_own();
     let _ = ShowWindow(pin_hwnd, SW_SHOWNOACTIVATE);
@@ -1068,6 +1088,34 @@ fn an_update_brings_a_pin_put_away_into_its_bubble_back_on_top() {
         config.pin_update_move_to_top = move_to_top;
     }
     stand_pin(previous_pin);
+}
+
+/// **One gate decides whether a pin may hold the front**, for the arrival's band hold and the
+/// front a take-up, a pick and a restore owe alike: a pin that is up, not Always On Top, not
+/// collapsed and with `Move To Top` on. A road that asked its own copy could arm one half and not
+/// the other.
+#[test]
+fn a_pin_may_hold_the_front_asks_one_gate_for_the_arrival_and_the_arm() {
+    assert!(
+        a_pin_may_hold_the_front(true, false, false, true),
+        "an ordinary pin that is up may hold the front"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(false, false, false, true),
+        "a pin that is not up holds nothing"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, true, false, true),
+        "an Always On Top pin already owns its band"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, false, true, true),
+        "a collapsed pin has no window in any band"
+    );
+    assert!(
+        !a_pin_may_hold_the_front(true, false, false, false),
+        "and with Move To Top off a pin owes nothing to the front"
+    );
 }
 
 /// A preview update brings a pin in front of the listing while the user is in it, and the band it
@@ -1649,6 +1697,7 @@ fn a_pin_raised_for_a_pick_answers_for_the_front_while_the_grace_lasts() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: in_front,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), pin_hwnd) };
     assert!(
@@ -1710,6 +1759,7 @@ fn a_pin_raised_for_a_pick_answers_for_the_front_while_the_grace_lasts() {
         until: Instant::now(),
         band_until: Instant::now(),
         listing: in_front,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), in_front) };
     assert!(owed.is_none(), "a grace that has run out is dropped");
@@ -1817,6 +1867,7 @@ fn a_pick_chases_the_listing_when_the_activation_lands_after_its_raise() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pinned_window(), &mut owed, Instant::now(), listing) };
     unsafe { settle_z_order() };
@@ -1931,6 +1982,7 @@ fn a_pick_holds_the_pin_over_the_listing_until_the_click_activates_it() {
         until: pressed + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     unsafe {
         keep_pin_at_the_front(
@@ -2051,6 +2103,7 @@ fn a_band_held_for_a_pick_goes_back_behind_the_window_the_user_moved_to() {
         until: Instant::now(),
         band_until: Instant::now(),
         listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };
@@ -2281,6 +2334,7 @@ fn a_pick_whose_band_the_desktop_did_not_give_is_still_owed_the_front() {
         until: pressed + PIN_RAISE_GRACE + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     arm_pin_to_the_front();
     PIN_BAND_HELD.store(true, Ordering::SeqCst);
@@ -2314,6 +2368,35 @@ fn a_pick_whose_band_the_desktop_did_not_give_is_still_owed_the_front() {
         config.pin_update_move_to_top = move_to_top;
     }
     stand_pin(previous_pin);
+}
+
+/// **A late file never moves an arrival's clocks backwards**: the long hold an arriving pin
+/// began keeps its `until`, and the band's own grace is left as it was (see
+/// `extend_pin_front_owed` and `PinFrontOwed`).
+#[test]
+fn an_arrivals_debt_is_never_shortened_by_a_late_file() {
+    let pressed = Instant::now();
+    let listing = HWND(ptr::null_mut());
+    let mut owed = Some(PinFrontOwed {
+        until: pressed + A_PRESS_BAND_IS_HELD_FOR,
+        band_until: pressed + PIN_RAISE_GRACE,
+        listing,
+        arriving: true,
+    });
+    let arrival_until = owed.expect("an arrival debt to extend").until;
+    let band_until = owed.expect("an arrival debt to extend").band_until;
+
+    extend_pin_front_owed(&mut owed);
+    let owed = owed.expect("the arrival debt is still owed");
+    assert_eq!(
+        owed.until, arrival_until,
+        "the arrival's long clock is not cut down to a pick's grace"
+    );
+    assert_eq!(
+        owed.band_until, band_until,
+        "and the band's own grace stays where the arrival set it"
+    );
+    assert!(owed.arriving, "the debt is still the arrival hold");
 }
 
 /// A band held for a pick is given back on the press's own clock, however long the file it named takes
@@ -2382,6 +2465,7 @@ fn a_band_held_for_a_pick_is_given_back_on_the_presss_own_clock() {
         until: pressed + PIN_RAISE_GRACE,
         band_until: pressed + PIN_RAISE_GRACE,
         listing,
+        arriving: false,
     });
     extend_pin_front_owed(&mut owed);
     let owed = owed.expect("a pick's grace is still owed for the file on its way");
@@ -2513,6 +2597,7 @@ fn a_pick_answers_only_the_listing_its_click_was_made_in() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: picked_in,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };
@@ -2602,6 +2687,7 @@ fn a_pick_whose_listing_is_gone_answers_for_nothing() {
         until: Instant::now() + PIN_RAISE_GRACE,
         band_until: Instant::now() + PIN_RAISE_GRACE,
         listing: closed_listing,
+        arriving: false,
     });
     unsafe { keep_pin_at_the_front(pin_hwnd, &mut owed, Instant::now(), moved_to) };
     unsafe { settle_z_order() };

@@ -28,14 +28,14 @@ use super::commands::{
     set_text_font_scale, set_text_scale, set_theme, set_theme_from_menu, set_tick_ms,
     set_toggle_key_target, set_trigger_key_mode, set_vector_background, set_vector_scale,
     set_video_engine, set_video_scale, set_video_volume, set_webview_idle, set_zoom_background,
-    toggle_browse_dialog_preview, toggle_bypass_placement, toggle_check_for_updates,
-    toggle_custom_preview_enabled, toggle_elevate_hand_offs, toggle_everything_previews,
-    toggle_loop, toggle_metadata, toggle_normalize_video_volume, toggle_normalize_volume,
-    toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
+    toggle_browse_dialog_preview, toggle_by_the_toggle_key, toggle_bypass_placement,
+    toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
+    toggle_everything_previews, toggle_loop, toggle_metadata, toggle_normalize_video_volume,
+    toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
     toggle_pin_camera_follows, toggle_pin_ctrl_right_click_menu, toggle_pin_pause_audio,
     toggle_pin_pause_video, toggle_pin_playlist_always_open, toggle_pin_shuffle,
     toggle_pin_update_enabled, toggle_pin_update_move_to_top, toggle_pin_update_on_hover,
-    toggle_preview_enabled, toggle_preview_type, toggle_prioritize_keyboard, toggle_q_dir_previews,
+    toggle_preview_type, toggle_prioritize_keyboard, toggle_q_dir_previews,
     toggle_remember_audio_volume, toggle_remember_video_volume, toggle_render_html,
     toggle_respect_away_timer, toggle_run_as_administrator, toggle_silent_auto_update,
     toggle_startup, toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
@@ -285,8 +285,10 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_SILENT_AUTO_UPDATE => {
                         toggle_silent_auto_update();
                     }
+                    // The tray's Enable Preview row throws the same switch as the toggle key:
+                    // the gate(s) the mode and target name (see `toggle_by_the_toggle_key`).
                     ID_TRAY_ENABLE => {
-                        toggle_preview_enabled();
+                        toggle_by_the_toggle_key();
                     }
                     // The `Preview Mode` submenu's four answers: what this run shows at all,
                     // the gate in front of the toggle key's two gates (see `set_preview_mode`).
