@@ -3363,18 +3363,28 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = take_a_cold_pins_answer(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                            );
+                            if cold_answer.raised() {
+                                note_the_pin_arrived(
+                                    &mut pin_front_owed,
+                                    &mut pin_press_band_until,
+                                );
+                            }
+                            if !cold_answer.answered()
+                                && latest_preview_msg.is_none()
+                                && page_ready.is_none()
+                            {
+                                page_ready = Some((path, generation, ok));
+                            }
                         }
                     }
                     PreviewMessage::VideoProbed { path, generation } => {
@@ -3390,7 +3400,7 @@ pub fn run_preview_window() {
                         } else if session.pin_cold_wait() == Some(path.as_path()) {
                             // The cold pin's file has the box the probe owed it: the pin is taken up at it here, and
                             // the wait is over (see `take_a_cold_pins_answer`).
-                            take_a_cold_pins_answer(
+                            let cold_answer = take_a_cold_pins_answer(
                                 hwnd,
                                 &path,
                                 true,
@@ -3399,6 +3409,12 @@ pub fn run_preview_window() {
                                 &mut pin_load,
                                 &mut pin_request,
                             );
+                            if cold_answer.raised() {
+                                note_the_pin_arrived(
+                                    &mut pin_front_owed,
+                                    &mut pin_press_band_until,
+                                );
+                            }
                         } else if latest_preview_msg.is_none() && video_probed.is_none() {
                             // Held apart the way a render's answer is: it is not a hover to
                             // act on but an answer about the one that is waiting. An answer
@@ -3508,7 +3524,7 @@ pub fn run_preview_window() {
                             // The measure a cold pin's file was owed has answered: a box is what the file is
                             // loaded for, and no box at all is a file nothing here will lay out (see
                             // `take_a_cold_pins_answer`).
-                            take_a_cold_pins_answer(
+                            let cold_answer = take_a_cold_pins_answer(
                                 hwnd,
                                 &path,
                                 size.is_some(),
@@ -3517,6 +3533,12 @@ pub fn run_preview_window() {
                                 &mut pin_load,
                                 &mut pin_request,
                             );
+                            if cold_answer.raised() {
+                                note_the_pin_arrived(
+                                    &mut pin_front_owed,
+                                    &mut pin_press_band_until,
+                                );
+                            }
                         } else if latest_preview_msg.is_none() && measure_probed.is_none() {
                             // And a measured box, held apart with the box itself: what is waiting
                             // on it is a hover, and the box is what that hover is laid out with
@@ -3546,18 +3568,28 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = take_a_cold_pins_answer(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                            );
+                            if cold_answer.raised() {
+                                note_the_pin_arrived(
+                                    &mut pin_front_owed,
+                                    &mut pin_press_band_until,
+                                );
+                            }
+                            if !cold_answer.answered()
+                                && latest_preview_msg.is_none()
+                                && page_ready.is_none()
+                            {
+                                page_ready = Some((path, generation, ok));
+                            }
                         }
                     }
                     PreviewMessage::PeazipReady {
@@ -3574,18 +3606,28 @@ pub fn run_preview_window() {
                             ok,
                             session.pin_awaiting_box_mut(),
                             &mut pin_pick,
-                        ) && !take_a_cold_pins_answer(
-                            hwnd,
-                            &path,
-                            ok,
-                            current_generation,
-                            session.pin_cold_wait_mut(),
-                            &mut pin_load,
-                            &mut pin_request,
-                        ) && latest_preview_msg.is_none()
-                            && page_ready.is_none()
-                        {
-                            page_ready = Some((path, generation, ok));
+                        ) {
+                            let cold_answer = take_a_cold_pins_answer(
+                                hwnd,
+                                &path,
+                                ok,
+                                current_generation,
+                                session.pin_cold_wait_mut(),
+                                &mut pin_load,
+                                &mut pin_request,
+                            );
+                            if cold_answer.raised() {
+                                note_the_pin_arrived(
+                                    &mut pin_front_owed,
+                                    &mut pin_press_band_until,
+                                );
+                            }
+                            if !cold_answer.answered()
+                                && latest_preview_msg.is_none()
+                                && page_ready.is_none()
+                            {
+                                page_ready = Some((path, generation, ok));
+                            }
                         }
                     }
                     other => {
@@ -3700,7 +3742,7 @@ pub fn run_preview_window() {
             // pick (see `take_a_cold_pins_answer`).
             if let Some(path) = session.pin_cold_wait().map(Path::to_path_buf) {
                 if let Some(drawn) = engine_page_answer(&path) {
-                    take_a_cold_pins_answer(
+                    let cold_answer = take_a_cold_pins_answer(
                         hwnd,
                         &path,
                         drawn,
@@ -3709,6 +3751,9 @@ pub fn run_preview_window() {
                         &mut pin_load,
                         &mut pin_request,
                     );
+                    if cold_answer.raised() {
+                        note_the_pin_arrived(&mut pin_front_owed, &mut pin_press_band_until);
+                    }
                 }
             }
 
@@ -5382,25 +5427,7 @@ pub fn run_preview_window() {
                         // `PinFrontOwed` and `keep_pin_at_the_front`). Nothing is held past that
                         // clock, and a pin `Always On Top` owns its band already.
                         if arriving {
-                            raise_pinned_preview(pinned_window(), true);
-                            let pressed = Instant::now();
-                            pin_press_band_until = Some(pressed + A_PRESS_BAND_IS_HELD_FOR);
-                            // The listing the press landed in, asked rather than read off the
-                            // foreground: see `the_listing_a_take_up_was_pressed_in`.
-                            let listing = the_listing_a_take_up_was_pressed_in(pinned_window());
-                            note_pin_trace!(
-                                "take-up holds the band for one press's grace, listing {}",
-                                pin_trace::window_name(listing)
-                            );
-                            pin_front_owed = Some(PinFrontOwed {
-                                // The answer's clock is the long one: a listing Explorer activates
-                                // after the band is gone is chased from the tick (see
-                                // `A_PRESS_BAND_IS_HELD_FOR`), while the band itself goes back on the
-                                // press's own grace — never moved on by the chase.
-                                until: pressed + A_PRESS_BAND_IS_HELD_FOR,
-                                band_until: pressed + PIN_RAISE_GRACE,
-                                listing,
-                            });
+                            note_the_pin_arrived(&mut pin_front_owed, &mut pin_press_band_until);
                         }
                     }
                     // The pin key's other answer: a press with no preview on screen — nothing hovered, and
@@ -5439,6 +5466,11 @@ pub fn run_preview_window() {
                         )
                         .is_some()
                         {
+                            // The cold road is an arrival too: the click that made the press
+                            // activates the listing after the show, so the pin holds the band
+                            // and owes the front exactly as a hover taken up does (see
+                            // `note_the_pin_arrived`).
+                            note_the_pin_arrived(&mut pin_front_owed, &mut pin_press_band_until);
                             // The file is loaded on a thread of its own, as a swap's is: the window is
                             // already up and the arc turns in it until the frame lands (see `PinLoad`).
                             if let Some(update) = a_cold_pins_plan(&path) {
@@ -6380,6 +6412,69 @@ fn apply_synthetic_show(latest: &mut Option<PreviewMessage>, synthetic: Option<P
         if !latest_is_a_hover(latest) {
             *latest = Some(synthetic);
         }
+    }
+}
+
+/// The band hold and front debt an arriving pin begins from the one moment its arrival was
+/// read: the band is held for one press (`A_PRESS_BAND_IS_HELD_FOR`), while the band itself
+/// goes back on the press's own grace (`PIN_RAISE_GRACE`) and is never moved on by the chase.
+fn the_arrival_debt_at(pressed: Instant, listing: HWND) -> (Instant, PinFrontOwed) {
+    (
+        pressed + A_PRESS_BAND_IS_HELD_FOR,
+        PinFrontOwed {
+            until: pressed + A_PRESS_BAND_IS_HELD_FOR,
+            band_until: pressed + PIN_RAISE_GRACE,
+            listing,
+        },
+    )
+}
+
+/// **A pin that has just arrived holds the band across the press that made it**, whichever road
+/// brought it up: the hover taken up, and every cold take-up that actually raised a window.
+///
+/// A middle press on a file row activates the listing after the hook counts it, so a pin shown
+/// without the band held is put under that listing and stays there until the user presses
+/// something; a `Space` is no click and nothing follows it, which is why the same take-up from
+/// the keyboard stays in front. So an arriving pin raises into the topmost band, begins the
+/// grace a pick's press begins, and owes the front on the long clock the tick chases (see
+/// `raise_pinned_preview`, `A_PRESS_BAND_IS_HELD_FOR`, `PinFrontOwed` and
+/// `keep_pin_at_the_front`). Nothing is held past that clock, and a pin `Always On Top` owns its
+/// band already.
+fn note_the_pin_arrived(
+    pin_front_owed: &mut Option<PinFrontOwed>,
+    pin_press_band_until: &mut Option<Instant>,
+) {
+    unsafe { raise_pinned_preview(pinned_window(), true) };
+    let pressed = Instant::now();
+    // The listing the press landed in, asked rather than read off the foreground: see
+    // `the_listing_a_take_up_was_pressed_in`.
+    let listing = the_listing_a_take_up_was_pressed_in(pinned_window());
+    let (band_until, owed) = the_arrival_debt_at(pressed, listing);
+    *pin_press_band_until = Some(band_until);
+    note_pin_trace!(
+        "take-up holds the band for one press's grace, listing {}",
+        pin_trace::window_name(listing)
+    );
+    *pin_front_owed = Some(owed);
+}
+
+#[cfg(test)]
+mod pin_arrival_tests {
+    use super::*;
+
+    /// An arriving pin holds the band for one press's band bound while its front stays owed
+    /// for the press's own grace: the two clocks begin at the same moment, and only the band's
+    /// clock is given back early.
+    #[test]
+    fn an_arriving_pin_holds_the_band_for_the_long_clock_and_gives_it_back_on_the_grace() {
+        let pressed = Instant::now();
+        let listing = HWND(ptr::null_mut());
+        let (band_until, owed) = the_arrival_debt_at(pressed, listing);
+
+        assert_eq!(band_until, pressed + A_PRESS_BAND_IS_HELD_FOR);
+        assert_eq!(owed.until, pressed + A_PRESS_BAND_IS_HELD_FOR);
+        assert_eq!(owed.band_until, pressed + PIN_RAISE_GRACE);
+        assert!(owed.listing == listing);
     }
 }
 
