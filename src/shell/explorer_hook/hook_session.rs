@@ -653,6 +653,10 @@ mod tests {
         assert!(!s.scroll_since_move);
         assert!(!s.engine_page_drag);
         assert!(!s.suspend_preview_until_user_input);
+        assert!(
+            !s.reset_for_hold_back(),
+            "the one-shot is spent by the reset, so a hide dropped for an owed cold pin is not replayed"
+        );
     }
 
     #[test]

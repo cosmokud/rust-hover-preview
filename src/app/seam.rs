@@ -194,6 +194,10 @@ pub(crate) struct ViewerFacts {
     /// processes can read, which is the whole of why it is a wall clock rather than an `Instant` (see
     /// `preview_stall_ms`).
     preview_alive_unix_ms: AtomicU64,
+    /// Whether a cold pin press is owed a promotion through the synthetic hover it raised (see
+    /// `event_loop`'s `cold_promote_owed`). Published so the hook drops its held-back one-shot hide
+    /// before it runs rather than tearing the hover down before it can promote.
+    cold_pin_promotion_owed: AtomicBool,
     /// The boxes a standing pin's own buttons answer a press in, each packed whole, and `NO_REGION`
     /// for the ones this pin has no button in (see `pin_button_covers`).
     pin_buttons: [AtomicU64; PIN_BUTTONS],
@@ -264,6 +268,7 @@ impl ViewerFacts {
             pin_media_left_down: AtomicBool::new(false),
             pin_media_left_presses: AtomicU64::new(0),
             preview_alive_unix_ms: AtomicU64::new(0),
+            cold_pin_promotion_owed: AtomicBool::new(false),
             pin_buttons: [const { AtomicU64::new(NO_REGION) }; PIN_BUTTONS],
         }
     }
@@ -335,6 +340,7 @@ impl ViewerFacts {
         self.pin_media_left_down.store(false, Ordering::Relaxed);
         self.pin_media_left_presses.store(0, Ordering::Relaxed);
         self.preview_alive_unix_ms.store(0, Ordering::Relaxed);
+        self.cold_pin_promotion_owed.store(false, Ordering::Relaxed);
         for btn in &self.pin_buttons {
             btn.store(NO_REGION, Ordering::Relaxed);
         }
@@ -2864,6 +2870,24 @@ pub(crate) static PIN_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_up);
 /// the ring is a viewer with no pin on screen.
 pub(crate) fn the_pin_is_up() -> bool {
     the_pin_block().is_some()
+}
+
+/// Whether a cold pin press is owed a promotion through its synthetic hover (see
+/// `event_loop::cold_promote_owed`). The hook asks this before its held-back one-shot hide runs, so
+/// the hide cannot take the hover down — and move `HIDDEN_EPOCH` under its load — before that press
+/// settles into the pin it is owed.
+pub(crate) static COLD_PIN_PROMOTION_OWED: Fact<AtomicBool> =
+    Fact::of(|facts| &facts.cold_pin_promotion_owed);
+
+/// Publish whether a cold pin press is owed a promotion through its synthetic hover.
+pub(crate) fn publish_cold_pin_promotion_owed(owed: bool) {
+    COLD_PIN_PROMOTION_OWED.store(owed, Ordering::Release);
+}
+
+/// Whether a cold pin press is owed a promotion through its synthetic hover (see
+/// `COLD_PIN_PROMOTION_OWED`).
+pub(crate) fn a_cold_pin_promotion_is_owed() -> bool {
+    COLD_PIN_PROMOTION_OWED.load(Ordering::Acquire)
 }
 
 /// The block a pin is up in, or nothing where no pin is up: the block whose `pin_up` is set (see

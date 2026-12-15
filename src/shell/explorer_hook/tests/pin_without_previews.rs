@@ -54,3 +54,27 @@ fn a_run_with_no_previews_still_resolves_a_file_and_still_keeps_a_pin() {
         "and neither may stand nor up is the plain no-previews run the cold pin is taken up in"
     );
 }
+
+/// **A held-back tick's one-shot hide is dropped while a cold pin press is owed a promotion.**
+/// The press's synthetic hover is not torn down before it promotes; the reset that asks this
+/// still runs and spends the one-shot, so no hide is replayed later at the pin. Every other
+/// held-back tick hides a preview that was showing as before.
+#[test]
+fn a_hold_back_hide_is_dropped_only_for_an_owed_cold_pin() {
+    assert!(
+        a_hold_back_hide_is_taken(true, false),
+        "a preview showing on a held-back tick is hidden when no cold pin is owed"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(true, true),
+        "the held-back one-shot hide is dropped while a cold pin press is owed its promotion"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(false, false),
+        "and with nothing showing there is no hide to send"
+    );
+    assert!(
+        !a_hold_back_hide_is_taken(false, true),
+        "nor while a cold pin is owed and the hook session had no hover state"
+    );
+}

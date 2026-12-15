@@ -268,7 +268,7 @@ pub fn run_preview_window() {
         // in the tick's input pass) and this is owed a promotion the moment that hover settles —
         // the pin then arrives by the road every pinned hover arrives by, with its frame already
         // decoded, instead of by the cold road's own measure and load at the pin's size.
-        let mut cold_promote_owed: Option<(PathBuf, Instant, Option<bool>)> = None;
+        let mut cold_promote_owed: ColdPromoteOwed = None;
         // A standing document pin being taken up again on its file through its hover, because
         // its mode was switched from its own menu: the file it named, the instant it named it,
         // the document mode its take-up starts in, and whether the hover for it has been raised yet. The pin is ended first — the same
@@ -773,7 +773,7 @@ pub fn run_preview_window() {
             // (see `owed_promotion_fallback_due` and `supersede_owed_promotions`).
             if let Some((owed_path, owed_at, owed_mode)) = cold_promote_owed.clone() {
                 if pinned() || !pin_invocation_allowed() {
-                    cold_promote_owed = None;
+                    set_cold_promote_owed(&mut cold_promote_owed, None);
                 } else {
                     // As the repin's above: settled on another file, or on the owed file
                     // unsettled, hanging the fallback off the settled check's own `else` left this ask
@@ -799,7 +799,7 @@ pub fn run_preview_window() {
                             note_the_next_pins_document_mode(full);
                         }
                         pin_request = settled;
-                        cold_promote_owed = None;
+                        set_cold_promote_owed(&mut cold_promote_owed, None);
                     } else if owed_promotion_fallback_due(
                         owed_at.elapsed(),
                         session.current_show().as_ref().and_then(show_path) != Some(&owed_path)
@@ -807,7 +807,7 @@ pub fn run_preview_window() {
                             && !measure_waiting(&owed_path)
                             && !page_is_on_the_way(&owed_path),
                     ) {
-                        cold_promote_owed = None;
+                        set_cold_promote_owed(&mut cold_promote_owed, None);
                         // The fallback is the cold road, and a mode with no cold road
                         // (`HoverPromotion`) drops the press here instead: its hover never
                         // settled on the file, so there is nothing alive to promote.
@@ -909,6 +909,7 @@ pub fn run_preview_window() {
                     // `cold_promote_owed`).
                     let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    note_cold_promote_owed(&cold_promote_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
                         if let Some(shown) =
@@ -917,7 +918,10 @@ pub fn run_preview_window() {
                             let mode = superseded_repin
                                 .filter(|(repin_path, _, _)| repin_path == &shown)
                                 .map(|(_, _, full)| full);
-                            cold_promote_owed = Some((shown, Instant::now(), mode));
+                            set_cold_promote_owed(
+                                &mut cold_promote_owed,
+                                Some((shown, Instant::now(), mode)),
+                            );
                         }
                     }
                 } else if let Some(path) = take_the_cold_pins_file() {
@@ -945,6 +949,7 @@ pub fn run_preview_window() {
                     // up in the mode the repin asked for rather than the setting's.
                     let superseded_repin = repin_owed.clone();
                     supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                    note_cold_promote_owed(&cold_promote_owed);
                     repin_hover_raised = false;
                     if !crate::app::seam::the_pin_is_up() || pinned() {
                         if a_cold_press_raises_a_synthetic_hover(session.current_show().is_none())
@@ -956,7 +961,10 @@ pub fn run_preview_window() {
                             let mode = superseded_repin
                                 .filter(|(repin_path, _, _)| repin_path == &path)
                                 .map(|(_, _, full)| full);
-                            cold_promote_owed = Some((path, Instant::now(), mode));
+                            set_cold_promote_owed(
+                                &mut cold_promote_owed,
+                                Some((path, Instant::now(), mode)),
+                            );
                         } else {
                             // A hover is already up but unsettled (its load in hand, its screen
                             // not settled), or a custom preset claims the file: the press is
@@ -4913,49 +4921,41 @@ pub fn run_preview_window() {
                         }
                     }
                     PreviewMessage::Hide => {
-                        // A cold press owed a pin through this hover does not let a hide posted
-                        // before the synthetic show (the hook's hold-back one-shot) tear the
-                        // hover down; the debt clears when the pin is up or its gate closes.
-                        if !a_hide_waits_for_an_owed_cold_press(
-                            cold_promote_owed.is_some(),
-                            pinned(),
-                        ) {
-                            // A custom preview is a window of this hover's as much as this one is,
-                            // and it goes with it (see `custom_preview`).
-                            custom_preview::hide();
-                            publish_current_preview_hover();
-                            // A pin that stands in a window of its own is not the hover this message
-                            // was posted for: the dismissal (or the abandoned load above) can be in
-                            // the channel before the take-up, and a hide already queued must not
-                            // clear the media out from under the pin it now belongs to. The pin's own
-                            // end is the only road that takes its window down.
-                            note_pin_trace!("hover hide");
-                            pin_lifecycle::take_the_hover_down(
-                                hwnd,
-                                &mut current_video_path,
-                                &mut video_pos,
-                            );
+                        // A custom preview is a window of this hover's as much as this one is,
+                        // and it goes with it (see `custom_preview`).
+                        custom_preview::hide();
+                        publish_current_preview_hover();
+                        // A pin that stands in a window of its own is not the hover this message
+                        // was posted for: the dismissal (or the abandoned load above) can be in
+                        // the channel before the take-up, and a hide already queued must not
+                        // clear the media out from under the pin it now belongs to. The pin's own
+                        // end is the only road that takes its window down.
+                        note_pin_trace!("hover hide");
+                        pin_lifecycle::take_the_hover_down(
+                            hwnd,
+                            &mut current_video_path,
+                            &mut video_pos,
+                        );
 
-                            // Invalidate any pending background loads
-                            current_generation += 1;
-                            pending_load = None;
-                            clear_load_request(&load_request_slot);
-                            if let Some(cancel) = pending_load_cancel.take() {
-                                cancel.store(true, Ordering::Release);
-                            }
-
-                            // The page held for the preview that is going away is no
-                            // longer being waited on: at a budget of nothing it is
-                            // dropped here rather than kept until something else is
-                            // rendered to make room for. What is on screen is read from
-                            // the show this message takes down — the message itself is a
-                            // hide, and `show_path` names this message's own path here.
-                            if let Some(path) = session.on_hide() {
-                                office_render::hover_ended(&path);
-                            }
-
-                            page_render_pending = None;
+                        // Invalidate any pending background loads
+                        current_generation += 1;
+                        pending_load = None;
+                        clear_load_request(&load_request_slot);
+                        if let Some(cancel) = pending_load_cancel.take() {
+                            cancel.store(true, Ordering::Release);
                         }
+
+                        // The page held for the preview that is going away is no
+                        // longer being waited on: at a budget of nothing it is
+                        // dropped here rather than kept until something else is
+                        // rendered to make room for. What is on screen is read from
+                        // the show this message takes down — the message itself is a
+                        // hide, and `show_path` names this message's own path here.
+                        if let Some(path) = session.on_hide() {
+                            office_render::hover_ended(&path);
+                        }
+
+                        page_render_pending = None;
                     }
                     PreviewMessage::Refresh => {
                         render_layered_preview(hwnd);
@@ -6434,12 +6434,19 @@ fn a_cold_press_raises_a_synthetic_hover(nothing_on_screen: bool) -> bool {
     nothing_on_screen
 }
 
-/// Whether a `Hide` waits for a cold press that is owed a pin. The press raised the synthetic
-/// hover this hide was posted before, so tearing that hover down would make the press wait out
-/// its grace or hard deadline for a preview that is gone. The debt is cleared when the pin is
-/// up or its gate closes, and the hide applies then.
-fn a_hide_waits_for_an_owed_cold_press(cold_promote_owed: bool, pinned: bool) -> bool {
-    cold_promote_owed && !pinned
+/// A cold press owed a promotion through the synthetic hover it raised (see `cold_promote_owed`).
+type ColdPromoteOwed = Option<(PathBuf, Instant, Option<bool>)>;
+
+/// Publish whether a cold press is owed a promotion through its synthetic hover, for the hook's
+/// held-back one-shot hide decision (see `COLD_PIN_PROMOTION_OWED`).
+fn note_cold_promote_owed(cold_promote_owed: &ColdPromoteOwed) {
+    crate::app::seam::publish_cold_pin_promotion_owed(cold_promote_owed.is_some());
+}
+
+/// Replace the owed cold promotion and publish its state beside it.
+fn set_cold_promote_owed(cold_promote_owed: &mut ColdPromoteOwed, owed: ColdPromoteOwed) {
+    *cold_promote_owed = owed;
+    note_cold_promote_owed(cold_promote_owed);
 }
 
 /// Whether a load answer is abandoned as a hover the pointer has left: a hide moved the epoch
@@ -6727,15 +6734,14 @@ mod synthetic_hover_tests {
         assert!(!a_cold_press_raises_a_synthetic_hover(false));
     }
 
-    /// **A hide waits for a cold press owed a pin** unless the pin is already up (the debt is
-    /// cleared then), so the hold-back `Hide` arriving a tick after the synthetic show does not
-    /// tear down the hover the press is promoting through.
+    /// **An owed cold press keeps its frame wanted because the hook's held-back hide is dropped.**
+    /// The hide never moves the count the load started under, so the reveal it asks against still
+    /// matches and the frame installs and shows for the promotion to take up; a hide that did run
+    /// moves the count and makes the frame unwanted.
     #[test]
-    fn a_hide_waits_for_an_owed_cold_press_until_the_pin_is_up() {
-        assert!(a_hide_waits_for_an_owed_cold_press(true, false));
-        assert!(!a_hide_waits_for_an_owed_cold_press(true, true));
-        assert!(!a_hide_waits_for_an_owed_cold_press(false, false));
-        assert!(!a_hide_waits_for_an_owed_cold_press(false, true));
+    fn an_owed_cold_press_keeps_its_frame_wanted_while_the_hook_hide_is_dropped() {
+        assert!(!a_hide_moved_the_epoch(7, 7));
+        assert!(a_hide_moved_the_epoch(8, 7));
     }
 
     /// **A load answering an owed cold press is kept past a hide or pointer leave** so its

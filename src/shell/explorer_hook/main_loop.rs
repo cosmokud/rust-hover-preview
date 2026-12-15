@@ -287,7 +287,11 @@ pub fn run_explorer_hook() {
         let pin_may_stand = a_pin_may_stand(pin_enabled) && !the_key_takes_the_pin_down;
 
         if previews_held_back {
-            if session.reset_for_hold_back() {
+            // The reset always runs, so its one-shot is spent even where the hide itself is
+            // dropped for an owed cold pin press below: a hide not sent here is not replayed later
+            // over the pin the press becomes.
+            let a_preview_was_showing = session.reset_for_hold_back();
+            if a_hold_back_hide_is_taken(a_preview_was_showing, a_cold_pin_promotion_is_owed()) {
                 hide_preview();
             }
             note_engine_page_drag(session.engine_page_drag);
@@ -1896,6 +1900,18 @@ pub(crate) fn answer_what_the_preview_side_asked() {
 /// hover, and whether a pin survives it is `a_pin_may_stand`'s answer.
 pub(super) fn previews_are_held_back(previews_allowed: bool, preview_enabled: bool) -> bool {
     !previews_allowed || !preview_enabled
+}
+
+/// Whether a held-back tick's one-shot hide is taken: a preview that was showing comes down,
+/// except while a cold pin press is owed a promotion through the synthetic hover it raised. The
+/// reset that asks this has already spent the one-shot either way, so a hide dropped here is
+/// gone rather than replayed on a later tick (see `HookSession::reset_for_hold_back` and
+/// `COLD_PIN_PROMOTION_OWED`).
+pub(super) fn a_hold_back_hide_is_taken(
+    a_preview_was_showing: bool,
+    a_cold_pin_is_owed: bool,
+) -> bool {
+    a_preview_was_showing && !a_cold_pin_is_owed
 }
 
 /// Whether a pin may stand, and whether the file under the pointer is resolved for the press that names
