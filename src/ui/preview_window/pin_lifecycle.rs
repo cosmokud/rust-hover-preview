@@ -548,17 +548,6 @@ pub(super) fn cold_pin_invocation_allowed() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether a cold press with nothing on screen is answered straight on the cold road: the
-/// mode allows a hover but the hover gate is off, and the pin gate stands — the toggle
-/// key's hover-only press in `Both`, under which no hover may be raised for the press to
-/// be promoted through (see `AppConfig::cold_press_goes_direct`).
-pub(super) fn a_cold_press_goes_direct() -> bool {
-    CONFIG
-        .lock()
-        .map(|config| config.cold_press_goes_direct())
-        .unwrap_or(false)
-}
-
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.
 pub fn pin_always_on_top() -> bool {
     CONFIG

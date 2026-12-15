@@ -2506,6 +2506,13 @@ fn hide_the_host() {
     }
 }
 
+/// Whether a custom preset claims `path`: a cold press of such a file is answered by the
+/// cold road's `open_fully` rather than by a synthetic hover the preset's program claims
+/// before the hover can settle.
+pub(super) fn a_preset_claims(path: &Path) -> bool {
+    preset_for(path).is_some()
+}
+
 /// The preset that claims `path`, read from the running configuration.
 fn preset_for(path: &Path) -> Option<CustomPreset> {
     CONFIG

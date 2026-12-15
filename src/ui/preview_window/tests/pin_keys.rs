@@ -2058,71 +2058,140 @@ fn a_fresh_press_supersedes_an_owed_promotion_of_either_road() {
     assert_eq!(repin_only, None);
 }
 
-/// **The hover gate off is not the pin gate off, for a cold press either.** In `Both` with
-/// the toggle key's hover target spent (`preview_enabled` off, `pin_enabled` on), nothing
-/// may be raised as a hover, so a press with nothing on screen has no synthetic hover to
-/// settle on and be promoted through: it goes straight to the cold road on the tick it is
-/// drained (`AppConfig::cold_press_goes_direct`, asked by the loop as
-/// `a_cold_press_goes_direct`). With both gates off there is no cold pin to answer with —
-/// and no press reaches the question, the pin gate being what watches the key — and solo
-/// pin mode keeps the synthetic road that is its designed answer, the mode itself refusing
-/// the hover rather than the gate.
+/// **A cold press with nothing on screen takes one synthetic-hover road in every mode and
+/// gate combination that may raise a pin.** In `Both` with the hover gate off and the pin
+/// gate standing — the toggle key's hover-only press — the gates that decide whether a press
+/// invokes a pin are the same as solo pin mode's: no config predicate splits the press onto
+/// the cold road's opaque stand-in. The loop's road predicate takes only whether anything is
+/// on screen (`a_cold_press_raises_a_synthetic_hover`, tested in `event_loop`), so the only
+/// split left is an unsettled hover already up.
 #[test]
-fn a_cold_press_goes_direct_when_only_the_hover_gate_is_off() {
-    use crate::config::config::PreviewMode;
+fn a_cold_press_with_nothing_on_screen_takes_the_synthetic_road_in_every_mode() {
+    use crate::config::config::{PreviewMode, ToggleKeyTarget};
 
-    let hover_only_off = AppConfig {
-        preview_mode: PreviewMode::Both,
-        preview_enabled: false,
-        pin_enabled: true,
+    let case = |mode: PreviewMode,
+                target: ToggleKeyTarget,
+                preview_enabled: bool,
+                pin_enabled: bool| AppConfig {
+        preview_mode: mode,
+        toggle_key_target: target,
+        preview_enabled,
+        pin_enabled,
         ..AppConfig::default()
     };
-    assert!(
-        hover_only_off.cold_press_goes_direct(),
-        "in Both with the hover gate off and the pin gate standing, the cold press is \
-         answered direct: no hover may be raised for it to ride"
+
+    // `Both` + hover gate off + pin gate on: every target takes the same invoking gates as
+    // solo pin mode, with no direct-road carve-out for the hover-only press.
+    for target in [
+        ToggleKeyTarget::Both,
+        ToggleKeyTarget::HoverOnly,
+        ToggleKeyTarget::PinOnly,
+    ] {
+        let both_hover_off = case(PreviewMode::Both, target, false, true);
+        assert!(
+            both_hover_off.pin_gate_allows() && both_hover_off.cold_pin_gate_allows(),
+            "Both + target {target:?} with the hover gate off still allows a cold pin"
+        );
+        assert!(
+            !both_hover_off.hover_gate_allows(),
+            "and its hover gate is off"
+        );
+    }
+
+    let both_hover_off = case(PreviewMode::Both, ToggleKeyTarget::HoverOnly, false, true);
+    let pin_only = case(
+        PreviewMode::PinOnly,
+        ToggleKeyTarget::HoverOnly,
+        false,
+        true,
     );
-    assert!(
-        hover_only_off.cold_pin_gate_allows() && !hover_only_off.hover_gate_allows(),
-        "and it is the pin gate's own answer that keeps the press alive"
+    assert_eq!(
+        (
+            both_hover_off.pin_gate_allows(),
+            both_hover_off.cold_pin_gate_allows(),
+            both_hover_off.hover_gate_allows(),
+        ),
+        (
+            pin_only.pin_gate_allows(),
+            pin_only.cold_pin_gate_allows(),
+            pin_only.hover_gate_allows(),
+        ),
+        "Both with the hover gate off answers the press's gates exactly as PinOnly does, \
+         so the press reaches the one synthetic-hover call site the same way"
     );
 
-    let both_off = AppConfig {
-        preview_mode: PreviewMode::Both,
-        preview_enabled: false,
-        pin_enabled: false,
-        ..AppConfig::default()
-    };
-    assert!(
-        !both_off.cold_press_goes_direct() && !both_off.cold_pin_gate_allows(),
-        "with both gates off — the toggle key's both press — nothing is resurrected"
-    );
-
-    let pin_only_off = AppConfig {
-        preview_mode: PreviewMode::Both,
-        preview_enabled: true,
-        pin_enabled: false,
-        ..AppConfig::default()
-    };
-    assert!(
-        !pin_only_off.cold_press_goes_direct(),
-        "and the pin gate off alone is no direct road either"
-    );
-
+    // Both default (both gates on) still allows the cold press and its hover.
     let both_on = AppConfig::default();
     assert!(
-        !both_on.cold_press_goes_direct() && both_on.hover_gate_allows(),
-        "with both gates on the press rides the synthetic hover as it always did"
+        both_on.pin_gate_allows() && both_on.cold_pin_gate_allows() && both_on.hover_gate_allows(),
+        "with both gates on both modes allow the press and its hover"
     );
 
-    let solo_pin = AppConfig {
-        preview_mode: PreviewMode::PinOnly,
-        preview_enabled: false,
-        pin_enabled: true,
-        ..AppConfig::default()
-    };
+    // Both with the pin gate off, whether the hover gate is on or off, drains no press.
+    for preview_enabled in [true, false] {
+        let both_pin_off = case(
+            PreviewMode::Both,
+            ToggleKeyTarget::HoverOnly,
+            preview_enabled,
+            false,
+        );
+        assert!(
+            !both_pin_off.pin_gate_allows() && !both_pin_off.cold_pin_gate_allows(),
+            "with the pin gate off — preview on {preview_enabled} — nothing is raised"
+        );
+    }
+
+    // PinOnly with the pin gate on, hover gate either way, allows the cold press.
+    for preview_enabled in [true, false] {
+        let pin_only = case(
+            PreviewMode::PinOnly,
+            ToggleKeyTarget::HoverOnly,
+            preview_enabled,
+            true,
+        );
+        assert!(
+            pin_only.pin_gate_allows() && pin_only.cold_pin_gate_allows(),
+            "PinOnly with the pin gate on (preview on {preview_enabled}) allows a cold pin"
+        );
+        assert!(
+            !pin_only.hover_gate_allows(),
+            "while the mode itself refuses a hover"
+        );
+    }
+
+    // PinOnly with the pin gate off drains no press.
+    let pin_only_off = case(
+        PreviewMode::PinOnly,
+        ToggleKeyTarget::HoverOnly,
+        false,
+        false,
+    );
     assert!(
-        !solo_pin.cold_press_goes_direct() && solo_pin.cold_pin_gate_allows(),
-        "and solo pin mode keeps its synthetic road: the mode, not the gate, refuses the hover"
+        !pin_only_off.pin_gate_allows() && !pin_only_off.cold_pin_gate_allows(),
+        "PinOnly with the pin gate off allows no pin"
+    );
+
+    // HoverPromotion promotes only a hover already alive: no cold road.
+    let hover_promotion = case(
+        PreviewMode::HoverPromotion,
+        ToggleKeyTarget::HoverOnly,
+        true,
+        true,
+    );
+    assert!(
+        hover_promotion.pin_gate_allows() && !hover_promotion.cold_pin_gate_allows(),
+        "HoverPromotion keeps the pin gate for a hover on screen but refuses a cold pin"
+    );
+
+    // HoverOnly never watches the pin key.
+    let hover_only = case(
+        PreviewMode::HoverOnly,
+        ToggleKeyTarget::HoverOnly,
+        true,
+        true,
+    );
+    assert!(
+        !hover_only.pin_gate_allows() && !hover_only.cold_pin_gate_allows(),
+        "HoverOnly allows no pin press"
     );
 }

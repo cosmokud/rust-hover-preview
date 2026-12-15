@@ -1131,25 +1131,6 @@ impl AppConfig {
         self.preview_mode.allows_cold_pin() && self.pin_enabled
     }
 
-    /// Whether a cold pin press — nothing on screen to promote — goes straight to the cold
-    /// road rather than through the synthetic hover the press is otherwise owed a promotion
-    /// through: the mode allows a hover and a cold pin, the hover gate is off, and the pin
-    /// gate stands. That is the toggle key's hover-only press in `Both` (`preview_enabled`
-    /// off, `pin_enabled` on): no hover may be raised in such a run, so the synthetic hover
-    /// has nothing to settle on — it reaches the match only where no other message owns the
-    /// tick's slot, and its load is answered as a hover the pointer may already have left —
-    /// and the press rides it to the grace or the hard deadline before the cold fallback
-    /// answers it, if anything still says the wait is over. Direct, the press is answered on
-    /// the tick it is drained, as a cold press was before the synthetic road existed.
-    ///
-    /// Both gates off answers no — there is no cold pin to answer with, and no press reaches
-    /// the question — and solo pin mode answers no with it: there the mode itself refuses
-    /// the hover, and the synthetic road is the press's designed answer (see
-    /// `cold_pin_gate_allows` and the loop's own synthetic show).
-    pub fn cold_press_goes_direct(&self) -> bool {
-        self.preview_mode.allows_hover() && !self.preview_enabled && self.cold_pin_gate_allows()
-    }
-
     /// What the toggle key turns on and off under the mode: the target as written in `Both`, and
     /// the one gate a solo mode stands under — the hover gate in `HoverOnly` and
     /// `HoverPromotion`, the pin gate in `PinOnly` (see `toggle_by_the_toggle_key`).
