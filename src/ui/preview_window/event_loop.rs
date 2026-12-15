@@ -3395,12 +3395,14 @@ pub fn run_preview_window() {
                                 &mut pin_request,
                                 &mut pin_front_owed,
                             );
-                            if !cold_answer.answered()
-                                && latest_preview_msg.is_none()
-                                && page_ready.is_none()
-                            {
-                                page_ready = Some((path, generation, ok));
-                            }
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     PreviewMessage::VideoProbed { path, generation } => {
@@ -3585,12 +3587,14 @@ pub fn run_preview_window() {
                                 &mut pin_request,
                                 &mut pin_front_owed,
                             );
-                            if !cold_answer.answered()
-                                && latest_preview_msg.is_none()
-                                && page_ready.is_none()
-                            {
-                                page_ready = Some((path, generation, ok));
-                            }
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     PreviewMessage::PeazipReady {
@@ -3618,12 +3622,14 @@ pub fn run_preview_window() {
                                 &mut pin_request,
                                 &mut pin_front_owed,
                             );
-                            if !cold_answer.answered()
-                                && latest_preview_msg.is_none()
-                                && page_ready.is_none()
-                            {
-                                page_ready = Some((path, generation, ok));
-                            }
+                            note_a_page_ready(
+                                &mut page_ready,
+                                cold_answer,
+                                &latest_preview_msg,
+                                path,
+                                generation,
+                                ok,
+                            );
                         }
                     }
                     other => {
@@ -4431,14 +4437,23 @@ pub fn run_preview_window() {
                         // pin waits for its page before any window of its own exists (see
                         // `show_pinned_window`), so the hold its take-up began is taken again here,
                         // ahead of the show: the window this reveal makes would otherwise be placed
-                        // in the ordinary band on its first frame. A pin whose window already stands
-                        // is a swap, not an arrival, and its debt is the pick's own (see
+                        // in the ordinary band on its first frame. Its arrival debt is begun again
+                        // with it, so a page that took longer than the long clock to be drawn still
+                        // keeps the band the hold it takes is for (see `note_the_pin_arrived` and
+                        // `the_arrival_debt_at`). A pin whose window already stands is a swap, not
+                        // an arrival, and its debt is the pick's own (see
                         // `hold_the_band_for_the_arrival`).
-                        if pin_real_window::real_pin_window().is_none() {
+                        let makes_the_pins_first_window = a_revealed_page_is_an_arrival(
+                            pin_real_window::real_pin_window().is_some(),
+                        );
+                        if makes_the_pins_first_window {
                             hold_the_band_for_the_arrival();
                         }
                         show_pinned_window(pinned_window());
                         place_pinned_siblings();
+                        if makes_the_pins_first_window {
+                            note_the_pin_arrived(&mut pin_front_owed);
+                        }
                     }
                 }
                 // A page that is not the pin's file is nobody's show, and the pin's next page is one to
@@ -6460,6 +6475,22 @@ fn a_load_is_abandoned(
     !answers_owed_cold_press && (hide_epoch_moved || pointer_left)
 }
 
+/// Take a page-shaped answer that was not the pin's for the hover it is waiting on: a cold
+/// wait the answer did not consume leaves its page ready unless a newer hover or another page
+/// is already standing (see `answer_a_cold_wait`). One choke point for the three page doors.
+fn note_a_page_ready(
+    page_ready: &mut Option<(PathBuf, u64, bool)>,
+    cold_answer: ColdPinAnswer,
+    latest_preview_msg: &Option<PreviewMessage>,
+    path: PathBuf,
+    generation: u64,
+    ok: bool,
+) {
+    if !cold_answer.answered() && latest_preview_msg.is_none() && page_ready.is_none() {
+        *page_ready = Some((path, generation, ok));
+    }
+}
+
 /// Take one deferred cold pin's answer and note the arrival it raised, through one choke point:
 /// every answer door goes through here so no road can raise a cold window and forget the band
 /// hold and front debt it begins (see `take_a_cold_pins_answer` and `note_the_pin_arrived`).
@@ -6492,6 +6523,14 @@ fn the_arrival_debt_at(pressed: Instant, listing: HWND) -> PinFrontOwed {
         listing,
         arriving: true,
     }
+}
+
+/// Whether an engine page reveal is the pin's first window and therefore its arrival: the pin
+/// has no window of its own yet, so the reveal makes one and takes the arrival hold and debt
+/// again (see `hold_the_band_for_the_arrival` and `note_the_pin_arrived`). A pin whose window
+/// already stands is a swap rather than an arrival.
+fn a_revealed_page_is_an_arrival(has_a_real_pin_window: bool) -> bool {
+    !has_a_real_pin_window
 }
 
 /// Whether the debt in hand is the hold an arriving pin began and is still answering for: the
@@ -6580,6 +6619,41 @@ mod pin_arrival_tests {
         assert!(
             owed.arriving,
             "and the debt is the arrival hold every road reads as one"
+        );
+    }
+
+    /// **An engine page revealed as the pin's first window begins the arrival again.** A page
+    /// that takes longer than the arrival's long clock to be drawn still gets the hold and a
+    /// fresh arrival debt at the reveal, so it is not demoted mid-arrival; a page revealed over a
+    /// pin window that already stands is a swap and keeps the pick's own debt.
+    #[test]
+    fn a_revealed_page_begins_the_arrival_only_when_no_pin_window_stands() {
+        assert!(
+            a_revealed_page_is_an_arrival(false),
+            "a reveal with no pin window of its own makes the pin's first window"
+        );
+        assert!(
+            !a_revealed_page_is_an_arrival(true),
+            "a reveal over a standing pin window is a swap, not an arrival"
+        );
+
+        let listing = HWND(ptr::null_mut());
+        let taken_up = Instant::now();
+        let revealed = taken_up + A_PRESS_BAND_IS_HELD_FOR + Duration::from_millis(1);
+        let take_up_debt = the_arrival_debt_at(taken_up, listing);
+        let revealed_debt = the_arrival_debt_at(revealed, listing);
+        assert!(
+            !a_pin_is_still_arriving(Some(&take_up_debt), revealed),
+            "the take-up's arrival clock has run out by a page revealed late"
+        );
+        assert!(
+            a_pin_is_still_arriving(Some(&revealed_debt), revealed),
+            "and the arrival debt begun at the reveal is live from that moment"
+        );
+        assert_eq!(
+            revealed_debt.until,
+            revealed + A_PRESS_BAND_IS_HELD_FOR,
+            "on the same long arrival clock the take-up began"
         );
     }
 

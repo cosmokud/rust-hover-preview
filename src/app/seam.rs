@@ -3449,6 +3449,16 @@ pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
 }
 
+/// Whether a pin-key press has been counted and the viewer has not drained it yet (see
+/// `PIN_PRESSES`).
+///
+/// The hook reads this beside `a_cold_pin_promotion_is_owed`: a press counted between two
+/// viewer ticks has not raised its synthetic hover or published the owed promotion either, so
+/// it is a press the viewer still has to answer rather than one the hook may hide over.
+pub(crate) fn a_pin_press_is_undrained() -> bool {
+    PIN_PRESSES.load(Ordering::Acquire) != 0
+}
+
 /// Preview-shortcut presses counted and not yet consumed (see `TOGGLE_PRESSES`).
 ///
 /// The drain that sends one tray message per press bounds its pass by this count and claims

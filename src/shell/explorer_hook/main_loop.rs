@@ -291,7 +291,11 @@ pub fn run_explorer_hook() {
             // dropped for an owed cold pin press below: a hide not sent here is not replayed later
             // over the pin the press becomes.
             let a_preview_was_showing = session.reset_for_hold_back();
-            if a_hold_back_hide_is_taken(a_preview_was_showing, a_cold_pin_promotion_is_owed()) {
+            if a_hold_back_hide_is_taken(
+                a_preview_was_showing,
+                a_cold_pin_promotion_is_owed(),
+                a_pin_press_is_undrained(),
+            ) {
                 hide_preview();
             }
             note_engine_page_drag(session.engine_page_drag);
@@ -1903,15 +1907,18 @@ pub(super) fn previews_are_held_back(previews_allowed: bool, preview_enabled: bo
 }
 
 /// Whether a held-back tick's one-shot hide is taken: a preview that was showing comes down,
-/// except while a cold pin press is owed a promotion through the synthetic hover it raised. The
-/// reset that asks this has already spent the one-shot either way, so a hide dropped here is
-/// gone rather than replayed on a later tick (see `HookSession::reset_for_hold_back` and
-/// `COLD_PIN_PROMOTION_OWED`).
+/// except while a cold pin press is owed a promotion through the synthetic hover it raised, or
+/// a counted pin press has not been drained by the viewer yet — the press is seen but the owed
+/// promotion that follows it is not published, so the hide would take down the hover it is
+/// about to raise. The reset that asks this has already spent the one-shot either way, so a
+/// hide dropped here is gone rather than replayed on a later tick (see
+/// `HookSession::reset_for_hold_back`, `COLD_PIN_PROMOTION_OWED` and `PIN_PRESSES`).
 pub(super) fn a_hold_back_hide_is_taken(
     a_preview_was_showing: bool,
     a_cold_pin_is_owed: bool,
+    a_pin_press_is_undrained: bool,
 ) -> bool {
-    a_preview_was_showing && !a_cold_pin_is_owed
+    a_preview_was_showing && !a_cold_pin_is_owed && !a_pin_press_is_undrained
 }
 
 /// Whether a pin may stand, and whether the file under the pointer is resolved for the press that names
