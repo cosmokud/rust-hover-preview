@@ -4591,9 +4591,7 @@ pub fn run_preview_window() {
             // tick (`Hide`, `ConfigChanged`, `Refresh`) is not a reason to drop the press's
             // hover: the cold ask would then wait out its grace, or its hard deadline, for a
             // hover that was thrown away.
-            if !latest_is_a_hover(&latest_preview_msg) {
-                latest_preview_msg = synthetic_show.take();
-            }
+            apply_synthetic_show(&mut latest_preview_msg, synthetic_show.take());
 
             // The pin's request, if it made one, is the newest thing that happened and speaks
             // for what is on screen: a key that was pressed, a button that was clicked, or the
@@ -6373,6 +6371,18 @@ fn latest_is_a_hover(message: &Option<PreviewMessage>) -> bool {
     )
 }
 
+/// Put a cold press's synthetic hover to the tick's newest message. Only a synthetic hover that
+/// was actually raised is applied, and never over a hover the drain already brought; when there
+/// is none, the tick's own message — including a `Hide` that dismisses a hover under the pointer
+/// — is left untouched.
+fn apply_synthetic_show(latest: &mut Option<PreviewMessage>, synthetic: Option<PreviewMessage>) {
+    if let Some(synthetic) = synthetic {
+        if !latest_is_a_hover(latest) {
+            *latest = Some(synthetic);
+        }
+    }
+}
+
 #[cfg(test)]
 mod synthetic_hover_tests {
     use super::*;
@@ -6392,6 +6402,48 @@ mod synthetic_hover_tests {
         assert!(!latest_is_a_hover(&Some(PreviewMessage::Refresh)));
         assert!(latest_is_a_hover(&Some(show)));
         assert!(latest_is_a_hover(&Some(keyboard)));
+    }
+
+    /// **A hook's `Hide` is not swallowed when no synthetic hover was raised.** The guard only
+    /// applies a synthetic hover that is `Some`; a tick whose newest message is the hook's
+    /// cursor-over-preview dismissal keeps that dismissal.
+    #[test]
+    fn a_pending_hide_survives_an_absent_synthetic_hover() {
+        let mut latest = Some(PreviewMessage::Hide);
+        apply_synthetic_show(&mut latest, None);
+        assert!(matches!(latest, Some(PreviewMessage::Hide)));
+    }
+
+    /// A synthetic hover still overrides a stale `Hide` on the tick (F4's cold-press latency).
+    #[test]
+    fn a_synthetic_hover_overrides_a_pending_hide() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let synthetic = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let mut latest = Some(PreviewMessage::Hide);
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
+    }
+
+    /// A synthetic hover never replaces a hover the tick already has.
+    #[test]
+    fn a_synthetic_hover_keeps_an_existing_hover() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let existing = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let synthetic =
+            PreviewMessage::Show(std::path::PathBuf::from("listing/other.png"), 30, 40, None);
+        let mut latest = Some(existing);
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
+    }
+
+    /// A synthetic hover fills an empty tick.
+    #[test]
+    fn a_synthetic_hover_fills_an_empty_tick() {
+        let path = std::path::PathBuf::from("listing/a file.png");
+        let synthetic = PreviewMessage::Show(path.clone(), 10, 20, None);
+        let mut latest = None;
+        apply_synthetic_show(&mut latest, Some(synthetic));
+        assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
     }
 }
 
