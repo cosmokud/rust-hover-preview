@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.6.10] - Unreleased
+
+### Changed
+
+- **The tray's `Pin Mode` row stands above `Preview Mode`, and the pin key is named on `Pin Mode Only`.** The root menu now leads **Enable Preview**, **Pin Mode**, **Preview Mode**, **Preview Types** — **Preview Mode** directly below **Pin Mode** and directly above **Preview Types**. The **Pin Mode** row itself no longer names the pin key and is plain **Pin Mode**; the annotation moves to **Preview Mode → Pin Mode Only**, which reads **Pin Mode Only (Space, Mouse3)** by default and plain **Pin Mode Only** where `pin_key` holds no alternative. Order and label only — every shortcut, checkmark and command is unchanged.
+
 ## [0.6.9] - 2026-12-16
 
 ### Added
