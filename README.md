@@ -377,7 +377,7 @@ Yes. Press `Space` or middle-click to pin a preview always on top, use **Detach 
 
 ### Can I prevent accidental hover previews or pause them temporarily?
 
-Press `F7` in File Explorer anytime to pause or resume previews, or enable **Trigger Key (`Alt`)** under **Timing** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames.
+Press `F7` anywhere to throw the switch **Preview Mode** and **Toggle Key** name — previews, pins, or both — or set **Preview Mode** itself (Both, Hover Preview + Promotion, Hover Preview Only, Pin Mode Only) at the top of the tray. Enable **Trigger Key (`Alt`)** under **Preview Mode** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames.
 
 ### Does it require administrator privileges or download OneDrive cloud files?
 

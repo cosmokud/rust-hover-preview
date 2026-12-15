@@ -20,7 +20,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - **Toggle Both Modes** — Both gates turn together: on, unless both are already on.
     - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it. Choosing this target under **Both Mode** restores a pin gate that was turned off under another target, which this target could not turn back on and no row would show.
     - **Toggle Pin Mode Only** — Only the pin gate turns.
-- **Pin Mode** — Everything about pinning, in one place.
+- **Pin Mode (Space, Mouse3)** — Everything about pinning, in one place. The row names the pin key as **Enable Preview** and **Toggle Key** name theirs; where `pin_key` holds no alternative it is plain **Pin Mode**.
   - The pin key (**Mouse3, Space** by default, set by `pin_key`) —
     - Pressing the key while a preview is up turns it into a window of its own: captioned, movable, resizable, always on top unless **Always on Top** is off, and still there when the pointer leaves.
     - The caption carries **Previous**, **Next**, **Open With**, and **Open With...**.
