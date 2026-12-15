@@ -218,8 +218,10 @@ use super::pointer::{AvoidRegion, ScreenRegion};
 use super::preview_scale::{animated_scale_for, fit_reduced, HoverScales};
 use super::video_probe::cached_video_geometry;
 use crate::app::engine_processes;
+#[cfg(test)]
+use crate::config::config::AppConfig;
 use crate::config::config::{
-    build_launch_args_with, custom_preset_for, AppConfig, CustomCaptureTechnique, CustomChildDepth,
+    build_launch_args_with, custom_preset_for, CustomCaptureTechnique, CustomChildDepth,
     CustomChildScope, CustomPathMethod, CustomPictureWindow, CustomPlacement, CustomPreset,
     CustomPromotionTechnique, CustomScaling, CustomSiblingWindows, CustomWindowMode, PreviewScale,
     PreviewType, COMPARABLE_AREA_PERCENT, DEFAULT_AUDIO_SCALE,
@@ -2509,24 +2511,35 @@ pub(super) fn a_preset_claims(path: &Path) -> bool {
 /// `show`, `open_fully` and `a_preset_claims` all ask, so a preset whose program is missing falls
 /// back to the built-in preview on every road rather than claiming a file it cannot draw.
 fn the_preset_that_draws(path: &Path) -> Option<(CustomPreset, String)> {
-    CONFIG
+    // Snapshot the claiming preset under the configuration lock and resolve its program after
+    // releasing it: the program lookup reads the filesystem and walks `PATH`, which is no work
+    // to hold the configuration's lock for.
+    let preset = CONFIG
         .lock()
         .ok()
-        .and_then(|config| the_preset_that_draws_with(&config, path, resolved))
+        .and_then(|config| custom_preset_for(&config, path).cloned())?;
+    let named_a_program = preset.exe_path().is_some();
+    let drawn = crate::formats::routing::resolve_a_custom_presets_program(preset, resolved);
+    if drawn.is_none() && named_a_program {
+        cp_trace!("preset: exe_missing path={}", path_basename(path));
+    }
+    drawn
 }
 
 /// The preset that claims `path` in `config`, with its program resolved through `resolve`.
+#[cfg(test)]
 fn the_preset_that_draws_with(
     config: &AppConfig,
     path: &Path,
     resolve: impl FnOnce(&str) -> Option<String>,
 ) -> Option<(CustomPreset, String)> {
-    let preset = custom_preset_for(config, path)?.clone();
-    let Some(exe) = resolve(preset.exe_path()?) else {
+    let named_a_program =
+        custom_preset_for(config, path).is_some_and(|preset| preset.exe_path().is_some());
+    let drawn = crate::formats::routing::custom_preset_that_draws(path, config, resolve);
+    if drawn.is_none() && named_a_program {
         cp_trace!("preset: exe_missing path={}", path_basename(path));
-        return None;
-    };
-    Some((preset, exe))
+    }
+    drawn
 }
 
 /// Whether the tray's `Placement → Position` follows the pointer rather than choosing the

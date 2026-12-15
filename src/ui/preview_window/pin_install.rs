@@ -2934,7 +2934,7 @@ pub(super) fn a_cold_pins_plan(path: &Path) -> Option<PinUpdate> {
 /// The answer says whether it was this file's and whether it actually raised a window, so the loop can hold
 /// the band for an arrival that came off the wait as it does for one the press raised directly (see
 /// `note_the_pin_arrived`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColdPinAnswer {
     NotThisFiles,
     Answered,
@@ -3015,6 +3015,26 @@ pub(super) fn take_a_cold_pins_answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Each `ColdPinAnswer` says whether the wait was answered and whether a window was
+    /// raised.** `NotThisFiles` leaves the answer for the hover the message belongs to;
+    /// `Answered` spends the wait without a window; `Raised` spends it and notes the arrival.
+    #[test]
+    fn cold_pin_answers_map_to_their_answered_and_raised_handling() {
+        let cases = [
+            (ColdPinAnswer::NotThisFiles, false, false),
+            (ColdPinAnswer::Answered, true, false),
+            (ColdPinAnswer::Raised, true, true),
+        ];
+        for (answer, answered, raised) in cases {
+            assert_eq!(
+                answer.answered(),
+                answered,
+                "`{answer:?}` answered is {answered}"
+            );
+            assert_eq!(answer.raised(), raised, "`{answer:?}` raised is {raised}");
+        }
+    }
 
     /// The wait a pin load spends on a whole document ends where the owing ends: a whole
     /// conversion turned down (the `-full` mark) and a whole document already in hand both
