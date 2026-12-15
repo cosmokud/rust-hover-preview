@@ -1414,6 +1414,80 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     assert!(pin_off.hover_gate_allows() && !pin_off.pin_gate_allows());
 }
 
+/// The pin gate is stranded exactly under `Both` with the hover-only target and the pin gate
+/// off: that target cannot turn the pin gate and has no tray row of its own. Repair restores
+/// the pin gate alone, and every other state keeps its pin gate as it stood.
+#[test]
+fn a_stranded_pin_gate_is_recognized_and_restored() {
+    for preview_enabled in [true, false] {
+        let mut stranded = AppConfig {
+            preview_mode: PreviewMode::Both,
+            toggle_key_target: ToggleKeyTarget::HoverOnly,
+            preview_enabled,
+            pin_enabled: false,
+            ..AppConfig::default()
+        };
+        assert!(stranded.pin_gate_is_stranded());
+        assert!(stranded.repair_stranded_pin_gate());
+        assert!(stranded.pin_enabled, "the pin gate is restored");
+        assert_eq!(
+            stranded.preview_enabled, preview_enabled,
+            "and the hover gate keeps the state it had"
+        );
+        assert!(!stranded.pin_gate_is_stranded());
+        assert!(!stranded.repair_stranded_pin_gate());
+    }
+
+    let untouched = [
+        AppConfig {
+            preview_mode: PreviewMode::Both,
+            toggle_key_target: ToggleKeyTarget::Both,
+            pin_enabled: false,
+            ..AppConfig::default()
+        },
+        AppConfig {
+            preview_mode: PreviewMode::Both,
+            toggle_key_target: ToggleKeyTarget::PinOnly,
+            pin_enabled: false,
+            ..AppConfig::default()
+        },
+        AppConfig {
+            preview_mode: PreviewMode::HoverOnly,
+            toggle_key_target: ToggleKeyTarget::HoverOnly,
+            pin_enabled: false,
+            ..AppConfig::default()
+        },
+        AppConfig {
+            preview_mode: PreviewMode::HoverPromotion,
+            toggle_key_target: ToggleKeyTarget::HoverOnly,
+            pin_enabled: false,
+            ..AppConfig::default()
+        },
+        AppConfig {
+            preview_mode: PreviewMode::PinOnly,
+            toggle_key_target: ToggleKeyTarget::HoverOnly,
+            pin_enabled: false,
+            ..AppConfig::default()
+        },
+        AppConfig {
+            preview_mode: PreviewMode::Both,
+            toggle_key_target: ToggleKeyTarget::HoverOnly,
+            pin_enabled: true,
+            ..AppConfig::default()
+        },
+    ];
+    for before in untouched {
+        let mut config = before.clone();
+        assert!(!config.pin_gate_is_stranded(), "not stranded: {before:?}");
+        assert!(!config.repair_stranded_pin_gate());
+        assert_eq!(
+            config.pin_enabled, before.pin_enabled,
+            "a legitimate state keeps its pin gate: {before:?}"
+        );
+        assert_eq!(config.preview_enabled, before.preview_enabled);
+    }
+}
+
 /// What a pin collapsed into its bubble does with what it is playing is two settings, each
 /// read from its own key: a video behind one and a sound behind the other, so a file that
 /// turns one off leaves the other where it was. Both hold what is playing unless the file

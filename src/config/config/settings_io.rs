@@ -706,6 +706,12 @@ impl AppConfig {
 
                     config.apply_ini(&ini);
 
+                    // A pin gate left off under `Both` with the hover-only target is one no
+                    // tray row and no toggle key press can bring back on: it is restored here,
+                    // before the file is compared to what the app holds, so the start writes
+                    // the corrected value back where the file is this build's own shape.
+                    config.repair_stranded_pin_gate();
+
                     // An engine this machine has not got is put back to one it has: the choice
                     // names a program that is not here, which the router would ignore anyway,
                     // and a row marked for it is greyed besides (see `reset_engine_choices`).
@@ -797,6 +803,10 @@ impl AppConfig {
                         lists::repair_older_lists(&mut ini);
                     }
                     self.apply_ini(&ini);
+
+                    // The stranded pin gate is restored in what the app uses, not in the file:
+                    // a write here would be the one this read never makes (see `reload_from_disk`).
+                    self.repair_stranded_pin_gate();
 
                     // The engine repair a start puts the file through, for the same reason an edit
                     // to the file is put through the others: a choice naming a program this machine

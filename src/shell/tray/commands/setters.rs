@@ -889,15 +889,7 @@ pub(in super::super) fn set_preview_mode(mode: PreviewMode) {
 pub(in super::super) fn set_toggle_key_target(target: ToggleKeyTarget) {
     let pin_gate_restored = commit_config(|config| {
         config.toggle_key_target = target;
-        if config.preview_mode == PreviewMode::Both
-            && target == ToggleKeyTarget::HoverOnly
-            && !config.pin_enabled
-        {
-            config.pin_enabled = true;
-            true
-        } else {
-            false
-        }
+        config.repair_stranded_pin_gate()
     });
     if pin_gate_restored {
         crate::shell::key_input::refresh();

@@ -477,6 +477,111 @@ fn a_save_leaves_the_whole_text_on_disk_and_no_copy_of_it_beside() {
     );
 }
 
+/// A file carrying the stranded pin gate — `Both` with the hover-only target and the pin gate
+/// off — is repaired on the start that reads it, and the file is written with the pin gate back
+/// on; the hover gate keeps whatever it said.
+#[test]
+fn a_start_restores_a_stranded_pin_gate_and_writes_it_back() {
+    for preview_enabled in [true, false] {
+        let file = ConfigFileAsItWas::take();
+
+        let mut ini = AppConfig::default().to_ini();
+        ini.set(CONFIG_SECTION, "preview_mode", Some("both".to_string()));
+        ini.set(
+            CONFIG_SECTION,
+            "toggle_key_target",
+            Some("hover_only".to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "preview_enabled",
+            Some(preview_enabled.to_string()),
+        );
+        ini.set(CONFIG_SECTION, "pin_enabled", Some("false".to_string()));
+        fs::write(&file.path, ordered_text(&ini)).expect("the stranded file");
+
+        let loaded = AppConfig::load();
+
+        assert!(loaded.pin_enabled, "the pin gate is restored");
+        assert_eq!(loaded.preview_enabled, preview_enabled);
+        assert_eq!(loaded.toggle_key_target, ToggleKeyTarget::HoverOnly);
+        assert!(
+            fs::read_to_string(&file.path)
+                .expect("the file where it was")
+                .contains("pin_enabled=true"),
+            "and the start writes the corrected pin gate back"
+        );
+    }
+}
+
+/// And the watcher's read repairs the same gate in what the app uses, leaving the file on disk
+/// exactly as it stood: a reload never writes.
+#[test]
+fn a_watch_restores_a_stranded_pin_gate_without_writing_the_file() {
+    let file = ConfigFileAsItWas::take();
+
+    let mut ini = AppConfig::default().to_ini();
+    ini.set(CONFIG_SECTION, "preview_mode", Some("both".to_string()));
+    ini.set(
+        CONFIG_SECTION,
+        "toggle_key_target",
+        Some("hover_only".to_string()),
+    );
+    ini.set(CONFIG_SECTION, "preview_enabled", Some("false".to_string()));
+    ini.set(CONFIG_SECTION, "pin_enabled", Some("false".to_string()));
+    let text = ordered_text(&ini);
+    fs::write(&file.path, &text).expect("the stranded file");
+
+    let mut watched = AppConfig::default();
+    watched.reload_from_disk();
+
+    assert!(watched.pin_enabled, "the pin gate is restored in memory");
+    assert!(
+        !watched.preview_enabled,
+        "the hover gate is left as the file said"
+    );
+    assert_eq!(
+        fs::read_to_string(&file.path).expect("the file where it was"),
+        text,
+        "the watcher's read wrote nothing of its own over the file"
+    );
+}
+
+/// A legitimate pin gate off is left alone by both reads: the both target and the pin-only
+/// target each have their own switch, and neither is stranded.
+#[test]
+fn a_start_and_a_watch_leave_a_legitimate_pin_gate_off_alone() {
+    for target in ["both", "pin_only"] {
+        let file = ConfigFileAsItWas::take();
+
+        let mut ini = AppConfig::default().to_ini();
+        ini.set(CONFIG_SECTION, "preview_mode", Some("both".to_string()));
+        ini.set(
+            CONFIG_SECTION,
+            "toggle_key_target",
+            Some(target.to_string()),
+        );
+        ini.set(CONFIG_SECTION, "pin_enabled", Some("false".to_string()));
+        let text = ordered_text(&ini);
+        fs::write(&file.path, &text).expect("the file with a legitimate pin gate off");
+
+        let loaded = AppConfig::load();
+        assert!(
+            !loaded.pin_enabled,
+            "a start leaves the pin gate off under `{target}`"
+        );
+        assert_eq!(
+            fs::read_to_string(&file.path).expect("the file where it was"),
+            text,
+            "and nothing was written for it"
+        );
+
+        let mut watched = AppConfig::default();
+        watched.reload_from_disk();
+        assert!(!watched.pin_enabled, "and so does a watch under `{target}`");
+    }
+}
+
 /// And the file a save wrote is the one the next start reads back, which is the whole of what
 /// a setting being set means: the guard above only ever says no to a file that holds nothing
 /// of this app's own, so a whole one reads as itself, under whatever name it is held.

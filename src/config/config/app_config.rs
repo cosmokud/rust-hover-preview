@@ -1172,6 +1172,26 @@ impl AppConfig {
         }
     }
 
+    /// Whether the pin gate is stranded: `Both` with the hover-only target leaves the pin gate
+    /// off with no tray row of its own and no press of the toggle key that turns it, so no pin
+    /// can ever be taken up until the mode or the target is chosen again.
+    pub fn pin_gate_is_stranded(&self) -> bool {
+        self.preview_mode == PreviewMode::Both
+            && self.toggle_key_target == ToggleKeyTarget::HoverOnly
+            && !self.pin_enabled
+    }
+
+    /// Put a stranded pin gate back on, leaving the hover gate and the target as they stand:
+    /// true where the gate was restored.
+    pub fn repair_stranded_pin_gate(&mut self) -> bool {
+        if self.pin_gate_is_stranded() {
+            self.pin_enabled = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// This configuration with every extension list at what this build ships it with.
     ///
     /// The lists are not written out here one field each, which is what they used to be: what
