@@ -384,10 +384,67 @@ pub fn play(path: &Path, width: u32, height: u32, volume: u32, picture: Picture,
         return;
     }
 
-    if let Some(session) = Session::begin(path, Some((width, height)), picture, volume, 0.0, loop_)
-    {
+    if let Some(session) = Session::begin(
+        path,
+        Some((width, height)),
+        picture,
+        volume,
+        0.0,
+        loop_,
+        false,
+    ) {
         SESSION.with(|slot| *slot.borrow_mut() = Some(session));
     }
+}
+
+/// Rebuild the running film as the picture alone, with its audio streams deselected and the
+/// engine told to continue past a codec it has not got.
+///
+/// **A missing audio decoder is not a film this machine cannot draw.** Windows 11 24H2 and later
+/// ship no AC-3/E-AC-3 decoder, and a file carrying one fails the media engine before its first
+/// frame — the whole playback is marked unsupported for the soundtrack's sake. Where there is a
+/// fallback player the film is handed to FFmpeg instead (see `mark_unplayable`); where there is
+/// none, this is the native answer: the same file, the same box, the same picture, and silence.
+/// The retry is only ever made once per session (a session rebuilt this way answers no here).
+///
+/// Answers whether a picture-only session was begun. The caller keeps waiting for its first
+/// frame as it did for the original session; the placeholder already in `CURRENT_MEDIA` is the
+/// buffer the retried engine writes into.
+pub fn retry_video_only() -> bool {
+    SESSION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(current) = slot.as_ref() else {
+            return false;
+        };
+        if current.bitmap.is_none() || current.video_only {
+            return false;
+        }
+
+        let path = current.path.clone();
+        let (width, height) = (current.width, current.height);
+        let picture = Picture {
+            width: current.picture.0,
+            height: current.picture.1,
+            crop: current.crop,
+        };
+        let loop_ = current.loop_;
+
+        if let Some(old) = slot.take() {
+            let _ = unsafe { old.engine.Shutdown() };
+            drop(old.byte_stream);
+        }
+
+        // Volume zero asks the engine for a muted session, and `video_only` sets the attribute
+        // that lets it keep drawing the picture when the audio track is the stream it lacks.
+        if let Some(session) =
+            Session::begin(&path, Some((width, height)), picture, 0, 0.0, loop_, true)
+        {
+            *slot = Some(session);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 /// Start playing `path` as a sound at `volume` per cent and `start` seconds in:
@@ -416,7 +473,9 @@ pub fn play_audio(path: &Path, volume: u32, start: f64, loop_: bool) {
 
     // A sound has no picture, so there is no frame for a crop to be a part of and none is
     // handed over: the argument is a video's question and is answered as one by the caller.
-    if let Some(session) = Session::begin(path, None, Picture::default(), volume, start, loop_) {
+    if let Some(session) =
+        Session::begin(path, None, Picture::default(), volume, start, loop_, false)
+    {
         SESSION.with(|slot| *slot.borrow_mut() = Some(session));
     }
 }
@@ -698,6 +757,30 @@ pub fn audio_ended() -> bool {
 ///
 /// Only a session with a surface is asked about: a sound has no frames to hand over and is never
 /// waiting for one.
+/// The file a picture-only retry is failing at after the hover's first-frame give-up.
+///
+/// **Only a retried session is bounded by a clock, and only because the engine has already
+/// failed this file once.** An ordinary pinned session deliberately has no time floor — a cold
+/// read of a large film can take longer than three seconds before its first frame, and a pin is
+/// a window the user put up, not a hover to be given up on. A retry is the opposite case: the
+/// engine failed before a frame, the session was rebuilt as the picture alone, and one that still
+/// draws nothing in the time a first frame is given is a picture this machine cannot draw either.
+/// The hover reads `failing_path`'s floor for every session; a pin asks this beside
+/// `failing_before_a_frame` so its wait is bounded only where the retry made it so.
+pub fn a_video_only_retry_failed() -> Option<PathBuf> {
+    SESSION.with(|slot| {
+        let slot = slot.borrow();
+        let session = slot.as_ref()?;
+        if !session.video_only || session.drew {
+            return None;
+        }
+        if unsafe { session.engine.IsPaused() }.as_bool() {
+            return None;
+        }
+        (session.began.elapsed() >= FIRST_FRAME_GIVE_UP).then(|| session.path.clone())
+    })
+}
+
 pub fn failing_path() -> Option<PathBuf> {
     SESSION.with(|slot| {
         let slot = slot.borrow();

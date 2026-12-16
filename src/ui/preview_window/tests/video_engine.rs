@@ -528,3 +528,43 @@ fn a_launch_resolves_the_picked_mpv_through_the_same_seam() {
         "a picked path that is still a file is what a launch runs"
     );
 }
+
+/// **A player fallback is available only where one would actually take the film.** FFmpeg's
+/// player installed answers for `Best` and `Hybrid` (which always walk the media-engine/FFmpeg
+/// pair), and for a chosen `Native` only with the fallback switch on. An explicit `Mpv` or
+/// `Ffmpeg` is never a media-engine fallback; where none is here the hover retries the engine
+/// as the picture alone rather than handing the file to nobody.
+#[test]
+fn a_player_fallback_is_available_only_where_one_would_take_the_film() {
+    stand_mpv_in(Some(false));
+    stand_ffplay_in(Some(true));
+    stand_video_engine_in(Some((VideoEngine::Native, true)));
+    assert!(video_hw::a_player_fallback_is_available());
+    stand_video_engine_in(Some((VideoEngine::Native, false)));
+    assert!(
+        !video_hw::a_player_fallback_is_available(),
+        "an explicit Native with the fallback switch off stands alone"
+    );
+    stand_video_engine_in(Some((VideoEngine::Best, false)));
+    assert!(
+        video_hw::a_player_fallback_is_available(),
+        "Best always walks the pair, whatever the fallback switch says"
+    );
+    stand_video_engine_in(Some((VideoEngine::Hybrid, false)));
+    assert!(video_hw::a_player_fallback_is_available());
+    stand_video_engine_in(Some((VideoEngine::Mpv, true)));
+    assert!(!video_hw::a_player_fallback_is_available());
+
+    stand_ffplay_in(Some(false));
+    stand_video_engine_in(Some((VideoEngine::Native, true)));
+    assert!(
+        !video_hw::a_player_fallback_is_available(),
+        "no FFmpeg's player here is no fallback to hand a failing film to"
+    );
+    stand_video_engine_in(Some((VideoEngine::Best, true)));
+    assert!(!video_hw::a_player_fallback_is_available());
+
+    stand_video_engine_in(None);
+    stand_ffplay_in(None);
+    stand_mpv_in(None);
+}

@@ -381,7 +381,7 @@ fn a_visible_hover_host_is_the_rect_a_pin_takes_up() {
     );
 
     let show = PreviewMessage::Show(path.clone(), 0, 0, None);
-    match pin_what_is_on_screen(&Some(show), None) {
+    match pin_what_is_on_screen(&Some(show), None, false) {
         Some(PreviewMessage::Pin {
             path: pinned,
             rect,

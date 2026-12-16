@@ -731,8 +731,14 @@ pub fn run_preview_window() {
                     // does not shield the fallback below from being asked, as it did when
                     // the fallback hung off the settled check's own `else` — a hover
                     // standing on another file every tick left this ask owed forever.
-                    let settled =
-                        pin_what_is_on_screen(session.current_show(), pending_load.as_ref());
+                    let settled = pin_what_is_on_screen(
+                        session.current_show(),
+                        pending_load.as_ref(),
+                        a_first_frame_is_still_coming(
+                            first_frame_wait.as_ref(),
+                            current_generation,
+                        ),
+                    );
                     if settled
                         .as_ref()
                         .is_some_and(|request| pin_request_path(request) == Some(&owed_path))
@@ -780,8 +786,14 @@ pub fn run_preview_window() {
                     // owed — and gating every later press — forever. The settled check and
                     // the fallback are asked in turn here, and the hard deadline bounds the
                     // fallback either way (see `owed_promotion_fallback_due`).
-                    let settled =
-                        pin_what_is_on_screen(session.current_show(), pending_load.as_ref());
+                    let settled = pin_what_is_on_screen(
+                        session.current_show(),
+                        pending_load.as_ref(),
+                        a_first_frame_is_still_coming(
+                            first_frame_wait.as_ref(),
+                            current_generation,
+                        ),
+                    );
                     if settled
                         .as_ref()
                         .is_some_and(|request| pin_request_path(request) == Some(&owed_path))
@@ -871,9 +883,11 @@ pub fn run_preview_window() {
                     // Active custom preview bypasses `session.current_show`; route through `PinCold`
                     // so `custom_preview::open_fully` promotes/opens it without entering built-in pin mode.
                     pin_request = Some(request);
-                } else if let Some(request) =
-                    pin_what_is_on_screen(session.current_show(), pending_load.as_ref())
-                {
+                } else if let Some(request) = pin_what_is_on_screen(
+                    session.current_show(),
+                    pending_load.as_ref(),
+                    a_first_frame_is_still_coming(first_frame_wait.as_ref(), current_generation),
+                ) {
                     // A repin still owed on this very file keeps its mode: the press
                     // promotes the hover the repin raised, so the take-up it makes is
                     // the repin's take-up in every way but the road it arrived by. A
@@ -948,34 +962,57 @@ pub fn run_preview_window() {
                     // `cold_promote_owed`), so a fresh press on the repin's file comes
                     // up in the mode the repin asked for rather than the setting's.
                     let superseded_repin = repin_owed.clone();
-                    supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
-                    note_cold_promote_owed(&cold_promote_owed);
-                    repin_hover_raised = false;
-                    if !crate::app::seam::the_pin_is_up() || pinned() {
-                        if a_cold_press_raises_a_synthetic_hover(session.current_show().is_none())
-                            && !custom_preview::a_preset_claims(&path)
-                        {
-                            let at = cursor_screen_point().unwrap_or_default();
-                            synthetic_show =
-                                Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
-                            let mode = superseded_repin
-                                .filter(|(repin_path, _, _)| repin_path == &path)
-                                .map(|(_, _, full)| full);
-                            set_cold_promote_owed(
-                                &mut cold_promote_owed,
-                                Some((path, Instant::now(), mode)),
-                            );
-                        } else {
-                            // A hover is already up but unsettled (its load in hand, its screen
-                            // not settled), or a custom preset claims the file: the press is
-                            // answered over the file it named, rather than by raising a
-                            // synthetic hover the shown one would be a twin of.
-                            if let Some((_, _, full)) =
-                                superseded_repin.filter(|(repin_path, _, _)| repin_path == &path)
+                    // **A press on the file a cold press is already waiting to promote is that
+                    // same ask**, not a reason to drop the synthetic hover it raised and take the
+                    // cold road's centred box instead: the hover is still settling the file (a
+                    // video's probe or its first frame, an engine's page), and letting it settle
+                    // is what puts the pin where the tray's placement put the hover rather than
+                    // over the pointer. A press on another file — or with the hover gone —
+                    // supersedes the ask as before (see `the_press_keeps_its_owed_cold_promotion`).
+                    if !the_press_keeps_its_owed_cold_promotion(
+                        &cold_promote_owed,
+                        session
+                            .current_show()
+                            .as_ref()
+                            .and_then(show_path)
+                            .map(|shown| shown.as_path()),
+                        &path,
+                    ) {
+                        supersede_owed_promotions(&mut cold_promote_owed, &mut repin_owed);
+                        note_cold_promote_owed(&cold_promote_owed);
+                        repin_hover_raised = false;
+                        if !crate::app::seam::the_pin_is_up() || pinned() {
+                            if a_cold_press_raises_a_synthetic_hover(
+                                session
+                                    .current_show()
+                                    .as_ref()
+                                    .and_then(show_path)
+                                    .map(|shown| shown.as_path()),
+                                &path,
+                            ) && !custom_preview::a_preset_claims(&path)
                             {
-                                note_the_next_pins_document_mode(full);
+                                let at = cursor_screen_point().unwrap_or_default();
+                                synthetic_show =
+                                    Some(PreviewMessage::Show(path.clone(), at.0, at.1, None));
+                                let mode = superseded_repin
+                                    .filter(|(repin_path, _, _)| repin_path == &path)
+                                    .map(|(_, _, full)| full);
+                                set_cold_promote_owed(
+                                    &mut cold_promote_owed,
+                                    Some((path, Instant::now(), mode)),
+                                );
+                            } else {
+                                // A hover is already up but unsettled (its load in hand, its screen
+                                // not settled), or a custom preset claims the file: the press is
+                                // answered over the file it named, rather than by raising a
+                                // synthetic hover the shown one would be a twin of.
+                                if let Some((_, _, full)) = superseded_repin
+                                    .filter(|(repin_path, _, _)| repin_path == &path)
+                                {
+                                    note_the_next_pins_document_mode(full);
+                                }
+                                pin_request = Some(PreviewMessage::PinCold { path });
                             }
-                            pin_request = Some(PreviewMessage::PinCold { path });
                         }
                     }
                 }
@@ -1081,30 +1118,36 @@ pub fn run_preview_window() {
                 // file the engine failed at is one this app has already been told about and
                 // nothing on this thread's channel is going to say so.
                 if let Some(failing) = pin_media_failed_before_a_frame(pin_player_started) {
-                    // The file is written down before anything is stepped over, or the
-                    // next visit routes it to the engine again and fails there again for
-                    // as long as the pin is up (see `video_player::mark_unplayable`). And
-                    // the hover's own flag goes with it: under a pin nothing replays a
-                    // hover from it, so it would only sit there being true about a file
-                    // this tick has already dealt with.
-                    video_player::mark_unplayable(&failing);
-                    session.clear_engine_failed();
+                    if video_player::retry_video_only() {
+                        // The engine is being retried as the picture alone; the pin keeps
+                        // waiting for its first frame rather than stepping off or showing the
+                        // failure mark (see `video_player::retry_video_only`).
+                    } else {
+                        // The file is written down before anything is stepped over, or the
+                        // next visit routes it to the engine again and fails there again for
+                        // as long as the pin is up (see `video_player::mark_unplayable`). And
+                        // the hover's own flag goes with it: under a pin nothing replays a
+                        // hover from it, so it would only sit there being true about a file
+                        // this tick has already dealt with.
+                        video_player::mark_unplayable(&failing);
+                        session.clear_engine_failed();
 
-                    pin_step_off(take_pin_walk(), &mut pin_walk);
+                        pin_step_off(take_pin_walk(), &mut pin_walk);
 
-                    // And where the walk has nothing left to offer, the mark for the file is
-                    // what is shown instead of nothing being queued: a window with no file in
-                    // it is a window that comes apart, and this file did not come apart — it
-                    // came back from a player. The load is answered before it is handed over,
-                    // so it is taken up on this tick rather than the next (see
-                    // `show_pin_failure`).
-                    //
-                    // Not where something else is already on its way, which is the one
-                    // condition: a load in hand is a read and a decode that have not been paid
-                    // for yet, and putting the mark over it would throw that work away for a
-                    // window that is about to be shown the file it was for.
-                    if pin_walk.is_none() && pin_load.is_none() {
-                        show_pin_failure(&failing, &mut pin_load);
+                        // And where the walk has nothing left to offer, the mark for the file is
+                        // what is shown instead of nothing being queued: a window with no file in
+                        // it is a window that comes apart, and this file did not come apart — it
+                        // came back from a player. The load is answered before it is handed over,
+                        // so it is taken up on this tick rather than the next (see
+                        // `show_pin_failure`).
+                        //
+                        // Not where something else is already on its way, which is the one
+                        // condition: a load in hand is a read and a decode that have not been paid
+                        // for yet, and putting the mark over it would throw that work away for a
+                        // window that is about to be shown the file it was for.
+                        if pin_walk.is_none() && pin_load.is_none() {
+                            show_pin_failure(&failing, &mut pin_load);
+                        }
                     }
                 }
 
@@ -1926,19 +1969,36 @@ pub fn run_preview_window() {
                             // pin itself goes on playing behind it (see `bubble_art` and
                             // `bubble_bars_are_moving`).
                             BUBBLE_FRAME_READY.store(true, Ordering::Release);
-                        } else if let Some(failing) = video_player::failing_path() {
+                        } else if let Some(failing) = video_player::failing_before_a_frame()
+                            .or_else(video_player::failing_path)
+                        {
                             // A file the engine has had long enough to have handed a
                             // frame over many times and has handed over none is a file the engine
                             // cannot draw: what the probe asked about was a decoder
                             // and a converter, which this file has, and what it cannot speak
-                            // for is the pipeline the engine plays through. So the file is
-                            // written down as one no player here will take — and because the
-                            // engine only holds video files at all where nothing of FFmpeg's
-                            // is installed, that is a file with no preview rather than one
-                            // handed to another engine. The replay is asked for where a
-                            // replay can be started (see `video_player::mark_unplayable`).
-                            video_player::mark_unplayable(&failing);
-                            session.on_engine_failed(failing);
+                            // for is the pipeline the engine plays through. **And a file the
+                            // engine has already reported an error for is the same answer now**,
+                            // rather than after the three-second floor `failing_path` waits out —
+                            // the engine's own word is the tick it arrives (see
+                            // `failing_before_a_frame`).
+                            //
+                            // **Where no player is here to take the film, a missing audio codec
+                            // is answered by the picture alone** (`retry_video_only`): the engine
+                            // is rebuilt with its audio streams deselected and told to continue
+                            // past the codec it lacks, so a film carrying AC-3/E-AC-3 on a Windows
+                            // without that decoder still previews natively, silently, instead of
+                            // falling to the failure mark. With FFmpeg's player installed the film
+                            // is handed over as before and keeps its sound.
+                            if !media.current_frame_is_opaque()
+                                && !video_hw::a_player_fallback_is_available()
+                                && video_player::retry_video_only()
+                            {
+                                // The picture-only session is in hand; the next ticks take its
+                                // first frame as they would have the original's.
+                            } else {
+                                video_player::mark_unplayable(&failing);
+                                session.on_engine_failed(failing);
+                            }
                         }
                     }
                     // A film the media engine plays for the pin ends the way a sound the engine plays
@@ -3231,8 +3291,23 @@ pub fn run_preview_window() {
                     PreviewMessage::TrimCaches => trim_caches(),
                     // And a player that outlived its hover is this process's child, known to it by
                     // the pid recorded when the player was started (see
-                    // `kill_stray_video_process`).
-                    PreviewMessage::KillStrayPlayer => kill_stray_video_process(),
+                    // `kill_stray_video_process`). **A player something of this preview is using
+                    // is not stray**: the hook's sweep runs while its own hover session knows of
+                    // nothing, which in solo pin mode is every synthetic hover a press raised —
+                    // and a film handed over to FFmpeg's player there would be killed before it
+                    // could draw, leaving the press never promoted. A load or a player start in
+                    // flight, a pin and a take-up in flight are the same answer.
+                    PreviewMessage::KillStrayPlayer => {
+                        if a_stray_player_may_be_killed(
+                            session.is_showing(),
+                            pending_load.is_some(),
+                            video_start.is_some(),
+                            pinned(),
+                            pin_window::pin_take_up_in_flight(),
+                        ) {
+                            kill_stray_video_process();
+                        }
+                    }
                     // The mode or the toggle key's pin gate having turned, and the configuration
                     // behind it having been reloaded. Whether there is a pin to take down is a question only this
                     // thread can answer, and a pin left standing by a feature that was switched
@@ -6468,15 +6543,51 @@ fn apply_synthetic_show(latest: &mut Option<PreviewMessage>, synthetic: Option<P
     }
 }
 
-/// Whether a cold press with nothing on screen rides the synthetic hover. It does in every
-/// mode and gate combination that may raise a cold pin: no mode or gate splits the press onto
-/// a second road (`Both` with the hover gate off takes the same road as `PinOnly`).
-fn a_cold_press_raises_a_synthetic_hover(nothing_on_screen: bool) -> bool {
-    nothing_on_screen
+/// Whether a cold press raises the synthetic hover for the file it names. It does in every
+/// mode or gate combination that may raise a cold pin, and whenever the hover on screen is not
+/// already that file's: nothing on screen, or a hover (the previous press's, or one the hook
+/// left) for another file is replaced by the press's own. Only a hover already up for the same
+/// file is left to answer itself rather than raised again as its twin.
+fn a_cold_press_raises_a_synthetic_hover(shown: Option<&Path>, path: &Path) -> bool {
+    shown != Some(path)
 }
 
 /// A cold press owed a promotion through the synthetic hover it raised (see `cold_promote_owed`).
 type ColdPromoteOwed = Option<(PathBuf, Instant, Option<bool>)>;
+
+/// Whether the hook's stray-player sweep may end the player on record. It may only where
+/// nothing of this preview is using one: a hover on screen (including the synthetic hover a
+/// solo-mode press raised, which the hook's own session never knows about), a load or a player
+/// start in flight, a pin, or a take-up in flight.
+fn a_stray_player_may_be_killed(
+    preview_is_showing: bool,
+    load_in_hand: bool,
+    player_starting: bool,
+    pinned: bool,
+    take_up_in_flight: bool,
+) -> bool {
+    !(preview_is_showing || load_in_hand || player_starting || pinned || take_up_in_flight)
+}
+
+/// Whether the first frame a video's window is held back for is still coming on this
+/// generation: the wait is the one this hover began, rather than one an earlier hover left
+/// behind (see `FirstFrameWait`).
+fn a_first_frame_is_still_coming(wait: Option<&FirstFrameWait>, generation: u64) -> bool {
+    wait.is_some_and(|wait| wait.generation == generation)
+}
+
+/// Whether a pin-key press names the very file a cold press already owes a promotion through
+/// the synthetic hover that is still the hover on screen: the press is the ask already in hand,
+/// so it keeps waiting for that hover to settle rather than superseding it onto the cold road.
+fn the_press_keeps_its_owed_cold_promotion(
+    owed: &ColdPromoteOwed,
+    shown: Option<&Path>,
+    path: &Path,
+) -> bool {
+    owed.as_ref()
+        .is_some_and(|(owed_path, _, _)| owed_path == path)
+        && shown == Some(path)
+}
 
 /// Publish whether a cold press is owed a promotion through its synthetic hover, for the hook's
 /// held-back one-shot hide decision (see `COLD_PIN_PROMOTION_OWED`).
@@ -6824,14 +6935,92 @@ mod synthetic_hover_tests {
         assert!(matches!(latest, Some(PreviewMessage::Show(ref p, ..)) if *p == path));
     }
 
-    /// **A cold press with nothing on screen always takes the synthetic road.** The predicate
-    /// takes no mode or gate, so `Both` with the hover gate off reaches the same synthetic
-    /// hover and owed promotion as `PinOnly`; only an unsettled hover already up answers over
-    /// itself instead.
+    /// **A cold press takes the synthetic road unless the hover on screen is already that
+    /// file's.** The predicate takes no mode or gate, so `Both` with the hover gate off reaches
+    /// the same synthetic hover and owed promotion as `PinOnly`; a hover for another file is
+    /// replaced by the press's own rather than answered with the cold road's box.
     #[test]
     fn a_cold_press_with_nothing_on_screen_always_takes_the_synthetic_road() {
-        assert!(a_cold_press_raises_a_synthetic_hover(true));
-        assert!(!a_cold_press_raises_a_synthetic_hover(false));
+        let path = std::path::PathBuf::from("listing/a film.mp4");
+        let other = std::path::PathBuf::from("listing/another film.mp4");
+        assert!(a_cold_press_raises_a_synthetic_hover(None, &path));
+        assert!(!a_cold_press_raises_a_synthetic_hover(Some(&path), &path));
+        assert!(a_cold_press_raises_a_synthetic_hover(Some(&other), &path));
+    }
+
+    /// **A press on the file a cold press is already waiting to promote keeps that owed
+    /// promotion.** The synthetic hover it raised is still settling the file — a video's probe,
+    /// its first frame, an engine's page — and superseding the ask here would take the cold
+    /// road's centred box instead of the hover's placement. A press on another file, with the
+    /// hover gone, or with no ask owed, supersedes as before.
+    #[test]
+    fn a_press_on_the_file_a_cold_press_already_owes_keeps_its_owed_promotion() {
+        let path = std::path::PathBuf::from("listing/a film.mp4");
+        let other = std::path::PathBuf::from("listing/another film.mp4");
+        let owed: ColdPromoteOwed = Some((path.clone(), Instant::now(), None));
+
+        assert!(
+            the_press_keeps_its_owed_cold_promotion(&owed, Some(path.as_path()), &path),
+            "the same file still on screen keeps the ask the hover is settling"
+        );
+        assert!(
+            !the_press_keeps_its_owed_cold_promotion(&owed, Some(other.as_path()), &path),
+            "a press over another file supersedes the old ask"
+        );
+        assert!(
+            !the_press_keeps_its_owed_cold_promotion(&owed, None, &path),
+            "a hover that has gone does not keep the ask"
+        );
+        assert!(
+            !the_press_keeps_its_owed_cold_promotion(&None, Some(path.as_path()), &path),
+            "nothing owed is nothing kept"
+        );
+        assert!(
+            !the_press_keeps_its_owed_cold_promotion(
+                &Some((other.clone(), Instant::now(), None)),
+                Some(path.as_path()),
+                &path
+            ),
+            "an ask owed on another file is not this press's"
+        );
+    }
+
+    /// **A player the preview is using is not a stray.** The hook's sweep fires while its own
+    /// hover session knows nothing — every synthetic hover in solo pin mode — so a film handed to
+    /// FFmpeg's player there must not be killed before it draws; nor a load, a start, a pin or a
+    /// take-up in flight. Only a preview with nothing of its own on the way may sweep.
+    #[test]
+    fn a_stray_player_is_killed_only_when_no_preview_is_using_one() {
+        assert!(a_stray_player_may_be_killed(
+            false, false, false, false, false
+        ));
+        for (showing, load, starting, pinned, take_up) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(
+                !a_stray_player_may_be_killed(showing, load, starting, pinned, take_up),
+                "a player in use is not stray (showing {showing}, load {load}, starting {starting}, \
+                 pinned {pinned}, take-up {take_up})"
+            );
+        }
+    }
+
+    /// **A first-frame wait is only the current hover's while its generation still stands.** A
+    /// newer hover owns its own reveal, so an older wait cannot hold a pin back.
+    #[test]
+    fn only_the_current_hovers_first_frame_wait_holds_a_pin_back() {
+        let wait = FirstFrameWait {
+            generation: 7,
+            epoch: 0,
+            pos: (0, 0),
+        };
+        assert!(a_first_frame_is_still_coming(Some(&wait), 7));
+        assert!(!a_first_frame_is_still_coming(Some(&wait), 8));
+        assert!(!a_first_frame_is_still_coming(None, 7));
     }
 
     /// **An owed cold press keeps its frame wanted because the hook's held-back hide is dropped.**

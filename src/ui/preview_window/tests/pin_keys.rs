@@ -1007,6 +1007,24 @@ fn a_sound_a_pin_takes_up_mid_pass_is_left_playing_and_owed_its_end() {
 /// with **Render HTML** on, an SVG document and a font specimen, while the very same key
 /// worked over everything else.
 ///
+/// **A video whose first frame is still coming is not on screen yet.** The media slot holds
+/// the placeholder the load landed with and the window holds the spinner at the wait's own
+/// box, so pinning there would put the pin at the spinner's corner over the pointer instead
+/// of at the box the video was laid out in (see `FirstFrameWait`).
+#[test]
+fn a_video_waiting_for_its_first_frame_is_not_pinnable() {
+    let show = Some(PreviewMessage::Show(
+        PathBuf::from("listing/a film.mp4"),
+        100,
+        200,
+        None,
+    ));
+    assert!(
+        pin_what_is_on_screen(&show, None, true).is_none(),
+        "a first frame still coming is a wait, not a preview to pin"
+    );
+}
+
 /// What is not settled stays unpinnable: a spinner over a file of this app's own is still a
 /// promise, and the engine saying it is showing a file is the only thing that settles the
 /// three kinds it draws.
