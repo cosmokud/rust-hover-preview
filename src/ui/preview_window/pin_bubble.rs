@@ -45,8 +45,9 @@ pub(super) struct BubbleFrame {
 /// drawing somewhere else — and a pin put back up has no bubble for it to be shown in.
 pub(super) static BUBBLE_FRAME: Lazy<Mutex<Option<BubbleFrame>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether a frame has landed in the slot above since the bubble was last painted, **or a frame has
-/// been read out of a film beside its player** (see `bubble_stream`).
+/// Whether a frame has landed in the slot above since the bubble was last painted, **a frame has
+/// been read out of a film beside its player** (see `bubble_stream`), or **the media engine has
+/// handed over a new frame** for a film it plays.
 ///
 /// The grab is a process on a thread of its own, so the paint that put the bubble up cannot be the
 /// one that shows what the grab found: this is the note it leaves, and the loop's next tick reads
@@ -54,7 +55,9 @@ pub(super) static BUBBLE_FRAME: Lazy<Mutex<Option<BubbleFrame>>> = Lazy::new(|| 
 /// whether or not a frame came back — a file with no frame to give is a bubble that stays as it
 /// was, and a flag left standing for a grab that answered nothing is a repaint every tick. The same
 /// note is what a live frame leaves, and for the same reason: nothing else about a bubble over a
-/// film at a level of nothing moves (see `bubble_bars_are_moving`).
+/// film at a level of nothing moves (see `bubble_bars_are_moving`) — and the media engine's own
+/// frames are no different, since a muted film has no bars on the clock to bring the bubble back to
+/// paint either (see `take_native_video_frame`).
 pub(super) static BUBBLE_FRAME_READY: AtomicBool = AtomicBool::new(false);
 
 /// How fast the wave in the bars a mixer's peak is drawn as travels, in radians a second.

@@ -1919,6 +1919,13 @@ pub fn run_preview_window() {
                     if media.media_type.is_native_video() && pin_swap_hold.is_none() {
                         if media.take_native_video_frame() {
                             needs_repaint = true;
+                            // **A frame the media engine hands over is a bubble frame too.** The
+                            // bubble paints from this same buffer, and a muted film has no bars on
+                            // the clock to paint it again — so without this the circle stays on the
+                            // frame it was collapsed at for the whole of a muted film, while the
+                            // pin itself goes on playing behind it (see `bubble_art` and
+                            // `bubble_bars_are_moving`).
+                            BUBBLE_FRAME_READY.store(true, Ordering::Release);
                         } else if let Some(failing) = video_player::failing_path() {
                             // A file the engine has had long enough to have handed a
                             // frame over many times and has handed over none is a file the engine

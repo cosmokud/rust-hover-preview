@@ -19,6 +19,12 @@
 //! by that much, and asking mpv for its position is the change that would close that gap (see
 //! `wanted_stream`).
 //!
+//! **And the stream is paced at the rate a bubble is looked at.** FFmpeg's player is given `-re`,
+//! which reads the film at the rate it was recorded; mpv's encode mode (`--vo=lavc` with `--o=-`)
+//! writes every frame as fast as it can decode, so its reader waits out the interval between frames
+//! itself (see `read_frames` and `stream_command`). Without that wait a film a few minutes long is
+//! decoded in a fraction of a second and the bubble skips through it instead of playing it.
+//!
 //! **The player's own start is the key a stream is kept for.** A stream is a decode of *a play* —
 //! this film, from this second, in this square — so what it is compared against is the transport's
 //! own record of when the player was begun: a level change or a seek on FFmpeg's route kills the
@@ -301,7 +307,7 @@ fn start(wanted: Wanted) -> Stream {
 
     #[cfg(not(test))]
     {
-        let (program, args) = stream_command(&wanted.key.path, wanted.at, wanted.key.side);
+        let (program, args, paced) = stream_command(&wanted.key.path, wanted.at, wanted.key.side);
         if program.as_os_str().is_empty() {
             // Nothing can write these frames on this machine: the bubble keeps its still, and the key
             // is refused so that no process is asked for on the next tick either (see `stream_command`).
@@ -332,7 +338,7 @@ fn start(wanted: Wanted) -> Stream {
         // kills: a stream begun from mpv is a process of this app's like any other, and it is never the
         // player on screen — it is begun with no pipe name at all, so no command can reach it (see
         // `mpv_ipc`, whose pid guard would refuse one anyway).
-        std::thread::spawn(move || read_frames(stdout, side, reader));
+        std::thread::spawn(move || read_frames(stdout, side, paced, reader));
 
         Stream::Running(Running {
             child: Some(child),
@@ -342,18 +348,24 @@ fn start(wanted: Wanted) -> Stream {
     }
 }
 
-/// The program and the arguments a stream is begun with: **the film's own player where that player is
-/// one that can write frames out**, and FFmpeg's where it is not.
+/// The program, the arguments and whether the reader paces the stream itself, for the film a stream
+/// is begun for: **the film's own player where that player is one that can write frames out**, and
+/// FFmpeg's where it is not.
 ///
 /// This is the half of the bubble that used to be FFmpeg's whatever the film was: an mpv film's frames
 /// are decoded by mpv itself, with the same `lavfi` graph FFmpeg's player is handed (it is the same
 /// libavfilter underneath), so an mpv pin's bubble costs no `ffmpeg.exe` at all — which is the whole
 /// point of the mpv route being a route (see `video_route`).
+///
+/// **The third answer is the pacing.** FFmpeg's player is given `-re` and reads the film at its own
+/// recorded rate, so its reader only has to keep the newest frame; mpv's encode mode writes every
+/// frame as fast as it decodes them, so its reader waits out each frame's interval itself (see
+/// `read_frames`).
 #[cfg_attr(test, allow(dead_code))] // reached only from a `start` a test build refuses (see `Stream::Running`)
-fn stream_command(path: &Path, at: f64, side: u32) -> (PathBuf, Vec<String>) {
+fn stream_command(path: &Path, at: f64, side: u32) -> (PathBuf, Vec<String>, bool) {
     if video_route(path) == VideoRoute::Mpv {
         if let Some(program) = video_hw::mpv_program_for_the_stream() {
-            return (program, mpv_stream_args(path, at, side));
+            return (program, mpv_stream_args(path, at, side), true);
         }
     }
 
@@ -361,10 +373,10 @@ fn stream_command(path: &Path, at: f64, side: u32) -> (PathBuf, Vec<String>) {
     // the bubble already has an answer for: it keeps its still. Asking is what keeps a process from
     // being spawned for a name that is not there (see `codecs::ffmpeg_program`).
     if let Some(program) = crate::formats::codecs::ffmpeg_program() {
-        return (program, stream_args(path, at, side));
+        return (program, stream_args(path, at, side), false);
     }
 
-    (PathBuf::new(), Vec::new())
+    (PathBuf::new(), Vec::new(), false)
 }
 
 /// The command mpv is given to write a film's frames: the film from the second the player is at, cut
@@ -463,18 +475,38 @@ fn stream_args(path: &Path, at: f64, side: u32) -> Vec<String> {
 /// the very next one. The read is of exactly one frame's worth of bytes, which is what makes the
 /// frames separable at all — rawvideo has no framing of its own (see `stream_args`).
 ///
+/// **A command that is not paced by its own player is paced here.** FFmpeg's player is given `-re`
+/// and holds its output to the film's recorded rate; mpv's encode mode does not wait for a clock at
+/// all and writes a whole film as fast as it decodes it. Reading that at whatever rate it arrives
+/// is a bubble that skips frames instead of playing them — so where the command is one of mpv's,
+/// each frame after the first is held back until `BUBBLE_STREAM_FPS` has passed since the one before
+/// it. The schedule is kept on an absolute grid rather than by sleeping a fixed interval after each
+/// read, so a late wake does not stretch the stream's clock for the rest of the film. The child
+/// simply blocks on a full pipe between frames, which is what keeps its decode from running ahead.
+///
 /// On the way out — the child gone, or the film ended — the slot is emptied: a last frame left
 /// standing is a bubble showing a film that has stopped as though it were still playing, and the
 /// still the bubble keeps for exactly this is a frame of the film's own with a mark on it.
 #[cfg_attr(test, allow(dead_code))] // reached only from a `start` a test build refuses (see `Stream::Running`)
-fn read_frames(stdout: ChildStdout, side: u32, latest: Arc<Mutex<Option<Vec<u8>>>>) {
+fn read_frames(stdout: ChildStdout, side: u32, paced: bool, latest: Arc<Mutex<Option<Vec<u8>>>>) {
     use std::io::Read;
 
     let mut reader = stdout;
     let size = side as usize * side as usize * 4;
     let mut frame = vec![0u8; size];
+    let interval = Duration::from_secs_f64(1.0 / f64::from(BUBBLE_STREAM_FPS));
+    let mut due: Option<Instant> = None;
 
     loop {
+        if paced {
+            if let Some(at) = due {
+                let now = Instant::now();
+                if at > now {
+                    std::thread::sleep(at - now);
+                }
+            }
+        }
+
         if reader.read_exact(&mut frame).is_err() {
             break;
         }
@@ -486,12 +518,28 @@ fn read_frames(stdout: ChildStdout, side: u32, latest: Arc<Mutex<Option<Vec<u8>>
         // And the loop is told to paint again: what the bubble shows is a new frame, and nothing else
         // about a bubble over a film at a level of nothing is moving (see `BUBBLE_FRAME_READY`).
         BUBBLE_FRAME_READY.store(true, Ordering::Release);
+
+        if paced {
+            due = Some(the_next_frames_due(due, Instant::now(), interval));
+        }
     }
 
     if let Ok(mut slot) = latest.lock() {
         *slot = None;
     }
     BUBBLE_FRAME_READY.store(true, Ordering::Release);
+}
+
+/// When the frame after one that landed at `now` is due, on the grid of `interval` that `due` names:
+/// the next point of the grid where it is still ahead, and a fresh `now + interval` where the reader
+/// has fallen a whole interval behind — a stall resets the cadence rather than making the frames
+/// that follow burst to catch up (see `read_frames`).
+#[cfg_attr(test, allow(dead_code))] // reached only from `read_frames`
+fn the_next_frames_due(due: Option<Instant>, now: Instant, interval: Duration) -> Instant {
+    match due {
+        Some(at) if at + interval > now => at + interval,
+        _ => now + interval,
+    }
 }
 
 /// End a stream: the child is killed and waited for, because a handle dropped is not a process
@@ -648,6 +696,34 @@ mod tests {
         assert!(
             vf.contains("force_original_aspect_ratio=increase:reset_sar=true"),
             "the ratio rides the cover's scale, so the square is cut in square-pixel space: {vf}"
+        );
+    }
+
+    /// **A paced stream keeps its frames on the grid of the bubble's own rate.** A frame that lands
+    /// a little late still leaves the next one due at the grid's own point rather than an interval
+    /// after the late wake — a sleep after each read would stretch the stream's clock by every
+    /// overshoot — while a stall that has cost a whole interval starts the grid again from now
+    /// rather than letting the frames that follow catch up in a burst (see `the_next_frames_due`).
+    #[test]
+    fn a_paced_stream_holds_its_frames_to_a_grid() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(40);
+
+        let first = the_next_frames_due(None, start, interval);
+        assert_eq!(first, start + interval);
+
+        let late = start + Duration::from_millis(42);
+        assert_eq!(
+            the_next_frames_due(Some(first), late, interval),
+            start + interval * 2,
+            "a late wake stays on the grid rather than stretching the stream's clock"
+        );
+
+        let stalled = start + Duration::from_millis(200);
+        assert_eq!(
+            the_next_frames_due(Some(start + interval * 2), stalled, interval),
+            stalled + interval,
+            "a stall resets the cadence rather than bursting the frames that follow"
         );
     }
 
