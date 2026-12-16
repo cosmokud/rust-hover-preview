@@ -60,11 +60,12 @@ use super::submenus::{
     append_document_scale_menu, append_engine_idle_menu, append_labeled_item, append_loop_item,
     append_metadata_menu, append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
     append_pin_qol_menu, append_pin_seek_menu_renamed, append_playlist_menu,
-    append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_video_engine_menu,
-    cache_size_label, decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
-    pin_only_mode_label, pin_scaling_label, pin_update_label, preview_mode_label,
-    remember_volume_label, system_menu_label, timing_delay_menu, toggle_key_menu_label,
-    toggle_key_target_label, update_available_label, MenuGuard, MF_RADIOCHECK,
+    append_seek_menu_renamed, append_shuffle_item, append_tick_menu, append_translated_submenu,
+    append_video_engine_menu, cache_size_label, decode_budget_label, default_label,
+    enable_preview_label, pin_minimize_label, pin_only_mode_label, pin_scaling_label,
+    pin_update_label, preview_mode_label, remember_volume_label, system_menu_label,
+    timing_delay_menu, toggle_key_menu_label, toggle_key_target_label, update_available_label,
+    MenuGuard, MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
@@ -216,19 +217,19 @@ pub(super) unsafe fn populate_context_menu(
         preview_mode_menu,
         MF_STRING,
         ID_TRAY_PREVIEW_MODE_BOTH,
-        preview_mode_label(PreviewMode::Both),
+        &preview_mode_label(PreviewMode::Both),
     );
     append_labeled_item(
         preview_mode_menu,
         MF_STRING,
         ID_TRAY_PREVIEW_MODE_PROMOTION,
-        preview_mode_label(PreviewMode::HoverPromotion),
+        &preview_mode_label(PreviewMode::HoverPromotion),
     );
     append_labeled_item(
         preview_mode_menu,
         MF_STRING,
         ID_TRAY_PREVIEW_MODE_HOVER,
-        preview_mode_label(PreviewMode::HoverOnly),
+        &preview_mode_label(PreviewMode::HoverOnly),
     );
     append_labeled_item(
         preview_mode_menu,
@@ -264,15 +265,11 @@ pub(super) unsafe fn populate_context_menu(
         Some(first) => first.to_uppercase().collect::<String>() + trigger_key_chars.as_str(),
         None => trigger_key.to_string(),
     };
-    let trigger_label = format!("Trigger Key ({trigger_key_display})");
-    let trigger_label_wide: Vec<u16> = trigger_label
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let trigger_label = crate::lang::trf!("tray.trigger_key", key => trigger_key_display);
 
     // The key itself first: with it off, nothing watches it, and the two items
     // below say what holding it would do.
-    let _ = AppendMenuW(
+    append_labeled_item(
         trigger_menu,
         MF_STRING
             | if trigger_key_enabled {
@@ -280,15 +277,15 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_TRIGGER_ENABLED as usize,
-        w!("Enable Trigger Key"),
+        ID_TRAY_TRIGGER_ENABLED,
+        &crate::lang::tr!("tray.trigger_enabled"),
     );
 
     // The second switch: whether the key reaches a pin. Off, which is where it starts, a pinned
     // preview is not the key's to take down — the key is not read while one is up, collapsed into
     // its bubble or not — and the two rows below are about hovers alone.
     let trigger_key_affect_pin_mode = snap.trigger_key_affect_pin_mode;
-    let _ = AppendMenuW(
+    append_labeled_item(
         trigger_menu,
         MF_STRING
             | if trigger_key_affect_pin_mode {
@@ -296,22 +293,22 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_TRIGGER_AFFECT_PIN as usize,
-        w!("Affect Pin Mode"),
+        ID_TRAY_TRIGGER_AFFECT_PIN,
+        &crate::lang::tr!("tray.trigger_affect_pin_mode"),
     );
     let _ = AppendMenuW(trigger_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    let _ = AppendMenuW(
+    append_labeled_item(
         trigger_menu,
         MF_STRING,
-        ID_TRAY_TRIGGER_DISABLE as usize,
-        w!("Hold to Disable Preview"),
+        ID_TRAY_TRIGGER_DISABLE,
+        &crate::lang::tr!("tray.trigger_hold_disable"),
     );
-    let _ = AppendMenuW(
+    append_labeled_item(
         trigger_menu,
         MF_STRING,
-        ID_TRAY_TRIGGER_ENABLE as usize,
-        w!("Hold to Enable Preview"),
+        ID_TRAY_TRIGGER_ENABLE,
+        &crate::lang::tr!("tray.trigger_hold_enable"),
     );
     let _ = CheckMenuRadioItem(
         trigger_menu,
@@ -324,10 +321,11 @@ pub(super) unsafe fn populate_context_menu(
         MF_BYCOMMAND.0,
     );
 
-    let _ = trigger_menu_guard.append_to(
+    let _ = append_translated_submenu(
         preview_mode_menu,
         MF_STRING,
-        PCWSTR(trigger_label_wide.as_ptr()),
+        trigger_menu_guard,
+        &trigger_label,
     );
 
     // The `Toggle Key (F7)` submenu: what one press of the key turns on and off under the mode —
@@ -344,19 +342,19 @@ pub(super) unsafe fn populate_context_menu(
         toggle_menu,
         MF_STRING,
         ID_TRAY_TOGGLE_KEY_BOTH,
-        toggle_key_target_label(ToggleKeyTarget::Both),
+        &toggle_key_target_label(ToggleKeyTarget::Both),
     );
     append_labeled_item(
         toggle_menu,
         MF_STRING,
         ID_TRAY_TOGGLE_KEY_HOVER,
-        toggle_key_target_label(ToggleKeyTarget::HoverOnly),
+        &toggle_key_target_label(ToggleKeyTarget::HoverOnly),
     );
     append_labeled_item(
         toggle_menu,
         MF_STRING,
         ID_TRAY_TOGGLE_KEY_PIN,
-        toggle_key_target_label(ToggleKeyTarget::PinOnly),
+        &toggle_key_target_label(ToggleKeyTarget::PinOnly),
     );
     let _ = CheckMenuRadioItem(
         toggle_menu,
@@ -370,20 +368,17 @@ pub(super) unsafe fn populate_context_menu(
         MF_BYCOMMAND.0,
     );
     let toggle_label = toggle_key_menu_label(toggle_key);
-    let toggle_label_wide: Vec<u16> = toggle_label
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
     let toggle_flags = MF_STRING
         | if preview_mode == PreviewMode::Both {
             MF_ENABLED
         } else {
             MF_GRAYED
         };
-    let _ = toggle_menu_guard.append_to(
+    let _ = append_translated_submenu(
         preview_mode_menu,
         toggle_flags,
-        PCWSTR(toggle_label_wide.as_ptr()),
+        toggle_menu_guard,
+        &toggle_label,
     );
 
     // And the "Pin Mode" submenu, hung from the root above `Preview Mode`, which is the pin's own
@@ -403,7 +398,7 @@ pub(super) unsafe fn populate_context_menu(
     let pin_nav_others = snap.pin_nav_others;
     let pin_menu_guard = MenuGuard::new()?;
     let pin_menu = pin_menu_guard.handle();
-    let _ = AppendMenuW(
+    append_labeled_item(
         pin_menu,
         MF_STRING
             | if pin_always_on_top {
@@ -411,8 +406,8 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_PIN_ALWAYS_ON_TOP as usize,
-        w!("Always on Top"),
+        ID_TRAY_PIN_ALWAYS_ON_TOP,
+        &crate::lang::tr!("tray.pin_always_on_top"),
     );
 
     // The `Update Preview` submenu: whether a pin that is up is shown the file the user picks
@@ -431,7 +426,7 @@ pub(super) unsafe fn populate_context_menu(
         update_menu,
         MF_STRING | if pin_update { MF_CHECKED } else { MF_UNCHECKED },
         ID_TRAY_PIN_UPDATE,
-        pin_update_label(),
+        &pin_update_label(),
     );
     // Then a separator, because the row above is the switch itself and the two below it are what
     // it does: whether an update comes to the front, and whether a hover is a second way the file
@@ -450,11 +445,11 @@ pub(super) unsafe fn populate_context_menu(
     if !pin_update {
         move_to_top_flags |= MF_GRAYED;
     }
-    let _ = AppendMenuW(
+    append_labeled_item(
         update_menu,
         move_to_top_flags,
-        ID_TRAY_PIN_UPDATE_TOP as usize,
-        w!("Move to Top"),
+        ID_TRAY_PIN_UPDATE_TOP,
+        &crate::lang::tr!("tray.pin_update_move_to_top"),
     );
     let mut hover_flags = MF_STRING
         | if pin_update_on_hover {
@@ -465,13 +460,18 @@ pub(super) unsafe fn populate_context_menu(
     if !pin_update {
         hover_flags |= MF_GRAYED;
     }
-    let _ = AppendMenuW(
+    append_labeled_item(
         update_menu,
         hover_flags,
-        ID_TRAY_PIN_UPDATE_HOVER as usize,
-        w!("On Hover"),
+        ID_TRAY_PIN_UPDATE_HOVER,
+        &crate::lang::tr!("tray.pin_update_on_hover"),
     );
-    let _ = update_menu_guard.append_to(pin_menu, MF_STRING, w!("Update Preview"));
+    let _ = append_translated_submenu(
+        pin_menu,
+        MF_STRING,
+        update_menu_guard,
+        &crate::lang::tr!("tray.pin_update"),
+    );
 
     // The `Minimize` submenu: where a pin the minimize button puts away goes. The two
     // places are one of two rather than a switch — a
@@ -505,7 +505,12 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PIN_MINIMIZE_TASKBAR,
         &pin_minimize_label(PinMinimizeTo::Taskbar),
     );
-    let _ = minimize_menu_guard.append_to(pin_menu, MF_STRING, w!("Minimize"));
+    let _ = append_translated_submenu(
+        pin_menu,
+        MF_STRING,
+        minimize_menu_guard,
+        &crate::lang::tr!("tray.minimize"),
+    );
 
     let scaling_menu_guard = MenuGuard::new()?;
     let scaling_menu = scaling_menu_guard.handle();
@@ -529,7 +534,12 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PIN_SCALING_USE_SETTINGS,
         &pin_scaling_label(PinScalingMode::UseScalingSettings),
     );
-    let _ = scaling_menu_guard.append_to(pin_menu, MF_STRING, w!("Scaling"));
+    let _ = append_translated_submenu(
+        pin_menu,
+        MF_STRING,
+        scaling_menu_guard,
+        &crate::lang::tr!("tray.scaling"),
+    );
 
     // The `Navigation` submenu: four anchors — Image, Video, Audio, Others, in menu
     // order — each with its own All/Same Category pair. The walk is anchored on the first
@@ -550,11 +560,21 @@ pub(super) unsafe fn populate_context_menu(
 
     // The row names no key: the pin key is named on **Preview Mode → Pin Mode Only** instead
     // (see `pin_only_mode_label`).
-    let _ = pin_menu_guard.append_to(menu, MF_STRING, w!("Pin Mode"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        pin_menu_guard,
+        &crate::lang::tr!("tray.pin_mode"),
+    );
 
     // `Preview Mode` below `Pin Mode`, above `Preview Types`: hung here, after the pin's own
     // submenu, so the root reads in that order.
-    let _ = preview_mode_menu_guard.append_to(menu, MF_STRING, w!("Preview Mode"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        preview_mode_menu_guard,
+        &crate::lang::tr!("tray.preview_mode"),
+    );
 
     // Add the "Preview Types" submenu: one gate per kind of preview, on by
     // default, in three groups — what is looked at and heard, what is
@@ -569,17 +589,21 @@ pub(super) unsafe fn populate_context_menu(
     // an archive PeaZip listed is an archive, and a book Calibre converted is a book, so
     // none of the four has a row here.
     let kinds = [
-        (PreviewType::Images, ID_TRAY_TYPE_IMAGES, w!("Image")),
-        (PreviewType::Videos, ID_TRAY_TYPE_VIDEOS, w!("Video")),
-        (PreviewType::Audio, ID_TRAY_TYPE_AUDIO, w!("Audio")),
-        (PreviewType::Text, ID_TRAY_TYPE_TEXT, w!("Text")),
-        (PreviewType::Ebook, ID_TRAY_TYPE_EBOOK, w!("Ebook")),
-        (PreviewType::Archives, ID_TRAY_TYPE_ARCHIVES, w!("Archive")),
-        (PreviewType::Document, ID_TRAY_TYPE_DOCUMENT, w!("Document")),
-        (PreviewType::Vector, ID_TRAY_TYPE_VECTOR, w!("Vector")),
-        (PreviewType::Fonts, ID_TRAY_TYPE_FONTS, w!("Font")),
-        (PreviewType::Design, ID_TRAY_TYPE_DESIGN, w!("Design")),
-        (PreviewType::Models, ID_TRAY_TYPE_MODELS, w!("3D")),
+        (PreviewType::Images, ID_TRAY_TYPE_IMAGES, "kind.image"),
+        (PreviewType::Videos, ID_TRAY_TYPE_VIDEOS, "kind.video"),
+        (PreviewType::Audio, ID_TRAY_TYPE_AUDIO, "kind.audio"),
+        (PreviewType::Text, ID_TRAY_TYPE_TEXT, "kind.text"),
+        (PreviewType::Ebook, ID_TRAY_TYPE_EBOOK, "kind.ebook"),
+        (PreviewType::Archives, ID_TRAY_TYPE_ARCHIVES, "kind.archive"),
+        (
+            PreviewType::Document,
+            ID_TRAY_TYPE_DOCUMENT,
+            "kind.document",
+        ),
+        (PreviewType::Vector, ID_TRAY_TYPE_VECTOR, "kind.vector"),
+        (PreviewType::Fonts, ID_TRAY_TYPE_FONTS, "kind.font"),
+        (PreviewType::Design, ID_TRAY_TYPE_DESIGN, "kind.design"),
+        (PreviewType::Models, ID_TRAY_TYPE_MODELS, "kind.3d"),
     ];
     let types_menu_guard = MenuGuard::new()?;
     let types_menu = types_menu_guard.handle();
@@ -599,10 +623,20 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             };
-        let _ = AppendMenuW(types_menu, flags, id as usize, label);
+        append_labeled_item(
+            types_menu,
+            flags,
+            id,
+            &crate::lang::translate(crate::lang::checked(label)),
+        );
     }
 
-    let _ = types_menu_guard.append_to(menu, MF_STRING, w!("Preview Types"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        types_menu_guard,
+        &crate::lang::tr!("tray.preview_types"),
+    );
 
     // The `Preview Settings` submenu, below `Preview Types`: one half per kind that has
     // settings of its own beyond whether it previews at all — what its previews are like, the
@@ -684,7 +718,7 @@ pub(super) unsafe fn populate_context_menu(
     // app's own knob rather than about FFmpeg, so it acts on a machine that has no FFmpeg at all.
     let append_switches =
         |levels: HMENU, normalize: bool, normalize_id: u16, remember: bool, remember_id: u16| {
-            let _ = AppendMenuW(
+            append_labeled_item(
                 levels,
                 MF_STRING
                     | if normalize && normalize_available {
@@ -701,14 +735,14 @@ pub(super) unsafe fn populate_context_menu(
                         // click that would do nothing (see `codecs::normalize_available`).
                         MF_GRAYED
                     },
-                normalize_id as usize,
-                w!("Normalize (Expensive)"),
+                normalize_id,
+                &crate::lang::tr!("tray.normalize"),
             );
             append_labeled_item(
                 levels,
                 MF_STRING | if remember { MF_CHECKED } else { MF_UNCHECKED },
                 remember_id,
-                remember_volume_label(),
+                &remember_volume_label(),
             );
         };
 
@@ -752,8 +786,18 @@ pub(super) unsafe fn populate_context_menu(
     // `Preview Settings` (see `append_switches` and `append_levels`).
     let volume_menu_guard = MenuGuard::new()?;
     let volume_menu = volume_menu_guard.handle();
-    let _ = video_levels_guard.append_to(volume_menu, MF_STRING, w!("Video"));
-    let _ = audio_levels_guard.append_to(volume_menu, MF_STRING, w!("Audio"));
+    let _ = append_translated_submenu(
+        volume_menu,
+        MF_STRING,
+        video_levels_guard,
+        &crate::lang::tr!("kind.video"),
+    );
+    let _ = append_translated_submenu(
+        volume_menu,
+        MF_STRING,
+        audio_levels_guard,
+        &crate::lang::tr!("kind.audio"),
+    );
 
     // The picture kind's own half, above the film's: the two questions a picture answers that
     // no other kind's rows answer for it — whether a *pinned* one takes the next file of the
@@ -781,7 +825,7 @@ pub(super) unsafe fn populate_context_menu(
     let zoom_background = snap.zoom_background;
     append_background_menu(
         image_pin_mode,
-        w!("Zoom Background"),
+        &crate::lang::tr!("tray.zoom_background"),
         ID_TRAY_ZOOM_BACKGROUND_BASE,
         &ZOOM_BACKGROUND_CHOICES,
         zoom_background,
@@ -789,7 +833,12 @@ pub(super) unsafe fn populate_context_menu(
     );
     let image_menu_guard = MenuGuard::new()?;
     let image_menu = image_menu_guard.handle();
-    let _ = image_pin_mode_guard.append_to(image_menu, MF_STRING, w!("Pin Mode"));
+    let _ = append_translated_submenu(
+        image_menu,
+        MF_STRING,
+        image_pin_mode_guard,
+        &crate::lang::tr!("tray.pin_mode"),
+    );
     // Which metadata families are read, listed and applied. The card and the picture are
     // the two readers of it, so the submenu belongs to the picture kind's half rather than
     // to `General` (see `formats::metadata`).
@@ -851,9 +900,19 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_Q_DIR_PREVIEWS,
         "Enable in Q-Dir",
     );
-    let _ = general_guard.append_to(preview_settings, MF_STRING, w!("General"));
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        general_guard,
+        &crate::lang::tr!("tray.general"),
+    );
 
-    let _ = image_menu_guard.append_to(preview_settings, MF_STRING, w!("Image"));
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        image_menu_guard,
+        &crate::lang::tr!("kind.image"),
+    );
 
     // The film kind's own rows: whether a hovered film goes round at the end of
     // it, and what a *pinned* one does — whether its forward steps shuffle, and what its end
@@ -895,7 +954,12 @@ pub(super) unsafe fn populate_context_menu(
         pin_video_end_of_file,
         DEFAULT_PIN_MODE_VIDEO_END_OF_FILE,
     );
-    let _ = video_preview_guard.append_to(preview_settings, MF_STRING, w!("Video"));
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        video_preview_guard,
+        &crate::lang::tr!("kind.video"),
+    );
 
     // And the sound kind's own: the same `Loop` row and a `Seek` row of its own, with the
     // `Pin Mode` submenu below them — where in a file a hovered sound starts as the `Seek`
@@ -917,7 +981,7 @@ pub(super) unsafe fn populate_context_menu(
         audio_loop,
         DEFAULT_AUDIO_LOOP,
     );
-    append_seek_menu_renamed(audio_preview, w!("Seek"), audio_seek);
+    append_seek_menu_renamed(audio_preview, &crate::lang::tr!("tray.seek"), audio_seek);
     let audio_pin_mode = append_pin_mode_menu(
         audio_preview,
         ID_TRAY_PIN_PAUSE_AUDIO,
@@ -930,7 +994,11 @@ pub(super) unsafe fn populate_context_menu(
         DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     );
     if let Some(audio_pin_mode) = audio_pin_mode {
-        append_pin_seek_menu_renamed(audio_pin_mode, w!("Seek"), pin_mode_audio_seek);
+        append_pin_seek_menu_renamed(
+            audio_pin_mode,
+            &crate::lang::tr!("tray.seek"),
+            pin_mode_audio_seek,
+        );
         append_playlist_menu(
             audio_pin_mode,
             ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
@@ -939,7 +1007,12 @@ pub(super) unsafe fn populate_context_menu(
             pin_camera_follows,
         );
     }
-    let _ = audio_preview_guard.append_to(preview_settings, MF_STRING, w!("Audio"));
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        audio_preview_guard,
+        &crate::lang::tr!("kind.audio"),
+    );
 
     // Add the "Text" submenu: the size and Markdown mode a text preview is
     // painted with. What a text preview *is* rather than what it shows — the scrollbar, the
@@ -1036,7 +1109,7 @@ pub(super) unsafe fn populate_context_menu(
     let font_labels: Vec<Vec<u16>> = FONT_SIZE_CHOICES
         .iter()
         .map(|(percent, _)| {
-            format!("{percent}%")
+            crate::lang::trf!("tray.percent", value => percent.to_string())
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect()
@@ -1051,7 +1124,12 @@ pub(super) unsafe fn populate_context_menu(
             PCWSTR(font_labels[index].as_ptr()),
         );
     }
-    let _ = font_menu_guard.append_to(text_menu, MF_STRING, w!("Font Size"));
+    let _ = append_translated_submenu(
+        text_menu,
+        MF_STRING,
+        font_menu_guard,
+        &crate::lang::tr!("tray.font_size"),
+    );
 
     // Add the Markdown submenu
     let markdown_mode = snap.markdown_mode;
@@ -1066,25 +1144,30 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             }
     };
-    let _ = AppendMenuW(
+    append_labeled_item(
         markdown_menu,
         markdown_flag(MarkdownMode::Rendered),
-        ID_TRAY_MARKDOWN_RENDERED as usize,
-        w!("Rendered"),
+        ID_TRAY_MARKDOWN_RENDERED,
+        &crate::lang::tr!("tray.markdown_rendered"),
     );
-    let _ = AppendMenuW(
+    append_labeled_item(
         markdown_menu,
         markdown_flag(MarkdownMode::Source),
-        ID_TRAY_MARKDOWN_SOURCE as usize,
-        w!("Source"),
+        ID_TRAY_MARKDOWN_SOURCE,
+        &crate::lang::tr!("tray.markdown_source"),
     );
-    let _ = markdown_menu_guard.append_to(text_menu, MF_STRING, w!("Markdown"));
+    let _ = append_translated_submenu(
+        text_menu,
+        MF_STRING,
+        markdown_menu_guard,
+        &crate::lang::tr!("tray.markdown"),
+    );
 
     // Whether a page of HTML is drawn by the browser engine rather than shown as its markup.
     // The whole menu is built from the configuration each time it is opened, so this is read
     // here rather than kept between the click and the row.
     let render_html = snap.render_html;
-    let _ = AppendMenuW(
+    append_labeled_item(
         text_menu,
         MF_STRING
             | if render_html {
@@ -1092,12 +1175,12 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_RENDER_HTML as usize,
-        w!("Render HTML"),
+        ID_TRAY_RENDER_HTML,
+        &crate::lang::tr!("tray.render_html"),
     );
 
     let text_show_extensionless = snap.text_show_extensionless;
-    let _ = AppendMenuW(
+    append_labeled_item(
         text_menu,
         MF_STRING
             | if text_show_extensionless {
@@ -1105,12 +1188,12 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_TEXT_SHOW_EXTENSIONLESS as usize,
-        w!("Preview All Extensionless"),
+        ID_TRAY_TEXT_SHOW_EXTENSIONLESS,
+        &crate::lang::tr!("tray.text_show_extensionless"),
     );
 
     let text_dont_preview_secrets = snap.text_dont_preview_secrets;
-    let _ = AppendMenuW(
+    append_labeled_item(
         text_menu,
         MF_STRING
             | if text_dont_preview_secrets {
@@ -1118,11 +1201,16 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_TEXT_DONT_PREVIEW_SECRETS as usize,
-        w!("Don't Preview Secret Files"),
+        ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
+        &crate::lang::tr!("tray.text_dont_preview_secrets"),
     );
 
-    let _ = text_menu_guard.append_to(preview_settings, MF_STRING, w!("Text"));
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        text_menu_guard,
+        &crate::lang::tr!("kind.text"),
+    );
 
     // The document kind's own half: what a *pinned* document does, which is two rows — whether the
     // pin hands the document to Chromium's own viewer at all, and, where it does, whose the keyboard
@@ -1148,7 +1236,10 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_PDF_FULL_MODE,
-        &default_label("Full Mode", DEFAULT_PDF_FULL_MODE),
+        &default_label(
+            &crate::lang::tr!("tray.pdf_full_mode"),
+            DEFAULT_PDF_FULL_MODE,
+        ),
     );
     append_labeled_item(
         pdf_pin_mode,
@@ -1167,12 +1258,25 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_PDF_AUTOFOCUS,
-        &default_label("Get Focused", DEFAULT_PDF_AUTOFOCUS),
+        &default_label(
+            &crate::lang::tr!("tray.pdf_autofocus"),
+            DEFAULT_PDF_AUTOFOCUS,
+        ),
     );
     let pdf_menu_guard = MenuGuard::new()?;
     let pdf_menu = pdf_menu_guard.handle();
-    let _ = pdf_pin_mode_guard.append_to(pdf_menu, MF_STRING, w!("Pin Mode"));
-    let _ = pdf_menu_guard.append_to(preview_settings, MF_STRING, w!("Document"));
+    let _ = append_translated_submenu(
+        pdf_menu,
+        MF_STRING,
+        pdf_pin_mode_guard,
+        &crate::lang::tr!("tray.pin_mode"),
+    );
+    let _ = append_translated_submenu(
+        preview_settings,
+        MF_STRING,
+        pdf_menu_guard,
+        &crate::lang::tr!("kind.document"),
+    );
 
     // The theme no longer hangs on the top menu beside the text preview it themes: it is
     // moved into `System`, between the two rows about this app's own place in the machine and
@@ -1183,7 +1287,12 @@ pub(super) unsafe fn populate_context_menu(
     // And the whole of it goes on the top menu below `Preview Types`, one row rather than
     // three: the kinds it holds are the three that have settings beyond whether they preview
     // at all, which is what `Preview Types` answers for them.
-    let _ = preview_settings_guard.append_to(menu, MF_STRING, w!("Preview Settings"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        preview_settings_guard,
+        &crate::lang::tr!("tray.preview_settings"),
+    );
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -1199,7 +1308,7 @@ pub(super) unsafe fn populate_context_menu(
     // keys, and it is on where the app starts.
     let prioritize_keyboard = snap.prioritize_keyboard;
 
-    let _ = AppendMenuW(
+    append_labeled_item(
         timing_menu,
         MF_STRING
             | if prioritize_keyboard {
@@ -1207,15 +1316,20 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_PRIORITIZE_KEYBOARD as usize,
-        w!("Prioritize Keyboard"),
+        ID_TRAY_PRIORITIZE_KEYBOARD,
+        &crate::lang::tr!("tray.prioritize_keyboard"),
     );
 
     // Add the "Hover Delay" submenu: how long the pointer rests on a file
     // before a preview is put up for it.
     let hover_delay_ms = snap.hover_delay_ms;
     let delay_menu = timing_delay_menu(ID_TRAY_DELAY_BASE, hover_delay_ms, DEFAULT_HOVER_DELAY_MS)?;
-    let _ = delay_menu.append_to(timing_menu, MF_STRING, w!("Hover Delay"));
+    let _ = append_translated_submenu(
+        timing_menu,
+        MF_STRING,
+        delay_menu,
+        &crate::lang::tr!("tray.hover_delay"),
+    );
 
     // Add the Rehover Delay submenu: how long the same file waits before a preview of it
     // is put up again.
@@ -1225,7 +1339,12 @@ pub(super) unsafe fn populate_context_menu(
         same_file_rehover_delay_ms,
         DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
     )?;
-    let _ = rehover_delay_menu.append_to(timing_menu, MF_STRING, w!("Rehover Delay"));
+    let _ = append_translated_submenu(
+        timing_menu,
+        MF_STRING,
+        rehover_delay_menu,
+        &crate::lang::tr!("tray.rehover_delay"),
+    );
 
     // Add the Settling Delay submenu: how long the pointer must be still before a
     // preview may open for anything. It is what a hand crossing a list waits out before
@@ -1236,9 +1355,19 @@ pub(super) unsafe fn populate_context_menu(
         settling_delay_ms,
         DEFAULT_SETTLING_DELAY_MS,
     )?;
-    let _ = settling_delay_menu.append_to(timing_menu, MF_STRING, w!("Settling Delay"));
+    let _ = append_translated_submenu(
+        timing_menu,
+        MF_STRING,
+        settling_delay_menu,
+        &crate::lang::tr!("tray.settling_delay"),
+    );
 
-    let _ = timing_menu_guard.append_to(menu, MF_STRING, w!("Timing"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        timing_menu_guard,
+        &crate::lang::tr!("tray.timing"),
+    );
 
     // Add the "Placement" submenu: where a preview lands relative to the cursor or
     // the focused item.
@@ -1276,7 +1405,12 @@ pub(super) unsafe fn populate_context_menu(
         MF_BYCOMMAND.0,
     );
 
-    let _ = position_menu_guard.append_to(placement_menu, MF_STRING, w!("Position"));
+    let _ = append_translated_submenu(
+        placement_menu,
+        MF_STRING,
+        position_menu_guard,
+        &crate::lang::tr!("tray.position"),
+    );
 
     // Add the Avoid submenu: how far a preview is kept off the item it is about —
     // nothing, the item's name alone, the name with the column it is drawn in, or
@@ -1284,9 +1418,19 @@ pub(super) unsafe fn populate_context_menu(
     // mark each.
     let avoid_mode = snap.avoid_mode;
 
-    append_avoid_menu(placement_menu, w!("Avoid"), ID_TRAY_AVOID_BASE, avoid_mode);
+    append_avoid_menu(
+        placement_menu,
+        &crate::lang::tr!("tray.avoid"),
+        ID_TRAY_AVOID_BASE,
+        avoid_mode,
+    );
 
-    let _ = placement_menu_guard.append_to(menu, MF_STRING, w!("Placement"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        placement_menu_guard,
+        &crate::lang::tr!("tray.placement"),
+    );
 
     // Add the "Scaling" submenu below it: how large a preview of each kind is drawn,
     // rather than where it lands.
@@ -1294,7 +1438,7 @@ pub(super) unsafe fn populate_context_menu(
     let scaling_menu = scaling_menu_guard.handle();
 
     let bypass_placement = snap.bypass_placement;
-    let _ = AppendMenuW(
+    append_labeled_item(
         scaling_menu,
         MF_STRING
             | if bypass_placement {
@@ -1302,8 +1446,8 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_BYPASS_PLACEMENT as usize,
-        w!("Bypass Placement"),
+        ID_TRAY_BYPASS_PLACEMENT,
+        &crate::lang::tr!("tray.bypass_placement"),
     );
     let _ = AppendMenuW(scaling_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -1325,28 +1469,28 @@ pub(super) unsafe fn populate_context_menu(
 
     append_bitmap_scale_menu(
         scaling_menu,
-        w!("Image"),
+        &crate::lang::tr!("kind.image"),
         ID_TRAY_SCALE_BASE,
         preview_scale,
         DEFAULT_PREVIEW_SCALE,
     );
     append_bitmap_scale_menu(
         scaling_menu,
-        w!("Video"),
+        &crate::lang::tr!("kind.video"),
         ID_TRAY_VIDEO_SCALE_BASE,
         video_scale,
         DEFAULT_VIDEO_SCALE,
     );
     append_bitmap_scale_menu(
         scaling_menu,
-        w!("Animated"),
+        &crate::lang::tr!("kind.animated"),
         ID_TRAY_ANIMATED_SCALE_BASE,
         animated_scale,
         DEFAULT_ANIMATED_SCALE,
     );
     append_audio_scale_menu(
         scaling_menu,
-        w!("Audio"),
+        &crate::lang::tr!("kind.audio"),
         ID_TRAY_AUDIO_SCALE_BASE,
         audio_scale,
         DEFAULT_AUDIO_SCALE,
@@ -1378,42 +1522,42 @@ pub(super) unsafe fn populate_context_menu(
 
     append_document_scale_menu(
         scaling_menu,
-        w!("Vector"),
+        &crate::lang::tr!("kind.vector"),
         ID_TRAY_VECTOR_SCALE_BASE,
         vector_scale,
         DEFAULT_VECTOR_SCALE,
     );
     append_document_scale_menu(
         scaling_menu,
-        w!("Text"),
+        &crate::lang::tr!("kind.text"),
         ID_TRAY_TEXT_SCALE_BASE,
         text_scale,
         DEFAULT_TEXT_SCALE,
     );
     append_document_scale_menu(
         scaling_menu,
-        w!("Ebook"),
+        &crate::lang::tr!("kind.ebook"),
         ID_TRAY_EBOOK_SCALE_BASE,
         ebook_scale,
         DEFAULT_EBOOK_SCALE,
     );
     append_document_scale_menu(
         scaling_menu,
-        w!("Document"),
+        &crate::lang::tr!("kind.document"),
         ID_TRAY_DOCUMENT_SCALE_BASE,
         document_scale,
         DEFAULT_DOCUMENT_SCALE,
     );
     append_document_scale_menu(
         scaling_menu,
-        w!("Font"),
+        &crate::lang::tr!("kind.font"),
         ID_TRAY_FONT_SCALE_BASE,
         font_scale,
         DEFAULT_FONT_SCALE,
     );
     append_document_scale_menu(
         scaling_menu,
-        w!("Design"),
+        &crate::lang::tr!("kind.design"),
         ID_TRAY_DESIGN_SCALE_BASE,
         design_scale,
         DEFAULT_DESIGN_SCALE,
@@ -1423,13 +1567,18 @@ pub(super) unsafe fn populate_context_menu(
     // asked through the same builder the documents above use.
     append_document_scale_menu(
         scaling_menu,
-        w!("3D"),
+        &crate::lang::tr!("kind.3d"),
         ID_TRAY_MODEL_SCALE_BASE,
         model_scale,
         DEFAULT_MODEL_SCALE,
     );
 
-    let _ = scaling_menu_guard.append_to(menu, MF_STRING, w!("Scaling"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        scaling_menu_guard,
+        &crate::lang::tr!("tray.scaling"),
+    );
 
     // Add the "Background" submenu: what a preview is drawn over, which is a question
     // a picture and a document answer differently — a picture's transparency is the
@@ -1452,7 +1601,7 @@ pub(super) unsafe fn populate_context_menu(
     // nothing else.
     append_background_menu(
         background_menu,
-        w!("Image"),
+        &crate::lang::tr!("kind.image"),
         ID_TRAY_IMAGE_BACKGROUND_BASE,
         &BACKGROUND_CHOICES,
         image_background,
@@ -1460,7 +1609,7 @@ pub(super) unsafe fn populate_context_menu(
     );
     append_background_menu(
         background_menu,
-        w!("Vector"),
+        &crate::lang::tr!("kind.vector"),
         ID_TRAY_VECTOR_BACKGROUND_BASE,
         &BACKGROUND_CHOICES,
         vector_background,
@@ -1468,7 +1617,7 @@ pub(super) unsafe fn populate_context_menu(
     );
     append_background_menu(
         background_menu,
-        w!("HTML"),
+        &crate::lang::tr!("kind.html"),
         ID_TRAY_HTML_BACKGROUND_BASE,
         &HTML_BACKGROUND_CHOICES,
         html_background,
@@ -1476,7 +1625,7 @@ pub(super) unsafe fn populate_context_menu(
     );
     append_background_menu(
         background_menu,
-        w!("Font"),
+        &crate::lang::tr!("kind.font"),
         ID_TRAY_FONT_BACKGROUND_BASE,
         &BACKGROUND_CHOICES,
         font_background,
@@ -1484,7 +1633,7 @@ pub(super) unsafe fn populate_context_menu(
     );
     append_background_menu(
         background_menu,
-        w!("DDS"),
+        &crate::lang::tr!("kind.dds"),
         ID_TRAY_DDS_BACKGROUND_BASE,
         &DDS_BACKGROUND_CHOICES,
         dds_background,
@@ -1492,14 +1641,19 @@ pub(super) unsafe fn populate_context_menu(
     );
     append_background_menu(
         background_menu,
-        w!("Design"),
+        &crate::lang::tr!("kind.design"),
         ID_TRAY_DESIGN_BACKGROUND_BASE,
         &BACKGROUND_CHOICES,
         design_background,
         DEFAULT_DESIGN_BACKGROUND,
     );
 
-    let _ = background_menu_guard.append_to(menu, MF_STRING, w!("Background"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        background_menu_guard,
+        &crate::lang::tr!("tray.background"),
+    );
 
     // Add the "Volume" submenu, below `Background` and above `Performance`: what a film and a
     // sound are heard at, one half apiece, with each half's own two switches above its levels.
@@ -1507,7 +1661,12 @@ pub(super) unsafe fn populate_context_menu(
     // because the level is the whole of what a film and a sound answer the same way, and the
     // other rows of those halves — the film's subtitles, the loop, the pin's own — are not that
     // question at all (see `volume_menu`).
-    let _ = volume_menu_guard.append_to(menu, MF_STRING, w!("Volume"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        volume_menu_guard,
+        &crate::lang::tr!("tray.volume"),
+    );
 
     // Add the "Performance" submenu: what the app costs while it is working — what it holds on to
     // between hovers, on disk and in memory, and what one file may be answered for. It is the block
@@ -1589,21 +1748,21 @@ pub(super) unsafe fn populate_context_menu(
 
     for (name, base, held, default_mb, choices) in [
         (
-            w!("Document"),
+            crate::lang::tr!("kind.document"),
             ID_TRAY_DOCUMENT_CACHE_BASE,
             document_cache_mb,
             DEFAULT_DOCUMENT_CACHE_MB,
             &DISK_CACHE_SIZE_CHOICES_MB[..],
         ),
         (
-            w!("Image"),
+            crate::lang::tr!("kind.image"),
             ID_TRAY_IMAGE_DISK_CACHE_BASE,
             image_disk_cache_mb,
             DEFAULT_IMAGE_DISK_CACHE_MB,
             &DISK_CACHE_SIZE_CHOICES_MB[..],
         ),
         (
-            w!("General"),
+            crate::lang::tr!("tray.general"),
             ID_TRAY_GENERAL_DISK_CACHE_BASE,
             general_disk_cache_mb,
             DEFAULT_GENERAL_DISK_CACHE_MB,
@@ -1611,10 +1770,15 @@ pub(super) unsafe fn populate_context_menu(
         ),
     ] {
         let sizes = sizes_menu(base, held, default_mb, choices)?;
-        let _ = sizes.append_to(disk_cache_menu, MF_STRING, name);
+        let _ = append_translated_submenu(disk_cache_menu, MF_STRING, sizes, &name);
     }
 
-    let _ = disk_cache_menu_guard.append_to(performance_menu, MF_STRING, w!("Disk Cache"));
+    let _ = append_translated_submenu(
+        performance_menu,
+        MF_STRING,
+        disk_cache_menu_guard,
+        &crate::lang::tr!("tray.disk_cache"),
+    );
 
     // Add the "Memory" submenu, which is everything here that is spent in RAM rather than on
     // disk: the frames a decoded image is shown as, which are held between hovers; the ceiling
@@ -1753,7 +1917,7 @@ pub(super) unsafe fn populate_context_menu(
     // about Explorer being out of reach; with this on, the moment it runs out is the one the caches
     // under this submenu are given back at as well as the engines the timer has always let go. It
     // is the first row here because it is a rule about all of them rather than a size of one.
-    let _ = AppendMenuW(
+    append_labeled_item(
         memory_menu,
         MF_STRING
             | if snap.respect_away_timer {
@@ -1761,18 +1925,43 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_RESPECT_AWAY_TIMER as usize,
-        w!("Respect Away Timer"),
+        ID_TRAY_RESPECT_AWAY_TIMER,
+        &crate::lang::tr!("tray.respect_away_timer"),
     );
     let _ = AppendMenuW(memory_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    let _ = budget_menu_guard.append_to(memory_menu, MF_STRING, w!("Decode Budget"));
+    let _ = append_translated_submenu(
+        memory_menu,
+        MF_STRING,
+        budget_menu_guard,
+        &crate::lang::tr!("tray.decode_budget"),
+    );
     let _ = AppendMenuW(memory_menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = image_menu.append_to(memory_menu, MF_STRING, w!("Image"));
-    let _ = animated_webp_menu_guard.append_to(memory_menu, MF_STRING, w!("Animated Image"));
-    let _ = others_menu_guard.append_to(memory_menu, MF_STRING, w!("Others"));
+    let _ = append_translated_submenu(
+        memory_menu,
+        MF_STRING,
+        image_menu,
+        &crate::lang::tr!("kind.image"),
+    );
+    let _ = append_translated_submenu(
+        memory_menu,
+        MF_STRING,
+        animated_webp_menu_guard,
+        &crate::lang::tr!("tray.animated_image_memory"),
+    );
+    let _ = append_translated_submenu(
+        memory_menu,
+        MF_STRING,
+        others_menu_guard,
+        &crate::lang::tr!("tray.others"),
+    );
 
-    let _ = memory_menu_guard.append_to(performance_menu, MF_STRING, w!("Memory"));
+    let _ = append_translated_submenu(
+        performance_menu,
+        MF_STRING,
+        memory_menu_guard,
+        &crate::lang::tr!("tray.memory"),
+    );
 
     // Add the "Explorer Poll" submenu: how often the loop looks at the
     // pointer's world while Explorer has focus. It is the app's own
@@ -1783,7 +1972,7 @@ pub(super) unsafe fn populate_context_menu(
 
     append_tick_menu(
         performance_menu,
-        w!("Explorer Poll"),
+        &crate::lang::tr!("tray.explorer_poll"),
         ID_TRAY_TICK_BASE,
         tick_ms,
     );
@@ -1791,7 +1980,7 @@ pub(super) unsafe fn populate_context_menu(
     let mpv_installed = VideoEngine::Mpv.installed();
     let video_hw_accel = snap.video_hw_accel;
 
-    let _ = AppendMenuW(
+    append_labeled_item(
         performance_menu,
         MF_STRING
             | if video_hw_accel && mpv_installed {
@@ -1800,11 +1989,16 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             }
             | if mpv_installed { MF_ENABLED } else { MF_GRAYED },
-        ID_TRAY_VIDEO_HW_ACCEL as usize,
-        w!("Hardware Acceleration (MPV Only)"),
+        ID_TRAY_VIDEO_HW_ACCEL,
+        &crate::lang::tr!("tray.video_hw_accel"),
     );
 
-    let _ = performance_menu_guard.append_to(menu, MF_STRING, w!("Performance"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        performance_menu_guard,
+        &crate::lang::tr!("tray.performance"),
+    );
 
     // Add the "Engine" submenu: which engine a preview is asked of, and how long each engine
     // this app starts is kept — the choice of engine where a kind of document has two of them,
@@ -1845,7 +2039,7 @@ pub(super) unsafe fn populate_context_menu(
     // picking a time here writes the one setting each of them is kept by.
     append_engine_idle_menu(
         engine_menu,
-        w!("Office Engine TTL"),
+        &crate::lang::tr!("tray.office_engine_idle"),
         ID_TRAY_ENGINE_IDLE_BASE,
         office_idle,
         true,
@@ -1855,7 +2049,7 @@ pub(super) unsafe fn populate_context_menu(
 
     append_engine_idle_menu(
         engine_menu,
-        w!("WebView2 TTL"),
+        &crate::lang::tr!("tray.webview_idle"),
         ID_TRAY_WEBVIEW_IDLE_BASE,
         webview_idle,
         webview_preview::is_available(),
@@ -1865,7 +2059,7 @@ pub(super) unsafe fn populate_context_menu(
 
     append_engine_idle_menu(
         engine_menu,
-        w!("MPV TTL"),
+        &crate::lang::tr!("tray.mpv_idle"),
         ID_TRAY_MPV_IDLE_BASE,
         mpv_idle,
         codecs::mpv_available(),
@@ -1875,20 +2069,25 @@ pub(super) unsafe fn populate_context_menu(
 
     append_engine_idle_menu(
         engine_menu,
-        w!("F3D TTL"),
+        &crate::lang::tr!("tray.f3d_idle"),
         ID_TRAY_F3D_IDLE_BASE,
         f3d_idle,
         crate::formats::f3d_render::available(),
     );
 
-    let _ = engine_menu_guard.append_to(menu, MF_STRING, w!("Engine"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        engine_menu_guard,
+        &crate::lang::tr!("tray.engine"),
+    );
 
     refresh_codecs();
     append_codecs_menu(menu, snap);
 
     let custom_preview_menu_guard = MenuGuard::new()?;
     let custom_preview_menu = custom_preview_menu_guard.handle();
-    let _ = AppendMenuW(
+    append_labeled_item(
         custom_preview_menu,
         MF_STRING
             | if snap.custom_preview_enabled {
@@ -1896,28 +2095,31 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_CUSTOM_PREVIEW_ENABLE as usize,
-        w!("Enable"),
+        ID_TRAY_CUSTOM_PREVIEW_ENABLE,
+        &crate::lang::tr!("tray.custom_preview.enable"),
     );
-    let _ = AppendMenuW(
+    append_labeled_item(
         custom_preview_menu,
         MF_STRING,
-        ID_TRAY_CUSTOM_PREVIEW_EDIT as usize,
-        w!("Edit"),
+        ID_TRAY_CUSTOM_PREVIEW_EDIT,
+        &crate::lang::tr!("tray.custom_preview.edit"),
     );
-    let _ = custom_preview_menu_guard.append_to(menu, MF_STRING, w!("Custom Preview"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        custom_preview_menu_guard,
+        &crate::lang::tr!("tray.custom_preview"),
+    );
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let offered = snap.check_for_updates.then(updates::available).flatten();
     if let Some(version) = offered {
-        let label = update_available_label(&version);
-        let label_wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = AppendMenuW(
+        append_labeled_item(
             menu,
             MF_STRING,
-            ID_TRAY_UPDATE as usize,
-            PCWSTR(label_wide.as_ptr()),
+            ID_TRAY_UPDATE,
+            &update_available_label(&version),
         );
     }
 
@@ -1926,7 +2128,7 @@ pub(super) unsafe fn populate_context_menu(
 
     let check_for_updates = snap.check_for_updates;
     let silent_auto_update = snap.silent_auto_update;
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         MF_STRING
             | if check_for_updates {
@@ -1934,8 +2136,8 @@ pub(super) unsafe fn populate_context_menu(
             } else {
                 MF_UNCHECKED
             },
-        ID_TRAY_CHECK_UPDATES as usize,
-        w!("Check for Updates"),
+        ID_TRAY_CHECK_UPDATES,
+        &crate::lang::tr!("tray.check_for_updates"),
     );
 
     // And whether an update any check finds is put on without asking — but only where
@@ -1954,11 +2156,11 @@ pub(super) unsafe fn populate_context_menu(
         } else {
             MF_GRAYED
         };
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         silent_flags,
-        ID_TRAY_SILENT_AUTO_UPDATE as usize,
-        w!("Silent Auto-Update"),
+        ID_TRAY_SILENT_AUTO_UPDATE,
+        &crate::lang::tr!("tray.silent_auto_update"),
     );
 
     // A separator, because the two rows above are what the app does about updates and the three
@@ -2002,23 +2204,17 @@ pub(super) unsafe fn populate_context_menu(
     // rather than a mechanism it has not been given yet. Where an entry is there under that mark the
     // label says what has to replace it, because a `Run` value under it starts nothing.
     let label = if startup_elevated && !via_task && entry_present {
-        "Run at Startup (elevated, via Task Scheduler)"
+        crate::lang::tr!("tray.run_at_startup.elevated_task")
     } else if via_task && !startup_enabled {
-        "Run at Startup (task turned off in Windows)"
+        crate::lang::tr!("tray.run_at_startup.task_off")
     } else if via_task {
-        "Run at Startup (via Task Scheduler)"
+        crate::lang::tr!("tray.run_at_startup.via_task")
     } else if entry_present && !startup_enabled {
-        "Run at Startup (turned off in Windows)"
+        crate::lang::tr!("tray.run_at_startup.turned_off")
     } else {
-        "Run at Startup"
+        crate::lang::tr!("tray.run_at_startup")
     };
-    let label_wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = AppendMenuW(
-        system_menu,
-        flags,
-        ID_TRAY_STARTUP as usize,
-        PCWSTR(label_wide.as_ptr()),
-    );
+    append_labeled_item(system_menu, flags, ID_TRAY_STARTUP, &label);
 
     // And the one row under it: whether the logon that starts this app starts it **elevated**.
     //
@@ -2039,11 +2235,11 @@ pub(super) unsafe fn populate_context_menu(
         } else {
             MF_UNCHECKED
         };
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         administrator_files,
-        ID_TRAY_RUN_AS_ADMINISTRATOR as usize,
-        w!("Run as Administrator"),
+        ID_TRAY_RUN_AS_ADMINISTRATOR,
+        &crate::lang::tr!("tray.run_as_administrator"),
     );
 
     // And what this app does with the programs it hands a file over to while it is elevated.
@@ -2071,11 +2267,11 @@ pub(super) unsafe fn populate_context_menu(
         } else {
             MF_GRAYED
         };
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         hand_offs,
-        ID_TRAY_ELEVATE_HAND_OFFS as usize,
-        w!("Elevate Hand-Offs (Warning)"),
+        ID_TRAY_ELEVATE_HAND_OFFS,
+        &crate::lang::tr!("tray.elevate_hand_offs"),
     );
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -2096,17 +2292,22 @@ pub(super) unsafe fn populate_context_menu(
         .collect();
     let _ = language_menu_guard.append_to(system_menu, MF_STRING, PCWSTR(language_label.as_ptr()));
 
-    let _ = theme_menu_guard.append_to(system_menu, MF_STRING, w!("Theme"));
+    let _ = append_translated_submenu(
+        system_menu,
+        MF_STRING,
+        theme_menu_guard,
+        &crate::lang::tr!("tray.theme"),
+    );
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     // The configuration's own file: it opens with the default app for it,
     // and no one is asked first.
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         MF_STRING,
-        ID_TRAY_OPEN_CONFIG as usize,
-        w!("Edit Config.ini"),
+        ID_TRAY_OPEN_CONFIG,
+        &crate::lang::tr!("tray.open_config"),
     );
 
     // What each of the two would change, which is also the answer to whether it is offered:
@@ -2120,11 +2321,11 @@ pub(super) unsafe fn populate_context_menu(
     } else {
         MF_STRING
     };
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         settings_flags,
-        ID_TRAY_RESET_SETTINGS as usize,
-        w!("Reset to Recommended Settings…"),
+        ID_TRAY_RESET_SETTINGS,
+        &crate::lang::tr!("tray.reset_settings"),
     );
 
     let lists_flags = if lists_apart.is_empty() {
@@ -2132,11 +2333,11 @@ pub(super) unsafe fn populate_context_menu(
     } else {
         MF_STRING
     };
-    let _ = AppendMenuW(
+    append_labeled_item(
         system_menu,
         lists_flags,
-        ID_TRAY_RESET_LISTS as usize,
-        w!("Reset Extension Lists…"),
+        ID_TRAY_RESET_LISTS,
+        &crate::lang::tr!("tray.reset_lists"),
     );
 
     // The `Restore Pin Mode Window` row under the separator above `System`, and only while a pin
@@ -2147,23 +2348,24 @@ pub(super) unsafe fn populate_context_menu(
     // rather than the tray's own, which is what makes a pin a detached window of its own count as
     // alive (see `ID_TRAY_PIN_RESTORE`).
     if crate::app::seam::the_pin_is_up() {
-        let _ = AppendMenuW(
+        append_labeled_item(
             menu,
             MF_STRING,
-            ID_TRAY_PIN_RESTORE as usize,
-            w!("Restore Pin Mode Window"),
+            ID_TRAY_PIN_RESTORE,
+            &crate::lang::tr!("tray.pin_restore"),
         );
     }
 
     let system_label = system_menu_label(env!("CARGO_PKG_VERSION"));
-    let system_label_wide: Vec<u16> = system_label
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let _ = system_menu_guard.append_to(menu, MF_STRING, PCWSTR(system_label_wide.as_ptr()));
+    let _ = append_translated_submenu(menu, MF_STRING, system_menu_guard, &system_label);
 
     // Add Exit
-    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT as usize, w!("Exit"));
+    append_labeled_item(
+        menu,
+        MF_STRING,
+        ID_TRAY_EXIT,
+        &crate::lang::tr!("tray.exit"),
+    );
 
     Some(())
 }

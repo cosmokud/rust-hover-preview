@@ -63,7 +63,6 @@ fn engine_idle_times_are_listed_longest_first() {
 /// submenu greyed when the engine it is about is not on the machine.
 #[test]
 fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
-    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
         MFS_CHECKED, MFS_GRAYED, MF_BYPOSITION,
@@ -80,7 +79,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
     ] {
         for (index, idle) in ENGINE_IDLE_CHOICES.iter().enumerate() {
             let parent = unsafe { CreatePopupMenu().unwrap() };
-            append_engine_idle_menu(parent, w!("A TTL"), base, *idle, true);
+            append_engine_idle_menu(parent, "A TTL", base, *idle, true);
 
             let menu = unsafe { GetSubMenu(parent, 0) };
             assert_eq!(
@@ -113,7 +112,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
 
         // And the engine the submenu is about not being there greys the whole of it.
         let parent = unsafe { CreatePopupMenu().unwrap() };
-        append_engine_idle_menu(parent, w!("A TTL"), base, EngineIdle::Away, false);
+        append_engine_idle_menu(parent, "A TTL", base, EngineIdle::Away, false);
 
         let state = unsafe { GetMenuState(parent, 0, MF_BYPOSITION) };
         assert!(
