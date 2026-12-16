@@ -350,9 +350,10 @@ See [docs/configuration.md](docs/configuration.md) for every `config.ini` settin
 The UI is translated through external language files: `lang/<locale>.json` files are baked into the
 build (English and Japanese ship in the box), and a file of the same name in the `lang` folder beside
 `config.ini` overrides them key by key without a rebuild — a missing word falls through to the
-built-in translation and then to English. Pick a language under **System → Language** in the tray.
-See [docs/translations.md](docs/translations.md) for the file format, the template, and how to add or
-update a language.
+built-in translation and then to English. Pick a language under **System → Language** in the tray;
+the first time you switch to a language, its file is seeded in the folder for you to edit (one file
+per language used, never overwriting an existing one). See [docs/translations.md](docs/translations.md)
+for the file format, the seeding, and how to add or update a language.
 
 ## FAQ
 

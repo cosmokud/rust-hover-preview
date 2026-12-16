@@ -9,16 +9,29 @@ beside `config.ini` (read at start, no rebuild).
 | Place | What it is |
 | --- | --- |
 | `lang/<locale>.json` in this repository | The languages baked into the binary. `en-US.json` is the template and the master: every key the code uses is there. |
-| `%APPDATA%\rust-hover-preview\lang\<locale>.json` | Your copy for the language you are on, or a language no release ships. In a portable run the folder is `rust-hover-preview\lang` beside the executable. |
+| `%APPDATA%\rust-hover-preview\lang\<locale>.json` | The file the app seeds for each language you switch to, for you to edit, or a language no release ships. In a portable run the folder is `rust-hover-preview\lang` beside the executable. |
 
-The folder is created empty on first start. **Open Language Folder** (in the tray under
-**System → Language**) opens it and leaves `_template.json` in it — always the current English file,
-written fresh each time you press the row. Copy it to `<locale>.json` (for example `pt-BR.json`),
-translate the values and leave the keys alone.
+The folder is created empty on first start.
 
-Files beginning with `_` are the app's own and are never listed as languages. A language file's name
-is its locale code in BCP 47's shape: two or three letters, then alphanumeric subtags of two to eight
-characters joined by hyphens (`ja-JP`, `en-US`, `zh-Hans-CN`).
+**The template for a language is written the first time you switch to it** — from the tray under
+**System → Language**, from a `language = <locale>` line in `config.ini` read at start, or by pressing
+**Open Language Folder**. The app leaves `<locale>.json` in the folder for that language and for no
+other: `ja-JP.json` when you go to Japanese, then `id-ID.json` when you go to Indonesian — the file
+seeded earlier stays where it is, and nothing is created for languages you have not used. A language
+this build carries is seeded with the words the UI already shows for it (its built-in translation,
+English where that stops) and its own `_name`, so switching shows nothing different the moment the
+file appears; a language no build carries is seeded with the English text and its code as `_name` —
+replace it with the language's own name, then translate the values and leave the keys alone. **A
+file already in the folder is never written over** — not by a switch back to that language, and not
+when it is one the app cannot read — so whatever you wrote is yours; **Use Built-in Translation**
+sets the app's copy aside (`<locale>.json.bak`) when you want the installed translation again, and
+the next switch to that language seeds a fresh file.
+
+Files beginning with `_` are the app's own and are never listed as languages (an earlier build left
+a `_template.json` behind; it is ignored). A language file's name is its locale code in BCP 47's
+shape: two or three letters, then alphanumeric subtags of two to eight characters joined by hyphens
+(`ja-JP`, `en-US`, `zh-Hans-CN`). A `language` code with no file yet, such as `id-ID`, seeds that
+file as a new language of the folder; it is listed and answers in English until translated.
 
 ## Choosing a language
 
@@ -26,11 +39,14 @@ characters joined by hyphens (`ja-JP`, `en-US`, `zh-Hans-CN`).
 build carries or the folder holds, named in its own script from its `_name` with its code beside it.
 `language = system` (the default) follows Windows' UI language where a file is that language or the
 same primary language, and English otherwise. A code that names no file reads as English while
-`config.ini` keeps what was written.
+`config.ini` keeps what was written — and seeds its `<locale>.json` in the folder (see above).
 
 The folder is read once, at the start of the run: an edit to a file in it takes effect the next time
 the app starts. Picking a language in the tray applies at once, out of the languages the run already
-has.
+has, and seeds the chosen language's file if the folder has none for it yet.
+
+A fresh installation's `language = system` seeds nothing: the default is not a language the user
+chose, and the built-in translation of the machine's language answers straight out of the binary.
 
 ## How a missing word is answered
 
@@ -101,11 +117,12 @@ Notepad writes):
    only keys the English file has, and the same placeholders as English; `cargo build` bakes it in —
    a file that is not JSON, or holds a value that is not text, fails the build with the file named.
 4. To try it without building: drop the file into the language folder and pick it under
-   **System → Language** after a restart.
+   **System → Language** after a restart (or start with `language = <locale>` in `config.ini`).
 5. Open a pull request with the file and, for a new language, a line in `README.md`'s language list
    if the README keeps one.
 
-`en-US.json` is the template — there is no second template file to drift from it. Keys are
+`en-US.json` is the template the build checks every other file against — there is no second
+template file to drift from it. Keys are
 append-only: the English file's key set is what `tr!` checks at compile time, and a key added to the
 code must be added to `en-US.json` carrying the English text in the same change.
 

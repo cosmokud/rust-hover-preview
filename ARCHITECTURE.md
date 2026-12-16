@@ -839,9 +839,15 @@ Two build profiles, two jobs. `release` is the fast inner loop: thin-LTO for qui
   of that language, and only then by English. Nothing writes a user's file on a read — the
   configuration's own rule — and the two rows that do write (**Add Missing Keys to File** appends
   from baked-locale-over-English, never replacing; **Use Built-in Translation** renames the file to
-  `.json.bak`) are explicit presses (`lang::merge_missing`, `lang::use_built_in`). `_template.json`
-  is written fresh by **Open Language Folder** and is never an active locale (`_`-prefixed and
-  non-locale names are skipped by the folder scan).
+  `.json.bak`) are explicit presses (`lang::merge_missing`, `lang::use_built_in`). **Switching to a
+  language seeds that language's own `<locale>.json`** when the folder has none for it
+  (`lang::seed_template`, called from `set_language`, from `boot` for a `config.ini` naming a locale
+  outright, and from `open_folder`): the code the setting names (`id-ID` included, before any file
+  exists for it) or what `system` resolved to; baked-over-English text for a baked locale, English
+  for a folder-only one, `_name` from the baked file or the code; one file per language actually
+  chosen, the folder accumulating them, and never written over where a file already stands. A seeded
+  folder-only code joins the snapshot's locale list and is resolved again, so it answers as itself
+  at once. `_`-prefixed and non-locale names are skipped by the folder scan.
 - **Keys are compile-time facts**: `build.rs` bakes every `lang/*.json` and emits `KEYS` from
   `en-US.json`; `tr!`/`trf!` pass their literal through `const fn checked`, so a key no file carries
   fails the build. A key held in a table (the preview kinds, `EDITOR_LABEL_KEYS`) goes through

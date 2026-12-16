@@ -332,7 +332,7 @@ fn boot_reads_the_folder_over_the_baked_file() {
         r#"{ "_name": "日本語", "tray.language": "ユーザーの言語" }"#,
     );
     folder.write(
-        TEMPLATE_FILE,
+        "_template.json",
         r#"{ "_name": "English", "tray.language": "Template" }"#,
     );
 
@@ -507,15 +507,123 @@ fn taking_the_built_in_back_sets_the_file_aside() {
     assert!(!info.has_user_file);
 }
 
-/// The template is the baked English file, written fresh: a copy of it is what a translator starts
-/// `<locale>.json` from, and it is never a file the language list mistakes for a language.
+/// Switching to a language seeds that language's own file in the folder — the code the setting
+/// names, or what `system` resolved to — holding the words the UI already shows for it, so nothing
+/// changes the moment the file appears; one file per language actually switched to: a second
+/// switch adds its language beside the first and leaves that one where it is. Nothing is seeded
+/// for languages the user has not switched to.
 #[test]
-fn the_template_is_the_english_file() {
+fn switching_to_a_language_seeds_its_template_only_for_that_language() {
     let folder = Folder::take();
-    write_template_into(&folder.lang).expect("the template is written");
+    boot_in(&folder, "system");
+    assert!(
+        folder_files().is_empty(),
+        "nothing is seeded before a language is chosen"
+    );
 
-    let template =
-        fs::read_to_string(folder.lang.join(TEMPLATE_FILE)).expect("the template is there");
-    assert_eq!(template, english_text().expect("the build carries English"));
-    assert!(folder_files().is_empty(), "the template is not a language");
+    set_language("ja-JP");
+    assert_eq!(resolved(), "ja-JP");
+    assert_eq!(
+        tr!("tray.language"),
+        "言語",
+        "the seeded text is what the UI already showed"
+    );
+    let seeded = fs::read_to_string(folder.lang.join("ja-JP.json")).expect("ja-JP.json is seeded");
+    let map = parse_lenient(&seeded).expect("the seeded file is a language file");
+    assert_eq!(map.get("_name").map(String::as_str), Some("日本語"));
+    assert_eq!(map.get("tray.language").map(String::as_str), Some("言語"));
+    assert_eq!(
+        map.get("dialog.language.merge_failed").map(String::as_str),
+        Some("The language file could not be updated.\n\n{reason}\n\nNothing was changed."),
+        "a key the baked Japanese file lacks is seeded from English"
+    );
+    let names: Vec<String> = folder_files().into_iter().map(|(code, _)| code).collect();
+    assert_eq!(
+        names,
+        vec!["ja-JP".to_string()],
+        "that language and no other"
+    );
+
+    set_language("id-ID");
+    assert_eq!(
+        resolved(),
+        "id-ID",
+        "a code named outright becomes a folder language of its own"
+    );
+    assert_eq!(
+        tr!("tray.language"),
+        "Language",
+        "a language no build carries answers in English until it is translated"
+    );
+    let seeded = fs::read_to_string(folder.lang.join("id-ID.json")).expect("id-ID.json is seeded");
+    let map = parse_lenient(&seeded).expect("the seeded file is a language file");
+    assert_eq!(map.get("_name").map(String::as_str), Some("id-ID"));
+    assert_eq!(
+        map.get("tray.language").map(String::as_str),
+        Some("Language")
+    );
+    let names: Vec<String> = folder_files().into_iter().map(|(code, _)| code).collect();
+    assert_eq!(
+        names,
+        vec!["id-ID".to_string(), "ja-JP".to_string()],
+        "the earlier switch's file stays; the new language is added beside it"
+    );
+    let listed: Vec<String> = locales().into_iter().map(|locale| locale.code).collect();
+    assert!(
+        listed.contains(&"id-ID".to_string()),
+        "the seeded language is listed now"
+    );
+}
+
+/// A `config.ini` that names a locale outright seeds that locale's template at the start — the
+/// same file a switch seeds, a code with no file yet included — while the default `system` seeds
+/// nothing: it is where a fresh installation starts rather than a language the user chose.
+#[test]
+fn boot_seeds_the_language_the_config_names_and_not_the_systems() {
+    {
+        let folder = Folder::take();
+        boot_in(&folder, "ja-JP");
+        assert!(
+            folder.lang.join("ja-JP.json").is_file(),
+            "the named language's template is seeded"
+        );
+        assert_eq!(resolved(), "ja-JP");
+    }
+    {
+        let folder = Folder::take();
+        boot_in(&folder, "id-ID");
+        assert!(
+            folder.lang.join("id-ID.json").is_file(),
+            "a code named outright is seeded too"
+        );
+        assert_eq!(resolved(), "id-ID");
+        assert_eq!(tr!("tray.language"), "Language");
+    }
+    {
+        let folder = Folder::take();
+        boot_in(&folder, "system");
+        assert!(folder_files().is_empty(), "the default seeds nothing");
+    }
+}
+
+/// A file the user already holds is never written over by a switch: the template is seeded only
+/// where the folder has none.
+#[test]
+fn switching_never_overwrites_a_file_the_user_holds() {
+    let folder = Folder::take();
+    let path = folder.write(
+        "ja-JP.json",
+        r#"{ "_name": "日本語", "tray.language": "手で書いた言語" }"#,
+    );
+    boot_in(&folder, "system");
+
+    set_language("ja-JP");
+
+    assert_eq!(resolved(), "ja-JP");
+    assert_eq!(tr!("tray.language"), "手で書いた言語");
+    assert_eq!(
+        fs::read_to_string(&path).expect("the file is still there"),
+        r#"{ "_name": "日本語", "tray.language": "手で書いた言語" }"#,
+        "a switch leaves the words the user wrote exactly where they were"
+    );
 }

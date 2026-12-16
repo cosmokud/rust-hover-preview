@@ -19,9 +19,12 @@
 //! still gains the release's new ones — *the same result the merge that used to be done by rewriting
 //! the file gives, without the write*. A file on disk is therefore never rewritten on a read: the
 //! user may be holding it open in an editor, and [the configuration's own rule] the config file
-//! already follows is that a read writes nothing. Only two things write in the folder, and both are
-//! rows a user presses: `Add Missing Keys to File`, which appends the keys the file lacks and
-//! touches nothing it holds, and `Open Language Folder`, which writes `_template.json` fresh.
+//! already follows is that a read writes nothing. Three things write in the folder: **switching to
+//! a language** seeds that language's own `<locale>.json` when the folder has none for it (one file
+//! per language actually chosen, never every language at once, never over a file that is there —
+//! see [`seed_template`]), and two tray rows act on a file only when pressed: `Add Missing Keys to
+//! File`, which appends the keys the file lacks and touches nothing it holds, and `Use Built-in
+//! Translation`, which renames the file to `.json.bak`.
 //!
 //! **Read once, at the start.** The folder is listed and its files parsed once in [`boot`], and
 //! what the run uses is a snapshot of that: an edit made to a file in the folder while the app is
@@ -63,18 +66,41 @@ pub(crate) const ENGLISH: &str = "en-US";
 /// installation asks for (see `AppConfig::language`).
 pub(crate) const SYSTEM: &str = "system";
 
-/// The file `Open Language Folder` leaves in the folder for a translator to start from. It begins
-/// with `_` so neither the folder scan here nor the build script's ever mistakes it for a
-/// language — it is the English template, written fresh every time the row is pressed, and a file
-/// a user copies to `<locale>.json` and translates.
-const TEMPLATE_FILE: &str = "_template.json";
-
 /// The suffix a language file's name carries.
 const EXTENSION: &str = "json";
 
 /// The name key every language file carries: what the language is listed under, in its own script
 /// (`日本語` beside `ja-JP`), never translated.
 const NAME_KEY: &str = "_name";
+
+/// The locale code a `language` setting names, in the spelling an existing locale already uses
+/// (`ja-jp` → `ja-JP`) — or the setting trimmed, where no loaded locale answers to it yet (the
+/// `id-ID` a hand-edited `config.ini` names before any file exists for it). `None` for `system`
+/// and for a value that is not a locale code, which is no name a file could carry.
+fn chosen_code(setting: &str, locales: &[Locale]) -> Option<String> {
+    if is_system(setting) {
+        return None;
+    }
+    let wanted = setting.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(existing) = locales
+        .iter()
+        .find(|locale| locale.code.eq_ignore_ascii_case(wanted))
+    {
+        return Some(existing.code.clone());
+    }
+    is_locale_code(wanted).then(|| wanted.to_string())
+}
+
+/// Whether a `language` setting names a locale outright rather than asking for the machine's own
+/// (see [`SYSTEM`]). The one thing [`boot`] checks before seeding: a `system` default is where a
+/// fresh installation starts rather than a language the user chose, so it seeds nothing.
+fn is_system(setting: &str) -> bool {
+    let setting = setting.trim();
+    setting.is_empty() || setting.eq_ignore_ascii_case(SYSTEM)
+}
 
 /// Whether `key` is one the baked English file carries — evaluated at compile time by `tr!` and
 /// `trf!`, so a key that is no key is a build error rather than a label that reads as its own
@@ -216,11 +242,25 @@ impl Store {
 /// and resolve `config.ini`'s `language` against both. Call once, at the start of a run, before
 /// anything that draws a word of the UI: the folder is read here and not again, which is what
 /// makes an edit to a language file wait for the next start.
+///
+/// A `config.ini` that names a locale outright — `language = ja-JP`, the hand-edited road into a
+/// language — leaves that locale's template in the folder when the folder has none for it, the
+/// same file a switch in the tray seeds (see [`seed_template`]). `system`, where a fresh
+/// installation starts, seeds nothing: the default is not a language the user chose.
 pub(crate) fn boot() {
     let setting = crate::config::snapshot().language;
     let locales = load_all();
     let system_locale = os_ui_locale();
-    with_store_mut(|store| *store = Store::new(locales, system_locale, &setting));
+    let store = Store::new(locales, system_locale, &setting);
+    with_store_mut(|held| *held = store);
+
+    // A `config.ini` naming a locale outright seeds that locale's template — the file a hand-edit
+    // to a language is answered with, the same one a switch in the tray seeds. `system`, where a
+    // fresh installation starts, seeds nothing: the default is not a language the user chose.
+    let to_seed = with_store(|store| chosen_code(&store.setting, &store.locales));
+    if let Some(code) = to_seed {
+        let _ = seed_template(&code);
+    }
 }
 
 /// The folder every language file of the user's lives in: `lang` beside `config.ini`, which is the
@@ -407,17 +447,35 @@ pub(crate) fn system_default_name() -> String {
 /// in force. Called when the tray writes the `language` row, which is the one change to the
 /// language that applies at once: everything drawn from here on answers in the new text, and
 /// anything already on screen keeps what it composed until it is drawn again.
+///
+/// **The language just chosen is seeded into the folder if it has no file there yet** — one
+/// `<locale>.json` per language the user has actually switched to, left beside the ones earlier
+/// switches seeded and never overwriting a file already there (see [`seed_template`]).
 pub(crate) fn set_language(setting: &str) {
-    with_store_mut(|store| {
+    let moved = with_store_mut(|store| {
         if store.setting == setting {
-            return;
+            return false;
         }
         store.setting = setting.to_string();
         let resolved = resolve(setting, &store.locales, &store.system_locale);
         let table = table_for(&resolved, &store.locales);
         store.resolved = resolved;
         store.table = table;
+        true
     });
+    if !moved {
+        return;
+    }
+
+    // The language just chosen: the code the setting names outright — `id-ID` included, before any
+    // file for it exists — or, under `system`, the locale the machine's own language resolved to.
+    let to_seed = with_store(|store| {
+        chosen_code(&store.setting, &store.locales)
+            .or_else(|| is_system(&store.setting).then(|| store.resolved.clone()))
+    });
+    if let Some(code) = to_seed {
+        let _ = seed_template(&code);
+    }
 }
 
 /// Resolve `config.ini`'s value again where it was edited outside the tray — the menu reads the
@@ -482,18 +540,18 @@ pub(crate) fn fill(template: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
-/// What `Open Language Folder` does: make the folder, leave `_template.json` in it — the current
-/// English file, written fresh on every press so it is never a stale copy of a template — and open
-/// the folder in Explorer for the user to copy it to `<locale>.json` or drop a file in beside it.
-///
-/// A copy of `en-US.json` is deliberately not left under an active locale's name: a file of that
-/// name in the folder *overrides* the baked English per key, so a stale copy of it would hold
-/// English's own words back from an update, while the template is only ever a file to copy from.
+/// What `Open Language Folder` does: make the folder, seed the language in force's own
+/// `<locale>.json` when the folder has none for it — the same file a switch seeds — and open the
+/// folder in Explorer, for the user to translate that file or drop another in beside it.
 pub(crate) fn open_folder() -> Result<(), String> {
     let dir = dir().ok_or_else(|| "the app's own folder could not be found".to_string())?;
     fs::create_dir_all(&dir)
         .map_err(|error| format!("the language folder could not be made: {error}"))?;
-    write_template_into(&dir)?;
+
+    let to_seed = with_store(|store| {
+        chosen_code(&store.setting, &store.locales).unwrap_or_else(|| store.resolved.clone())
+    });
+    seed_template(&to_seed)?;
 
     if crate::app::hand_off::open(&crate::paths::plain_path(&dir), None) {
         Ok(())
@@ -502,15 +560,111 @@ pub(crate) fn open_folder() -> Result<(), String> {
     }
 }
 
-/// Write `_template.json` — the current English file — into the language folder. It is the app's
-/// own file rather than the user's, so every press writes it fresh: a copy of a template from an
-/// older release is a translation missing every key that release never had. What the user edits is
-/// their copy of it under `<locale>.json`, which is never touched here.
-fn write_template_into(dir: &std::path::Path) -> Result<(), String> {
-    let template =
-        english_text().ok_or_else(|| "this build carries no English file".to_string())?;
-    fs::write(dir.join(TEMPLATE_FILE), template)
-        .map_err(|error| format!("the template could not be written: {error}"))
+/// Leave the folder's file for `locale` there, if it has none yet: the template a translator
+/// starts from, holding the words the UI already shows for that language so that switching to it
+/// shows nothing different the moment the file appears.
+///
+/// A language this build bakes is seeded with its baked text over English — the baked file's own
+/// words where it has them, the English line where it stops — and its baked `_name`; a language no
+/// build carries is seeded with the English file and the code itself as `_name` (replace it with
+/// the language's own name). The file is written once, for the language the user switched to and
+/// for no other: the folder accumulates one file per language actually used, never every language
+/// at once.
+///
+/// **A file that is already there is never written over** — not by a switch back to a language
+/// seeded before, and not when the file on disk is one the app cannot read: what the file holds is
+/// the user's own work, whatever shape it is in. Answers `true` when a file was written, `false`
+/// when one already stood there (or there is no folder to write into).
+pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
+    let Some(dir) = dir() else {
+        return Ok(false);
+    };
+    let wanted = locale.trim();
+    if !is_locale_code(wanted) {
+        return Ok(false);
+    }
+
+    let (code, map) = with_store(|store| {
+        let existing = store
+            .locales
+            .iter()
+            .find(|entry| entry.code.eq_ignore_ascii_case(wanted));
+        let code = existing
+            .map(|entry| entry.code.clone())
+            .unwrap_or_else(|| wanted.to_string());
+        let english = english_of(&store.locales).unwrap_or_default();
+        let mut map: BTreeMap<String, String> = english
+            .iter()
+            .filter(|(key, _)| !key.starts_with('_'))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut name = code.clone();
+        if let Some(baked) = existing.and_then(|entry| entry.baked.as_ref()) {
+            for (key, value) in baked {
+                if !key.starts_with('_') {
+                    map.insert(key.clone(), value.clone());
+                }
+            }
+            if let Some(baked_name) = baked.get(NAME_KEY).map(|name| name.trim()) {
+                if !baked_name.is_empty() {
+                    name = baked_name.to_string();
+                }
+            }
+        }
+        map.insert(NAME_KEY.to_string(), name);
+        (code, map)
+    });
+
+    let path = dir.join(format!("{code}.{EXTENSION}"));
+    if path.exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("the language folder could not be made: {error}"))?;
+
+    let mut text = serde_json::to_string_pretty(&map)
+        .map_err(|error| format!("the template could not be written out: {error}"))?;
+    text.push('\n');
+    write_atomically(&path, text.as_bytes())?;
+
+    // The snapshot takes the file just written, so the language's row in the tray says the file is
+    // there now — its merge count is nothing (the file holds every key) and **Use Built-in
+    // Translation** is offered. A locale that was no language at all before the seed (a code named
+    // outright in `config.ini`, `id-ID`) joins the list as a folder language of its own, in the
+    // place the list keeps languages, and the setting is resolved again so it answers as itself.
+    // What the file holds is what the chain already answered with, so nothing on screen changes
+    // language under the user.
+    with_store_mut(|store| {
+        match store
+            .locales
+            .iter_mut()
+            .find(|entry| entry.code.eq_ignore_ascii_case(&code))
+        {
+            Some(entry) => {
+                if entry.user.is_none() {
+                    entry.user = Some(UserCopy {
+                        strings: map,
+                        error: None,
+                    });
+                }
+            }
+            None => store.locales.push(Locale {
+                code: code.clone(),
+                baked: None,
+                user: Some(UserCopy {
+                    strings: map,
+                    error: None,
+                }),
+            }),
+        }
+        sort_locales(&mut store.locales);
+        let resolved = resolve(&store.setting, &store.locales, &store.system_locale);
+        store.resolved = resolved;
+        let table = table_for(&store.resolved, &store.locales);
+        store.table = table;
+    });
+
+    Ok(true)
 }
 
 /// Append the keys `locale`'s user file lacks — from the folder's file as it stands on disk right
@@ -640,14 +794,6 @@ pub(crate) fn use_built_in(locale: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The baked English file's own text — what `_template.json` is written from.
-fn english_text() -> Option<&'static str> {
-    BAKED
-        .iter()
-        .find(|(code, _)| code.eq_ignore_ascii_case(ENGLISH))
-        .map(|(_, text)| *text)
-}
-
 /// Every locale as this start loads it: the baked ones first, then the folder's files folded into
 /// them — a folder file for a baked locale is that locale's user copy, and one for a locale no
 /// build carries is a language of its own (a translation added without a rebuild).
@@ -675,8 +821,14 @@ fn load_all() -> Vec<Locale> {
         }
     }
 
-    // English first, then the rest by code in a case-folded order so `de-AT` sorts beside `de-DE`
-    // whatever case its region was written in, and a tie falls back to the exact spelling.
+    sort_locales(&mut locales);
+    locales
+}
+
+/// The order the language list is kept in: English first, then the rest by code in a case-folded
+/// order so `de-AT` sorts beside `de-DE` whatever case its region was written in, and a tie falls
+/// back to the exact spelling.
+fn sort_locales(locales: &mut [Locale]) {
     locales.sort_by(|a, b| {
         let english_first = b
             .code
@@ -686,12 +838,11 @@ fn load_all() -> Vec<Locale> {
             .then_with(|| a.code.to_lowercase().cmp(&b.code.to_lowercase()))
             .then_with(|| a.code.cmp(&b.code))
     });
-    locales
 }
 
-/// The `*.json` files of the language folder, by locale code: `_`-prefixed files (the template
-/// among them) are the app's own and never languages, and a name that is not a locale code is
-/// left alone rather than guessed at.
+/// The `*.json` files of the language folder, by locale code: `_`-prefixed files (the app's own —
+/// an editor's draft, a `_template.json` an earlier build left behind) are never languages, and a
+/// name that is not a locale code is left alone rather than guessed at.
 fn folder_files() -> Vec<(String, PathBuf)> {
     let Some(dir) = dir() else {
         return Vec::new();
