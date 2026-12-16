@@ -1438,9 +1438,20 @@ pub(super) fn supersede_owed_promotions<C, R>(
 pub(super) fn pin_what_is_on_screen(
     current_show: &Option<PreviewMessage>,
     pending: Option<&PendingLoad>,
+    awaiting_first_frame: bool,
 ) -> Option<PreviewMessage> {
     if pending.is_some() {
         note_the_pin_key_decided_nothing("a load is in hand");
+        return None;
+    }
+
+    // A video the media engine plays is loaded before its first frame is decoded, and what
+    // the window holds until then is the spinner (or the hover before it) at the wait's own
+    // box. Pinning that is pinning a promise — and for a hover replay that kept the spinner
+    // visible it is a pin taken up at the spinner's corner, over the pointer, rather than at
+    // the box the video was laid out in (see `FirstFrameWait`).
+    if awaiting_first_frame {
+        note_the_pin_key_decided_nothing("a first frame is still coming");
         return None;
     }
 

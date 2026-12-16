@@ -2,6 +2,11 @@
 
 ## [0.6.11] - Unreleased
 
+### Fixed
+
+- **A video pinned from solo pin mode no longer opens at the spinner's corner over the pointer.** The media engine's video is loaded before its first frame is decoded, and the hover replay after a probe left the spinner window visible at the pointer's corner while the window waited for that frame; the pin key took that visible box as the preview's, so the pin was built at a 36-pixel box over the cursor instead of at the box the video was laid out in. A first frame still coming now reads as a wait (`a_first_frame_is_still_coming`, `pin_what_is_on_screen`), so the pin arrives once the video is on screen at its own box.
+- **Pressing the pin key again while a cold pin is still settling keeps that pin's placement rather than taking the cold road's centred box.** A second Space or middle-click on the file a cold press already owes a promotion superseded the synthetic hover it raised and answered through `PinCold`, which builds the window centred in the work area — over the pointer for a video fitted to the room — instead of promoting the hover where the tray's placement put it. The press now keeps the owed promotion while the hover is still settling that file, and a hover on screen for another file is replaced by the press's own synthetic hover rather than answered by the cold road.
+
 ## [0.6.10] - 2026-12-16
 
 ### Added
