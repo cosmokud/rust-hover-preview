@@ -5728,6 +5728,9 @@ fn a_first_click_on_a_films_host_button_still_hands_the_pin_its_keyboard() {
 #[test]
 fn a_message_the_host_is_handed_is_written_down_with_its_decision() {
     let _room = the_room_to_itself();
+    // The trace is one buffer for the whole process: a line an earlier test wrote is not this
+    // host's, and the first `film host created` read off it would be that one instead.
+    pin_trace::clear_noted();
     let before = pin_always_on_top();
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;

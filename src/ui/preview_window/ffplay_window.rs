@@ -461,7 +461,16 @@ pub(super) unsafe fn try_apply_noactivate_style(pid: u32) -> bool {
 /// that nothing had changed is a thread this app does not need. A wait that is never
 /// signalled is not a lost wake-up either: the timeout it is given is the cadence the
 /// window is kept in step at, so a hand-over that raced the wait is caught by the next one.
+/// Does nothing in a test build: a test run keeps no monitor thread. It is one for the whole
+/// process and acts on whatever window the pid it follows names — which in a test is the test
+/// process's own — so while the window tests run one after another it adopts another test's window
+/// as a film's source or styles it under the test that is running. The tests that ask what the
+/// monitor's passes do call them by hand (see `try_apply_noactivate_style`).
 pub(super) fn ensure_noactivate_monitor() {
+    if cfg!(test) {
+        return;
+    }
+
     if NOACTIVATE_MONITOR_STARTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
