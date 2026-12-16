@@ -1,9 +1,6 @@
 # Bundled theme assets
 
-Both files in this directory are TextMate themes (`.tmTheme`) generated from the
-VS Code themes named below. Only the color definitions were carried over; the
-conversion moved each theme's `colors` and `tokenColors` entries into the
-`settings` array a `.tmTheme` uses, and nothing else was changed.
+Both files in this directory are TextMate themes (`.tmTheme`) generated from the VS Code themes named below. Only the color definitions were carried over; the conversion moved each theme's `colors` and `tokenColors` entries into the `settings` array a `.tmTheme` uses, and nothing else was changed.
 
 ## Atom One Light — `atom-one-light.tmTheme`
 
@@ -17,6 +14,4 @@ conversion moved each theme's `colors` and `tokenColors` entries into the
 - Author: zhuangtongfa (Binaryify)
 - License: MIT
 
-Both themes are distributed under the MIT license, which permits use,
-modification and redistribution provided the copyright notice and permission
-notice are retained. Copyright remains with the respective authors.
+Both themes are distributed under the MIT license, which permits use, modification and redistribution provided the copyright notice and permission notice are retained. Copyright remains with the respective authors.
