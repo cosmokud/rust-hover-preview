@@ -80,8 +80,12 @@ pub(super) const READ_ONLY_PILL_PIXELS: f32 = 20.0;
 pub(super) const READ_ONLY_PILL_GAP_PIXELS: f32 = 8.0;
 
 /// The words the pill says, which are the whole of what it is for: a window that ignores a keystroke
-/// says so rather than leaving the reader to work out why.
-const READ_ONLY_WORDS: &str = "Read only";
+/// says so rather than leaving the reader to work out why. Read from the language files at each
+/// measure and each draw — the pill is two words and a tiny box, and a language changed under an
+/// open window is answered by the next paint rather than by a cache to invalidate.
+fn read_only_words() -> String {
+    crate::lang::tr!("pin.page.read_only")
+}
 
 thread_local! {
     static READ_ONLY_PILL_WIDTHS: std::cell::RefCell<crate::cache::BoundedCache<u32, i32>> =
@@ -93,7 +97,7 @@ pub(super) fn read_only_pill_width_with(measurer: &impl TextMeasurer, dpi: DpiSc
     let padding = dpi.scaled(7);
     let lock = dpi.scaled(9);
     let gap = dpi.scaled(5);
-    let words = measurer.measure_width(&caption_style([0, 0, 0]), READ_ONLY_WORDS, dpi);
+    let words = measurer.measure_width(&caption_style([0, 0, 0]), &read_only_words(), dpi);
 
     2 * padding + lock + gap + words
 }
@@ -236,7 +240,7 @@ pub(super) fn paint_read_only_pill(
     // and leaves the pill cut off where the words stop — which is exactly what a run drawn to
     // `box_.right` did.
     painter.draw(
-        READ_ONLY_WORDS,
+        &read_only_words(),
         words_left,
         RECT {
             left: words_left,

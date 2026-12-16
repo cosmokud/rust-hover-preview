@@ -1132,11 +1132,15 @@ impl PinTooltip {
     pub(super) fn text_for(&self, button: pin_chrome::CaptionButton) -> Option<String> {
         match button {
             pin_chrome::CaptionButton::OpenWith if !self.default_app.is_empty() => {
-                Some(format!("Open With {}", self.default_app))
+                Some(crate::lang::trf!("pin.caption.open_with", app => self.default_app))
             }
-            pin_chrome::CaptionButton::OpenWithList => Some("Open With...".to_string()),
-            pin_chrome::CaptionButton::AlwaysOnTop => Some("Always on Top".to_string()),
-            pin_chrome::CaptionButton::Detach => Some("Detach Window".to_string()),
+            pin_chrome::CaptionButton::OpenWithList => {
+                Some(crate::lang::tr!("pin.caption.open_with_list"))
+            }
+            pin_chrome::CaptionButton::AlwaysOnTop => {
+                Some(crate::lang::tr!("tray.pin_always_on_top"))
+            }
+            pin_chrome::CaptionButton::Detach => Some(crate::lang::tr!("pin.menu.detach")),
             _ => None,
         }
     }

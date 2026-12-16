@@ -379,10 +379,10 @@ fn tooltip_shape(scale: f32) -> (i32, i32, f32, i32) {
 ///
 /// A pressed switch says it as well, because a press is a hand on it: a name that went away the moment
 /// the button was pressed would leave the reader guessing what the box they just washed meant.
-fn switch_tooltip(part: FindBarPart) -> Option<&'static str> {
+fn switch_tooltip(part: FindBarPart) -> Option<String> {
     match part {
-        FindBarPart::Case => Some("Match Case"),
-        FindBarPart::WholeWord => Some("Match Whole Word"),
+        FindBarPart::Case => Some(crate::lang::tr!("pin.find.match_case")),
+        FindBarPart::WholeWord => Some(crate::lang::tr!("pin.find.match_whole_word")),
         _ => None,
     }
 }
@@ -885,7 +885,7 @@ pub(crate) fn paint_find_bar(
             bar.case
         };
         let (padding, gap, radius, shadow) = tooltip_shape(scale);
-        let text_width = measure_text(surface, &style, text, scale);
+        let text_width = measure_text(surface, &style, &text, scale);
         let panel_width = (text_width + padding * 2).min(width.max(0));
         let panel_height = cell + padding;
         let top = bar.panel.bottom + gap;
@@ -945,7 +945,7 @@ pub(crate) fn paint_find_bar(
                 bottom: (name_top + cell).min(panel.bottom),
             };
             painter.draw(
-                text,
+                &text,
                 name_box.left - bar.panel.left,
                 on_the_surface(name_box),
                 &style,

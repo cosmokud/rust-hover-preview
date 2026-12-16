@@ -439,31 +439,29 @@ pub(super) fn shared_menu_row_press(
 /// it, the two places a minimize can put the pin under the words the panel has room for, and the
 /// ways out the same way, both of them named for where they go. A rule carries nothing at all,
 /// because there is nothing on one to read.
-pub(super) fn bubble_menu_row_label(
-    row: BubbleMenuRow,
-    playing: bool,
-    maximized: bool,
-) -> &'static str {
+pub(super) fn bubble_menu_row_label(row: BubbleMenuRow, playing: bool, maximized: bool) -> String {
     match row {
-        BubbleMenuRow::Maximize if maximized => "Restore",
-        BubbleMenuRow::Maximize => "Maximize",
-        BubbleMenuRow::Toggle if playing => "Pause",
-        BubbleMenuRow::Toggle => "Play",
+        BubbleMenuRow::Maximize if maximized => crate::lang::tr!("pin.bubble.restore"),
+        BubbleMenuRow::Maximize => crate::lang::tr!("pin.bubble.maximize"),
+        BubbleMenuRow::Toggle if playing => crate::lang::tr!("pin.menu.pause"),
+        BubbleMenuRow::Toggle => crate::lang::tr!("pin.menu.play"),
         // The document's mode named for the other one: `Preview Mode` while Full Mode holds the
         // document in Chromium's viewer — the single page this app draws — and `Full Mode`
         // while it stands as that page, so the row says what a press will do (see `FullMode`).
-        BubbleMenuRow::FullMode if the_pinned_document_is_full() => "Preview Mode",
-        BubbleMenuRow::FullMode => "Full Mode",
-        BubbleMenuRow::NextFile => "Next File",
-        BubbleMenuRow::PreviousFile => "Previous File",
-        BubbleMenuRow::Separator => "",
-        BubbleMenuRow::PauseOnMinimize => "Pause on Minimize",
-        BubbleMenuRow::MinimizeToBubble => "Minimize to Bubble",
-        BubbleMenuRow::MinimizeToTaskbar => "Minimize to Taskbar",
-        BubbleMenuRow::ToBubble => "To Bubble",
-        BubbleMenuRow::Detach => "Detach Window",
-        BubbleMenuRow::ToTaskbar => "To Taskbar",
-        BubbleMenuRow::Close => "Close",
+        BubbleMenuRow::FullMode if the_pinned_document_is_full() => {
+            crate::lang::tr!("tray.preview_mode")
+        }
+        BubbleMenuRow::FullMode => crate::lang::tr!("tray.pdf_full_mode"),
+        BubbleMenuRow::NextFile => crate::lang::tr!("pin.menu.next_file"),
+        BubbleMenuRow::PreviousFile => crate::lang::tr!("pin.menu.previous_file"),
+        BubbleMenuRow::Separator => String::new(),
+        BubbleMenuRow::PauseOnMinimize => crate::lang::tr!("tray.pause_on_minimize"),
+        BubbleMenuRow::MinimizeToBubble => crate::lang::tr!("pin.bubble.minimize_to_bubble"),
+        BubbleMenuRow::MinimizeToTaskbar => crate::lang::tr!("pin.bubble.minimize_to_taskbar"),
+        BubbleMenuRow::ToBubble => crate::lang::tr!("pin.menu.to_bubble"),
+        BubbleMenuRow::Detach => crate::lang::tr!("pin.menu.detach"),
+        BubbleMenuRow::ToTaskbar => crate::lang::tr!("pin.menu.to_taskbar"),
+        BubbleMenuRow::Close => crate::lang::tr!("pin.menu.close"),
     }
 }
 
@@ -513,7 +511,7 @@ pub(super) fn bubble_menu_chrome_rows(
     bubble_menu_rows(kind, standing, settings)
         .iter()
         .map(|row| pin_chrome::MenuRow {
-            label: bubble_menu_row_label(*row, playing, maximized).to_string(),
+            label: bubble_menu_row_label(*row, playing, maximized),
             mark: bubble_menu_row_mark(*row, pause_on_minimize, minimize_to),
             disabled: (*row == BubbleMenuRow::Detach || *row == BubbleMenuRow::FullMode)
                 && detached,

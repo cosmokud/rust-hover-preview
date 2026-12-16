@@ -260,10 +260,10 @@ impl Card {
     }
 
     /// What a button carries: its word, or the answer that changes nothing.
-    fn label(&self, decision: Decision) -> &str {
+    fn label(&self, decision: Decision) -> String {
         match decision {
-            Decision::Affirmative => &self.question.affirmative,
-            Decision::Negative => "Cancel",
+            Decision::Affirmative => self.question.affirmative.clone(),
+            Decision::Negative => crate::lang::tr!("dialog.cancel"),
         }
     }
 }
@@ -542,10 +542,11 @@ fn layout(question: &Question, fonts: &Fonts, dpi: i32, frame_w: i32, frame_h: i
         scale(2000, dpi),
         DT_SINGLELINE,
     );
+    let cancel = crate::lang::tr!("dialog.cancel");
     let (negative_w, _) = measure(
         screen,
         fonts.button,
-        "Cancel",
+        &cancel,
         scale(2000, dpi),
         DT_SINGLELINE,
     );
@@ -916,7 +917,7 @@ fn compose(card: &Card) -> Option<Canvas> {
         canvas.text(
             card.fonts.button,
             rect,
-            card.label(decision),
+            &card.label(decision),
             ink,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );

@@ -1106,7 +1106,14 @@ fn paint_search(
     let mut boxes = Vec::new();
 
     if search.text.is_empty() {
-        painter.draw(PLACEHOLDER, text_left, run, &style, muted, plate);
+        painter.draw(
+            &crate::lang::tr!("pin.playlist.search"),
+            text_left,
+            run,
+            &style,
+            muted,
+            plate,
+        );
         // The placeholder is drawn as one run, so the box it filled is the whole of what the band's
         // seal has to give back.
         boxes.push(run);
@@ -1389,10 +1396,6 @@ const ROW_PIXELS: f32 = 44.0;
 /// reaches for, not a bar the band is built around, so it is kept to the height of a row's own note
 /// rather than of a row.
 const SEARCH_PIXELS: f32 = 24.0;
-
-/// What an empty field says, in the muted ink and nothing else: it is a note about what the field is
-/// for rather than a character it holds.
-const PLACEHOLDER: &str = "Search names";
 
 /// How wide the caret bar is: a hairline of accent rather than a stem, because it stands between
 /// characters and is read as the place the next one lands rather than as a mark of its own.

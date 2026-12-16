@@ -120,7 +120,7 @@ fn confirm(text: &str, affirmative: &str, icon: MESSAGEBOX_STYLE) -> bool {
     let caption = wide(CAPTION);
     let text = wide(text);
 
-    set_button_names(affirmative, "Cancel");
+    set_button_names(affirmative, &crate::lang::tr!("dialog.cancel"));
     begin();
 
     let hook = unsafe { SetWindowsHookExW(WH_CBT, Some(hook), None, GetCurrentThreadId()) };
@@ -151,31 +151,37 @@ fn confirm(text: &str, affirmative: &str, icon: MESSAGEBOX_STYLE) -> bool {
 /// agreeing to is the change they would see in `config.ini` — and the lists are said
 /// out loud to be untouched, since the other row is the one that touches those.
 pub(crate) fn confirm_reset_settings(changes: &[(String, String, String)]) -> bool {
-    let mut text = String::from("Reset these settings to the values this build recommends?\n\n");
+    // The key names and the two values are the file's own — a key is never translated — and what
+    // the question says around them is: one template for the line, one for the count that is left
+    // over, and the two ends of the question.
+    let mut text = crate::lang::tr!("dialog.reset_settings.intro");
 
     for (key, now, recommended) in changes.iter().take(NAMED_SETTINGS) {
-        text.push_str(&format!("{key}: {now} -> {recommended}\n"));
+        text.push_str(&crate::lang::trf!(
+            "dialog.reset_settings.change",
+            key => key, now => now, recommended => recommended
+        ));
+        text.push('\n');
     }
 
     if changes.len() > NAMED_SETTINGS {
-        text.push_str(&format!("and {} more\n", changes.len() - NAMED_SETTINGS));
+        text.push_str(&crate::lang::trf!(
+            "dialog.reset_settings.more",
+            count => (changes.len() - NAMED_SETTINGS).to_string()
+        ));
+        text.push('\n');
     }
 
-    text.push_str("\nYour extension lists are not touched.");
+    text.push_str(&crate::lang::tr!("dialog.reset_settings.outro"));
 
-    confirm(&text, "Reset", MB_ICONWARNING)
+    confirm(&text, &crate::lang::tr!("dialog.reset"), MB_ICONWARNING)
 }
 
 /// The question the `Reset Extension Lists` row asks, naming the lists that would go.
 pub(crate) fn confirm_reset_lists(sections: &[String]) -> bool {
-    let text = format!(
-        "Replace these lists with the built-in ones?\n\n{}\n\n\
-         Every name you added is lost, and every name you removed comes back.\n\
-         Your other settings are not touched.",
-        sections.join(", ")
-    );
+    let text = crate::lang::trf!("dialog.reset_lists", sections => sections.join(", "));
 
-    confirm(&text, "Reset", MB_ICONWARNING)
+    confirm(&text, &crate::lang::tr!("dialog.reset"), MB_ICONWARNING)
 }
 
 /// The question a missing row of the tray's `Components` submenu asks: whether to open the page
@@ -186,12 +192,9 @@ pub(crate) fn confirm_reset_lists(sections: &[String]) -> bool {
 /// leaves the machine exactly as it was — so nothing about this question is a warning, and
 /// the address is in it so that what a yes opens is read before it is opened.
 pub(crate) fn confirm_open_page(name: &str, url: &str) -> bool {
-    let text = format!(
-        "Open the download page for {name}?\n\n{url}\n\n\
-         The page opens in your browser. Nothing is installed by this app."
-    );
+    let text = crate::lang::trf!("dialog.open_page", name => name, url => url);
 
-    confirm(&text, "Open", MB_ICONINFORMATION)
+    confirm(&text, &crate::lang::tr!("dialog.open"), MB_ICONINFORMATION)
 }
 
 /// The question a row of the `Components → Install` submenu asks: whether to install the engine with
@@ -202,14 +205,13 @@ pub(crate) fn confirm_open_page(name: &str, url: &str) -> bool {
 /// they can refuse here. What a yes opens is a console window, and it is said so: the window is
 /// where the install is watched and where a failure is read.
 pub(crate) fn confirm_install(name: &str, id: &str) -> bool {
-    let text = format!(
-        "Install {name} with winget?\n\n{id}\n\n\
-         A console window opens and shows the install, without administrator rights. The machine's \
-         installers for LibreOffice, calibre, ImageMagick and PeaZip may raise their own UAC prompt \
-         — that is theirs, and it is expected."
-    );
+    let text = crate::lang::trf!("dialog.install", name => name, id => id);
 
-    confirm(&text, "Install", MB_ICONINFORMATION)
+    confirm(
+        &text,
+        &crate::lang::tr!("dialog.install_button"),
+        MB_ICONINFORMATION,
+    )
 }
 
 /// The question the `Elevate Hand-Offs` row asks before it is turned on.
@@ -231,18 +233,8 @@ pub(crate) fn confirm_install(name: &str, id: &str) -> bool {
 /// user who turns this on for a program of their own is not also turning it on for a preview.
 pub(crate) fn confirm_elevate_hand_offs() -> bool {
     confirm(
-        "Turn on Elevate Hand-Offs?\n\n\
-         While this app is running as an administrator, every program it opens for you will be \
-         started with this app's administrator token instead of your own: Open in Default App, \
-         Open With..., Open Path, Edit Config.ini, the release and engine pages, winget, and an \
-         update's installer.\n\n\
-         So a browser, an editor or a player opened from here runs as administrator, and winget \
-         installs for the administrator's account rather than yours. Turn this on only for a \
-         program of your own that will not work otherwise.\n\n\
-         Preview engines are not affected: mpv, FFplay, LibreOffice, ONLYOFFICE, WordCraft, \
-         ImageMagick, calibre, PeaZip and f3d run with the app at either setting.\n\n\
-         Nothing is restarted: the next program you open takes the new setting.",
-        "Turn On",
+        &crate::lang::tr!("dialog.elevate_hand_offs"),
+        &crate::lang::tr!("dialog.turn_on"),
         MB_ICONWARNING,
     )
 }
@@ -250,24 +242,17 @@ pub(crate) fn confirm_elevate_hand_offs() -> bool {
 /// What an install that failed says: the code `winget` left, what was left alone, and where the
 /// reason is — the console window that is still up, showing what winget printed.
 pub(crate) fn report_install_failure(name: &str, code: i32) {
-    let text = format!(
-        "{name} could not be installed.\n\nwinget exited with code {code}.\n\n\
-         The winget window that was open shows why. Its page is still on the row above, and \
-         nothing else was changed."
-    );
-
-    report(&text);
+    report(&crate::lang::trf!(
+        "dialog.install_failure",
+        name => name, code => code.to_string()
+    ));
 }
 
 /// What picking an incomplete FFmpeg folder says: the three programs are taken from one
 /// folder, so a folder holding fewer than the three is not an installation to point at —
 /// and any one of the three is the pointer that finds it.
 pub(crate) fn report_ffmpeg_folder_incomplete() {
-    report(
-        "That is not a whole FFmpeg installation.\n\n\
-         ffmpeg.exe, ffplay.exe and ffprobe.exe are taken from one folder, so all three have to be in the folder that was picked — any one of the three may be the pick.\n\n\
-         Nothing was changed.",
-    );
+    report(&crate::lang::tr!("dialog.ffmpeg_folder_incomplete"));
 }
 
 /// What the `Run at Startup` row says when the machine would not take the entry.
@@ -296,27 +281,21 @@ pub(crate) fn report_startup_failure(outcome: crate::app::startup::Outcome) {
     let state = match outcome {
         // The machine refused the write and still holds the opposite of what was asked for.
         crate::app::startup::Outcome::NotWritten { held: false } => {
-            "The app will not start when you sign in until this is fixed."
+            crate::lang::tr!("dialog.startup_failure.not_written_off")
         }
         crate::app::startup::Outcome::NotWritten { held: true } => {
-            "The old setting is still there, so the app still starts when you sign in."
+            crate::lang::tr!("dialog.startup_failure.not_written_on")
         }
         crate::app::startup::Outcome::NeedsElevation => {
-            "Changing the administrator startup needs administrator permission, and this app does \
-             not have it right now, so nothing was changed."
+            crate::lang::tr!("dialog.startup_failure.needs_elevation")
         }
         crate::app::startup::Outcome::TaskRefused => {
-            "Windows would not accept the administrator startup, so nothing was changed."
+            crate::lang::tr!("dialog.startup_failure.task_refused")
         }
-        _ => "Another startup setting is still in place, so the app still starts when you sign in.",
+        _ => crate::lang::tr!("dialog.startup_failure.other"),
     };
 
-    let text = format!(
-        "Windows did not accept the startup setting.\n\n\
-         The app could not be added to the list of programs that start when you sign in. {state}\n\n\
-         This usually happens because of a security policy or antivirus software, or because the \
-         administrator prompt was answered with No. The rest of the app still works."
-    );
+    let text = crate::lang::trf!("dialog.startup_failure.text", state => state);
 
     report(&text);
 }
@@ -331,23 +310,11 @@ pub(crate) fn report_startup_failure(outcome: crate::app::startup::Outcome) {
 /// which is the one state a user has to be told about rather than left to find at the next start.
 fn report_mark_failure(on: bool) {
     let text = match on {
-        true => "The app will start as an administrator when you sign in, but starting it by hand \
-                 will not ask for administrator rights.\n\n\
-                 Windows would not accept the 'Run this program as an administrator' setting on the \
-                 app file. You can set it yourself in the file's Properties, on the Compatibility \
-                 tab.\n\n\
-                 This usually happens because of a security policy or antivirus software. The rest \
-                 of the app still works.",
-        false => "The app still asks for administrator rights when you start it by hand.\n\n\
-                  Windows would not remove the 'Run this program as an administrator' setting from \
-                  the app file, and while that setting is there the app will not start when you \
-                  sign in. You can remove it in the file's Properties, on the Compatibility tab, or \
-                  by turning this setting on and off again.\n\n\
-                  This usually happens because of a security policy or antivirus software. The rest \
-                  of the app still works.",
+        true => crate::lang::tr!("dialog.mark_failure.on"),
+        false => crate::lang::tr!("dialog.mark_failure.off"),
     };
 
-    report(text);
+    report(&text);
 }
 
 /// What the `Run as Administrator` row says when the ordinary entry was written and the task that
@@ -358,14 +325,7 @@ fn report_mark_failure(on: bool) {
 /// reads as off while a logon still starts an administrator's copy. Nothing else is written over:
 /// a task this token may not delete is one the same row, run from an elevated copy of this app, can.
 fn report_task_stayed() {
-    report(
-        "The app is set to start when you sign in, but the administrator startup could not be \
-         removed.\n\n\
-         Windows would now start the app twice when you sign in. To fix it, turn this setting on and \
-         off again, or delete the 'RustHoverPreview' task in the Windows Task Scheduler.\n\n\
-         This usually happens because of a security policy or antivirus software. The rest of the \
-         app still works.",
-    );
+    report(&crate::lang::tr!("dialog.task_stayed"));
 }
 
 /// What the tray says when the copy it started to replace it never stood up.
@@ -376,12 +336,7 @@ fn report_task_stayed() {
 /// under it. Leaving anyway would be the app gone with nothing to come back to, so this one stays
 /// and says so: the same change is had by exiting and starting the app again.
 pub(crate) fn report_restart_failure() {
-    report(
-        "The setting is saved, but the app could not restart itself.\n\n\
-         Close the app from the tray menu and open it again to use the new setting.\n\n\
-         This usually happens when Windows will not start a new copy of the app, for example because \
-         of a security policy or antivirus software. Nothing else was changed.",
-    );
+    report(&crate::lang::tr!("dialog.restart_failure"));
 }
 
 /// What the `Open Language Folder` row says when the folder could not be made, written or opened.

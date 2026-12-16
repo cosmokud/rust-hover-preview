@@ -435,13 +435,12 @@ pub(crate) fn ask() -> Answer {
     };
 
     let caption = wide("Rust Hover Preview");
-    let text = wide(&format!(
-        "Version {version} is available.\n\n\
-         Auto: Download and install now, then restart the app on the new version.\n\
-         Manual: Open the release page in your browser."
-    ));
+    let text = wide(&crate::lang::trf!("dialog.update.ask", version => version));
 
-    dialogs::set_button_names("Auto", "Manual");
+    dialogs::set_button_names(
+        &crate::lang::tr!("dialog.update.auto"),
+        &crate::lang::tr!("dialog.update.manual"),
+    );
     dialogs::begin();
 
     let hook =
@@ -479,9 +478,9 @@ pub(crate) fn ask() -> Answer {
 /// still there to be clicked again.
 fn download_failed(version: &str) {
     let caption = wide("Rust Hover Preview");
-    let text = wide(&format!(
-        "Version {version} could not be downloaded.\n\nNothing has changed. Check your \
-         connection and try again."
+    let text = wide(&crate::lang::trf!(
+        "dialog.update.download_failed",
+        version => version
     ));
 
     unsafe {
