@@ -13,25 +13,29 @@ beside `config.ini` (read at start, no rebuild).
 
 The folder is created empty on first start.
 
-**The template for a language is written the first time you switch to it** — from the tray under
+**The file for a language is written the first time you switch to it** — from the tray under
 **System → Language**, from a `language = <locale>` line in `config.ini` read at start, or by pressing
 **Open Language Folder**. The app leaves `<locale>.json` in the folder for that language and for no
-other: `ja-JP.json` when you go to Japanese, then `id-ID.json` when you go to Indonesian — the file
-seeded earlier stays where it is, and nothing is created for languages you have not used. A language
-this build carries is seeded with the words the UI already shows for it (its built-in translation,
-English where that stops) and its own `_name`, so switching shows nothing different the moment the
-file appears; a language no build carries is seeded with the English text and its code as `_name` —
-replace it with the language's own name, then translate the values and leave the keys alone. **A
-file already in the folder is never written over** — not by a switch back to that language, and not
-when it is one the app cannot read — so whatever you wrote is yours; **Use Built-in Translation**
-sets the app's copy aside (`<locale>.json.bak`) when you want the installed translation again, and
-the next switch to that language seeds a fresh file.
+other: `ja-JP.json` when you go to Japanese, then `zh-CN.json` when you go to Chinese — the file
+seeded earlier stays where it is, and nothing is created for languages you have not used. The
+seeded file holds **only this build's own translation for that language** — the keys its built-in
+file carries, those words, and its `_name` — and never English lines: a key the file leaves out is
+answered by the built-in translation of that language, then by the built-in English file, so
+switching shows nothing different the moment the file appears. A language this build carries no
+translation for is seeded with `_name` alone (its code, to replace with the language's own name).
+To have the keys the file lacks spelled out in it, press **Add Missing Keys to File (N)** in the
+tray; it appends them (the built-in translation where this build has one, English otherwise)
+without replacing what you wrote. **A file already in the folder is never written over** — not by a
+switch back to that language, and not when it is one the app cannot read — so whatever you wrote is
+yours; **Use Built-in Translation** sets the app's copy aside (`<locale>.json.bak`) when you want
+the installed translation again, and the next switch to that language seeds a fresh file.
 
 Files beginning with `_` are the app's own and are never listed as languages (an earlier build left
 a `_template.json` behind; it is ignored). A language file's name is its locale code in BCP 47's
 shape: two or three letters, then alphanumeric subtags of two to eight characters joined by hyphens
-(`ja-JP`, `en-US`, `zh-Hans-CN`). A `language` code with no file yet, such as `id-ID`, seeds that
-file as a new language of the folder; it is listed and answers in English until translated.
+(`ja-JP`, `en-US`, `zh-Hans-CN`). A `language` code with no file yet — one no release carries, such
+as `eo-EO` — seeds `<code>.json` with `_name` alone as a new language of the folder; it is listed
+and answers in English until translated.
 
 ## Choosing a language
 

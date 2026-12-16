@@ -104,9 +104,8 @@ fn main() {
 /// Every `lang/<locale>.json` beside this script is baked into the binary: the folder's contents
 /// are the whole of the list, the way a row of `SETTING_GROUPS` is the whole of where a setting
 /// appears, so adding a language is dropping a file in rather than remembering a second place that
-/// names it. A name beginning with `_` is not a language — `_template.json` is the copy the app
-/// writes into the user's folder for a translator to start from, and the app's own files are
-/// never translations of anything.
+/// names it. A name beginning with `_` is not a language: the app's own files are never
+/// translations of anything.
 ///
 /// The English file is the template every other one is written against: its keys are the list
 /// `KEYS` hands the compiler, which is what makes `tr!("…")` a compile error for a key no file
