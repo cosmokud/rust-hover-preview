@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "rust-hover-preview"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "brotli",
  "brotli-decompressor",

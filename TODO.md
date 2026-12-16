@@ -2,11 +2,10 @@
 
 ## Features
 
-- **Detach mode:** the pin mode window handed to a process of its own is done (**Detach Window**, and a run's previews drawn in a viewer process); what is left is the `--detach` road nothing calls any more, and the pin's own menu inside a window of its own.
 - **File Format Support:**
   - More design & project files (`.xcf`, ...)
   - AutoCAD's `.dwg`, which f3d does not read (every other CAD and 3D name is the `[f3d]` list's)
-- **True portable mode:** a marker file beside the exe keeps the settings, the themes and the engine state in a folder there rather than in `%APPDATA%`, and the run then leaves the startup entry and the installer-based update alone; with no marker beside it the app keeps behaving exactly as it does now. Not a path change alone: the path plumbing is five root functions, while the work is the autostart repair and the update, which are what leave a mark on the host.
+- Add setting window
 
 ## Multi-Frame Formats The Front Does Not Count
 
