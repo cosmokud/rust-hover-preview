@@ -59,8 +59,6 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ## Supported Formats
 
-Rust Hover Preview covers everyday and specialized formats across 11 categories — including PNG, JPG, WebP, GIF, HEIC, AVIF, JXL, Camera RAW, MP4, MKV, WebM, MP3, FLAC, OGG, Opus, PDF, CBZ/CBR, EPUB, MOBI, DOCX, XLSX, PPTX, Markdown, source code, ZIP, 7z, RAR, TAR, SVG, TTF/OTF/WOFF2, PSD, AI, Figma, and 3D CAD/mesh files (STL, GLB, OBJ, FBX, STEP).
-
 ### Images
 
 | Engine                                                                                                                                          | `config.ini` | Default extensions                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |

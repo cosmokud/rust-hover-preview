@@ -8,4 +8,4 @@ Windows 11 tray app in Rust: hovering a file in Explorer previews it in-process 
 
 ## Ground truth
 
-[ARCHITECTURE.md](ARCHITECTURE.md) says why, and in what order, one section per subsystem; read only the section your change touches. `codegraph` says where a symbol is and who calls it. Neither substitutes for reading the code before changing behaviour.
+[ARCHITECTURE.md](ARCHITECTURE.md) says why, and in what order, one section per subsystem; read only the section your change touches. It does not substitute for reading the code before changing behaviour.
