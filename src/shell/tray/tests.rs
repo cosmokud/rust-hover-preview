@@ -2268,6 +2268,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
             }
+            "MAX_TRAY_LANGUAGES as u16" | "MAX_TRAY_LANGUAGES" => {
+                Some(ids::MAX_TRAY_LANGUAGES as u16)
+            }
             _ => None,
         }
     }
@@ -2448,22 +2451,27 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     assert_eq!(label(4).as_deref(), Some("Run as Administrator"));
     assert_eq!(label(5).as_deref(), Some("Elevate Hand-Offs (Warning)"));
     assert_eq!(label(6), None, "a rule parts the machine from the look");
-    assert_eq!(label(7).as_deref(), Some("Theme"));
     assert_eq!(
-        label(8),
+        label(7).as_deref(),
+        Some("Language"),
+        "the words come first: the row a user who cannot read this text is looking for"
+    );
+    assert_eq!(label(8).as_deref(), Some("Theme"));
+    assert_eq!(
+        label(9),
         None,
         "a rule parts the look from the configuration"
     );
-    assert_eq!(label(9).as_deref(), Some("Edit Config.ini"));
+    assert_eq!(label(10).as_deref(), Some("Edit Config.ini"));
     assert_eq!(
-        label(10).as_deref(),
+        label(11).as_deref(),
         Some("Reset to Recommended Settings\u{2026}")
     );
-    assert_eq!(label(11).as_deref(), Some("Reset Extension Lists\u{2026}"));
+    assert_eq!(label(12).as_deref(), Some("Reset Extension Lists\u{2026}"));
     assert_eq!(
         rows.len(),
-        12,
-        "the submenu is these twelve rows and nothing else"
+        13,
+        "the submenu is these thirteen rows and nothing else"
     );
 
     let _ = unsafe { DestroyMenu(menu) };

@@ -24,9 +24,11 @@ use super::ids::{
     ID_TRAY_F3D_IDLE_BASE, ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE,
     ID_TRAY_GENERAL_DISK_CACHE_BASE, ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE,
     ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE,
-    ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE,
-    ID_TRAY_MPV_IDLE_BASE, ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME,
-    ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
+    ID_TRAY_LANGUAGE_BASE, ID_TRAY_LANGUAGE_MERGE, ID_TRAY_LANGUAGE_OPEN_FOLDER,
+    ID_TRAY_LANGUAGE_SYSTEM, ID_TRAY_LANGUAGE_USE_BUILTIN, ID_TRAY_MARKDOWN_RENDERED,
+    ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_IDLE_BASE,
+    ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME, ID_TRAY_OPEN_CONFIG,
+    ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
     ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE,
@@ -50,7 +52,7 @@ use super::ids::{
     ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
     ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
     ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES,
-    OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, ZOOM_BACKGROUND_CHOICES,
+    OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, TRAY_LANGUAGES, ZOOM_BACKGROUND_CHOICES,
 };
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
@@ -178,6 +180,12 @@ pub(super) unsafe fn populate_context_menu(
     menu: HMENU,
     snap: &crate::config::config::AppConfig,
 ) -> Option<()> {
+    // The `language` setting is read afresh with the rest of the file on every opening of this
+    // menu, so a line hand-edited into `config.ini` reaches the words here — and a setting the
+    // tray wrote already resolved at the click, which this answers at once for nothing having
+    // moved.
+    crate::lang::sync_to(&snap.language);
+
     // Add "Enable Preview" with checkmark, naming the key that throws the same switch from
     // Explorer so the shortcut is visible where the setting is.
     let enable_preview_checked = snap.toggle_key_switch_is_on();
@@ -2072,11 +2080,22 @@ pub(super) unsafe fn populate_context_menu(
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // And the theme, between two separators of its own: the chrome's own look rather than a
-    // text setting, which is what it was a row of the top menu beside the text preview for.
-    // It sits here because the two rows above are the app's own place in the machine and the
-    // two below are its own file, and neither is about how anything is drawn — the look is
-    // the app's own rather than a preview's, so it belongs with the rows about the app.
+    // The language, and the theme, between two separators of their own: the app's own words and
+    // the chrome's own look rather than a text setting, which is what the theme was a row of the
+    // top menu beside the text preview for. They sit here because the two rows above are the app's
+    // own place in the machine and the two below are its own file, and neither the look nor the
+    // words are about how anything is drawn — they are the app's own, so they belong with the
+    // rows about the app. Language first: it is the row a user who cannot read this text is
+    // looking for.
+    let language_menu_guard = MenuGuard::new()?;
+    let language_menu = language_menu_guard.handle();
+    populate_language_menu(language_menu);
+    let language_label: Vec<u16> = crate::lang::tr!("tray.language")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let _ = language_menu_guard.append_to(system_menu, MF_STRING, PCWSTR(language_label.as_ptr()));
+
     let _ = theme_menu_guard.append_to(system_menu, MF_STRING, w!("Theme"));
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -2147,6 +2166,108 @@ pub(super) unsafe fn populate_context_menu(
     let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT as usize, w!("Exit"));
 
     Some(())
+}
+
+/// The `Language` submenu under `System`: the languages this run read at its start — the baked
+/// ones and the files the folder holds — as one radio group with Windows' own language first,
+/// then the rows that act on the folder rather than pick from it.
+///
+/// **A row is labelled the language's own way.** Each file carries a `_name` in its own script
+/// (`日本語`) beside the code the setting is written as (`ja-JP`), so a language is found without
+/// first reading the language the menu is being shown in. A file that could not be read says so
+/// on its own row — the language is still listed, and the baked file of it answers while the
+/// mistake is looked at.
+///
+/// The mark is drawn from the locale really in force: a setting that names no file marks English,
+/// the way an unreadable theme's name marks the default theme, while the `System Default` row names
+/// what Windows' own language resolved to.
+unsafe fn populate_language_menu(menu: HMENU) {
+    let setting = crate::lang::setting();
+    let resolved = crate::lang::resolved();
+    let locales = crate::lang::locales();
+
+    let system_chosen =
+        setting.trim().is_empty() || setting.eq_ignore_ascii_case(crate::lang::SYSTEM);
+    let checked_id = if system_chosen {
+        ID_TRAY_LANGUAGE_SYSTEM
+    } else {
+        let index = locales
+            .iter()
+            .position(|locale| locale.code.eq_ignore_ascii_case(&resolved))
+            .unwrap_or(0);
+        ID_TRAY_LANGUAGE_BASE + index as u16
+    };
+
+    let system_label = crate::lang::trf!(
+        "tray.language.system",
+        language => crate::lang::system_default_name()
+    );
+    append_labeled_item(menu, MF_STRING, ID_TRAY_LANGUAGE_SYSTEM, &system_label);
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    let mut listed = Vec::with_capacity(locales.len());
+    for (index, locale) in locales.iter().enumerate() {
+        let label = if locale.file_error {
+            crate::lang::trf!(
+                "tray.language.row_file_error",
+                name => locale.name, code => locale.code
+            )
+        } else {
+            crate::lang::trf!("tray.language.row", name => locale.name, code => locale.code)
+        };
+        append_labeled_item(
+            menu,
+            MF_STRING,
+            ID_TRAY_LANGUAGE_BASE + index as u16,
+            &label,
+        );
+        listed.push(locale.code.clone());
+    }
+    if let Ok(mut items) = TRAY_LANGUAGES.lock() {
+        *items = listed;
+    }
+
+    let _ = CheckMenuRadioItem(
+        menu,
+        ID_TRAY_LANGUAGE_SYSTEM as u32,
+        (ID_TRAY_LANGUAGE_BASE + locales.len().saturating_sub(1) as u16) as u32,
+        checked_id as u32,
+        MF_BYCOMMAND.0,
+    );
+
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+    append_labeled_item(
+        menu,
+        MF_STRING,
+        ID_TRAY_LANGUAGE_OPEN_FOLDER,
+        &crate::lang::tr!("tray.language.open_folder"),
+    );
+
+    // The two rows about the folder's own file for the language in force: offered only where
+    // there is such a file to act on, and the merge's label carries how many keys it would add so
+    // that the row says what pressing it does before it is pressed.
+    if let Some(current) = locales
+        .iter()
+        .find(|locale| locale.code.eq_ignore_ascii_case(&resolved))
+    {
+        if current.has_user_file && !current.file_error && current.missing > 0 {
+            let label = crate::lang::trf!(
+                "tray.language.merge",
+                count => current.missing.to_string()
+            );
+            append_labeled_item(menu, MF_STRING, ID_TRAY_LANGUAGE_MERGE, &label);
+        }
+        if current.has_user_file {
+            append_labeled_item(
+                menu,
+                MF_STRING,
+                ID_TRAY_LANGUAGE_USE_BUILTIN,
+                &crate::lang::tr!("tray.language.use_builtin"),
+            );
+        }
+    }
 }
 
 /// What the `Subtitles` row is called: `Subtitles (MPV)` where mpv is the engine that will play —

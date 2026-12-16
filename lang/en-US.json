@@ -1,0 +1,13 @@
+{
+  "_name": "English",
+  "tray.language": "Language",
+  "tray.language.system": "System Default ({language})",
+  "tray.language.row": "{name} ({code})",
+  "tray.language.row_file_error": "{name} ({code}) — file could not be read",
+  "tray.language.open_folder": "Open Language Folder",
+  "tray.language.merge": "Add Missing Keys to File ({count})",
+  "tray.language.use_builtin": "Use Built-in Translation",
+  "dialog.language.merge_failed": "The language file could not be updated.\n\n{reason}\n\nNothing was changed.",
+  "dialog.language.use_builtin_failed": "The language file could not be set aside.\n\n{reason}\n\nNothing was changed.",
+  "dialog.language.open_folder_failed": "The language folder could not be opened.\n\n{reason}\n\nNothing was changed."
+}

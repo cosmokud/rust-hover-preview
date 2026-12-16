@@ -23,7 +23,7 @@ use super::super::ids::{
     ANIMATED_WEBP_BUDGET_CHOICES_MB, AUDIO_SEEK_CHOICES, AVOID_CHOICES, BITMAP_SCALE_CHOICES,
     DECODE_BUDGET_CHOICES_GB, DISK_CACHE_SIZE_CHOICES_MB, IMAGE_CACHE_SIZE_CHOICES_MB,
     OTHERS_CACHE_SIZE_CHOICES_MB, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, TRAY_CUSTOM_THEMES,
-    TRAY_HWND,
+    TRAY_HWND, TRAY_LANGUAGES,
 };
 use super::super::submenus::{
     afk_timer_secs_at, audio_scale_at, background_at, dds_background_at, document_scale_at,
@@ -210,6 +210,70 @@ pub(in super::super) fn set_theme_from_menu(index: usize) {
     }
 }
 
+/// The `language` a row of the tray's `System → Language` submenu writes: the setting goes into
+/// `config.ini` as the code the row stood for (`ja-JP`) or as `system` for Windows' own language,
+/// and the locale in force changes at once — out of the languages this run read at its start, no
+/// file being read again — so everything drawn from here on answers in the new text.
+///
+/// The preview is told to refresh: a pinned window draws its own caption, its menus and its cards
+/// when it is painted, so the word on the screen in front of the user turns with the rest.
+pub(in super::super) fn set_language(setting: String) {
+    publish_config_change(
+        |config| {
+            config.language = setting.clone();
+        },
+        &[PreviewMessage::Refresh],
+    );
+    crate::lang::set_language(&setting);
+    crate::ui::custom_preview_settings::notify_language_changed();
+}
+
+/// A language row by the position the submenu listed it at: a position there is no item for — a
+/// click that outlived its menu — selects nothing rather than the wrong language.
+pub(in super::super) fn set_language_from_menu(index: usize) {
+    let code = TRAY_LANGUAGES
+        .lock()
+        .ok()
+        .and_then(|languages| languages.get(index).cloned());
+
+    if let Some(code) = code {
+        set_language(code);
+    }
+}
+
+/// The first row of the `Language` submenu: follow Windows' own UI language again.
+pub(in super::super) fn set_language_system() {
+    set_language(crate::lang::SYSTEM.to_string());
+}
+
+/// `Open Language Folder`: make sure the folder exists, write the fresh English template into it
+/// and open it in Explorer — the one row that leaves a translator something to start from.
+pub(in super::super) fn open_language_folder() {
+    if let Err(reason) = crate::lang::open_folder() {
+        dialogs::report_language_folder_failure(&reason);
+    }
+}
+
+/// `Add Missing Keys to File`: append the keys the language in force lacks from the folder's file
+/// to it — never replacing a word the file holds — and say why where the file could not be read.
+pub(in super::super) fn merge_language_file() {
+    let locale = crate::lang::resolved();
+
+    if let Err(reason) = crate::lang::merge_missing(&locale) {
+        dialogs::report_language_merge_failed(&reason);
+    }
+}
+
+/// `Use Built-in Translation`: set the folder's file for the language in force aside beside itself
+/// (`<locale>.json.bak`) so the baked translation answers again for every key.
+pub(in super::super) fn use_builtin_language() {
+    let locale = crate::lang::resolved();
+
+    if let Err(reason) = crate::lang::use_built_in(&locale) {
+        dialogs::report_language_use_builtin_failed(&reason);
+    }
+}
+
 /// Put every setting back at what this build recommends, with the extension lists left
 /// exactly as they are.
 ///
@@ -267,6 +331,11 @@ pub(in super::super) fn reset_settings_from_tray() {
 
     refresh_preview_types();
     refresh_preview();
+    // The reset put `language` back at the machine's own along with every other setting the file
+    // holds, so the words are resolved again from what the file now says.
+    let language = snapshot().language;
+    crate::lang::set_language(&language);
+    crate::ui::custom_preview_settings::notify_language_changed();
     crate::ui::custom_preview_settings::notify_theme_changed();
 }
 

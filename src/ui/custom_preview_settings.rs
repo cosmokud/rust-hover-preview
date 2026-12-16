@@ -107,6 +107,10 @@ const PRF_CLIENT: isize = 0x0004;
 
 const WM_BRING_FORWARD: u32 = WM_APP + 17;
 const WM_THEME_CHANGED: u32 = WM_APP + 18;
+/// The language changed under the window: every label it sets on a control and every word it
+/// draws are read from `lang` again, and the layout is measured again for them — a longer word is
+/// a wider control, which is what a repaint alone would not fix.
+const WM_LANGUAGE_CHANGED: u32 = WM_APP + 29;
 const WM_STEP_NUMERIC: u32 = WM_APP + 19;
 const WM_SLIDER_SET_VALUE: u32 = WM_APP + 20;
 const WM_SLIDER_GET_VALUE: u32 = WM_APP + 21;
@@ -948,6 +952,19 @@ pub(crate) fn notify_theme_changed() {
     }
 }
 
+/// Notify the open settings window (if any) that the language changed: its controls are given
+/// their words again and the window is laid out and drawn again for them, the way a theme change
+/// draws it again for its palette.
+pub(crate) fn notify_language_changed() {
+    let existing = WINDOW.load(Ordering::SeqCst);
+    if existing != 0 {
+        let hwnd = HWND(existing as *mut _);
+        if unsafe { IsWindow(hwnd) }.as_bool() {
+            let _ = unsafe { PostMessageW(hwnd, WM_LANGUAGE_CHANGED, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
 fn presets_now() -> Vec<CustomPreset> {
     CONFIG
         .lock()
@@ -1103,6 +1120,24 @@ unsafe fn apply_combo_list_theme(combo: HWND, dark: bool) {
         };
         let _ = unsafe { SetWindowTheme(info.hwndList, theme, None) };
     }
+}
+
+/// Set the window's own words again: every control's caption, the combo box items and the corners
+/// of the list this window was built with, read from `lang` a second time — what a language change
+/// under an open window asks for, and what the window's own creation path leaves to this as well.
+///
+/// PENDING (multilanguage-support): this is where the controls' captions are re-applied once the
+/// window's labels are translated; today it does nothing and `apply_language` repaints.
+unsafe fn apply_text(_state: &mut State) {}
+
+/// The window's words, read again after the language under it changed. The palette is the
+/// theme's own and is not touched; a language change asks for the controls' captions to be set
+/// again, a tip still standing in the old words to be taken down, and the window to be laid out and
+/// painted again — a longer word is a wider control, which a repaint alone would not measure.
+unsafe fn apply_language(state: &mut State) {
+    unsafe { tip_left(state) };
+    unsafe { apply_text(state) };
+    let _ = unsafe { InvalidateRect(state.hwnd, None, false) };
 }
 
 unsafe fn apply_theme(state: &mut State) {
@@ -1553,6 +1588,12 @@ unsafe fn editor_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             }
             if let Some(state) = unsafe { state_of(hwnd) } {
                 unsafe { apply_theme(state) };
+            }
+            LRESULT(0)
+        }
+        WM_LANGUAGE_CHANGED => {
+            if let Some(state) = unsafe { state_of(hwnd) } {
+                unsafe { apply_language(state) };
             }
             LRESULT(0)
         }

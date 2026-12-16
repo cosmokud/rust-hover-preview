@@ -67,6 +67,10 @@ windows = { version = "0.58", features = [
     # `shell::explorer_hook::everything`). Both live in this module of the bindings, not in the memory
     # one, which is why it is named here beside it.
     "Win32_System_Diagnostics_Debug",
+    # `GetUserDefaultUILanguage` and `LCIDToLocaleName`, which are how a fresh installation
+    # finds the language the user's Windows itself speaks so that `language = system` can
+    # pick the same one where a translation of it ships (see `lang::os_ui_locale`).
+    "Win32_Globalization",
     "Win32_UI_Accessibility",
     "Win32_System_Ole",
     "Win32_System_Variant",
@@ -193,6 +197,15 @@ jxl-oxide = { version = "0.12.6", default-features = false }
 # For async operations
 once_cell = "1.19"
 
+# Reading the language files. They are JSON that a user may edit by hand, and a hand-edited
+# file deserves an answer that names the line and column it went wrong on rather than the
+# app's own guess at what the braces meant — `serde_json` is already in the graph through
+# syntect, so naming it here adds nothing to the build that was not compiled already (see
+# `lang`). The build script reads the same crate to list every key `lang/en-US.json`
+# carries, which is what makes `tr!("…")` answer for a key that is not there at compile
+# time rather than at the first hover that reads it.
+serde_json = "1"
+
 # For configuration storage
 configparser = "1.0"
 directories = "6.0"
@@ -249,6 +262,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 
 [build-dependencies]
 winres = "0.1"
+serde_json = "1"
 
 [dev-dependencies]
 # The app only ever reads a 7z, so the encoder is a test-only feature of a crate

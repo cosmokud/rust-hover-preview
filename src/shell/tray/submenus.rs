@@ -157,7 +157,12 @@ pub(super) fn default_label(label: &str, is_default: bool) -> String {
 /// label carrying a default mark is: the text is encoded here and handed over, and the
 /// buffer outlives the call it is handed to.
 pub(super) fn append_labeled_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u16, label: &str) {
-    let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    // `&&` is how an item asks for a literal ampersand; one on its own underlines the character
+    // after it instead of standing for itself. Every label handed in here is escaped the same way
+    // — the one place the text is encoded — since a translated word or a language's own name may
+    // hold an `&` the user never meant as a shortcut.
+    let escaped = label.replace('&', "&&");
+    let label: Vec<u16> = escaped.encode_utf16().chain(std::iter::once(0)).collect();
 
     let _ = unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(label.as_ptr())) };
 }

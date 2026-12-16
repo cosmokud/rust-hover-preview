@@ -115,6 +115,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "run_as_administrator",
             "run_at_startup",
             "theme",
+            "language",
             "toggle_key",
             "toggle_key_target",
         ],
@@ -632,6 +633,13 @@ impl AppConfig {
         Self::folder().map(|folder| folder.join("theme"))
     }
 
+    /// The folder the user's language files live in, beside `config.ini` — the folder layer of
+    /// `lang`, where a file of a baked locale overrides it key by key and a file of a locale no
+    /// build carries is a language of its own.
+    pub fn lang_dir() -> Option<PathBuf> {
+        Self::folder().map(|folder| folder.join("lang"))
+    }
+
     /// The configuration as the file has it, with whatever the file had wrong or missing put
     /// right.
     ///
@@ -651,6 +659,9 @@ impl AppConfig {
         // The folder exists before anything can list it, so that adding a theme is
         // dropping a file into a path the app can name rather than creating one.
         theme_files::ensure();
+        // And the language folder beside it, for the same reason: a translation is a file
+        // dropped into a folder the app can name rather than a folder made by hand first.
+        crate::lang::ensure_folder();
 
         let Some(path) = Self::config_path() else {
             return config;

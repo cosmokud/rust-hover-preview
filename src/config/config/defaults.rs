@@ -13,6 +13,12 @@ use crate::readers::tone_map::Curve;
 use super::setting_types::{OfficeEngine, OfficeFallback, VideoEngine};
 
 pub(super) const CONFIG_SECTION: &str = "settings";
+/// The language the UI is written in unless `config.ini` says otherwise: Windows' own UI language
+/// where this build carries a translation of it, and English where it does not (see `lang`). A
+/// fresh installation speaks the machine the user is already reading rather than an English menu
+/// that has to be found before it can be changed, and the tray's `System → Language` row is where
+/// one that is not wanted is changed.
+pub const DEFAULT_LANGUAGE: &str = "system";
 pub const DEFAULT_WEBP_PLAYBACK_FPS: u32 = 90;
 pub const MAX_WEBP_PLAYBACK_FPS: u32 = 90;
 /// The top a pinned animation's FPS slider opens at unless the file says otherwise:
@@ -100,6 +106,20 @@ pub const VOLUME_CHOICES: [u32; 10] = [0, 1, 5, 10, 20, 35, 50, 65, 80, 100];
 /// players read differently from a percentage. What is kept is anything from silence to the
 /// whole of it, so a level the menu does not offer — `37` — is honoured as written rather than
 /// rounded to the nearest, the same way a delay the menu does not offer is.
+/// The `language` setting's own value: trimmed, with nothing read as the machine's own — and
+/// anything else left as written, a code no loaded file answers to included. A code that answers
+/// nothing reads as English while the file keeps the choice that was made, which is how an
+/// unreadable theme's name is kept too: the tray marks what is really in force, and the value a
+/// hand wrote is not quietly rewritten under it (see `lang`).
+pub fn sanitize_language(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        DEFAULT_LANGUAGE.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 pub fn sanitize_volume(volume: u32) -> u32 {
     volume.min(MAX_VOLUME)
 }

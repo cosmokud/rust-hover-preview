@@ -5,6 +5,7 @@ mod cache;
 mod config;
 mod engines;
 mod formats;
+mod lang;
 mod others_cache;
 mod paths;
 mod readers;
@@ -152,6 +153,13 @@ fn main() {
 
     configure_dpi_awareness();
     trace.step("dpi awareness");
+
+    // The app's words: the languages this build carries and the ones the `lang` folder holds,
+    // read once here — an edit to a file in the folder is answered at the next start — with the
+    // `language` setting resolved against what Windows itself speaks. Before the tray exists,
+    // since the tray's first menu is already words.
+    lang::boot();
+    trace.step("language");
 
     sync_startup_setting(&mut trace);
     trace.step("startup setting");
@@ -382,6 +390,12 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
 
     configure_dpi_awareness();
     trace.step("dpi awareness");
+
+    // A detached window draws its own words — the pin's menus, its caption and its cards — so
+    // this process reads the languages of its own, the same read the tray made: the baked files
+    // and the folder as they stand, resolved against the same setting.
+    lang::boot();
+    trace.step("language");
 
     // The apartment a page's own measurements are taken in before any file is read: a page is laid out by
     // this thread, and a PDF page is rendered through Windows.Data.Pdf and a picture of a format this app

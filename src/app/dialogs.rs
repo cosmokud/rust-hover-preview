@@ -384,6 +384,32 @@ pub(crate) fn report_restart_failure() {
     );
 }
 
+/// What the `Open Language Folder` row says when the folder could not be made, written or opened.
+pub(crate) fn report_language_folder_failure(reason: &str) {
+    report(&crate::lang::trf!(
+        "dialog.language.open_folder_failed",
+        reason => reason
+    ));
+}
+
+/// What the `Add Missing Keys to File` row says when the folder's file could not be read or written:
+/// the reason the file gave, and that nothing was changed — a merge that would not read the file is
+/// refused rather than written over (see `lang::merge_missing`).
+pub(crate) fn report_language_merge_failed(reason: &str) {
+    report(&crate::lang::trf!(
+        "dialog.language.merge_failed",
+        reason => reason
+    ));
+}
+
+/// What the `Use Built-in Translation` row says when the folder's file could not be set aside.
+pub(crate) fn report_language_use_builtin_failed(reason: &str) {
+    report(&crate::lang::trf!(
+        "dialog.language.use_builtin_failed",
+        reason => reason
+    ));
+}
+
 /// A box that reports rather than asks, for what has already happened and cannot be refused.
 ///
 /// It is a dialog of this app's like the questions are — the tray answers no menu while one is on

@@ -1,0 +1,10 @@
+{
+  "_name": "日本語",
+  "tray.language": "言語",
+  "tray.language.system": "システム既定 ({language})",
+  "tray.language.row": "{name} ({code})",
+  "tray.language.row_file_error": "{name} ({code}) — ファイルを読み込めません",
+  "tray.language.open_folder": "言語フォルダーを開く",
+  "tray.language.merge": "不足しているキーをファイルに追加 ({count})",
+  "tray.language.use_builtin": "組み込みの翻訳を使用"
+}
