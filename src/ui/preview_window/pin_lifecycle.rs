@@ -1010,10 +1010,11 @@ pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 /// pin is one window per process, so its mode is one process-wide answer, and the setting is
 /// only where the mode starts — a pin turned back to the single page it draws itself keeps
 /// doing so however the setting stands, and one turned whole to the viewer is a reader however
-/// the setting stands, until the setting itself is turned off under it (a `ConfigChanged` that
-/// turned Full Mode off puts every standing pin back to the page, see
-/// `apply_config_reload_diff`). Read through `the_pinned_document_is_full`, which is the one
-/// question every road that would place, paint or load a document for the pin asks.
+/// the setting stands. **Changing the setting moves no pin that is already up**: it is read at
+/// the next take-up and at a pin's end, so every standing pin — a pin of this process or of a
+/// detached window — keeps its mode and its viewer until it ends. Read through
+/// `the_pinned_document_is_full`, which is the one question every road that would place, paint
+/// or load a document for the pin asks.
 ///
 /// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
 /// the mode a repin asked for where one is owed, the standing pin's own where one stands and
@@ -1072,10 +1073,9 @@ pub(super) fn the_next_take_ups_document_mode() -> bool {
 }
 
 /// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
-/// written by a take-up beginning, by the setting being turned off under a pin (the
-/// reload's turn-off road and, in its own process, a detached window's configuration
-/// watch), by a pin ending (`forget_the_pins_document_mode`), and by the tests that
-/// stand a pin in a mode.
+/// written by a take-up beginning, by a pin ending (`forget_the_pins_document_mode`), and by
+/// the tests that stand a pin in a mode. A setting row moved while the pin stands writes
+/// nothing here: it is read at the next take-up and never under a standing pin.
 pub(crate) fn set_the_pins_document_full(full: bool) {
     PIN_DOCUMENT_FULL.store(full, Ordering::Release);
 }
@@ -1123,9 +1123,9 @@ pub(super) fn clear_the_next_pins_document_mode() {
 /// by the take-up that began the swap. Reading the setting there again would turn a pin a
 /// press switched whole (at the setting off) back to the page under the transparent media
 /// its load answered, and a pin switched back to the page (at the setting on) whole under
-/// its raster: the same pin's session continuing, not a new pin starting. The setting being
-/// turned off under a standing pin clears this fact itself (`apply_config_reload_diff`),
-/// so keeping it here keeps the page it put the pin back to and resurrects nothing.
+/// its raster: the same pin's session continuing, not a new pin starting. And a setting row
+/// turned while the pin stands writes nothing here either, so the pin keeps its mode until it
+/// ends and the setting is read only where no pin stands (see `PIN_DOCUMENT_FULL`).
 pub(super) fn begin_a_take_up() {
     let noted = PIN_FULL_MODE_NEXT
         .lock()
@@ -4038,9 +4038,11 @@ pub(super) fn open_the_pins_pdf_viewer(
 /// lost placement leaves is a document standing beside the pin it belongs to, with nothing of the
 /// pin's left to ask again until a box change the hand has to cause.
 ///
-/// **It is also the row, both ways.** With `Document → Pin Mode → Full Mode` turned off under a pin that is
-/// up, the answer is a placement owed — the one that lets go of the viewer — and with it turned back on
-/// it is the placement that asks for one: nothing of the pin's own is re-boxed for either.
+/// **It is also the pin's own mode, both ways.** A pin whose own mode says the page — its own menu
+/// switched it, or its take-up began as the page — is owed the placement that lets go of a viewer,
+/// and one whose own mode says whole is owed the placement that asks for one: nothing of the pin's
+/// own is re-boxed for either. The setting itself is answered at a take-up and never under a pin that
+/// stands.
 ///
 /// Asked of the band the pin has now, the box the document was last put at and the row, and of nothing
 /// else: a tick where they agree pays a handful of reads, and one where they do not is the tick that
@@ -4108,11 +4110,11 @@ pub(super) fn place_pinned_siblings() {
         }
     } else if the_band_is_a_pdfs() || stray_viewer {
         // **A band that has gone back to being a page rather than a document holds no viewer**, which
-        // is `Document → Pin Mode → Full Mode` turned off under a pin that is up: the window, the controller
-        // and the browser behind it are this road's to let go of, and the band is the single page this
-        // app draws from here rather than a document nothing asks about (see
-        // `engines::pdf_viewer::close_the_pin`). The paint that replaces it is owed on the change the
-        // viewer thread publishes as it closes.
+        // is the pin's own mode saying the page — its menu turned it back, or its take-up began as the
+        // page: the window, the controller and the browser behind it are this road's to let go of, and
+        // the band is the single page this app draws from here rather than a document nothing asks about
+        // (see `engines::pdf_viewer::close_the_pin`). The paint that replaces it is owed on the change
+        // the viewer thread publishes as it closes.
         //
         // The stray half is the same close for a band that has moved on to another kind — a film or
         // a picture picked in the listing while a document's viewer stood in the band: the swap's

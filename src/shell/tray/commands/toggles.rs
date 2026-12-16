@@ -21,7 +21,7 @@
 use crate::app::dialogs;
 use crate::app::seam::{
     refresh_pin, refresh_preview, refresh_preview_types, refresh_render_html, send_preview,
-    the_rings_are_the_road, PreviewMessage,
+    PreviewMessage,
 };
 use crate::app::startup;
 use crate::config::config::{PreviewType, ToggleKeyTarget};
@@ -841,29 +841,19 @@ pub(in super::super) fn toggle_metadata(family: MetadataFamily) {
 /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode →
 /// Full Mode`.
 ///
-/// **The row is the whole of what a pin does with a document, so it is answered where the pin is.**
-/// On, the next tick asks for a viewer for the file the pin is standing on; off, the viewer the pin is
-/// holding is let go of at once and what stands in the band is the single page this app draws — no
-/// browser, no second window, and nothing of Chromium in the pin's path (see `pdf_full_mode`,
-/// `close_the_pin` and `the_bands_pdf_viewer_is_owed`).
+/// **The row is where a pin's mode starts and nothing more**: it is read at a take-up of a pin — in
+/// this process and in a detached window's — and no pin already standing is moved by it. Turning it
+/// off or on leaves every standing pin in the mode it was taken up in and its viewer standing; the
+/// pin's own right-click menu is the road that turns one pin over (see `pdf_full_mode`,
+/// `the_pinned_document_is_full`, `begin_a_take_up` and `pin_bubble::switch_document_mode`).
 ///
-/// The pin is not laid out again for it: a box, a size and a file are the same ones either way, and
-/// what changed is which window fills the band.
+/// **Nothing is closed and nothing is rebuilt on screen**: a box, a size and a file are the same ones
+/// either way, and the pin that is up keeps the band it has. The reload the tray's `ConfigChanged`
+/// wakes on each process puts the new value where the next take-up reads it.
 pub(in super::super) fn toggle_pdf_full_mode() {
-    let full = commit_config(|config| {
+    commit_config(|config| {
         config.pdf_full_mode = !config.pdf_full_mode;
-        config.pdf_full_mode
     });
-
-    if !full {
-        // In-process mode closes local PDF pins immediately; two-process mode propagates across
-        // the seam (serving viewer receives ClosePdfPins; detached viewers observe config_generation).
-        if !the_rings_are_the_road() {
-            crate::engines::pdf_viewer::close_the_pins();
-        }
-        send_preview(PreviewMessage::ClosePdfPins);
-    }
-
     refresh_preview();
 }
 

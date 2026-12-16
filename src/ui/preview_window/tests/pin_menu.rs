@@ -1061,14 +1061,13 @@ fn a_swaps_second_take_up_keeps_the_pins_own_mode_however_the_setting_stands() {
          setting stands"
     );
 
-    // The setting turned off under a standing pin clears the pin's fact itself
-    // (`apply_config_reload_diff`), so a take-up after that clearing keeps the page it put
-    // the pin back to rather than resurrecting the whole mode from before it.
+    // A pin whose own mode is the page — its own menu switched it back — keeps that page
+    // across a take-up over the pin still standing with nothing noted.
     set_the_pins_document_full(false);
     begin_a_take_up();
     assert!(
         !the_pinned_document_is_full(),
-        "and after the setting-off clearing, the standing pin's take-up keeps the page"
+        "and a standing pin whose own mode is the page keeps the page on its next take-up"
     );
 
     // Symmetrically at the setting on: a forced-page take-up, then the swap's second

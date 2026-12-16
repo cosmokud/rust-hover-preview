@@ -215,15 +215,6 @@ pub fn run_preview_window() {
         spawn_pin_watchdog();
         let mut current_generation: u64 = 0;
         let mut seen_config_gen: u64 = crate::app::seam::config_generation();
-        // The `pdf_full_mode` this loop last applied, where a reload reads the setting it
-        // now holds against it: the tray's own commit mutates the shared `CONFIG` before
-        // the `ConfigChanged` it publishes is read here, so a reload that asked the
-        // setting before and after itself would see off already standing in both and
-        // never learn that Full Mode was turned off under a standing pin (see
-        // `reload_config_for_event_loop`). Seeded from the setting at the loop's start
-        // and put where the reload finds it on every reload, so the external-edit road
-        // (the watcher reloading `CONFIG` ahead of this loop) reads the same turn.
-        let mut last_applied_pdf_full_mode: bool = crate::config::snapshot().pdf_full_mode;
         let mut pending_load: Option<PendingLoad> = None;
         let mut pending_load_cancel: Option<Arc<AtomicBool>> = None;
         let mut last_stream_overlay_repaint = Instant::now();
@@ -655,7 +646,7 @@ pub fn run_preview_window() {
             let current_config_gen = crate::app::seam::config_generation();
             if current_config_gen != seen_config_gen {
                 seen_config_gen = current_config_gen;
-                let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+                let diff = reload_config_for_event_loop();
                 apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
             }
 
@@ -3272,19 +3263,8 @@ pub fn run_preview_window() {
                     // new one (see `PreviewMessage::ConfigChanged`). Nothing on screen is rebuilt.
                     PreviewMessage::ConfigChanged => {
                         seen_config_gen = crate::app::seam::config_generation();
-                        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+                        let diff = reload_config_for_event_loop();
                         apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
-                    }
-                    PreviewMessage::ClosePdfPins => {
-                        crate::engines::pdf_viewer::close_the_pins();
-                        // Defence beside the reload's own turn-off road
-                        // (`apply_config_reload_diff`): this message is sent only where
-                        // Full Mode was turned off, so the pin's document fact goes back
-                        // to the page here too, and a mode noted for a take-up in flight
-                        // (a repin's) is given back with it — the setting this message
-                        // carries is the newest word on the mode a standing pin holds.
-                        set_the_pins_document_full(false);
-                        clear_the_next_pins_document_mode();
                     }
                     // A budget made smaller is trimmed here for the same reason: what a trim may
                     // not give up is this process's, and none of the tray's (see `trim_caches`).
@@ -5092,7 +5072,6 @@ pub fn run_preview_window() {
                     | PreviewMessage::HideHtmlPage
                     | PreviewMessage::TrimCaches
                     | PreviewMessage::ConfigChanged
-                    | PreviewMessage::ClosePdfPins
                     | PreviewMessage::KillStrayPlayer => {}
                     // A preview that stopped being a hover: the media stays exactly where it
                     // is, and the window grows around it — the caption above it, and the
@@ -6374,7 +6353,6 @@ struct ConfigReloadDiff {
     audio_volume_changed: bool,
     text_font_scale_changed: Option<u32>,
     pin_always_on_top_changed: bool,
-    pdf_full_mode_turned_off: bool,
     scales_changed: bool,
     /// Whether a metadata family that can change a picture was switched. The frame on
     /// screen was made under the old answer and the cache key carries the new one, so the
@@ -6390,18 +6368,10 @@ struct ConfigReloadDiff {
 /// Reload `CONFIG` from disk (recovering from a poisoned lock instead of dropping reload)
 /// and report live-applicable setting diffs.
 ///
-/// Full Mode's turn-off is read against `last_applied_pdf_full_mode` — the setting as this
-/// loop last applied it — and not against the `CONFIG` this reload starts from: the tray's
-/// own commit has already put the new value in the shared `CONFIG` (and on disk) before
-/// the `ConfigChanged` it publishes reaches this loop, so before-and-after here would
-/// both be off and the turn would never be seen, leaving a standing pin's document fact
-/// (`PIN_DOCUMENT_FULL`) whole for the rest of the session. The external-edit road reads
-/// the same way: the watcher there reloads `CONFIG` ahead of this loop, and it is this
-/// loop's last-applied value, not `CONFIG`'s, that still holds on. The applied value is
-/// put where the reload finds the setting on every reload, so a second reload in the
-/// same tick (the generation check above, then the `ConfigChanged` arm) does not report
-/// the same turn twice.
-fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> ConfigReloadDiff {
+/// `pdf_full_mode` is reloaded with the rest but is not a live diff: it is where a pin's mode
+/// starts, read at its take-up and at its end, never a turn thrown under a pin that stands (see
+/// `the_pinned_document_is_full`).
+fn reload_config_for_event_loop() -> ConfigReloadDiff {
     let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     let before_language = config.language.clone();
     let before_text_font = config.text_font_scale_percent;
@@ -6418,9 +6388,6 @@ fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> Config
 
     let after_text_font = config.text_font_scale_percent;
     let after_topmost = config.pin_always_on_top;
-    let after_pdf_full = config.pdf_full_mode;
-    let pdf_full_mode_turned_off = *last_applied_pdf_full_mode && !after_pdf_full;
-    *last_applied_pdf_full_mode = after_pdf_full;
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
@@ -6435,7 +6402,6 @@ fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> Config
         audio_volume_changed,
         text_font_scale_changed: (after_text_font != before_text_font).then_some(after_text_font),
         pin_always_on_top_changed: after_topmost != before_topmost,
-        pdf_full_mode_turned_off,
         scales_changed: after_scales != before_scales,
         metadata_changed: after_metadata != before_metadata,
         language_changed,
@@ -6480,22 +6446,6 @@ unsafe fn apply_config_reload_diff(
             PIN_FRONT_OWED.store(false, Ordering::SeqCst);
         }
         apply_pin_topmost_change(hwnd);
-    }
-    if diff.pdf_full_mode_turned_off {
-        crate::engines::pdf_viewer::close_the_pins();
-        // The setting turned off under a standing pin puts the pin itself back to the page
-        // it draws itself, however its own menu had turned it whole: a pin whose mode is
-        // whole again at the next placement would ask for a viewer the setting just let go
-        // of (see `the_pinned_document_is_full`). The pin's document mode is therefore put
-        // back to the setting's (`forget_the_pins_document_mode`, the reset a pin's end
-        // makes), and a mode noted for a take-up in flight — a repin promoted this tick,
-        // whose take-up has not begun — is given back rather than left to override the
-        // setting off: the turn-off is the newest word on both. Turning the setting back
-        // on makes no such turn here: a pin its own menu switched to the page stays as the
-        // page, and the setting is where a pin's mode starts, not a turn applied to one
-        // already standing (see `pin_lifecycle` on `PIN_DOCUMENT_FULL`).
-        forget_the_pins_document_mode();
-        clear_the_next_pins_document_mode();
     }
     if let Some(replay) = session.on_config_changed(
         diff.scales_changed || diff.metadata_changed,
@@ -7091,15 +7041,9 @@ mod config_reload_tests {
         .join();
         assert!(CONFIG.is_poisoned(), "CONFIG mutex should be poisoned");
 
-        let mut last_applied_pdf_full_mode = true;
-        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
+        let diff = reload_config_for_event_loop();
         assert_eq!(diff.text_font_scale_changed, Some(150));
         assert!(diff.pin_always_on_top_changed);
-        assert!(diff.pdf_full_mode_turned_off);
-        assert!(
-            !last_applied_pdf_full_mode,
-            "and the loop's last-applied value is put where the reload found the setting"
-        );
         assert!(diff.scales_changed);
 
         // Verify CONFIG holds the reloaded values.
@@ -7110,17 +7054,16 @@ mod config_reload_tests {
         assert_eq!(reloaded.preview_scale, PreviewScale::Percent(50));
     }
 
-    /// **Full Mode turned off under a standing pin, in the shape the tray's own toggle
-    /// reaches this loop**: the shared `CONFIG` (and the file) already hold off before
-    /// the reload runs — `commit_config` mutated both before publishing the
-    /// `ConfigChanged` this reload answers — so a before-and-after reading inside the
-    /// reload sees off on both sides and reports no turn. Against the loop's
-    /// last-applied value the turn is seen, and applying it puts the standing pin's
-    /// document fact back to the page and gives back a mode noted for a take-up in
-    /// flight. The external-edit shape beside it (`CONFIG` stale at on, the file
-    /// already off) turns the same way.
+    /// **`pdf_full_mode` is where a pin's mode starts, not a turn thrown under one that stands.**
+    /// A reload that finds the setting turned off — in either the shape the tray's own toggle
+    /// leaves (the shared `CONFIG` and disk already off before the `ConfigChanged` reaches this
+    /// loop) or the external-edit shape (`CONFIG` stale at on, the file already off) — updates this
+    /// process's copy of the setting and moves nothing on screen: the standing pin's own document
+    /// mode and a mode noted for a take-up in flight both stay where they were. The new value is
+    /// read where the next pin begins: at a pin's end (`forget_the_pins_document_mode`) and by a
+    /// take-up with no pin standing.
     #[test]
-    fn full_mode_turned_off_puts_a_standing_pin_back_to_the_page_in_either_shape() {
+    fn a_full_mode_change_reaches_the_next_pin_and_leaves_a_standing_one_alone() {
         let _folder = ConfigFolderOfItsOwn::take();
         let setting_was = crate::config::snapshot().pdf_full_mode;
         let fact_was = the_pinned_document_is_full();
@@ -7130,8 +7073,8 @@ mod config_reload_tests {
         let mut latest_preview_msg: Option<PreviewMessage> = None;
         let mut session = HoverSession::new(current_hover_scales());
 
-        // The in-process shape: `CONFIG` and disk already off, as the tray's toggle
-        // left them before this loop was woken.
+        // The in-process shape: `CONFIG` and disk already off, as the tray's toggle left them
+        // before this loop was woken.
         {
             let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
             cfg.pdf_full_mode = false;
@@ -7139,58 +7082,67 @@ mod config_reload_tests {
         }
         set_the_pins_document_full(true);
         note_the_next_pins_document_mode(true);
-        assert!(
-            the_next_take_ups_document_mode(),
-            "and a mode is noted for the take-up in flight before the turn is applied"
-        );
 
-        let mut last_applied_pdf_full_mode = true;
-        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
-        assert!(
-            diff.pdf_full_mode_turned_off,
-            "the turn is read against the last-applied value, not the CONFIG the reload starts from"
-        );
-        assert!(!last_applied_pdf_full_mode);
-
-        // Safety: the dummy handle is never dereferenced on this road — the turn-off
-        // close and fact reset are the whole of what applying it does here, and no
-        // other diff in it is set.
+        let diff = reload_config_for_event_loop();
+        // Safety: the dummy handle is never dereferenced on this road — no live diff this
+        // reload reports wants a window, so applying it only updates what is in hand.
         unsafe { apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session) };
         assert!(
+            the_pinned_document_is_full(),
+            "the standing pin keeps the mode it was taken up in"
+        );
+        assert!(
+            the_next_take_ups_document_mode(),
+            "and a mode noted for a take-up in flight is not given back by the row"
+        );
+        assert!(
+            !crate::config::snapshot().pdf_full_mode,
+            "while this process's copy of the setting holds the value the reload found"
+        );
+
+        // A pin ending reads the setting again, and a take-up with no pin standing starts from
+        // it: the row reaches the next pin and only the next pin.
+        clear_the_next_pins_document_mode();
+        forget_the_pins_document_mode();
+        assert!(
             !the_pinned_document_is_full(),
-            "and the standing pin's document fact is put back to the page"
+            "the pin's mode put back where no pin stands is the setting as it now reads"
         );
         assert!(
             !the_next_take_ups_document_mode(),
-            "and the mode noted for the take-up in flight is given back with the turn"
+            "and the next take-up starts as the page the setting names"
         );
 
-        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
-        assert!(
-            !diff.pdf_full_mode_turned_off,
-            "and a second reload in the same tick does not report the same turn twice"
-        );
-
-        // The external-edit shape: `CONFIG` stale at on, the file already off.
+        // The external-edit shape, turned the other way: `CONFIG` stale at off, the file already
+        // on — the next pin starts whole while the pin that stands keeps its page.
         {
             let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            cfg.pdf_full_mode = true;
+            cfg.pdf_full_mode = false;
         }
         {
             let mut disk_cfg = crate::config::snapshot();
-            disk_cfg.pdf_full_mode = false;
+            disk_cfg.pdf_full_mode = true;
             disk_cfg.save();
         }
-        set_the_pins_document_full(true);
-        note_the_next_pins_document_mode(true);
+        set_the_pins_document_full(false);
 
-        let mut last_applied_pdf_full_mode = true;
-        let diff = reload_config_for_event_loop(&mut last_applied_pdf_full_mode);
-        assert!(diff.pdf_full_mode_turned_off);
-        // Safety: as above, the dummy handle rides only the turn-off road.
+        let diff = reload_config_for_event_loop();
+        // Safety: as above, the dummy handle rides only a diff with nothing to place.
         unsafe { apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session) };
-        assert!(!the_pinned_document_is_full());
-        assert!(!the_next_take_ups_document_mode());
+        assert!(
+            !the_pinned_document_is_full(),
+            "the standing pin keeps its page however the setting now reads"
+        );
+        assert!(
+            the_next_take_ups_document_mode(),
+            "and the next take-up starts whole at the setting's new value"
+        );
+
+        forget_the_pins_document_mode();
+        assert!(
+            the_pinned_document_is_full(),
+            "and a pin ending reads the setting back into the mode the next pin starts from"
+        );
 
         clear_the_next_pins_document_mode();
         set_the_pins_document_full(fact_was);

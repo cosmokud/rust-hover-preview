@@ -61,7 +61,7 @@ mod publication_tests {
             PreviewMessage::TrayVolume { audio: false },
             PreviewMessage::PinChanged,
             PreviewMessage::RefreshTypes,
-            PreviewMessage::ClosePdfPins,
+            PreviewMessage::ForgetVideoGeometry,
         ];
         publish_config_change(
             |cfg| {
@@ -92,7 +92,7 @@ mod publication_tests {
         ));
         assert!(matches!(drained[3], PreviewMessage::PinChanged));
         assert!(matches!(drained[4], PreviewMessage::RefreshTypes));
-        assert!(matches!(drained[5], PreviewMessage::ClosePdfPins));
+        assert!(matches!(drained[5], PreviewMessage::ForgetVideoGeometry));
     }
 
     #[test]

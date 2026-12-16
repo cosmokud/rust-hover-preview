@@ -524,11 +524,7 @@ fn watch_the_configuration() {
 
         let before = {
             let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                config.text_font_scale_percent,
-                config.pin_always_on_top,
-                config.pdf_full_mode,
-            )
+            (config.text_font_scale_percent, config.pin_always_on_top)
         };
 
         let changed = {
@@ -553,11 +549,7 @@ fn watch_the_configuration() {
         if crate::app::detach::is_detached() {
             let after = {
                 let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    config.text_font_scale_percent,
-                    config.pin_always_on_top,
-                    config.pdf_full_mode,
-                )
+                (config.text_font_scale_percent, config.pin_always_on_top)
             };
             if after.0 != before.0 {
                 ui::preview_window::publish_text_font_size(after.0);
@@ -565,16 +557,9 @@ fn watch_the_configuration() {
             if after.1 != before.1 && crate::ui::preview_window::pin_mode_is_enabled() {
                 ui::preview_window::refresh_pin();
             }
-            if before.2 && !after.2 {
-                engines::pdf_viewer::close_the_pins();
-                // The pin's own document fact goes with the viewer: this window's loop
-                // is sent no `ConfigChanged` for an external edit, so nothing there
-                // puts the standing pin back to the page, and a fact left whole would
-                // be read by every road that would place, keep or paint its document
-                // for the rest of the session (see `apply_config_reload_diff`, whose
-                // turn-off road is the same answer where the message does reach).
-                ui::preview_window::put_the_pins_document_mode(false);
-            }
+            // `pdf_full_mode` is where the next pin's mode starts and never a turn under a
+            // pin that already stands, so a detached window's own pin keeps the mode it was
+            // taken up in and its viewer: the reload above is all the next take-up needs.
         }
 
         shell::key_input::refresh();

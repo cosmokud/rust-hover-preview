@@ -1241,10 +1241,13 @@ pub(crate) fn pdf_autofocus() -> bool {
 /// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode
 /// → Full Mode`, on where the app starts (see `DEFAULT_PDF_FULL_MODE`).
 ///
-/// **Off, there is no viewer on any road**: the band is the single page this app reads and draws
-/// itself, which is what a hover of the same file shows — no ask, no window, no browser. Read where a
-/// document would be asked for and where one is let go of, and nowhere else, so the row is answered
-/// by the tick that follows it rather than at the next take-up (see `place_pinned_siblings`).
+/// **A setting of where a pin's mode starts, never a switch thrown under one that stands**: it is read
+/// at a take-up (`begin_a_take_up`) and at a pin's end (`forget_the_pins_document_mode`), and nowhere
+/// that would move a pin already up. A row moved while a pin stands is answered by the next pin taken
+/// up — in this process' or a detached window's — rather than by that pin (see
+/// `the_pinned_document_is_full`). Off, there is no viewer on any road a pin begun in that mode takes:
+/// the band is the single page this app reads and draws itself, which is what a hover of the same file
+/// shows — no ask, no window, no browser.
 pub(crate) fn pdf_full_mode() -> bool {
     crate::CONFIG
         .lock()
@@ -1409,8 +1412,8 @@ pub(crate) fn chromium_draws(path: &Path, full: bool) -> bool {
 ///
 /// Three answers in one, because they are three states of the same pair:
 ///
-/// * **The band is not a document's** (the row is off, or the file is not a page): a viewer standing in
-///   it, or one on its way, is a document to let go of (`close_the_pin`).
+/// * **The band is not a document's** (the pin's own mode says the page, or the file is not a page): a
+///   viewer standing in it, or one on its way, is a document to let go of (`close_the_pin`).
 /// * **The band is a document's and one stands in it**: a move is owed where it stands somewhere other
 ///   than the band (see `a_move_is_owed`).
 /// * **The band is a document's and nothing stands in it**: a document to ask for, unless one is
@@ -1433,28 +1436,6 @@ pub(crate) fn a_placement_is_owed(owner: isize, area: Area, the_band_is_a_docume
     }
 
     !(is_arriving_for(owner) || a_viewer_is_owed(owner))
-}
-
-/// Let go of the document a pin is holding or owed: the row that keeps a pinned document a window of
-/// Chromium's was turned off, and a viewer left standing would be a browser in a band that has gone
-/// back to being this app's own page (see `close_the_pin`).
-///
-/// Every pin at once, because the row is the whole app's: there is one pin at a time and this is not
-/// the place to be clever about which.
-pub(crate) fn close_the_pins() {
-    let owners: Vec<isize> = match ASKED.lock() {
-        Ok(asked) => {
-            let mut owners: Vec<isize> = asked.iter().map(|(_, owner)| *owner).collect();
-            owners.sort_unstable();
-            owners.dedup();
-            owners
-        }
-        Err(_) => return,
-    };
-
-    for owner in owners {
-        close_the_pin(owner);
-    }
 }
 
 /// Let go of every document this pin holds or is owed, and answer nothing: one close per file the pin
@@ -2322,14 +2303,14 @@ mod tests {
         );
     }
 
-    /// **A row that decides whether a pin holds a document at all is answered as a placement**, so the
+    /// **A fact that decides whether a pin holds a document at all is answered as a placement**, so the
     /// four states a pair can be in are read here: a band owed a document with none, a document on its
     /// way, one that stands at the band, one that stands somewhere else, and a band that is not a
     /// document's any more with a viewer still in it.
     ///
     /// It is the whole of what the preview loop's tick asks (`place_pinned_siblings`,
-    /// `the_pins_document_is_not_where_it_belongs`), and the row both ways arrives at it as an answer
-    /// rather than as a road of its own.
+    /// `the_pins_document_is_not_where_it_belongs`), and the pin's own mode both ways arrives at it as
+    /// an answer rather than as a road of its own.
     #[test]
     fn a_band_and_the_document_in_it_are_placed_by_one_question() {
         let _room = the_viewers_room();

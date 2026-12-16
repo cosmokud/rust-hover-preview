@@ -2,6 +2,10 @@
 
 ## [0.6.12] - Unreleased
 
+### Fixed
+
+- **Changing `Document → Pin Mode → Full Mode` no longer breaks a pin or a detached window that is already open.** The row used to be answered under a standing pin: turning it off closed its Chromium viewer, reset the pin's document mode to the single page and gave back a mode noted for a repin in flight, which tore the preview out of the window it was standing in. The row now only decides what the next pin is taken up as — every standing pin, and a detached window's, keeps the mode it started in and its viewer, and the new value reaches the next pin taken up after one ends. A pin's own right-click menu remains the way to switch that pin alone.
+
 ## [0.6.11] - 2026-12-16
 
 ### Fixed

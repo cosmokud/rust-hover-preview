@@ -2936,7 +2936,7 @@ fn the_enable_preview_row_follows_the_switch_the_toggle_key_turns() {
 }
 
 #[test]
-fn toggle_pdf_full_mode_off_propagates_config_changed_before_close_pdf_pins() {
+fn toggle_pdf_full_mode_publishes_the_setting_and_closes_no_standing_pin() {
     use crate::app::seam::{self, PreviewMessage};
     use std::sync::mpsc::channel;
 
@@ -2960,18 +2960,43 @@ fn toggle_pdf_full_mode_off_propagates_config_changed_before_close_pdf_pins() {
         .unwrap_or_else(|e| e.into_inner()) = prev_sender;
 
     assert!(gen_after > gen_before);
-    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
-    let cfg_idx = msgs
-        .iter()
-        .position(|m| matches!(m, PreviewMessage::ConfigChanged))
-        .expect("ConfigChanged must be sent");
-    let close_idx = msgs
-        .iter()
-        .position(|m| matches!(m, PreviewMessage::ClosePdfPins))
-        .expect("ClosePdfPins must be sent when pdf_full_mode turns off");
     assert!(
-        cfg_idx < close_idx,
-        "ConfigChanged must precede ClosePdfPins"
+        !crate::config::snapshot().pdf_full_mode,
+        "the row turned the setting over"
+    );
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, PreviewMessage::ConfigChanged)),
+        "ConfigChanged must be sent so the next take-up reads the new value"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| matches!(m, PreviewMessage::ConfigChanged | PreviewMessage::Refresh)),
+        "and nothing beside the reload and the repaint is sent: no standing pin is touched"
+    );
+
+    // And turning it back on is the same road: the setting moves, no pin is closed.
+    let (tx, rx) = channel();
+    let prev_sender = seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx);
+    commands::toggle_pdf_full_mode();
+    *seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = prev_sender;
+    assert!(crate::config::snapshot().pdf_full_mode);
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, PreviewMessage::ConfigChanged)),
+        "ConfigChanged must be sent when the row turns back on too"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| matches!(m, PreviewMessage::ConfigChanged | PreviewMessage::Refresh)),
+        "and no standing pin is touched turning it back on either"
     );
 }
 
