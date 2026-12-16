@@ -15,7 +15,9 @@ fn a_published_press_is_not_missed_by_a_slower_poll() {
 
     // The two are one set for the whole process, so this test stands in with the others
     // that publish the machine's own state rather than racing them.
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let before = pin_media_press_count();
 
@@ -889,7 +891,9 @@ fn window_box_on_screen(hwnd: HWND) -> ScreenRegion {
 #[test]
 fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
     let _room = the_room_to_itself();
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let previous_pid = VIDEO_PID.swap(0, Ordering::SeqCst);
     let previous_hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);
@@ -989,7 +993,9 @@ fn a_dragged_mpv_pin_carries_its_players_window_on_every_move_step() {
 #[test]
 fn a_resize_drag_bands_the_pin_at_its_two_ends_and_not_on_a_step_between_them() {
     let _room = the_room_to_itself();
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let previous_pin = take_pin_for_a_test();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
@@ -1579,7 +1585,9 @@ fn a_press_on_the_film_of_an_mpv_pin_moves_the_pin_from_its_own_box() {
 #[test]
 fn a_players_window_keeps_its_click_through_style_through_a_tick_a_drag_and_a_re_assert() {
     let _room = the_room_to_itself();
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let previous_pid = VIDEO_PID.swap(0, Ordering::SeqCst);
     let previous_hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);
@@ -1835,7 +1843,9 @@ fn a_players_window_is_asserted_topmost() {
 #[test]
 fn a_pinned_mpv_film_is_placed_by_a_tick_a_drag_and_a_monitor_pass() {
     let _room = the_room_to_itself();
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let previous_pid = VIDEO_PID.swap(0, Ordering::SeqCst);
     let previous_hwnd = VIDEO_HWND.swap(0, Ordering::SeqCst);

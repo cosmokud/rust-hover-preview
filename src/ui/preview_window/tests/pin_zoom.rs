@@ -1998,7 +1998,9 @@ const NOWHERE: i32 = -32000;
 fn a_pinned_page_takes_the_wheel_though_the_hover_window_is_down() {
     let _room = the_room_to_itself();
     // The pointer's own state is one set for the whole process, and every part of it is published here.
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let previous_own = pin_is_its_own_window();
     let previous_pin = take_pin_for_a_test();

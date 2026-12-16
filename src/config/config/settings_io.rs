@@ -598,7 +598,10 @@ fn test_folder() -> PathBuf {
 
     match held.as_ref() {
         Some((thread, path)) if *thread == std::thread::current().id() => path.clone(),
-        _ => std::env::temp_dir().join("rust-hover-preview-tests"),
+        // One folder a run rather than one the runs share: a setting a failed run left in the
+        // shared folder was read back as this run's own (see `config_reload_tests` and
+        // `dropped_files` for the two that did).
+        _ => std::env::temp_dir().join(format!("rust-hover-preview-tests-{}", std::process::id())),
     }
 }
 

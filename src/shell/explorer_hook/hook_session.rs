@@ -739,7 +739,39 @@ mod tests {
 
     #[test]
     fn cached_hook_config_refreshes_when_generation_advances() {
-        let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+        // The three settings this test moves are put back when it ends, an assertion failure or
+        // not: `CONFIG` is one for every test in the binary, and a row left stood here was
+        // answered as another test's own.
+        struct TheRowsPutBack {
+            hover_delay_ms: u64,
+            pin_update_enabled: bool,
+            pin_update_on_hover: bool,
+            _folder: crate::config::config::ConfigFolderOfItsOwn,
+        }
+        impl Drop for TheRowsPutBack {
+            fn drop(&mut self) {
+                let (hover_delay_ms, pin_update_enabled, pin_update_on_hover) = (
+                    self.hover_delay_ms,
+                    self.pin_update_enabled,
+                    self.pin_update_on_hover,
+                );
+                crate::config::commit_config(|cfg| {
+                    cfg.hover_delay_ms = hover_delay_ms;
+                    cfg.pin_update_enabled = pin_update_enabled;
+                    cfg.pin_update_on_hover = pin_update_on_hover;
+                });
+            }
+        }
+
+        let folder = crate::config::config::ConfigFolderOfItsOwn::take();
+        let initial = crate::config::snapshot();
+        let _put_back = TheRowsPutBack {
+            hover_delay_ms: initial.hover_delay_ms,
+            pin_update_enabled: initial.pin_update_enabled,
+            pin_update_on_hover: initial.pin_update_on_hover,
+            _folder: folder,
+        };
+
         let mut cached = CachedHookConfig::capture_initial();
         let initial_delay = cached.current().hover_delay_ms;
 

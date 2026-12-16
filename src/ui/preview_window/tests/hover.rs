@@ -6,7 +6,9 @@ use super::*;
 /// fast hand could close on its way to somewhere else (see `preview_pointer_hold`).
 #[test]
 fn holds_the_pointer_through_the_item_a_wait_is_for() {
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // A spinner box at the pointer, as one on screen is, and the item the hover was
     // resolved from a row away from it.
@@ -147,7 +149,9 @@ fn a_hover_is_not_shown_while_a_preview_is_pinned() {
 /// is not theirs (see `POINTER_ITEM_BOX`).
 #[test]
 fn holds_a_reveal_to_the_item_the_hover_was_resolved_from() {
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     publish_pointer_item_box((100, 200, 300, 220));
 
