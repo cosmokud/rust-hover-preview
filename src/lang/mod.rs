@@ -237,6 +237,109 @@ pub(crate) fn ensure_folder() {
     }
 }
 
+/// The face a window of this app draws its own words in, for the language in force.
+///
+/// Segoe UI carries no CJK glyphs, so a Japanese, Chinese or Korean UI is given the face Windows
+/// itself draws those languages in — Yu Gothic UI, Microsoft YaHei UI, Malgun Gothic — where the
+/// machine has it; where it does not, Segoe UI stays and GDI's own font linking draws the glyphs
+/// through the fallback fonts Windows keeps for them. A Latin-script language keeps Segoe UI: it
+/// is the face every window of this app has always worn.
+pub(crate) fn ui_face() -> &'static str {
+    let locale = resolved();
+    match preferred_face(&locale) {
+        Some(face) if face_available(face) => face,
+        _ => DEFAULT_FACE,
+    }
+}
+
+/// The face every Latin-script language is drawn in, and the one a machine without the preferred
+/// face of a CJK language falls back to.
+const DEFAULT_FACE: &str = "Segoe UI";
+
+/// The face a language prefers, by its primary subtag — the same pairing Windows makes for its own
+/// windows: `ja-JP` is drawn in Yu Gothic UI, `zh-Hans-CN` in Microsoft YaHei UI, `ko-KR` in
+/// Malgun Gothic. Anything else answers nothing and keeps `DEFAULT_FACE`.
+fn preferred_face(locale: &str) -> Option<&'static str> {
+    let primary = locale
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(locale)
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "ja" => Some("Yu Gothic UI"),
+        "zh" => Some("Microsoft YaHei UI"),
+        "ko" => Some("Malgun Gothic"),
+        _ => None,
+    }
+}
+
+/// Whether this machine has a face, asked of GDI once per face for the life of the run: a window's
+/// fonts are made again when it is painted, so the question is answered out of a table after the
+/// first time rather than enumerating families under every label.
+fn face_available(face: &'static str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static AVAILABLE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let table = AVAILABLE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut table = table
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *table.entry(face).or_insert_with(|| face_installed(face))
+}
+
+/// Ask GDI whether a family is installed: an enumeration of `lfFaceName` that calls back once per
+/// matching face, stopped at the first — the callback's answer of zero.
+#[cfg(windows)]
+fn face_installed(face: &str) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    };
+
+    unsafe extern "system" fn found(
+        _font: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _kind: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        // Safety: `lparam` is the `&mut bool` the enumeration below was handed, alive for the
+        // whole call `EnumFontFamiliesExW` makes here.
+        unsafe { *(lparam.0 as *mut bool) = true };
+        0
+    }
+
+    let mut logfont = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    for (slot, unit) in logfont.lfFaceName.iter_mut().zip(face.encode_utf16()) {
+        *slot = unit;
+    }
+
+    let dc = unsafe { GetDC(HWND::default()) };
+    if dc.is_invalid() {
+        return false;
+    }
+    let mut found_any = false;
+    let _ = unsafe {
+        EnumFontFamiliesExW(
+            dc,
+            &logfont,
+            Some(found),
+            LPARAM(&mut found_any as *mut bool as isize),
+            0,
+        )
+    };
+    let _ = unsafe { ReleaseDC(HWND::default(), dc) };
+    found_any
+}
+
+#[cfg(not(windows))]
+fn face_installed(_face: &str) -> bool {
+    false
+}
+
 /// The locale whose text is in force right now.
 pub(crate) fn resolved() -> String {
     with_store(|store| store.resolved.clone())

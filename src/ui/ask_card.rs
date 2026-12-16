@@ -295,7 +295,7 @@ impl Fonts {
 /// came out heavier and blobbier than the same run in the window beside it. Grayscale anti-aliasing is
 /// one coverage per pixel, which is exactly what the mask is.
 fn text_font(dpi: i32, size: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
+    let face = wide(crate::lang::ui_face());
     unsafe {
         CreateFontW(
             -scale(size, dpi),

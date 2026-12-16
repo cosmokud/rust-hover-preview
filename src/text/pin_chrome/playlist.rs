@@ -1340,7 +1340,7 @@ fn styled(level: u8) -> text_paint::TextStyle {
         underline: false,
         strike: false,
         level,
-        face: ROW_FACE,
+        face: row_face(),
     }
 }
 
@@ -1471,7 +1471,10 @@ const NAME_GAP_PIXELS: f32 = 5.0;
 
 /// The face a row is set in: the one Windows writes a window's title in, which is the caption's
 /// own, so a row of a band and the strip above the card read as one window.
-const ROW_FACE: &str = "Segoe UI";
+/// The playlist row's face: the one the language in force is drawn in (see `lang::ui_face`).
+fn row_face() -> &'static str {
+    crate::lang::ui_face()
+}
 
 /// The level the card's own name is set at, and the body level under it — the card's two, so a
 /// row is a card's line of the same two sizes.

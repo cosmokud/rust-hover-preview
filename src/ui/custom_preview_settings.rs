@@ -55,23 +55,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, WindowFromPoint, BS_OWNERDRAW, CBN_SELCHANGE, CBN_SELENDOK,
     CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CB_ADDSTRING, CB_GETCURSEL,
-    CB_GETDROPPEDSTATE, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    IDC_SIZEALL, LBN_SELCHANGE, LBS_HASSTRINGS, LBS_NOINTEGRALHEIGHT, LBS_NOTIFY,
-    LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETITEMRECT, LB_GETTEXT,
-    LB_GETTEXTLEN, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYDOUBLECLK,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WA_INACTIVE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDCLASS_STYLES,
-    WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    CB_GETDROPPEDSTATE, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL,
+    CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_SIZEALL, LBN_SELCHANGE, LBS_HASSTRINGS,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
+    LB_GETITEMRECT, LB_GETTEXT, LB_GETTEXTLEN, LB_ITEMFROMPOINT, LB_RESETCONTENT, LB_SETCURSEL,
+    MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SM_CXDOUBLECLK, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYDOUBLECLK, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WA_INACTIVE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ENABLE, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MEASUREITEM, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFOCUS, WM_SETFONT, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WNDCLASS_STYLES, WNDPROC, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::config::config::{
@@ -87,7 +88,6 @@ const CLASS_NAME: PCWSTR = w!("RustHoverPreviewCustomPreview");
 /// What the editor's own caption says, and the title its drawn titlebar carries: one string so the two
 /// cannot drift. The tray's row and the file's heading keep the shorter `Custom Preview`, which is
 /// what the submenu and the configuration section are called.
-const WINDOW_TITLE: &str = "Custom Preview Editor";
 const SLIDER_CLASS: PCWSTR = w!("RustHoverPreviewThemedSlider");
 const TOGGLE_CLASS: PCWSTR = w!("RustHoverPreviewThemedToggle");
 
@@ -197,36 +197,37 @@ const EDIT_IDS: [i32; 7] = [
     ID_VOLUME_VALUE,
 ];
 
-pub(super) const SCALE_CHOICES: [(&str, CustomScaling); 5] = [
-    (
-        "Follow Tray -> Scaling (Default)",
-        CustomScaling::FollowTray,
-    ),
-    (
-        "Fit to screen",
-        CustomScaling::Override(PreviewScale::FitToScreen),
-    ),
-    (
-        "Screen 100%",
-        CustomScaling::Override(PreviewScale::FitToScreenReduced(100)),
-    ),
-    (
-        "Screen 75%",
-        CustomScaling::Override(PreviewScale::FitToScreenReduced(75)),
-    ),
-    (
-        "Screen 50%",
-        CustomScaling::Override(PreviewScale::FitToScreenReduced(50)),
-    ),
+pub(super) const SCALE_CHOICES: [CustomScaling; 5] = [
+    CustomScaling::FollowTray,
+    CustomScaling::Override(PreviewScale::FitToScreen),
+    CustomScaling::Override(PreviewScale::FitToScreenReduced(100)),
+    CustomScaling::Override(PreviewScale::FitToScreenReduced(75)),
+    CustomScaling::Override(PreviewScale::FitToScreenReduced(50)),
 ];
+
+/// What a value of the `Scaling` row reads as: the tray's own scaling words for the shares the
+/// two have in common, with the follow-the-tray default first. `Custom…` is the numeric box beside
+/// the row rather than a scaling of its own, and is added to the list on its own (see
+/// `combo_choices`).
+fn scale_choice_label(choice: CustomScaling) -> String {
+    match choice {
+        CustomScaling::FollowTray => crate::lang::tr!("settings.scale.follow_tray"),
+        CustomScaling::Override(PreviewScale::FitToScreen) => {
+            crate::lang::tr!("settings.scale.fit")
+        }
+        CustomScaling::Override(
+            PreviewScale::FitToScreenReduced(percent) | PreviewScale::Percent(percent),
+        ) => crate::lang::trf!("settings.scale.screen", percent => percent.to_string()),
+    }
+}
 
 pub(super) const WINDOW_MODES: [CustomWindowMode; 2] =
     [CustomWindowMode::Normal, CustomWindowMode::Borderless];
 
-fn window_mode_label(mode: CustomWindowMode) -> &'static str {
+fn window_mode_label(mode: CustomWindowMode) -> String {
     match mode {
-        CustomWindowMode::Normal => "Normal (Default)",
-        CustomWindowMode::Borderless => "Borderless",
+        CustomWindowMode::Normal => crate::lang::tr!("settings.window_mode.normal"),
+        CustomWindowMode::Borderless => crate::lang::tr!("settings.window_mode.borderless"),
     }
 }
 
@@ -239,23 +240,29 @@ pub(super) const CAPTURE_TECHNIQUES: [CustomCaptureTechnique; 6] = [
     CustomCaptureTechnique::DirectWindow,
 ];
 
-fn capture_technique_label(technique: CustomCaptureTechnique) -> &'static str {
+fn capture_technique_label(technique: CustomCaptureTechnique) -> String {
     match technique {
-        CustomCaptureTechnique::InProcessHook => "In-Process Hook (Default)",
-        CustomCaptureTechnique::InvisibleLayered => "Invisible Layered",
-        CustomCaptureTechnique::BehindHost => "Behind Host (On-Screen)",
-        CustomCaptureTechnique::OffScreen => "Off-Screen (DWM)",
-        CustomCaptureTechnique::DirectWindow => "Direct Window",
-        CustomCaptureTechnique::OffscreenStaged => "Off-Screen Staged (-10000 -> Reveal)",
+        CustomCaptureTechnique::InProcessHook => crate::lang::tr!("settings.capture.in_process"),
+        CustomCaptureTechnique::InvisibleLayered => {
+            crate::lang::tr!("settings.capture.invisible_layered")
+        }
+        CustomCaptureTechnique::BehindHost => crate::lang::tr!("settings.capture.behind_host"),
+        CustomCaptureTechnique::OffScreen => crate::lang::tr!("settings.capture.off_screen"),
+        CustomCaptureTechnique::DirectWindow => crate::lang::tr!("settings.capture.direct_window"),
+        CustomCaptureTechnique::OffscreenStaged => {
+            crate::lang::tr!("settings.capture.off_screen_staged")
+        }
     }
 }
 
 /// The label a pick of `technique` reads as in this build. The hook is the only technique that
 /// needs something beside the executable, and a machine without `custom_preview_hook.dll` falls
 /// back to Invisible Layered — so there it says what it will really do instead of `(Default)`.
-fn capture_technique_choice(technique: CustomCaptureTechnique, hook_dll: bool) -> &'static str {
+fn capture_technique_choice(technique: CustomCaptureTechnique, hook_dll: bool) -> String {
     match technique {
-        CustomCaptureTechnique::InProcessHook if !hook_dll => "In-Process Hook (.dll is missing)",
+        CustomCaptureTechnique::InProcessHook if !hook_dll => {
+            crate::lang::tr!("settings.capture.in_process_missing")
+        }
         _ => capture_technique_label(technique),
     }
 }
@@ -272,11 +279,13 @@ pub(super) const CHILD_SCOPES: [CustomChildScope; 3] = [
     CustomChildScope::ChildrenAndGrandchildren,
 ];
 
-fn child_scope_label(scope: CustomChildScope) -> &'static str {
+fn child_scope_label(scope: CustomChildScope) -> String {
     match scope {
-        CustomChildScope::Disabled => "Disabled (Default)",
-        CustomChildScope::Children => "Children",
-        CustomChildScope::ChildrenAndGrandchildren => "Children + Grandchildren",
+        CustomChildScope::Disabled => crate::lang::tr!("settings.child_scope.disabled"),
+        CustomChildScope::Children => crate::lang::tr!("settings.child_scope.children"),
+        CustomChildScope::ChildrenAndGrandchildren => {
+            crate::lang::tr!("settings.child_scope.grandchildren")
+        }
     }
 }
 
@@ -293,11 +302,11 @@ pub(super) const SIBLING_WINDOW_MODES: [CustomSiblingWindows; 3] = [
     CustomSiblingWindows::CloakAndHide,
 ];
 
-fn sibling_windows_label(mode: CustomSiblingWindows) -> &'static str {
+fn sibling_windows_label(mode: CustomSiblingWindows) -> String {
     match mode {
-        CustomSiblingWindows::Disabled => "Disabled",
-        CustomSiblingWindows::Cloak => "Cloak only",
-        CustomSiblingWindows::CloakAndHide => "Cloak + Hide (Default)",
+        CustomSiblingWindows::Disabled => crate::lang::tr!("settings.sibling.disabled"),
+        CustomSiblingWindows::Cloak => crate::lang::tr!("settings.sibling.cloak"),
+        CustomSiblingWindows::CloakAndHide => crate::lang::tr!("settings.sibling.cloak_hide"),
     }
 }
 
@@ -313,10 +322,12 @@ pub(super) const PICTURE_WINDOWS: [CustomPictureWindow; 2] = [
     CustomPictureWindow::NewestComparable,
 ];
 
-fn picture_window_label(mode: CustomPictureWindow) -> &'static str {
+fn picture_window_label(mode: CustomPictureWindow) -> String {
     match mode {
-        CustomPictureWindow::Largest => "Largest",
-        CustomPictureWindow::NewestComparable => "Newest Comparable (Default)",
+        CustomPictureWindow::Largest => crate::lang::tr!("settings.picture_window.largest"),
+        CustomPictureWindow::NewestComparable => {
+            crate::lang::tr!("settings.picture_window.newest")
+        }
     }
 }
 
@@ -332,10 +343,12 @@ pub(super) const PROMOTION_TECHNIQUES: [CustomPromotionTechnique; 2] = [
     CustomPromotionTechnique::OpenAsNewProcess,
 ];
 
-fn promotion_technique_label(technique: CustomPromotionTechnique) -> &'static str {
+fn promotion_technique_label(technique: CustomPromotionTechnique) -> String {
     match technique {
-        CustomPromotionTechnique::DirectPromotion => "Direct Promotion (Default)",
-        CustomPromotionTechnique::OpenAsNewProcess => "Open as New Process",
+        CustomPromotionTechnique::DirectPromotion => crate::lang::tr!("settings.promotion.direct"),
+        CustomPromotionTechnique::OpenAsNewProcess => {
+            crate::lang::tr!("settings.promotion.new_process")
+        }
     }
 }
 
@@ -349,19 +362,19 @@ pub(super) const PLACEMENTS: [CustomPlacement; 3] = [
 /// with the hook DLL beside the executable, `Tray -> Placement + Hook` is what a new preset is, so
 /// that is the row that says so; without it the mark is on the plain placement, which is then the
 /// only one a preset can be.
-fn placement_label(placement: CustomPlacement, hook_dll: bool) -> &'static str {
+fn placement_label(placement: CustomPlacement, hook_dll: bool) -> String {
     match placement {
-        CustomPlacement::FollowTray if hook_dll => "Tray -> Placement",
-        CustomPlacement::FollowTray => "Tray -> Placement (Default)",
-        CustomPlacement::Forced => "Tray -> Placement + Forced",
-        CustomPlacement::Hook if hook_dll => "Tray -> Placement + Hook (Default)",
-        CustomPlacement::Hook => "Tray -> Placement + Hook",
+        CustomPlacement::FollowTray if hook_dll => crate::lang::tr!("settings.placement.follow"),
+        CustomPlacement::FollowTray => crate::lang::tr!("settings.placement.follow_default"),
+        CustomPlacement::Forced => crate::lang::tr!("settings.placement.forced"),
+        CustomPlacement::Hook if hook_dll => crate::lang::tr!("settings.placement.hook_default"),
+        CustomPlacement::Hook => crate::lang::tr!("settings.placement.hook"),
     }
 }
 
-fn placement_choice(placement: CustomPlacement, hook_dll: bool) -> &'static str {
+fn placement_choice(placement: CustomPlacement, hook_dll: bool) -> String {
     match placement {
-        CustomPlacement::Hook if !hook_dll => "Tray -> Placement + Hook (.dll is missing)",
+        CustomPlacement::Hook if !hook_dll => crate::lang::tr!("settings.placement.hook_missing"),
         _ => placement_label(placement, hook_dll),
     }
 }
@@ -387,13 +400,17 @@ pub(super) const PATH_METHODS: [CustomPathMethod; 5] = [
 
 /// What each method's row says: the name, and the spelling of one sample path beside it, so the
 /// choice is read off the box rather than guessed at from a word like `File URL`.
-fn path_method_label(method: CustomPathMethod) -> &'static str {
+fn path_method_label(method: CustomPathMethod) -> String {
     match method {
-        CustomPathMethod::Plain => "Plain Path (Default) — E:\\Videos\\a b.mkv",
-        CustomPathMethod::FileUrl => "File URL — file:///E:/Videos/a%20b.mkv",
-        CustomPathMethod::ForwardSlashes => "Forward Slashes — E:/Videos/a b.mkv",
-        CustomPathMethod::ShortPath => "Short Path (8.3) — E:\\VIDEO~1\\A~1.MKV",
-        CustomPathMethod::FileUrlLiteral => "File URL (Literal) — file:///E:/Videos/a b.mkv",
+        CustomPathMethod::Plain => crate::lang::tr!("settings.path_method.plain"),
+        CustomPathMethod::FileUrl => crate::lang::tr!("settings.path_method.file_url"),
+        CustomPathMethod::ForwardSlashes => {
+            crate::lang::tr!("settings.path_method.forward_slashes")
+        }
+        CustomPathMethod::ShortPath => crate::lang::tr!("settings.path_method.short_path"),
+        CustomPathMethod::FileUrlLiteral => {
+            crate::lang::tr!("settings.path_method.file_url_literal")
+        }
     }
 }
 
@@ -404,31 +421,39 @@ fn path_method_index(method: CustomPathMethod) -> usize {
         .unwrap_or(0)
 }
 
-pub(super) const EDITOR_LABELS: [&str; 16] = [
-    "Enabled",
-    "Name",
-    "Extensions",
-    "Program",
-    "Arguments",
-    "Path Method",
-    "Capture Method",
-    "Child Processes",
-    "Sibling Windows",
-    "Broker Fallback",
-    "Picture Window",
-    "Promotion",
-    "Placement",
-    "Window",
-    "Scaling",
-    "Volume",
+pub(super) const EDITOR_LABEL_KEYS: [&str; 16] = [
+    "settings.label.enabled",
+    "settings.label.name",
+    "settings.label.extensions",
+    "settings.label.program",
+    "settings.label.arguments",
+    "settings.label.path_method",
+    "settings.label.capture_method",
+    "settings.label.child_processes",
+    "settings.label.sibling_windows",
+    "settings.label.broker_fallback",
+    "settings.label.picture_window",
+    "settings.label.promotion",
+    "settings.label.placement",
+    "settings.label.window",
+    "settings.label.scaling",
+    "settings.label.volume",
 ];
+
+/// What the label column of row `index` reads as, from the language files as they stand now — the
+/// twelve or so words above the editor's fields, read where the column is built and again when the
+/// language changes under an open window (see `apply_text`). A table of keys rather than of words,
+/// because `tr!` checks a key the compiler can see and a table's element is not one.
+pub(super) fn editor_label(index: usize) -> String {
+    crate::lang::translate(crate::lang::checked(EDITOR_LABEL_KEYS[index]))
+}
 
 /// The control each label column explains, in `EDITOR_LABELS` order.
 ///
 /// **A label is the row's other half**, and a `STATIC` without `SS_NOTIFY` is transparent to the
 /// pointer: hovering `Broker Fallback`'s words sends the message to the window, not to the label, so
 /// the row's tip is asked for here rather than from a subclass on the label.
-const LABEL_CONTROLS: [i32; EDITOR_LABELS.len()] = [
+const LABEL_CONTROLS: [i32; EDITOR_LABEL_KEYS.len()] = [
     ID_ENABLED,
     ID_NAME,
     ID_EXTENSIONS,
@@ -989,13 +1014,13 @@ fn clean(presets: &[CustomPreset]) -> Result<Vec<CustomPreset>, String> {
     let mut cleaned: Vec<CustomPreset> = Vec::new();
     for preset in presets {
         let Some(preset) = preset.clone().sanitized() else {
-            return Err("A preset needs a name.".to_string());
+            return Err(crate::lang::tr!("settings.error.needs_name"));
         };
         if cleaned
             .iter()
             .any(|held| held.name.eq_ignore_ascii_case(&preset.name))
         {
-            return Err(format!("Two presets are named \"{}\".", preset.name));
+            return Err(crate::lang::trf!("settings.error.duplicate_name", name => preset.name));
         }
         cleaned.push(preset);
     }
@@ -1050,7 +1075,7 @@ pub(super) fn create_window() -> Option<HWND> {
         };
         RegisterClassExW(&class);
 
-        let title = wide(WINDOW_TITLE);
+        let title = wide(&crate::lang::tr!("settings.title"));
         let style = WS_OVERLAPPED
             | WS_CAPTION
             | WS_SYSMENU
@@ -1122,13 +1147,104 @@ unsafe fn apply_combo_list_theme(combo: HWND, dark: bool) {
     }
 }
 
-/// Set the window's own words again: every control's caption, the combo box items and the corners
-/// of the list this window was built with, read from `lang` a second time — what a language change
-/// under an open window asks for, and what the window's own creation path leaves to this as well.
+/// Set the window's own words again: the label column, the three buttons and every combo's list of
+/// choices, read from `lang` a second time — what a language change under an open window asks for.
 ///
-/// PENDING (multilanguage-support): this is where the controls' captions are re-applied once the
-/// window's labels are translated; today it does nothing and `apply_language` repaints.
-unsafe fn apply_text(_state: &mut State) {}
+/// Each combo is emptied and filled again from `combo_choices`, and put back on the value it was
+/// showing, so a language changed under a dropped list or a field being edited keeps the preset and
+/// the choice the user was on rather than resetting the row to its first entry. Nothing else in the
+/// window is a word: the fields hold the user's own text and the title, status and tip are read
+/// fresh at their next paint.
+unsafe fn apply_text(state: &mut State) {
+    for index in 0..EDITOR_LABEL_KEYS.len() {
+        unsafe {
+            set_text(
+                state.hwnd,
+                ID_LABEL_BASE + index as i32,
+                &editor_label(index),
+            )
+        };
+    }
+    for (id, text) in [
+        (ID_ADD, crate::lang::tr!("settings.add")),
+        (ID_BROWSE, crate::lang::tr!("settings.browse")),
+        (ID_DELETE, crate::lang::tr!("settings.delete")),
+        (ID_CLOSE_BUTTON, crate::lang::tr!("dialog.close")),
+    ] {
+        unsafe { set_text(state.hwnd, id, &text) };
+    }
+    for id in [
+        ID_PATH_METHOD,
+        ID_WINDOW_MODE,
+        ID_CAPTURE_TECHNIQUE,
+        ID_CHILD_SCOPE,
+        ID_SIBLING_WINDOWS,
+        ID_PICTURE_WINDOW,
+        ID_PROMOTION_TECHNIQUE,
+        ID_PLACEMENT,
+        ID_SCALING,
+    ] {
+        let Ok(combo) = (unsafe { GetDlgItem(state.hwnd, id) }) else {
+            continue;
+        };
+        let selected = unsafe { SendMessageW(combo, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+        unsafe { SendMessageW(combo, CB_RESETCONTENT, WPARAM(0), LPARAM(0)) };
+        for choice in combo_choices(id, state.hook_dll) {
+            unsafe { combo_add(combo, &choice) };
+        }
+        if selected >= 0 {
+            unsafe {
+                SendMessageW(combo, CB_SETCURSEL, WPARAM(selected as usize), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// The words a combo offers, in the order the list holds them: one place the choices are named, so
+/// the window's creation and a language changed under an open window read the same words in the
+/// same order — the order the per-value tips in `ui::tip` are written against.
+fn combo_choices(id: i32, hook_dll: bool) -> Vec<String> {
+    match id {
+        ID_PATH_METHOD => PATH_METHODS
+            .iter()
+            .map(|method| path_method_label(*method))
+            .collect(),
+        ID_WINDOW_MODE => WINDOW_MODES
+            .iter()
+            .map(|mode| window_mode_label(*mode))
+            .collect(),
+        ID_CAPTURE_TECHNIQUE => CAPTURE_TECHNIQUES
+            .iter()
+            .map(|technique| capture_technique_choice(*technique, hook_dll))
+            .collect(),
+        ID_CHILD_SCOPE => CHILD_SCOPES
+            .iter()
+            .map(|scope| child_scope_label(*scope))
+            .collect(),
+        ID_SIBLING_WINDOWS => SIBLING_WINDOW_MODES
+            .iter()
+            .map(|mode| sibling_windows_label(*mode))
+            .collect(),
+        ID_PICTURE_WINDOW => PICTURE_WINDOWS
+            .iter()
+            .map(|mode| picture_window_label(*mode))
+            .collect(),
+        ID_PROMOTION_TECHNIQUE => PROMOTION_TECHNIQUES
+            .iter()
+            .map(|technique| promotion_technique_label(*technique))
+            .collect(),
+        ID_PLACEMENT => PLACEMENTS
+            .iter()
+            .map(|placement| placement_choice(*placement, hook_dll))
+            .collect(),
+        ID_SCALING => SCALE_CHOICES
+            .iter()
+            .map(|choice| scale_choice_label(*choice))
+            .chain(std::iter::once(crate::lang::tr!("settings.custom")))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
 
 /// The window's words, read again after the language under it changed. The palette is the
 /// theme's own and is not touched; a language change asks for the controls' captions to be set
@@ -1931,7 +2047,7 @@ unsafe fn paint_window(state: &mut State, hdc: HDC) {
             right: state.rects.btn_min.left - scale(8, dpi),
             bottom: state.rects.titlebar.bottom - 1,
         };
-        let mut title_w: Vec<u16> = WINDOW_TITLE.encode_utf16().collect();
+        let mut title_w: Vec<u16> = crate::lang::tr!("settings.title").encode_utf16().collect();
         DrawTextW(
             hdc,
             &mut title_w,
@@ -2122,7 +2238,7 @@ fn child_style(extra: u32) -> WINDOW_STYLE {
 }
 
 pub(super) unsafe fn make_font(dpi: i32, size: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
+    let face = wide(crate::lang::ui_face());
     unsafe {
         CreateFontW(
             -scale(size, dpi),
@@ -2197,7 +2313,7 @@ unsafe fn build(hwnd: HWND) -> State {
 
     // Sidebar: search, Add, preset list.
     controls.push(unsafe { child(hwnd, w!("EDIT"), "", edit_style, ID_SEARCH) });
-    controls.push(unsafe { button(hwnd, "Add", ID_ADD) });
+    controls.push(unsafe { button(hwnd, &crate::lang::tr!("settings.add"), ID_ADD) });
     controls.push(unsafe {
         child(
             hwnd,
@@ -2216,12 +2332,13 @@ unsafe fn build(hwnd: HWND) -> State {
     });
 
     // Editor pane: labels & inputs (static label text set once here to avoid WM_SIZE repaints).
-    for (index, label) in EDITOR_LABELS.iter().enumerate() {
+    for index in 0..EDITOR_LABEL_KEYS.len() {
+        let label = editor_label(index);
         controls.push(unsafe {
             child(
                 hwnd,
                 w!("STATIC"),
-                label,
+                &label,
                 child_style(0),
                 ID_LABEL_BASE + index as i32,
             )
@@ -2231,7 +2348,7 @@ unsafe fn build(hwnd: HWND) -> State {
     controls.push(unsafe { child(hwnd, w!("EDIT"), "", edit_style, ID_NAME) });
     controls.push(unsafe { child(hwnd, w!("EDIT"), "", edit_style, ID_EXTENSIONS) });
     controls.push(unsafe { child(hwnd, w!("EDIT"), "", edit_style, ID_EXE) });
-    controls.push(unsafe { button(hwnd, "Browse…", ID_BROWSE) });
+    controls.push(unsafe { button(hwnd, &crate::lang::tr!("settings.browse"), ID_BROWSE) });
     controls.push(unsafe { child(hwnd, w!("EDIT"), "", edit_style, ID_ARGUMENTS) });
     controls.push(unsafe {
         child(
@@ -2382,8 +2499,8 @@ unsafe fn build(hwnd: HWND) -> State {
     // Footer: status & actions. There is no `Save` — every field is written when it is left
     // (see `autosave`).
     controls.push(unsafe { child(hwnd, w!("STATIC"), "", child_style(0), ID_STATUS) });
-    controls.push(unsafe { button(hwnd, "Delete", ID_DELETE) });
-    controls.push(unsafe { button(hwnd, "Close", ID_CLOSE_BUTTON) });
+    controls.push(unsafe { button(hwnd, &crate::lang::tr!("settings.delete"), ID_DELETE) });
+    controls.push(unsafe { button(hwnd, &crate::lang::tr!("dialog.close"), ID_CLOSE_BUTTON) });
 
     for control in controls {
         if !control.0.is_null() {
@@ -2397,7 +2514,7 @@ unsafe fn build(hwnd: HWND) -> State {
             }
         }
     }
-    for index in 0..EDITOR_LABELS.len() as i32 {
+    for index in 0..EDITOR_LABEL_KEYS.len() as i32 {
         if let Ok(lbl) = unsafe { GetDlgItem(hwnd, ID_LABEL_BASE + index) } {
             unsafe {
                 SendMessageW(
@@ -2454,12 +2571,12 @@ unsafe fn build(hwnd: HWND) -> State {
 
     let path_method_combo = unsafe { GetDlgItem(hwnd, ID_PATH_METHOD) }.unwrap_or_default();
     for method in PATH_METHODS {
-        unsafe { combo_add(path_method_combo, path_method_label(method)) };
+        unsafe { combo_add(path_method_combo, &path_method_label(method)) };
     }
 
     let window_mode_combo = unsafe { GetDlgItem(hwnd, ID_WINDOW_MODE) }.unwrap_or_default();
     for mode in WINDOW_MODES {
-        unsafe { combo_add(window_mode_combo, window_mode_label(mode)) };
+        unsafe { combo_add(window_mode_combo, &window_mode_label(mode)) };
     }
 
     let capture_technique_combo =
@@ -2468,24 +2585,24 @@ unsafe fn build(hwnd: HWND) -> State {
         unsafe {
             combo_add(
                 capture_technique_combo,
-                capture_technique_choice(technique, state.hook_dll),
+                &capture_technique_choice(technique, state.hook_dll),
             )
         };
     }
 
     let child_scope_combo = unsafe { GetDlgItem(hwnd, ID_CHILD_SCOPE) }.unwrap_or_default();
     for scope in CHILD_SCOPES {
-        unsafe { combo_add(child_scope_combo, child_scope_label(scope)) };
+        unsafe { combo_add(child_scope_combo, &child_scope_label(scope)) };
     }
 
     let sibling_windows_combo = unsafe { GetDlgItem(hwnd, ID_SIBLING_WINDOWS) }.unwrap_or_default();
     for mode in SIBLING_WINDOW_MODES {
-        unsafe { combo_add(sibling_windows_combo, sibling_windows_label(mode)) };
+        unsafe { combo_add(sibling_windows_combo, &sibling_windows_label(mode)) };
     }
 
     let picture_window_combo = unsafe { GetDlgItem(hwnd, ID_PICTURE_WINDOW) }.unwrap_or_default();
     for mode in PICTURE_WINDOWS {
-        unsafe { combo_add(picture_window_combo, picture_window_label(mode)) };
+        unsafe { combo_add(picture_window_combo, &picture_window_label(mode)) };
     }
 
     let promotion_technique_combo =
@@ -2494,21 +2611,26 @@ unsafe fn build(hwnd: HWND) -> State {
         unsafe {
             combo_add(
                 promotion_technique_combo,
-                promotion_technique_label(technique),
+                &promotion_technique_label(technique),
             )
         };
     }
 
     let placement_combo = unsafe { GetDlgItem(hwnd, ID_PLACEMENT) }.unwrap_or_default();
     for placement in PLACEMENTS {
-        unsafe { combo_add(placement_combo, placement_choice(placement, state.hook_dll)) };
+        unsafe {
+            combo_add(
+                placement_combo,
+                &placement_choice(placement, state.hook_dll),
+            )
+        };
     }
 
     let scaling = unsafe { GetDlgItem(hwnd, ID_SCALING) }.unwrap_or_default();
-    for (label, _) in SCALE_CHOICES {
-        unsafe { combo_add(scaling, label) };
+    for choice in SCALE_CHOICES {
+        unsafe { combo_add(scaling, &scale_choice_label(choice)) };
     }
-    unsafe { combo_add(scaling, "Custom…") };
+    unsafe { combo_add(scaling, &crate::lang::tr!("settings.custom")) };
 
     // **Every combo, and `Picture Window` among them.** This list is what gives a combo its owner
     // draw: one missing from it keeps the stock Win32 paint — a white box with a themed arrow in a
@@ -4600,7 +4722,11 @@ unsafe extern "system" fn toggle_proc(
 
                     if tg.show_label {
                         // Status label ("Enabled" / "Disabled").
-                        let label = if checked { "Enabled" } else { "Disabled" };
+                        let label = if checked {
+                            crate::lang::tr!("settings.toggle.on")
+                        } else {
+                            crate::lang::tr!("settings.toggle.off")
+                        };
                         let mut label_w: Vec<u16> = label.encode_utf16().collect();
                         let mut text_rc = RECT {
                             left: rc.left + dib_w + scale(8, dpi),
@@ -4895,7 +5021,7 @@ unsafe fn lay_out(state: &mut State) {
     let field_w = (ec.right - inner - scale(4, dpi) - field_left).max(scale(140, dpi));
 
     let mut y = ec.top + inner + scale(4, dpi);
-    for index in 0..EDITOR_LABELS.len() as i32 {
+    for index in 0..EDITOR_LABEL_KEYS.len() as i32 {
         place(
             ID_LABEL_BASE + index,
             e_left,
@@ -5441,7 +5567,7 @@ unsafe fn fill_fields(state: &mut State) {
         let combo = GetDlgItem(state.hwnd, ID_SCALING).unwrap_or_default();
         let choice = SCALE_CHOICES
             .iter()
-            .position(|(_, value)| *value == scaling)
+            .position(|value| *value == scaling)
             .unwrap_or(SCALE_CHOICES.len()) as i32;
         SendMessageW(combo, CB_SETCURSEL, WPARAM(choice as usize), LPARAM(0));
 
@@ -5781,11 +5907,11 @@ unsafe fn tip_say(state: &mut State, spot: &TipSpot) {
     if state
         .tip_said
         .as_ref()
-        .is_some_and(|(about, said)| *about == spot.about && said == text)
+        .is_some_and(|(about, said)| *about == spot.about && said == &text)
     {
         return;
     }
-    let shown = crate::ui::tip::show_at(spot.anchor, state.hwnd, text, state.palette);
+    let shown = crate::ui::tip::show_at(spot.anchor, state.hwnd, &text, state.palette);
     tip_trace(&format!("tick: show_at -> {shown} run={text:?}"));
     state.tip_said = Some((spot.about, text.to_string()));
 }
@@ -5951,21 +6077,21 @@ unsafe fn add_preset(state: &mut State) {
         unsafe {
             set_status(
                 state,
-                &format!("{MAX_PRESETS} presets is the most this window holds."),
+                &crate::lang::trf!("settings.error.too_many", count => MAX_PRESETS.to_string()),
             )
         };
         return;
     }
 
     let mut number = state.presets.len() + 1;
-    let mut name = format!("New Preset {number}");
+    let mut name = crate::lang::trf!("settings.new_preset", number => number.to_string());
     while state
         .presets
         .iter()
         .any(|preset| preset.name.eq_ignore_ascii_case(&name))
     {
         number += 1;
-        name = format!("New Preset {number}");
+        name = crate::lang::trf!("settings.new_preset", number => number.to_string());
     }
 
     // **A new preset is the machine's own default, not the table's.** `Tray -> Placement + Hook`
@@ -6210,7 +6336,7 @@ unsafe fn scaling_chosen(state: &mut State) {
         return;
     }
 
-    let Some((_, chosen)) = SCALE_CHOICES.get(choice as usize).copied() else {
+    let Some(chosen) = SCALE_CHOICES.get(choice as usize).copied() else {
         unsafe { set_scaling_percent_enabled(state.hwnd, true) };
         if let Ok(edit) = unsafe { GetDlgItem(state.hwnd, ID_SCALING_PERCENT) } {
             let _ = unsafe { SetFocus(edit) };
@@ -6462,11 +6588,10 @@ unsafe fn delete_selected(state: &mut State) {
         return;
     };
     let pending = preset.name.clone();
-    let question = Question::new(
-        "Delete this preset?",
-        &delete_question_text(&preset.name, &preset.extensions_text(), &preset.exe),
-        "Delete",
-    );
+    let heading = crate::lang::tr!("settings.delete.title");
+    let affirmative = crate::lang::tr!("settings.delete.affirmative");
+    let text = delete_question_text(&preset.name, &preset.extensions_text(), &preset.exe);
+    let question = Question::new(&heading, &text, &affirmative);
 
     unsafe { autosave(state) };
 
@@ -6486,26 +6611,29 @@ unsafe fn delete_selected(state: &mut State) {
 /// What the delete question says: the preset that would go, its extensions and its program, and the
 /// one thing a yes cannot undo.
 fn delete_question_text(name: &str, extensions: &str, exe: &str) -> String {
-    let mut text = format!("The preset \"{name}\" would be removed.");
+    let mut text = crate::lang::trf!("settings.delete.text", name => name);
 
     let mut facts: Vec<String> = Vec::new();
     let extensions = extensions.trim();
     if !extensions.is_empty() {
-        facts.push(format!("Extensions: {extensions}"));
+        facts.push(crate::lang::trf!(
+            "settings.delete.fact_extensions",
+            extensions => extensions
+        ));
     }
     let exe = exe.trim();
     if !exe.is_empty() {
-        facts.push(format!("Program: {exe}"));
+        facts.push(crate::lang::trf!(
+            "settings.delete.fact_program",
+            exe => exe
+        ));
     }
     if !facts.is_empty() {
         text.push_str("\n\n");
         text.push_str(&facts.join("\n"));
     }
 
-    text.push_str(
-        "\n\nIts section leaves config.ini with the save that follows, and nothing here puts it \
-         back. Your other presets and settings are not touched.",
-    );
+    text.push_str(&crate::lang::tr!("settings.delete.tail"));
     text
 }
 
@@ -6569,10 +6697,14 @@ unsafe fn browse(state: &mut State) {
         }
     }
 
-    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let title = wide("Choose the program a custom preview runs");
+    let filter: Vec<u16> = format!(
+        "{}\0*.exe\0{}\0*.*\0\0",
+        crate::lang::tr!("settings.program_filter"),
+        crate::lang::tr!("settings.all_files_filter")
+    )
+    .encode_utf16()
+    .collect();
+    let title = wide(&crate::lang::tr!("settings.choose_program"));
 
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -8039,18 +8171,18 @@ pub(super) mod tests {
             // Program -> Arguments -> Path Method -> Capture Method -> Child Processes -> Sibling
             // Windows -> Broker Fallback -> Promotion -> Placement -> Window (controls & labels) in
             // Tab order.
-            assert_eq!(EDITOR_LABELS.len(), 16);
-            assert_eq!(EDITOR_LABELS[3], "Program");
-            assert_eq!(EDITOR_LABELS[4], "Arguments");
-            assert_eq!(EDITOR_LABELS[5], "Path Method");
-            assert_eq!(EDITOR_LABELS[6], "Capture Method");
-            assert_eq!(EDITOR_LABELS[7], "Child Processes");
-            assert_eq!(EDITOR_LABELS[8], "Sibling Windows");
-            assert_eq!(EDITOR_LABELS[9], "Broker Fallback");
-            assert_eq!(EDITOR_LABELS[10], "Picture Window");
-            assert_eq!(EDITOR_LABELS[11], "Promotion");
-            assert_eq!(EDITOR_LABELS[12], "Placement");
-            assert_eq!(EDITOR_LABELS[13], "Window");
+            assert_eq!(EDITOR_LABEL_KEYS.len(), 16);
+            assert_eq!(editor_label(3), "Program");
+            assert_eq!(editor_label(4), "Arguments");
+            assert_eq!(editor_label(5), "Path Method");
+            assert_eq!(editor_label(6), "Capture Method");
+            assert_eq!(editor_label(7), "Child Processes");
+            assert_eq!(editor_label(8), "Sibling Windows");
+            assert_eq!(editor_label(9), "Broker Fallback");
+            assert_eq!(editor_label(10), "Picture Window");
+            assert_eq!(editor_label(11), "Promotion");
+            assert_eq!(editor_label(12), "Placement");
+            assert_eq!(editor_label(13), "Window");
             let args_edit = GetDlgItem(hwnd, ID_ARGUMENTS).unwrap_or_default();
             let path_method_combo = GetDlgItem(hwnd, ID_PATH_METHOD).unwrap_or_default();
             let children_combo = GetDlgItem(hwnd, ID_CHILD_SCOPE).unwrap_or_default();

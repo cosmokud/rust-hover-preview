@@ -345,6 +345,15 @@ See [docs/tray.md](docs/tray.md) for every row in the tray menu and what each on
 
 See [docs/configuration.md](docs/configuration.md) for every `config.ini` setting, the file's default contents, and the names that are gone.
 
+## Languages
+
+The UI is translated through external language files: `lang/<locale>.json` files are baked into the
+build (English and Japanese ship in the box), and a file of the same name in the `lang` folder beside
+`config.ini` overrides them key by key without a rebuild — a missing word falls through to the
+built-in translation and then to English. Pick a language under **System → Language** in the tray.
+See [docs/translations.md](docs/translations.md) for the file format, the template, and how to add or
+update a language.
+
 ## FAQ
 
 ### How is this different from QuickLook, PowerToys Peek, or QTTabBar?

@@ -267,6 +267,17 @@ fn a_language_is_named_by_its_own_file() {
     assert_eq!(display_name(&locale("xx-XX", None, None)), "xx-XX");
 }
 
+/// The drawing face follows the language: the three CJK families Windows itself draws those
+/// languages in, and Segoe UI for everything else.
+#[test]
+fn a_cjk_language_asks_for_its_own_face_and_the_rest_keep_segoe_ui() {
+    assert_eq!(preferred_face("ja-JP"), Some("Yu Gothic UI"));
+    assert_eq!(preferred_face("zh-Hans-CN"), Some("Microsoft YaHei UI"));
+    assert_eq!(preferred_face("ko-KR"), Some("Malgun Gothic"));
+    assert_eq!(preferred_face("en-US"), None);
+    assert_eq!(preferred_face("fr"), None);
+}
+
 /// The folder test setup: a folder of the test's own for this thread, a configuration saved in it,
 /// and a snapshot booted from it. The configuration is put back to its default language after
 /// each test because `CONFIG` is process-wide while the store is the thread's own.

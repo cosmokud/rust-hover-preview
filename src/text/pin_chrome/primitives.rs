@@ -124,7 +124,11 @@ const LIT_INK: f32 = 0.35;
 
 /// The face a caption's title is set in: the one Windows writes a window's title in, so a
 /// pinned preview's caption reads like the caption of anything else on the desktop.
-const CAPTION_FACE: &str = "Segoe UI";
+/// The caption's face: the one the language in force is drawn in (see `lang::ui_face` — Segoe UI
+/// for Latin scripts, a CJK face where the language asks for one).
+fn caption_face() -> &'static str {
+    crate::lang::ui_face()
+}
 
 pub(super) const GLYPH_STROKE_PIXELS: f32 = 1.4;
 pub(super) const GLYPH_PIXELS: f32 = 10.0;
@@ -1094,7 +1098,7 @@ pub(super) fn caption_style(foreground: [u8; 3]) -> text_paint::TextStyle {
         underline: false,
         strike: false,
         level: text_paint::BODY_LEVEL,
-        face: CAPTION_FACE,
+        face: caption_face(),
     }
 }
 
