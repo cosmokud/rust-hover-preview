@@ -153,7 +153,7 @@ Each release provides two options:
 
 1. Open [Releases](https://github.com/cosmokud/rust-hover-preview/releases/latest).
 2. Download your preferred asset.
-3. Run the installer, or unzip the portable build wherever you like — keeping all three files together, since the DLL is what `In-Process Hook` loads and `.portable` is what keeps `config.ini`, `theme`, `engines`, `webview` and `libreoffice` in that folder instead of in your profile. Only the caches stay in `%TEMP%`, and `Start with Windows` still writes the one entry in the registry.
+3. Run the installer, or unzip the portable build wherever you like — keeping all three files together, since the DLL is what `In-Process Hook` loads and `.portable` is what keeps `config.ini`, `theme`, `engines`, `webview`, `libreoffice` and `lang` in that folder instead of in your profile. Only the caches stay in `%TEMP%`, and `Start with Windows` still writes the one entry in the registry.
 4. Launch Rust Hover Preview.
 
 No Rust toolchain is needed.
@@ -345,7 +345,7 @@ See [docs/configuration.md](docs/configuration.md) for every `config.ini` settin
 
 ## Languages
 
-The UI is translated through external language files: `lang/<locale>.json` files are baked into the build (English, Japanese, Simplified and Traditional Chinese, Korean, Spanish, French, German, Brazilian Portuguese, Russian, Italian, Indonesian, Turkish, Polish, Vietnamese and Arabic ship in the box), and a file of the same name in the `lang` folder beside `config.ini` overrides them key by key without a rebuild — a missing word falls through to the built-in translation and then to English. Pick a language under **System → Language** in the tray; the first time you switch to a language, its file is seeded in the folder for you to edit (only the built-in translation's keys, never English lines; one file per language used, never overwriting an existing one). See [docs/translations.md](docs/translations.md) for the file format, the seeding, and how to add or update a language.
+The UI is translated through external language files: `lang/<locale>.json` files are baked into the build (English, Japanese, Simplified and Traditional Chinese, Korean, Spanish, French, German, Brazilian Portuguese, Russian, Italian, Indonesian, Turkish, Polish, Vietnamese and Arabic ship in the box), and a file of the same name in the `lang` folder beside `config.ini` overrides them key by key without a rebuild — a missing word falls through to the built-in translation and then to English. With `language = system`, Windows' UI language is followed — Traditional Chinese locales resolve to Traditional Chinese. Pick a language under **System → Language** in the tray; the first time you switch to a language, its file is seeded in the folder for you to edit (only the built-in translation's keys, never English lines; one file per language used, never overwriting an existing one). See [docs/translations.md](docs/translations.md) for the file format, the seeding, and how to add or update a language.
 
 ## FAQ
 
@@ -379,7 +379,7 @@ Yes. Press `Space` or middle-click to pin a preview always on top, use **Detach 
 
 ### Can I prevent accidental hover previews or pause them temporarily?
 
-Press `F7` anywhere to throw the switch **Preview Mode** and **Toggle Key** name — previews, pins, or both — or set **Preview Mode** itself (Both, Hover Preview + Promotion, Hover Preview Only, Pin Mode Only) at the top of the tray. Enable **Trigger Key (`Alt`)** under **Preview Mode** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames.
+Press `F7` anywhere to throw the switch **Preview Mode** and **Toggle Key** name — previews, pins, or both — or set **Preview Mode** itself (Both, Hover Preview + Promotion, Hover Preview Only, Pin Mode Only) just below **Pin Mode** in the tray. Enable **Trigger Key (`Alt`)** under **Preview Mode** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames.
 
 ### Does it require administrator privileges or download OneDrive cloud files?
 

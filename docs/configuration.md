@@ -7,7 +7,7 @@ Settings are stored at:
 %APPDATA%\rust-hover-preview\config.ini
 ```
 
-A portable copy — the release's zip, unzipped with its `.portable` marker beside the executable — keeps every folder of its own in that same place instead, under `rust-hover-preview\` beside the executable: `config.ini`, `theme`, `engines`, `webview`, `libreoffice` and `.env.local`. Nothing but `%TEMP%` is written on the machine it runs from, and `Start with Windows` still writes its one entry in the registry.
+A portable copy — the release's zip, unzipped with its `.portable` marker beside the executable — keeps every folder of its own in that same place instead, under `rust-hover-preview\` beside the executable: `config.ini`, `theme`, `engines`, `webview`, `libreoffice`, `lang` and `.env.local`. Nothing but `%TEMP%` is written on the machine it runs from, and `Start with Windows` still writes its one entry in the registry.
 
 A `.env.local` beside the executable is read as well — before the one in the folder above — so a diagnostic flag can be set for one copy of the app without touching the machine. Neither file overrides a variable the process was started with.
 
@@ -19,6 +19,7 @@ Example, trimmed:
 [settings]
 ; General
 check_for_updates=true
+language=system
 pin_always_on_top=true
 pin_double_click_center=true
 pin_double_click_reset_size=true
@@ -170,6 +171,7 @@ spinner_delay_ms=250
 ### Look and text
 
 - `theme`: `light`, `dark`, or `custom:<name>`.
+- `language`: `system` (default) or a locale code (e.g. `ja-JP`). `system` follows Windows' UI language (Traditional Chinese locales resolve to Traditional Chinese); an unknown code reads as English while the value is kept. The `lang` folder beside this file is read at start; a language picked in the tray applies at once.
 - `markdown_mode`: show Markdown as `rendered` or `source`.
 - `text_font_scale`: 1–1000%, default `125`; archive lists follow it too.
 - `render_html`: `false` by default.

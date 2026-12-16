@@ -17,7 +17,7 @@ Files beginning with `_` are the app's own and are never listed as languages (an
 
 ## Choosing a language
 
-**System → Language** lists Windows' own language (**System Default**) and every language the build carries or the folder holds, named in its own script from its `_name` with its code beside it. `language = system` (the default) follows Windows' UI language where a file is that language or the same primary language, and English otherwise. A code that names no file reads as English while `config.ini` keeps what was written — and seeds its `<locale>.json` in the folder (see above).
+**System → Language** lists Windows' own language (**System Default**) and every language the build carries or the folder holds, named in its own script from its `_name` with its code beside it. `language = system` (the default) follows Windows' UI language where a file is that language or the same primary language — Traditional Chinese system locales resolving to Traditional Chinese — and English otherwise. A code that names no file reads as English while `config.ini` keeps what was written — and seeds its `<locale>.json` in the folder (see above).
 
 The folder is read once, at the start of the run: an edit to a file in it takes effect the next time the app starts. Picking a language in the tray applies at once, out of the languages the run already has, and seeds the chosen language's file if the folder has none for it yet.
 
@@ -54,7 +54,7 @@ A flat JSON object of keys to text, UTF-8 (a byte-order mark is tolerated, and s
 - **`_name`** — what the language is called in its own script, listed beside its code. Keys beginning with `_` are metadata and are not looked up as words.
 - **Keys** are dotted paths by surface: `tray.` (the tray menu), `kind.` (the preview-kind names), `dialog.`, `pin.` (caption buttons, the pin's own menus and its cards), `card.`, `settings.` (the Custom Preview editor), `tip.` (the editor's tooltips). **Never rename or reuse a key**: a key's spelling is its identity across releases, and a wording change is a change to the value only. Changing a key's name is how a translation is lost. A key whose string is gone from the app is dropped from the English file and is simply ignored in yours.
 - **`{name}` placeholders** are filled by the app: `{version}`, `{label}`, `{count}`, `{name}`, `{key}`, `{code}`, `{percent}`, `{reason}` and so on. A translation must carry the same placeholders as the English line — the words around them can be in any order, which is the point of them. `tests/language_files.rs` holds every baked file to that, and to carrying only keys the English file has.
-- **A partial translation is fine.** Leave a key out and English answers for it; nothing breaks and nothing has to be translated to ship a file. The **Add Missing Keys to File** row lists what a file lacks, and a complete file is what a release's baked translation should be.
+- **A partial translation is fine.** Leave a key out and this build's baked translation of that language answers, then English; nothing breaks and nothing has to be translated to ship a file. The **Add Missing Keys to File** row lists what a file lacks, and a complete file is what a release's baked translation should be.
 - **`(Default)` marks** are built from a template (`{label} (Default)`), like every other composed label: `Enable Preview ({key})`, `Toggle Key ({key})`, `Pin Mode Only ({keys})`, `System (v{version})`, `Update Available (v{version})`, the metadata families and the preview-kind names.
 
 ## Adding a language to the repository
@@ -76,6 +76,6 @@ A flat JSON object of keys to text, UTF-8 (a byte-order mark is tolerated, and s
 
 ## Limits worth knowing
 
-- `language = system` maps Windows' UI language (`GetUserDefaultUILanguage`) to a locale code, matching exactly first and by primary language after (`de-AT` on a machine asking for `de-DE`).
+- `language = system` maps Windows' UI language (`GetUserDefaultUILanguage`) to a locale code, matching exactly first and by primary language after (`de-AT` on a machine asking for `de-DE`), with Chinese split by script first — Traditional (`hant`/`tw`/`hk`/`mo`) locales take the Traditional file, the rest Simplified.
 - A language's script picks the drawing face: Yu Gothic UI for `ja`, Microsoft YaHei UI for `zh`, Malgun Gothic for `ko`, Segoe UI for everything else — where the machine has the face; otherwise Segoe UI with GDI's own font linking. Menus always use Windows' menu font.
 - A tip in the Custom Preview editor is composed when it is shown and read again when the language changes under an open window; the pinned preview's caption tooltip and the find bar's follow the next paint. Nothing needs a restart for a language picked in the tray.
