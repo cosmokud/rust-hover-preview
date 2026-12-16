@@ -229,13 +229,13 @@ const TEXT_MENU_ROWS: [TextMenuRow; 5] = [
 
 impl TextMenuRow {
     /// What the row is written as: a command's own name, and nothing at all on a rule.
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            TextMenuRow::SelectAll => "Select All",
-            TextMenuRow::Copy => "Copy",
-            TextMenuRow::Find => "Find",
-            TextMenuRow::FindNext => "Find Next",
-            TextMenuRow::Separator => "",
+            TextMenuRow::SelectAll => crate::lang::tr!("pin.menu.select_all"),
+            TextMenuRow::Copy => crate::lang::tr!("pin.menu.copy"),
+            TextMenuRow::Find => crate::lang::tr!("pin.menu.find"),
+            TextMenuRow::FindNext => crate::lang::tr!("pin.menu.find_next"),
+            TextMenuRow::Separator => String::new(),
         }
     }
 
@@ -258,7 +258,7 @@ fn text_menu_rows() -> Vec<pin_chrome::MenuRow> {
     TEXT_MENU_ROWS
         .iter()
         .map(|row| pin_chrome::MenuRow {
-            label: row.label().to_string(),
+            label: row.label(),
             mark: row.mark(),
             // The page's own four commands and the rule between them are the page's to answer
             // whenever it is showing: none of them is a road out of the pin (see
@@ -310,12 +310,18 @@ const SEEK_CHOICES: [AudioSeek; 4] = [
     AudioSeek::Random,
 ];
 
-/// What each of the seek choices is listed as: the words the tray lists
-/// the same four under (see `shell::tray::submenus::
-/// pin_mode_audio_seek_label`), without the mark that menu puts on the
-/// default — the card's menu marks the one in force instead (see
-/// `menu_rows`).
-const SEEK_LABELS: [&str; 4] = ["Remember", "From the Start", "From the Middle", "Random"];
+/// What each of the seek choices is listed as: the words the tray lists the same four under (see
+/// `shell::tray::submenus::audio_seek_label`), without the mark that menu puts on the default — the
+/// card's menu marks the one in force instead (see `menu_rows`). Read from the language files where
+/// the flyout is built, so the card's menu and the tray's say the same words in the same language.
+fn seek_choice_label(choice: AudioSeek) -> String {
+    match choice {
+        AudioSeek::Remember => crate::lang::tr!("tray.audio_seek.remember"),
+        AudioSeek::Start => crate::lang::tr!("tray.audio_seek.start"),
+        AudioSeek::Middle => crate::lang::tr!("tray.audio_seek.middle"),
+        AudioSeek::Random => crate::lang::tr!("tray.audio_seek.random"),
+    }
+}
 
 /// One row of the card's menu, named rather than numbered: the rows a hand counts are the
 /// rows themselves, and the number one of them sits at moves the moment another is put in
@@ -422,26 +428,26 @@ impl PinMenuRow {
     /// the way the bubble's own hold is (see `bubble_menu_row_label`): `Pause` while the sound is
     /// playing and `Play` while it is held — the same answer the card's own play button gives
     /// (see `a_sound_is_playing`).
-    fn label(self, playing: bool) -> &'static str {
+    fn label(self, playing: bool) -> String {
         match self {
-            PinMenuRow::Playlist => "Playlist",
-            PinMenuRow::ToBubble => "To Bubble",
-            PinMenuRow::Detach => "Detach Window",
-            PinMenuRow::ToTaskbar => "To Taskbar",
-            PinMenuRow::Close => "Close",
-            PinMenuRow::Separator => "",
-            PinMenuRow::Pause if playing => "Pause",
-            PinMenuRow::Pause => "Play",
-            PinMenuRow::NextFile => "Next File",
-            PinMenuRow::PreviousFile => "Previous File",
-            PinMenuRow::Shuffle => "Shuffle",
-            PinMenuRow::EndOfFile => "End of File",
-            PinMenuRow::HoverSeek => "Hover Seek",
-            PinMenuRow::PinModeSeek => "Pin Mode Seek",
-            PinMenuRow::OpenInDefaultApp => "Open in Default App",
-            PinMenuRow::OpenWithList => "Open With...",
-            PinMenuRow::OpenPath => "Open Path",
-            PinMenuRow::Details => "Details...",
+            PinMenuRow::Playlist => crate::lang::tr!("pin.menu.playlist"),
+            PinMenuRow::ToBubble => crate::lang::tr!("pin.menu.to_bubble"),
+            PinMenuRow::Detach => crate::lang::tr!("pin.menu.detach"),
+            PinMenuRow::ToTaskbar => crate::lang::tr!("pin.menu.to_taskbar"),
+            PinMenuRow::Close => crate::lang::tr!("pin.menu.close"),
+            PinMenuRow::Separator => String::new(),
+            PinMenuRow::Pause if playing => crate::lang::tr!("pin.menu.pause"),
+            PinMenuRow::Pause => crate::lang::tr!("pin.menu.play"),
+            PinMenuRow::NextFile => crate::lang::tr!("pin.menu.next_file"),
+            PinMenuRow::PreviousFile => crate::lang::tr!("pin.menu.previous_file"),
+            PinMenuRow::Shuffle => crate::lang::tr!("pin.menu.shuffle"),
+            PinMenuRow::EndOfFile => crate::lang::tr!("pin.menu.end_of_file"),
+            PinMenuRow::HoverSeek => crate::lang::tr!("pin.menu.hover_seek"),
+            PinMenuRow::PinModeSeek => crate::lang::tr!("pin.menu.pin_mode_seek"),
+            PinMenuRow::OpenInDefaultApp => crate::lang::tr!("pin.menu.open_in_default_app"),
+            PinMenuRow::OpenWithList => crate::lang::tr!("pin.menu.open_with_list"),
+            PinMenuRow::OpenPath => crate::lang::tr!("pin.menu.open_path"),
+            PinMenuRow::Details => crate::lang::tr!("pin.menu.details"),
         }
     }
 
@@ -507,7 +513,7 @@ pub(super) fn menu_rows(detached: bool) -> Vec<pin_chrome::MenuRow> {
     PIN_MENU_ROWS
         .iter()
         .map(|row| pin_chrome::MenuRow {
-            label: row.label(playing).to_string(),
+            label: row.label(playing),
             mark: row.mark(),
             disabled: *row == PinMenuRow::Detach && detached,
         })
@@ -523,10 +529,16 @@ const END_OF_FILE_CHOICES: [PinEndOfFile; 3] = [
     PinEndOfFile::Continue,
 ];
 
-/// What each of the end-of-file choices is listed as: the words the tray lists
-/// the same three under, without the mark that menu puts on the default — the
-/// card's menu marks the one in force instead (see `end_of_file_rows`).
-const END_OF_FILE_LABELS: [&str; 3] = ["Pause", "Loop", "Jump"];
+/// What each of the end-of-file choices is listed as: the words the tray lists the same three
+/// under, without the mark that menu puts on the default — the card's menu marks the one in force
+/// instead (see `end_of_file_rows`). The tray's own keys, read where the flyout is built.
+fn end_of_file_choice_label(choice: PinEndOfFile) -> String {
+    match choice {
+        PinEndOfFile::Pause => crate::lang::tr!("tray.end_of_file.pause"),
+        PinEndOfFile::Loop => crate::lang::tr!("tray.end_of_file.loop"),
+        PinEndOfFile::Continue => crate::lang::tr!("tray.end_of_file.continue"),
+    }
+}
 
 /// The rows the End of File row's flyout holds: the three ends the pin can have, in the order
 /// the tray lists them in, with the one the pin plays by carrying its disc.
@@ -542,9 +554,8 @@ pub(super) fn end_of_file_rows() -> Vec<pin_chrome::MenuRow> {
     let current = pin_mode_audio_end_of_file();
     END_OF_FILE_CHOICES
         .iter()
-        .zip(END_OF_FILE_LABELS)
-        .map(|(choice, label)| pin_chrome::MenuRow {
-            label: label.to_string(),
+        .map(|choice| pin_chrome::MenuRow {
+            label: end_of_file_choice_label(*choice),
             // A choice a pin plays by is one a window of any kind has: what became of the window is
             // no part of the sound in it (see `pin_chrome::MenuRow::disabled`).
             disabled: false,
@@ -560,9 +571,8 @@ pub(super) fn end_of_file_rows() -> Vec<pin_chrome::MenuRow> {
 fn seek_choice_rows(current: AudioSeek) -> Vec<pin_chrome::MenuRow> {
     SEEK_CHOICES
         .iter()
-        .zip(SEEK_LABELS)
-        .map(|(choice, label)| pin_chrome::MenuRow {
-            label: label.to_string(),
+        .map(|choice| pin_chrome::MenuRow {
+            label: seek_choice_label(*choice),
             // A seek choice is a choice a window of any kind has (see `pin_chrome::MenuRow::disabled`).
             disabled: false,
             mark: if *choice == current {

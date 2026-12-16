@@ -12,7 +12,7 @@ use super::defaults::{
     DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS,
     DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH, DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GRID_CRAFT_PATH,
     DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
-    DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA,
+    DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_LANGUAGE, DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA,
     DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
     DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_OFFICE_ENGINE,
@@ -578,6 +578,12 @@ pub struct AppConfig {
     /// cannot be mistaken for each other.
     pub ttc_face: u32,
     pub theme: TextTheme,
+    /// The language the UI is written in: `system` (what a fresh installation starts at) for
+    /// Windows' own UI language, or a locale code such as `ja-JP` for a language file — baked into
+    /// the binary or dropped into the `lang` folder beside `config.ini`. A code no loaded file
+    /// answers to reads as English while the value stays in the file, the way an unreadable
+    /// theme's name does (see `lang`).
+    pub language: String,
     pub markdown_mode: MarkdownMode,
     /// Whether a page of HTML is drawn by the browser engine instead of shown as its
     /// markup.
@@ -1036,6 +1042,7 @@ impl Default for AppConfig {
             text_scale: DEFAULT_TEXT_SCALE,
             ttc_face: DEFAULT_TTC_FACE,
             theme: TextTheme::Light,
+            language: DEFAULT_LANGUAGE.to_string(),
             markdown_mode: MarkdownMode::Rendered,
             render_html: DEFAULT_RENDER_HTML,
             image_preview_enabled: true,

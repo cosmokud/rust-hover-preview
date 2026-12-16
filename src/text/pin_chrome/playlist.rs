@@ -1106,7 +1106,14 @@ fn paint_search(
     let mut boxes = Vec::new();
 
     if search.text.is_empty() {
-        painter.draw(PLACEHOLDER, text_left, run, &style, muted, plate);
+        painter.draw(
+            &crate::lang::tr!("pin.playlist.search"),
+            text_left,
+            run,
+            &style,
+            muted,
+            plate,
+        );
         // The placeholder is drawn as one run, so the box it filled is the whole of what the band's
         // seal has to give back.
         boxes.push(run);
@@ -1333,7 +1340,7 @@ fn styled(level: u8) -> text_paint::TextStyle {
         underline: false,
         strike: false,
         level,
-        face: ROW_FACE,
+        face: row_face(),
     }
 }
 
@@ -1389,10 +1396,6 @@ const ROW_PIXELS: f32 = 44.0;
 /// reaches for, not a bar the band is built around, so it is kept to the height of a row's own note
 /// rather than of a row.
 const SEARCH_PIXELS: f32 = 24.0;
-
-/// What an empty field says, in the muted ink and nothing else: it is a note about what the field is
-/// for rather than a character it holds.
-const PLACEHOLDER: &str = "Search names";
 
 /// How wide the caret bar is: a hairline of accent rather than a stem, because it stands between
 /// characters and is read as the place the next one lands rather than as a mark of its own.
@@ -1468,7 +1471,10 @@ const NAME_GAP_PIXELS: f32 = 5.0;
 
 /// The face a row is set in: the one Windows writes a window's title in, which is the caption's
 /// own, so a row of a band and the strip above the card read as one window.
-const ROW_FACE: &str = "Segoe UI";
+/// The playlist row's face: the one the language in force is drawn in (see `lang::ui_face`).
+fn row_face() -> &'static str {
+    crate::lang::ui_face()
+}
 
 /// The level the card's own name is set at, and the body level under it — the card's two, so a
 /// row is a card's line of the same two sizes.

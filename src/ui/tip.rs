@@ -66,25 +66,34 @@ use super::custom_preview_settings::{
 /// value in its dropped list says, so `Capture Method` explains the road it is set to and
 /// `In-Process Hook` explains the road it is.
 pub(super) struct Wording {
-    /// The tip for the control itself.
-    pub(super) whole: &'static str,
+    /// The tip for the control itself, in the language the window was opened in — and read again
+    /// when the language changes under an open window, since the table is built on demand rather
+    /// than once at the start (see `editor`).
+    pub(super) whole: String,
     /// The tip for each value of a list, in the order the list holds them.
-    pub(super) values: &'static [&'static str],
+    pub(super) values: Vec<String>,
 }
 
 /// A wording with one sentence and no values, for the controls that are one thing rather than a list.
-pub(super) const fn one(whole: &'static str) -> Wording {
-    Wording { whole, values: &[] }
+pub(super) fn one(whole: String) -> Wording {
+    Wording {
+        whole,
+        values: Vec::new(),
+    }
 }
 
 /// A wording whose control is a list: the control's own sentence, then one per value.
-pub(super) const fn listed(whole: &'static str, values: &'static [&'static str]) -> Wording {
+pub(super) fn listed(whole: String, values: Vec<String>) -> Wording {
     Wording { whole, values }
 }
 
 /// The sentence for a value of a list, or the control's own where the list has no entry for it.
-pub(super) fn value_or_whole(wording: &Wording, index: usize) -> &'static str {
-    wording.values.get(index).copied().unwrap_or(wording.whole)
+pub(super) fn value_or_whole(wording: &Wording, index: usize) -> &str {
+    wording
+        .values
+        .get(index)
+        .map(String::as_str)
+        .unwrap_or(wording.whole.as_str())
 }
 
 /// Every control's own sentence: what the row is for rather than what it is called.
@@ -94,219 +103,140 @@ pub(super) fn value_or_whole(wording: &Wording, index: usize) -> &'static str {
 /// launcher's window not being the launched pid's, `Sibling Windows` about a splash nobody asked for.
 pub(super) fn editor(id: i32) -> Option<Wording> {
     Some(match id {
-        ID_TITLEBAR_MINIMIZE => one("Put the editor away in the taskbar."),
-        ID_TITLEBAR_MAXIMIZE => one("Fill the screen with the editor, or put it back to its own size."),
-        ID_TITLEBAR_CLOSE => one("Close the editor. Every field was saved as it was left."),
-        ID_SEARCH => one(
-            "Narrow the list to the presets whose name holds what is typed here. An empty box puts \
-             every preset back on it.",
-        ),
-        ID_ADD => one("Start a new preset: no program and no extensions, nothing looked up yet."),
-        ID_LIST => one(
-            "Every preset, top first. A name higher up wins an extension two of them claim. Drag a \
-             row to move it; the pill on the right turns that preset on or off without opening it.",
-        ),
-        ID_ENABLED => one(
-            "Whether this preset is used at all. Off keeps it written and hands its extensions back \
-             to the built-in previewers.",
-        ),
-        ID_NAME => one(
-            "What the preset is called in this list and in config.ini. A preset needs a name to be \
-             saved, and two presets may not share one.",
-        ),
-        ID_EXTENSIONS => one(
-            "The extensions this preset claims, comma-separated, without their dots: psd, xcf. A name \
-             here outranks every list the app ships.",
-        ),
-        ID_EXE => one(
-            "The program started for a claimed file, and the program whose window becomes the preview. \
-             A path pasted with Copy as path keeps its quotes off.",
-        ),
-        ID_BROWSE => one("Pick the program with the system's own file dialog."),
-        ID_ARGUMENTS => one(
-            "Three placeholders stand where the file goes. {file} is the path in this preset's own \
-             Path Method spelling; {path} is the plain Windows path whatever that row says; {url} is \
-             a file:// URL, for a program that will only take one. Any of them may be named more \
-             than once, or sit inside a value as --input={file}. Where none of the three appears \
-             the path is appended last, in {file}'s own spelling; a brace group that is none of the \
-             three is left exactly as written, so a file named {url}.mkv keeps its name. Quotes group \
-             an argument, backslashes escape them.",
-        ),
-        ID_PATH_METHOD => listed(
-            "How the file is spelled where Arguments stands it, and where it is appended with no \
-             placeholder written. A program that says it cannot open the stream is usually a program \
-             handed a path where it wanted a URL, or the other way round.",
-            PATH_METHOD_WORDS,
-        ),
+        ID_TITLEBAR_MINIMIZE => one(crate::lang::tr!("tip.titlebar_minimize")),
+        ID_TITLEBAR_MAXIMIZE => one(crate::lang::tr!("tip.titlebar_maximize")),
+        ID_TITLEBAR_CLOSE => one(crate::lang::tr!("tip.titlebar_close")),
+        ID_SEARCH => one(crate::lang::tr!("tip.search")),
+        ID_ADD => one(crate::lang::tr!("tip.add")),
+        ID_LIST => one(crate::lang::tr!("tip.list")),
+        ID_ENABLED => one(crate::lang::tr!("tip.enabled")),
+        ID_NAME => one(crate::lang::tr!("tip.name")),
+        ID_EXTENSIONS => one(crate::lang::tr!("tip.extensions")),
+        ID_EXE => one(crate::lang::tr!("tip.exe")),
+        ID_BROWSE => one(crate::lang::tr!("tip.browse")),
+        ID_ARGUMENTS => one(crate::lang::tr!("tip.arguments")),
+        ID_PATH_METHOD => listed(crate::lang::tr!("tip.path_method"), path_method_words()),
         ID_CAPTURE_TECHNIQUE => listed(
-            "How the program's window is kept off the screen while its picture is the preview. Each \
-             choice is a different road to that one end.",
-            CAPTURE_TECHNIQUE_WORDS,
+            crate::lang::tr!("tip.capture_technique"),
+            capture_technique_words(),
         ),
-        ID_CHILD_SCOPE => listed(
-            "How far past the program this app may look for the window, and so how far it may hide, \
-             and on teardown end, a process you never named.",
-            CHILD_SCOPE_WORDS,
-        ),
-        ID_BROKER_FALLBACK => one(
-            "Adopt a window begun by something other than the program itself: Windows 11's Paint is \
-             started by an activator, and an installer's stub exits once the real program is up. Off \
-             unless asked for, because that pid is one you never named.",
-        ),
+        ID_CHILD_SCOPE => listed(crate::lang::tr!("tip.child_scope"), child_scope_words()),
+        ID_BROKER_FALLBACK => one(crate::lang::tr!("tip.broker_fallback")),
         ID_SIBLING_WINDOWS => listed(
-            "What happens to the program's other windows while one of them is the picture.",
-            SIBLING_WINDOW_WORDS,
+            crate::lang::tr!("tip.sibling_windows"),
+            sibling_window_words(),
         ),
         ID_PICTURE_WINDOW => listed(
-            "Which of the program's windows is the picture, where it made more than one a document \
-             could be drawn in. The other remains a window of its own; Sibling Windows says what \
-             happens to it.",
-            PICTURE_WINDOW_WORDS,
+            crate::lang::tr!("tip.picture_window"),
+            picture_window_words(),
         ),
         ID_PROMOTION_TECHNIQUE => listed(
-            "What the pin key does with this preview.",
-            PROMOTION_TECHNIQUE_WORDS,
+            crate::lang::tr!("tip.promotion_technique"),
+            promotion_technique_words(),
         ),
-        ID_PLACEMENT => listed(
-            "Where the window sits, and what happens when the program has an opinion of its own.",
-            PLACEMENT_WORDS,
-        ),
-        ID_WINDOW_MODE => listed(
-            "Whether the preview keeps the program's own frame.",
-            WINDOW_MODE_WORDS,
-        ),
-        ID_SCALING => listed(
-            "How large the picture is drawn in the hover.",
-            SCALING_WORDS,
-        ),
-        ID_SCALING_PERCENT => one(
-            "The share of the room beside the item the preview takes, cut to the file's own shape. Up \
-             and down step by one; a field pasted as one wrapped run of flags is unwrapped.",
-        ),
-        ID_SCALING_UP => one("One percent more of the room."),
-        ID_SCALING_DOWN => one("One percent less of the room."),
-        ID_VOLUME_ENABLED => one(
-            "Set this program's own volume while its preview is up, on every audio session its \
-             processes hold. Off leaves the Windows mixer alone.",
-        ),
-        ID_VOLUME => one("The level a preview of this preset is played at."),
-        ID_VOLUME_VALUE => one("The level a preview of this preset is played at, typed. Up and down step by one."),
-        ID_VOLUME_UP => one("One percent louder."),
-        ID_VOLUME_DOWN => one("One percent quieter."),
-        ID_DELETE => one("Delete this preset from config.ini. It asks first, and nothing here puts it back."),
-        ID_CLOSE_BUTTON => one("Close the editor. Every field was saved as it was left."),
-        ID_STATUS => one(
-            "What the last save said: empty when it went through, and the reason the window is \
-             holding what it holds when it did not.",
-        ),
+        ID_PLACEMENT => listed(crate::lang::tr!("tip.placement"), placement_words()),
+        ID_WINDOW_MODE => listed(crate::lang::tr!("tip.window_mode"), window_mode_words()),
+        ID_SCALING => listed(crate::lang::tr!("tip.scaling"), scaling_words()),
+        ID_SCALING_PERCENT => one(crate::lang::tr!("tip.scaling_percent")),
+        ID_SCALING_UP => one(crate::lang::tr!("tip.scaling_up")),
+        ID_SCALING_DOWN => one(crate::lang::tr!("tip.scaling_down")),
+        ID_VOLUME_ENABLED => one(crate::lang::tr!("tip.volume_enabled")),
+        ID_VOLUME => one(crate::lang::tr!("tip.volume")),
+        ID_VOLUME_VALUE => one(crate::lang::tr!("tip.volume_value")),
+        ID_VOLUME_UP => one(crate::lang::tr!("tip.volume_up")),
+        ID_VOLUME_DOWN => one(crate::lang::tr!("tip.volume_down")),
+        ID_DELETE => one(crate::lang::tr!("tip.delete")),
+        ID_CLOSE_BUTTON => one(crate::lang::tr!("tip.close_button")),
+        ID_STATUS => one(crate::lang::tr!("tip.status")),
         _ => return None,
     })
 }
 
 /// `Path Method`, value by value, in the order `PATH_METHODS` holds them.
-const PATH_METHOD_WORDS: &[&str] = &[
-    "E:\\Videos\\a b.mkv — the path as Windows writes it. What every preset did before this row \
-     existed, and what a program that takes a path rather than a URL wants.",
-    "file:///E:/Videos/a%20b.mkv — separators turned round and what a URL may not carry escaped, \
-     with a share written file://server/share/…. What VLC, mpv's URL handling and most programs \
-     that take a stream address want; handed a backslashed path they answer that they cannot open \
-     the MRL.",
-    "E:/Videos/a b.mkv — the separators turned round and nothing escaped. For a program that reads / \
-     but treats a backslash as an escape character in its own arguments, such as ffmpeg's option \
-     parser.",
-    "E:\\VIDEO~1\\A~1.MKV — the volume's own 8.3 name, which has no spaces and no non-ASCII in it. For \
-     an old program that splits its command line on spaces. A volume that keeps no 8.3 names, and a \
-     file that is already short, are handed the plain path instead.",
-    "file:///E:/Videos/a b.mkv — the URL with nothing escaped. For the rare program that takes a URL \
-     and then hands %20 to the filesystem as those four characters rather than as a space.",
-];
+fn path_method_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.path_method.0"),
+        crate::lang::tr!("tip.path_method.1"),
+        crate::lang::tr!("tip.path_method.2"),
+        crate::lang::tr!("tip.path_method.3"),
+        crate::lang::tr!("tip.path_method.4"),
+    ]
+}
 
 /// `Capture Method`, value by value, in the order `CAPTURE_TECHNIQUES` holds them.
-const CAPTURE_TECHNIQUE_WORDS: &[&str] = &[
-    "The only road that never puts the window on the screen at all: custom_preview_hook.dll is \
-     loaded into the program while it is still suspended, and it cloaks its window and locks its \
-     rectangle from inside, before the compositor sees it. Needs the .dll beside the executable; \
-     without it this falls back to Invisible Layered.",
-    "The window is made fully transparent with WS_EX_LAYERED at 1/255 alpha rather than hidden: it \
-     is still composed, so the Shell can still draw it, but no pixel of it reaches the screen.",
-    "The window stands on the monitor behind an opaque window of this app's that covers it, and the \
-     preview is that window's picture of it. On-screen, so the compositor always has it.",
-    "The window is parked past the edge of every display and the preview is drawn from it there. The \
-     simplest road, and the one furthest from the pointer.",
-    "The window is staged past every display, given a moment to settle, then revealed in place in \
-     one step across a compositor flush — so nothing of it is ever seen arriving.",
-    "The program's own window is placed at the preview's box, click-through and topmost, with no \
-     picture of this app's and no thumbnail. The fastest, and the only one where the program is the \
-     window you see.",
-];
+fn capture_technique_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.capture_technique.0"),
+        crate::lang::tr!("tip.capture_technique.1"),
+        crate::lang::tr!("tip.capture_technique.2"),
+        crate::lang::tr!("tip.capture_technique.3"),
+        crate::lang::tr!("tip.capture_technique.4"),
+        crate::lang::tr!("tip.capture_technique.5"),
+    ]
+}
 
 /// `Child Processes`, value by value.
-const CHILD_SCOPE_WORDS: &[&str] = &[
-    "Only the process this app started. No tree walk, no job members, and the hook is never written \
-     into a child. A launcher or a packaged app then has no window to find.",
-    "The program and whatever it started directly. Covers a one-level stub and a program that hands \
-     its file to a single helper.",
-    "The program and everything below it, as deep as the parent links go. What every preset did \
-     before this row existed, and what a launcher's grandchild needs.",
-];
+fn child_scope_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.child_scope.0"),
+        crate::lang::tr!("tip.child_scope.1"),
+        crate::lang::tr!("tip.child_scope.2"),
+    ]
+}
 
 /// `Sibling Windows`, value by value.
-const SIBLING_WINDOW_WORDS: &[&str] = &[
-    "The program's other windows are left alone. A splash or an About box will stand over the \
-     listing for as long as the program keeps it.",
-    "Every candidate is cloaked while the window is being picked, and nothing is hidden afterwards. \
-     The splash is never composited, and it stays where it is.",
-    "Cloaked while the window is picked, then hidden once the picture is up. A modal dialog is closed \
-     instead of hidden, because hiding one leaves the window that asked for it disabled.",
-];
+fn sibling_window_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.sibling_window.0"),
+        crate::lang::tr!("tip.sibling_window.1"),
+        crate::lang::tr!("tip.sibling_window.2"),
+    ]
+}
 
 /// `Picture Window`, value by value.
-const PICTURE_WINDOW_WORDS: &[&str] = &[
-    "The largest window the program made that a picture could be drawn in, and nothing else \
-     considered. Right for a program that makes its document window first or biggest — and what \
-     MPV Player's own helper window wins, because this app hands it the preview's box.",
-    "Of the windows of that same size class, the one the program made last, once it has stopped \
-     making them. Right for a program whose own helper comes up first and larger: MPV Player's \
-     mpv.exe is built with SMTC support, and its `mpv smtc` window is born 200 ms before the film \
-     and is handed the preview's own box, so Largest adopts the helper and the preview is a white \
-     still frame. A program with only one window of that size class is adopted at once, so nothing \
-     waits for a choice there is to make; the wait is only between two windows of one size class.",
-];
+fn picture_window_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.picture_window.0"),
+        crate::lang::tr!("tip.picture_window.1"),
+    ]
+}
 
 /// `Promotion`, value by value.
-const PROMOTION_TECHNIQUE_WORDS: &[&str] = &[
-    "The preview becomes the window: the running program's window is detached, uncloaked and \
-     placed where the hover was, with its own frame back. Falls back to a fresh launch when cold.",
-    "The preview ends and the file is opened in an untouched new process, the way the program would \
-     have opened it from Explorer.",
-];
+fn promotion_technique_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.promotion_technique.0"),
+        crate::lang::tr!("tip.promotion_technique.1"),
+    ]
+}
 
 /// `Placement`, value by value.
-const PLACEMENT_WORDS: &[&str] = &[
-    "The window is placed once at Tray -> Placement's box and trusted to stay there.",
-    "The window is put back whenever it drifts, and shifted clear of the pointer where the program's \
-     own minimum size makes the box overlap the hand.",
-    "The same enforcement from inside the program, through the hook: a resize, a move, a maximize \
-     and a foreground grab are refused where the program attempts them. Needs the .dll.",
-];
+fn placement_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.placement.0"),
+        crate::lang::tr!("tip.placement.1"),
+        crate::lang::tr!("tip.placement.2"),
+    ]
+}
 
 /// `Window`, value by value.
-const WINDOW_MODE_WORDS: &[&str] = &[
-    "The program's own frame is kept and the whole window is drawn, frame included.",
-    "The frame is stripped and only the client area is drawn, so the picture is the document and \
-     nothing else.",
-];
+fn window_mode_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.window_mode.0"),
+        crate::lang::tr!("tip.window_mode.1"),
+    ]
+}
 
 /// `Scaling`, value by value.
-const SCALING_WORDS: &[&str] = &[
-    "Whatever the tray's own Scaling row says for this kind of file — what every preview did before \
-     a preset could say otherwise.",
-    "The whole of the room beside the item, cut to the file's own shape.",
-    "The room, at the display's own size rather than the file's full width.",
-    "Three quarters of that room.",
-    "Half of that room.",
-    "A share typed into the box beside this one.",
-];
+fn scaling_words() -> Vec<String> {
+    vec![
+        crate::lang::tr!("tip.scaling.0"),
+        crate::lang::tr!("tip.scaling.1"),
+        crate::lang::tr!("tip.scaling.2"),
+        crate::lang::tr!("tip.scaling.3"),
+        crate::lang::tr!("tip.scaling.4"),
+        crate::lang::tr!("tip.scaling.5"),
+    ]
+}
 
 /// How many `(id, Wording)` pairs the editor explains, for the test that holds the table to the
 /// control tree rather than to a count in a comment.
@@ -351,17 +281,17 @@ pub(super) const EXPLAINED: &[i32] = &[
 /// `index` is the value a control's own box shows — one sender, one sentence — and `edit_hint` is what
 /// a run under a combo's list says instead: the same words, read from the same place, so the box and
 /// the list never disagree about what a value is.
-pub(super) fn combo(id: i32, index: Option<usize>) -> Option<&'static str> {
+pub(super) fn combo(id: i32, index: Option<usize>) -> Option<String> {
     let wording = editor(id)?;
-    Some(row(&wording, index))
+    Some(row(&wording, index).to_string())
 }
 
 /// The statement a hovered list row makes for a combo: the value's own sentence, and the control's
 /// when the row is no row at all (`CB_GETCURSEL` answering nothing).
-pub(super) fn row(wording: &Wording, index: Option<usize>) -> &'static str {
+pub(super) fn row(wording: &Wording, index: Option<usize>) -> &str {
     match index {
         Some(index) => value_or_whole(wording, index),
-        None => wording.whole,
+        None => wording.whole.as_str(),
     }
 }
 
@@ -1283,9 +1213,9 @@ mod tests {
             }
             // A value picked from the box and a row picked from the list say the same thing.
             for index in 0..count {
-                assert_eq!(combo(id, Some(index)), Some(wording.values[index]));
+                assert_eq!(combo(id, Some(index)), Some(wording.values[index].clone()));
             }
-            assert_eq!(combo(id, None), Some(wording.whole));
+            assert_eq!(combo(id, None), Some(wording.whole.clone()));
         }
 
         // A value the list has no entry for falls back to the control's own sentence rather than

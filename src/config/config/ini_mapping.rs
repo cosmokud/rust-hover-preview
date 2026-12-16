@@ -13,9 +13,9 @@ use super::defaults::{
     parse_text_font_scale, sanitize_animated_fps_max, sanitize_animated_webp_budget_mb,
     sanitize_audio_mark_offset_y, sanitize_decode_budget_gb, sanitize_document_cache_mb,
     sanitize_general_disk_cache_mb, sanitize_hdr_exposure, sanitize_image_cache_mb,
-    sanitize_image_disk_cache_mb, sanitize_others_cache_mb, sanitize_pin_zoom_bounce_ms,
-    sanitize_pin_zoom_bounce_power, sanitize_pin_zoom_bounce_speed_ms, sanitize_program_path,
-    sanitize_spinner_delay_ms, sanitize_text_font_scale_percent,
+    sanitize_image_disk_cache_mb, sanitize_language, sanitize_others_cache_mb,
+    sanitize_pin_zoom_bounce_ms, sanitize_pin_zoom_bounce_power, sanitize_pin_zoom_bounce_speed_ms,
+    sanitize_program_path, sanitize_spinner_delay_ms, sanitize_text_font_scale_percent,
     sanitize_text_scroll_far_edge_grace_pixels, sanitize_tick_ms, sanitize_ttc_face,
     sanitize_update_check_hours, sanitize_volume, sanitize_webp_playback_fps, CONFIG_SECTION,
 };
@@ -496,6 +496,7 @@ impl AppConfig {
             Some(sanitize_ttc_face(self.ttc_face).to_string()),
         );
         ini.set(CONFIG_SECTION, "theme", Some(self.theme.as_str()));
+        ini.set(CONFIG_SECTION, "language", Some(self.language.clone()));
         ini.set(
             CONFIG_SECTION,
             "markdown_mode",
@@ -1379,6 +1380,13 @@ impl AppConfig {
             if let Some(theme) = TextTheme::resolve(&value) {
                 self.theme = theme;
             }
+        }
+        // The language is read as written rather than resolved here: what a code answers to is
+        // `lang`'s question, asked once at the start and again when the tray writes the row, and a
+        // code no loaded file answers to is kept in the file the way an unreadable theme's name is
+        // (see `lang::resolve`).
+        if let Some(value) = ini.get(CONFIG_SECTION, "language") {
+            self.language = sanitize_language(&value);
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "markdown_mode") {
             if let Some(mode) = MarkdownMode::from_str(&value) {

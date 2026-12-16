@@ -14,6 +14,7 @@ You don't need to write code to help. Useful contributions include:
 - Suggesting new features or improvements.
 - Improving documentation (README, comments, guides).
 - Fixing bugs or implementing features.
+- Translating the UI — languages are JSON files under `lang/`; see [docs/translations.md](docs/translations.md). A partial translation is welcome.
 - Testing preview builds and reporting what you find.
 
 ## Before you start

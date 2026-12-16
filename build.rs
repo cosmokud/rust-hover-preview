@@ -8,6 +8,10 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    // The language files are part of the binary rather than files it reads at run time (see
+    // `bake_languages` below), so a language edited without this line reaching the build script
+    // is a build that keeps carrying the old words.
+    println!("cargo:rerun-if-changed=lang");
 
     // No process-killing here: ending a running app belongs to the scripts that build
     // the final binary (`scripts/build-release.ps1`, `build-installers.ps1`). A build
@@ -22,6 +26,8 @@ fn main() {
     // disagree.
     let commit = the_commit();
     println!("cargo:rustc-env=RHP_COMMIT={commit}");
+
+    bake_languages();
 
     // The resources belong to the Windows executable this tree links, and Windows is the only
     // host it is built on, so the gate is on the host. Should that stop being true, it has to
@@ -91,6 +97,167 @@ fn main() {
             resource_file.display()
         );
     }
+}
+
+/// The language files this build carries, turned into the tables `crate::lang` reads.
+///
+/// Every `lang/<locale>.json` beside this script is baked into the binary: the folder's contents
+/// are the whole of the list, the way a row of `SETTING_GROUPS` is the whole of where a setting
+/// appears, so adding a language is dropping a file in rather than remembering a second place that
+/// names it. A name beginning with `_` is not a language: the app's own files are never
+/// translations of anything.
+///
+/// The English file is the template every other one is written against: its keys are the list
+/// `KEYS` hands the compiler, which is what makes `tr!("…")` a compile error for a key no file
+/// carries rather than a blank label at the first hover that reads it.
+///
+/// A file that will not parse, a value that is not a string, or a missing `_name` fails the build
+/// here rather than at the first preview: a baked language is part of the binary, so a baked
+/// language the binary cannot read is a build fault rather than a setting somebody got wrong.
+/// A file in the user's folder is read by `lang` at run time and is never allowed to fail anything
+/// — a broken one simply translates nothing (see `lang::from_folder`).
+fn bake_languages() {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let manifest =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let lang_dir = manifest.join("lang");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let baked_dir = out_dir.join("lang");
+    let _ = fs::remove_dir_all(&baked_dir);
+    fs::create_dir_all(&baked_dir).expect("a folder for the baked languages");
+
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(&lang_dir).unwrap_or_else(|e| panic!("could not list `lang`: {e}"));
+    for entry in entries {
+        let entry = entry.expect("a readable entry in `lang`");
+        let path = entry.path();
+        let is_json = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !is_json || stem.starts_with('_') {
+            continue;
+        }
+        if !is_locale_code(&stem) {
+            panic!(
+                "`lang/{}` is not named for a locale: a language file is `<locale>.json` \
+                 (for example `ja-JP.json`), and a file the app is not to list as a language \
+                 begins with `_`",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+            );
+        }
+        files.push((stem, path));
+    }
+    files.sort_by_key(|file| file.0.to_lowercase());
+
+    let mut english: BTreeMap<String, String> = BTreeMap::new();
+    let mut has_english = false;
+    let mut baked: Vec<String> = Vec::new();
+
+    for (locale, path) in &files {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let text = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("`lang/{name}` could not be read: {e}"));
+        let parsed = parse_language(&text, &name);
+        let display = parsed.get("_name").map(String::as_str).unwrap_or("");
+        if display.trim().is_empty() {
+            panic!(
+                "`lang/{name}` carries no `_name`: the name is what the language is listed \
+                 under, in its own script, beside its code"
+            );
+        }
+        if locale == "en-US" {
+            has_english = true;
+            english = parsed;
+        }
+        fs::write(baked_dir.join(format!("{locale}.json")), &text)
+            .unwrap_or_else(|e| panic!("`lang/{name}` could not be copied into the build: {e}"));
+        baked.push(locale.clone());
+    }
+
+    if !has_english {
+        panic!("`lang/en-US.json` is missing: it is the template every other language and every `tr!` key is checked against");
+    }
+
+    let mut keys: Vec<&String> = english.keys().filter(|key| !key.starts_with('_')).collect();
+    keys.sort();
+    if keys.is_empty() {
+        panic!("`lang/en-US.json` carries no string to translate");
+    }
+
+    let mut generated = String::new();
+    generated.push_str(
+        "// Generated by build.rs from `lang/*.json`. Do not edit: edit the file in `lang/`.\n",
+    );
+    generated.push_str("static BAKED: &[(&str, &str)] = &[\n");
+    for locale in &baked {
+        generated.push_str(&format!(
+            "    ({locale:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/lang/{locale}.json\"))),\n"
+        ));
+    }
+    generated.push_str("];\n");
+    generated.push_str("const KEYS: &[&str] = &[\n");
+    for key in &keys {
+        generated.push_str(&format!("    {key:?},\n"));
+    }
+    generated.push_str("];\n");
+    fs::write(out_dir.join("lang_baked.rs"), generated)
+        .expect("the generated language table is written");
+}
+
+/// One baked language file, read as `key -> text`. Every value is a string: a language file holds
+/// words and nothing else, and a number or a nested object is a file that would read as no
+/// translation at all rather than as one word the app could use.
+fn parse_language(text: &str, file: &str) -> std::collections::BTreeMap<String, String> {
+    use std::collections::BTreeMap;
+
+    let value: serde_json::Value =
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("`lang/{file}` is not JSON: {e}"));
+    let object = value.as_object().unwrap_or_else(|| {
+        panic!("`lang/{file}` holds a JSON object at the top level, not another kind of value")
+    });
+
+    let mut map = BTreeMap::new();
+    for (key, value) in object {
+        let string = value.as_str().unwrap_or_else(|| {
+            panic!(
+                "`lang/{file}`: `{key}` is not a string — every entry of a language file is text"
+            )
+        });
+        map.insert(key.clone(), string.to_string());
+    }
+    map
+}
+
+/// Whether a file stem is a locale code rather than a name: two or three letters, then zero or
+/// more alphanumeric subtags of two to eight characters, each joined by a hyphen — `ja-JP`,
+/// `en-US`, `zh-Hans-CN`. It is the shape BCP 47's language tags take, which is the shape Windows
+/// names a UI language in and the shape `language` in `config.ini` is written in.
+fn is_locale_code(code: &str) -> bool {
+    let mut parts = code.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|part| {
+        (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 /// The commit this build is of, or `"unknown"` where git cannot say: a source tarball has no git

@@ -47,6 +47,10 @@ pub(super) const ART_CRAFT_ENGINES: [OfficeEngine; 3] = [
     OfficeEngine::GridCraft,
 ];
 pub(super) const MAX_TRAY_CUSTOM_THEMES: usize = 200;
+/// How many languages the `Language` submenu can list: every baked locale and every file the
+/// folder holds, with room to spare for the ones a user adds — no more than any other range of
+/// rows the tray allocates.
+pub(super) const MAX_TRAY_LANGUAGES: usize = 64;
 
 pub(super) const VIDEO_ENGINE_CHOICES: [VideoEngine; 5] = [
     VideoEngine::Best,
@@ -247,6 +251,14 @@ define_tray_ids! {
     ID_TRAY_TOGGLE_KEY_PIN : 1,
     ID_TRAY_UPDATE : 1,
     ID_TRAY_OPEN_CONFIG : 1,
+    // The `System → Language` submenu: Windows' own language (`system`) and a row per language the
+    // build carries or the folder holds, one radio group — so the default row and the range must
+    // stay adjacent — then the rows that act on the folder rather than pick from it.
+    ID_TRAY_LANGUAGE_SYSTEM : 1,
+    ID_TRAY_LANGUAGE_BASE : MAX_TRAY_LANGUAGES,
+    ID_TRAY_LANGUAGE_OPEN_FOLDER : 1,
+    ID_TRAY_LANGUAGE_MERGE : 1,
+    ID_TRAY_LANGUAGE_USE_BUILTIN : 1,
     ID_TRAY_RESET_SETTINGS : 1,
     ID_TRAY_RESET_LISTS : 1,
     ID_TRAY_CHECK_UPDATES : 1,
@@ -438,3 +450,8 @@ pub(super) static TASKBAR_CREATED: std::sync::atomic::AtomicU32 =
 /// Custom themes the `Theme` submenu last listed, indexed by offset from `ID_TRAY_THEME_CUSTOM_BASE`.
 pub(super) static TRAY_CUSTOM_THEMES: Lazy<Mutex<Vec<TextTheme>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
+
+/// The languages the `Language` submenu last listed, indexed by offset from
+/// `ID_TRAY_LANGUAGE_BASE`: the codes a click turns back into a setting, in the order the menu
+/// built them from.
+pub(super) static TRAY_LANGUAGES: Lazy<Mutex<Vec<String>>> = Lazy::new(|| Mutex::new(Vec::new()));

@@ -48,11 +48,9 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
     }
 
     let text = details_text(path);
-    let title = format!(
-        "Details - {}",
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default()
+    let title = crate::lang::trf!(
+        "card.details.title",
+        name => path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default()
     );
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let class: Vec<u16> = "RhpDetails"
@@ -147,11 +145,18 @@ pub(crate) unsafe fn show(owner: HWND, path: &Path) {
     }
     .unwrap_or_default();
 
+    // The button's word, read before the window is made: `CreateWindowExW` takes a pointer that
+    // lives for the call, and what the card closes with is the language's own word for it.
+    let close_label: Vec<u16> = crate::lang::tr!("dialog.close")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
     let button = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("BUTTON"),
-            w!("Close"),
+            PCWSTR(close_label.as_ptr()),
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_PUSHBUTTON as u32),
             0,
             0,
@@ -347,7 +352,7 @@ fn details_text(path: &Path) -> String {
     }
 
     if lines.is_empty() {
-        lines.push("No details.".to_string());
+        lines.push(crate::lang::tr!("card.details.none"));
     }
     lines.join("\r\n")
 }

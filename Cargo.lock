@@ -1058,6 +1058,7 @@ dependencies = [
  "once_cell",
  "pulldown-cmark",
  "roxmltree",
+ "serde_json",
  "sevenz-rust2",
  "syntect",
  "tar",

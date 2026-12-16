@@ -63,7 +63,6 @@ fn engine_idle_times_are_listed_longest_first() {
 /// submenu greyed when the engine it is about is not on the machine.
 #[test]
 fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
-    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
         MFS_CHECKED, MFS_GRAYED, MF_BYPOSITION,
@@ -80,7 +79,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
     ] {
         for (index, idle) in ENGINE_IDLE_CHOICES.iter().enumerate() {
             let parent = unsafe { CreatePopupMenu().unwrap() };
-            append_engine_idle_menu(parent, w!("A TTL"), base, *idle, true);
+            append_engine_idle_menu(parent, "A TTL", base, *idle, true);
 
             let menu = unsafe { GetSubMenu(parent, 0) };
             assert_eq!(
@@ -113,7 +112,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
 
         // And the engine the submenu is about not being there greys the whole of it.
         let parent = unsafe { CreatePopupMenu().unwrap() };
-        append_engine_idle_menu(parent, w!("A TTL"), base, EngineIdle::Away, false);
+        append_engine_idle_menu(parent, "A TTL", base, EngineIdle::Away, false);
 
         let state = unsafe { GetMenuState(parent, 0, MF_BYPOSITION) };
         assert!(
@@ -2268,6 +2267,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
             "MAX_TRAY_CUSTOM_THEMES as u16" | "MAX_TRAY_CUSTOM_THEMES" => {
                 Some(ids::MAX_TRAY_CUSTOM_THEMES as u16)
             }
+            "MAX_TRAY_LANGUAGES as u16" | "MAX_TRAY_LANGUAGES" => {
+                Some(ids::MAX_TRAY_LANGUAGES as u16)
+            }
             _ => None,
         }
     }
@@ -2448,22 +2450,27 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     assert_eq!(label(4).as_deref(), Some("Run as Administrator"));
     assert_eq!(label(5).as_deref(), Some("Elevate Hand-Offs (Warning)"));
     assert_eq!(label(6), None, "a rule parts the machine from the look");
-    assert_eq!(label(7).as_deref(), Some("Theme"));
     assert_eq!(
-        label(8),
+        label(7).as_deref(),
+        Some("Language"),
+        "the words come first: the row a user who cannot read this text is looking for"
+    );
+    assert_eq!(label(8).as_deref(), Some("Theme"));
+    assert_eq!(
+        label(9),
         None,
         "a rule parts the look from the configuration"
     );
-    assert_eq!(label(9).as_deref(), Some("Edit Config.ini"));
+    assert_eq!(label(10).as_deref(), Some("Edit Config.ini"));
     assert_eq!(
-        label(10).as_deref(),
+        label(11).as_deref(),
         Some("Reset to Recommended Settings\u{2026}")
     );
-    assert_eq!(label(11).as_deref(), Some("Reset Extension Lists\u{2026}"));
+    assert_eq!(label(12).as_deref(), Some("Reset Extension Lists\u{2026}"));
     assert_eq!(
         rows.len(),
-        12,
-        "the submenu is these twelve rows and nothing else"
+        13,
+        "the submenu is these thirteen rows and nothing else"
     );
 
     let _ = unsafe { DestroyMenu(menu) };

@@ -46,7 +46,7 @@ use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
 use crate::formats::codecs::{self, Row};
 use std::path::{Path, PathBuf};
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuItem, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, HMENU,
     MENU_ITEM_FLAGS, MFT_RADIOCHECK, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
@@ -89,6 +89,28 @@ impl MenuGuard {
     }
 }
 
+/// A menu label as the wide, NUL-terminated text `AppendMenuW` takes. The buffer lives for the
+/// call it is made for and no longer: the function copies what it is handed, so nothing outlives
+/// the call that needs it.
+pub(super) fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Append a submenu whose title is translated text. The title is encoded for the call alone —
+/// `AppendMenuW` copies it — and the guard is consumed by the popup it hands over, the way
+/// `MenuGuard::append_to` consumes it.
+pub(super) fn append_translated_submenu(
+    parent: HMENU,
+    flags: MENU_ITEM_FLAGS,
+    guard: MenuGuard,
+    title: &str,
+) -> bool {
+    // Escaped the way `append_labeled_item` escapes a row's label: a `&` in a translated title is
+    // an ampersand, not a mnemonic.
+    let wide = wide_text(&title.replace('&', "&&"));
+    guard.append_to(parent, flags, PCWSTR(wide.as_ptr()))
+}
+
 impl Drop for MenuGuard {
     fn drop(&mut self) {
         if let Some(menu) = self.0.take() {
@@ -124,7 +146,7 @@ pub(super) fn timing_delay_menu(
             } else {
                 MF_UNCHECKED
             };
-        let label = format!("{delay_ms} ms");
+        let label = crate::lang::trf!("tray.ms", value => delay_ms.to_string());
 
         append_labeled_item(
             menu,
@@ -147,7 +169,7 @@ pub(super) fn timing_delay_menu(
 /// starts at, which is the `DEFAULT_*` constant every menu hands in.
 pub(super) fn default_label(label: &str, is_default: bool) -> String {
     if is_default {
-        format!("{label} (Default)")
+        crate::lang::trf!("tray.default", label => label)
     } else {
         label.to_string()
     }
@@ -157,7 +179,12 @@ pub(super) fn default_label(label: &str, is_default: bool) -> String {
 /// label carrying a default mark is: the text is encoded here and handed over, and the
 /// buffer outlives the call it is handed to.
 pub(super) fn append_labeled_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u16, label: &str) {
-    let label: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+    // `&&` is how an item asks for a literal ampersand; one on its own underlines the character
+    // after it instead of standing for itself. Every label handed in here is escaped the same way
+    // — the one place the text is encoded — since a translated word or a language's own name may
+    // hold an `&` the user never meant as a shortcut.
+    let escaped = label.replace('&', "&&");
+    let label: Vec<u16> = escaped.encode_utf16().chain(std::iter::once(0)).collect();
 
     let _ = unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(label.as_ptr())) };
 }
@@ -169,9 +196,9 @@ pub(super) fn append_labeled_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u16, 
 /// `4 GB` and `128 GB` rather than as the megabytes they are.
 pub(super) fn cache_size_label(megabytes: u32, default_mb: u32) -> String {
     let label = if megabytes >= 1024 && megabytes.is_multiple_of(1024) {
-        format!("{} GB", megabytes / 1024)
+        crate::lang::trf!("tray.gb", value => (megabytes / 1024).to_string())
     } else {
-        format!("{megabytes} MB")
+        crate::lang::trf!("tray.mb", value => megabytes.to_string())
     };
 
     default_label(&label, megabytes == default_mb)
@@ -197,7 +224,7 @@ pub(super) fn pin_key_label(pin_key: &str) -> String {
 /// What the preview switch's row is called: its name with the key that throws it, so the
 /// shortcut is visible where the setting it changes is.
 pub(super) fn enable_preview_label(toggle_key: &str) -> String {
-    format!("Enable Preview ({})", pin_key_label(toggle_key))
+    crate::lang::trf!("tray.enable_preview", key => pin_key_label(toggle_key))
 }
 
 /// The label a `Decode Budget → Ceiling` item carries: the ceiling it stands for, in the
@@ -206,9 +233,9 @@ pub(super) fn enable_preview_label(toggle_key: &str) -> String {
 /// holds a setting about what is kept as well (see `animated_webp_budget_label`).
 pub(super) fn decode_budget_label(gigabytes: f32) -> String {
     let label = if gigabytes < 1.0 {
-        format!("{} MB", (gigabytes * 1024.0).round() as u32)
+        crate::lang::trf!("tray.mb", value => ((gigabytes * 1024.0).round() as u32).to_string())
     } else {
-        format!("{gigabytes} GB")
+        crate::lang::trf!("tray.gb", value => gigabytes.to_string())
     };
 
     default_label(&label, gigabytes == DEFAULT_DECODE_BUDGET_GB)
@@ -218,9 +245,9 @@ pub(super) fn decode_budget_label(gigabytes: f32) -> String {
 /// held run of frames, in megabytes, with the one the app starts at marked.
 pub(super) fn animated_webp_budget_label(megabytes: u32) -> String {
     let label = if megabytes >= 1024 {
-        format!("{} GB", megabytes / 1024)
+        crate::lang::trf!("tray.gb", value => (megabytes / 1024).to_string())
     } else {
-        format!("{megabytes} MB")
+        crate::lang::trf!("tray.mb", value => megabytes.to_string())
     };
 
     default_label(&label, megabytes == DEFAULT_ANIMATED_WEBP_BUDGET_MB)
@@ -228,7 +255,7 @@ pub(super) fn animated_webp_budget_label(megabytes: u32) -> String {
 
 /// The `Avoid` submenu: how far a preview is kept off the item it is about, with the
 /// way the setting is on marked.
-pub(super) fn append_avoid_menu(parent: HMENU, label: PCWSTR, base: u16, avoid_mode: AvoidMode) {
+pub(super) fn append_avoid_menu(parent: HMENU, title: &str, base: u16, avoid_mode: AvoidMode) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
@@ -272,7 +299,7 @@ pub(super) fn append_avoid_menu(parent: HMENU, label: PCWSTR, base: u16, avoid_m
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// What a way of keeping a preview off an item is called in the menu: the words the
@@ -281,13 +308,13 @@ pub(super) fn append_avoid_menu(parent: HMENU, label: PCWSTR, base: u16, avoid_m
 /// prefixed with the question it answers.
 pub(super) fn avoid_label(mode: AvoidMode) -> String {
     let label = match mode {
-        AvoidMode::Off => "Nothing",
-        AvoidMode::Filename => "Filename",
-        AvoidMode::FilenameColumn => "Filename Column",
-        AvoidMode::Details => "Details",
+        AvoidMode::Off => crate::lang::tr!("tray.avoid.off"),
+        AvoidMode::Filename => crate::lang::tr!("tray.avoid.filename"),
+        AvoidMode::FilenameColumn => crate::lang::tr!("tray.avoid.filename_column"),
+        AvoidMode::Details => crate::lang::tr!("tray.avoid.details"),
     };
 
-    default_label(label, mode == DEFAULT_AVOID_MODE)
+    default_label(&label, mode == DEFAULT_AVOID_MODE)
 }
 
 /// The `Update Preview` submenu's own row: whether a pin that is up is shown
@@ -296,37 +323,37 @@ pub(super) fn avoid_label(mode: AvoidMode) -> String {
 /// The row is built in `menus`, where the pin's own submenus are, and the
 /// words are kept here with every other label so that what a row is called is
 /// asserted in one place (see `tests`).
-pub(super) fn pin_update_label() -> &'static str {
-    "Follow Selection"
+pub(super) fn pin_update_label() -> String {
+    crate::lang::tr!("tray.follow_selection")
 }
 
 /// What a **Preview Mode** answer is called: what the run shows at all, before either gate under
 /// it is asked. The default carries its mark the way every other default row in this menu does,
 /// whether it is the answer in force or not (see `PreviewMode`). The `Pin Mode Only` answer's
 /// row is named in full by `pin_only_mode_label`, which adds the pin key to this name.
-pub(super) fn preview_mode_label(mode: PreviewMode) -> &'static str {
+pub(super) fn preview_mode_label(mode: PreviewMode) -> String {
     match mode {
-        PreviewMode::Both => "Both Mode (Default)",
-        PreviewMode::HoverPromotion => "Hover Preview + Promotion",
-        PreviewMode::HoverOnly => "Hover Preview Only",
-        PreviewMode::PinOnly => "Pin Mode Only",
+        PreviewMode::Both => crate::lang::tr!("tray.preview_mode.both"),
+        PreviewMode::HoverPromotion => crate::lang::tr!("tray.preview_mode.hover_promotion"),
+        PreviewMode::HoverOnly => crate::lang::tr!("tray.preview_mode.hover_only"),
+        PreviewMode::PinOnly => crate::lang::tr!("tray.preview_mode.pin_only"),
     }
 }
 
 /// What the toggle key's target is called: the modes of the *gate after the mode* — what one
 /// press of the key turns on and off under whichever mode is standing (see `ToggleKeyTarget`).
-pub(super) fn toggle_key_target_label(target: ToggleKeyTarget) -> &'static str {
+pub(super) fn toggle_key_target_label(target: ToggleKeyTarget) -> String {
     match target {
-        ToggleKeyTarget::Both => "Toggle Both Modes",
-        ToggleKeyTarget::HoverOnly => "Toggle Hover Preview Only (Default)",
-        ToggleKeyTarget::PinOnly => "Toggle Pin Mode Only",
+        ToggleKeyTarget::Both => crate::lang::tr!("tray.toggle_target.both"),
+        ToggleKeyTarget::HoverOnly => crate::lang::tr!("tray.toggle_target.hover_only"),
+        ToggleKeyTarget::PinOnly => crate::lang::tr!("tray.toggle_target.pin_only"),
     }
 }
 
 /// The **Toggle Key** submenu's own label, naming the key it is about the way **Enable Preview**
 /// and **Trigger Key** name theirs.
 pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
-    format!("Toggle Key ({})", pin_key_label(toggle_key))
+    crate::lang::trf!("tray.toggle_key", key => pin_key_label(toggle_key))
 }
 
 /// The **Preview Mode** submenu's **Pin Mode Only** row, naming the key that takes a pin up
@@ -356,18 +383,18 @@ pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
     }
     let alternatives: Vec<&str> = keyboard.into_iter().chain(mouse).collect();
     if alternatives.is_empty() {
-        return "Pin Mode Only".to_string();
+        return crate::lang::tr!("tray.pin_only");
     }
-    format!("Pin Mode Only ({})", pin_key_label(&alternatives.join(",")))
+    crate::lang::trf!("tray.pin_only_with_key", keys => pin_key_label(&alternatives.join(",")))
 }
 
 /// What the two walks a pin's own **Previous** and **Next** take are called:
 /// every file this build can preview, or only the files of the kind of the
 /// pinned one.
-pub(super) fn pin_nav_label(types: PinNavFileTypes) -> &'static str {
+pub(super) fn pin_nav_label(types: PinNavFileTypes) -> String {
     match types {
-        PinNavFileTypes::All => "All Files",
-        PinNavFileTypes::Category => "Same Category",
+        PinNavFileTypes::All => crate::lang::tr!("tray.pin_nav.all"),
+        PinNavFileTypes::Category => crate::lang::tr!("tray.pin_nav.category"),
     }
 }
 
@@ -375,7 +402,7 @@ pub(super) fn pin_nav_label(types: PinNavFileTypes) -> &'static str {
 /// file takes, with the one the setting is on checked and the one it starts at marked.
 fn append_pin_nav_anchor(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     all_id: u16,
     category_id: u16,
     selected: PinNavFileTypes,
@@ -395,7 +422,7 @@ fn append_pin_nav_anchor(
             },
         all_id,
         &default_label(
-            pin_nav_label(PinNavFileTypes::All),
+            &pin_nav_label(PinNavFileTypes::All),
             default == PinNavFileTypes::All,
         ),
     );
@@ -409,11 +436,11 @@ fn append_pin_nav_anchor(
             },
         category_id,
         &default_label(
-            pin_nav_label(PinNavFileTypes::Category),
+            &pin_nav_label(PinNavFileTypes::Category),
             default == PinNavFileTypes::Category,
         ),
     );
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// The `Navigation` submenu: four anchors — Image, Video, Audio, Others, in menu order — each
@@ -432,7 +459,7 @@ pub(super) fn append_pin_nav_menu(
     let menu = menu_guard.handle();
     append_pin_nav_anchor(
         menu,
-        w!("Image"),
+        &crate::lang::tr!("kind.image"),
         ID_TRAY_PIN_NAV_IMAGE_ALL,
         ID_TRAY_PIN_NAV_IMAGE_CATEGORY,
         image,
@@ -440,7 +467,7 @@ pub(super) fn append_pin_nav_menu(
     );
     append_pin_nav_anchor(
         menu,
-        w!("Video"),
+        &crate::lang::tr!("kind.video"),
         ID_TRAY_PIN_NAV_VIDEO_ALL,
         ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
         video,
@@ -448,7 +475,7 @@ pub(super) fn append_pin_nav_menu(
     );
     append_pin_nav_anchor(
         menu,
-        w!("Audio"),
+        &crate::lang::tr!("kind.audio"),
         ID_TRAY_PIN_NAV_AUDIO_ALL,
         ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
         audio,
@@ -456,19 +483,24 @@ pub(super) fn append_pin_nav_menu(
     );
     append_pin_nav_anchor(
         menu,
-        w!("Others"),
+        &crate::lang::tr!("tray.others"),
         ID_TRAY_PIN_NAV_OTHERS_ALL,
         ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
         others,
         DEFAULT_PIN_NAV_OTHERS,
     );
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Navigation"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.navigation"),
+    );
 }
 
 /// What the `QoL` submenu's one row is called: named for the click it changes, which is
 /// the whole of what turning it on changes — `Ctrl`+right-click asks for the menu either way.
-pub(super) fn pin_ctrl_right_click_menu_label() -> &'static str {
-    "Plain Right Click Navigates"
+pub(super) fn pin_ctrl_right_click_menu_label() -> String {
+    crate::lang::tr!("tray.pin_ctrl_right_click")
 }
 
 /// The `QoL` submenu: small quarters of a pin's own hand that are a taste rather than a
@@ -489,37 +521,39 @@ pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
                 MF_UNCHECKED
             },
         ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
-        pin_ctrl_right_click_menu_label(),
+        &pin_ctrl_right_click_menu_label(),
     );
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("QoL"));
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, &crate::lang::tr!("tray.qol"));
 }
 
 /// What the two places a pinned window's minimize can put it are called, with the one the setting
 /// starts at marked as the default (see `default_label` and `PinMinimizeTo`).
 pub(super) fn pin_minimize_label(target: PinMinimizeTo) -> String {
     let label = match target {
-        PinMinimizeTo::Bubble => "To Bubble",
-        PinMinimizeTo::Taskbar => "To Taskbar",
+        PinMinimizeTo::Bubble => crate::lang::tr!("tray.pin_minimize.bubble"),
+        PinMinimizeTo::Taskbar => crate::lang::tr!("tray.pin_minimize.taskbar"),
     };
 
-    default_label(label, target == DEFAULT_PIN_MINIMIZE_TO)
+    default_label(&label, target == DEFAULT_PIN_MINIMIZE_TO)
 }
 
 pub(super) fn pin_scaling_label(mode: PinScalingMode) -> String {
     let label = match mode {
-        PinScalingMode::UntilResized => "Until Resized",
-        PinScalingMode::UseScalingSettings => "Use Scaling Settings",
+        PinScalingMode::UntilResized => crate::lang::tr!("tray.pin_scaling.until_resized"),
+        PinScalingMode::UseScalingSettings => {
+            crate::lang::tr!("tray.pin_scaling.use_scaling_settings")
+        }
     };
 
-    default_label(label, mode == DEFAULT_PIN_SCALING_MODE)
+    default_label(&label, mode == DEFAULT_PIN_SCALING_MODE)
 }
 
 /// The row under each half of the `Volume` submenu's `Normalize`: whether a
 /// level turned on a pinned window's own knob is the level the next preview is
 /// played at — named for the level it keeps rather than for that it is
 /// remembered.
-pub(super) fn remember_volume_label() -> &'static str {
-    "Remember Level"
+pub(super) fn remember_volume_label() -> String {
+    crate::lang::tr!("tray.remember_volume")
 }
 
 /// The row that offers the update a check found, which is the version it is of
@@ -528,21 +562,21 @@ pub(super) fn update_available_label(version: &str) -> String {
     // A portable run cannot be updated by the installer the release carries, so its row says what
     // the click does there: opens the page the new zip is on.
     if crate::paths::portable() {
-        return format!("Update Available (v{version}) — Download the Portable Zip");
+        return crate::lang::trf!("tray.update_available_portable", version => version);
     }
-    format!("Update Available (v{version})")
+    crate::lang::trf!("tray.update_available", version => version)
 }
 
 /// The `System` submenu's own label: the version the build is of, which is
 /// where a user looks to see which one is running.
 pub(super) fn system_menu_label(version: &str) -> String {
-    format!("System (v{version})")
+    crate::lang::trf!("tray.system", version => version)
 }
 
 /// The `Audio → Seek` submenu: where in a file a sound starts playing — the same
 /// four ways the old `Volume → Audio Seek` offered, in the same order. Renamed because it
 /// sits under `Audio` now rather than under `Volume` (see `audio_seek_label`).
-pub(super) fn append_seek_menu_renamed(parent: HMENU, title: PCWSTR, seek: AudioSeek) {
+pub(super) fn append_seek_menu_renamed(parent: HMENU, title: &str, seek: AudioSeek) {
     append_seek_menu(
         parent,
         title,
@@ -557,7 +591,7 @@ pub(super) fn append_seek_menu_renamed(parent: HMENU, title: PCWSTR, seek: Audio
 /// same order. Renamed to plain `Seek` because it hangs under `Pin Mode`, beside `Shuffle`
 /// and `End of File`, where the question is where a pinned file starts rather than which
 /// sound is being played (see `pin_mode_audio_seek_label`).
-pub(super) fn append_pin_seek_menu_renamed(parent: HMENU, title: PCWSTR, seek: AudioSeek) {
+pub(super) fn append_pin_seek_menu_renamed(parent: HMENU, title: &str, seek: AudioSeek) {
     append_seek_menu(
         parent,
         title,
@@ -576,7 +610,7 @@ pub(super) fn append_pin_seek_menu_renamed(parent: HMENU, title: PCWSTR, seek: A
 /// `append_pin_seek_menu_renamed` for what each is).
 fn append_seek_menu(
     parent: HMENU,
-    title: PCWSTR,
+    title: &str,
     base: u16,
     label: fn(AudioSeek) -> String,
     seek: AudioSeek,
@@ -624,7 +658,7 @@ fn append_seek_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, title);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// What a way of starting a sound is called in a menu: the words the tray
@@ -638,13 +672,13 @@ fn append_seek_menu(
 /// used.
 fn seek_label(seek: AudioSeek, default: AudioSeek) -> String {
     let label = match seek {
-        AudioSeek::Remember => "Remember",
-        AudioSeek::Start => "From the Start",
-        AudioSeek::Middle => "From the Middle",
-        AudioSeek::Random => "Random",
+        AudioSeek::Remember => crate::lang::tr!("tray.audio_seek.remember"),
+        AudioSeek::Start => crate::lang::tr!("tray.audio_seek.start"),
+        AudioSeek::Middle => crate::lang::tr!("tray.audio_seek.middle"),
+        AudioSeek::Random => crate::lang::tr!("tray.audio_seek.random"),
     };
 
-    default_label(label, seek == default)
+    default_label(&label, seek == default)
 }
 
 /// What a way of starting a sound is called in the menu: the words the tray lists it under, with
@@ -672,7 +706,7 @@ pub(super) fn append_loop_item(menu: HMENU, loop_id: u16, looping: bool, default
         menu,
         MF_STRING | if looping { MF_CHECKED } else { MF_UNCHECKED },
         loop_id,
-        &default_label("Loop", default),
+        &default_label(&crate::lang::tr!("tray.loop"), default),
     );
 }
 
@@ -688,7 +722,7 @@ pub(super) fn append_pause_minimized_item(menu: HMENU, pause_id: u16, pause: boo
         menu,
         MF_STRING | if pause { MF_CHECKED } else { MF_UNCHECKED },
         pause_id,
-        "Pause on Minimize",
+        &crate::lang::tr!("tray.pause_on_minimize"),
     );
 }
 
@@ -719,7 +753,7 @@ pub(super) fn append_playlist_menu(
             },
         always_open_id,
         &default_label(
-            "Always Open Playlist",
+            &crate::lang::tr!("tray.playlist_always_open"),
             DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
         ),
     );
@@ -728,11 +762,16 @@ pub(super) fn append_playlist_menu(
         MF_STRING | if follows { MF_CHECKED } else { MF_UNCHECKED },
         follows_id,
         &default_label(
-            "Camera Follows on Seek",
+            &crate::lang::tr!("tray.camera_follows"),
             DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
         ),
     );
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Playlist"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.playlist"),
+    );
 }
 
 /// The `Video → Pin Mode → Shuffle`, `Audio → Pin Mode → Shuffle` and
@@ -747,7 +786,7 @@ pub(super) fn append_shuffle_item(menu: HMENU, shuffle_id: u16, shuffle: bool, d
         menu,
         MF_STRING | if shuffle { MF_CHECKED } else { MF_UNCHECKED },
         shuffle_id,
-        &default_label("Shuffle", default),
+        &default_label(&crate::lang::tr!("tray.shuffle"), default),
     );
 }
 
@@ -771,12 +810,6 @@ pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::meta
         (ID_TRAY_METADATA_XMP, "XMP", settings.xmp, defaults.xmp),
         (ID_TRAY_METADATA_C2PA, "C2PA", settings.c2pa, defaults.c2pa),
         (
-            ID_TRAY_METADATA_ICC,
-            "ICC Color Profile",
-            settings.icc,
-            defaults.icc,
-        ),
-        (
             ID_TRAY_METADATA_MAKER_NOTES,
             "MakerNotes",
             settings.maker_notes,
@@ -790,7 +823,25 @@ pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::meta
             &default_label(label, default),
         );
     }
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Apply Metadata"));
+    // `ICC Color Profile` is the one family whose row is words rather than a proper name, so it
+    // is the one looked up in the language files.
+    append_labeled_item(
+        menu,
+        MF_STRING
+            | if settings.icc {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_METADATA_ICC,
+        &default_label(&crate::lang::tr!("tray.metadata.icc"), defaults.icc),
+    );
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.metadata_menu"),
+    );
 }
 
 /// The `Video → Pin Mode → End of File` / `Audio → Pin Mode → End of File`
@@ -849,7 +900,12 @@ pub(super) fn append_end_of_file_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("End of File"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.end_of_file"),
+    );
 }
 
 /// The `Video → Pin Mode` / `Audio → Pin Mode` submenu: the rows that are a
@@ -878,21 +934,25 @@ pub(super) fn append_pin_mode_menu(
     append_pause_minimized_item(menu, pause_id, pause);
     append_shuffle_item(menu, shuffle_id, shuffle, shuffle_default);
     append_end_of_file_menu(menu, end_of_file_base, end_of_file, end_of_file_default);
-    menu_guard
-        .append_to(parent, MF_STRING, w!("Pin Mode"))
-        .then_some(menu)
+    append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.pin_mode"),
+    )
+    .then_some(menu)
 }
 
 /// What an end of file is called in the menu: the words the tray lists it under, with the way
 /// the setting starts at marked as the default.
 pub(super) fn end_of_file_label(end_of_file: PinEndOfFile, default: PinEndOfFile) -> String {
     let label = match end_of_file {
-        PinEndOfFile::Pause => "Pause",
-        PinEndOfFile::Loop => "Loop",
-        PinEndOfFile::Continue => "Jump",
+        PinEndOfFile::Pause => crate::lang::tr!("tray.end_of_file.pause"),
+        PinEndOfFile::Loop => crate::lang::tr!("tray.end_of_file.loop"),
+        PinEndOfFile::Continue => crate::lang::tr!("tray.end_of_file.continue"),
     };
 
-    default_label(label, end_of_file == default)
+    default_label(&label, end_of_file == default)
 }
 
 /// The end of file an item of an `End of File` submenu stands for, by the position it was
@@ -904,7 +964,7 @@ pub(super) fn end_of_file_at(index: u16) -> Option<PinEndOfFile> {
 /// The `Explorer Poll` submenu — the loop's own tick: how often the
 /// app looks at the pointer's world while Explorer has focus, with the
 /// tick it is at marked.
-pub(super) fn append_tick_menu(parent: HMENU, label: PCWSTR, base: u16, tick_ms: u64) {
+pub(super) fn append_tick_menu(parent: HMENU, title: &str, base: u16, tick_ms: u64) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
@@ -948,13 +1008,16 @@ pub(super) fn append_tick_menu(parent: HMENU, label: PCWSTR, base: u16, tick_ms:
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// What a tick is called in the menu: the wait it stands for, in milliseconds, with the
 /// one the app starts at marked as the default.
 fn tick_label(tick_ms: u64) -> String {
-    default_label(&format!("{tick_ms} ms"), tick_ms == DEFAULT_TICK_MS)
+    default_label(
+        &crate::lang::trf!("tray.ms", value => tick_ms.to_string()),
+        tick_ms == DEFAULT_TICK_MS,
+    )
 }
 
 /// One half of the `Background` submenu: the backdrops a preview can be drawn over,
@@ -964,7 +1027,7 @@ fn tick_label(tick_ms: u64) -> String {
 /// texture's half excepted, which lists two of the four (see `DDS_BACKGROUND_CHOICES`).
 pub(super) fn append_background_menu(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     base: u16,
     choices: &[TransparentBackground],
     background: TransparentBackground,
@@ -1005,7 +1068,7 @@ pub(super) fn append_background_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// What a backdrop is called in the menu: the spelling `config.ini` uses, capitalized, with
@@ -1017,13 +1080,13 @@ pub(super) fn background_label(
     default: TransparentBackground,
 ) -> String {
     let label = match background {
-        TransparentBackground::Transparent => "Transparent",
-        TransparentBackground::Black => "Black",
-        TransparentBackground::White => "White",
-        TransparentBackground::Checkerboard => "Checkerboard",
+        TransparentBackground::Transparent => crate::lang::tr!("tray.background.transparent"),
+        TransparentBackground::Black => crate::lang::tr!("tray.background.black"),
+        TransparentBackground::White => crate::lang::tr!("tray.background.white"),
+        TransparentBackground::Checkerboard => crate::lang::tr!("tray.background.checkerboard"),
     };
 
-    default_label(label, background == default)
+    default_label(&label, background == default)
 }
 
 /// The backdrop an item of the `Background` submenu stands for, by the position it
@@ -1066,7 +1129,7 @@ pub(super) fn zoom_background_at(index: u16) -> Option<TransparentBackground> {
 /// shares below are of.
 pub(super) fn append_document_scale_menu(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     base: u16,
     scale: PreviewScale,
     default: PreviewScale,
@@ -1108,7 +1171,7 @@ pub(super) fn append_document_scale_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// The `By Screen` row a display-share submenu opens with, with a separator
@@ -1120,7 +1183,12 @@ pub(super) fn append_document_scale_menu(
 fn append_by_screen_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
-    append_labeled_item(menu, MF_STRING | MF_GRAYED, 0, "By Screen");
+    append_labeled_item(
+        menu,
+        MF_STRING | MF_GRAYED,
+        0,
+        &crate::lang::tr!("tray.by_screen"),
+    );
 
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 }
@@ -1134,7 +1202,12 @@ fn append_by_screen_info_row(menu: HMENU) {
 fn append_by_own_size_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
-    append_labeled_item(menu, MF_STRING | MF_GRAYED, 0, "By Own Size");
+    append_labeled_item(
+        menu,
+        MF_STRING | MF_GRAYED,
+        0,
+        &crate::lang::tr!("tray.by_own_size"),
+    );
 
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 }
@@ -1156,7 +1229,7 @@ fn append_by_own_size_info_row(menu: HMENU) {
 /// bracketed by separators.
 pub(super) fn append_bitmap_scale_menu(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     base: u16,
     scale: PreviewScale,
     default: PreviewScale,
@@ -1223,7 +1296,7 @@ pub(super) fn append_bitmap_scale_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// The `Audio` submenu under `Scaling`: the shares of the display a sound's card is
@@ -1236,7 +1309,7 @@ pub(super) fn append_bitmap_scale_menu(
 /// submenu opens with the `By Screen` row, between separators, like those do.
 pub(super) fn append_audio_scale_menu(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     base: u16,
     scale: PreviewScale,
     default: PreviewScale,
@@ -1278,7 +1351,7 @@ pub(super) fn append_audio_scale_menu(
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
 /// What a share a bitmap is drawn at is called in the menu: the
@@ -1290,9 +1363,9 @@ pub(super) fn append_audio_scale_menu(
 pub(super) fn bitmap_scale_label(scale: PreviewScale, default: PreviewScale) -> String {
     let label = match scale {
         PreviewScale::FitToScreenReduced(percent) | PreviewScale::Percent(percent) => {
-            format!("{percent}%")
+            crate::lang::trf!("tray.percent", value => percent.to_string())
         }
-        _ => "Fit to Screen".to_string(),
+        _ => crate::lang::tr!("tray.scale.fit"),
     };
 
     default_label(&label, scale == default)
@@ -1303,8 +1376,10 @@ pub(super) fn bitmap_scale_label(scale: PreviewScale, default: PreviewScale) -> 
 /// of it, so it is named for what it is.
 pub(super) fn document_scale_label(scale: PreviewScale, default: PreviewScale) -> String {
     let label = match scale {
-        PreviewScale::Percent(percent) => format!("{percent}%"),
-        _ => "Fit to Screen".to_string(),
+        PreviewScale::Percent(percent) => {
+            crate::lang::trf!("tray.percent", value => percent.to_string())
+        }
+        _ => crate::lang::tr!("tray.scale.fit"),
     };
 
     default_label(&label, scale == default)
@@ -1391,19 +1466,24 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
         }
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Video Engine"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.video_engine"),
+    );
 }
 
 /// What an engine row is called: the engine's name, with the one the app starts at marked.
 pub(super) fn video_engine_label(engine: VideoEngine) -> String {
     let label = match engine {
-        VideoEngine::Best => "Best",
-        VideoEngine::Mpv => "MPV",
-        VideoEngine::Native => "Native",
-        VideoEngine::Ffmpeg => "FFmpeg",
-        VideoEngine::Hybrid => "Native (FFmpeg above 3.2MP)",
+        VideoEngine::Best => crate::lang::tr!("tray.video_engine.best"),
+        VideoEngine::Mpv => "MPV".to_string(),
+        VideoEngine::Native => crate::lang::tr!("tray.video_engine.native"),
+        VideoEngine::Ffmpeg => "FFmpeg".to_string(),
+        VideoEngine::Hybrid => crate::lang::tr!("tray.video_engine.hybrid"),
     };
-    default_label(label, engine == DEFAULT_VIDEO_ENGINE)
+    default_label(&label, engine == DEFAULT_VIDEO_ENGINE)
 }
 
 /// One video engine with programs of its own: the engine itself, and under it where its
@@ -1450,9 +1530,10 @@ fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) 
     // two rows are the `Not detected` row and the picker the Office engines have, with the
     // picker never greyed — pointing at a program that is there is what gives an
     // undetected engine a program to run.
+    let not_detected = crate::lang::tr!("tray.not_detected");
     let mut rows: Vec<(u16, &str, MENU_ITEM_FLAGS)> = Vec::new();
     if installs.is_empty() {
-        rows.push((base, "Not detected", MF_STRING | MF_GRAYED));
+        rows.push((base, &not_detected, MF_STRING | MF_GRAYED));
     }
     for (index, (label, _)) in items.iter().enumerate() {
         let offset = video_path_row_offset(installs.len(), index);
@@ -1607,7 +1688,12 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let _ = unsafe { AppendMenuW(office_menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     append_office_fallback_menu(office_menu, snap);
 
-    let _ = office_menu_guard.append_to(parent, MF_STRING, w!("Office Engine"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        office_menu_guard,
+        &crate::lang::tr!("tray.office_engine"),
+    );
 }
 
 /// The `Fallback` submenu: which engine is asked when the chosen one cannot read a document.
@@ -1651,7 +1737,12 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Fallback"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.fallback"),
+    );
 }
 
 /// One Office engine with a program of its own: the engine itself, and under it where that
@@ -1699,9 +1790,9 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
     let detected_label = detected
         .as_deref()
         .map(|path| path_row_label(path, OFFICE_LABEL_BUDGET))
-        .unwrap_or_else(|| "Not detected".to_string());
+        .unwrap_or_else(|| crate::lang::tr!("tray.not_detected"));
     let manual_label = if manual_path.is_empty() {
-        "(…)".to_string()
+        crate::lang::tr!("tray.office_path.none")
     } else {
         path_row_label(Path::new(manual_path), OFFICE_LABEL_BUDGET)
     };
@@ -1784,7 +1875,7 @@ fn append_artcraft_menu(parent: HMENU, snap: &AppConfig) {
                 MF_GRAYED
             },
         ID_TRAY_ARTCRAFT_ENABLED,
-        "Enabled",
+        &crate::lang::tr!("tray.artcraft_enabled"),
     );
 
     if snap.office_engine == OfficeEngine::ArtCraft {
@@ -1803,7 +1894,12 @@ fn append_artcraft_menu(parent: HMENU, snap: &AppConfig) {
         append_artcraft_path_menu(menu, snap, engine);
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("ArtCraft"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.artcraft"),
+    );
 }
 
 /// One ArtCraft member's path rows: the detected program and the picker, saying only
@@ -1840,7 +1936,7 @@ fn append_artcraft_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngi
     let detected_label = detected
         .as_deref()
         .map(|path| path_row_label(path, OFFICE_LABEL_BUDGET))
-        .unwrap_or_else(|| "Not detected".to_string());
+        .unwrap_or_else(|| crate::lang::tr!("tray.not_detected"));
     let manual_label = if manual_path.is_empty() {
         "(…)".to_string()
     } else {
@@ -1944,7 +2040,12 @@ pub(super) fn append_afk_timer_menu(parent: HMENU, snap: &AppConfig) {
         };
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Away Timer"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.away_timer"),
+    );
 }
 
 /// One `… Engine TTL` submenu: the idle times every engine is offered, with the time the
@@ -1961,7 +2062,7 @@ pub(super) fn append_afk_timer_menu(parent: HMENU, snap: &AppConfig) {
 /// to keep.
 pub(super) fn append_engine_idle_menu(
     parent: HMENU,
-    label: PCWSTR,
+    title: &str,
     base: u16,
     idle: EngineIdle,
     enabled: bool,
@@ -2016,7 +2117,7 @@ pub(super) fn append_engine_idle_menu(
         MF_STRING | MF_GRAYED
     };
 
-    let _ = menu_guard.append_to(parent, flags, label);
+    let _ = append_translated_submenu(parent, flags, menu_guard, title);
 }
 
 /// The `Components` submenu: what this machine has of everything a preview leans on, grouped
@@ -2054,10 +2155,30 @@ pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
     let images_base = audio_base + audio.len() as u16;
     let engines_base = images_base + images.len() as u16;
 
-    append_codec_group(codecs_menu, w!("Videos"), video, ID_TRAY_CODEC_BASE);
-    append_codec_group(codecs_menu, w!("Audio"), audio, audio_base);
-    append_codec_group(codecs_menu, w!("Images"), images, images_base);
-    append_codec_group(codecs_menu, w!("Engines"), codecs::engines(), engines_base);
+    append_codec_group(
+        codecs_menu,
+        &crate::lang::tr!("tray.codecs.videos"),
+        video,
+        ID_TRAY_CODEC_BASE,
+    );
+    append_codec_group(
+        codecs_menu,
+        &crate::lang::tr!("tray.codecs.audio"),
+        audio,
+        audio_base,
+    );
+    append_codec_group(
+        codecs_menu,
+        &crate::lang::tr!("tray.codecs.images"),
+        images,
+        images_base,
+    );
+    append_codec_group(
+        codecs_menu,
+        &crate::lang::tr!("tray.codecs.engines"),
+        codecs::engines(),
+        engines_base,
+    );
 
     // Offered only where there is a `winget` to install with: without one the submenu is absent
     // rather than empty, and every row above is the link it has always been.
@@ -2065,7 +2186,12 @@ pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
         append_install_menu(codecs_menu);
     }
 
-    let _ = codecs_menu_guard.append_to(menu, MF_STRING, w!("Components"));
+    let _ = append_translated_submenu(
+        menu,
+        MF_STRING,
+        codecs_menu_guard,
+        &crate::lang::tr!("tray.components"),
+    );
 }
 
 /// The `Components → Install` submenu: one row per engine this app can install with `winget`, listing
@@ -2116,7 +2242,12 @@ fn append_install_menu(parent: HMENU) {
         return;
     }
 
-    let _ = menu_guard.append_to(parent, MF_STRING, w!("Install"));
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.install"),
+    );
 }
 
 /// What one row of the `Components → Install` submenu reads as, and whether it can be picked: the
@@ -2127,7 +2258,9 @@ fn append_install_menu(parent: HMENU) {
 /// says it is, and no row is pickable while it is.
 pub(super) fn install_row(name: &str, package: &str, in_flight: Option<&str>) -> (String, bool) {
     match in_flight {
-        Some(busy) if busy == package => (format!("{name} \u{2014} installing\u{2026}"), false),
+        Some(busy) if busy == package => {
+            (crate::lang::trf!("tray.installing", name => name), false)
+        }
         Some(_) => (name.to_string(), false),
         None => (name.to_string(), true),
     }
@@ -2160,7 +2293,7 @@ pub(super) fn install_engine(index: u16) {
 /// One group of the `Components` submenu, with a row per engine or codec in it.
 ///
 /// `base` is where this group's commands begin in the numbering above.
-fn append_codec_group(parent: HMENU, label: PCWSTR, rows: Vec<Row>, base: u16) {
+fn append_codec_group(parent: HMENU, title: &str, rows: Vec<Row>, base: u16) {
     let Some(group_guard) = MenuGuard::new() else {
         return;
     };
@@ -2170,7 +2303,7 @@ fn append_codec_group(parent: HMENU, label: PCWSTR, rows: Vec<Row>, base: u16) {
         append_codec_row(group, row, index as u16, base);
     }
 
-    let _ = group_guard.append_to(parent, MF_STRING, label);
+    let _ = append_translated_submenu(parent, MF_STRING, group_guard, title);
 }
 
 /// One row of a codec group: a row the machine has is inert, and so is a row it is missing that
@@ -2289,15 +2422,11 @@ fn codec_row(index: usize) -> Option<Row> {
 /// minutes.
 pub(super) fn engine_idle_label(idle: EngineIdle) -> String {
     match idle {
-        EngineIdle::Away => "Until Away (Default)",
-        EngineIdle::Indefinite => "Indefinitely",
-        EngineIdle::Seconds(0) => "Never (0 seconds)",
-        EngineIdle::Seconds(30) => "30 seconds",
-        EngineIdle::Seconds(60) => "1 minute",
-        EngineIdle::Seconds(3600) => "1 hour",
-        EngineIdle::Seconds(seconds) => return format!("{} minutes", seconds / 60),
+        EngineIdle::Away => crate::lang::tr!("tray.engine_idle.away"),
+        EngineIdle::Indefinite => crate::lang::tr!("tray.engine_idle.indefinite"),
+        EngineIdle::Seconds(0) => crate::lang::tr!("tray.engine_idle.never"),
+        EngineIdle::Seconds(seconds) => duration_label(seconds),
     }
-    .to_string()
 }
 
 /// The idle time an item of an `… Engine TTL` submenu stands for, by the position it
@@ -2313,14 +2442,24 @@ pub(super) fn engine_idle_at(index: u16) -> Option<EngineIdle> {
 /// is — a half of a minute and a quarter of one are what the bottom of the list is for, so
 /// they are read as seconds rather than as `0 minutes`.
 fn afk_timer_label(seconds: u64) -> String {
-    let label = match seconds {
-        3600 => "1 hour".to_string(),
-        60 => "1 minute".to_string(),
-        seconds if seconds < 60 => format!("{seconds} seconds"),
-        seconds => format!("{} minutes", seconds / 60),
-    };
+    let label = duration_label(seconds);
 
     default_label(&label, seconds == DEFAULT_AFK_TIMER_SECS)
+}
+
+/// A length of time as the menus write it: whole hours and minutes named as one, seconds under a
+/// minute counted in seconds, and everything else in minutes — `1 hour`, `1 minute`, `30 seconds`,
+/// `5 minutes`. Each is a template of its own so a language may put the number and its unit in
+/// its own order rather than inherit English's.
+fn duration_label(seconds: u64) -> String {
+    match seconds {
+        3600 => crate::lang::tr!("tray.duration.one_hour"),
+        60 => crate::lang::tr!("tray.duration.one_minute"),
+        seconds if seconds < 60 => {
+            crate::lang::trf!("tray.duration.seconds", value => seconds.to_string())
+        }
+        seconds => crate::lang::trf!("tray.duration.minutes", value => (seconds / 60).to_string()),
+    }
 }
 
 /// The away time an item of the `Away Timer` submenu stands for, by the

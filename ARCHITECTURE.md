@@ -824,6 +824,70 @@ An update is an installer, not a patch: the running copy is handed over via `/S 
 
 Two build profiles, two jobs. `release` is the fast inner loop: thin-LTO for quick incremental builds, no installer, and the final-build script (`scripts/build-release.ps1`) ends the running copy first because the linker cannot overwrite an executable that is mapped — a plain `cargo build --release` does not, and must not be made to from `build.rs`, which cannot tell it from `cargo test --release` and would end the app on tests too (`build-installers.ps1` stops it for the same reason before packaging). The `github` profile is the one that produces an artifact: a different target directory so it never collides with the inner loop, fat LTO over the whole graph rather than thin over it, and `build-installers.ps1` driving `cargo packager` with a pinned version. The fat merge is done once over every crate, and the merged module is split back into sixteen codegen units for the backend only after the passes have run over the whole of it — so the split costs nothing at run time and buys the runner the parallel codegen a single unit would serialize, which is what the local loop above is short of on purpose. A release therefore compiles that graph once: the path-leak gate both deploy workflows run first asks for `--profile github` too, so the packaging step finds its artifacts rather than building a second set in the debug profile. NSIS handles the uninstall path, which has to close the running app before it can remove it. The target directory is the machine's rather than the checkout's where the machine says so: `.cargo/config.toml` includes an optional, git-ignored `target-dir.local.toml` (`[build] target-dir`), which the `post-checkout` hook writes from `git config rhp.targetDir` — and `git worktree add` runs that hook, so a new worktree shares the build cache with no manual step — one directory for every checkout on the machine, so a dependency is compiled and stored once. What one directory cannot share is this package: cargo's artifact and fingerprint names carry no part of a checkout's path, and cargo never looks at the artifact's own mtime, so a build in one checkout can be called fresh against another's recorded inputs and do nothing at all, leaving that tree's binary behind. The hook therefore touches `src/main.rs`, which dirties the package through the `cargo:rerun-if-changed=src` `build.rs` prints, and the next build relinks this package — and nothing else — where the two differ. With nothing set the hook writes nothing and cargo uses the checkout's own `target/`, which is what CI and every other clone get; the setting lives in git config rather than in a committed file so no machine's drive letter leaks into a clone.
 
+## Languages (`src/lang/`, `lang/`, `build.rs::bake_languages`)
+
+> Every word the UI shows is a key into a JSON file. `lang/<locale>.json` in the tree is baked into
+> the binary; the `lang` folder beside `config.ini` (or in the portable root) is the user's layer,
+> read once at start — an edit there is answered at the next start, and picking a language in the
+> tray applies at once out of the snapshot already in hand.
+
+- **The chain, per key**: the folder's file for the locale in force, then that locale's baked file,
+  then the baked English file, then the key itself. English is the floor every effective table
+  stands on (`lang::table_for`), so a missing translation is one map miss rather than a second
+  lookup. The baked locale between the folder and English is what makes a stale user file correct
+  without being rewritten: a key the file lacks is answered by this release's built-in translation
+  of that language, and only then by English. Nothing writes a user's file on a read — the
+  configuration's own rule — and the two rows that do write (**Add Missing Keys to File** appends
+  from baked-locale-over-English, never replacing; **Use Built-in Translation** renames the file to
+  `.json.bak`) are explicit presses (`lang::merge_missing`, `lang::use_built_in`). **Switching to a
+  language seeds that language's own `<locale>.json`** when the folder has none for it
+  (`lang::seed_template`, called from `set_language`, from `boot` for a `config.ini` naming a locale
+  outright, and from `open_folder`): the code the setting names or what `system` resolved to; only
+  the build's own translation is written — the baked file's keys and words and its `_name` — never
+  English lines (the chain above answers a key the file leaves out, so freezing English into the
+  file would only shadow a later build's translation); a code with no baked file gets `_name`
+  alone, the code itself; one file per language actually chosen, the folder accumulating them, and
+  never written over where a file already stands. A seeded folder-only code joins the snapshot's
+  locale list and is resolved again, so it answers as itself at once. `_`-prefixed and non-locale
+  names are skipped by the folder scan.
+- **Keys are compile-time facts**: `build.rs` bakes every `lang/*.json` and emits `KEYS` from
+  `en-US.json`; `tr!`/`trf!` pass their literal through `const fn checked`, so a key no file carries
+  fails the build. A key held in a table (the preview kinds, `EDITOR_LABEL_KEYS`) goes through
+  `lang::translate(lang::checked(key))` at run time instead. A baked file that will not parse, holds
+  a non-string value or lacks `_name` fails the build; a folder file that will not parse answers for
+  nothing and its tray row says so (`LocaleInfo::file_error`). `tests/language_files.rs` holds the
+  files and the code together: en-US is the template, other files carry only its keys and the same
+  `{name}` placeholders, no duplicate keys, and the key-shaped literals in `src/` and the en-US key
+  set name the same keys.
+- **Loading and changing**: `lang::boot` (called at the start of the tray path and of a detached
+  viewer) loads the baked files and the folder into a snapshot, asks Windows' UI language
+  (`GetUserDefaultUILanguage` + `LCIDToLocaleName`) and resolves `language` — `system` (default)
+  exactly, then by primary subtag, else English; a code with no file resolves to English while
+  `config.ini` keeps the code (the theme's own fallback rule). `set_language` re-resolves from the
+  snapshot only; the tray's `Language` submenu calls it on a click and `sync_to` on every menu build
+  (so a hand-edited `language` line is picked up). The snapshot is a `RwLock<Store>` in a release
+  build and a thread-local in `#[cfg(test)]` (a test builds its own store, so no test's language is
+  another test's). `tr!` returns a `String`; templates fill `{name}` in one pass (`fill`). The
+  Custom Preview window is told `WM_LANGUAGE_CHANGED` (`notify_language_changed` →
+  `apply_text`: label column, buttons, and every combo emptied and refilled from `combo_choices`
+  with its selection restored); the caption tooltip, find bar, page pill and tip read `lang` at
+  their next paint or show, and `tip::editor` builds its `Wording` on demand rather than once per
+  run.
+- **The drawing face** follows the language: `lang::ui_face()` gives Yu Gothic UI for `ja`, Microsoft
+  YaHei UI for `zh`, Malgun Gothic for `ko` when installed (`EnumFontFamiliesExW`, cached), Segoe UI
+  otherwise — the pin chrome, the ask card and the editor's fonts take it; details card uses the
+  system message font; menus use the menu font. `append_labeled_item` escapes `&` centrally so a
+  translated label cannot become a mnemonic.
+- **Config**: `language = system` (`DEFAULT_LANGUAGE`, `sanitize_language`) sits beside `theme` in
+  `SETTING_GROUPS`' `General` group and is written/read in `ini_mapping`; `reset_to_recommended`
+  puts it back and `reset_settings_from_tray` re-resolves it. Tray ids: `ID_TRAY_LANGUAGE_SYSTEM`,
+  `ID_TRAY_LANGUAGE_BASE..+MAX_TRAY_LANGUAGES` (one radio group), and the three folder rows; the
+  submenu hangs under `System` between the separator above `Theme` and `Theme` itself. Folder
+  culture: `AppConfig::lang_dir()`; created at load beside `theme`; tests stay off the machine's
+  folder through `ConfigFolderOfItsOwn`. Right-to-left layout mirroring (Arabic ships translated
+  with left-to-right layout), plural inflection and the winget script's console echoes are
+  deliberately out of scope (see `docs/translations.md`).
+
 ## Test isolation (the app's own folders under `#[cfg(test)]`)
 
 > Three folders of the machine's own are reached by process-wide code with no argument, and a test build of the app has a folder of its own for each of them instead — so a `cargo test` run cannot change what an app somebody is actually running has, and cannot read its records as its own.

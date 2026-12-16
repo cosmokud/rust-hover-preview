@@ -177,7 +177,7 @@ fn media_buttons(state: PinMediaButtons) -> [THUMBBUTTON; 3] {
         media_button(
             PIN_MEDIA_PREVIOUS,
             PIN_MEDIA_IMAGE_PREVIOUS,
-            "Previous",
+            &crate::lang::tr!("pin.taskbar.previous"),
             flags,
         ),
         media_button(
@@ -187,10 +187,19 @@ fn media_buttons(state: PinMediaButtons) -> [THUMBBUTTON; 3] {
             } else {
                 PIN_MEDIA_IMAGE_PLAY
             },
-            if state.playing { "Pause" } else { "Play" },
+            &if state.playing {
+                crate::lang::tr!("pin.menu.pause")
+            } else {
+                crate::lang::tr!("pin.menu.play")
+            },
             flags,
         ),
-        media_button(PIN_MEDIA_NEXT, PIN_MEDIA_IMAGE_NEXT, "Next", flags),
+        media_button(
+            PIN_MEDIA_NEXT,
+            PIN_MEDIA_IMAGE_NEXT,
+            &crate::lang::tr!("pin.taskbar.next"),
+            flags,
+        ),
     ]
 }
 

@@ -6298,6 +6298,10 @@ struct ConfigReloadDiff {
     /// screen was made under the old answer and the cache key carries the new one, so the
     /// hover is replayed rather than left as it is (see `formats::metadata`).
     metadata_changed: bool,
+    /// Whether the `language` setting moved: `lang::sync_to` has re-resolved it out of this
+    /// process's own snapshot, and what is on screen is drawn again so the words it holds are the
+    /// new language's — a detached window's own process reads the setting only from here.
+    language_changed: bool,
     after_scales: HoverScales,
 }
 
@@ -6317,6 +6321,7 @@ struct ConfigReloadDiff {
 /// the same turn twice.
 fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> ConfigReloadDiff {
     let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let before_language = config.language.clone();
     let before_text_font = config.text_font_scale_percent;
     let before_topmost = config.pin_always_on_top;
     let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
@@ -6337,6 +6342,11 @@ fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> Config
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
+    // The language is resolved again out of the snapshot this process holds — the tray's own store
+    // is already on the new language; a detached viewer's is its own, and this is where it hears of
+    // the change. A setting that did not move answers at once and rebuilds nothing.
+    crate::lang::sync_to(&config.language);
+    let language_changed = config.language != before_language;
 
     ConfigReloadDiff {
         video_volume_changed,
@@ -6346,6 +6356,7 @@ fn reload_config_for_event_loop(last_applied_pdf_full_mode: &mut bool) -> Config
         pdf_full_mode_turned_off,
         scales_changed: after_scales != before_scales,
         metadata_changed: after_metadata != before_metadata,
+        language_changed,
         after_scales: after_hover_scales,
     }
 }
@@ -6412,6 +6423,14 @@ unsafe fn apply_config_reload_diff(
         if latest_preview_msg.is_none() {
             *latest_preview_msg = Some(replay);
         }
+    }
+    // A language that moved is every label this process draws: the pinned window's chrome, its
+    // menus and cards and the hover's own chrome are painted again from the new words, which is the
+    // same road the tray's own language row asks for with a `Refresh` after its `ConfigChanged`
+    // (see `shell::tray::commands::setters::set_language`). A setting that came from a hand-edited
+    // `config.ini` reaches a detached window through no other message than this one.
+    if diff.language_changed && latest_preview_msg.is_none() {
+        *latest_preview_msg = Some(PreviewMessage::Refresh);
     }
 }
 
