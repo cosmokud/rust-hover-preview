@@ -310,12 +310,18 @@ const SEEK_CHOICES: [AudioSeek; 4] = [
     AudioSeek::Random,
 ];
 
-/// What each of the seek choices is listed as: the words the tray lists
-/// the same four under (see `shell::tray::submenus::
-/// pin_mode_audio_seek_label`), without the mark that menu puts on the
-/// default — the card's menu marks the one in force instead (see
-/// `menu_rows`).
-const SEEK_LABELS: [&str; 4] = ["Remember", "From the Start", "From the Middle", "Random"];
+/// What each of the seek choices is listed as: the words the tray lists the same four under (see
+/// `shell::tray::submenus::audio_seek_label`), without the mark that menu puts on the default — the
+/// card's menu marks the one in force instead (see `menu_rows`). Read from the language files where
+/// the flyout is built, so the card's menu and the tray's say the same words in the same language.
+fn seek_choice_label(choice: AudioSeek) -> String {
+    match choice {
+        AudioSeek::Remember => crate::lang::tr!("tray.audio_seek.remember"),
+        AudioSeek::Start => crate::lang::tr!("tray.audio_seek.start"),
+        AudioSeek::Middle => crate::lang::tr!("tray.audio_seek.middle"),
+        AudioSeek::Random => crate::lang::tr!("tray.audio_seek.random"),
+    }
+}
 
 /// One row of the card's menu, named rather than numbered: the rows a hand counts are the
 /// rows themselves, and the number one of them sits at moves the moment another is put in
@@ -523,10 +529,16 @@ const END_OF_FILE_CHOICES: [PinEndOfFile; 3] = [
     PinEndOfFile::Continue,
 ];
 
-/// What each of the end-of-file choices is listed as: the words the tray lists
-/// the same three under, without the mark that menu puts on the default — the
-/// card's menu marks the one in force instead (see `end_of_file_rows`).
-const END_OF_FILE_LABELS: [&str; 3] = ["Pause", "Loop", "Jump"];
+/// What each of the end-of-file choices is listed as: the words the tray lists the same three
+/// under, without the mark that menu puts on the default — the card's menu marks the one in force
+/// instead (see `end_of_file_rows`). The tray's own keys, read where the flyout is built.
+fn end_of_file_choice_label(choice: PinEndOfFile) -> String {
+    match choice {
+        PinEndOfFile::Pause => crate::lang::tr!("tray.end_of_file.pause"),
+        PinEndOfFile::Loop => crate::lang::tr!("tray.end_of_file.loop"),
+        PinEndOfFile::Continue => crate::lang::tr!("tray.end_of_file.continue"),
+    }
+}
 
 /// The rows the End of File row's flyout holds: the three ends the pin can have, in the order
 /// the tray lists them in, with the one the pin plays by carrying its disc.
@@ -542,9 +554,8 @@ pub(super) fn end_of_file_rows() -> Vec<pin_chrome::MenuRow> {
     let current = pin_mode_audio_end_of_file();
     END_OF_FILE_CHOICES
         .iter()
-        .zip(END_OF_FILE_LABELS)
-        .map(|(choice, label)| pin_chrome::MenuRow {
-            label: label.to_string(),
+        .map(|choice| pin_chrome::MenuRow {
+            label: end_of_file_choice_label(*choice),
             // A choice a pin plays by is one a window of any kind has: what became of the window is
             // no part of the sound in it (see `pin_chrome::MenuRow::disabled`).
             disabled: false,
@@ -560,9 +571,8 @@ pub(super) fn end_of_file_rows() -> Vec<pin_chrome::MenuRow> {
 fn seek_choice_rows(current: AudioSeek) -> Vec<pin_chrome::MenuRow> {
     SEEK_CHOICES
         .iter()
-        .zip(SEEK_LABELS)
-        .map(|(choice, label)| pin_chrome::MenuRow {
-            label: label.to_string(),
+        .map(|choice| pin_chrome::MenuRow {
+            label: seek_choice_label(*choice),
             // A seek choice is a choice a window of any kind has (see `pin_chrome::MenuRow::disabled`).
             disabled: false,
             mark: if *choice == current {

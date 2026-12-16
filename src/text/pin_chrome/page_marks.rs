@@ -88,7 +88,10 @@ fn read_only_words() -> String {
 }
 
 thread_local! {
-    static READ_ONLY_PILL_WIDTHS: std::cell::RefCell<crate::cache::BoundedCache<u32, i32>> =
+    /// The pill's widths, by the words and the display scale together: the words are in the key so
+    /// that a language changed under an open window measures the new pill rather than answering the
+    /// old language's width from the cache (the same keying `transport::CLOCK_WIDTHS` uses).
+    static READ_ONLY_PILL_WIDTHS: std::cell::RefCell<crate::cache::BoundedCache<(String, u32), i32>> =
         std::cell::RefCell::new(crate::cache::BoundedCache::new(16));
 }
 
@@ -104,14 +107,14 @@ pub(super) fn read_only_pill_width_with(measurer: &impl TextMeasurer, dpi: DpiSc
 
 /// Cached pill width at `dpi` using the pooled GDI measurer.
 pub(super) fn read_only_pill_width_cached(dpi: DpiScale) -> i32 {
-    if let Some(cached) =
-        READ_ONLY_PILL_WIDTHS.with(|cache| cache.borrow_mut().get(&dpi.dpi()).copied())
+    let key = (read_only_words(), dpi.dpi());
+    if let Some(cached) = READ_ONLY_PILL_WIDTHS.with(|cache| cache.borrow_mut().get(&key).copied())
     {
         return cached;
     }
     let width = read_only_pill_width_with(&GdiTextMeasurer, dpi);
     READ_ONLY_PILL_WIDTHS.with(|cache| {
-        cache.borrow_mut().insert(dpi.dpi(), width);
+        cache.borrow_mut().insert(key, width);
     });
     width
 }
