@@ -138,10 +138,12 @@ code must be added to `en-US.json` carrying the English text in the same change.
   metadata field names a file's details card prints from its own header.
 - **The `winget` helper script's console text**: it is a batch file written to `%TEMP%` and read in a
   console window, and a translated line holding `&`, `|` or `>` would change what the script does.
-- **Right-to-left languages and plural inflection**: the GDI text path this app draws its chrome
-  with does not shape or mirror Arabic or Hebrew reliably, and templates avoid `N items` plural forms
-  (they are worded to read with any number). Neither is refused by the files; a translation needing
-  either needs work in the drawing first.
+- **Plural inflection**: templates avoid `N items` plural forms (they are worded to read with any
+  number), so a translation needing one has to phrase around it.
+- **Right-to-left layout**: Arabic ships as a translation, but the GDI text path this app draws its
+  chrome with does not mirror the layout for right-to-left reading (rows stay laid out left to
+  right, with each label's own text shaped right to left where the font and GDI link it). Hebrew is
+  not shipped. Full RTL mirroring needs work in the drawing first.
 
 ## Limits worth knowing
 

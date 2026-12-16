@@ -884,8 +884,9 @@ Two build profiles, two jobs. `release` is the fast inner loop: thin-LTO for qui
   `ID_TRAY_LANGUAGE_BASE..+MAX_TRAY_LANGUAGES` (one radio group), and the three folder rows; the
   submenu hangs under `System` between the separator above `Theme` and `Theme` itself. Folder
   culture: `AppConfig::lang_dir()`; created at load beside `theme`; tests stay off the machine's
-  folder through `ConfigFolderOfItsOwn`. Right-to-left shaping, plural inflection and the winget
-  script's console echoes are deliberately out of scope (see `docs/translations.md`).
+  folder through `ConfigFolderOfItsOwn`. Right-to-left layout mirroring (Arabic ships translated
+  with left-to-right layout), plural inflection and the winget script's console echoes are
+  deliberately out of scope (see `docs/translations.md`).
 
 ## Test isolation (the app's own folders under `#[cfg(test)]`)
 

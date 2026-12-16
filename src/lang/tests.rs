@@ -124,6 +124,26 @@ fn system_resolves_exactly_then_by_primary_language_then_english() {
     assert_eq!(resolve_system(&locales, ""), "en-US");
 }
 
+/// Windows' Chinese locales carry a script: `zh-HK`, `zh-MO` and `zh-Hant` are Traditional and
+/// `zh-SG` is Simplified, so a build carrying both Chinese files answers each with its own script
+/// rather than with whichever code sorts first.
+#[test]
+fn system_resolves_chinese_by_its_script() {
+    let locales = vec![
+        locale("en-US", Some(&[("a", "A")]), None),
+        locale("zh-CN", Some(&[("a", "简体")]), None),
+        locale("zh-TW", Some(&[("a", "繁體")]), None),
+    ];
+
+    assert_eq!(resolve_system(&locales, "zh-CN"), "zh-CN");
+    assert_eq!(resolve_system(&locales, "zh-TW"), "zh-TW");
+    assert_eq!(resolve_system(&locales, "zh-SG"), "zh-CN");
+    assert_eq!(resolve_system(&locales, "zh-Hans"), "zh-CN");
+    assert_eq!(resolve_system(&locales, "zh-HK"), "zh-TW");
+    assert_eq!(resolve_system(&locales, "zh-MO"), "zh-TW");
+    assert_eq!(resolve_system(&locales, "zh-Hant"), "zh-TW");
+}
+
 /// A setting that names a locale: the file's own spelling where one answers, English where none
 /// does — and `system` (or nothing) is not a locale code at all.
 #[test]
@@ -412,6 +432,7 @@ fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
     );
     let text = fs::read_to_string(&path).expect("the merged file is there");
     let merged = parse_lenient(&text).expect("the merged file is a language file");
+    let baked = baked_map("ja-JP");
     assert_eq!(
         merged.get("tray.language").map(String::as_str),
         Some("手で書いた言語"),
@@ -426,8 +447,10 @@ fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
         merged
             .get("dialog.language.merge_failed")
             .map(String::as_str),
-        Some("The language file could not be updated.\n\n{reason}\n\nNothing was changed."),
-        "a key the baked language lacks is filled from English"
+        baked
+            .get("dialog.language.merge_failed")
+            .map(String::as_str),
+        "a key the file lacked is filled from the baked Japanese file"
     );
 
     // And the row's count falls to nothing at once: the snapshot took what was written.
@@ -440,21 +463,33 @@ fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
 }
 
 /// A key with no baked translation at all is filled with the English text, which is the template's
-/// own word for word — this build's Japanese file is partial and the merge completes it from
-/// English where it stops.
+/// own word for word — a language no build carries is completed from English by the merge.
 #[test]
 fn merging_fills_what_the_baked_language_lacks_from_english() {
     let folder = Folder::take();
-    folder.write("ja-JP.json", r#"{ "_name": "日本語" }"#);
+    folder.write("eo-EO.json", r#"{ "_name": "Esperanto" }"#);
 
-    boot_in(&folder, "ja-JP");
-    merge_missing("ja-JP").expect("the file is merged");
+    boot_in(&folder, "eo-EO");
+    merge_missing("eo-EO").expect("the file is merged");
 
-    // The baked Japanese file does not carry this key; English does.
-    assert_eq!(resolved(), "ja-JP");
-    assert!(
-        tr!("dialog.language.merge_failed").starts_with("The language file could not be updated."),
-        "the key the baked Japanese file lacks answers in English"
+    assert_eq!(resolved(), "eo-EO");
+    assert_eq!(
+        tr!("tray.language"),
+        "Language",
+        "the key the folder-only language lacks answers in English"
+    );
+    let text =
+        fs::read_to_string(folder.lang.join("eo-EO.json")).expect("the merged file is there");
+    let merged = parse_lenient(&text).expect("the merged file is a language file");
+    assert_eq!(
+        merged.get("tray.language").map(String::as_str),
+        Some("Language"),
+        "the merge wrote the English line into the untranslated file"
+    );
+    assert_eq!(
+        merged.get("_name").map(String::as_str),
+        Some("Esperanto"),
+        "the name the user gave is kept"
     );
 }
 

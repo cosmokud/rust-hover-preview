@@ -1076,6 +1076,31 @@ fn resolve_system(locales: &[Locale], system_locale: &str) -> String {
     let primary = |code: &str| code.split('-').next().unwrap_or(code).to_ascii_lowercase();
     let wanted = primary(system_locale);
     if !wanted.is_empty() {
+        // Chinese is one primary subtag over two scripts: a Windows UI in Traditional Chinese
+        // (`zh-HK`, `zh-MO`, `zh-Hant`) is answered by the Traditional file where the build
+        // carries one, rather than by whichever Chinese file happens to sort first.
+        if wanted == "zh" {
+            let traditional = system_locale.split('-').skip(1).any(|part| {
+                part.eq_ignore_ascii_case("hant")
+                    || part.eq_ignore_ascii_case("tw")
+                    || part.eq_ignore_ascii_case("hk")
+                    || part.eq_ignore_ascii_case("mo")
+            });
+            let traditional_code = |code: &str| {
+                let lower = code.to_ascii_lowercase();
+                lower.contains("hant")
+                    || lower.ends_with("-tw")
+                    || lower.ends_with("-hk")
+                    || lower.ends_with("-mo")
+            };
+            if let Some(found) = locales
+                .iter()
+                .filter(|locale| primary(&locale.code) == wanted)
+                .find(|locale| traditional_code(&locale.code) == traditional)
+            {
+                return found.code.clone();
+            }
+        }
         if let Some(found) = locales
             .iter()
             .find(|locale| primary(&locale.code) == wanted)
