@@ -1956,17 +1956,21 @@ pub fn run_preview_window() {
                     if media.media_type.is_native_video() && pin_swap_hold.is_none() {
                         if media.take_native_video_frame() {
                             needs_repaint = true;
-                        } else if let Some(failing) = video_player::failing_path() {
+                        } else if let Some(failing) = video_player::failing_before_a_frame()
+                            .or_else(video_player::failing_path)
+                        {
                             // A file the engine has had long enough to have handed a
                             // frame over many times and has handed over none is a file the engine
                             // cannot draw: what the probe asked about was a decoder
                             // and a converter, which this file has, and what it cannot speak
-                            // for is the pipeline the engine plays through. So the file is
-                            // written down as one no player here will take — and because the
-                            // engine only holds video files at all where nothing of FFmpeg's
-                            // is installed, that is a file with no preview rather than one
-                            // handed to another engine. The replay is asked for where a
-                            // replay can be started (see `video_player::mark_unplayable`).
+                            // for is the pipeline the engine plays through. **And a file the
+                            // engine has already reported an error for is the same answer now**,
+                            // rather than after the three-second floor `failing_path` waits out —
+                            // the engine's own word is the tick it arrives (see
+                            // `failing_before_a_frame`). So the file is written down as one no
+                            // player here will take, and the replay that hands it to FFmpeg's
+                            // player is asked for where a replay can be started (see
+                            // `video_player::mark_unplayable`).
                             video_player::mark_unplayable(&failing);
                             session.on_engine_failed(failing);
                         }
@@ -3261,8 +3265,23 @@ pub fn run_preview_window() {
                     PreviewMessage::TrimCaches => trim_caches(),
                     // And a player that outlived its hover is this process's child, known to it by
                     // the pid recorded when the player was started (see
-                    // `kill_stray_video_process`).
-                    PreviewMessage::KillStrayPlayer => kill_stray_video_process(),
+                    // `kill_stray_video_process`). **A player something of this preview is using
+                    // is not stray**: the hook's sweep runs while its own hover session knows of
+                    // nothing, which in solo pin mode is every synthetic hover a press raised —
+                    // and a film handed over to FFmpeg's player there would be killed before it
+                    // could draw, leaving the press never promoted. A load or a player start in
+                    // flight, a pin and a take-up in flight are the same answer.
+                    PreviewMessage::KillStrayPlayer => {
+                        if a_stray_player_may_be_killed(
+                            session.is_showing(),
+                            pending_load.is_some(),
+                            video_start.is_some(),
+                            pinned(),
+                            pin_window::pin_take_up_in_flight(),
+                        ) {
+                            kill_stray_video_process();
+                        }
+                    }
                     // The mode or the toggle key's pin gate having turned, and the configuration
                     // behind it having been reloaded. Whether there is a pin to take down is a question only this
                     // thread can answer, and a pin left standing by a feature that was switched
@@ -6510,6 +6529,20 @@ fn a_cold_press_raises_a_synthetic_hover(shown: Option<&Path>, path: &Path) -> b
 /// A cold press owed a promotion through the synthetic hover it raised (see `cold_promote_owed`).
 type ColdPromoteOwed = Option<(PathBuf, Instant, Option<bool>)>;
 
+/// Whether the hook's stray-player sweep may end the player on record. It may only where
+/// nothing of this preview is using one: a hover on screen (including the synthetic hover a
+/// solo-mode press raised, which the hook's own session never knows about), a load or a player
+/// start in flight, a pin, or a take-up in flight.
+fn a_stray_player_may_be_killed(
+    preview_is_showing: bool,
+    load_in_hand: bool,
+    player_starting: bool,
+    pinned: bool,
+    take_up_in_flight: bool,
+) -> bool {
+    !(preview_is_showing || load_in_hand || player_starting || pinned || take_up_in_flight)
+}
+
 /// Whether the first frame a video's window is held back for is still coming on this
 /// generation: the wait is the one this hover began, rather than one an earlier hover left
 /// behind (see `FirstFrameWait`).
@@ -6924,6 +6957,30 @@ mod synthetic_hover_tests {
             ),
             "an ask owed on another file is not this press's"
         );
+    }
+
+    /// **A player the preview is using is not a stray.** The hook's sweep fires while its own
+    /// hover session knows nothing — every synthetic hover in solo pin mode — so a film handed to
+    /// FFmpeg's player there must not be killed before it draws; nor a load, a start, a pin or a
+    /// take-up in flight. Only a preview with nothing of its own on the way may sweep.
+    #[test]
+    fn a_stray_player_is_killed_only_when_no_preview_is_using_one() {
+        assert!(a_stray_player_may_be_killed(
+            false, false, false, false, false
+        ));
+        for (showing, load, starting, pinned, take_up) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(
+                !a_stray_player_may_be_killed(showing, load, starting, pinned, take_up),
+                "a player in use is not stray (showing {showing}, load {load}, starting {starting}, \
+                 pinned {pinned}, take-up {take_up})"
+            );
+        }
     }
 
     /// **A first-frame wait is only the current hover's while its generation still stands.** A
