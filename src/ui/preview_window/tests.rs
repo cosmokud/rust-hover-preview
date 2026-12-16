@@ -588,11 +588,17 @@ pub(crate) fn the_room_to_itself() -> RoomToItself {
     // failure here leaves the room as it found it rather than marked taken by a thread that is on its
     // way out of the test.
     let left_behind = the_windows_of_the_suite_left_behind();
-    assert!(
-        left_behind.is_empty(),
-        "{}",
-        a_window_of_the_suite_outlived_its_test(&left_behind, &the_test_that_held_the_room_last())
-    );
+    if !left_behind.is_empty() {
+        let message = a_window_of_the_suite_outlived_its_test(
+            &left_behind,
+            &the_test_that_held_the_room_last(),
+        );
+        // The accusation is this test's to report, and the windows it accuses are put away
+        // before the panic so the run carries on: left standing, they would trip every window
+        // test after this one with the same message about a test that has already ended.
+        put_away_the_windows_left_behind(&left_behind);
+        panic!("{message}");
+    }
     THE_TEST_THAT_HELD_THE_ROOM
         .lock()
         .unwrap_or_else(|held| held.into_inner())
@@ -617,9 +623,36 @@ pub(crate) struct RoomToItself {
 
 impl Drop for RoomToItself {
     fn drop(&mut self) {
+        // A test that failed part-way never reaches the `put_away_a_window_of_the_suite` calls its
+        // body still owed. Put those windows away while unwinding: the test's failure is its own
+        // and already reported, and the ledger is emptied so the next test takes the room to
+        // itself rather than failing on this one's leftovers. A test that returns normally and
+        // leaves a window behind is still answered by the tripwire in `the_room_to_itself`.
+        if std::thread::panicking() {
+            let left_behind = the_windows_of_the_suite_left_behind();
+            put_away_the_windows_left_behind(&left_behind);
+        }
         THIS_THREAD_TOOK_THE_ROOM.with(|inside| inside.set(false));
         THE_ROOM_IS_TAKEN.store(false, Ordering::SeqCst);
     }
+}
+
+/// Put away every window the ledger is still holding, from the one road a test that is already
+/// failing cannot take itself: a test whose body panics never reaches the put-away calls it still
+/// owed, and the tripwire would then blame every test after it for the one window it made (see
+/// `THE_WINDOWS_OF_THE_SUITE`).
+///
+/// Only called while a test is unwinding or by the tripwire that is about to fail on the
+/// leftovers, never on the normal road: a test that returns and forgets a window is caught.
+fn put_away_the_windows_left_behind(left_behind: &[SuiteWindow]) {
+    for window in left_behind {
+        // SAFETY: the window was made by `a_window_of_the_suite` and is still in the ledger.
+        let _ = unsafe { DestroyWindow(HWND(window.hwnd as *mut core::ffi::c_void)) };
+    }
+    THE_WINDOWS_OF_THE_SUITE
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .clear();
 }
 
 /// What the tripwire says: the one thing the room cannot be asked a second time for.

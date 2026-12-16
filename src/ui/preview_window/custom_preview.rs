@@ -11531,6 +11531,9 @@ mod tests {
 
     #[test]
     fn in_process_hook_dll_exports_shm_layout_and_thread_hook_attachment() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Companion DLL must exist beside the test binary (or parent target dir) and export both hooks.
         let (hmod, cbt_proc, cwp_proc) = load_hook_dll().expect(
@@ -11975,6 +11978,9 @@ mod tests {
 
     #[test]
     fn active_path_tracks_want_and_program_and_clears_on_hide() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("sample.custom");
 
@@ -12019,6 +12025,9 @@ mod tests {
 
     #[test]
     fn hide_while_detaching_preserves_promoted_state_and_owned_pid_cleanup_excludes_preexisting() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         end_the_program();
 
@@ -12084,6 +12093,9 @@ mod tests {
 
     #[test]
     fn custom_preview_rect_and_visibility_helpers_filter_staging_and_offscreen() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         end_the_program();
 
@@ -12606,6 +12618,9 @@ mod tests {
 
     #[test]
     fn open_fully_detach_clears_state_so_subsequent_hide_is_noop() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("promote.custom");
         let bounds = work_area_at(0, 0);
@@ -12685,6 +12700,9 @@ mod tests {
 
     #[test]
     fn promote_lifts_bottom_window_above_sibling_without_staying_topmost() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("zorder.custom");
         let bounds = work_area_at(0, 0);
@@ -12793,6 +12811,9 @@ mod tests {
 
     #[test]
     fn open_fully_dispatch_respects_promotion_technique() {
+        // The preview state these tests stand on is one set for the whole process, and the window
+        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("dispatch.custom");
 

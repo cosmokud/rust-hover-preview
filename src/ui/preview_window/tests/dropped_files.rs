@@ -303,9 +303,12 @@ fn a_drop_is_taken_with_the_update_setting_off() {
     }
     impl Drop for TheRowOff {
         fn drop(&mut self) {
-            if let Ok(mut config) = CONFIG.lock() {
-                config.pin_update_enabled = self.0;
-            }
+            // Read through a poison: a test that failed while holding the lock left it poisoned,
+            // and the row this guard put down has to come back up whether or not it did.
+            let mut config = CONFIG
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            config.pin_update_enabled = self.0;
         }
     }
     let _off = TheRowOff::now();

@@ -6372,7 +6372,16 @@ struct ConfigReloadDiff {
 /// starts, read at its take-up and at its end, never a turn thrown under a pin that stands (see
 /// `the_pinned_document_is_full`).
 fn reload_config_for_event_loop() -> ConfigReloadDiff {
-    let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    reload_config_under(&CONFIG)
+}
+
+/// The same reload against the lock it is handed: `CONFIG` on every road of the app's own, and a
+/// lock of the test's own where the recovery from a poisoned lock is what is being asked about
+/// (see `reload_config_detects_live_diffs_and_recovers_from_poisoned_lock`). `CONFIG` is shared
+/// by every test in the binary, so a test that poisoned it would leave every later test that
+/// asked for it answering `PoisonError`.
+fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> ConfigReloadDiff {
+    let mut config = config.lock().unwrap_or_else(|e| e.into_inner());
     let before_language = config.language.clone();
     let before_text_font = config.text_font_scale_percent;
     let before_topmost = config.pin_always_on_top;
@@ -7015,9 +7024,14 @@ mod config_reload_tests {
     fn reload_config_detects_live_diffs_and_recovers_from_poisoned_lock() {
         let _folder = ConfigFolderOfItsOwn::take();
 
-        // Seed initial state on disk and in CONFIG.
+        // The lock this test poisons is its own and not the process's `CONFIG`: `CONFIG` is shared
+        // by every test in the binary, so poisoning it here left every later test that asked for
+        // it answering `PoisonError` (see `reload_config_under`).
+        let config = std::sync::Arc::new(Mutex::new(crate::config::config::AppConfig::load()));
+
+        // Seed initial state on disk and in the lock.
         {
-            let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
             cfg.text_font_scale_percent = 100;
             cfg.pin_always_on_top = true;
             cfg.pdf_full_mode = true;
@@ -7025,29 +7039,34 @@ mod config_reload_tests {
             cfg.save();
         }
 
-        // Write updated values to disk without updating in-memory CONFIG (simulating another process).
-        let mut disk_cfg = crate::config::snapshot();
+        // Write updated values to disk without updating the in-memory lock (simulating another
+        // process).
+        let mut disk_cfg = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         disk_cfg.text_font_scale_percent = 150;
         disk_cfg.pin_always_on_top = false;
         disk_cfg.pdf_full_mode = false;
         disk_cfg.preview_scale = PreviewScale::Percent(50);
         disk_cfg.save();
 
-        // Intentionally poison CONFIG mutex to verify recovery instead of silent drop.
-        let _ = std::thread::spawn(|| {
-            let _guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        // Intentionally poison the lock to verify recovery instead of silent drop.
+        let poisoning = std::sync::Arc::clone(&config);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoning.lock().unwrap_or_else(|e| e.into_inner());
             panic!("intentional poison for reload recovery test");
         })
         .join();
-        assert!(CONFIG.is_poisoned(), "CONFIG mutex should be poisoned");
+        assert!(
+            config.is_poisoned(),
+            "the lock the reload is handed should be poisoned"
+        );
 
-        let diff = reload_config_for_event_loop();
+        let diff = reload_config_under(&config);
         assert_eq!(diff.text_font_scale_changed, Some(150));
         assert!(diff.pin_always_on_top_changed);
         assert!(diff.scales_changed);
 
-        // Verify CONFIG holds the reloaded values.
-        let reloaded = crate::config::snapshot();
+        // Verify the lock holds the reloaded values.
+        let reloaded = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(reloaded.text_font_scale_percent, 150);
         assert!(!reloaded.pin_always_on_top);
         assert!(!reloaded.pdf_full_mode);

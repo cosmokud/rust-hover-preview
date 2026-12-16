@@ -437,7 +437,7 @@ fn state_folder() -> Option<PathBuf> {
 #[cfg(test)]
 fn test_folder() -> PathBuf {
     std::env::temp_dir()
-        .join("rust-hover-preview-tests")
+        .join(format!("rust-hover-preview-tests-{}", std::process::id()))
         .join("engines")
 }
 

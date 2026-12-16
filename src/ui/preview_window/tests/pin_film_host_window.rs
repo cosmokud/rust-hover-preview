@@ -5728,6 +5728,9 @@ fn a_first_click_on_a_films_host_button_still_hands_the_pin_its_keyboard() {
 #[test]
 fn a_message_the_host_is_handed_is_written_down_with_its_decision() {
     let _room = the_room_to_itself();
+    // The trace is one buffer for the whole process: a line an earlier test wrote is not this
+    // host's, and the first `film host created` read off it would be that one instead.
+    pin_trace::clear_noted();
     let before = pin_always_on_top();
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
@@ -6095,7 +6098,9 @@ fn an_owned_pin_gets_a_window_of_the_desktop_that_owns_its_chrome() {
 #[test]
 fn an_owned_pins_host_is_the_band_at_every_step_of_a_grow_and_a_shrink() {
     let _room = the_room_to_itself();
-    let _stand_in = POINTER_STAND_IN.lock().expect("the pointer's own state");
+    let _stand_in = POINTER_STAND_IN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let film = StandingFilm::new();
     unsafe { show_pinned_window(film.pin_hwnd) };
     // A step places the pin on the screen its box is clamped to: the window is hidden so the test
