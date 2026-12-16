@@ -105,7 +105,9 @@ pub(super) fn append_translated_submenu(
     guard: MenuGuard,
     title: &str,
 ) -> bool {
-    let wide = wide_text(title);
+    // Escaped the way `append_labeled_item` escapes a row's label: a `&` in a translated title is
+    // an ampersand, not a mnemonic.
+    let wide = wide_text(&title.replace('&', "&&"));
     guard.append_to(parent, flags, PCWSTR(wide.as_ptr()))
 }
 
