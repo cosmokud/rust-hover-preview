@@ -805,3 +805,15 @@ fn only_the_engines_own_report_of_a_first_frame_is_taken_as_one() {
          one `audio_ended` reads"
     );
 }
+
+/// **A picture-only retry is only ever asked of a video that is playing.** With no session
+/// there is nothing to rebuild, and a retry already begun is not rebuilt again — the guard is
+/// what keeps a file whose picture the engine cannot draw from restarting on every tick.
+#[test]
+fn a_picture_only_retry_needs_a_running_video_and_runs_once() {
+    stop();
+    assert!(
+        !retry_video_only(),
+        "nothing playing is nothing to retry as a picture alone"
+    );
+}

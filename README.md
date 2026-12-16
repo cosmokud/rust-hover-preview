@@ -69,7 +69,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ### Videos
 
-For video, **mpv is recommended** for performance, hardware acceleration, reliability, and subtitles (embedded tracks and sidecar `.srt`) that just work.
+For video, **mpv is recommended**: it carries its own decoders (including AC-3/E-AC-3 audio and most video formats), decodes on the graphics card, and draws embedded tracks and sidecar `.srt` subtitles itself. The media engine Windows ships only decodes what Windows ships — video codecs such as HEVC, VP9 and AV1 come as separate Store extensions, and **Windows 11 24H2 and later removed the AC-3/E-AC-3 audio decoders** — so a film whose audio track is one Windows lacks previews on the native engine as the **picture alone, silently**, when no fallback player is installed. With FFmpeg's player installed, such a film is handed to it instead and keeps its sound.
 
 | Engine                                                                                                                                                           | `config.ini`           | Default extensions                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -164,6 +164,8 @@ Runs on any processor Windows 11 itself supports: the build asks for SSE4.2 and 
 
 For smoother playback and a better picture, install mpv: videos then play through it automatically, using your graphics card, with subtitles just working. The app finds `mpv.exe` beside itself, in your `PATH`, in `MPV Player` under Program Files, and in SVP 4's `mpv64`; where more than one is found, **Engine → Video Engine → MPV** lists them all — and `(…)` there points at a copy of your own that detection does not know, on the `PATH` or off it.
 
+**Why mpv is recommended.** Windows' own media engine is only as capable as the codecs Windows has installed. Video codecs such as HEVC, VP9 and AV1 are separate Store extensions (below), and audio codecs are Windows' too: **Windows 11 24H2 and later no longer ship the AC-3/E-AC-3 decoders**, which many films and anime releases carry as their only audio track. On such a machine the native engine fails the whole film before its first frame because it cannot open the audio stream, even though the picture itself is decodable. The app now retries the engine with its audio streams deselected and plays the **picture alone, silently**, where no fallback player is installed — so the file still previews natively. Installing mpv (or FFmpeg, below) gives those films their sound back and adds hardware decoding and subtitle rendering that just work.
+
 **Option A: winget**
 
 ```powershell
@@ -184,7 +186,7 @@ mpv --version
 
 ### Optional: Enable Video Preview and Advanced Audio Processing with FFmpeg
 
-FFmpeg adds the video formats and the audio ones Windows does not decode — the `[ffmpeg]` list, and the `[audio]` names Windows' own decoders do not reach. It also plays any `[video]` name the media engine turns down, or every video there is, where **Engine → Video Engine** names FFmpeg. The app finds the three programs beside itself, on the `PATH`, and in a `winget` install's own folder; **Engine → Video Engine → FFmpeg** lists every installation found, and `(…)` there points at one of your own — pick any of `ffmpeg.exe`, `ffplay.exe` or `ffprobe.exe` in its folder, and all three are taken from there.
+FFmpeg adds the video formats and the audio ones Windows does not decode — the `[ffmpeg]` list, and the `[audio]` names Windows' own decoders do not reach (including AC-3 and E-AC-3, which Windows 11 24H2 removed). It also plays any `[video]` name the media engine turns down, or every video there is, where **Engine → Video Engine** names FFmpeg — so a film the native engine cannot play with its audio track is handed to FFmpeg's player and keeps its sound. The app finds the three programs beside itself, on the `PATH`, and in a `winget` install's own folder; **Engine → Video Engine → FFmpeg** lists every installation found, and `(…)` there points at one of your own — pick any of `ffmpeg.exe`, `ffplay.exe` or `ffprobe.exe` in its folder, and all three are taken from there.
 
 **Option A: winget**
 
@@ -207,7 +209,7 @@ ffprobe -version
 
 ### Optional: Enable More Video Codecs (Windows Codecs)
 
-The media engine decodes H.264, MPEG-4, and WMV out of the box; each codec below is a separate free extension from the Microsoft Store, and none of them is needed while FFmpeg is installed.
+The media engine decodes H.264, MPEG-4, and WMV out of the box; each codec below is a separate free extension from the Microsoft Store, and none of them is needed while FFmpeg is installed. These are **video** codecs only: audio codecs are Windows' too, and Windows 11 24H2 and later no longer ship the AC-3/E-AC-3 decoders, so a film carrying AC-3/E-AC-3 audio previews on the native engine as the picture alone, silently, when no FFmpeg/mpv is installed. Installing a video extension below does not add an audio decoder.
 
 | Codec                                  | Needs                                                                    |
 | -------------------------------------- | ------------------------------------------------------------------------ |

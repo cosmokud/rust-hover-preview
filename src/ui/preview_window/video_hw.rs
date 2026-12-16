@@ -622,6 +622,28 @@ pub(super) fn media_engine_plays(path: &Path) -> bool {
     video_route(path) == VideoRoute::MediaEngine
 }
 
+/// Whether a player other than the media engine is here to take a film the engine fails at.
+///
+/// It is the question the hover's picture-only retry is gated on: where FFmpeg's player can
+/// take the film it plays with its own audio decoders and the sound, so the engine's failure is
+/// handed over rather than worked around; where no player is here (or an explicit `Native` with
+/// the fallback switch off keeps the pair from being walked), the engine retries as the picture
+/// alone rather than leaving the file with no preview at all.
+///
+/// `Best` and `Hybrid` always walk the media engine/FFmpeg pair whatever the fallback switch
+/// says (see `resolve_video_engine`), so FFmpeg's player being installed is the whole answer
+/// there; a chosen `Native` also needs the fallback switch on.
+pub(super) fn a_player_fallback_is_available() -> bool {
+    let (choice, fallback) = engine_choice();
+    let ffplay = super::pin_install::ffplay_is_here();
+
+    match choice {
+        VideoEngine::Native => fallback && ffplay,
+        VideoEngine::Best | VideoEngine::Hybrid => ffplay,
+        VideoEngine::Mpv | VideoEngine::Ffmpeg => false,
+    }
+}
+
 /// The nominal width of the box a page of HTML is drawn in.
 pub(super) const HTML_PAGE_WIDTH: u32 = 1280;
 

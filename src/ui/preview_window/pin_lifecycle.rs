@@ -1994,6 +1994,7 @@ pub(super) fn pin_media_failed_before_a_frame(player_started: Option<Instant>) -
         // The file the engine is failing at, and it is this file: a pin is a window onto the file
         // it is showing and not onto whatever session happens to be running.
         MediaType::NativeVideo => video_player::failing_before_a_frame()
+            .or_else(video_player::a_video_only_retry_failed)
             .filter(|path| pinned_path().as_deref() == Some(path.as_path())),
         MediaType::Video => {
             // A player ended for a relaunch is not a file that failed: its replacement is on its

@@ -15,9 +15,10 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Imaging::IWICBitmap;
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFByteStream, IMFMediaEngine,
-    IMFMediaEngineClassFactory, IMFMediaEngineEx, MFCreateAttributes, MFVideoFormat_ARGB32,
-    MFVideoNormalizedRect, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA,
-    MF_MEDIA_ENGINE_READY_HAVE_METADATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+    IMFMediaEngineClassFactory, IMFMediaEngineEx, MFCreateAttributes, MFMediaType_Audio,
+    MFVideoFormat_ARGB32, MFVideoNormalizedRect, MF_MEDIA_ENGINE_CALLBACK,
+    MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR, MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA,
+    MF_MEDIA_ENGINE_READY_HAVE_METADATA, MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
@@ -38,6 +39,15 @@ pub(super) struct Session {
     /// The size the picture has in the file, which is what the engine is asked for where this
     /// side scales it.
     pub(super) picture: (u32, u32),
+    /// The crop the picture was handed over with, kept for the picture-only retry (see
+    /// [`retry_video_only`](super::playback::retry_video_only)).
+    pub(super) crop: Option<super::playback::Crop>,
+    /// Whether the film was asked to go round, kept for the same retry.
+    pub(super) loop_: bool,
+    /// Whether this session was rebuilt as the picture alone, with the audio stream deselected
+    /// and the engine told to continue past a codec it lacks (see
+    /// [`retry_video_only`](super::playback::retry_video_only)).
+    pub(super) video_only: bool,
     /// Whether this side scales the picture into the box rather than the engine: the two sizes
     /// above are what settles it, and what each of the two costs is written on [`play`](super::playback::play).
     pub(super) scaled: bool,
@@ -102,6 +112,65 @@ pub(super) struct Session {
     pub(super) began: Instant,
 }
 
+/// Whether the stream at `index` of the media engine's own stream table is an audio stream.
+///
+/// The engine reports a stream's media type as a `VT_CLSID` `PROPVARIANT` under
+/// `MF_MT_MAJOR_TYPE`; a stream whose major type is `MFMediaType_Audio` is one the picture-only
+/// retry deselects.
+fn stream_is_audio(engine_ex: &IMFMediaEngineEx, index: u32) -> bool {
+    const VT_CLSID: u16 = 72;
+
+    let Ok(value) = (unsafe { engine_ex.GetStreamAttribute(index, &MF_MT_MAJOR_TYPE) }) else {
+        return false;
+    };
+    let raw = value.as_raw();
+    if unsafe { raw.Anonymous.Anonymous.vt } != VT_CLSID {
+        return false;
+    }
+    let guid = unsafe { raw.Anonymous.Anonymous.Anonymous.puuid };
+    if guid.is_null() {
+        return false;
+    }
+    let guid = unsafe { *guid };
+    let audio = MFMediaType_Audio;
+    (guid.data1, guid.data2, guid.data3, guid.data4)
+        == (audio.data1, audio.data2, audio.data3, audio.data4)
+}
+
+/// Deselect every audio stream the media engine lists, where it has read its stream table yet.
+///
+/// Best-effort by design: `Load` is asynchronous and the stream table may not be there the
+/// instant it returns, and a stream the table does not name yet is already covered by the
+/// engine's continue-on-codec-error attribute (see [`Session::begin`]). What the deselection buys
+/// on top is that an audio decoder that is present is never opened at all; the short bounded
+/// wait only happens on the retry, which is the one moment a missing audio codec has already
+/// cost the preview a failed session.
+fn deselect_audio_streams(engine_ex: &IMFMediaEngineEx) {
+    let mut count = 0;
+    for _ in 0..20 {
+        count = unsafe { engine_ex.GetNumberOfStreams() }.unwrap_or(0);
+        if count > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if count == 0 {
+        return;
+    }
+
+    let mut deselected = false;
+    for index in 0..count {
+        if stream_is_audio(engine_ex, index)
+            && unsafe { engine_ex.SetStreamSelection(index, false) }.is_ok()
+        {
+            deselected = true;
+        }
+    }
+    if deselected {
+        let _ = unsafe { engine_ex.ApplyStreamSelections() };
+    }
+}
+
 impl Session {
     pub(super) fn begin(
         path: &Path,
@@ -110,6 +179,7 @@ impl Session {
         volume: u32,
         start: f64,
         loop_: bool,
+        video_only: bool,
     ) -> Option<Self> {
         let byte_stream = open_stream(path)?;
 
@@ -160,6 +230,17 @@ impl Session {
         .into();
         unsafe { attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify) }.ok()?;
 
+        // **A picture-only retry is told to carry on past a codec it has not got.** The engine
+        // otherwise fails the whole film for a track it cannot open — a missing AC-3/E-AC-3
+        // decoder on Windows 11 24H2 and later is the everyday case — and reports the failure
+        // before a single video frame is drawn. With this set it reports the failed stream as
+        // `STREAMRENDERINGERROR` and goes on drawing the streams it can, which is what lets the
+        // video play silently where the machine has no fallback player at all (see
+        // [`retry_video_only`](super::playback::retry_video_only)).
+        if video_only {
+            unsafe { attributes.SetUINT32(&MF_MEDIA_ENGINE_CONTINUE_ON_CODEC_ERROR, 1) }.ok()?;
+        }
+
         // Frame-server mode delivers frames in one format or another, and this is the one
         // this app composes in: `MFVideoFormat_ARGB32` is a D3D `A8R8G8B8`, which is the
         // same bytes in the same order as the WIC bitmap below. It is asked for where there
@@ -200,13 +281,16 @@ impl Session {
         // as a volume of nothing: the engine is then free to leave the audio path out
         // altogether, which is what the volume setting means at zero on the FFmpeg path
         // as well.
-        if volume == 0 {
+        if volume == 0 || video_only {
             let _ = unsafe { engine.SetMuted(true) };
         } else {
             let _ = unsafe { engine.SetVolume(f64::from(volume) / 100.0) };
         }
 
         unsafe { engine.Load() }.ok()?;
+        if video_only {
+            deselect_audio_streams(&engine_ex);
+        }
         unsafe { engine.Play() }.ok()?;
 
         let mut session = Self {
@@ -216,6 +300,9 @@ impl Session {
             width,
             height,
             picture: (picture.width, picture.height),
+            crop: picture.crop,
+            loop_,
+            video_only,
             scaled,
             rows: [Vec::new(), Vec::new()],
             source,

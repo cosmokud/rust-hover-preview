@@ -1132,7 +1132,12 @@ impl PinSwapHold {
         if self.file.media.media_type.is_native_video() {
             let frame_in_hand = self.file.media.take_native_video_frame();
             let playing = video_player::is_playing();
-            let failing = video_player::failing_before_a_frame().is_some();
+            // The engine's own error is the quick answer; a picture-only retry that still draws
+            // nothing is the same wait answered by the retry's own give-up, so a hold does not
+            // wait for ever on a file the retried engine cannot draw either. An ordinary pinned
+            // session keeps its deliberate lack of a clock (see `a_video_only_retry_failed`).
+            let failing = video_player::failing_before_a_frame().is_some()
+                || video_player::a_video_only_retry_failed().is_some();
 
             let wait = pin_swap_wait(frame_in_hand, playing, failing);
             if wait == Some(PinSwapWait::Abandoned) {

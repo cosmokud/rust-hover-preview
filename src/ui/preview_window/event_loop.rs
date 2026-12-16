@@ -1118,30 +1118,36 @@ pub fn run_preview_window() {
                 // file the engine failed at is one this app has already been told about and
                 // nothing on this thread's channel is going to say so.
                 if let Some(failing) = pin_media_failed_before_a_frame(pin_player_started) {
-                    // The file is written down before anything is stepped over, or the
-                    // next visit routes it to the engine again and fails there again for
-                    // as long as the pin is up (see `video_player::mark_unplayable`). And
-                    // the hover's own flag goes with it: under a pin nothing replays a
-                    // hover from it, so it would only sit there being true about a file
-                    // this tick has already dealt with.
-                    video_player::mark_unplayable(&failing);
-                    session.clear_engine_failed();
+                    if video_player::retry_video_only() {
+                        // The engine is being retried as the picture alone; the pin keeps
+                        // waiting for its first frame rather than stepping off or showing the
+                        // failure mark (see `video_player::retry_video_only`).
+                    } else {
+                        // The file is written down before anything is stepped over, or the
+                        // next visit routes it to the engine again and fails there again for
+                        // as long as the pin is up (see `video_player::mark_unplayable`). And
+                        // the hover's own flag goes with it: under a pin nothing replays a
+                        // hover from it, so it would only sit there being true about a file
+                        // this tick has already dealt with.
+                        video_player::mark_unplayable(&failing);
+                        session.clear_engine_failed();
 
-                    pin_step_off(take_pin_walk(), &mut pin_walk);
+                        pin_step_off(take_pin_walk(), &mut pin_walk);
 
-                    // And where the walk has nothing left to offer, the mark for the file is
-                    // what is shown instead of nothing being queued: a window with no file in
-                    // it is a window that comes apart, and this file did not come apart — it
-                    // came back from a player. The load is answered before it is handed over,
-                    // so it is taken up on this tick rather than the next (see
-                    // `show_pin_failure`).
-                    //
-                    // Not where something else is already on its way, which is the one
-                    // condition: a load in hand is a read and a decode that have not been paid
-                    // for yet, and putting the mark over it would throw that work away for a
-                    // window that is about to be shown the file it was for.
-                    if pin_walk.is_none() && pin_load.is_none() {
-                        show_pin_failure(&failing, &mut pin_load);
+                        // And where the walk has nothing left to offer, the mark for the file is
+                        // what is shown instead of nothing being queued: a window with no file in
+                        // it is a window that comes apart, and this file did not come apart — it
+                        // came back from a player. The load is answered before it is handed over,
+                        // so it is taken up on this tick rather than the next (see
+                        // `show_pin_failure`).
+                        //
+                        // Not where something else is already on its way, which is the one
+                        // condition: a load in hand is a read and a decode that have not been paid
+                        // for yet, and putting the mark over it would throw that work away for a
+                        // window that is about to be shown the file it was for.
+                        if pin_walk.is_none() && pin_load.is_none() {
+                            show_pin_failure(&failing, &mut pin_load);
+                        }
                     }
                 }
 
@@ -1967,12 +1973,25 @@ pub fn run_preview_window() {
                             // engine has already reported an error for is the same answer now**,
                             // rather than after the three-second floor `failing_path` waits out —
                             // the engine's own word is the tick it arrives (see
-                            // `failing_before_a_frame`). So the file is written down as one no
-                            // player here will take, and the replay that hands it to FFmpeg's
-                            // player is asked for where a replay can be started (see
-                            // `video_player::mark_unplayable`).
-                            video_player::mark_unplayable(&failing);
-                            session.on_engine_failed(failing);
+                            // `failing_before_a_frame`).
+                            //
+                            // **Where no player is here to take the film, a missing audio codec
+                            // is answered by the picture alone** (`retry_video_only`): the engine
+                            // is rebuilt with its audio streams deselected and told to continue
+                            // past the codec it lacks, so a film carrying AC-3/E-AC-3 on a Windows
+                            // without that decoder still previews natively, silently, instead of
+                            // falling to the failure mark. With FFmpeg's player installed the film
+                            // is handed over as before and keeps its sound.
+                            if !media.current_frame_is_opaque()
+                                && !video_hw::a_player_fallback_is_available()
+                                && video_player::retry_video_only()
+                            {
+                                // The picture-only session is in hand; the next ticks take its
+                                // first frame as they would have the original's.
+                            } else {
+                                video_player::mark_unplayable(&failing);
+                                session.on_engine_failed(failing);
+                            }
                         }
                     }
                     // A film the media engine plays for the pin ends the way a sound the engine plays
