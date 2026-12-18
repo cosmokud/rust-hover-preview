@@ -39,9 +39,9 @@ use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_document_cache_mb,
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_image_disk_cache_mb,
     sanitize_others_cache_mb, sanitize_text_font_scale_percent, sanitize_tick_ms, AudioSeek,
-    AvoidMode, MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinScalingMode,
-    PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode,
-    VideoEngine, VOLUME_CHOICES,
+    AvoidMode, MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
+    PinScalingMode, PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget,
+    TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
 use crate::engines::cli_office_render;
@@ -917,6 +917,18 @@ pub(in super::super) fn set_pin_nav_others(mode: PinNavFileTypes) {
 pub(in super::super) fn set_pin_minimize_to(target: PinMinimizeTo) {
     commit_config(|config| {
         config.pin_minimize_to = target;
+    });
+}
+
+/// What a pin that is up does when it loses the focus it held: nothing, or closing it (see
+/// `Pin Mode → Out of Focus`).
+///
+/// Nothing on screen changes and nothing is rebuilt: the setting is read on the next tick by the
+/// preview loop, so a pin already up answers its next focus loss the new way — a lost focus that
+/// has already happened is not replayed against the change.
+pub(in super::super) fn set_pin_out_of_focus(choice: PinOutOfFocus) {
+    commit_config(|config| {
+        config.pin_out_of_focus = choice;
     });
 }
 

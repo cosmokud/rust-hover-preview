@@ -35,13 +35,13 @@ use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
     AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinMinimizeTo,
-    PinNavFileTypes, PinScalingMode, PreviewMode, PreviewScale, ToggleKeyTarget,
+    PinNavFileTypes, PinOutOfFocus, PinScalingMode, PreviewMode, PreviewScale, ToggleKeyTarget,
     TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
     DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE,
     DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
-    DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
+    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -365,6 +365,17 @@ pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
 /// and the row is plain `Pin Mode Only` rather than `Pin Mode Only ()`. The top-level
 /// **Pin Mode** row above it names no key.
 pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
+    match pin_key_alternatives(pin_key) {
+        Some(keys) => crate::lang::trf!("tray.pin_only_with_key", keys => keys),
+        None => crate::lang::tr!("tray.pin_only"),
+    }
+}
+
+/// The pin key setting's alternatives as one menu row names them: the keyboard alternatives
+/// first and the mouse buttons after them, each spelled the way `pin_key_label` spells it, so
+/// the default `mouse3,space` reads `Space, Mouse3`. `None` where the setting holds no
+/// alternative at all.
+fn pin_key_alternatives(pin_key: &str) -> Option<String> {
     let mut keyboard: Vec<&str> = Vec::new();
     let mut mouse: Vec<&str> = Vec::new();
     for alternative in pin_key.split(',') {
@@ -384,9 +395,19 @@ pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
     }
     let alternatives: Vec<&str> = keyboard.into_iter().chain(mouse).collect();
     if alternatives.is_empty() {
-        return crate::lang::tr!("tray.pin_only");
+        return None;
     }
-    crate::lang::trf!("tray.pin_only_with_key", keys => pin_key_label(&alternatives.join(",")))
+    Some(pin_key_label(&alternatives.join(",")))
+}
+
+/// What the `Shortcuts` submenu is called: its name with the pin key the setting holds, named
+/// the way `Pin Mode Only` names it — `Shortcuts (Space, Mouse3)` — and plain `Shortcuts`
+/// where the setting holds no alternative at all.
+pub(super) fn pin_shortcuts_menu_label(pin_key: &str) -> String {
+    match pin_key_alternatives(pin_key) {
+        Some(keys) => crate::lang::trf!("tray.shortcuts_with_key", keys => keys),
+        None => crate::lang::tr!("tray.shortcuts"),
+    }
 }
 
 /// What the two walks a pin's own **Previous** and **Next** take are called:
@@ -542,13 +563,19 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// The `Shortcuts` submenu: the two switches of the pin mode shortcut's own behaviour, hung under
 /// `Pin Mode` below `Navigation` and above `QoL`.
 ///
-/// `Global Mode` is off where the app starts, so the pin key is the pin's own only while the pin
-/// holds the keyboard; on, pressing the pin key again closes a standing pin (or brings a bubble
-/// back) from wherever the user happens to be. `Prioritize Shortcuts` is off too, so a Space the
-/// file has a shortcut for — a video's pause, a sound's hold, a document page's scroll — stays the
-/// file's; on, the pin key is the pin's own wherever the two collide and those shortcuts are
-/// disabled. Both are plain switches rather than a choice, so neither carries the default mark.
-pub(super) fn append_pin_shortcuts_menu(parent: HMENU, global_mode: bool, prioritize: bool) {
+/// `Global Mode` is on where the app starts, so pressing the pin key again closes a standing pin
+/// (or brings a bubble back) from wherever the user happens to be, in `Pin Mode Only` and in
+/// `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the keyboard.
+/// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
+/// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
+/// wherever the two collide and those shortcuts are disabled. Both are plain switches rather than
+/// a choice, so neither carries the default mark.
+pub(super) fn append_pin_shortcuts_menu(
+    parent: HMENU,
+    global_mode: bool,
+    prioritize: bool,
+    pin_key: &str,
+) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
@@ -574,7 +601,7 @@ pub(super) fn append_pin_shortcuts_menu(parent: HMENU, global_mode: bool, priori
         parent,
         MF_STRING,
         menu_guard,
-        &crate::lang::tr!("tray.shortcuts"),
+        &pin_shortcuts_menu_label(pin_key),
     );
 }
 
@@ -598,6 +625,17 @@ pub(super) fn pin_scaling_label(mode: PinScalingMode) -> String {
     };
 
     default_label(&label, mode == DEFAULT_PIN_SCALING_MODE)
+}
+
+/// What the two answers under `Pin Mode → Out of Focus` are called, with the one the setting
+/// starts at marked as the default (see `default_label` and `PinOutOfFocus`).
+pub(super) fn pin_out_of_focus_label(choice: PinOutOfFocus) -> String {
+    let label = match choice {
+        PinOutOfFocus::Nothing => crate::lang::tr!("tray.pin_out_of_focus.nothing"),
+        PinOutOfFocus::Close => crate::lang::tr!("tray.pin_out_of_focus.close"),
+    };
+
+    default_label(&label, choice == DEFAULT_PIN_OUT_OF_FOCUS)
 }
 
 /// The row under each half of the `Volume` submenu's `Normalize`: whether a

@@ -23,8 +23,9 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewMode,
-    PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine,
+    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
+    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
+    VideoEngine,
 };
 
 impl AppConfig {
@@ -160,6 +161,11 @@ impl AppConfig {
             CONFIG_SECTION,
             "pin_minimize_to",
             Some(self.pin_minimize_to.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_out_of_focus",
+            Some(self.pin_out_of_focus.as_str().to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -898,6 +904,13 @@ impl AppConfig {
                 self.pin_minimize_to = target;
             }
         }
+        // What a pin does when it loses focus: nothing where the app starts, so a file written
+        // before the row existed keeps a standing pin where it always was.
+        if let Some(value) = ini.get(CONFIG_SECTION, "pin_out_of_focus") {
+            if let Some(choice) = PinOutOfFocus::from_str(&value) {
+                self.pin_out_of_focus = choice;
+            }
+        }
         if let Some(value) = ini.get(CONFIG_SECTION, "pin_scaling_mode") {
             if let Some(mode) = PinScalingMode::from_str(&value) {
                 self.pin_scaling_mode = mode;
@@ -970,8 +983,9 @@ impl AppConfig {
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_ctrl_right_click_menu") {
             self.pin_ctrl_right_click_menu = value;
         }
-        // The two `Pin Mode → Shortcuts` switches: off where the app starts, so a file written
-        // before either existed is read as the focused, shortcut-first arrangement it had.
+        // The two `Pin Mode → Shortcuts` switches: a file written before either existed is
+        // read as the arrangement it had — the pin key global, and a file's own Space shortcut
+        // in charge.
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode") {
             self.pin_shortcuts_global_mode = value;
         }

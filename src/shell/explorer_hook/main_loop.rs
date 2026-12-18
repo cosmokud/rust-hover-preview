@@ -419,7 +419,8 @@ pub fn run_explorer_hook() {
             }
 
             let update = config.pin_update_enabled;
-            let on_hover = config.pin_update_on_hover;
+            let out_of_focus_closes = config.pin_out_of_focus_close;
+            let on_hover = config.pin_update_on_hover && update;
             let focus_move = focus_move_input();
 
             // A press the pin's own window cannot see — it is `WS_EX_NOACTIVATE` and holds no
@@ -462,7 +463,7 @@ pub fn run_explorer_hook() {
                 );
             }
 
-            if update {
+            if update || out_of_focus_closes {
                 // The hover's own delay, and the settling it must outlast as well.
                 let delay = hover_delay_ms.max(settling_delay_ms);
                 pin_watch.follow(

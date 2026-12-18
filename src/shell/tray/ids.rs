@@ -268,6 +268,8 @@ define_tray_ids! {
     // its id with it: nothing answers to it any more).
     ID_TRAY_PIN_RESTORE : 1,
     ID_TRAY_PIN_ALWAYS_ON_TOP : 1,
+    ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING : 1,
+    ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE : 1,
     ID_TRAY_PIN_UPDATE : 1,
     ID_TRAY_PIN_UPDATE_HOVER : 1,
     ID_TRAY_PIN_UPDATE_TOP : 1,

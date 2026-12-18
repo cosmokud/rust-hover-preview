@@ -562,9 +562,9 @@ pub(super) fn cold_pin_invocation_allowed() -> bool {
 /// Whether the pin mode shortcut answers a pin window that is not focused, as
 /// `Pin Mode → Shortcuts → Global Mode` has it.
 ///
-/// Off where the app starts, so the pin key is the pin's own only while the pin holds the
-/// keyboard; on, pressing the pin key again closes a standing pin — or brings a bubble back —
-/// from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike (see
+/// On where the app starts, so pressing the pin key again closes a standing pin — or brings a
+/// bubble back — from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike;
+/// off, the pin key is the pin's own only while the pin holds the keyboard (see
 /// `pin_key_closes_the_pin` and `pin_key_restores_bubble`). It is read at the press, so moving the
 /// switch under a pin that is up costs nothing and changes what its next press does.
 pub(super) fn pin_shortcuts_global_mode() -> bool {
@@ -572,6 +572,59 @@ pub(super) fn pin_shortcuts_global_mode() -> bool {
         .lock()
         .map(|config| config.pin_shortcuts_global_mode)
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
+}
+
+/// What a pin that is up does when it loses the focus it held, as `Pin Mode → Out of Focus`
+/// has it: nothing where the app starts, so a pin the user clicked away from is left standing as
+/// it always has, or close where the setting says so.
+///
+/// It is read on the tick that sees the focus gone, so moving the row under a pin that is up
+/// changes what its next focus loss does — a loss that has already happened is not replayed
+/// against the change (see `a_pin_lost_the_focus`).
+pub(super) fn pin_out_of_focus() -> PinOutOfFocus {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_out_of_focus)
+        .unwrap_or(DEFAULT_PIN_OUT_OF_FOCUS)
+}
+
+/// Whether a normal pin that is up should be closed now because it has just lost the focus it
+/// held: `Out of Focus → Close`, a pin that is up and not collapsed, not a detached window,
+/// and a focus the last tick saw that this one does not.
+///
+/// **It is the loss that closes a pin, not the state of not holding focus.** A pin is taken up
+/// with the hand still in the listing (see `pin_set_focusable`), so the window it stands in is
+/// not the foreground one until the hand presses it; asking "is the pin focused now" alone
+/// would take every pin down the tick it was put up. The tick before this one is what must
+/// have seen the pin in front (`was_in_focus`), and this one sees it behind. A collapsed pin
+/// is left alone — its minimize is the user putting it away on purpose — and a detached window
+/// is a window of its own the setting does not reach.
+pub(super) fn a_pin_lost_the_focus(
+    close_when_out_of_focus: bool,
+    detached: bool,
+    pinned: bool,
+    collapsed: bool,
+    was_in_focus: bool,
+    is_in_focus: bool,
+) -> bool {
+    close_when_out_of_focus && !detached && pinned && !collapsed && was_in_focus && !is_in_focus
+}
+
+/// Whether a file the listing picked, or a press made in it, closes a pin instead of being
+/// answered by it: `Out of Focus → Close` on a pin that is on the screen, and not a detached
+/// window's.
+///
+/// It is the second half of `a_pin_lost_the_focus`: a pin is taken up with the hand in the
+/// listing, so the next item the user focuses there can be the first thing that leaves the pin
+/// for a pin that never held a keyboard in the first place. A collapsed pin is put away on
+/// purpose and is left alone here too.
+pub(super) fn a_pick_out_of_focus_closes_the_pin(
+    close_when_out_of_focus: bool,
+    detached: bool,
+    pinned: bool,
+    collapsed: bool,
+) -> bool {
+    close_when_out_of_focus && !detached && pinned && !collapsed
 }
 
 /// Whether the pin mode shortcut wins over a Space shortcut the file on screen has, as

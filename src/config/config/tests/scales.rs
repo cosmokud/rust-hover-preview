@@ -1324,6 +1324,52 @@ fn pin_scaling_mode_defaults_and_round_trips_through_ini() {
     );
 }
 
+/// What a pin does when it loses focus is a setting of its own, read from its own key: nothing
+/// where the app starts — a file written before the row existed or a value naming neither answer
+/// keeps every pin standing — and closing when the file says so.
+#[test]
+fn pin_out_of_focus_defaults_and_round_trips_through_ini() {
+    assert_eq!(
+        AppConfig::default().pin_out_of_focus,
+        PinOutOfFocus::Nothing
+    );
+    assert_eq!(
+        AppConfig::default().pin_out_of_focus,
+        DEFAULT_PIN_OUT_OF_FOCUS
+    );
+
+    let mut unknown = Ini::new();
+    unknown.set(CONFIG_SECTION, "pin_out_of_focus", Some("nope".to_string()));
+    assert_eq!(
+        read_file(&mut unknown).pin_out_of_focus,
+        DEFAULT_PIN_OUT_OF_FOCUS
+    );
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    assert_eq!(
+        read_file(&mut older).pin_out_of_focus,
+        DEFAULT_PIN_OUT_OF_FOCUS,
+        "a file written before the setting existed leaves a pin standing as it always did"
+    );
+
+    let config = AppConfig {
+        pin_out_of_focus: PinOutOfFocus::Close,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&config.to_ini());
+    let mut read_back = Ini::new();
+    read_back.read(text).expect("valid ini");
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "pin_out_of_focus"),
+        Some("close".to_string())
+    );
+    assert_eq!(
+        read_file(&mut read_back).pin_out_of_focus,
+        PinOutOfFocus::Close
+    );
+}
+
 /// The Preview Mode submenu's four answers and the toggle key's three targets, each from its
 /// own key, with the mode the gate in front of both switches and the target naming what the
 /// toggle key flips under it. A file written before either existed reads as `Both` and a hover

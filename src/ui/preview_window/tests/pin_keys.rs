@@ -2336,3 +2336,47 @@ fn a_cold_press_with_nothing_on_screen_takes_the_synthetic_road_in_every_mode() 
         "HoverOnly allows no pin press"
     );
 }
+
+/// `Pin Mode → Out of Focus → Close` takes a normal pin down on the focus it has just lost, and
+/// nothing else does: not `Nothing`, not a pin that never held the focus (one taken up with the
+/// hand still in the listing), not a collapsed pin put away on purpose, and not a detached window.
+#[test]
+fn only_close_closes_a_normal_pin_on_the_focus_it_just_lost() {
+    // Close, a standing pin, focused last tick and not now: this is the one answer that closes.
+    assert!(a_pin_lost_the_focus(true, false, true, false, true, false));
+
+    // Nothing: the pin stands whatever the focus did.
+    assert!(!a_pin_lost_the_focus(
+        false, false, true, false, true, false
+    ));
+
+    // A pin that never held the focus is not a pin losing it.
+    assert!(!a_pin_lost_the_focus(
+        true, false, true, false, false, false
+    ));
+
+    // A pin that still holds the focus is left where it is.
+    assert!(!a_pin_lost_the_focus(true, false, true, false, true, true));
+
+    // A bubble or a taskbar-minimized pin is away on purpose.
+    assert!(!a_pin_lost_the_focus(true, false, true, true, true, false));
+
+    // A detached window is its own window, and the row does not reach it.
+    assert!(!a_pin_lost_the_focus(true, true, true, false, true, false));
+
+    // No pin is not a pin losing focus.
+    assert!(!a_pin_lost_the_focus(
+        true, false, false, false, true, false
+    ));
+
+    // And the listing's own pick or press closes only the standing normal pin too.
+    assert!(a_pick_out_of_focus_closes_the_pin(true, false, true, false));
+    assert!(!a_pick_out_of_focus_closes_the_pin(
+        false, false, true, false
+    ));
+    assert!(!a_pick_out_of_focus_closes_the_pin(true, true, true, false));
+    assert!(!a_pick_out_of_focus_closes_the_pin(true, false, true, true));
+    assert!(!a_pick_out_of_focus_closes_the_pin(
+        true, false, false, false
+    ));
+}

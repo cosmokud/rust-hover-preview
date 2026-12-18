@@ -1198,15 +1198,15 @@ pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 /// (see `Pin Mode -> QoL`).
 pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 
-/// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
-/// starts, so the pin key is the pin's own only while the pin is the window the user is in — and
-/// on, the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike (see
+/// Whether the pin key answers a pin window that does not hold the keyboard: on where the app
+/// starts, so the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike — and
+/// off, the pin key is the pin's own only while the pin is the window the user is in (see
 /// `Pin Mode → Shortcuts → Global Mode`).
 ///
 /// It is what makes pressing the pin key again take a standing pin down from wherever the user is
 /// working, and what lets the same key bring a bubble back where the listing behind it is not the
 /// window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
-pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
+pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = true;
 
 /// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where
 /// the app starts, so a video's pause, a sound's hold and a document page's own Space stay the
@@ -1345,6 +1345,41 @@ impl PinScalingMode {
 }
 
 pub const DEFAULT_PIN_SCALING_MODE: PinScalingMode = PinScalingMode::UntilResized;
+
+/// What a pinned window does when it loses the focus it held: `Nothing` leaves it standing where
+/// the user put it, which is what the app has always done, and `Close` takes the pin down as
+/// soon as the user moves to another window — Explorer's next item included (see the
+/// `Pin Mode → Out of Focus` submenu).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinOutOfFocus {
+    /// Leave the pin up when it loses focus, as it always has.
+    Nothing,
+    /// Close the pin when it loses focus.
+    Close,
+}
+
+impl PinOutOfFocus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nothing => "nothing",
+            Self::Close => "close",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names neither answer.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nothing" | "none" | "off" | "leave" => Some(Self::Nothing),
+            "close" | "close pin" | "close on blur" => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+/// What a pinned window does when it loses focus unless the configuration says otherwise:
+/// nothing, which is what the app has always done and keeps every pin the user has put down
+/// standing until it is closed by hand.
+pub const DEFAULT_PIN_OUT_OF_FOCUS: PinOutOfFocus = PinOutOfFocus::Nothing;
 
 /// What this run shows at all, before either gate under it is asked: both hovers and pins,
 /// hovers with pins taken up only by promoting a hover already on screen, only hovers, or

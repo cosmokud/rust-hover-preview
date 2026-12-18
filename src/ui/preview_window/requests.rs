@@ -136,6 +136,17 @@ pub fn update_pinned_preview(path: &Path) {
         return;
     }
 
+    // **A pick in the listing is the user focusing another item, and a pin whose `Out of Focus`
+    // row says Close closes instead of being shown it.** Asked before the `Update Preview` gate:
+    // the row is redundant under Close, and a pin taken up with the hand still in the listing —
+    // one that never held the keyboard — has this as the road that closes it. A detached window
+    // is not the setting's. The message goes to the loop rather than asking the pin down here
+    // because what is on screen — a collapsed bubble, a pin already over — is the loop's to know.
+    if !crate::app::detach::is_detached() && pin_out_of_focus() == PinOutOfFocus::Close {
+        send_preview(PreviewMessage::PinOutOfFocus);
+        return;
+    }
+
     if !pin_update_enabled() {
         return;
     }

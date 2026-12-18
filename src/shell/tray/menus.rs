@@ -32,27 +32,28 @@ use super::ids::{
     ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE,
-    ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO, ID_TRAY_PIN_RESTORE,
-    ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE,
-    ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
-    ID_TRAY_POSITION_FOLLOW, ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER,
-    ID_TRAY_PREVIEW_MODE_PIN, ID_TRAY_PREVIEW_MODE_PROMOTION, ID_TRAY_PRIORITIZE_KEYBOARD,
-    ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME,
-    ID_TRAY_REMEMBER_VOLUME, ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS,
-    ID_TRAY_RESPECT_AWAY_TIMER, ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE,
-    ID_TRAY_SETTLING_DELAY_BASE, ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP,
-    ID_TRAY_TEXT_DONT_PREVIEW_SECRETS, ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS,
-    ID_TRAY_THEME_CUSTOM_BASE, ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE,
-    ID_TRAY_TOGGLE_KEY_BOTH, ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN,
-    ID_TRAY_TRIGGER_AFFECT_PIN, ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE,
-    ID_TRAY_TRIGGER_ENABLED, ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN,
-    ID_TRAY_TYPE_DOCUMENT, ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES,
-    ID_TRAY_TYPE_MODELS, ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR, ID_TRAY_TYPE_VIDEOS,
-    ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
-    ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
-    ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
-    ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES,
-    OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, TRAY_LANGUAGES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE, ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING, ID_TRAY_PIN_PAUSE_AUDIO,
+    ID_TRAY_PIN_PAUSE_VIDEO, ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED,
+    ID_TRAY_PIN_SCALING_USE_SETTINGS, ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER,
+    ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST, ID_TRAY_POSITION_FOLLOW,
+    ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER, ID_TRAY_PREVIEW_MODE_PIN,
+    ID_TRAY_PREVIEW_MODE_PROMOTION, ID_TRAY_PRIORITIZE_KEYBOARD, ID_TRAY_Q_DIR_PREVIEWS,
+    ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME, ID_TRAY_REMEMBER_VOLUME,
+    ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS, ID_TRAY_RESPECT_AWAY_TIMER,
+    ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE, ID_TRAY_SETTLING_DELAY_BASE,
+    ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS,
+    ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE,
+    ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TOGGLE_KEY_BOTH,
+    ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN, ID_TRAY_TRIGGER_AFFECT_PIN,
+    ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE, ID_TRAY_TRIGGER_ENABLED,
+    ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN, ID_TRAY_TYPE_DOCUMENT,
+    ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES, ID_TRAY_TYPE_MODELS,
+    ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR, ID_TRAY_TYPE_VIDEOS, ID_TRAY_UPDATE,
+    ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE, ID_TRAY_VIDEO_HW_ACCEL,
+    ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE, ID_TRAY_VIDEO_SUBTITLES,
+    ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE, ID_TRAY_ZOOM_BACKGROUND_BASE,
+    IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES, OTHERS_CACHE_SIZE_CHOICES_MB,
+    TRAY_CUSTOM_THEMES, TRAY_LANGUAGES, ZOOM_BACKGROUND_CHOICES,
 };
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
@@ -63,29 +64,30 @@ use super::submenus::{
     append_playlist_menu, append_seek_menu_renamed, append_shuffle_item, append_tick_menu,
     append_translated_submenu, append_video_engine_menu, cache_size_label, decode_budget_label,
     default_label, enable_preview_label, pin_minimize_label, pin_only_mode_label,
-    pin_scaling_label, pin_update_label, preview_mode_label, remember_volume_label,
-    system_menu_label, timing_delay_menu, toggle_key_menu_label, toggle_key_target_label,
-    update_available_label, MenuGuard, MF_RADIOCHECK,
+    pin_out_of_focus_label, pin_scaling_label, pin_update_label, preview_mode_label,
+    remember_volume_label, system_menu_label, timing_delay_menu, toggle_key_menu_label,
+    toggle_key_target_label, update_available_label, MenuGuard, MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
 use crate::app::updates;
 use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_others_cache_mb,
-    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinScalingMode, PreviewMode,
-    PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine, DEFAULT_ANIMATED_SCALE,
-    DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME, DEFAULT_DDS_BACKGROUND,
-    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_CACHE_MB,
-    DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND,
-    DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HOVER_DELAY_MS,
-    DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB,
-    DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_MODEL_SCALE, DEFAULT_OTHERS_CACHE_MB,
-    DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
-    DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
-    DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PREVIEW_SCALE,
-    DEFAULT_SAME_FILE_REHOVER_DELAY_MS, DEFAULT_SETTLING_DELAY_MS, DEFAULT_TEXT_SCALE,
-    DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_VIDEO_SCALE,
-    DEFAULT_VIDEO_VOLUME, DEFAULT_ZOOM_BACKGROUND, VOLUME_CHOICES,
+    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinOutOfFocus, PinScalingMode,
+    PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine,
+    DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME,
+    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
+    DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
+    DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
+    DEFAULT_HOVER_DELAY_MS, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
+    DEFAULT_IMAGE_CACHE_MB, DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_MODEL_SCALE,
+    DEFAULT_OTHERS_CACHE_MB, DEFAULT_PDF_AUTOFOCUS, DEFAULT_PDF_FULL_MODE,
+    DEFAULT_PIN_MODE_AUDIO_END_OF_FILE, DEFAULT_PIN_MODE_AUDIO_SHUFFLE,
+    DEFAULT_PIN_MODE_IMAGE_SHUFFLE, DEFAULT_PIN_MODE_VIDEO_END_OF_FILE,
+    DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PREVIEW_SCALE, DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
+    DEFAULT_SETTLING_DELAY_MS, DEFAULT_TEXT_SCALE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
+    DEFAULT_VIDEO_LOOP, DEFAULT_VIDEO_SCALE, DEFAULT_VIDEO_VOLUME, DEFAULT_ZOOM_BACKGROUND,
+    VOLUME_CHOICES,
 };
 use crate::config::theme_files;
 use crate::engines::webview_preview;
@@ -388,6 +390,7 @@ pub(super) unsafe fn populate_context_menu(
     // here any more.
     let pin_always_on_top = snap.pin_always_on_top;
     let pin_minimize_to = snap.pin_minimize_to;
+    let pin_out_of_focus = snap.pin_out_of_focus;
     let pin_scaling_mode = snap.pin_scaling_mode;
     let pin_update = snap.pin_update_enabled;
     let pin_update_on_hover = snap.pin_update_on_hover;
@@ -410,6 +413,41 @@ pub(super) unsafe fn populate_context_menu(
             },
         ID_TRAY_PIN_ALWAYS_ON_TOP,
         &crate::lang::tr!("tray.pin_always_on_top"),
+    );
+
+    // The `Out of Focus` submenu: what a pin that is up does when it loses the focus it held —
+    // nothing, which leaves it standing as it always has, or closing it as soon as focus moves
+    // elsewhere (Explorer's next item included). The two are one of two rather than a switch, so
+    // they carry a bullet apiece and the setting picks between them (see `PinOutOfFocus`), with
+    // nothing marked as the answer the app starts at. A collapsed pin is not closed by it, and
+    // neither is a detached window.
+    let out_of_focus_menu_guard = MenuGuard::new()?;
+    let out_of_focus_menu = out_of_focus_menu_guard.handle();
+    let out_of_focus_flag = |candidate: PinOutOfFocus| {
+        MF_STRING
+            | if pin_out_of_focus == candidate {
+                MF_CHECKED | MF_RADIOCHECK
+            } else {
+                MF_UNCHECKED
+            }
+    };
+    append_labeled_item(
+        out_of_focus_menu,
+        out_of_focus_flag(PinOutOfFocus::Nothing),
+        ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING,
+        &pin_out_of_focus_label(PinOutOfFocus::Nothing),
+    );
+    append_labeled_item(
+        out_of_focus_menu,
+        out_of_focus_flag(PinOutOfFocus::Close),
+        ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE,
+        &pin_out_of_focus_label(PinOutOfFocus::Close),
+    );
+    let _ = append_translated_submenu(
+        pin_menu,
+        MF_STRING,
+        out_of_focus_menu_guard,
+        &crate::lang::tr!("tray.out_of_focus"),
     );
 
     // The `Update Preview` submenu: whether a pin that is up is shown the file the user picks
@@ -557,13 +595,15 @@ pub(super) unsafe fn populate_context_menu(
 
     // The `Shortcuts` submenu below `Navigation`, above `QoL`: the two switches of the pin mode
     // shortcut's own reach and precedence — whether the pin key answers a pin window that is not
-    // focused (`Global Mode`), and whether it wins over a Space shortcut the file on screen has
-    // (`Prioritize Shortcuts`). Both start off, and the submenu's name is plural because it holds
-    // the two of them (see `append_pin_shortcuts_menu`).
+    // focused (`Global Mode`, on where the app starts), and whether it wins over a Space shortcut
+    // the file on screen has (`Prioritize Shortcuts`, off). The submenu's name is plural because
+    // it holds the two of them, and it names the pin key the way `Pin Mode Only` does (see
+    // `append_pin_shortcuts_menu`).
     append_pin_shortcuts_menu(
         pin_menu,
         pin_shortcuts_global_mode,
         pin_shortcuts_prioritize,
+        &snap.pin_key,
     );
 
     // The `QoL` submenu below `Shortcuts`: the one taste for now, whether the menu is

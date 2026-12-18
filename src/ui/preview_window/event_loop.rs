@@ -244,6 +244,12 @@ pub fn run_preview_window() {
         // the walk lands on that can be shown (see `pin_failure_plan`), which is the answer the user
         // asked for — the pin is the thing missed, not the file it was asked for.
         let mut pin_return_owed = false;
+        // Whether the pin that is up was the window the user was in on the last tick, which is
+        // what tells a focus it has lost from the one it never held (see
+        // `a_pin_lost_the_focus`). It is per take-up: the take-up the pin belongs to is what says
+        // a new pin has started (see `pin_installed_generation`).
+        let mut pin_was_in_focus = false;
+        let mut seen_pin_installed = pin_window::pin_installed_generation();
         // The pick a pinned window still owes the front of its band for, because it has just
         // answered one: the click reaches the listing's window after it reaches this loop, and the
         // listing is activated then — over the pin (see `PIN_RAISE_GRACE`, `PinFrontOwed` and
@@ -538,6 +544,41 @@ pub fn run_preview_window() {
             if PIN_END_REQUESTED.swap(false, Ordering::AcqRel) && !crate::app::detach::is_detached()
             {
                 pin_request = Some(end_pin_state(Reason::Asked));
+            }
+            // **A pin that has just lost the focus it held is taken down where `Out of Focus`
+            // says Close** — a normal pin, not a detached window's, and while it is on the screen
+            // rather than put away as a bubble or in the taskbar. What "in focus" is is asked of
+            // the foreground window: the pin's own window and the windows it draws through are
+            // the pin's, and any other window in front — Explorer's listing, another program,
+            // the desktop — is the user having left it. The tick before this one is what must
+            // have seen the pin in front, so a pin taken up unfocused (the hand still in the
+            // listing) is not closed the moment it appears; the listing's own next pick closes
+            // that one instead (see `a_pick_out_of_focus_closes_the_pin`).
+            let installed = pin_window::pin_installed_generation();
+            if installed != seen_pin_installed {
+                seen_pin_installed = installed;
+                pin_was_in_focus = false;
+            }
+            let closing = pin_out_of_focus() == PinOutOfFocus::Close;
+            if closing && pin_request.is_none() && pinned() {
+                let foreground = GetForegroundWindow();
+                let in_focus = a_window_of_ours(foreground);
+                let collapsed = pin_is_collapsed();
+                if a_pin_lost_the_focus(
+                    closing,
+                    crate::app::detach::is_detached(),
+                    true,
+                    collapsed,
+                    pin_was_in_focus,
+                    in_focus,
+                ) {
+                    pin_request = Some(end_pin_state(Reason::Closed));
+                    pin_was_in_focus = false;
+                } else {
+                    pin_was_in_focus = in_focus && !collapsed;
+                }
+            } else {
+                pin_was_in_focus = false;
             }
             // A press the pin's own window never saw — on another app's window, the tray, or
             // the pin's own bubble — is the hook's ask to put the card's menu away: only the
@@ -3388,64 +3429,103 @@ pub fn run_preview_window() {
                         raise_pinned_preview(pinned_window(), pin_front_owed.is_some());
                         extend_pin_front_owed(&mut pin_front_owed);
                     }
+                    PreviewMessage::PinOutOfFocus => {
+                        // **A pick in the listing where `Out of Focus` says Close closes the pin
+                        // rather than being shown by it** — the next item focused with the keyboard or
+                        // the mouse is focus leaving the pin, even for a pin that never held the
+                        // keyboard (see `a_pick_out_of_focus_closes_the_pin`). A collapsed pin is put
+                        // away on purpose and a detached window is not the setting's, so both are
+                        // left as they stand.
+                        if a_pick_out_of_focus_closes_the_pin(
+                            pin_out_of_focus() == PinOutOfFocus::Close,
+                            crate::app::detach::is_detached(),
+                            pinned(),
+                            pin_is_collapsed(),
+                        ) && pin_request.is_none()
+                        {
+                            pin_request = Some(end_pin_state(Reason::Closed));
+                        }
+                    }
                     PreviewMessage::PinPress { window } => {
-                        // The click that made the press activates the listing, and that is the
-                        // listing being put over the pin — before the shell has said which file
-                        // was picked, and before any `PinUpdate` can answer for it. The pin owes
-                        // the front from here, and holds the band the activation of the listing
-                        // cannot undo (see `PIN_FRONT_OWED` and `keep_pin_at_the_front`); the
-                        // pick's answer comes forward again when it lands.
-                        //
-                        // **The band is held across the activation rather than given back before
-                        // it**, which is the whole of why a pick no longer shows the listing for a
-                        // tick: this press is read off the hook *before* the click reaches the
-                        // listing, so a raise made here is a raise the activation that follows
-                        // undoes — and the correction is a tick late, which the user sees as the
-                        // listing flashing over the pin.
-                        //
-                        // The window the grace asks about is the one the press was made in, which
-                        // is the listing itself and not the foreground: the foreground is the
-                        // window the user came from, the activation still to land, and a window
-                        // the pin is already behind (see `PinFrontOwed` and
-                        // `pin_press_was_not_a_pick`).
-                        arm_pin_to_the_front();
-                        raise_pinned_preview(pinned_window(), true);
-                        // The two clocks the press begins, from the one moment it was read: how long the
-                        // pick is answered for, and how long the band it took is held for. Only the first
-                        // is extended, by a file that reaches the window late (see `PinFrontOwed`), and a
-                        // pin still arriving keeps the long clock its arrival began (see
-                        // `the_picks_press_debt_at`).
-                        let pressed = Instant::now();
-                        pin_front_owed = Some(the_picks_press_debt_at(
-                            pressed,
-                            HWND(window as *mut _),
-                            pin_front_owed,
-                        ));
+                        let closes = a_pick_out_of_focus_closes_the_pin(
+                            pin_out_of_focus() == PinOutOfFocus::Close,
+                            crate::app::detach::is_detached(),
+                            pinned(),
+                            pin_is_collapsed(),
+                        );
+                        if closes && pin_request.is_none() {
+                            pin_request = Some(end_pin_state(Reason::Closed));
+                        }
+                        if !closes && pin_request.is_none() {
+                            // The click that made the press activates the listing, and that is the
+                            // listing being put over the pin — before the shell has said which file
+                            // was picked, and before any `PinUpdate` can answer for it. The pin owes
+                            // the front from here, and holds the band the activation of the listing
+                            // cannot undo (see `PIN_FRONT_OWED` and `keep_pin_at_the_front`); the
+                            // pick's answer comes forward again when it lands.
+                            //
+                            // **The band is held across the activation rather than given back before
+                            // it**, which is the whole of why a pick no longer shows the listing for a
+                            // tick: this press is read off the hook *before* the click reaches the
+                            // listing, so a raise made here is a raise the activation that follows
+                            // undoes — and the correction is a tick late, which the user sees as the
+                            // listing flashing over the pin.
+                            //
+                            // The window the grace asks about is the one the press was made in, which
+                            // is the listing itself and not the foreground: the foreground is the
+                            // window the user came from, the activation still to land, and a window
+                            // the pin is already behind (see `PinFrontOwed` and
+                            // `pin_press_was_not_a_pick`).
+                            arm_pin_to_the_front();
+                            raise_pinned_preview(pinned_window(), true);
+                            // The two clocks the press begins, from the one moment it was read: how long the
+                            // pick is answered for, and how long the band it took is held for. Only the first
+                            // is extended, by a file that reaches the window late (see `PinFrontOwed`), and a
+                            // pin still arriving keeps the long clock its arrival began (see
+                            // `the_picks_press_debt_at`).
+                            let pressed = Instant::now();
+                            pin_front_owed = Some(the_picks_press_debt_at(
+                                pressed,
+                                HWND(window as *mut _),
+                                pin_front_owed,
+                            ));
+                        }
                     }
                     PreviewMessage::PinNoPick { window } => {
-                        // A press that named no file was a click on the folder tree, the gap
-                        // between the rows, or the toolbar above them: the user's own click put
-                        // the listing in front and the pin belongs behind it. The grace a pick
-                        // began is ended with the raise it was holding up, so what the press
-                        // above came forward for is given back at once — behind the window the
-                        // press was made in, which is the one the user is looking at, and not the
-                        // foreground, which can still be the window they came from (see
-                        // `pin_press_was_not_a_pick`).
-                        //
-                        // **A pin still arriving is not lowered by it.** The press that raised the
-                        // pin is the press the arrival hold answers for, and a press that names no
-                        // file inside that hold must not end it and put the pin behind the listing
-                        // for the whole of its load (see `a_no_pick_press_gives_the_front_back`).
-                        //
-                        // The window lowered is the pin's own, which for a picture is not the handle
-                        // this loop holds: a lowering that moved the loop's window moved a window
-                        // nobody can see while the pin stayed over the listing (see `pinned_window`).
-                        if a_no_pick_press_gives_the_front_back(
-                            pin_front_owed.as_ref(),
-                            Instant::now(),
-                        ) {
-                            pin_front_owed = None;
-                            lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        let closes = a_pick_out_of_focus_closes_the_pin(
+                            pin_out_of_focus() == PinOutOfFocus::Close,
+                            crate::app::detach::is_detached(),
+                            pinned(),
+                            pin_is_collapsed(),
+                        );
+                        if closes && pin_request.is_none() {
+                            pin_request = Some(end_pin_state(Reason::Closed));
+                        }
+                        if !closes && pin_request.is_none() {
+                            // A press that named no file was a click on the folder tree, the gap
+                            // between the rows, or the toolbar above them: the user's own click put
+                            // the listing in front and the pin belongs behind it. The grace a pick
+                            // began is ended with the raise it was holding up, so what the press
+                            // above came forward for is given back at once — behind the window the
+                            // press was made in, which is the one the user is looking at, and not the
+                            // foreground, which can still be the window they came from (see
+                            // `pin_press_was_not_a_pick`).
+                            //
+                            // **A pin still arriving is not lowered by it.** The press that raised the
+                            // pin is the press the arrival hold answers for, and a press that names no
+                            // file inside that hold must not end it and put the pin behind the listing
+                            // for the whole of its load (see `a_no_pick_press_gives_the_front_back`).
+                            //
+                            // The window lowered is the pin's own, which for a picture is not the handle
+                            // this loop holds: a lowering that moved the loop's window moved a window
+                            // nobody can see while the pin stayed over the listing (see `pinned_window`).
+                            if a_no_pick_press_gives_the_front_back(
+                                pin_front_owed.as_ref(),
+                                Instant::now(),
+                            ) {
+                                pin_front_owed = None;
+                                lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                            }
                         }
                     }
                     PreviewMessage::OfficeRenderReady {
@@ -5677,7 +5757,9 @@ pub fn run_preview_window() {
                     // which is answered above: it is not a hover, so nothing here has a layout
                     // to make for it (see `PreviewMessage::PinUpdate`).
                     PreviewMessage::PinUpdate(_) => {}
-                    PreviewMessage::PinPress { .. } | PreviewMessage::PinNoPick { .. } => {}
+                    PreviewMessage::PinPress { .. }
+                    | PreviewMessage::PinNoPick { .. }
+                    | PreviewMessage::PinOutOfFocus => {}
                     // And what the planner answered, which is the pin's own walk and its
                     // hand-off name rather than a hover — taken where a pin is acted on, not
                     // here (see `PreviewMessage::PinAnswered`).

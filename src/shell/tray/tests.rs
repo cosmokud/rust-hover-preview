@@ -490,11 +490,11 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     assert_eq!(
         defaults.pin_shortcuts_global_mode,
         crate::config::config::DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
-        "the pin key answers only the focused pin until `Global Mode` makes it global"
+        "`Global Mode` starts where the setting's own default says"
     );
     assert!(
-        !defaults.pin_shortcuts_global_mode,
-        "and `Global Mode` starts off"
+        defaults.pin_shortcuts_global_mode,
+        "`Global Mode` starts on: the pin key answers a standing pin from wherever the user is working"
     );
     assert_eq!(
         defaults.pin_shortcuts_prioritize,
@@ -503,7 +503,17 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     );
     assert!(
         !defaults.pin_shortcuts_prioritize,
-        "and `Prioritize Shortcuts` starts off too"
+        "and `Prioritize Shortcuts` starts off"
+    );
+    assert_eq!(
+        defaults.pin_out_of_focus,
+        crate::config::config::DEFAULT_PIN_OUT_OF_FOCUS,
+        "a fresh pin does nothing when it loses focus until `Out of Focus` says otherwise"
+    );
+    assert_eq!(
+        defaults.pin_out_of_focus,
+        PinOutOfFocus::Nothing,
+        "and `Nothing` is the answer it starts at"
     );
     assert_eq!(
         defaults.pin_minimize_to, DEFAULT_PIN_MINIMIZE_TO,
@@ -542,6 +552,46 @@ fn the_minimize_rows_say_where_a_pin_goes() {
         "To Bubble (Default)"
     );
     assert_eq!(pin_minimize_label(PinMinimizeTo::Taskbar), "To Taskbar");
+}
+
+/// The two answers under `Pin Mode → Out of Focus` say what a pin does when it loses focus,
+/// with `Nothing` marked as the answer the app starts at, and each is an id of its own.
+#[test]
+fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
+    let defaults = crate::config::config::AppConfig::default();
+    assert_eq!(defaults.pin_out_of_focus, DEFAULT_PIN_OUT_OF_FOCUS);
+    assert_eq!(defaults.pin_out_of_focus, PinOutOfFocus::Nothing);
+    assert_eq!(
+        pin_out_of_focus_label(PinOutOfFocus::Nothing),
+        "Nothing (Default)"
+    );
+    assert_eq!(pin_out_of_focus_label(PinOutOfFocus::Close), "Close");
+    assert_ne!(
+        ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING,
+        ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE
+    );
+}
+
+/// The `Shortcuts` submenu names the pin key the way `Pin Mode Only` does, with the keyboard
+/// alternatives before the mouse buttons and plain `Shortcuts` where the setting holds no
+/// alternative at all.
+#[test]
+fn the_shortcuts_row_names_the_pin_key() {
+    assert_eq!(
+        pin_shortcuts_menu_label("mouse3,space"),
+        "Shortcuts (Space, Mouse3)"
+    );
+    assert_eq!(pin_shortcuts_menu_label("space"), "Shortcuts (Space)");
+    assert_eq!(
+        pin_shortcuts_menu_label("ctrl+space,mouse3"),
+        "Shortcuts (Ctrl+space, Mouse3)"
+    );
+    assert_eq!(
+        pin_shortcuts_menu_label("mouse4,page_down"),
+        "Shortcuts (Page_down, Mouse4)"
+    );
+    assert_eq!(pin_shortcuts_menu_label(""), "Shortcuts");
+    assert_eq!(pin_shortcuts_menu_label("  , ,"), "Shortcuts");
 }
 
 #[test]
@@ -2624,8 +2674,10 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// `Pin Mode → Shortcuts` holds its two switches — `Global Mode` and `Prioritize Shortcuts` — and
-/// both start unchecked. The submenu's name is plural because it holds the two of them.
+/// `Pin Mode → Shortcuts` holds its two switches — `Global Mode` and `Prioritize Shortcuts` —
+/// and its title names the pin key the way `Pin Mode Only` does. `Global Mode` starts checked
+/// and `Prioritize Shortcuts` unchecked; the submenu's name is plural because it holds the two of
+/// them.
 #[test]
 fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2661,7 +2713,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
     let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
-    let shortcuts = submenu_named(pin_menu, "Shortcuts").expect("Pin Mode has a Shortcuts submenu");
+    let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
+        .expect("Pin Mode has a Shortcuts submenu");
     assert_eq!(
         rows_of(shortcuts),
         vec![
@@ -2670,13 +2723,16 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
         ],
         "the two switches of the pin mode shortcut, in order"
     );
-    for position in 0..2u32 {
-        assert_eq!(
-            unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
-            MF_UNCHECKED.0,
-            "a switch nobody has turned on starts unchecked"
-        );
-    }
+    assert_eq!(
+        unsafe { GetMenuState(shortcuts, 0, MF_BYPOSITION) } & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "`Global Mode` starts ticked, because the pin key answers a standing pin everywhere"
+    );
+    assert_eq!(
+        unsafe { GetMenuState(shortcuts, 1, MF_BYPOSITION) } & MF_CHECKED.0,
+        MF_UNCHECKED.0,
+        "`Prioritize Shortcuts` starts unchecked"
+    );
     let _ = unsafe { DestroyMenu(menu) };
 
     // Both ticked when the two settings are on, so the row draws what the setting holds.
@@ -2688,7 +2744,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
     let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
-    let shortcuts = submenu_named(pin_menu, "Shortcuts").expect("Pin Mode has a Shortcuts submenu");
+    let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
+        .expect("Pin Mode has a Shortcuts submenu");
     for position in 0..2u32 {
         assert_eq!(
             unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
@@ -2697,6 +2754,75 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
         );
     }
     let _ = unsafe { DestroyMenu(menu) };
+}
+
+/// `Pin Mode → Out of Focus` lists its two answers with the one the setting starts at marked
+/// as the default and the one in force bulleted, and the row names what the submenu is about
+/// rather than the key it is bound to.
+#[test]
+fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
+        HMENU, MF_BYPOSITION, MF_CHECKED, MF_UNCHECKED,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    for (setting, chosen) in [
+        (PinOutOfFocus::Nothing, 0usize),
+        (PinOutOfFocus::Close, 1usize),
+    ] {
+        let snap = crate::config::config::AppConfig {
+            pin_out_of_focus: setting,
+            ..crate::config::config::AppConfig::default()
+        };
+        let menu = unsafe { CreatePopupMenu().unwrap() };
+        assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+        let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+        let out_of_focus =
+            submenu_named(pin_menu, "Out of Focus").expect("Pin Mode has an Out of Focus submenu");
+        assert_eq!(
+            rows_of(out_of_focus),
+            vec![
+                Some("Nothing (Default)".to_string()),
+                Some("Close".to_string()),
+            ],
+            "the two answers, with the default marked on the row"
+        );
+        for position in 0..2usize {
+            assert_eq!(
+                unsafe { GetMenuState(out_of_focus, position as u32, MF_BYPOSITION) }
+                    & MF_CHECKED.0,
+                if position == chosen {
+                    MF_CHECKED.0
+                } else {
+                    MF_UNCHECKED.0
+                },
+                "the answer in force is the one bulleted ({setting:?})"
+            );
+        }
+        let _ = unsafe { DestroyMenu(menu) };
+    }
 }
 
 /// The tray leads **Enable Preview**, **Pin Mode**, **Preview Mode**; the last one reads its

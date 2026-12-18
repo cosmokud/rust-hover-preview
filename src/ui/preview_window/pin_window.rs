@@ -65,7 +65,7 @@
 //! `resize_pinned_window`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Foundation::HWND;
@@ -300,6 +300,17 @@ pub(super) fn pin_state_try() -> Option<MutexGuard<'static, PinState>> {
 /// writes it (`publish_pin_up`), so the two say the same thing until a detach splits them.
 static PIN_UP_HERE: AtomicBool = AtomicBool::new(false);
 
+/// Which take-up the pin that is up belongs to, bumped by every `install`. It is what lets the
+/// preview loop tell one pin from the next — and a swap from the pin before it — without taking
+/// the pin's lock, so a focus the last pin held is not read as the new one's (see
+/// `Pin Mode → Out of Focus`).
+static PIN_INSTALLED: AtomicU64 = AtomicU64::new(0);
+
+/// The take-up the pin that is up belongs to (see `PIN_INSTALLED`).
+pub(super) fn pin_installed_generation() -> u64 {
+    PIN_INSTALLED.load(Ordering::Acquire)
+}
+
 /// Publish whether a pin is up, in both copies (see `PIN_UP_HERE`).
 ///
 /// The tray's copy is not written `true` by a window of its own: that window took itself out
@@ -462,6 +473,7 @@ pub(super) fn install(pin: PinnedPreview) {
             commands,
             walk,
         });
+        PIN_INSTALLED.fetch_add(1, Ordering::AcqRel);
         publish_pin_up(true);
 
         // **A band is opened on the sound a pin has just come up on, where the setting asks for

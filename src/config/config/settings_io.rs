@@ -105,6 +105,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "pin_nav_others",
             "pin_nav_video",
             "pin_open_key",
+            "pin_out_of_focus",
             "pin_scaling_mode",
             "pin_shortcuts_global_mode",
             "pin_shortcuts_prioritize",

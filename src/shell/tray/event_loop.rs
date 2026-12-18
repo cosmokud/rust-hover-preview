@@ -25,11 +25,11 @@ use super::commands::{
     set_office_engine, set_office_engine_idle, set_office_engine_path, set_office_fallback,
     set_others_cache_mb, set_pin_end_of_file, set_pin_minimize_to, set_pin_mode_audio_seek,
     set_pin_nav_audio, set_pin_nav_image, set_pin_nav_others, set_pin_nav_video,
-    set_pin_scaling_mode, set_preview_mode, set_preview_scale, set_same_file_rehover_delay,
-    set_settling_delay, set_text_font_scale, set_text_scale, set_theme, set_theme_from_menu,
-    set_tick_ms, set_toggle_key_target, set_trigger_key_mode, set_vector_background,
-    set_vector_scale, set_video_engine, set_video_scale, set_video_volume, set_webview_idle,
-    set_zoom_background, toggle_browse_dialog_preview, toggle_by_the_toggle_key,
+    set_pin_out_of_focus, set_pin_scaling_mode, set_preview_mode, set_preview_scale,
+    set_same_file_rehover_delay, set_settling_delay, set_text_font_scale, set_text_scale,
+    set_theme, set_theme_from_menu, set_tick_ms, set_toggle_key_target, set_trigger_key_mode,
+    set_vector_background, set_vector_scale, set_video_engine, set_video_scale, set_video_volume,
+    set_webview_idle, set_zoom_background, toggle_browse_dialog_preview, toggle_by_the_toggle_key,
     toggle_bypass_placement, toggle_check_for_updates, toggle_custom_preview_enabled,
     toggle_elevate_hand_offs, toggle_everything_previews, toggle_loop, toggle_metadata,
     toggle_normalize_video_volume, toggle_normalize_volume, toggle_pdf_autofocus,
@@ -81,7 +81,8 @@ use super::ids::{
     ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL,
     ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY,
     ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL,
-    ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO,
+    ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE,
+    ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING, ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO,
     ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS,
     ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_PIN_UPDATE,
     ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
@@ -114,8 +115,8 @@ use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
 
 use crate::app::{dialogs, updates, winget};
 use crate::config::config::{
-    MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinScalingMode, PreviewMode,
-    PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
+    MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
+    PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
 };
 use crate::shell::explorer_hook;
 use crate::{StartupTrace, RUNNING};
@@ -363,6 +364,10 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_PIN_SHORTCUTS_PRIORITIZE => {
                         toggle_pin_shortcuts_prioritize();
                     }
+                    ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING => {
+                        set_pin_out_of_focus(PinOutOfFocus::Nothing)
+                    }
+                    ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE => set_pin_out_of_focus(PinOutOfFocus::Close),
                     ID_TRAY_PIN_MINIMIZE_BUBBLE => set_pin_minimize_to(PinMinimizeTo::Bubble),
                     ID_TRAY_PIN_MINIMIZE_TASKBAR => set_pin_minimize_to(PinMinimizeTo::Taskbar),
                     ID_TRAY_PIN_SCALING_UNTIL_RESIZED => {
