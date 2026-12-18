@@ -1493,6 +1493,17 @@ pub(super) fn pin_toggle_target(kind: Option<MediaType>) -> PinToggle {
     }
 }
 
+/// Whether the file on screen has a Space shortcut of its own: a video's transport or a sound's
+/// clock is played by it (see `pin_toggle_target`).
+///
+/// It is the conflict `Prioritize Shortcuts` turns over: off, the pin key leaves the shortcut in
+/// charge and a Space in a media pin is still its play/pause; a pin of anything else has no such
+/// shortcut, so the pin key's own answer is all there is. A document page's Space is the page's own
+/// and is asked of the document window rather than here.
+pub(super) fn a_space_shortcut_is_in_charge_of(kind: Option<MediaType>) -> bool {
+    pin_toggle_target(kind) != PinToggle::None
+}
+
 /// Answer a play/pause pressed in a pinned window, by asking the player the file on screen is
 /// actually played by.
 ///

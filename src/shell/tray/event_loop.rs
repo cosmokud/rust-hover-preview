@@ -35,7 +35,8 @@ use super::commands::{
     toggle_normalize_video_volume, toggle_normalize_volume, toggle_pdf_autofocus,
     toggle_pdf_full_mode, toggle_pin_always_on_top, toggle_pin_camera_follows,
     toggle_pin_ctrl_right_click_menu, toggle_pin_pause_audio, toggle_pin_pause_video,
-    toggle_pin_playlist_always_open, toggle_pin_shuffle, toggle_pin_update_enabled,
+    toggle_pin_playlist_always_open, toggle_pin_shortcuts_global_mode,
+    toggle_pin_shortcuts_prioritize, toggle_pin_shuffle, toggle_pin_update_enabled,
     toggle_pin_update_move_to_top, toggle_pin_update_on_hover, toggle_preview_type,
     toggle_prioritize_keyboard, toggle_q_dir_previews, toggle_remember_audio_volume,
     toggle_remember_video_volume, toggle_render_html, toggle_respect_away_timer,
@@ -82,7 +83,8 @@ use super::ids::{
     ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL,
     ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_PIN_PAUSE_AUDIO, ID_TRAY_PIN_PAUSE_VIDEO,
     ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_SCALING_UNTIL_RESIZED, ID_TRAY_PIN_SCALING_USE_SETTINGS,
-    ID_TRAY_PIN_UPDATE, ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
+    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_PIN_UPDATE,
+    ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_PIN_UPDATE_TOP, ID_TRAY_POSITION_BEST,
     ID_TRAY_POSITION_FOLLOW, ID_TRAY_PREVIEW_MODE_BOTH, ID_TRAY_PREVIEW_MODE_HOVER,
     ID_TRAY_PREVIEW_MODE_PIN, ID_TRAY_PREVIEW_MODE_PROMOTION, ID_TRAY_PRIORITIZE_KEYBOARD,
     ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME,
@@ -354,6 +356,12 @@ unsafe extern "system" fn tray_window_proc(
                     }
                     ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU => {
                         toggle_pin_ctrl_right_click_menu();
+                    }
+                    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE => {
+                        toggle_pin_shortcuts_global_mode();
+                    }
+                    ID_TRAY_PIN_SHORTCUTS_PRIORITIZE => {
+                        toggle_pin_shortcuts_prioritize();
                     }
                     ID_TRAY_PIN_MINIMIZE_BUBBLE => set_pin_minimize_to(PinMinimizeTo::Bubble),
                     ID_TRAY_PIN_MINIMIZE_TASKBAR => set_pin_minimize_to(PinMinimizeTo::Taskbar),

@@ -852,6 +852,23 @@ pub(super) unsafe fn pin_command_request(
                 find_next_in_text_preview(hwnd);
                 None
             }
+            // The pin key pressed inside a pin: a pin collapsed into its bubble is brought back,
+            // and a standing one is closed — the second press of the shortcut takes pin mode down
+            // again — unless the file on screen has a Space shortcut of its own, a video's
+            // transport or a sound's clock, and `Prioritize Shortcuts` leaves it in charge (see
+            // `PinCommand::PinKey`).
+            PinCommand::PinKey => {
+                if pin_is_collapsed() {
+                    restore_pin(&Win32PinWindow, PinRestore::Pressed);
+                } else if pin_shortcuts_prioritize()
+                    || !a_space_shortcut_is_in_charge_of(current_media_type())
+                {
+                    *request = Some(end_pin_state(Reason::Closed));
+                } else {
+                    toggle_pinned_by_key(audio_started, audio_start_offset, audio_paused);
+                }
+                None
+            }
             PinCommand::TogglePlayback => {
                 toggle_pinned_by_key(audio_started, audio_start_offset, audio_paused);
                 None

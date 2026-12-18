@@ -410,6 +410,9 @@ pub(crate) struct SeamFacts {
     /// decides — an engine let go, a cache flushed — is the viewer's. An `Instant` is a process's
     /// own and means nothing across that boundary, so what crosses is the answer.
     away: AtomicBool,
+    /// Whether a document's own viewer window is on the screen in any viewer of the run (see
+    /// `A_DOCUMENT_VIEWER_IS_UP`).
+    document_viewer_up: AtomicBool,
     /// Monotonic config revision counter bumped on live config publication.
     config_generation: AtomicU64,
     /// Set by tray on graceful exit so serving and detached viewers tear down cleanly before job close.
@@ -435,6 +438,7 @@ impl SeamFacts {
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
             away: AtomicBool::new(false),
+            document_viewer_up: AtomicBool::new(false),
             config_generation: AtomicU64::new(0),
             shutdown_requested: AtomicBool::new(false),
         }
@@ -3596,6 +3600,29 @@ pub(crate) fn an_everything_is_previewed(hwnd: HWND) -> bool {
 /// what it bounds is the viewer's (see `app::afk`).
 pub(crate) static AWAY: RunFact<AtomicBool> = RunFact::of(|facts| &facts.away);
 
+/// Whether a document's own viewer window (`RhpPdfViewer`) is up anywhere in the run.
+///
+/// **The run's rather than a window's, because the two askers live in two processes.** The
+/// window is the viewer's (the engine runs there) and the predicate that reads it —
+/// `pdf_viewer::a_documents_window` — is asked by the tray's key hook and Explorer hook as well
+/// as by the viewer's own wheel hook. A process-local flag would answer no in the tray for a
+/// document the viewer has on screen, and the tray's hooks would then count and swallow keys
+/// inside a document's search box (see `a_documents_window`). It is one atomic word, so the
+/// question stays one load for a hook that may take no lock.
+pub(crate) static A_DOCUMENT_VIEWER_IS_UP: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.document_viewer_up);
+
+/// Publish whether a document's viewer window is up anywhere in the run (see
+/// `A_DOCUMENT_VIEWER_IS_UP`).
+pub(crate) fn publish_a_document_viewer_is_up(up: bool) {
+    A_DOCUMENT_VIEWER_IS_UP.store(up, Ordering::Release);
+}
+
+/// Whether a document's viewer window is up anywhere in the run (see `A_DOCUMENT_VIEWER_IS_UP`).
+pub(crate) fn a_document_viewer_is_up() -> bool {
+    A_DOCUMENT_VIEWER_IS_UP.load(Ordering::Acquire)
+}
+
 /// Whether a preview is made where **Q-Dir** is showing its panes (`Preview Settings → General → Enable
 /// in Q-Dir`), published for every road that may take no lock.
 ///
@@ -3649,12 +3676,23 @@ pub(crate) const PIN_KEY_COMMANDS: [(i32, u8); 13] = [
     (0x0D, 12), // VK_RETURN -> PlayRow
 ];
 
+/// The command number the pin key's own press is counted under when it is `Space` — the one key the
+/// table above also binds to a pin command of its own.
+///
+/// It is not a row of `PIN_KEY_COMMANDS`: that table maps one key to one command, and `Space` is
+/// both the pin key and, for a media pin, the play/pause. The hook decides at the press whether the
+/// key it saw matched a pin-key chord as well (see `key_input::key_hook_proc`), and counts the
+/// press under this number instead so the loop answers it as the pin key's own (see
+/// `PinCommand::PinKey`).
+pub(crate) const PIN_COMMAND_PIN_KEY: u8 = 13;
+
 /// How many commands `PIN_KEY_COMMANDS` names, which is how many counters are kept for them.
 ///
 /// Named rather than written as the `13` of an array length so that a command added to the table above is
 /// a command this count has to be told about, rather than one whose presses are counted into a counter
-/// that was never reserved for it.
-pub(crate) const PIN_COMMAND_COUNT: usize = 13;
+/// that was never reserved for it. One more than the table holds, because the pin key's own
+/// `Space` press is counted beside it (see `PIN_COMMAND_PIN_KEY`).
+pub(crate) const PIN_COMMAND_COUNT: usize = 14;
 
 /// How many Win chords the pin answers, which is how many counters are kept for them: the pin's own
 /// minimize, and its window carried to the display on either side, in that order (see

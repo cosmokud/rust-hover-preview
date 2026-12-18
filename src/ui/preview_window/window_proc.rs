@@ -41,17 +41,13 @@ pub(super) const KEY_REPEAT: isize = 1 << 30;
 /// this, and nothing to switch off — a pin the user has not clicked is a window nobody is in,
 /// and a window nobody is in is sent no keystrokes at all.
 ///
-/// A Space is the one key that is a play/pause, and it is a play/pause of whatever is playing:
-/// a card is drawn with no buttons on it and a card with no way to hold a sound is a sound that
-/// can only be listened to from beginning to end, so the key holds it; a video's bar already
-/// offers the same hold under the picture, and the key is that hold asked by the keyboard rather
-/// than by a press on the bar. Which of the two a Space is, is the file in the window's answer
-/// rather than this mapping's (see `pin_toggle_target`). It used to hide or swap the window,
-/// which read as a pin that got in the way of a Space typed anywhere near it; a key this window
-/// is in front of is not a key to be dismissed with, and the pin is not dismissed by this one any
-/// more. What a Space means to the file on screen is the loop's answer rather than this one's —
-/// a picture, a page, and a sound at no volume at all are all swallowed (see
-/// `pin_command_request`).
+/// A Space is mapped to the play/pause the pin's own key table has always given it, and the
+/// press that reaches the window procedure is then turned into the pin key's own press where the
+/// pin key is bound to Space (see `pin_key_presses` and `PinCommand::PinKey`). What a second press
+/// of the shortcut does is the loop's answer rather than this mapping's: a pin already up is
+/// closed and a collapsed one is brought back, unless the file on screen has a Space shortcut of
+/// its own — a video's pause, a sound's hold — and `Prioritize Shortcuts` leaves it in charge (see
+/// `pin_command_request` and `pin_toggle_target`).
 pub(super) fn pinned_key_command(vk: i32) -> Option<PinCommand> {
     // The keys are the virtual-key codes of the message's `wParam`, which are constants
     // rather than patterns, so the two directions are told apart by guards rather than by
@@ -150,6 +146,10 @@ pub(super) fn hook_pin_key_command(command: u8) -> Option<PinCommand> {
         1 => Some(PinCommand::Next),
         2 => Some(PinCommand::Close),
         3 => Some(PinCommand::TogglePlayback),
+        // The pin key itself where it is `Space`: the press is the pin key's own rather than the
+        // play/pause the same key is for a video or a sound (see `PIN_COMMAND_PIN_KEY` and
+        // `PinCommand::PinKey`).
+        13 => Some(PinCommand::PinKey),
         4 => Some(PinCommand::NextSubtitle),
         5 => Some(PinCommand::CaretUp),
         6 => Some(PinCommand::PageBack),
@@ -182,16 +182,19 @@ pub(super) fn hook_pin_win_chord(chord: u8) -> Option<PinCommand> {
 ///
 /// It is the mapping above, and one more question: is this message Windows repeating a key that
 /// is already down rather than pressing it again? A Space is the one command that cannot answer
-/// one — a preview flickering between playing and held for as long as the hand is on the key —
-/// while a walk is a thing a hand can sensibly hold down, so the arrows still repeat. A `Return`
+/// one — a preview flickering between playing and held for as long as the hand is on the key, or a
+/// pin closed and reopened at the repeat rate — while a walk is a thing a hand can sensibly hold
+/// down, so the arrows still repeat. A `Return`
 /// is the second: it plays a picked row, which a repeat asks for again to no end, and where the
 /// band has no pick it is the open key, which a held key would hand the file over again and
 /// again — in a detached window, which stays up for the asking, without limit.
 pub(super) fn pinned_key_down_command(vk: i32, lparam: isize) -> Option<PinCommand> {
     let command = pinned_key_command(vk)?;
 
-    (!matches!(command, PinCommand::TogglePlayback | PinCommand::PlayRow)
-        || lparam & KEY_REPEAT == 0)
+    (!matches!(
+        command,
+        PinCommand::PinKey | PinCommand::TogglePlayback | PinCommand::PlayRow
+    ) || lparam & KEY_REPEAT == 0)
         .then_some(command)
 }
 
@@ -249,6 +252,31 @@ pub(super) fn pin_open_binding() -> crate::shell::key_binding::Binding {
 /// answers it — a chord's hand may have let go by then.
 pub(super) fn pin_open_key_presses(vk: i32) -> bool {
     crate::shell::key_binding::packed_binding(&pin_open_binding())
+        .iter()
+        .any(|&packed| crate::shell::key_binding::packed_press_matches(packed, vk))
+}
+
+/// The pin key's binding (`pin_key`), read from the configuration at the press the way the open
+/// key's is, and for the same reason: this window's own procedure may take the lock, a press is
+/// once per key, and the hook's packed copy is the hook's to read.
+pub(super) fn pin_key_binding() -> crate::shell::key_binding::Binding {
+    let configured = CONFIG
+        .lock()
+        .map(|config| config.pin_key.clone())
+        .unwrap_or_else(|_| crate::shell::key_binding::DEFAULT_PIN_KEY.to_string());
+    crate::shell::key_binding::parse_or_default(
+        &configured,
+        crate::shell::key_binding::DEFAULT_PIN_KEY,
+    )
+}
+
+/// Whether `vk` pressed now is the pin key: the main key of an alternative whose companions are
+/// all held (see `pin_open_key_presses`).
+///
+/// It is what tells a `Space` that is the pin key from one that is only the play/pause of a
+/// focused pin (see `PinCommand::PinKey` and `PinCommand::TogglePlayback`).
+pub(super) fn pin_key_presses(vk: i32) -> bool {
+    crate::shell::key_binding::packed_binding(&pin_key_binding())
         .iter()
         .any(|&packed| crate::shell::key_binding::packed_press_matches(packed, vk))
 }
@@ -527,6 +555,16 @@ pub(super) unsafe extern "system" fn window_proc(
                 lparam.0,
                 crate::shell::explorer_hook::a_win_key_is_down(),
             ) {
+                // `Space` where it is the pin key is the pin key's own press rather than the
+                // play/pause it is for a video or a sound: the loop answers it as the second press
+                // of the shortcut (see `PinCommand::PinKey`).
+                let command = if matches!(command, PinCommand::TogglePlayback)
+                    && pin_key_presses(wparam.0 as i32)
+                {
+                    PinCommand::PinKey
+                } else {
+                    command
+                };
                 ask_pin(command);
             }
 

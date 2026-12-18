@@ -51,6 +51,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 static PIN_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
     [const { AtomicU64::new(0) }; crate::shell::key_binding::MAX_ALTERNATIVES];
 
+/// Whether `Pin Mode → Shortcuts → Prioritize Shortcuts` is on, as `refresh` last read the
+/// configuration: the pin key is the pin's own in a document's window too, where the hook would
+/// otherwise stand down and let the page have its Space (see `key_hook_proc`).
+///
+/// It is an atomic rather than a read of `CONFIG` because a low-level hook may not take a lock,
+/// and it is kept here rather than in `app::seam` because only this process's hook reads it.
+static PIN_SHORTCUTS_PRIORITIZE: AtomicBool = AtomicBool::new(false);
+
 /// The chord the preview shortcut is bound to, packed the same way and read by the hook
 /// for the same reason — and by the toggle poll beside it (see `spawn_toggle_poll`), which
 /// samples each main key here through the same latch so a press the hook is never shown, or a
@@ -208,6 +216,20 @@ fn pin_suppressed_down_flag(command: u8) -> Option<&'static AtomicBool> {
     } else {
         None
     }
+}
+
+/// Whether a key pressed inside a document's own window is the pin's rather than the page's: a pin
+/// standing, `Prioritize Shortcuts` on, and the key one of the pin key's main keys.
+///
+/// The hook stands down for a document's window because the page is worked in — its search box, its
+/// caret and its own keys — and the one key `Prioritize Shortcuts` takes back from it is the pin
+/// key bound to the keyboard (see `key_hook_proc`).
+fn pin_shortcut_is_the_pins_in_a_document(
+    prioritize_shortcuts: bool,
+    pin_is_up: bool,
+    bound_as_a_pin_key: bool,
+) -> bool {
+    prioritize_shortcuts && pin_is_up && bound_as_a_pin_key
 }
 
 /// Whether a key-down is a command, from the command it means and whether that key was already
@@ -564,6 +586,7 @@ pub(crate) fn refresh() {
         } else {
             [0; crate::shell::key_binding::MAX_ALTERNATIVES]
         };
+        PIN_SHORTCUTS_PRIORITIZE.store(config.pin_shortcuts_prioritize, Ordering::Release);
         (
             pin,
             crate::shell::key_binding::packed_binding(&toggle),
@@ -1060,6 +1083,33 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
             if note_toggle_edge(vk, down) {
                 crate::app::seam::wake_preview_loop();
             }
+
+            // **`Prioritize Shortcuts` takes a Space from a document's page while a pin is up.**
+            // The pin key is the pin's own wherever it is pressed, so a press that is the pin key
+            // is counted as a pin press and swallowed before the page can scroll with it; the
+            // release passes on, which is what lets `let_the_document_have_the_key` below clear
+            // the latch. A press that is not the pin key's — plain Space where the pin key is
+            // `ctrl+space` — is left to the page as it always was.
+            if down
+                && pin_shortcut_is_the_pins_in_a_document(
+                    PIN_SHORTCUTS_PRIORITIZE.load(Ordering::Acquire),
+                    crate::app::seam::the_pin_is_up(),
+                    pin_main_slots(vk) != 0,
+                )
+            {
+                let main_slots = pin_main_slots(vk);
+                note_pin_edge();
+                if pin_chord_matches(vk, main_slots) {
+                    if pin_first_press(main_slots) {
+                        crate::app::seam::note_a_pin_press();
+                        crate::app::seam::wake_preview_loop();
+                    }
+                    return LRESULT(1);
+                }
+                // Not this key's chord (plain Space where the pin key is a chord): the latch is
+                // marked down so a repeat is not counted as a press later, and the page has it.
+                let _ = pin_first_press(main_slots);
+            }
         }
         let_the_document_have_the_key(vk, message);
         return CallNextHookEx(None, code, wparam, lparam);
@@ -1177,6 +1227,18 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
             ) {
                 PinKeyAnswer::PassedOn => {}
                 PinKeyAnswer::Command(counted) => {
+                    // **`Space` where it is the pin key is the pin key's own press rather than the
+                    // play/pause the same key is for a media pin.** It is counted under its own
+                    // command so the loop answers the second press of the shortcut — closing the
+                    // pin, unless the file's Space shortcut is left in charge — rather than always
+                    // holding the film (see `PinCommand::PinKey` and `PIN_COMMAND_PIN_KEY`).
+                    let counted = if counted == PIN_COMMAND_TOGGLE_PLAYBACK as u8
+                        && pin_chord_matches(vk, main_slots)
+                    {
+                        crate::app::seam::PIN_COMMAND_PIN_KEY
+                    } else {
+                        counted
+                    };
                     crate::app::seam::note_a_pin_key_command(caret, counted);
                     #[cfg(test)]
                     PIN_KEY_COUNTED.fetch_add(1, Ordering::Relaxed);
@@ -1979,6 +2041,30 @@ mod tests {
 
         TRIGGER_CHORDS[0].store(prev_slot0, Ordering::Release);
         TRIGGER_MAIN_DOWN.store(prev_down, Ordering::Release);
+    }
+
+    /// **`Prioritize Shortcuts` takes the pin key back from a document's page, and only there.**
+    /// The hook stands down for a document's window so the page is worked in; the one press it
+    /// reclaims while a pin is up is the pin key bound to the keyboard, and only where the switch
+    /// says the pin key is the pin's before the page's.
+    #[test]
+    fn a_documents_pin_key_belongs_to_the_pin_only_where_prioritized() {
+        assert!(
+            pin_shortcut_is_the_pins_in_a_document(true, true, true),
+            "a pin standing, Prioritize Shortcuts on and the key bound as the pin key: the pin's"
+        );
+        assert!(
+            !pin_shortcut_is_the_pins_in_a_document(false, true, true),
+            "with Prioritize Shortcuts off the page keeps the key it scrolls with"
+        );
+        assert!(
+            !pin_shortcut_is_the_pins_in_a_document(true, false, true),
+            "and with no pin standing there is no pin key to be the pin's"
+        );
+        assert!(
+            !pin_shortcut_is_the_pins_in_a_document(true, true, false),
+            "a key that is not one of the pin key's main keys is never the pin's"
+        );
     }
 
     #[test]

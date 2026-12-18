@@ -2,7 +2,13 @@
 
 ## [0.6.12] - Unreleased
 
+### Added
+
+- **`Pin Mode → Shortcuts` — two switches for the pin mode shortcut.** **Global Mode** (off by default) lets the pin key (`space` or `mouse3`) answer a pin that does not hold the keyboard, in **Pin Mode Only** and **Both Mode** alike, instead of the pin having to be focused first. **Prioritize Shortcuts** (off by default) makes the pin key win over a Space shortcut the file on screen has. Pressing the pin key again while a pin is up now closes it — the same close `Esc` and the close button ask for — and brings a collapsed bubble back; a video's or a sound's Space stays its play/pause and a Chromium document page keeps its own Space scroll unless **Prioritize Shortcuts** is on, while the find bar's and the playlist band's search fields keep typing a space either way. Written `pin_shortcuts_global_mode` and `pin_shortcuts_prioritize` in `config.ini`.
+
 ### Fixed
+
+- **A document's own window is left to the document in the two-process run too.** `pdf_viewer::a_documents_window` read a process-local flag, so the tray's keyboard hook never stood down for a pinned document's `RhpPdfViewer` window and counted its keys as the pin's; the viewer now publishes `A_DOCUMENT_VIEWER_IS_UP` into the run's facts and the predicate reads it beside the local one, so a key typed into a pinned document — its search box included — is the document's.
 
 - **Changing `Document → Pin Mode → Full Mode` no longer breaks a pin or a detached window that is already open.** The row used to be answered under a standing pin: turning it off closed its Chromium viewer, reset the pin's document mode to the single page and gave back a mode noted for a repin in flight, which tore the preview out of the window it was standing in. The row now only decides what the next pin is taken up as — every standing pin, and a detached window's, keeps the mode it started in and its viewer, and the new value reaches the next pin taken up after one ends. A pin's own right-click menu remains the way to switch that pin alone.
 

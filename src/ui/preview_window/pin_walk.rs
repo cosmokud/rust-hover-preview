@@ -1083,20 +1083,61 @@ pub(super) fn show_pin_failure(path: &Path, pin_load: &mut Option<PinLoad>) -> b
     true
 }
 
-/// Whether the pin key brings a bubble back, from the two facts that make the question askable.
+/// Whether the pin key brings a bubble back, from the facts that make the question askable.
 ///
-/// It never hides anything, which is the whole of the change: the key used to answer a window
-/// that was up by taking it down, and that read as a pin that got in the way of a key thrown at a
-/// window the user was not in — a Space in particular, which is Explorer's own and is as likely to
-/// be finishing a name as anything else.
+/// It is the collapsed half of the pin key's own answer: a bubble is a window the user put away on
+/// purpose, so the key that put it away is the key that brings it back — on the file picked behind
+/// it, which is what the listing behind a bubble is being worked in for (see `pin_bubble_pick`).
+/// It is answered only where the keyboard is in Explorer, because anywhere else the key is that
+/// program's; and it is answered wherever it is pressed under `Pin Mode → Shortcuts → Global
+/// Mode`, which is the user saying the shortcut is global rather than the listing's.
 ///
-/// What is left is the one thing the key is still for: a bubble is a window the user put away on
-/// purpose, so the key that put it away is the key that brings it back. It is answered only where
-/// the keyboard is in Explorer, because behind a bubble is a listing the user is working in and the
-/// file picked there is what the window should come back up on — anywhere else the key is that
-/// program's (see `pin_bubble_pick`).
-pub(super) fn pin_key_restores_bubble(collapsed: bool, explorer_focused: bool) -> bool {
-    collapsed && explorer_focused
+/// A bubble that holds the keyboard itself is the one window the press is not answered for here:
+/// the bubble's own procedure answers its Space (see `pin_bubble`'s `bubble_space_command`), and
+/// the pin press the hook counted for the same key is a duplicate rather than a second press.
+pub(super) fn pin_key_restores_bubble(
+    collapsed: bool,
+    explorer_focused: bool,
+    global_mode: bool,
+    bubble_focused: bool,
+) -> bool {
+    collapsed && !bubble_focused && (explorer_focused || global_mode)
+}
+
+/// Whether the pin up in this viewer is the window the keyboard is in: its own window holds the
+/// focus, or one of the windows it answers keys for — the film host's player, a pinned model's
+/// engine window — is the window in front (see `the_pin_of_the_window` and `pin_is_focused`).
+///
+/// It is the focused half of the pin key's answer, asked of Windows rather than remembered
+/// (see `pin_is_focused`) and of the run's published handles for the player's window, which
+/// belongs to another thread of this process (see `the_pin_of_the_window`).
+pub(super) fn the_pin_holds_the_keyboard(foreground: u64) -> bool {
+    pin_is_focused() || crate::app::seam::the_pin_of_the_window(foreground).is_some()
+}
+
+/// Whether a press of the pin key answers a standing pin by closing it, from the facts that make
+/// the question askable.
+///
+/// **The pin key's second press takes pin mode down again**, in the one focused case it always
+/// had — a pin window or its player's window is the window the keyboard is in — and, under `Pin
+/// Mode → Shortcuts → Global Mode`, from wherever the user is working, in `Pin Mode Only` and in
+/// `Both Mode` alike (see `pin_shortcuts_global_mode`). A pinned document's band is Chromium's
+/// window and takes the key only where `Prioritize Shortcuts` took its Space from the page (see
+/// `key_input::key_hook_proc`), which is the `document_window_focused` half.
+///
+/// A pinned model's band is f3d's pointer, so a middle press there is the engine's pan and not the
+/// pin key — the same rule that keeps a middle press over a model's hover window from pinning it
+/// (see `f3d_player::the_press_over_a_model_is_the_engines`).
+pub(super) fn pin_key_closes_the_pin(
+    focused: bool,
+    global_mode: bool,
+    document_window_focused: bool,
+    prioritize_shortcuts: bool,
+    model_band: bool,
+) -> bool {
+    let the_pin_answers_the_key =
+        focused || global_mode || (document_window_focused && prioritize_shortcuts);
+    the_pin_answers_the_key && !model_band
 }
 
 /// Hand a file to whatever the machine has filed it under - the program the user chose for

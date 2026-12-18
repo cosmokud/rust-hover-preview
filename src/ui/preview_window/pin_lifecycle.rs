@@ -420,6 +420,19 @@ pub(crate) enum PinCommand {
     /// The state follows the window — what a collapse parks is given back, and the pin stops answering as
     /// one that is away.
     CameBack,
+    /// The pin key pressed while a pin is up — `Space` where it is the pin key, which is where it
+    /// starts alongside the middle button.
+    ///
+    /// **What a second press of the shortcut means is the pin's own answer**: a pin already up is
+    /// closed, the way `Esc` and the close button close it, and a pin collapsed into its bubble is
+    /// brought back. A file with a Space shortcut of its own — a video's play/pause, a sound's
+    /// hold, a document page's scroll — keeps the key while `Prioritize Shortcuts` is off, so the
+    /// press is that shortcut instead (see `pin_command_request`).
+    ///
+    /// It is a command of its own rather than `Close` or `TogglePlayback` because the answer is the
+    /// file's and the setting's rather than the key's, and it is read where both are known: the
+    /// preview loop, which holds the media kind and the configuration.
+    PinKey,
     /// Hold what is on screen where it stands, or set it going again: what a Space in a pinned
     /// sound or a pinned video is, and which of the two it is a question the file in the window
     /// answers rather than the key (see `pin_toggle_target`).
@@ -544,6 +557,36 @@ pub(super) fn pin_invocation_allowed() -> bool {
 /// road as it always did.
 pub(super) fn cold_pin_invocation_allowed() -> bool {
     a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
+}
+
+/// Whether the pin mode shortcut answers a pin window that is not focused, as
+/// `Pin Mode → Shortcuts → Global Mode` has it.
+///
+/// Off where the app starts, so the pin key is the pin's own only while the pin holds the
+/// keyboard; on, pressing the pin key again closes a standing pin — or brings a bubble back —
+/// from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike (see
+/// `pin_key_closes_the_pin` and `pin_key_restores_bubble`). It is read at the press, so moving the
+/// switch under a pin that is up costs nothing and changes what its next press does.
+pub(super) fn pin_shortcuts_global_mode() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_shortcuts_global_mode)
+        .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
+}
+
+/// Whether the pin mode shortcut wins over a Space shortcut the file on screen has, as
+/// `Pin Mode → Shortcuts → Prioritize Shortcuts` has it.
+///
+/// Off where the app starts, so a video's pause, a sound's hold and a document page's own Space
+/// stay the key's; on, pressing the pin key closes the pin instead and those conflicting shortcuts
+/// are disabled (see `a_space_shortcut_is_in_charge_of`, `pin_key_closes_the_pin` and
+/// `key_input`'s document-window branch). It is read at the press, by the loop and by the hook's
+/// own atomic copy alike.
+pub(super) fn pin_shortcuts_prioritize() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_shortcuts_prioritize)
+        .unwrap_or(DEFAULT_PIN_SHORTCUTS_PRIORITIZE)
 }
 
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.

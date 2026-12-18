@@ -125,6 +125,23 @@ pub(super) fn bubble_space_toggles(kind: Option<MediaType>) -> bool {
     )
 }
 
+/// What a Space pressed in a focused bubble asks for.
+///
+/// A film's or a sound's Space is its play/pause unless `Prioritize Shortcuts` turns that conflict
+/// over — the same rule a focused pin's own window answers by (see `pin_command_request`'s
+/// `PinCommand::PinKey` arm). Every other file has no Space shortcut of its own, so the pin key's
+/// answer stands: a collapsed pin's second press brings it back (`PinCommand::PinKey`).
+pub(super) fn bubble_space_command(
+    kind: Option<MediaType>,
+    prioritize_shortcuts: bool,
+) -> PinCommand {
+    if bubble_space_toggles(kind) && !prioritize_shortcuts {
+        PinCommand::TogglePlayback
+    } else {
+        PinCommand::PinKey
+    }
+}
+
 /// Whether a press that is up puts the window back: a click — no move — on a bubble the hand was
 /// already in. The focusing click stays a bubble, so the SPACE below has a window to hold.
 pub(super) fn bubble_click_restores(was_focused: bool, moved: bool) -> bool {
@@ -2659,15 +2676,20 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // A SPACE the bubble holds the keyboard for is the pause its bar offers, asked by the
             // keyboard rather than by a press on it — the same hold a pin's own window answers
-            // (see `toggle_pinned_by_key`). Only a film or a sound has one, and a repeat is a hand
-            // resting on the key rather than another hold.
+            // (see `toggle_pinned_by_key`). Only a film or a sound has one, a repeat is a hand
+            // resting on the key rather than another hold, and `Prioritize Shortcuts` turns the
+            // conflict over so the pin key's own answer — bringing the collapsed pin back — is
+            // what the key asks for (see `bubble_space_command`).
             // Escape puts the menu away where it is up, and is nothing at all elsewhere.
             if wparam.0 as i32 == VK_ESCAPE.0 as i32 && bubble_menu_is_open() {
                 close_bubble_menu(hwnd);
                 LRESULT(0)
             } else if wparam.0 as i32 == VK_SPACE.0 as i32 {
-                if lparam.0 & KEY_REPEAT == 0 && bubble_space_toggles(current_media_type()) {
-                    ask_pin(PinCommand::TogglePlayback);
+                if lparam.0 & KEY_REPEAT == 0 {
+                    ask_pin(bubble_space_command(
+                        current_media_type(),
+                        pin_shortcuts_prioritize(),
+                    ));
                 }
                 LRESULT(0)
             } else {

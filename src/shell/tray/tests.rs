@@ -389,6 +389,20 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_NAV_OTHERS_ALL),
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_PAUSE_AUDIO),
         (ID_TRAY_PIN_MINIMIZE_TASKBAR, ID_TRAY_PIN_PAUSE_VIDEO),
+        (
+            ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
+            ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+        ),
+        (
+            ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
+            ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+        ),
+        (
+            ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+            ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+        ),
+        (ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_UPDATE),
+        (ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_PIN_UPDATE),
     ] {
         assert_ne!(row, other, "two rows of the menu share the id {row}");
     }
@@ -472,6 +486,24 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         defaults.pin_open_key,
         crate::config::config::DEFAULT_PIN_OPEN_KEY,
         "`Enter` opens the focused pin's file until `pin_open_key` is rebound in the file"
+    );
+    assert_eq!(
+        defaults.pin_shortcuts_global_mode,
+        crate::config::config::DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
+        "the pin key answers only the focused pin until `Global Mode` makes it global"
+    );
+    assert!(
+        !defaults.pin_shortcuts_global_mode,
+        "and `Global Mode` starts off"
+    );
+    assert_eq!(
+        defaults.pin_shortcuts_prioritize,
+        crate::config::config::DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
+        "a file's own Space shortcut stays in charge until `Prioritize Shortcuts` turns it over"
+    );
+    assert!(
+        !defaults.pin_shortcuts_prioritize,
+        "and `Prioritize Shortcuts` starts off too"
     );
     assert_eq!(
         defaults.pin_minimize_to, DEFAULT_PIN_MINIMIZE_TO,
@@ -2589,6 +2621,81 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
         "the switch, a rule, then the two rows it governs"
     );
 
+    let _ = unsafe { DestroyMenu(menu) };
+}
+
+/// `Pin Mode → Shortcuts` holds its two switches — `Global Mode` and `Prioritize Shortcuts` — and
+/// both start unchecked. The submenu's name is plural because it holds the two of them.
+#[test]
+fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
+        HMENU, MF_BYPOSITION, MF_CHECKED, MF_UNCHECKED,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    // Both switches off where the app starts, and both readable as plain check rows.
+    let snap = crate::config::config::AppConfig::default();
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    let shortcuts = submenu_named(pin_menu, "Shortcuts").expect("Pin Mode has a Shortcuts submenu");
+    assert_eq!(
+        rows_of(shortcuts),
+        vec![
+            Some("Global Mode".to_string()),
+            Some("Prioritize Shortcuts".to_string()),
+        ],
+        "the two switches of the pin mode shortcut, in order"
+    );
+    for position in 0..2u32 {
+        assert_eq!(
+            unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
+            MF_UNCHECKED.0,
+            "a switch nobody has turned on starts unchecked"
+        );
+    }
+    let _ = unsafe { DestroyMenu(menu) };
+
+    // Both ticked when the two settings are on, so the row draws what the setting holds.
+    let snap = crate::config::config::AppConfig {
+        pin_shortcuts_global_mode: true,
+        pin_shortcuts_prioritize: true,
+        ..crate::config::config::AppConfig::default()
+    };
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    let shortcuts = submenu_named(pin_menu, "Shortcuts").expect("Pin Mode has a Shortcuts submenu");
+    for position in 0..2u32 {
+        assert_eq!(
+            unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
+            MF_CHECKED.0,
+            "both switches are ticked once their settings are on"
+        );
+    }
     let _ = unsafe { DestroyMenu(menu) };
 }
 

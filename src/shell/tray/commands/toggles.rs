@@ -594,6 +594,34 @@ pub(in super::super) fn toggle_pin_ctrl_right_click_menu() {
     });
 }
 
+/// Whether the pin key answers a pin window that is not focused, from
+/// `Pin Mode → Shortcuts → Global Mode`.
+///
+/// **Nothing on screen changes and nothing is told.** The switch is read at the press on the
+/// preview loop, so a pin already up answers its next press the new way; a press the old setting
+/// refused was never counted or swallowed for the pin, so there is no half-answered press to
+/// reconcile. `refresh` is called beside the write so the hook's own atomics are read off the new
+/// configuration at once rather than at the config watcher's next tick.
+pub(in super::super) fn toggle_pin_shortcuts_global_mode() {
+    commit_config(|config| {
+        config.pin_shortcuts_global_mode = !config.pin_shortcuts_global_mode;
+    });
+    crate::shell::key_input::refresh();
+}
+
+/// Whether the pin key wins over a conflicting Space shortcut of the file on screen, from
+/// `Pin Mode → Shortcuts → Prioritize Shortcuts`.
+///
+/// The switch is read at the press, on the preview loop and in the hook's document-window branch
+/// (through the atomic copy `refresh` keeps), so nothing on screen is rebuilt and a pin already
+/// up answers its next Space the new way.
+pub(in super::super) fn toggle_pin_shortcuts_prioritize() {
+    commit_config(|config| {
+        config.pin_shortcuts_prioritize = !config.pin_shortcuts_prioritize;
+    });
+    crate::shell::key_input::refresh();
+}
+
 /// Whether the key is watched is a setting rather than a view of one, so the preview
 /// on screen is rebuilt: switching the key off while it is held lets a preview
 /// through, and switching it back on while it is held takes one away.

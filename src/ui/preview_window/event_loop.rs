@@ -829,37 +829,58 @@ pub fn run_preview_window() {
             let pin_presses = crate::app::seam::take_presses();
             if pin_presses > 0 && pin_invocation_allowed() {
                 if pinned() {
-                    // The key no longer hides a window that is up. A pin the user has not pressed
-                    // is a pin they are not in, and a key pressed at a window nobody is in is not a
-                    // request to close it — least of all one that reads as a Space thrown at
-                    // whatever the user was typing when the pin came up. A window that is up
-                    // answers the keyboard itself now, as a window in the foreground does (see
-                    // `pinned_key_command`).
-                    //
-                    // What the key still does is bring back a bubble. A bubble is a window the
-                    // user put away on purpose, so the key that put it away is the key that brings
-                    // it back, and it is answered only where the keyboard is in Explorer — behind
-                    // a bubble is a listing the user is working in, and the file picked there is
-                    // what the window should come back up on (see `pin_bubble_pick`).
-                    if pin_key_restores_bubble(
-                        pin_is_collapsed(),
-                        crate::shell::window_classes::the_foreground_is_explorer(),
-                    ) {
-                        // The window comes back only where the swap has room to be made in the
-                        // same tick: a load already in hand is a tick the pick below has no
-                        // work for, and a window put back up without the file it was brought
-                        // back for is a worse answer than the bubble it stayed in. The file is
-                        // left in hand for the next press either way.
-                        if pending_load.is_none() {
-                            if let Some(path) = pin_bubble_pick.take() {
-                                restore_pin(&Win32PinWindow, PinRestore::Key);
-                                pin_swap_requested = Some(path);
-                                // A file picked in the listing is not a step of the walk, so
-                                // nothing is stepped over on its account: it is a file the user
-                                // named, and a file the pin cannot show is a pin that keeps what
-                                // it has rather than a walk that moves on (see `PinStep`).
-                                pin_walk = None;
+                    if pin_is_collapsed() {
+                        // A bubble is a window the user put away on purpose, so the key that put
+                        // it away is the key that brings it back — where the keyboard is in
+                        // Explorer, on the file picked behind it, and anywhere under `Global
+                        // Mode` (see `pin_key_restores_bubble` and `pin_bubble_pick`).
+                        if pin_key_restores_bubble(
+                            true,
+                            crate::shell::window_classes::the_foreground_is_explorer(),
+                            pin_shortcuts_global_mode(),
+                            pin_bubble::bubble_is_focused(),
+                        ) {
+                            // The window comes back only where the swap has room to be made in the
+                            // same tick: a load already in hand is a tick the pick below has no
+                            // work for, and a window put back up without the file it was brought
+                            // back for is a worse answer than the bubble it stayed in. The file is
+                            // left in hand for the next press either way.
+                            if pending_load.is_none() {
+                                if let Some(path) = pin_bubble_pick.take() {
+                                    restore_pin(&Win32PinWindow, PinRestore::Key);
+                                    pin_swap_requested = Some(path);
+                                    // A file picked in the listing is not a step of the walk, so
+                                    // nothing is stepped over on its account: it is a file the
+                                    // user named, and a file the pin cannot show is a pin that
+                                    // keeps what it has rather than a walk that moves on (see
+                                    // `PinStep`).
+                                    pin_walk = None;
+                                }
                             }
+                        }
+                    } else if pin_request.is_none() {
+                        // **A second press of the pin key takes the pin down again** — the same
+                        // close `Esc` and the close button ask for. A pin the user is already in
+                        // answers its own keyboard (see `pinned_key_command`), so what arrives
+                        // here is a mouse pin button pressed over a focused pin, or either half of
+                        // the key pressed while the pin does not hold the keyboard — which only
+                        // `Global Mode` lets answer it (see `pin_key_closes_the_pin`).
+                        let foreground = GetForegroundWindow();
+                        let focused = the_pin_holds_the_keyboard(foreground.0 as u64);
+                        let document_window_focused =
+                            crate::engines::pdf_viewer::a_documents_window(foreground);
+                        // A pinned model's band is f3d's pointer: a middle press there is the
+                        // engine's pan, not the pin key (see `pin_key_closes_the_pin`).
+                        let model_band =
+                            focused && current_media_type_try() == Some(MediaType::Model);
+                        if pin_key_closes_the_pin(
+                            focused,
+                            pin_shortcuts_global_mode(),
+                            document_window_focused,
+                            pin_shortcuts_prioritize(),
+                            model_band,
+                        ) {
+                            pin_request = Some(end_pin_state(Reason::Closed));
                         }
                     }
                 } else if f3d_player::the_press_over_a_model_is_the_engines() {

@@ -275,6 +275,10 @@ fn publish_the_live_owners(owners: Vec<isize>) {
     };
 
     ANY_VIEWER_UP.store(any, Ordering::Release);
+    // And the run's copy of the same answer, for the hooks of the tray's process: a window class
+    // is the desktop's own, but this flag is this process's and the hook that reads it is not
+    // (see `app::seam::A_DOCUMENT_VIEWER_IS_UP` and `a_documents_window`).
+    crate::app::seam::publish_a_document_viewer_is_up(any);
 
     // **A band whose middle is Chromium's owes a paint the moment a page commits in it.** What the pin
     // fills that band with is the document's frame whatever this list says (see
@@ -1733,7 +1737,9 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
 /// One atomic read before the two calls, because it is asked for every key typed on the desktop, and
 /// the calls are what a desktop with no live viewer never pays for.
 pub(crate) fn a_documents_window(window: HWND) -> bool {
-    if window.is_invalid() || !ANY_VIEWER_UP.load(Ordering::Acquire) {
+    if window.is_invalid()
+        || !(ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up())
+    {
         return false;
     }
 

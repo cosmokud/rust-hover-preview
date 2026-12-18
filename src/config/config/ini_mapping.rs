@@ -228,6 +228,16 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "pin_shortcuts_global_mode",
+            Some(self.pin_shortcuts_global_mode.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_shortcuts_prioritize",
+            Some(self.pin_shortcuts_prioritize.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "pin_open_key",
             Some(self.pin_open_key.clone()),
         );
@@ -959,6 +969,14 @@ impl AppConfig {
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_ctrl_right_click_menu") {
             self.pin_ctrl_right_click_menu = value;
+        }
+        // The two `Pin Mode → Shortcuts` switches: off where the app starts, so a file written
+        // before either existed is read as the focused, shortcut-first arrangement it had.
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode") {
+            self.pin_shortcuts_global_mode = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_prioritize") {
+            self.pin_shortcuts_prioritize = value;
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "pin_open_key") {
             let value = value.trim();

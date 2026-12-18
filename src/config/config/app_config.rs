@@ -45,6 +45,7 @@ use super::setting_types::{
     DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PIN_NAV_AUDIO,
     DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
     DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE,
+    DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE, DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
     DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP, DEFAULT_PIN_UPDATE_ON_HOVER,
     DEFAULT_PREVIEW_MODE, DEFAULT_TEXT_SCALE, DEFAULT_TOGGLE_KEY_TARGET,
     DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
@@ -209,6 +210,15 @@ pub struct AppConfig {
     /// right-click, which then navigates: off where the app starts, so a right-click is the menu
     /// (see `DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU` and `Pin Mode -> QoL`).
     pub pin_ctrl_right_click_menu: bool,
+    /// Whether the pin mode shortcut works globally rather than only while the pin window holds
+    /// the keyboard: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
+    /// `Pin Mode → Shortcuts → Global Mode`).
+    pub pin_shortcuts_global_mode: bool,
+    /// Whether the pin mode shortcut wins over a conflicting Space shortcut of the file on screen
+    /// (a video's pause, a sound's hold, a document's scroll): off where the app starts, so the
+    /// file's own shortcut stays in charge (see `DEFAULT_PIN_SHORTCUTS_PRIORITIZE` and
+    /// `Pin Mode → Shortcuts → Prioritize Shortcuts`).
+    pub pin_shortcuts_prioritize: bool,
     /// The key that opens the file a focused pin shows in its default app: `Enter` where the app
     /// starts, by the same spellings the pin key accepts (see `DEFAULT_PIN_OPEN_KEY`).
     pub pin_open_key: String,
@@ -980,6 +990,8 @@ impl Default for AppConfig {
             pin_nav_audio: DEFAULT_PIN_NAV_AUDIO,
             pin_nav_others: DEFAULT_PIN_NAV_OTHERS,
             pin_ctrl_right_click_menu: DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+            pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
+            pin_shortcuts_prioritize: DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
             pin_open_key: DEFAULT_PIN_OPEN_KEY.to_string(),
             follow_cursor: DEFAULT_FOLLOW_CURSOR,
             bypass_placement: DEFAULT_BYPASS_PLACEMENT,

@@ -1198,6 +1198,26 @@ pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 /// (see `Pin Mode -> QoL`).
 pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 
+/// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
+/// starts, so the pin key is the pin's own only while the pin is the window the user is in — and
+/// on, the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike (see
+/// `Pin Mode → Shortcuts → Global Mode`).
+///
+/// It is what makes pressing the pin key again take a standing pin down from wherever the user is
+/// working, and what lets the same key bring a bubble back where the listing behind it is not the
+/// window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
+pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
+
+/// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where
+/// the app starts, so a video's pause, a sound's hold and a document page's own Space stay the
+/// key's — and on, the pin key is the pin's own wherever the two collide and the conflicting
+/// shortcuts are disabled (see `Pin Mode → Shortcuts → Prioritize Shortcuts`).
+///
+/// What it overrides is the Space the pin's key table gives to a media pin's play/pause and the
+/// Space a Chromium document's page scrolls with; a text field's Space — the find bar and the
+/// playlist band's search — is typing and is never taken (see `pin_key_closes_the_pin`).
+pub const DEFAULT_PIN_SHORTCUTS_PRIORITIZE: bool = false;
+
 /// Which files a pinned window's own previous/next buttons step through.
 ///
 /// The pin walks its folder rather than its own kind, so the two answers are what the walk is

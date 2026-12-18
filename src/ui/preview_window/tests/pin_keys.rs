@@ -231,6 +231,28 @@ fn a_key_reaches_a_pin_by_being_the_one_the_keyboard_is_in() {
     }
 }
 
+/// The hook's command numbers stay in step with the pin's own: `Space` is the play/pause command
+/// where it is not the pin key, and the pin key's own command where it is (see
+/// `PIN_COMMAND_PIN_KEY`), so a press is never acted on twice or swallowed for nothing.
+#[test]
+fn the_hooks_command_numbers_name_the_same_commands_the_pin_does() {
+    assert_eq!(
+        hook_pin_key_command(3),
+        Some(PinCommand::TogglePlayback),
+        "the table's `Space` row is the play/pause where the key is not the pin key"
+    );
+    assert_eq!(
+        hook_pin_key_command(crate::app::seam::PIN_COMMAND_PIN_KEY),
+        Some(PinCommand::PinKey),
+        "and the pin key's own command where it is"
+    );
+    assert_eq!(hook_pin_key_command(14), None);
+    assert!(
+        (crate::app::seam::PIN_COMMAND_PIN_KEY as usize) < crate::app::seam::PIN_COMMAND_COUNT,
+        "the pin key's own command has a counter reserved for it"
+    );
+}
+
 /// A key held down is one press and not a run of them. Windows repeats the key it is holding,
 /// and a play/pause answered on every repeat is a sound flickering between playing and held
 /// for as long as the hand is on the key; a walk is a thing a hand can sensibly hold down, so
@@ -741,26 +763,127 @@ fn the_keyboard_is_dropped_on_every_road_out_of_a_pin() {
     );
 }
 
-/// The pin key brings a bubble back, and it does not take a window down any more.
+/// **The pin key's own answers: a bubble comes back, and a standing pin is closed.**
 ///
-/// Taking a window down is gone rather than narrowed, which is the point: a pin the user has
-/// not pressed is a pin they are not in, and a key thrown at a window nobody is in is not a
-/// request to close it.
+/// The second press of the pin mode shortcut takes pin mode down again — the same close `Esc`
+/// and the close button ask for — in the focused case it always had, and from wherever the user
+/// is working under `Global Mode`. A bubble is the collapsed half: the key that put it away brings
+/// it back where the keyboard is in Explorer, and anywhere under `Global Mode`.
 #[test]
-fn the_pin_key_only_brings_a_bubble_back_and_never_hides_a_window() {
-    // The one thing it still does: a bubble is a window the user put away, and the key that
-    // put it away brings it back on the file picked behind it.
-    assert!(pin_key_restores_bubble(true, true));
+fn the_pin_key_closes_a_standing_pin_and_brings_a_bubble_back() {
+    // The bubble: answered where the listing is in front, and anywhere under `Global Mode`.
+    assert!(pin_key_restores_bubble(true, true, false, false));
     assert!(
-        !pin_key_restores_bubble(true, false),
-        "a bubble behind another program is not brought back by a key that program's"
+        !pin_key_restores_bubble(true, false, false, false),
+        "a bubble behind another program is not brought back by a key that program's without Global Mode"
+    );
+    assert!(
+        pin_key_restores_bubble(true, false, true, false),
+        "Global Mode brings a bubble back from wherever the shortcut is pressed"
+    );
+    assert!(!pin_key_restores_bubble(false, true, true, false));
+    assert!(
+        !pin_key_restores_bubble(true, true, true, true),
+        "a bubble that holds the keyboard answers its own Space, so the counted press is not answered twice"
     );
 
-    // A window that is up is never brought back and never taken down, wherever the keyboard
-    // is: a window already up and a key pressed at nothing are the two halves of a pin that
-    // did nothing at all, which is the answer a Space now always gets.
-    assert!(!pin_key_restores_bubble(false, true));
-    assert!(!pin_key_restores_bubble(false, false));
+    // The standing pin: a pin the user is in closes on the key with `Global Mode` off, and one
+    // that is not in front is left alone until `Global Mode` says the shortcut is global.
+    assert!(
+        pin_key_closes_the_pin(true, false, false, false, false),
+        "a focused pin closes on its own pin key with Global Mode off"
+    );
+    assert!(
+        !pin_key_closes_the_pin(false, false, false, false, false),
+        "a pin behind another program is not closed by a key thrown at that program"
+    );
+    assert!(
+        pin_key_closes_the_pin(false, true, false, false, false),
+        "Global Mode closes a standing pin wherever the key is pressed"
+    );
+    assert!(
+        pin_key_closes_the_pin(true, true, false, false, false),
+        "and a focused pin still closes with it on"
+    );
+
+    // A document's window is Chromium's: the hook only gives the key to the pin there under
+    // `Prioritize Shortcuts`, and the loop only closes the pin on a press the hook counted.
+    assert!(
+        !pin_key_closes_the_pin(false, false, true, false, false),
+        "a document's page keeps its own Space while Prioritize Shortcuts is off"
+    );
+    assert!(
+        pin_key_closes_the_pin(false, false, true, true, false),
+        "and the pin closes on it where Prioritize Shortcuts took the key from the page"
+    );
+
+    // A pinned model's band is f3d's pointer: a middle press there is the engine's pan.
+    assert!(
+        !pin_key_closes_the_pin(true, true, false, true, true),
+        "a middle press on a model's band is the engine's pan, not the pin key"
+    );
+}
+
+/// **A Space is a shortcut of the file on screen only where it plays something.** A video's
+/// transport and a sound's clock are played by it, so the pin key leaves the key to them unless
+/// `Prioritize Shortcuts` turns the conflict over; a picture, a page and an archive have no such
+/// shortcut, so the pin key is the only answer there is.
+#[test]
+fn a_space_is_a_shortcut_of_a_media_pin_and_nothing_else() {
+    for kind in [MediaType::Video, MediaType::NativeVideo, MediaType::Audio] {
+        assert!(
+            a_space_shortcut_is_in_charge_of(Some(kind)),
+            "{kind:?} is played, so its Space is the play/pause"
+        );
+    }
+
+    for kind in [
+        MediaType::StaticImage,
+        MediaType::AnimatedGif,
+        MediaType::Pdf,
+        MediaType::Text,
+        MediaType::Archive,
+    ] {
+        assert!(
+            !a_space_shortcut_is_in_charge_of(Some(kind)),
+            "{kind:?} is drawn rather than played, so a Space is the pin key's own"
+        );
+    }
+
+    assert!(!a_space_shortcut_is_in_charge_of(None));
+}
+
+/// A bubble's Space is its media's play/pause unless `Prioritize Shortcuts` turns the conflict
+/// over, in which case the pin key's own answer — bringing the collapsed pin back — is what the
+/// key asks for. A picture's or a page's bubble has no Space shortcut to leave in charge either
+/// way.
+#[test]
+fn a_bubbles_space_keeps_the_media_shortcut_only_where_prioritize_shortcuts_is_off() {
+    for kind in [MediaType::Video, MediaType::NativeVideo, MediaType::Audio] {
+        assert_eq!(
+            bubble_space_command(Some(kind), false),
+            PinCommand::TogglePlayback,
+            "{kind:?} keeps its play/pause while Prioritize Shortcuts is off"
+        );
+        assert_eq!(
+            bubble_space_command(Some(kind), true),
+            PinCommand::PinKey,
+            "and Prioritize Shortcuts gives the key to the pin mode shortcut"
+        );
+    }
+
+    for kind in [
+        Some(MediaType::StaticImage),
+        Some(MediaType::Pdf),
+        Some(MediaType::Text),
+        None,
+    ] {
+        assert_eq!(
+            bubble_space_command(kind, false),
+            PinCommand::PinKey,
+            "{kind:?} has no Space shortcut for the pin key to leave in charge"
+        );
+    }
 }
 
 /// **The file the pin key asked for is the pin arriving, and a pin that is not up yet is exactly
