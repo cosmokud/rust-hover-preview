@@ -418,6 +418,21 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.pin_always_on_top"),
     );
 
+    // The `Shortcuts` submenu below `Always on Top`, above `Out of Focus`: the switches of the
+    // pin mode shortcut's own precedence and reach — whether it wins over a Space shortcut the
+    // file on screen has (`Prioritize Shortcuts`, off), then whether the pin key answers a pin
+    // window that is not focused (`Global Mode`, on where the app starts) and whether that
+    // reaches an always-on-top pin (`Affect Always On Top`, off). The submenu's name is plural
+    // because it holds them, and it names the pin key the way `Pin Mode Only` does (see
+    // `append_pin_shortcuts_menu`).
+    append_pin_shortcuts_menu(
+        pin_menu,
+        pin_shortcuts_global_mode,
+        pin_shortcuts_global_mode_affect_always_on_top,
+        pin_shortcuts_prioritize,
+        &snap.pin_key,
+    );
+
     // The `Out of Focus` submenu: what a pin that is up does when it loses the focus it held —
     // nothing, which leaves it standing as it always has, or closing it as soon as focus moves
     // elsewhere. The two are one of two rather than a switch, so they carry a bullet apiece and
@@ -535,45 +550,6 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.pin_update"),
     );
 
-    // The `Minimize` submenu: where a pin the minimize button puts away goes. The two
-    // places are one of two rather than a switch — a
-    // minimize leaves either the round bubble on the desktop or the app's own button in the
-    // taskbar, never both — so they carry a mark apiece and the setting picks between them (see
-    // `PinMinimizeTo`), and the bubble is the answer the app starts at.
-    //
-    // What such a pin holds while it is away is no longer asked here: the two `Pause
-    // on Minimize` rows hang under the kind's own `Pin Mode` instead, because a film and a sound
-    // are two different things to want quiet and each kind's submenu is the one that knows
-    // which of the two is on screen (see `append_pause_minimized_item`).
-    let minimize_menu_guard = MenuGuard::new()?;
-    let minimize_menu = minimize_menu_guard.handle();
-    let minimize_flag = |candidate: PinMinimizeTo| {
-        MF_STRING
-            | if pin_minimize_to == candidate {
-                MF_CHECKED | MF_RADIOCHECK
-            } else {
-                MF_UNCHECKED
-            }
-    };
-    append_labeled_item(
-        minimize_menu,
-        minimize_flag(PinMinimizeTo::Bubble),
-        ID_TRAY_PIN_MINIMIZE_BUBBLE,
-        &pin_minimize_label(PinMinimizeTo::Bubble),
-    );
-    append_labeled_item(
-        minimize_menu,
-        minimize_flag(PinMinimizeTo::Taskbar),
-        ID_TRAY_PIN_MINIMIZE_TASKBAR,
-        &pin_minimize_label(PinMinimizeTo::Taskbar),
-    );
-    let _ = append_translated_submenu(
-        pin_menu,
-        MF_STRING,
-        minimize_menu_guard,
-        &crate::lang::tr!("tray.minimize"),
-    );
-
     let scaling_menu_guard = MenuGuard::new()?;
     let scaling_menu = scaling_menu_guard.handle();
     let scaling_flag = |candidate: PinScalingMode| {
@@ -615,22 +591,46 @@ pub(super) unsafe fn populate_context_menu(
         pin_nav_others,
     );
 
-    // The `Shortcuts` submenu below `Navigation`, above `QoL`: the switches of the pin mode
-    // shortcut's own precedence and reach — whether it wins over a Space shortcut the file on
-    // screen has (`Prioritize Shortcuts`, off), then whether the pin key answers a pin window that
-    // is not focused (`Global Mode`, on where the app starts) and whether that reaches an
-    // always-on-top pin (`Affect Always On Top`, on). The submenu's name is plural because it
-    // holds them, and it names the pin key the way `Pin Mode Only` does (see
-    // `append_pin_shortcuts_menu`).
-    append_pin_shortcuts_menu(
+    // The `Minimize` submenu: where a pin the minimize button puts away goes. The two
+    // places are one of two rather than a switch — a
+    // minimize leaves either the round bubble on the desktop or the app's own button in the
+    // taskbar, never both — so they carry a mark apiece and the setting picks between them (see
+    // `PinMinimizeTo`), and the bubble is the answer the app starts at.
+    //
+    // What such a pin holds while it is away is no longer asked here: the two `Pause
+    // on Minimize` rows hang under the kind's own `Pin Mode` instead, because a film and a sound
+    // are two different things to want quiet and each kind's submenu is the one that knows
+    // which of the two is on screen (see `append_pause_minimized_item`).
+    let minimize_menu_guard = MenuGuard::new()?;
+    let minimize_menu = minimize_menu_guard.handle();
+    let minimize_flag = |candidate: PinMinimizeTo| {
+        MF_STRING
+            | if pin_minimize_to == candidate {
+                MF_CHECKED | MF_RADIOCHECK
+            } else {
+                MF_UNCHECKED
+            }
+    };
+    append_labeled_item(
+        minimize_menu,
+        minimize_flag(PinMinimizeTo::Bubble),
+        ID_TRAY_PIN_MINIMIZE_BUBBLE,
+        &pin_minimize_label(PinMinimizeTo::Bubble),
+    );
+    append_labeled_item(
+        minimize_menu,
+        minimize_flag(PinMinimizeTo::Taskbar),
+        ID_TRAY_PIN_MINIMIZE_TASKBAR,
+        &pin_minimize_label(PinMinimizeTo::Taskbar),
+    );
+    let _ = append_translated_submenu(
         pin_menu,
-        pin_shortcuts_global_mode,
-        pin_shortcuts_global_mode_affect_always_on_top,
-        pin_shortcuts_prioritize,
-        &snap.pin_key,
+        MF_STRING,
+        minimize_menu_guard,
+        &crate::lang::tr!("tray.minimize"),
     );
 
-    // The `QoL` submenu below `Shortcuts`: the one taste for now, whether the menu is
+    // The `QoL` submenu below `Minimize`: the one taste for now, whether the menu is
     // asked for with `Ctrl`+right-click and a plain right-click navigates instead (see
     // `append_pin_qol_menu`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);

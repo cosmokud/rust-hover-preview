@@ -924,8 +924,8 @@ impl AppConfig {
                 self.pin_out_of_focus = choice;
             }
         }
-        // And whether that close reaches an always-on-top pin: on where a file written before
-        // the row existed is read, so an always-on-top pin closes with the rest.
+        // And whether that close reaches an always-on-top pin: off where a file written before
+        // the row existed is read, so an always-on-top pin is left standing.
         if let Ok(Some(value)) =
             ini.getboolcoerce(CONFIG_SECTION, "pin_out_of_focus_affect_always_on_top")
         {
@@ -1009,7 +1009,7 @@ impl AppConfig {
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode") {
             self.pin_shortcuts_global_mode = value;
         }
-        // And whether global mode reaches an always-on-top pin too: on where it is absent.
+        // And whether global mode reaches an always-on-top pin too: off where it is absent.
         if let Ok(Some(value)) = ini.getboolcoerce(
             CONFIG_SECTION,
             "pin_shortcuts_global_mode_affect_always_on_top",

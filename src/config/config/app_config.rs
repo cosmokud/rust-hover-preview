@@ -216,9 +216,9 @@ pub struct AppConfig {
     /// Explorer's next item included (see `DEFAULT_PIN_OUT_OF_FOCUS` and
     /// `Pin Mode → Out of Focus`). Detached pins are never closed by it.
     pub pin_out_of_focus: PinOutOfFocus,
-    /// Whether `Out of Focus → Close` also closes an `Always on Top` pin: on where the app
-    /// starts, so an always-on-top pin closes with the rest unless the row beneath `Close` is
-    /// unticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
+    /// Whether `Out of Focus → Close` also closes an `Always on Top` pin: off where the app
+    /// starts, so an always-on-top pin is left standing unless the row beneath `Close` is
+    /// ticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Out of Focus → Affect Always On Top`).
     pub pin_out_of_focus_affect_always_on_top: bool,
     /// Whether the pin mode shortcut works globally rather than only while the pin window holds
@@ -226,8 +226,8 @@ pub struct AppConfig {
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
     /// Whether `Global Mode` also answers an `Always on Top` pin that does not hold the keyboard:
-    /// on where the app starts, so an always-on-top pin is answered globally unless the row
-    /// beneath `Global Mode` is unticked (see
+    /// off where the app starts, so an always-on-top pin is answered only while it holds the
+    /// keyboard unless the row beneath `Global Mode` is ticked (see
     /// `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
     pub pin_shortcuts_global_mode_affect_always_on_top: bool,

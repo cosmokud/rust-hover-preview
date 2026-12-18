@@ -526,7 +526,7 @@ pub(super) fn pin_ctrl_right_click_menu_label() -> String {
 }
 
 /// The `QoL` submenu: small quarters of a pin's own hand that are a taste rather than a
-/// behaviour, hung under `Pin Mode` below `Navigation`. Its one row for now: whether a
+/// behaviour, hung under `Pin Mode` below `Minimize`. Its one row for now: whether a
 /// plain right-click on a pin navigates — left ninth back, right ninth on, middle
 /// maximized and back — with the menu asked for by `Ctrl`+right-click instead.
 pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
@@ -562,7 +562,7 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 }
 
 /// The `Shortcuts` submenu: the switches of the pin mode shortcut's own behaviour, hung under
-/// `Pin Mode` below `Navigation` and above `QoL`.
+/// `Pin Mode` below `Always on Top` and above `Out of Focus`.
 ///
 /// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
 /// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
@@ -570,7 +570,7 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// `Global Mode`, which is on where the app starts, so pressing the pin key again closes a
 /// standing pin (or brings a bubble back) from wherever the user happens to be, in `Pin Mode
 /// Only` and in `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the
-/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, on where the app starts and greyed
+/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, off where the app starts and greyed
 /// while `Global Mode` is off: ticked, global mode also reaches a pin whose `Always on Top` row is
 /// on; unticked, such a pin is answered only while it holds the keyboard — the same immunity a
 /// detached window has. All are plain switches rather than a choice, so none carries the default

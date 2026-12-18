@@ -511,8 +511,8 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Global Mode`'s always-on-top row starts where its default says"
     );
     assert!(
-        defaults.pin_shortcuts_global_mode_affect_always_on_top,
-        "and `Affect Always On Top` starts on: an always-on-top pin is answered globally"
+        !defaults.pin_shortcuts_global_mode_affect_always_on_top,
+        "and `Affect Always On Top` starts off: an always-on-top pin is answered only while it holds the keyboard"
     );
     assert_eq!(
         defaults.pin_out_of_focus,
@@ -530,8 +530,8 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Out of Focus`'s always-on-top row starts where its default says"
     );
     assert!(
-        defaults.pin_out_of_focus_affect_always_on_top,
-        "and `Affect Always On Top` starts on: an always-on-top pin is closed out of focus"
+        !defaults.pin_out_of_focus_affect_always_on_top,
+        "and `Affect Always On Top` starts off: an always-on-top pin is left standing out of focus"
     );
     assert_eq!(
         defaults.pin_minimize_to, DEFAULT_PIN_MINIMIZE_TO,
@@ -2746,7 +2746,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
     // The default: Prioritize Shortcuts off, then a rule, Global Mode on, and its
-    // Affect Always On Top row on and enabled because Global Mode is on.
+    // Affect Always On Top row off and enabled because Global Mode is on.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -2776,8 +2776,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
     assert_eq!(
         affect_state & MF_CHECKED.0,
-        MF_CHECKED.0,
-        "`Affect Always On Top` starts checked"
+        MF_UNCHECKED.0,
+        "`Affect Always On Top` starts unchecked"
     );
     assert_eq!(
         affect_state & MF_GRAYED.0,
