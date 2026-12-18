@@ -1208,11 +1208,11 @@ pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 /// window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = true;
 
-/// Whether `Global Mode` reaches an `Always on Top` pin as well: off where the app starts, so an
-/// always-on-top pin is only answered by the pin key while it holds the keyboard — the same
-/// immunity a detached window has — until `Affect Always On Top` says otherwise (see
+/// Whether `Global Mode` reaches an `Always on Top` pin as well: on where the app starts, so the
+/// pin key answers an always-on-top pin too — off, it is answered only while it holds the
+/// keyboard, the same immunity a detached window has (see
 /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
-pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = false;
+pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = true;
 
 /// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where
 /// the app starts, so a video's pause, a sound's hold and a document page's own Space stay the
@@ -1387,10 +1387,10 @@ impl PinOutOfFocus {
 /// standing until it is closed by hand.
 pub const DEFAULT_PIN_OUT_OF_FOCUS: PinOutOfFocus = PinOutOfFocus::Nothing;
 
-/// Whether `Out of Focus → Close` also closes an `Always on Top` pin: off where the app starts,
-/// so an always-on-top pin is left standing when it loses focus until `Affect Always On Top` says
-/// otherwise (see `Pin Mode → Out of Focus → Affect Always On Top`).
-pub const DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP: bool = false;
+/// Whether `Out of Focus → Close` also closes an `Always on Top` pin: on where the app starts, so
+/// an always-on-top pin is closed with the rest — off, it is left standing when it loses focus
+/// (see `Pin Mode → Out of Focus → Affect Always On Top`).
+pub const DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP: bool = true;
 
 /// What this run shows at all, before either gate under it is asked: both hovers and pins,
 /// hovers with pins taken up only by promoting a hover already on screen, only hovers, or

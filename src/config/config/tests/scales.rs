@@ -1370,32 +1370,32 @@ fn pin_out_of_focus_defaults_and_round_trips_through_ini() {
     );
 }
 
-/// The two `Affect Always On Top` switches: off where the app starts, so a file written before
-/// the rows existed leaves an always-on-top pin untouched by both Out of Focus Close and Global
-/// Mode, and each reads back what its own key says.
+/// The two `Affect Always On Top` switches: on where the app starts, so a file written before
+/// the rows existed closes and answers an always-on-top pin with the rest, and each reads back
+/// what its own key says.
 #[test]
-fn affect_always_on_top_switches_default_off_and_round_trip_through_ini() {
+fn affect_always_on_top_switches_default_on_and_round_trip_through_ini() {
     let defaults = AppConfig::default();
     assert_eq!(
         defaults.pin_out_of_focus_affect_always_on_top,
         DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP
     );
-    assert!(!defaults.pin_out_of_focus_affect_always_on_top);
+    assert!(defaults.pin_out_of_focus_affect_always_on_top);
     assert_eq!(
         defaults.pin_shortcuts_global_mode_affect_always_on_top,
         DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP
     );
-    assert!(!defaults.pin_shortcuts_global_mode_affect_always_on_top);
+    assert!(defaults.pin_shortcuts_global_mode_affect_always_on_top);
 
     let mut older = Ini::new();
     older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
     let read = read_file(&mut older);
-    assert!(!read.pin_out_of_focus_affect_always_on_top);
-    assert!(!read.pin_shortcuts_global_mode_affect_always_on_top);
+    assert!(read.pin_out_of_focus_affect_always_on_top);
+    assert!(read.pin_shortcuts_global_mode_affect_always_on_top);
 
     let config = AppConfig {
-        pin_out_of_focus_affect_always_on_top: true,
-        pin_shortcuts_global_mode_affect_always_on_top: true,
+        pin_out_of_focus_affect_always_on_top: false,
+        pin_shortcuts_global_mode_affect_always_on_top: false,
         ..AppConfig::default()
     };
     let text = ordered_text(&config.to_ini());
@@ -1403,18 +1403,18 @@ fn affect_always_on_top_switches_default_off_and_round_trip_through_ini() {
     read_back.read(text).expect("valid ini");
     assert_eq!(
         read_back.get(CONFIG_SECTION, "pin_out_of_focus_affect_always_on_top"),
-        Some("true".to_string())
+        Some("false".to_string())
     );
     assert_eq!(
         read_back.get(
             CONFIG_SECTION,
             "pin_shortcuts_global_mode_affect_always_on_top"
         ),
-        Some("true".to_string())
+        Some("false".to_string())
     );
     let read_back = read_file(&mut read_back);
-    assert!(read_back.pin_out_of_focus_affect_always_on_top);
-    assert!(read_back.pin_shortcuts_global_mode_affect_always_on_top);
+    assert!(!read_back.pin_out_of_focus_affect_always_on_top);
+    assert!(!read_back.pin_shortcuts_global_mode_affect_always_on_top);
 }
 
 /// The Preview Mode submenu's four answers and the toggle key's three targets, each from its

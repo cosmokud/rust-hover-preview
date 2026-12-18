@@ -570,7 +570,7 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// `Global Mode`, which is on where the app starts, so pressing the pin key again closes a
 /// standing pin (or brings a bubble back) from wherever the user happens to be, in `Pin Mode
 /// Only` and in `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the
-/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, off where the app starts and greyed
+/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, on where the app starts and greyed
 /// while `Global Mode` is off: ticked, global mode also reaches a pin whose `Always on Top` row is
 /// on; unticked, such a pin is answered only while it holds the keyboard — the same immunity a
 /// detached window has. All are plain switches rather than a choice, so none carries the default
