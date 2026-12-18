@@ -2338,9 +2338,11 @@ fn a_cold_press_with_nothing_on_screen_takes_the_synthetic_road_in_every_mode() 
 }
 
 /// `Pin Mode → Out of Focus → Close` takes a normal pin down on the focus it has just lost, and
-/// nothing else does: not `Nothing`, not a pin that never held the focus (one taken up with the
-/// hand still in the listing), not a collapsed pin put away on purpose, and not a detached window.
-/// An always-on-top pin is left standing too unless its own `Affect Always On Top` row is ticked.
+/// nothing else on that transition does: not `Nothing`, not a pin that never held the focus (one
+/// taken up with the hand still in the listing), not a collapsed pin put away on purpose, and not
+/// a detached window. An always-on-top pin is left standing too unless its own `Affect Always On
+/// Top` row is ticked. A press outside the pin is the other close rule (see
+/// `a_press_elsewhere_closes_the_pin`).
 #[test]
 fn only_close_closes_a_normal_pin_on_the_focus_it_just_lost() {
     // The gate `Out of Focus → Close` puts in front of a pin: an always-on-top pin needs its own
@@ -2357,8 +2359,9 @@ fn only_close_closes_a_normal_pin_on_the_focus_it_just_lost() {
     // Nothing: the pin stands whatever the focus did.
     assert!(!a_pin_lost_the_focus(false, true, false, true, false));
 
-    // A pin that never held the focus is not a pin losing it: a pin taken up unfocused, or a
-    // pick in the listing behind it, is answered by `Update Preview` and never by this row.
+    // A pin that never held the focus is not a pin losing it: a pin taken up unfocused is left
+    // standing by this transition until a press lands outside ours (see
+    // `a_press_elsewhere_closes_the_pin`).
     assert!(!a_pin_lost_the_focus(true, true, false, false, false));
 
     // A pin that still holds the focus is left where it is.
@@ -2369,6 +2372,27 @@ fn only_close_closes_a_normal_pin_on_the_focus_it_just_lost() {
 
     // No pin is not a pin losing focus.
     assert!(!a_pin_lost_the_focus(true, false, false, true, false));
+}
+
+/// A press outside every window of ours closes a normal pin under `Out of Focus → Close` whether
+/// or not it ever held the focus: a pin taken up with the hand still in the listing is closed by
+/// the click that goes back to the listing, an Explorer toolbar, another program or the desktop,
+/// where `Nothing`, a collapsed pin, a detached window and an always-on-top pin its row does not
+/// reach are left standing.
+#[test]
+fn an_outside_press_closes_a_pin_that_never_held_the_focus() {
+    // Close, a standing pin, a press counted outside ours: this is the answer that closes.
+    assert!(a_press_elsewhere_closes_the_pin(true, true, false, true));
+
+    // Nothing, or a tick with no press outside ours: left standing.
+    assert!(!a_press_elsewhere_closes_the_pin(false, true, false, true));
+    assert!(!a_press_elsewhere_closes_the_pin(true, true, false, false));
+
+    // A bubble or a taskbar-minimized pin is away on purpose.
+    assert!(!a_press_elsewhere_closes_the_pin(true, true, true, true));
+
+    // No pin is not a pin left by a press.
+    assert!(!a_press_elsewhere_closes_the_pin(true, false, false, true));
 }
 
 /// `Global Mode` reaches a pin that does not hold the keyboard only where the settings allow:
@@ -2389,10 +2413,11 @@ fn global_mode_reaches_an_unfocused_pin_only_where_the_settings_allow() {
     assert!(!global_mode_reaches_the_pin(true, true, true, true));
 }
 
-/// `Out of Focus → Close` does not close the pin on a pick in the Explorer listing: the pick is
-/// still the update `Update Preview` asks for, never a close message (see
-/// `update_pinned_preview` and `a_pin_lost_the_focus`). A detached window would not be the
-/// setting's either; the ordinary pin is the one that matters here.
+/// A pick offered to the `Update Preview` door under `Out of Focus → Close` is still the update
+/// that setting asks for, never a close message: a key walking the listing presses nothing, while
+/// a mouse press elsewhere is counted by the mouse hook and closes the pin on the tick above (see
+/// `update_pinned_preview` and `a_press_elsewhere_closes_the_pin`). A detached window would not
+/// be the setting's either; the ordinary pin is the one that matters here.
 #[test]
 fn a_pick_in_the_listing_stays_an_update_under_out_of_focus_close() {
     let _room = the_room_to_itself();

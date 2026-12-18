@@ -471,6 +471,66 @@ pub(crate) fn press_is_inside_ours(window: HWND, point: POINT) -> bool {
         })
 }
 
+/// Whether a press landed on a window of ours for the `Out of Focus → Close` counter, from the
+/// three facts the press road can read: a window of ours by process or pin handle, a point inside
+/// the pin's box, and whether the pin really stands over the window the hit test named there.
+///
+/// **The box alone is not "ours" for this question.** It answers the press road where a film's
+/// host returns `HTTRANSPARENT` and the hit test names the listing behind the pin, but a pin that
+/// another program has been put in front of is behind that program and a press there is the other
+/// program's — a pin that never held the focus is still closed by it. That is the one answer
+/// `press_is_inside_ours` gives for the lowering road and this one does not for the close counter.
+pub(crate) fn press_is_ours_for_closing(
+    is_our_window: bool,
+    in_pin_box: bool,
+    pin_stands_over_the_window: bool,
+) -> bool {
+    is_our_window || (in_pin_box && pin_stands_over_the_window)
+}
+
+/// Whether the standing pin's own window is above `window` in the z-order, asked for a press that
+/// landed inside the pin's box on a window that is not ours (see `press_is_ours_for_closing`).
+///
+/// The frame is walked upward from the window the hit test named and the pin's published owner
+/// (`PIN_KEYS_OWNER`) is looked for. A bounded walk over the top-level z-order, done only for a
+/// press inside the pin's box that did not already land on one of our own windows: a click on the
+/// pin's own window costs none of it.
+fn a_pin_window_stands_over(window: HWND) -> bool {
+    let owner = crate::app::seam::PIN_KEYS_OWNER.load(Ordering::Acquire) as isize;
+    if owner == 0 || window.is_invalid() {
+        return false;
+    }
+
+    let owner = HWND(owner as *mut _);
+    let mut walk = crate::shell::window_classes::the_frame_of(window);
+    let mut seen = 0usize;
+    while !walk.is_invalid() && seen < 512 {
+        if walk == owner {
+            return true;
+        }
+        // Safety: asks the desktop for the window above one it gave out; dereferences nothing.
+        walk = unsafe { GetWindow(walk, GW_HWNDPREV) }.unwrap_or_default();
+        seen += 1;
+    }
+    false
+}
+
+/// Whether a press at `point` landing on `window` is one the `Out of Focus → Close` counter counts
+/// as elsewhere: not on a window of ours by process or pin handle, and not on a pin box the pin
+/// really stands over (see `press_is_ours_for_closing`).
+pub(crate) fn press_counts_elsewhere(window: HWND, point: POINT) -> bool {
+    let is_our_window = is_our_own_window(window)
+        || (!window.is_invalid()
+            && crate::app::seam::the_pin_of_the_window(window.0 as u64).is_some());
+    let in_pin_box =
+        crate::app::seam::preview_window_rect().is_some_and(|(left, top, right, bottom)| {
+            point.x >= left && point.x < right && point.y >= top && point.y < bottom
+        });
+    let pin_stands_over_the_window =
+        in_pin_box && !is_our_window && a_pin_window_stands_over(window);
+    !press_is_ours_for_closing(is_our_window, in_pin_box, pin_stands_over_the_window)
+}
+
 /// Whether a window of ours is standing to be put anywhere: a pin's own, or the window a pin detached
 /// into.
 ///

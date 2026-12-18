@@ -43,7 +43,7 @@ use crate::app::seam::{post_a_notch_to_the_model, wake_preview_loop};
 use crate::engines::pdf_viewer::a_documents_window;
 use crate::shell::explorer_hook::{
     a_press_puts_us_behind, a_window_of_ours_stands, our_window_stands_over_everything,
-    press_is_inside_ours, the_pick_road_answers,
+    press_counts_elsewhere, press_is_inside_ours, the_pick_road_answers,
 };
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
@@ -148,9 +148,19 @@ fn note_a_press(point: POINT) {
     // **A press that is not ours is the one thing a pin's search field is told about.** This callback
     // stands on every press on the desktop, and a pin takes no activation: a click on another window is
     // a caret the hand has let go of, and this counter is where the pin hears of it (see
-    // `seam::note_a_press_elsewhere`).
+    // `seam::note_a_press_elsewhere`). It is also what closes a pin under `Out of Focus → Close` that
+    // never held the foreground (see `a_press_elsewhere_closes_the_pin`), so the loop is woken here
+    // even where nothing is asked to go behind: the close lands on this press rather than after an
+    // idle wait.
     if !ours {
         crate::app::seam::note_a_press_elsewhere();
+        wake_preview_loop();
+    } else if press_counts_elsewhere(window, point) {
+        // A press inside the pin's box on another program that stands over the pin: the box
+        // belongs to the pin only while the pin is in front of the window the hit test named (see
+        // `press_counts_elsewhere`).
+        crate::app::seam::note_a_press_elsewhere();
+        wake_preview_loop();
     }
     let always_on_top = our_window_stands_over_everything();
     let the_listing_answers = !ours && the_pick_road_answers(window);

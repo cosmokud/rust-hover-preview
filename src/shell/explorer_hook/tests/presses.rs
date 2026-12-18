@@ -101,6 +101,35 @@ fn the_pin_keys_own_mouse_button_is_no_pick_click() {
     );
 }
 
+/// A press inside the pin's box is the pin's only while the pin stands over the window the
+/// hit test named: a window of ours by process or pin handle answers at once, and another
+/// program covering the pin's box leaves the pin behind it, so the press counts elsewhere and
+/// closes a pin that never held the focus (see `press_counts_elsewhere` and
+/// `a_press_elsewhere_closes_the_pin`).
+#[test]
+fn a_press_in_the_pins_box_counts_as_ours_only_while_the_pin_stands_over_it() {
+    assert!(
+        press_is_ours_for_closing(true, false, false),
+        "a window of ours is ours wherever it stands"
+    );
+    assert!(
+        press_is_ours_for_closing(true, true, false),
+        "and so is one inside the pin's box even when the pin is behind another window"
+    );
+    assert!(
+        press_is_ours_for_closing(false, true, true),
+        "a box the pin stands over is the pin's, which is what answers a film's transparent hit test"
+    );
+    assert!(
+        !press_is_ours_for_closing(false, true, false),
+        "but a box another program covers is the other program's, not the pin's"
+    );
+    assert!(
+        !press_is_ours_for_closing(false, false, true),
+        "and a point outside the box is nobody's of ours whatever the z-order says"
+    );
+}
+
 /// **A press on a window of ours is the pin being used**, not the listing behind it being worked in: the
 /// pin's own chrome, its bubble, its menu, its film's host, its page, its stand-in. Nothing is asked.
 #[test]

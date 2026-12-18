@@ -123,10 +123,11 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SORTCOLUMN, SORTDIRECTION, SORT_DESCENDING,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible,
-    SystemParametersInfoW, GA_ROOT, GA_ROOTOWNER, SPI_GETICONTITLELOGFONT, SW_SHOWMAXIMIZED,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT,
+    EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,
+    GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic, IsWindow,
+    IsWindowVisible, SystemParametersInfoW, GA_ROOT, GA_ROOTOWNER, GW_HWNDPREV,
+    SPI_GETICONTITLELOGFONT, SW_SHOWMAXIMIZED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOWPLACEMENT,
 };
 
 // What the rest of the crate asks for by name.
@@ -149,8 +150,8 @@ pub use view_sort::note_explorer_restart;
 pub(crate) use view_sort::{view_sort_of, SortKey, ViewSort};
 pub(crate) use window_state::{
     a_press_puts_us_behind, a_window_of_ours_stands, is_foreground_explorer,
-    our_window_stands_over_everything, press_is_inside_ours, the_front_is_a_listing,
-    the_pick_road_answers,
+    our_window_stands_over_everything, press_counts_elsewhere, press_is_inside_ours,
+    the_front_is_a_listing, the_pick_road_answers,
 };
 
 /// Whether one of the two Win keys is held, and whether either Shift is: the two modifiers a Win chord

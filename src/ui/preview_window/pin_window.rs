@@ -306,9 +306,29 @@ static PIN_UP_HERE: AtomicBool = AtomicBool::new(false);
 /// `Pin Mode → Out of Focus`).
 static PIN_INSTALLED: AtomicU64 = AtomicU64::new(0);
 
+/// How many pins have been taken up from no pin at all, bumped only when `install` puts one up
+/// where there was none, and the `presses_elsewhere` count at that take-up.
+///
+/// A file swapped into a standing pin is the same take-up and keeps its starting count; a new pin
+/// starts with the presses that had already happened before it existed left out (see
+/// `a_press_elsewhere_closes_the_pin`).
+static PIN_TAKE_UPS: AtomicU64 = AtomicU64::new(0);
+static PIN_PRESSES_AT_TAKE_UP: AtomicU64 = AtomicU64::new(0);
+
 /// The take-up the pin that is up belongs to (see `PIN_INSTALLED`).
 pub(super) fn pin_installed_generation() -> u64 {
     PIN_INSTALLED.load(Ordering::Acquire)
+}
+
+/// How many pins have been taken up from no pin at all (see `PIN_TAKE_UPS`).
+pub(super) fn pin_take_up_generation() -> u64 {
+    PIN_TAKE_UPS.load(Ordering::Acquire)
+}
+
+/// The `presses_elsewhere` count where the latest new pin was taken up (see
+/// `PIN_PRESSES_AT_TAKE_UP`).
+pub(super) fn pin_presses_at_take_up() -> u64 {
+    PIN_PRESSES_AT_TAKE_UP.load(Ordering::Acquire)
 }
 
 /// Publish whether a pin is up, in both copies (see `PIN_UP_HERE`).
@@ -445,6 +465,7 @@ pub(crate) fn take_pin_handed_off() -> bool {
 /// nobody was shown. A file in another folder starts fresh (see `install_walk`).
 pub(super) fn install(pin: PinnedPreview) {
     if let Some(mut state) = pin_state() {
+        let was_up = matches!(&*state, PinState::Up(_));
         let (commands, standing) = match &mut *state {
             PinState::Up(up) => (
                 std::mem::take(&mut up.commands),
@@ -473,6 +494,10 @@ pub(super) fn install(pin: PinnedPreview) {
             commands,
             walk,
         });
+        if !was_up {
+            PIN_PRESSES_AT_TAKE_UP.store(crate::app::seam::presses_elsewhere(), Ordering::Release);
+            PIN_TAKE_UPS.fetch_add(1, Ordering::AcqRel);
+        }
         PIN_INSTALLED.fetch_add(1, Ordering::AcqRel);
         publish_pin_up(true);
 

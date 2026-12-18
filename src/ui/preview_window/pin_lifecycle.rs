@@ -602,13 +602,14 @@ pub(super) fn global_mode_reaches_the_pin(
     global_mode && !detached && (!always_on_top || affect_always_on_top)
 }
 
-/// What a pin that is up does when it loses the focus it held, as `Pin Mode → Out of Focus`
-/// has it: nothing where the app starts, so a pin the user clicked away from is left standing as
-/// it always has, or close where the setting says so.
+/// What a pin that is up does when it loses focus or the user works elsewhere, as
+/// `Pin Mode → Out of Focus` has it: nothing where the app starts, so a pin the user clicked
+/// away from is left standing as it always has, or close where the setting says so.
 ///
-/// It is read on the tick that sees the focus gone, so moving the row under a pin that is up
-/// changes what its next focus loss does — a loss that has already happened is not replayed
-/// against the change (see `a_pin_lost_the_focus`).
+/// It is read on the tick that sees the focus gone or an outside press counted, so moving the row
+/// under a pin that is up changes what its next focus loss or outside press does — one that has
+/// already happened is not replayed against the change (see `a_pin_lost_the_focus` and
+/// `a_press_elsewhere_closes_the_pin`).
 pub(super) fn pin_out_of_focus() -> PinOutOfFocus {
     CONFIG
         .lock()
@@ -653,10 +654,10 @@ pub(super) fn a_pin_may_close_out_of_focus(
 /// is left alone — its minimize is the user putting it away on purpose — and a detached window
 /// is a window of its own the setting does not reach.
 ///
-/// **A pick or press in the Explorer listing behind the pin is not a focus loss.** The listing
-/// behind a pin is the one the pin follows, and closing the pin on the next file focused there
-/// would answer every pick as a dismissal — **Update Preview** would never show the file it was
-/// asked for. The pin key's own global answer is a different road (see `pin_key_closes_the_pin`).
+/// **A foreground that never moved off the pin is not a focus loss.** A pin taken up unfocused
+/// keeps `was_in_focus` false until a tick sees it in front; the press that lands elsewhere — in
+/// the Explorer listing behind it, on another program or on the desktop — is the other answer,
+/// and one a pin that never held the focus still gets (see `a_press_elsewhere_closes_the_pin`).
 pub(super) fn a_pin_lost_the_focus(
     reaches_the_pin: bool,
     pinned: bool,
@@ -665,6 +666,31 @@ pub(super) fn a_pin_lost_the_focus(
     is_in_focus: bool,
 ) -> bool {
     reaches_the_pin && pinned && !collapsed && was_in_focus && !is_in_focus
+}
+
+/// Whether a normal pin that is up should be closed now because a press landed outside every
+/// window of ours: `Out of Focus → Close` reaching this pin (`reaches_the_pin`, see
+/// `a_pin_may_close_out_of_focus`), a pin that is up and not collapsed, and a press counted since
+/// the pin was last looked at.
+///
+/// **It is not the focus the pin has just lost that this answers, but the user working
+/// somewhere else.** A pin is taken up with the hand still in the listing (see
+/// `pin_set_focusable`) and may never have been clicked into at all, so moving the foreground off
+/// it is nothing it can have lost; a click on another item or toolbar in Explorer, on another
+/// program or on the desktop is still the user leaving the pin, and it closes the pin under
+/// `Close` exactly as a click away from a focused pin does (see `presses_elsewhere` and
+/// `a_pin_lost_the_focus`). A collapsed pin is left alone — its minimize is the user putting it
+/// away on purpose — and a detached window or an always-on-top pin its `Affect Always On Top`
+/// row does not reach is refused by `reaches_the_pin`.
+///
+/// It is read beside `a_pin_lost_the_focus`: either answer closes the pin by the same road.
+pub(super) fn a_press_elsewhere_closes_the_pin(
+    reaches_the_pin: bool,
+    pinned: bool,
+    collapsed: bool,
+    pressed_elsewhere: bool,
+) -> bool {
+    reaches_the_pin && pinned && !collapsed && pressed_elsewhere
 }
 
 /// Whether the pin mode shortcut wins over a Space shortcut the file on screen has, as

@@ -249,6 +249,15 @@ pub fn run_preview_window() {
         // `a_pin_lost_the_focus`). It is per take-up: the take-up the pin belongs to is what says
         // a new pin has started (see `pin_installed_generation`).
         let mut pin_was_in_focus = false;
+        // How many presses outside every window of ours the loop has already answered, and which
+        // new take-up it last took its starting count from. Together they let a press counted by
+        // the mouse hook close a pin that never held the foreground (see
+        // `a_press_elsewhere_closes_the_pin`); kept current on every tick whatever the setting, so
+        // turning `Out of Focus → Close` on under a standing pin does not replay a press made
+        // while it was off, and a press counted before the pin appeared is not a press that left
+        // it (see `pin_presses_at_take_up`).
+        let mut pin_presses_seen = crate::app::seam::presses_elsewhere();
+        let mut seen_pin_take_up = pin_window::pin_take_up_generation();
         let mut seen_pin_installed = pin_window::pin_installed_generation();
         // The pick a pinned window still owes the front of its band for, because it has just
         // answered one: the click reaches the listing's window after it reaches this loop, and the
@@ -553,16 +562,34 @@ pub fn run_preview_window() {
             // through are the pin's, and any other window in front — another program, the
             // desktop — is the user having left it. The tick before this one is what must have
             // seen the pin in front, so a pin taken up unfocused (the hand still in the listing)
-            // is not closed the moment it appears; and a pick or press in the Explorer listing
-            // behind the pin is not this road at all — it is answered by `Update Preview`, never
-            // by closing the pin (see `a_pin_lost_the_focus`).
+            // is not closed the moment it appears.
+            //
+            // **And a press that lands outside every window of ours closes it too**, whether or
+            // not the pin ever held the foreground: a pin taken up with the hand still in the
+            // listing may never be clicked into at all, so a click on another item or toolbar in
+            // Explorer, on another program or on the desktop is a press the low-level mouse hook
+            // counted (`presses_elsewhere`) rather than a focus the pin lost (see
+            // `a_press_elsewhere_closes_the_pin`). That is what makes a click in the listing
+            // behind the pin close it rather than update it, and a pin that was never focused
+            // answer a click anywhere else. A new pin starts from the press count at its own
+            // take-up, so a press made before it existed does not close it, while one made after
+            // it appears does even on the tick it was installed.
             let installed = pin_window::pin_installed_generation();
             if installed != seen_pin_installed {
                 seen_pin_installed = installed;
                 pin_was_in_focus = false;
             }
+            let take_up = pin_window::pin_take_up_generation();
+            if take_up != seen_pin_take_up {
+                seen_pin_take_up = take_up;
+                pin_presses_seen = pin_window::pin_presses_at_take_up();
+            }
             let closing = pin_out_of_focus() == PinOutOfFocus::Close;
-            if closing && pin_request.is_none() && pinned() {
+            let up = pinned();
+            let presses_now = crate::app::seam::presses_elsewhere();
+            let pressed_elsewhere = up && presses_now != pin_presses_seen;
+            pin_presses_seen = presses_now;
+            if closing && pin_request.is_none() && up {
                 let foreground = GetForegroundWindow();
                 let in_focus = a_window_of_ours(foreground);
                 let collapsed = pin_is_collapsed();
@@ -578,6 +605,11 @@ pub fn run_preview_window() {
                     collapsed,
                     pin_was_in_focus,
                     in_focus,
+                ) || a_press_elsewhere_closes_the_pin(
+                    reaches_the_pin,
+                    true,
+                    collapsed,
+                    pressed_elsewhere,
                 ) {
                     pin_request = Some(end_pin_state(Reason::Closed));
                     pin_was_in_focus = false;
@@ -3467,10 +3499,12 @@ pub fn run_preview_window() {
                         // the pin is already behind (see `PinFrontOwed` and
                         // `pin_press_was_not_a_pick`).
                         //
-                        // **No `Out of Focus → Close` here.** A pick or press in the listing
-                        // behind the pin is not focus leaving it: closing the pin for it would
-                        // preempt the update the press is answered by (see
-                        // `a_pin_lost_the_focus`).
+                        // **`Out of Focus → Close` is not answered here.** A press in the listing
+                        // behind the pin is counted by the low-level mouse hook
+                        // (`presses_elsewhere`) and closed on the tick above when that setting
+                        // reaches the pin; this arm still serves every run the setting does not
+                        // close, arming the front for the update the press is owed (see
+                        // `a_press_elsewhere_closes_the_pin`).
                         arm_pin_to_the_front();
                         raise_pinned_preview(pinned_window(), true);
                         // The two clocks the press begins, from the one moment it was read: how long the
@@ -3504,8 +3538,9 @@ pub fn run_preview_window() {
                         // this loop holds: a lowering that moved the loop's window moved a window
                         // nobody can see while the pin stayed over the listing (see `pinned_window`).
                         //
-                        // **No `Out of Focus → Close` here**, for the reason `PinPress` above
-                        // gives.
+                        // **`Out of Focus → Close` is not answered here** either, for the reason
+                        // `PinPress` above gives: the mouse hook's press count is what closes the
+                        // pin on the tick above.
                         if a_no_pick_press_gives_the_front_back(
                             pin_front_owed.as_ref(),
                             Instant::now(),
