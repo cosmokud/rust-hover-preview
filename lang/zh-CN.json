@@ -216,6 +216,7 @@
   "tip.window_mode": "预览是否保留程序自身的边框。",
   "tip.window_mode.0": "保留程序自身的边框，绘制整个窗口，包括边框。",
   "tip.window_mode.1": "去除边框，只绘制客户区，因此画面只有文档本身，别无其他。",
+  "tray.affect_always_on_top": "同时影响始终置顶",
   "tray.animated_image_memory": "动画图像",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "已启用",

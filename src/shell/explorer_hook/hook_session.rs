@@ -55,9 +55,6 @@ pub(super) struct HookConfigSnapshot {
     pub(super) pin_gate_allows: bool,
     pub(super) pin_update_enabled: bool,
     pub(super) pin_update_on_hover: bool,
-    /// Whether `Pin Mode → Out of Focus → Close` is in force, which keeps the pin watch following
-    /// picks even with `Update Preview` off: the listing's next click or key still closes the pin.
-    pub(super) pin_out_of_focus_close: bool,
 }
 
 impl HookConfigSnapshot {
@@ -75,8 +72,6 @@ impl HookConfigSnapshot {
             pin_gate_allows: c.pin_gate_allows(),
             pin_update_enabled: c.pin_update_enabled,
             pin_update_on_hover: c.pin_update_on_hover,
-            pin_out_of_focus_close: c.pin_out_of_focus
-                == crate::config::config::PinOutOfFocus::Close,
         }
     }
 }

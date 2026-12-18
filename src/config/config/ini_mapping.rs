@@ -169,6 +169,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "pin_out_of_focus_affect_always_on_top",
+            Some(self.pin_out_of_focus_affect_always_on_top.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "pin_scaling_mode",
             Some(self.pin_scaling_mode.as_str().to_string()),
         );
@@ -236,6 +241,14 @@ impl AppConfig {
             CONFIG_SECTION,
             "pin_shortcuts_global_mode",
             Some(self.pin_shortcuts_global_mode.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_shortcuts_global_mode_affect_always_on_top",
+            Some(
+                self.pin_shortcuts_global_mode_affect_always_on_top
+                    .to_string(),
+            ),
         );
         ini.set(
             CONFIG_SECTION,
@@ -911,6 +924,13 @@ impl AppConfig {
                 self.pin_out_of_focus = choice;
             }
         }
+        // And whether that close reaches an always-on-top pin: off where a file written before
+        // the row existed is read, so an always-on-top pin still stands.
+        if let Ok(Some(value)) =
+            ini.getboolcoerce(CONFIG_SECTION, "pin_out_of_focus_affect_always_on_top")
+        {
+            self.pin_out_of_focus_affect_always_on_top = value;
+        }
         if let Some(value) = ini.get(CONFIG_SECTION, "pin_scaling_mode") {
             if let Some(mode) = PinScalingMode::from_str(&value) {
                 self.pin_scaling_mode = mode;
@@ -988,6 +1008,13 @@ impl AppConfig {
         // in charge.
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode") {
             self.pin_shortcuts_global_mode = value;
+        }
+        // And whether global mode reaches an always-on-top pin too: off where it is absent.
+        if let Ok(Some(value)) = ini.getboolcoerce(
+            CONFIG_SECTION,
+            "pin_shortcuts_global_mode_affect_always_on_top",
+        ) {
+            self.pin_shortcuts_global_mode_affect_always_on_top = value;
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_prioritize") {
             self.pin_shortcuts_prioritize = value;

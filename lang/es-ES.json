@@ -216,6 +216,7 @@
   "tip.window_mode": "Si la vista previa conserva el marco propio del programa.",
   "tip.window_mode.0": "Se conserva el marco propio del programa y se dibuja toda la ventana, incluido el marco.",
   "tip.window_mode.1": "Se quita el marco y solo se dibuja el área de cliente, así que la imagen es el documento y nada más.",
+  "tray.affect_always_on_top": "Afectar a Siempre encima",
   "tray.animated_image_memory": "Imagen animada",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Activado",

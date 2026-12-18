@@ -216,6 +216,7 @@
   "tip.window_mode": "Whether the preview keeps the program's own frame.",
   "tip.window_mode.0": "The program's own frame is kept and the whole window is drawn, frame included.",
   "tip.window_mode.1": "The frame is stripped and only the client area is drawn, so the picture is the document and nothing else.",
+  "tray.affect_always_on_top": "Affect Always On Top",
   "tray.animated_image_memory": "Animated Image",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Enabled",

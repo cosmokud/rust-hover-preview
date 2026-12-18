@@ -609,6 +609,30 @@ pub(in super::super) fn toggle_pin_shortcuts_global_mode() {
     crate::shell::key_input::refresh();
 }
 
+/// Whether `Global Mode` also reaches an `Always on Top` pin, from
+/// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`.
+///
+/// Read at the press on the preview loop beside `Global Mode` itself, so nothing on screen is
+/// rebuilt and a pin already up answers its next press the new way.
+pub(in super::super) fn toggle_pin_shortcuts_global_mode_affect_always_on_top() {
+    commit_config(|config| {
+        config.pin_shortcuts_global_mode_affect_always_on_top =
+            !config.pin_shortcuts_global_mode_affect_always_on_top;
+    });
+}
+
+/// Whether `Out of Focus → Close` also closes an `Always on Top` pin, from
+/// `Pin Mode → Out of Focus → Affect Always On Top`.
+///
+/// Read on the tick that checks whether the pin lost the focus it held, so nothing on screen
+/// changes here and a pin already up answers its next focus loss the new way.
+pub(in super::super) fn toggle_pin_out_of_focus_affect_always_on_top() {
+    commit_config(|config| {
+        config.pin_out_of_focus_affect_always_on_top =
+            !config.pin_out_of_focus_affect_always_on_top;
+    });
+}
+
 /// Whether the pin key wins over a conflicting Space shortcut of the file on screen, from
 /// `Pin Mode → Shortcuts → Prioritize Shortcuts`.
 ///

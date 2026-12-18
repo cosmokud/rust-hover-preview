@@ -506,6 +506,15 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "and `Prioritize Shortcuts` starts off"
     );
     assert_eq!(
+        defaults.pin_shortcuts_global_mode_affect_always_on_top,
+        crate::config::config::DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+        "`Global Mode`'s always-on-top row starts where its default says"
+    );
+    assert!(
+        !defaults.pin_shortcuts_global_mode_affect_always_on_top,
+        "and `Affect Always On Top` starts off: an always-on-top pin is not answered globally"
+    );
+    assert_eq!(
         defaults.pin_out_of_focus,
         crate::config::config::DEFAULT_PIN_OUT_OF_FOCUS,
         "a fresh pin does nothing when it loses focus until `Out of Focus` says otherwise"
@@ -514,6 +523,15 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         defaults.pin_out_of_focus,
         PinOutOfFocus::Nothing,
         "and `Nothing` is the answer it starts at"
+    );
+    assert_eq!(
+        defaults.pin_out_of_focus_affect_always_on_top,
+        crate::config::config::DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
+        "`Out of Focus`'s always-on-top row starts where its default says"
+    );
+    assert!(
+        !defaults.pin_out_of_focus_affect_always_on_top,
+        "and `Affect Always On Top` starts off: an always-on-top pin is not closed out of focus"
     );
     assert_eq!(
         defaults.pin_minimize_to, DEFAULT_PIN_MINIMIZE_TO,
@@ -569,6 +587,22 @@ fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
     assert_ne!(
         ID_TRAY_PIN_OUT_OF_FOCUS_NOTHING,
         ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE
+    );
+    assert_ne!(
+        ID_TRAY_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
+        ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE
+    );
+    assert_eq!(
+        crate::lang::tr!("tray.affect_always_on_top"),
+        "Affect Always On Top"
+    );
+    assert_ne!(
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP
+    );
+    assert_ne!(
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+        ID_TRAY_PIN_SHORTCUTS_PRIORITIZE
     );
 }
 
@@ -2674,15 +2708,14 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// `Pin Mode → Shortcuts` holds its two switches — `Global Mode` and `Prioritize Shortcuts` —
-/// and its title names the pin key the way `Pin Mode Only` does. `Global Mode` starts checked
-/// and `Prioritize Shortcuts` unchecked; the submenu's name is plural because it holds the two of
-/// them.
+/// `Pin Mode → Shortcuts` holds `Prioritize Shortcuts`, a rule, then `Global Mode` and its own
+/// `Affect Always On Top` row — greyed while `Global Mode` is off. Its title names the pin key
+/// the way `Pin Mode Only` does.
 #[test]
-fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
+fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
-        HMENU, MF_BYPOSITION, MF_CHECKED, MF_UNCHECKED,
+        HMENU, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_UNCHECKED,
     };
 
     fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
@@ -2701,6 +2734,10 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
         for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
             let mut text = [0u16; 160];
             let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if written == 0 {
+                rows.push(None);
+                continue;
+            }
             rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
         }
         rows
@@ -2708,7 +2745,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // Both switches off where the app starts, and both readable as plain check rows.
+    // The default: Prioritize Shortcuts off, then a rule, Global Mode on, and its
+    // Affect Always On Top row off and enabled because Global Mode is on.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -2718,26 +2756,40 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
     assert_eq!(
         rows_of(shortcuts),
         vec![
-            Some("Global Mode".to_string()),
             Some("Prioritize Shortcuts".to_string()),
+            None,
+            Some("Global Mode".to_string()),
+            Some("Affect Always On Top".to_string()),
         ],
-        "the two switches of the pin mode shortcut, in order"
+        "the switches of the pin mode shortcut, in order, with the rule before Global Mode"
     );
     assert_eq!(
         unsafe { GetMenuState(shortcuts, 0, MF_BYPOSITION) } & MF_CHECKED.0,
-        MF_CHECKED.0,
-        "`Global Mode` starts ticked, because the pin key answers a standing pin everywhere"
-    );
-    assert_eq!(
-        unsafe { GetMenuState(shortcuts, 1, MF_BYPOSITION) } & MF_CHECKED.0,
         MF_UNCHECKED.0,
         "`Prioritize Shortcuts` starts unchecked"
     );
+    assert_eq!(
+        unsafe { GetMenuState(shortcuts, 2, MF_BYPOSITION) } & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "`Global Mode` starts ticked, because the pin key answers a standing pin everywhere"
+    );
+    let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
+    assert_eq!(
+        affect_state & MF_CHECKED.0,
+        MF_UNCHECKED.0,
+        "`Affect Always On Top` starts unchecked"
+    );
+    assert_eq!(
+        affect_state & MF_GRAYED.0,
+        0,
+        "and it is readable while Global Mode is on"
+    );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // Both ticked when the two settings are on, so the row draws what the setting holds.
+    // All three ticked when every setting is on: the row draws what the settings hold.
     let snap = crate::config::config::AppConfig {
         pin_shortcuts_global_mode: true,
+        pin_shortcuts_global_mode_affect_always_on_top: true,
         pin_shortcuts_prioritize: true,
         ..crate::config::config::AppConfig::default()
     };
@@ -2746,24 +2798,48 @@ fn the_pin_mode_shortcuts_submenu_holds_its_two_switches() {
     let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
     let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
         .expect("Pin Mode has a Shortcuts submenu");
-    for position in 0..2u32 {
+    for position in [0u32, 2, 3] {
         assert_eq!(
             unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
             MF_CHECKED.0,
-            "both switches are ticked once their settings are on"
+            "every switch is ticked once its setting is on (position {position})"
         );
     }
+    let _ = unsafe { DestroyMenu(menu) };
+
+    // With Global Mode off, Affect Always On Top is greyed — it would say nothing.
+    let snap = crate::config::config::AppConfig {
+        pin_shortcuts_global_mode: false,
+        pin_shortcuts_global_mode_affect_always_on_top: true,
+        ..crate::config::config::AppConfig::default()
+    };
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
+        .expect("Pin Mode has a Shortcuts submenu");
+    let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
+    assert_eq!(
+        affect_state & MF_GRAYED.0,
+        MF_GRAYED.0,
+        "`Affect Always On Top` is greyed while Global Mode is off"
+    );
+    assert_eq!(
+        affect_state & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "and its stored tick is still drawn"
+    );
     let _ = unsafe { DestroyMenu(menu) };
 }
 
 /// `Pin Mode → Out of Focus` lists its two answers with the one the setting starts at marked
-/// as the default and the one in force bulleted, and the row names what the submenu is about
-/// rather than the key it is bound to.
+/// as the default and the one in force bulleted, then a rule and `Close`'s own
+/// `Affect Always On Top` row — greyed while `Close` is not chosen.
 #[test]
 fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
-        HMENU, MF_BYPOSITION, MF_CHECKED, MF_UNCHECKED,
+        HMENU, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_UNCHECKED,
     };
 
     fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
@@ -2782,18 +2858,25 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
         for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
             let mut text = [0u16; 160];
             let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if written == 0 {
+                rows.push(None);
+                continue;
+            }
             rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
         }
         rows
     }
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
-    for (setting, chosen) in [
-        (PinOutOfFocus::Nothing, 0usize),
-        (PinOutOfFocus::Close, 1usize),
+    for (setting, affect) in [
+        (PinOutOfFocus::Nothing, false),
+        (PinOutOfFocus::Nothing, true),
+        (PinOutOfFocus::Close, false),
+        (PinOutOfFocus::Close, true),
     ] {
         let snap = crate::config::config::AppConfig {
             pin_out_of_focus: setting,
+            pin_out_of_focus_affect_always_on_top: affect,
             ..crate::config::config::AppConfig::default()
         };
         let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -2805,15 +2888,22 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
             rows_of(out_of_focus),
             vec![
                 Some("Nothing (Default)".to_string()),
+                None,
                 Some("Close".to_string()),
+                Some("Affect Always On Top".to_string()),
             ],
-            "the two answers, with the default marked on the row"
+            "the two answers, a rule before Close, and Close's own row"
         );
-        for position in 0..2usize {
+        for position in [0u32, 2] {
+            let checked = setting
+                == if position == 0 {
+                    PinOutOfFocus::Nothing
+                } else {
+                    PinOutOfFocus::Close
+                };
             assert_eq!(
-                unsafe { GetMenuState(out_of_focus, position as u32, MF_BYPOSITION) }
-                    & MF_CHECKED.0,
-                if position == chosen {
+                unsafe { GetMenuState(out_of_focus, position, MF_BYPOSITION) } & MF_CHECKED.0,
+                if checked {
                     MF_CHECKED.0
                 } else {
                     MF_UNCHECKED.0
@@ -2821,6 +2911,21 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
                 "the answer in force is the one bulleted ({setting:?})"
             );
         }
+        let affect_state = unsafe { GetMenuState(out_of_focus, 3, MF_BYPOSITION) };
+        assert_eq!(
+            affect_state & MF_CHECKED.0,
+            if affect { MF_CHECKED.0 } else { MF_UNCHECKED.0 },
+            "the always-on-top row draws its own setting"
+        );
+        assert_eq!(
+            affect_state & MF_GRAYED.0,
+            if setting == PinOutOfFocus::Close {
+                0
+            } else {
+                MF_GRAYED.0
+            },
+            "`Affect Always On Top` is greyed unless Close is chosen ({setting:?})"
+        );
         let _ = unsafe { DestroyMenu(menu) };
     }
 }

@@ -2340,43 +2340,93 @@ fn a_cold_press_with_nothing_on_screen_takes_the_synthetic_road_in_every_mode() 
 /// `Pin Mode → Out of Focus → Close` takes a normal pin down on the focus it has just lost, and
 /// nothing else does: not `Nothing`, not a pin that never held the focus (one taken up with the
 /// hand still in the listing), not a collapsed pin put away on purpose, and not a detached window.
+/// An always-on-top pin is left standing too unless its own `Affect Always On Top` row is ticked.
 #[test]
 fn only_close_closes_a_normal_pin_on_the_focus_it_just_lost() {
+    // The gate `Out of Focus → Close` puts in front of a pin: an always-on-top pin needs its own
+    // `Affect Always On Top` row, and a detached window is never reached.
+    assert!(a_pin_may_close_out_of_focus(true, false, false, false));
+    assert!(a_pin_may_close_out_of_focus(true, false, true, true));
+    assert!(!a_pin_may_close_out_of_focus(true, false, true, false));
+    assert!(!a_pin_may_close_out_of_focus(true, true, false, true));
+    assert!(!a_pin_may_close_out_of_focus(false, false, false, true));
+
     // Close, a standing pin, focused last tick and not now: this is the one answer that closes.
-    assert!(a_pin_lost_the_focus(true, false, true, false, true, false));
+    assert!(a_pin_lost_the_focus(true, true, false, true, false));
 
     // Nothing: the pin stands whatever the focus did.
-    assert!(!a_pin_lost_the_focus(
-        false, false, true, false, true, false
-    ));
+    assert!(!a_pin_lost_the_focus(false, true, false, true, false));
 
-    // A pin that never held the focus is not a pin losing it.
-    assert!(!a_pin_lost_the_focus(
-        true, false, true, false, false, false
-    ));
+    // A pin that never held the focus is not a pin losing it: a pin taken up unfocused, or a
+    // pick in the listing behind it, is answered by `Update Preview` and never by this row.
+    assert!(!a_pin_lost_the_focus(true, true, false, false, false));
 
     // A pin that still holds the focus is left where it is.
-    assert!(!a_pin_lost_the_focus(true, false, true, false, true, true));
+    assert!(!a_pin_lost_the_focus(true, true, false, true, true));
 
     // A bubble or a taskbar-minimized pin is away on purpose.
-    assert!(!a_pin_lost_the_focus(true, false, true, true, true, false));
-
-    // A detached window is its own window, and the row does not reach it.
-    assert!(!a_pin_lost_the_focus(true, true, true, false, true, false));
+    assert!(!a_pin_lost_the_focus(true, true, true, true, false));
 
     // No pin is not a pin losing focus.
-    assert!(!a_pin_lost_the_focus(
-        true, false, false, false, true, false
-    ));
+    assert!(!a_pin_lost_the_focus(true, false, false, true, false));
+}
 
-    // And the listing's own pick or press closes only the standing normal pin too.
-    assert!(a_pick_out_of_focus_closes_the_pin(true, false, true, false));
-    assert!(!a_pick_out_of_focus_closes_the_pin(
-        false, false, true, false
-    ));
-    assert!(!a_pick_out_of_focus_closes_the_pin(true, true, true, false));
-    assert!(!a_pick_out_of_focus_closes_the_pin(true, false, true, true));
-    assert!(!a_pick_out_of_focus_closes_the_pin(
-        true, false, false, false
-    ));
+/// `Global Mode` reaches a pin that does not hold the keyboard only where the settings allow:
+/// an always-on-top pin is immune unless `Affect Always On Top` is ticked, and a detached window
+/// is immune whatever the row says.
+#[test]
+fn global_mode_reaches_an_unfocused_pin_only_where_the_settings_allow() {
+    // Plain pin, Global Mode on: reached.
+    assert!(global_mode_reaches_the_pin(true, false, false, false));
+    // Global Mode off: the pin holds the keyboard for it.
+    assert!(!global_mode_reaches_the_pin(false, false, false, true));
+    // Always-on-top pin, Affect Always On Top off: not reached.
+    assert!(!global_mode_reaches_the_pin(true, false, true, false));
+    // Always-on-top pin, Affect Always On Top on: reached.
+    assert!(global_mode_reaches_the_pin(true, false, true, true));
+    // A detached window is never reached by Global Mode.
+    assert!(!global_mode_reaches_the_pin(true, true, false, true));
+    assert!(!global_mode_reaches_the_pin(true, true, true, true));
+}
+
+/// `Out of Focus → Close` does not close the pin on a pick in the Explorer listing: the pick is
+/// still the update `Update Preview` asks for, never a close message (see
+/// `update_pinned_preview` and `a_pin_lost_the_focus`). A detached window would not be the
+/// setting's either; the ordinary pin is the one that matters here.
+#[test]
+fn a_pick_in_the_listing_stays_an_update_under_out_of_focus_close() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let before = CONFIG.lock().ok().map(|config| config.pin_out_of_focus);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_out_of_focus = PinOutOfFocus::Close;
+    }
+
+    let (sender, answers) = channel();
+    let previous_sender = PREVIEW_SENDER
+        .lock()
+        .ok()
+        .and_then(|mut held| held.replace(sender));
+    stand_pin(Some(PinnedPreview {
+        path: PathBuf::from("the-file-on-the-window.png"),
+        ..PinnedPreview::for_test()
+    }));
+    update_pinned_preview(Path::new("another-file.png"));
+    let sent = answers.try_recv();
+
+    if let Ok(mut held) = PREVIEW_SENDER.lock() {
+        *held = previous_sender;
+    }
+    stand_pin(previous_pin);
+    if let (Ok(mut config), Some(before)) = (CONFIG.lock(), before) {
+        config.pin_out_of_focus = before;
+    }
+
+    assert!(
+        matches!(
+            sent,
+            Ok(PreviewMessage::PinUpdate(ref path)) if path == Path::new("another-file.png")
+        ),
+        "a pick in the listing is still the update `Update Preview` asks for under Close"
+    );
 }

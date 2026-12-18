@@ -216,6 +216,7 @@
   "tip.window_mode": "Se l'anteprima mantiene la cornice del programma.",
   "tip.window_mode.0": "La cornice del programma viene mantenuta e l'intera finestra è disegnata, cornice inclusa.",
   "tip.window_mode.1": "La cornice viene rimossa e viene disegnata solo l'area client, così l'immagine è il documento e nient'altro.",
+  "tray.affect_always_on_top": "Interessa Sempre in primo piano",
   "tray.animated_image_memory": "Immagine animata",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Abilitato",

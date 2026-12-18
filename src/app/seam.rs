@@ -1148,12 +1148,6 @@ pub(crate) enum PreviewMessage {
     PinNoPick {
         window: isize,
     },
-    /// The listing's next item was focused while a pin is up, and the pin's `Pin Mode → Out of
-    /// Focus` row says Close: the pick closes the pin instead of being shown by it.
-    ///
-    /// Its source is the Explorer hook's own pick door (`update_pinned_preview`), so a file picked
-    /// inside the pin itself — a playlist row's double press — stays the pin's and never closes it.
-    PinOutOfFocus,
     /// Whether the pin key is watched was changed in the tray, or previews themselves
     /// were turned off. A pin on screen is ended here rather than left as a window
     /// nothing would ever take down again.
@@ -2344,7 +2338,6 @@ impl SeamMessage {
     const PIN_RESTORE: u8 = 31;
     const PIN_COLD: u8 = 32;
     const CONFIG_CHANGED: u8 = 33;
-    const PIN_OUT_OF_FOCUS: u8 = 34;
 
     /// A message tagged `tag` carrying `numbers` in that order, and no text yet.
     fn of(tag: u8, numbers: &[i64]) -> Self {
@@ -2472,7 +2465,6 @@ impl SeamMessage {
             PreviewMessage::PinNoPick { window } => {
                 Some(Self::of(Self::PIN_NO_PICK, &[*window as i64]))
             }
-            PreviewMessage::PinOutOfFocus => Some(Self::of(Self::PIN_OUT_OF_FOCUS, &[])),
             PreviewMessage::PinChanged => Some(Self::of(Self::PIN_CHANGED, &[])),
             PreviewMessage::TrayVolume { audio } => {
                 Some(Self::of(Self::TRAY_VOLUME, &[a_flag(*audio)]))
@@ -2598,7 +2590,6 @@ impl SeamMessage {
             Self::PIN_NO_PICK => PreviewMessage::PinNoPick {
                 window: numbers[0] as isize,
             },
-            Self::PIN_OUT_OF_FOCUS => PreviewMessage::PinOutOfFocus,
             Self::PIN_CHANGED => PreviewMessage::PinChanged,
             Self::PIN_WALK_AGAIN => PreviewMessage::PinWalkAgain,
             Self::PIN_RESTORE => PreviewMessage::PinRestore,
@@ -3975,7 +3966,6 @@ mod tests {
             PreviewMessage::PinUpdate(path.clone()),
             PreviewMessage::PinPress { window: 4242 },
             PreviewMessage::PinNoPick { window: -4242 },
-            PreviewMessage::PinOutOfFocus,
             PreviewMessage::PinChanged,
             PreviewMessage::TrayVolume { audio: true },
             PreviewMessage::TrayTextSize { percent: 175 },

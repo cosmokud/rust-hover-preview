@@ -44,12 +44,13 @@ use super::setting_types::{
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
     DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PIN_NAV_AUDIO,
     DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
-    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO,
-    DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE, DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
-    DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP, DEFAULT_PIN_UPDATE_ON_HOVER,
-    DEFAULT_PREVIEW_MODE, DEFAULT_TEXT_SCALE, DEFAULT_TOGGLE_KEY_TARGET,
-    DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND, DEFAULT_VECTOR_SCALE,
-    DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
+    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
+    DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE,
+    DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE, DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+    DEFAULT_PIN_SHORTCUTS_PRIORITIZE, DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP,
+    DEFAULT_PIN_UPDATE_ON_HOVER, DEFAULT_PREVIEW_MODE, DEFAULT_TEXT_SCALE,
+    DEFAULT_TOGGLE_KEY_TARGET, DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND,
+    DEFAULT_VECTOR_SCALE, DEFAULT_VIDEO_LOOP, DEFAULT_ZOOM_BACKGROUND,
 };
 
 #[derive(Debug, Clone)]
@@ -215,10 +216,20 @@ pub struct AppConfig {
     /// Explorer's next item included (see `DEFAULT_PIN_OUT_OF_FOCUS` and
     /// `Pin Mode → Out of Focus`). Detached pins are never closed by it.
     pub pin_out_of_focus: PinOutOfFocus,
+    /// Whether `Out of Focus → Close` also closes an `Always on Top` pin: off where the app
+    /// starts, so an always-on-top pin is left standing when it loses focus until the row beneath
+    /// `Close` is ticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
+    /// `Pin Mode → Out of Focus → Affect Always On Top`).
+    pub pin_out_of_focus_affect_always_on_top: bool,
     /// Whether the pin mode shortcut works globally rather than only while the pin window holds
     /// the keyboard: on where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
+    /// Whether `Global Mode` also answers an `Always on Top` pin that does not hold the keyboard:
+    /// off where the app starts, so an always-on-top pin is left as it is until the row beneath
+    /// `Global Mode` is ticked (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
+    /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
+    pub pin_shortcuts_global_mode_affect_always_on_top: bool,
     /// Whether the pin mode shortcut wins over a conflicting Space shortcut of the file on screen
     /// (a video's pause, a sound's hold, a document's scroll): off where the app starts, so the
     /// file's own shortcut stays in charge (see `DEFAULT_PIN_SHORTCUTS_PRIORITIZE` and
@@ -983,6 +994,7 @@ impl Default for AppConfig {
             pin_key: "mouse3,space".to_string(),
             pin_minimize_to: DEFAULT_PIN_MINIMIZE_TO,
             pin_out_of_focus: DEFAULT_PIN_OUT_OF_FOCUS,
+            pin_out_of_focus_affect_always_on_top: DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
             pin_scaling_mode: DEFAULT_PIN_SCALING_MODE,
             pin_double_click_center: DEFAULT_PIN_DOUBLE_CLICK_CENTER,
             pin_double_click_reset_size: DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE,
@@ -997,6 +1009,8 @@ impl Default for AppConfig {
             pin_nav_others: DEFAULT_PIN_NAV_OTHERS,
             pin_ctrl_right_click_menu: DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
             pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
+            pin_shortcuts_global_mode_affect_always_on_top:
+                DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
             pin_shortcuts_prioritize: DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
             pin_open_key: DEFAULT_PIN_OPEN_KEY.to_string(),
             follow_cursor: DEFAULT_FOLLOW_CURSOR,

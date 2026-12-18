@@ -25,10 +25,10 @@ use super::ids::{
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
     ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
-    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_VIDEO_ENGINE_BASE,
-    ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS,
-    PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES,
-    ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+    ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK,
+    OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES,
+    TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -548,9 +548,10 @@ pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, &crate::lang::tr!("tray.qol"));
 }
 
-/// What the `Shortcuts` submenu's two rows are called, in the order the submenu lists them: the
-/// pin key's reach beyond the focused pin window, and whether the pin key wins where a file's own
-/// Space shortcut collides with it (see `append_pin_shortcuts_menu`).
+/// What the `Shortcuts` submenu's rows are called, in the order the submenu lists them: whether
+/// the pin key wins where a file's own Space shortcut collides with it, and the pin key's reach
+/// beyond the focused pin window with the row beneath it for always-on-top pins (see
+/// `append_pin_shortcuts_menu`).
 ///
 pub(super) fn pin_shortcuts_global_mode_label() -> String {
     crate::lang::tr!("tray.pin_shortcuts_global_mode")
@@ -560,19 +561,24 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
     crate::lang::tr!("tray.pin_shortcuts_prioritize")
 }
 
-/// The `Shortcuts` submenu: the two switches of the pin mode shortcut's own behaviour, hung under
+/// The `Shortcuts` submenu: the switches of the pin mode shortcut's own behaviour, hung under
 /// `Pin Mode` below `Navigation` and above `QoL`.
 ///
-/// `Global Mode` is on where the app starts, so pressing the pin key again closes a standing pin
-/// (or brings a bubble back) from wherever the user happens to be, in `Pin Mode Only` and in
-/// `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the keyboard.
 /// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
 /// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
-/// wherever the two collide and those shortcuts are disabled. Both are plain switches rather than
-/// a choice, so neither carries the default mark.
+/// wherever the two collide and those shortcuts are disabled. A rule separates it from
+/// `Global Mode`, which is on where the app starts, so pressing the pin key again closes a
+/// standing pin (or brings a bubble back) from wherever the user happens to be, in `Pin Mode
+/// Only` and in `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the
+/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, off where the app starts and greyed
+/// while `Global Mode` is off: ticked, global mode also reaches a pin whose `Always on Top` row is
+/// on; unticked, such a pin is answered only while it holds the keyboard — the same immunity a
+/// detached window has. All are plain switches rather than a choice, so none carries the default
+/// mark.
 pub(super) fn append_pin_shortcuts_menu(
     parent: HMENU,
     global_mode: bool,
+    global_mode_affect_always_on_top: bool,
     prioritize: bool,
     pin_key: &str,
 ) {
@@ -580,6 +586,13 @@ pub(super) fn append_pin_shortcuts_menu(
         return;
     };
     let menu = menu_guard.handle();
+    append_labeled_item(
+        menu,
+        MF_STRING | if prioritize { MF_CHECKED } else { MF_UNCHECKED },
+        ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+        &pin_shortcuts_prioritize_label(),
+    );
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     append_labeled_item(
         menu,
         MF_STRING
@@ -591,11 +604,20 @@ pub(super) fn append_pin_shortcuts_menu(
         ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
         &pin_shortcuts_global_mode_label(),
     );
+    let mut affect_flags = MF_STRING
+        | if global_mode_affect_always_on_top {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+    if !global_mode {
+        affect_flags |= MF_GRAYED;
+    }
     append_labeled_item(
         menu,
-        MF_STRING | if prioritize { MF_CHECKED } else { MF_UNCHECKED },
-        ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
-        &pin_shortcuts_prioritize_label(),
+        affect_flags,
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+        &crate::lang::tr!("tray.affect_always_on_top"),
     );
     let _ = append_translated_submenu(
         parent,

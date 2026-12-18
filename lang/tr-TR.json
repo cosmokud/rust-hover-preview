@@ -216,6 +216,7 @@
   "tip.window_mode": "Önizlemenin programın kendi çerçevesini tutup tutmadığı.",
   "tip.window_mode.0": "Programın kendi çerçevesi tutulur ve tüm pencere, çerçeve dahil çizilir.",
   "tip.window_mode.1": "Çerçeve çıkarılır ve yalnızca istemci alanı çizilir, böylece resim belgedir, başka hiçbir şey değil.",
+  "tray.affect_always_on_top": "Her Zaman Üstte'yi Etkile",
   "tray.animated_image_memory": "Animasyonlu Görüntü",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Etkin",
