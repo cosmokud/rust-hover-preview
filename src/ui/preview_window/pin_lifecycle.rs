@@ -562,9 +562,9 @@ pub(super) fn cold_pin_invocation_allowed() -> bool {
 /// Whether the pin mode shortcut answers a pin window that is not focused, as
 /// `Pin Mode → Shortcuts → Global Mode` has it.
 ///
-/// On where the app starts, so pressing the pin key again closes a standing pin — or brings a
-/// bubble back — from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike;
-/// off, the pin key is the pin's own only while the pin holds the keyboard (see
+/// Off where the app starts, so the pin key is the pin's own only while the pin holds the
+/// keyboard; on, pressing the pin key again closes a standing pin — or brings a bubble back —
+/// from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike (see
 /// `pin_key_closes_the_pin` and `pin_key_restores_bubble`). It is read at the press, so moving the
 /// switch under a pin that is up costs nothing and changes what its next press does.
 pub(super) fn pin_shortcuts_global_mode() -> bool {

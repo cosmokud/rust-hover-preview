@@ -567,7 +567,7 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
 /// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
 /// wherever the two collide and those shortcuts are disabled. A rule separates it from
-/// `Global Mode`, which is on where the app starts, so pressing the pin key again closes a
+/// `Global Mode`, which is off where the app starts: on, pressing the pin key again closes a
 /// standing pin (or brings a bubble back) from wherever the user happens to be, in `Pin Mode
 /// Only` and in `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the
 /// keyboard. Beneath `Global Mode` is `Affect Always On Top`, on where the app starts and greyed

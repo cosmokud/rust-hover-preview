@@ -421,8 +421,8 @@ pub(super) unsafe fn populate_context_menu(
     // The `Shortcuts` submenu below `Always on Top`, above `Out of Focus`: the switches of the
     // pin mode shortcut's own precedence and reach — whether it wins over a Space shortcut the
     // file on screen has (`Prioritize Shortcuts`, off), then whether the pin key answers a pin
-    // window that is not focused (`Global Mode`, on where the app starts) and whether that
-    // reaches an always-on-top pin (`Affect Always On Top`, off). The submenu's name is plural
+    // window that is not focused (`Global Mode`, off where the app starts) and whether that
+    // reaches an always-on-top pin (`Affect Always On Top`, on). The submenu's name is plural
     // because it holds them, and it names the pin key the way `Pin Mode Only` does (see
     // `append_pin_shortcuts_menu`).
     append_pin_shortcuts_menu(

@@ -1198,15 +1198,15 @@ pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 /// (see `Pin Mode -> QoL`).
 pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 
-/// Whether the pin key answers a pin window that does not hold the keyboard: on where the app
-/// starts, so the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike — and
-/// off, the pin key is the pin's own only while the pin is the window the user is in (see
+/// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
+/// starts, so the pin key is the pin's own only while the pin is the window the user is in — and
+/// on, the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike (see
 /// `Pin Mode → Shortcuts → Global Mode`).
 ///
-/// It is what makes pressing the pin key again take a standing pin down from wherever the user is
-/// working, and what lets the same key bring a bubble back where the listing behind it is not the
-/// window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
-pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = true;
+/// On, it is what makes pressing the pin key again take a standing pin down from wherever the
+/// user is working, and what lets the same key bring a bubble back where the listing behind it is
+/// not the window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
+pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
 
 /// Whether `Global Mode` reaches an `Always on Top` pin as well: on where the app starts, so an
 /// always-on-top pin is answered by the pin key like any other pin, from wherever the user is

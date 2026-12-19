@@ -493,8 +493,8 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Global Mode` starts where the setting's own default says"
     );
     assert!(
-        defaults.pin_shortcuts_global_mode,
-        "`Global Mode` starts on: the pin key answers a standing pin from wherever the user is working"
+        !defaults.pin_shortcuts_global_mode,
+        "`Global Mode` starts off: the pin key is the pin's own until it is turned on"
     );
     assert_eq!(
         defaults.pin_shortcuts_prioritize,
@@ -2745,8 +2745,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // The default: Prioritize Shortcuts off, then a rule, Global Mode on, and its
-    // Affect Always On Top row off and enabled because Global Mode is on.
+    // The default: Prioritize Shortcuts off, then a rule, Global Mode off, and its
+    // Affect Always On Top row on but greyed because Global Mode is off.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -2770,19 +2770,19 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     );
     assert_eq!(
         unsafe { GetMenuState(shortcuts, 2, MF_BYPOSITION) } & MF_CHECKED.0,
-        MF_CHECKED.0,
-        "`Global Mode` starts ticked, because the pin key answers a standing pin everywhere"
+        MF_UNCHECKED.0,
+        "`Global Mode` starts unticked, so the pin key is the pin's own"
     );
     let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
     assert_eq!(
         affect_state & MF_CHECKED.0,
-        MF_UNCHECKED.0,
-        "`Affect Always On Top` starts unchecked"
+        MF_CHECKED.0,
+        "`Affect Always On Top` starts ticked"
     );
     assert_eq!(
         affect_state & MF_GRAYED.0,
-        0,
-        "and it is readable while Global Mode is on"
+        MF_GRAYED.0,
+        "and it is greyed while Global Mode is off"
     );
     let _ = unsafe { DestroyMenu(menu) };
 

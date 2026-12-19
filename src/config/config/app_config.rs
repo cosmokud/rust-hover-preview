@@ -222,7 +222,7 @@ pub struct AppConfig {
     /// `Pin Mode → Out of Focus → Affect Always On Top`).
     pub pin_out_of_focus_affect_always_on_top: bool,
     /// Whether the pin mode shortcut works globally rather than only while the pin window holds
-    /// the keyboard: on where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
+    /// the keyboard: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
     /// Whether `Global Mode` also answers an `Always on Top` pin that does not hold the keyboard:
