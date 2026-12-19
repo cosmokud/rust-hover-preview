@@ -2786,8 +2786,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // The default: Prioritize Shortcuts off, then a rule, the two mode bullets with
-    // Explorer Only checked, and the Affect Always On Top row on and enabled for both modes.
+    // The default: the two mode bullets with Explorer Only checked, a rule, Prioritize
+    // Shortcuts off, and the Affect Always On Top row on and enabled for both modes.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -2797,29 +2797,29 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     assert_eq!(
         rows_of(shortcuts),
         vec![
-            Some("Prioritize Shortcuts".to_string()),
-            None,
             Some("Global Mode".to_string()),
             Some("Explorer Only (Default)".to_string()),
+            None,
+            Some("Prioritize Shortcuts".to_string()),
             Some("Affect Always On Top".to_string()),
         ],
-        "the switches of the pin mode shortcut, in order, with the rule before the mode pair"
+        "the mode pair first, a rule, then Prioritize Shortcuts and Affect Always On Top"
     );
     let state = |position: u32| unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) };
     assert_eq!(
-        state(0) & MF_CHECKED.0,
-        MF_UNCHECKED.0,
-        "`Prioritize Shortcuts` starts unchecked"
-    );
-    assert_eq!(
-        state(2) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
+        state(0) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
         MF_UNCHECKED.0,
         "`Global Mode` starts unticked as an empty bullet"
     );
     assert_eq!(
-        state(3) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
+        state(1) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
         MF_CHECKED.0 | MF_RADIOCHECK.0,
         "`Explorer Only` starts bulleted as the default mode"
+    );
+    assert_eq!(
+        state(3) & MF_CHECKED.0,
+        MF_UNCHECKED.0,
+        "`Prioritize Shortcuts` starts unchecked"
     );
     assert_eq!(
         state(4) & MF_CHECKED.0,
@@ -2848,7 +2848,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
         .expect("Pin Mode has a Shortcuts submenu");
     let state = |position: u32| unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) };
-    for position in [0u32, 2, 4] {
+    for position in [0u32, 3, 4] {
         assert_eq!(
             state(position) & MF_CHECKED.0,
             MF_CHECKED.0,
@@ -2856,12 +2856,12 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
         );
     }
     assert_eq!(
-        state(2) & MF_RADIOCHECK.0,
+        state(0) & MF_RADIOCHECK.0,
         MF_RADIOCHECK.0,
         "`Global Mode` is bulleted while it is in force"
     );
     assert_eq!(
-        state(3) & MF_CHECKED.0,
+        state(1) & MF_CHECKED.0,
         MF_UNCHECKED.0,
         "`Explorer Only` is cleared when Global Mode is chosen"
     );
@@ -2897,8 +2897,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 }
 
 /// `Pin Mode → Out of Focus` lists its two answers with the one the setting starts at marked
-/// as the default and the one in force bulleted, then a rule and `Close`'s own
-/// `Affect Always On Top` row — greyed while `Close` is not chosen.
+/// as the default and the one in force bulleted, then a rule and the `Affect Always On Top`
+/// row the two answers share — greyed while `Close` is not chosen.
 #[test]
 fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2952,13 +2952,13 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
             rows_of(out_of_focus),
             vec![
                 Some("Nothing (Default)".to_string()),
-                None,
                 Some("Close".to_string()),
+                None,
                 Some("Affect Always On Top".to_string()),
             ],
-            "the two answers, a rule before Close, and Close's own row"
+            "the two answers, a rule, and the always-on-top row under it"
         );
-        for position in [0u32, 2] {
+        for position in [0u32, 1] {
             let checked = setting
                 == if position == 0 {
                     PinOutOfFocus::Nothing

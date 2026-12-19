@@ -576,16 +576,16 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// The `Shortcuts` submenu: the switches of the pin mode shortcut's own behaviour, hung under
 /// `Pin Mode` below `Always on Top` and above `Out of Focus`.
 ///
-/// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
-/// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
-/// wherever the two collide and those shortcuts are disabled. A rule separates it from the two
-/// radio answers of the pin key's reach: `Global Mode`, in which pressing the pin key again
-/// closes a standing pin (or brings a bubble back) from wherever the user happens to be, and
-/// `Explorer Only` (the default), in which the same answer is given only while Explorer or
-/// another supported listing is in the foreground — in `Pin Mode Only` and in `Both Mode` alike.
-/// Beneath the pair is `Affect Always On Top`, on where the app starts and applying to both
-/// modes: ticked, the mode also reaches a pin whose `Always on Top` row is on; unticked, such a
-/// pin is answered only while it holds the keyboard — the same immunity a detached window has.
+/// The two radio answers of the pin key's reach come first: `Global Mode`, in which pressing the
+/// pin key again closes a standing pin (or brings a bubble back) from wherever the user happens
+/// to be, and `Explorer Only` (the default), in which the same answer is given only while
+/// Explorer or another supported listing is in the foreground — in `Pin Mode Only` and in `Both
+/// Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a Space the file
+/// has a shortcut for stays the file's; on, the pin key is the pin's own wherever the two collide
+/// and those shortcuts are disabled. Last is `Affect Always On Top`, on where the app starts and
+/// applying to both modes: ticked, the mode also reaches a pin whose `Always on Top` row is on;
+/// unticked, such a pin is answered only while it holds the keyboard — the same immunity a
+/// detached window has.
 pub(super) fn append_pin_shortcuts_menu(
     parent: HMENU,
     mode: PinShortcutsMode,
@@ -597,13 +597,6 @@ pub(super) fn append_pin_shortcuts_menu(
         return;
     };
     let menu = menu_guard.handle();
-    append_labeled_item(
-        menu,
-        MF_STRING | if prioritize { MF_CHECKED } else { MF_UNCHECKED },
-        ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
-        &pin_shortcuts_prioritize_label(),
-    );
-    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     let mode_flag = |candidate: PinShortcutsMode| {
         MF_STRING
             | if mode == candidate {
@@ -623,6 +616,13 @@ pub(super) fn append_pin_shortcuts_menu(
         mode_flag(PinShortcutsMode::ExplorerOnly),
         ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY,
         &pin_shortcuts_explorer_only_label(),
+    );
+    let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    append_labeled_item(
+        menu,
+        MF_STRING | if prioritize { MF_CHECKED } else { MF_UNCHECKED },
+        ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+        &pin_shortcuts_prioritize_label(),
     );
     let affect_flags = MF_STRING
         | if affect_always_on_top {
