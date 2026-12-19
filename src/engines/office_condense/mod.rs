@@ -19,8 +19,10 @@
 //! engine for the whole document keeps using the original source unchanged, and every
 //! failure in here is answered with `None` so the caller falls back to that original.
 
+mod excel;
 mod legacy_doc;
 mod opc;
+mod powerpoint;
 mod word;
 
 use crate::formats::office_formats::{app_for, container_kind, OfficeApp, OfficeContainer};
@@ -88,9 +90,8 @@ pub(crate) fn prepare_for_hover(
     let written = match container {
         OfficeContainer::Ooxml => match family {
             Family::Word => word::prune_docx(source, &target),
-            // PowerPoint and Excel pruning are added separately; until then the engine
-            // keeps the original for them.
-            Family::Excel | Family::PowerPoint => false,
+            Family::PowerPoint => powerpoint::prune_pptx(source, &target),
+            Family::Excel => excel::prune_xlsx(source, &target),
         },
         OfficeContainer::Ole => legacy_doc::to_minimal_docx(source, &target),
     };

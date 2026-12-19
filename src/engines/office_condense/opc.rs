@@ -413,6 +413,136 @@ pub(crate) fn content_types_with_only(xml: &str, kept: &HashSet<String>) -> Opti
     Some(out)
 }
 
+/// The relationship ids referenced by the XML document's attributes (relationship namespace
+/// attributes such as `r:id`, `r:embed` and `r:link`).
+pub(crate) fn referenced_ids_of_xml(xml: &str) -> Option<HashSet<String>> {
+    let document = Document::parse(xml).ok()?;
+    Some(referenced_relationship_ids(document.root_element()))
+}
+
+/// Where the opening tag of `element` ends (just past its `>`), respecting quoted
+/// attributes so a `>` inside an attribute value is not taken for the tag end.
+pub(crate) fn open_tag_end(xml: &str, element: Node) -> Option<usize> {
+    let start = element.range().start;
+    let bytes = xml.as_bytes();
+    let mut index = start;
+    let mut quote = None;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == open {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'>' => return Some(index + 1),
+                _ => {}
+            },
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Where the closing tag of `element` starts, or `None` for a self-closing element. The
+/// tag name is read verbatim (prefix included) so a prefixed document is spliced faithfully.
+pub(crate) fn close_tag_start(xml: &str, element: Node) -> Option<usize> {
+    let start = element.range().start;
+    let open_end = open_tag_end(xml, element)?;
+    let open_tag = &xml[start..open_end];
+    if open_tag.trim_end().ends_with("/>") {
+        return None;
+    }
+    let name_end = open_tag[1..]
+        .find(|character: char| character.is_whitespace() || character == '/' || character == '>')
+        .map(|offset| start + 1 + offset)?;
+    let name = &xml[start + 1..name_end];
+    let close_marker = format!("</{name}");
+    xml[start..element.range().end]
+        .rfind(&close_marker)
+        .map(|offset| start + offset)
+}
+
+/// Write the package once the kept parts and modified XML parts are known: root
+/// relationships and document properties are filtered against the kept set, content types
+/// are rewritten to name only parts that remain, and the zip is written under `target`.
+pub(crate) fn finish_package(
+    package: &mut Package,
+    kept: &mut HashSet<String>,
+    modified: &mut HashMap<String, Vec<u8>>,
+    target: &Path,
+) -> Option<()> {
+    let root_rels_name = "_rels/.rels";
+    if !package.has(root_rels_name) {
+        return None;
+    }
+    let root_rels = relationships_for(package, "")?;
+    let mut kept_root_rels = Vec::new();
+    for relationship in root_rels {
+        if relationship.external {
+            kept_root_rels.push(relationship);
+            continue;
+        }
+        let Some(target_part) = internal_target("", &relationship) else {
+            continue;
+        };
+        if kept.contains(&target_part) {
+            kept_root_rels.push(relationship);
+        } else if target_part.starts_with("docProps/")
+            && package.has(&target_part)
+            && package
+                .size(&target_part)
+                .is_some_and(|size| size <= 1024 * 1024)
+        {
+            kept.insert(target_part);
+            kept_root_rels.push(relationship);
+        }
+    }
+    modified.insert(
+        root_rels_name.to_owned(),
+        write_relationships(&kept_root_rels).into_bytes(),
+    );
+    kept.insert(root_rels_name.to_owned());
+
+    let content_types_name = "[Content_Types].xml";
+    if !package.has(content_types_name) {
+        return None;
+    }
+    let content_types = package.read_string(content_types_name, XML_PART_CAP)?;
+    let rewritten_types = content_types_with_only(&content_types, kept)?;
+    modified.insert(content_types_name.to_owned(), rewritten_types.into_bytes());
+
+    let mut parts = Vec::with_capacity(kept.len() + 1);
+    let mut written: HashSet<String> = HashSet::new();
+    parts.push(OutputPart::bytes(
+        content_types_name,
+        modified
+            .remove(content_types_name)
+            .expect("content types were just rewritten"),
+    ));
+    written.insert(content_types_name.to_owned());
+    let mut names: Vec<String> = kept
+        .iter()
+        .filter(|name| !written.contains(*name))
+        .cloned()
+        .collect();
+    names.sort();
+    for name in names {
+        if !written.insert(name.clone()) {
+            continue;
+        }
+        if let Some(bytes) = modified.remove(&name) {
+            parts.push(OutputPart::bytes(name, bytes));
+        } else if package.has(&name) {
+            parts.push(OutputPart::copy(name));
+        }
+    }
+
+    write_package(package, target, parts)
+}
+
 /// XML text escaping for an attribute or element content.
 pub(crate) fn escape_xml(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

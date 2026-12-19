@@ -9,8 +9,8 @@
 //! rather than ever cutting page 1.
 
 use super::opc::{
-    content_types_with_only, escape_xml, internal_target, referenced_relationship_ids,
-    relationships_for, rels_path_for, write_package, write_relationships, OutputPart, Package,
+    close_tag_start, escape_xml, finish_package, internal_target, open_tag_end,
+    referenced_ids_of_xml, relationships_for, rels_path_for, write_relationships, Package,
     Relationship, XML_PART_CAP,
 };
 use roxmltree::{Document, Node};
@@ -148,78 +148,7 @@ fn prune_docx_inner(source: &Path, target: &Path) -> Option<()> {
         kept.insert(rels_name);
     }
 
-    // The package root: its root relationships name the main part and document properties.
-    // Document properties are small and harmless to carry; anything else is kept only when
-    // it is already in the package we are building.
-    let root_rels_name = "_rels/.rels";
-    if !package.has(root_rels_name) {
-        return None;
-    }
-    let root_rels = relationships_for(&mut package, "")?;
-    let mut kept_root_rels = Vec::new();
-    for relationship in root_rels {
-        if relationship.external {
-            kept_root_rels.push(relationship);
-            continue;
-        }
-        let Some(target_part) = internal_target("", &relationship) else {
-            continue;
-        };
-        if kept.contains(&target_part) {
-            kept_root_rels.push(relationship);
-        } else if target_part.starts_with("docProps/")
-            && package.has(&target_part)
-            && package
-                .size(&target_part)
-                .is_some_and(|size| size <= 1024 * 1024)
-        {
-            kept.insert(target_part);
-            kept_root_rels.push(relationship);
-        }
-    }
-    modified.insert(
-        root_rels_name.to_owned(),
-        write_relationships(&kept_root_rels).into_bytes(),
-    );
-    kept.insert(root_rels_name.to_owned());
-
-    // Content types name the parts that remain; dangling overrides for dropped parts are
-    // removed.
-    let content_types_name = "[Content_Types].xml";
-    if !package.has(content_types_name) {
-        return None;
-    }
-    let content_types = package.read_string(content_types_name, XML_PART_CAP)?;
-    let rewritten_types = content_types_with_only(&content_types, &kept)?;
-    modified.insert(content_types_name.to_owned(), rewritten_types.into_bytes());
-
-    let mut parts = Vec::with_capacity(kept.len() + 1);
-    let mut written: HashSet<String> = HashSet::new();
-    parts.push(OutputPart::bytes(
-        content_types_name,
-        modified
-            .remove(content_types_name)
-            .expect("content types were just rewritten"),
-    ));
-    written.insert(content_types_name.to_owned());
-    let mut names: Vec<String> = kept
-        .iter()
-        .filter(|name| !written.contains(*name))
-        .cloned()
-        .collect();
-    names.sort();
-    for name in names {
-        if !written.insert(name.clone()) {
-            continue;
-        }
-        if let Some(bytes) = modified.remove(&name) {
-            parts.push(OutputPart::bytes(name, bytes));
-        } else if package.has(&name) {
-            parts.push(OutputPart::copy(name));
-        }
-    }
-
-    write_package(&mut package, target, parts)
+    finish_package(&mut package, &mut kept, &mut modified, target)
 }
 
 /// Add a part to the kept set and queue it for its relationship closure. A part already
@@ -315,51 +244,6 @@ fn condense_document_xml(xml: &str) -> Option<String> {
     out.push('\n');
     out.push_str(&xml[body_close_start..]);
     Some(out)
-}
-
-/// Where the opening tag of `element` ends (just past its `>`), respecting quoted
-/// attributes so a `>` inside an attribute value is not taken for the tag end.
-fn open_tag_end(xml: &str, element: Node) -> Option<usize> {
-    let start = element.range().start;
-    let bytes = xml.as_bytes();
-    let mut index = start;
-    let mut quote = None;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match quote {
-            Some(open) => {
-                if byte == open {
-                    quote = None;
-                }
-            }
-            None => match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'>' => return Some(index + 1),
-                _ => {}
-            },
-        }
-        index += 1;
-    }
-    None
-}
-
-/// Where the closing tag of `element` starts, or `None` for a self-closing element. The
-/// tag name is read verbatim (prefix included) so a prefixed document is spliced faithfully.
-fn close_tag_start(xml: &str, element: Node) -> Option<usize> {
-    let start = element.range().start;
-    let open_end = open_tag_end(xml, element)?;
-    let open_tag = &xml[start..open_end];
-    if open_tag.trim_end().ends_with("/>") {
-        return None;
-    }
-    let name_end = open_tag[1..]
-        .find(|character: char| character.is_whitespace() || character == '/' || character == '>')
-        .map(|offset| start + 1 + offset)?;
-    let name = &xml[start + 1..name_end];
-    let close_marker = format!("</{name}");
-    xml[start..element.range().end]
-        .rfind(&close_marker)
-        .map(|offset| start + offset)
 }
 
 /// Count the page boundaries a top-level body element contains. Every boundary is counted
@@ -501,11 +385,6 @@ fn attribute_is(tag: &str, name: &str, value: &str) -> bool {
         index += 1;
     }
     false
-}
-
-fn referenced_ids_of_xml(xml: &str) -> Option<HashSet<String>> {
-    let document = Document::parse(xml).ok()?;
-    Some(referenced_relationship_ids(document.root_element()))
 }
 
 /// A synthetic minimal Word package is useful outside this module too (the legacy `.doc`
