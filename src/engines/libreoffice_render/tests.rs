@@ -328,3 +328,170 @@ fn engine_warmth_probe() {
     std::fs::remove_file(&source).ok();
     std::fs::remove_file(lock_file(&holder)).ok();
 }
+
+/// A LibreOffice hover asks for the whole document where a pin of it would start in Full Mode
+/// — one conversion serving the hover's page and the pin's document — and for the ranged first
+/// page wherever Full Mode is off or the pin starts as the page (a solo pin mode without its
+/// own Full Mode row).
+#[test]
+fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
+    let defaults = AppConfig::default();
+    assert!(
+        defaults.pdf_full_mode,
+        "Full Mode is on where the app starts"
+    );
+    assert!(
+        hover_asks_whole_in(&defaults),
+        "a ranged hover whose pin starts whole asks for the whole document once"
+    );
+
+    let page_only = AppConfig {
+        pdf_full_mode: false,
+        ..AppConfig::default()
+    };
+    assert!(
+        !hover_asks_whole_in(&page_only),
+        "with Full Mode off the hover keeps its ranged first page"
+    );
+
+    // A solo pin mode starts its pins as the page unless its own Full Mode row is on.
+    let solo = AppConfig {
+        preview_mode: crate::config::config::PreviewMode::PinOnly,
+        pin_enabled: true,
+        solo_pin_mode: false,
+        ..AppConfig::default()
+    };
+    assert!(!solo.pinned_document_starts_full());
+    assert!(!hover_asks_whole_in(&solo));
+    let solo_full = AppConfig {
+        solo_pin_mode: true,
+        ..solo
+    };
+    assert!(solo_full.pinned_document_starts_full());
+    assert!(hover_asks_whole_in(&solo_full));
+}
+
+/// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's page
+/// too: `rendered_page` answers with it where the engine's own ranged name holds nothing, and
+/// prefers the ranged page where both are kept, while the pin's `whole_rendered_page` always
+/// answers the whole document.
+#[test]
+fn the_whole_artifact_stands_in_for_the_hover_page() {
+    let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-whole-hover-page");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let source = folder.join("drawing.cdr");
+    std::fs::write(&source, b"a document").expect("a written document");
+
+    let first_name = artifact_engine(false);
+    let whole_name = artifact_engine(true);
+    document_cache::forget(&source, &first_name);
+    document_cache::forget(&source, &whole_name);
+
+    let whole = document_cache::store(
+        &source,
+        &whole_name,
+        PageKind::Pdf,
+        b"%PDF-1.7 the whole document",
+    )
+    .expect("a kept whole document");
+    assert_eq!(
+        rendered_page(&source),
+        Some(whole.path.clone()),
+        "the hover's page is the first page of the whole PDF"
+    );
+    assert_eq!(
+        whole_rendered_page(&source),
+        Some(whole.path.clone()),
+        "and the pin opens the same artifact"
+    );
+
+    let first = document_cache::store(
+        &source,
+        &first_name,
+        PageKind::Pdf,
+        b"%PDF-1.7 the first page",
+    )
+    .expect("a kept first page");
+    assert_eq!(
+        rendered_page(&source),
+        Some(first.path.clone()),
+        "the engine's own ranged page is preferred where both are kept"
+    );
+    assert_eq!(
+        whole_rendered_page(&source),
+        Some(whole.path.clone()),
+        "while the whole document stays the pin's"
+    );
+
+    document_cache::forget(&source, &first_name);
+    document_cache::forget(&source, &whole_name);
+    let _ = std::fs::remove_file(&source);
+}
+
+/// A hover that asked for the whole document is only refused once both the whole conversion
+/// and the first-page fallback beside it have been turned down: a whole refused alone leaves
+/// the first page to try, and a page still standing answers the hover however the whole
+/// conversion went. With Full Mode off the first-page refusal is the hover's answer on its own.
+#[test]
+fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
+    let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-whole-refusal");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let first_name = artifact_engine(false);
+    let whole_name = artifact_engine(true);
+    let full_on = AppConfig::default();
+    let full_off = AppConfig {
+        pdf_full_mode: false,
+        ..AppConfig::default()
+    };
+    let clear = |source: &Path| {
+        for name in [first_name.as_str(), whole_name.as_str()] {
+            document_cache::store(source, name, PageKind::Pdf, b"%PDF-1.7 clear")
+                .expect("a kept clearing page");
+            document_cache::forget(source, name);
+        }
+    };
+
+    let refused_both = folder.join("refused-both.cdr");
+    std::fs::write(&refused_both, b"a document").expect("a written document");
+    clear(&refused_both);
+    assert!(!refused_in(&full_on, &refused_both));
+    document_cache::refuse(&refused_both, &whole_name);
+    assert!(
+        !refused_in(&full_on, &refused_both),
+        "a whole refused alone leaves the first-page fallback still to try"
+    );
+    document_cache::refuse(&refused_both, &first_name);
+    assert!(
+        refused_in(&full_on, &refused_both),
+        "both turned down is the hover turned down"
+    );
+    document_cache::store(
+        &refused_both,
+        &first_name,
+        PageKind::Pdf,
+        b"%PDF-1.7 a kept first page",
+    )
+    .expect("a kept first page");
+    assert!(
+        !refused_in(&full_on, &refused_both),
+        "a first page in hand answers the hover whatever the whole conversion said"
+    );
+    clear(&refused_both);
+    let _ = std::fs::remove_file(&refused_both);
+
+    let refused_whole_only = folder.join("refused-whole-only.cdr");
+    std::fs::write(&refused_whole_only, b"a document").expect("a written document");
+    clear(&refused_whole_only);
+    document_cache::refuse(&refused_whole_only, &whole_name);
+    assert!(
+        !refused_in(&full_off, &refused_whole_only),
+        "with Full Mode off, a whole refusal is not the hover's question"
+    );
+    document_cache::refuse(&refused_whole_only, &first_name);
+    assert!(
+        refused_in(&full_off, &refused_whole_only),
+        "the hover's own ranged conversion turned down is the hover turned down"
+    );
+    clear(&refused_whole_only);
+    let _ = std::fs::remove_file(&refused_whole_only);
+}

@@ -4,7 +4,7 @@ use crate::config::config::{
 };
 use crate::shell::tray::ids::{
     ID_TRAY_BYPASS_PLACEMENT, ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
-    ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+    ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_WEBVIEW_PDF_IDLE_BASE,
 };
 use std::path::PathBuf;
 
@@ -75,6 +75,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
         ID_TRAY_MPV_IDLE_BASE,
         ID_TRAY_ENGINE_IDLE_BASE,
         ID_TRAY_WEBVIEW_IDLE_BASE,
+        ID_TRAY_WEBVIEW_PDF_IDLE_BASE,
         ID_TRAY_F3D_IDLE_BASE,
     ] {
         for (index, idle) in ENGINE_IDLE_CHOICES.iter().enumerate() {
@@ -1618,6 +1619,10 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_WEBVIEW_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
         (
+            ID_TRAY_WEBVIEW_PDF_IDLE_BASE,
+            ID_TRAY_WEBVIEW_PDF_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
+        ),
+        (
             ID_TRAY_F3D_IDLE_BASE,
             ID_TRAY_F3D_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
@@ -1964,6 +1969,7 @@ fn a_ttl_choice_is_one_the_setting_keeps() {
     assert_eq!(config.video_engine_idle, EngineIdle::Away);
     assert_eq!(config.office_engine_idle, EngineIdle::Away);
     assert_eq!(config.webview_idle, EngineIdle::Away);
+    assert_eq!(config.webview_pdf_idle, EngineIdle::Away);
 }
 
 /// The `Engine → Video Engine` rows are ids of their own, and none of them falls inside
@@ -2711,6 +2717,7 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
             None,
             Some("Office Engine TTL".to_string()),
             Some("WebView2 TTL".to_string()),
+            Some("WebView2 PDF TTL".to_string()),
             Some("MPV TTL".to_string()),
             Some("F3D TTL".to_string()),
         ],

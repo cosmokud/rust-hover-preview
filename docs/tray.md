@@ -256,6 +256,9 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
     - `Never (0 seconds)` means one engine per document.
   - **WebView2 TTL** — How long the SVG browser stays warm: the same nine answers, `Indefinitely` at the top and **Until Away** (`default`) at the bottom.
     - Greyed out if WebView2 is missing.
+  - **WebView2 PDF TTL** — How long the WebView2 environment a pinned PDF is drawn by stays warm after the last Full Mode pin's viewer closes: the same nine answers, `Indefinitely` at the top and **Until Away** (`default`) at the bottom.
+    - Only the browser environment is kept — a pin's viewer window and controller close with the pin — so the next Full Mode pin begins without launching a browser while it is still warm; `Until Away` follows **Away Timer**, a time counts from the last viewer closing, and `Never (0 seconds)` lets it go at once.
+    - Greyed out if WebView2 is missing.
   - **MPV TTL** — How long the player is kept between films: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
     - One mpv is kept warm between hovers and every film is loaded into it; this is what ends it — **Until Away** while you are at the keyboard, a time that long after its last film, **Indefinitely** until the app exits, and **Never (0 seconds)** the moment a film ends. A pin that takes that player over keeps it for as long as the pin is up (`video_engine_idle`).
     - Greyed out where `mpv` is not installed.

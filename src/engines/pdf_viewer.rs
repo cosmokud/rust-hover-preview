@@ -18,8 +18,10 @@
 //!
 //! **Nothing here is the hover engine's.** `SHOWING`, `ENGINE_HWND`, `SHOWING_RECT` and
 //! `webview_idle` describe the one hover page and are left alone: a PDF pin has its own refcount and
-//! no TTL at all. The last pin closed closes the controller, closes the host window and ends the
-//! thread; the next pin begins a fresh browser.
+//! its own keep time, `webview_pdf_idle` (`Engine → WebView2 PDF TTL`). The last pin closed closes
+//! its controller and host window; the one browser environment stays warm under that setting, so
+//! the next Full Mode pin begins without a browser start while it is still kept, and is let go of
+//! once the setting's clock runs out (see `warm_expired`).
 //!
 //! **A viewer that never arrives shows nothing.** The window is created hidden and revealed only
 //! when `NavigationCompleted` says the document loaded, so a pin is never a white window: what stands
@@ -85,7 +87,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::engine_processes;
-use crate::config::config::{OfficeEngine, PreviewType};
+use crate::config::config::{EngineIdle, OfficeEngine, PreviewType};
 use crate::engines::webview_host::{
     self, create_controller, create_environment, file_url, new_browser_pids, pump_messages,
     register_navigation_completed, snapshot_browser_pids, wide, Area, PlacementSync,
@@ -145,6 +147,13 @@ fn note(message: &str) {
 /// navigation that is not coming (see `Host::settle`).
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How often a kept browser environment looks at the clock that says whether it is still kept
+/// (`webview_pdf_idle`): a viewer arriving or standing is polled every few milliseconds for its
+/// messages, while an environment with nothing on screen needs only to notice the setting's
+/// clock — `Away` is published by the tray's Explorer hook and a time is counted from the last
+/// viewer closing (see `warm_expired`).
+const WARM_POLL: Duration = Duration::from_millis(250);
+
 /// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
 /// it — as the pin windows that own them.
 ///
@@ -178,8 +187,9 @@ static BAND_REPAINT_OWED: AtomicBool = AtomicBool::new(false);
 /// up at and not the one it was last asked for (see `a_viewer_stands_at`).
 static STANDING_BOXES: Lazy<Mutex<Vec<(isize, Area)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// The engine: the thread and the channel into it, begun by the first `open` and ended by the last
-/// `close`.
+/// The engine: the thread and the channel into it, begun by the first `open` and kept for the
+/// run; the browser environment it holds is let go of after the last viewer under
+/// `webview_pdf_idle` (see `viewer_thread`).
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
 /// The channel into the viewer thread. The handle to the thread is deliberately not kept: a thread
@@ -239,11 +249,11 @@ enum Command {
     /// cell, because two pins are two boxes and a box of one is no box of the other.
     Place,
     /// One pin's viewer for one file, and never another pin's of the same name.
-    Close {
-        path: PathBuf,
-        owner: isize,
-    },
-    Shutdown,
+    Close { path: PathBuf, owner: isize },
+    /// Let go of every viewer and keep the browser environment: what a pin's end and a run's
+    /// teardown ask for, so the browser a Full Mode pin started stays warm under
+    /// `webview_pdf_idle` (see `close_all`).
+    CloseAll,
 }
 
 /// Whether a viewer stands in **this pin's** band, which is what stops that pin painting the raster
@@ -351,8 +361,9 @@ pub(crate) fn is_arriving_for(owner: isize) -> bool {
 }
 
 /// The asks outstanding, one per file per pin: a viewer is one per pin, and a second ask for the
-/// same file in the same pin is nothing. The list is also the refcount — the thread lives while it
-/// has an ask and ends with the last one — and that is the whole lifetime rule: no TTL.
+/// same file in the same pin is nothing. The list is the refcount of viewers — the thread lives
+/// for the run once begun, and the browser environment it holds is bound by `webview_pdf_idle`
+/// rather than by this list (see `viewer_thread`).
 static ASKED: Lazy<Mutex<Vec<(PathBuf, isize)>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
 /// Whether this ask is the first for this file in this pin, which is what makes it one owed viewer
@@ -704,9 +715,10 @@ fn a_viewer_is_owed(owner: isize) -> bool {
             .unwrap_or(false)
 }
 
-/// Let go of **this pin's** viewer for `path`, and — where it was the last one owed — of the browser
-/// and the thread. The same document pinned twice is two viewers, and one pin closing says nothing
-/// about the other (see `Close`).
+/// Let go of **this pin's** viewer for `path`: its controller and host window close, and the
+/// browser environment stays warm under `webview_pdf_idle` until that setting's clock runs out
+/// (see `viewer_thread`). The same document pinned twice is two viewers, and one pin closing says
+/// nothing about the other (see `Close`).
 ///
 /// **The file is resolved the way `open` resolved it.** An ask is keyed on the file the viewer was
 /// opened on — the cached PDF an engine converted, not the document it was converted from — so a
@@ -718,12 +730,12 @@ fn a_viewer_is_owed(owner: isize) -> bool {
 pub(crate) fn close(path: &Path, owner: isize) {
     let resolved = viewer_pdf_for(path).unwrap_or_else(|| path.to_path_buf());
 
-    let (files, left) = match ASKED.lock() {
+    let files = match ASKED.lock() {
         Ok(mut asked) => {
             let before = asked.len();
             let left = let_go_of_the_ask(&mut asked, &resolved, owner);
             if left < before {
-                (vec![resolved], left)
+                vec![resolved]
             } else {
                 let files: Vec<PathBuf> = asked
                     .iter()
@@ -731,47 +743,41 @@ pub(crate) fn close(path: &Path, owner: isize) {
                     .map(|(asked_path, _)| asked_path.clone())
                     .collect();
                 asked.retain(|(_, asked_owner)| *asked_owner != owner);
-                (files, asked.len())
+                files
             }
         }
         Err(_) => return,
     };
 
-    let mut engine = match ENGINE.lock() {
+    let engine = match ENGINE.lock() {
         Ok(engine) => engine,
         Err(_) => return,
     };
 
-    let Some(held) = engine.as_mut() else {
+    let Some(held) = engine.as_ref() else {
         return;
     };
 
     for file in files {
         let _ = held.sender.send(Command::Close { path: file, owner });
     }
-
-    if left == 0 {
-        // Dropping the channel is what ends the thread: it closes what it still holds — controller,
-        // window, environment — on its own way out, and nothing here waits for it (see `Engine`).
-        if let Some(engine) = engine.take() {
-            let _ = engine.sender.send(Command::Shutdown);
-        }
-    }
 }
 
-/// Let go of every viewer at once: the run is ending, or a pin went away without naming a file.
+/// Let go of every viewer at once, keeping the browser environment warm under `webview_pdf_idle`:
+/// the run is ending, or a pin went away without naming a file, and what the environment's own
+/// clock decides is when the browser is let go of (see `viewer_thread`).
 pub(crate) fn close_all() {
     if let Ok(mut asked) = ASKED.lock() {
         asked.clear();
     }
 
-    let mut engine = match ENGINE.lock() {
+    let engine = match ENGINE.lock() {
         Ok(engine) => engine,
         Err(_) => return,
     };
 
-    if let Some(engine) = engine.take() {
-        let _ = engine.sender.send(Command::Shutdown);
+    if let Some(engine) = engine.as_ref() {
+        let _ = engine.sender.send(Command::CloseAll);
     }
 }
 
@@ -1426,13 +1432,14 @@ pub(crate) fn a_placement_is_owed(owner: isize, area: Area, the_band_is_a_docume
 }
 
 /// Let go of every document this pin holds or is owed, and answer nothing: one close per file the pin
-/// asked for, which is one for a pin, and the thread's own teardown after it (see `close`).
+/// asked for, which is one for a pin (see `close`). The browser environment stays warm under
+/// `webview_pdf_idle` when the last viewer has gone (see `viewer_thread`).
 pub(crate) fn close_the_pin(owner: isize) {
     if owner == 0 {
         return;
     }
 
-    let (files, left) = match ASKED.lock() {
+    let files = match ASKED.lock() {
         Ok(mut asked) => {
             let files: Vec<PathBuf> = asked
                 .iter()
@@ -1442,17 +1449,17 @@ pub(crate) fn close_the_pin(owner: isize) {
 
             asked.retain(|(_, asked_owner)| *asked_owner != owner);
 
-            (files, asked.len())
+            files
         }
         Err(_) => return,
     };
 
-    let mut engine = match ENGINE.lock() {
+    let engine = match ENGINE.lock() {
         Ok(engine) => engine,
         Err(_) => return,
     };
 
-    if let Some(held) = engine.as_mut() {
+    if let Some(held) = engine.as_ref() {
         for path in files {
             let _ = held.sender.send(Command::Close {
                 path: path.to_path_buf(),
@@ -1460,19 +1467,37 @@ pub(crate) fn close_the_pin(owner: isize) {
             });
         }
     }
-
-    if left == 0 {
-        // Nothing is owed a viewer any more, so the thread goes the way `close` sends it: whatever it
-        // still holds is closed on its own way out and nothing here waits for it (see `Engine`).
-        if let Some(engine) = engine.take() {
-            let _ = engine.sender.send(Command::Shutdown);
-        }
-    }
 }
 
 fn register_class() {
     static REGISTERED: AtomicBool = AtomicBool::new(false);
     webview_host::register_host_class(&REGISTERED, VIEWER_CLASS, Some(window_proc));
+}
+
+/// Whether an environment kept after its last viewer has been warm as long as `Engine → WebView2
+/// PDF TTL` says.
+///
+/// The clock is the setting's own answer, read from the configuration each time so a changed time
+/// applies to the environment already kept: `Away` is the AFK answer the tray publishes
+/// (`seam::AWAY`), because this thread runs in the viewer process which cannot see Explorer itself
+/// (see `app::afk`); a time counts from the last viewer closing; `Indefinite` keeps the environment
+/// for the life of the run (see `EngineIdle`).
+fn warm_expired_for(idle: EngineIdle, away: bool, idle_for: Duration) -> bool {
+    match idle {
+        EngineIdle::Away => away,
+        EngineIdle::Seconds(seconds) => idle_for >= Duration::from_secs(seconds),
+        EngineIdle::Indefinite => false,
+    }
+}
+
+/// [`warm_expired_for`] of the setting in force and the AFK answer published for this run.
+fn warm_expired(idle_for: Duration) -> bool {
+    let idle = crate::CONFIG
+        .lock()
+        .map(|config| config.webview_pdf_idle)
+        .unwrap_or(EngineIdle::Away);
+
+    warm_expired_for(idle, crate::app::afk::the_run_is_away(), idle_for)
 }
 
 /// A viewer window answers nothing of its own: the pin that owns it is the window with the buttons,
@@ -1508,21 +1533,44 @@ fn viewer_thread(commands: Receiver<Command>) {
 
     let mut environment: Option<ICoreWebView2Environment> = None;
     let mut hosts: Vec<Host> = Vec::new();
+    let mut warm_since: Option<Instant> = None;
 
     loop {
-        // While a document is up the thread polls, because a browser needs the thread that made it
-        // to keep retrieving messages; with nothing open there is nothing to watch for and the wait
-        // is the channel's own.
-        let wait = if hosts.is_empty() {
-            Duration::from_secs(60 * 60)
+        // **A kept environment is let go of by its own clock.** With no viewer standing the browser
+        // environment stays warm under `webview_pdf_idle` — every controller and window has already
+        // closed with its pin — and once the setting's clock runs out it is dropped so the browser
+        // behind it ends (see `warm_expired`).
+        if hosts.is_empty() {
+            if let Some(since) = warm_since {
+                if environment.is_some() && warm_expired(since.elapsed()) {
+                    trace("pdf: warm environment let go");
+                    environment = None;
+                    warm_since = None;
+                }
+            }
         } else {
+            warm_since = None;
+        }
+
+        // While a document is up the thread polls, because a browser needs the thread that made it
+        // to keep retrieving messages; while only an environment is kept the poll is the setting's
+        // own clock (see `warm_expired`), and with nothing open there is nothing to watch for.
+        let wait = if !hosts.is_empty() {
             Duration::from_millis(5)
+        } else if environment.is_some() {
+            WARM_POLL
+        } else {
+            Duration::from_secs(60 * 60)
         };
 
         let pass_began = Instant::now();
 
         match commands.recv_timeout(wait) {
-            Ok(Command::Shutdown) => break,
+            Ok(Command::CloseAll) => {
+                for host in hosts.iter_mut() {
+                    host.close();
+                }
+            }
             Ok(Command::Open {
                 path,
                 owner,
@@ -1658,6 +1706,17 @@ fn viewer_thread(commands: Receiver<Command>) {
                 .collect(),
         );
 
+        // **The clock a kept environment is counted by starts when its last viewer goes.** A pass
+        // with a viewer standing clears it; one that has just let the last host go sets it here,
+        // where the host list has been settled for this pass.
+        if hosts.is_empty() {
+            if environment.is_some() && warm_since.is_none() {
+                warm_since = Some(Instant::now());
+            }
+        } else {
+            warm_since = None;
+        }
+
         pump_messages();
     }
 
@@ -1770,6 +1829,39 @@ mod tests {
         THE_VIEWERS_ROOM
             .lock()
             .unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// The kept browser environment is let go of by `Engine → WebView2 PDF TTL`: `Away` follows
+    /// the published AFK answer, a time counts from the last viewer closing, `Never (0 seconds)`
+    /// drops it straight away, and `Indefinite` never lets go.
+    #[test]
+    fn a_warm_environment_is_let_go_by_the_ttl_setting_or_the_away_timer() {
+        assert!(
+            !warm_expired_for(EngineIdle::Away, false, Duration::from_secs(60 * 60)),
+            "while Explorer is reachable the default keeps the environment"
+        );
+        assert!(
+            warm_expired_for(EngineIdle::Away, true, Duration::ZERO),
+            "and the away timer ends it at once"
+        );
+        assert!(!warm_expired_for(
+            EngineIdle::Seconds(30),
+            true,
+            Duration::from_secs(29)
+        ));
+        assert!(warm_expired_for(
+            EngineIdle::Seconds(30),
+            true,
+            Duration::from_secs(30)
+        ));
+        assert!(
+            warm_expired_for(EngineIdle::Seconds(0), false, Duration::ZERO),
+            "Never (0 seconds) drops it as soon as the last viewer closes"
+        );
+        assert!(
+            !warm_expired_for(EngineIdle::Indefinite, true, Duration::from_secs(86_400)),
+            "an indefinite setting keeps it for the life of the run"
+        );
     }
 
     /// The road a pin's PDF is on may not become a white window: a viewer that never arrived is
@@ -2456,7 +2548,7 @@ mod tests {
         assert_eq!(
             let_go_of_the_ask(&mut asks, pdf, 22),
             0,
-            "the last ask ends the thread"
+            "the last ask leaves no viewer owed"
         );
     }
 

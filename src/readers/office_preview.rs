@@ -168,7 +168,20 @@ fn page_for(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
     };
 
     if pdf_preview::page_dimensions(&page).is_none() {
-        let name = if whole && engine.ranges_hover() {
+        // Which kept artifact the unreadable page was read from is what is given up: a ranged
+        // CLI engine's whole document, where the hover asked for that one conversion
+        // (see `cli_office_render::request`), stands in for the hover's page too.
+        let from_whole_artifact = if whole {
+            engine.ranges_hover()
+        } else if engine.is_cli() {
+            engine.ranges_hover()
+                && crate::engines::cli_office_render::whole_rendered_page(path, engine).as_deref()
+                    == Some(page.as_path())
+        } else {
+            engine == OfficeEngine::LibreOffice
+                && libreoffice_render::whole_rendered_page(path).as_deref() == Some(page.as_path())
+        };
+        let name = if from_whole_artifact {
             document_cache::whole_engine(engine.as_str())
         } else {
             engine.as_str().to_owned()

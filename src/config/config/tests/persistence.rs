@@ -160,6 +160,7 @@ fn a_file_the_app_wrote_is_one_it_reads_back_as_itself() {
         office_engine_idle: EngineIdle::Indefinite,
         beat_hz: BeatHz::Top(1200),
         webview_idle: EngineIdle::Seconds(60),
+        webview_pdf_idle: EngineIdle::Seconds(30),
         audio_scale: PreviewScale::Percent(20),
         ebook_scale: PreviewScale::Percent(25),
         image_background: TransparentBackground::Transparent,
@@ -937,6 +938,7 @@ const ANOTHER_VALUE: &[(&str, &str)] = &[
     ("webp_playback_fps", "30"),
     ("animated_fps_max", "120"),
     ("webview_idle", "30"),
+    ("webview_pdf_idle", "30"),
     ("zoom_background", "white"),
 ];
 

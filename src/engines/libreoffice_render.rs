@@ -238,6 +238,24 @@ pub fn available_in(config: &AppConfig) -> bool {
     program_in(config).is_some()
 }
 
+/// Whether a hover of a LibreOffice document asks for the whole document in one conversion
+/// instead of the ranged first page: where a pin of this document would start in Full Mode
+/// (see `AppConfig::pinned_document_starts_full`). The one conversion then answers both — the
+/// hover draws its first page from the whole PDF, and the pin opens the same artifact without
+/// a second launch — where a Full Mode pin of a page-only hover would otherwise commission
+/// another conversion of a document LibreOffice paginates in full either way.
+fn hover_asks_whole_in(config: &AppConfig) -> bool {
+    config.pinned_document_starts_full()
+}
+
+/// [`hover_asks_whole_in`] against the configuration in force.
+fn hover_asks_whole() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| hover_asks_whole_in(&config))
+        .unwrap_or(false)
+}
+
 /// The page already drawn for this version of the document, if there is one: a PDF the PDF path
 /// reads the way it reads any other.
 ///
@@ -246,10 +264,27 @@ pub fn available_in(config: &AppConfig) -> bool {
 /// hover that is waiting for one keeps asking it until the answer is there (see [`request`]).
 /// The page kept under this name is the hover's: its first page, where the conversion was
 /// asked for one page (see [`convert_filter`]).
+///
+/// A whole artifact the hover asked for is the hover's page too: the first page of the whole
+/// PDF is the page the card shows, so where the engine's own ranged name holds nothing the
+/// whole document stands in for it (see `hover_asks_whole_in`).
 pub fn rendered_page(path: &Path) -> Option<PathBuf> {
-    let page = document_cache::page(path, OfficeEngine::LibreOffice.as_str())?;
+    if let Some(page) = document_cache::page(path, OfficeEngine::LibreOffice.as_str()) {
+        if usable(&page) {
+            return Some(page.path);
+        }
+    }
 
-    usable(&page).then_some(page.path)
+    if let Some(page) = document_cache::page(
+        path,
+        &document_cache::whole_engine(OfficeEngine::LibreOffice.as_str()),
+    ) {
+        if usable(&page) {
+            return Some(page.path);
+        }
+    }
+
+    None
 }
 
 /// The whole document already converted for this version of it, if there is one: the
@@ -264,16 +299,38 @@ pub fn whole_rendered_page(path: &Path) -> Option<PathBuf> {
     usable(&page).then_some(page.path)
 }
 
-/// Whether the engine has already turned this version of the document down: the mark a
-/// conversion that wrote no page leaves where a page would have been.
+/// Whether the engine has already turned this version of the document down, under `config`:
+/// a hover page is not in hand and neither conversion that would answer it is coming.
 ///
 /// It is what a hover waiting on that document reads as "nothing is coming" — the spinner
 /// comes down rather than running out its wait — and what keeps the launch from being paid for
 /// a second time. A mark ages out, so a document that was undrawable for a while — locked, or
 /// half-copied, or read while a filter was still being installed — is asked about again (see
 /// `document_cache`).
+///
+/// A hover that asks for the whole document (see `hover_asks_whole_in`) is only turned down
+/// once the whole conversion has been refused and the first-page fallback beside it as well
+/// (see `rendered_whole_for_hover`): a whole refused alone leaves the first page still to try,
+/// and one refused after the first page succeeded is answered by that page.
+pub fn refused_in(config: &AppConfig, path: &Path) -> bool {
+    if rendered_page(path).is_some() {
+        return false;
+    }
+
+    let first_page_turned_down = document_cache::refused(path, OfficeEngine::LibreOffice.as_str());
+    if hover_asks_whole_in(config) {
+        first_page_turned_down && whole_refused(path)
+    } else {
+        first_page_turned_down
+    }
+}
+
+/// Whether the engine has already turned this version of the document down.
 pub fn refused(path: &Path) -> bool {
-    document_cache::refused(path, OfficeEngine::LibreOffice.as_str())
+    match CONFIG.lock() {
+        Ok(config) => refused_in(&config, path),
+        Err(_) => document_cache::refused(path, OfficeEngine::LibreOffice.as_str()),
+    }
 }
 
 /// Whether the engine has turned down the whole document for this version of it: a pin
@@ -288,13 +345,36 @@ pub fn whole_refused(path: &Path) -> bool {
 
 /// Ask the engine for a page for `path`.
 ///
+/// Where a pin would start in Full Mode (see `hover_asks_whole_in`), the hover asks for the
+/// whole document in one conversion — its page is the first page of that PDF, and the pin then
+/// opens the same kept artifact instead of commissioning a second conversion. Otherwise the
+/// hover asks for its ranged first page on its own, as it always did.
+///
 /// Nothing is waited on and nothing is answered: the conversion runs on the engine thread
 /// below, and what a caller watches for is the page appearing in the folder it is kept in,
 /// or the mark that says it is not coming. A hover that asked for one is replayed when it
-/// is there. The page asked for is the hover's first page: a hover shows one page, and the
-/// whole document is asked for only where a pin asks for it (see [`request_whole`]).
+/// is there.
 pub fn request(path: &Path) {
-    request_artifact(path, false);
+    if hover_asks_whole() {
+        request_whole_for_hover(path);
+    } else {
+        request_artifact(path, false);
+    }
+}
+
+/// Ask for the whole document on a hover's behalf, where one conversion is to serve both the
+/// hover's page and the pin's whole document (see `hover_asks_whole_in`).
+fn request_whole_for_hover(path: &Path) {
+    if !crate::formats::libre_formats::engine_page_kind(path).is_some() || !available() {
+        return;
+    }
+    if rendered_page(path).is_some() || refused(path) {
+        return;
+    }
+
+    schedule(path, |document| {
+        rendered_whole_for_hover(document);
+    });
 }
 
 /// Ask the engine for the whole document for `path`, for a pin that will open it in the PDF
@@ -322,15 +402,23 @@ fn request_artifact(path: &Path, whole: bool) {
         return;
     }
 
-    // An engine that has been inside one conversion for longer than any of them takes has
-    // stopped answering, so it is ended here rather than queued behind: what that frees is
-    // the seat this request needs, and the core the stuck one was holding.
+    schedule(path, move |document| {
+        rendered(document, whole);
+    });
+}
+
+/// Put one conversion of `path` on the engine thread.
+///
+/// An engine that has been inside one conversion for longer than any of them takes has stopped
+/// answering, so it is ended here rather than queued behind: what that frees is the seat this
+/// request needs, and the core the stuck one was holding.
+///
+/// A request for the document already being drawn is that request. One that arrives while
+/// another waits replaces it, the way the loader's slot does: the newest hover is the one the
+/// pointer is on, and a document whose hover has gone is one nobody is waiting for.
+fn schedule(path: &Path, work: impl FnOnce(&Path) + Send + 'static) {
     end_hung_engine();
 
-    // A request for the document already being drawn is that request. One that arrives
-    // while another waits replaces it, the way the loader's slot does: the newest hover is
-    // the one the pointer is on, and a document whose hover has gone is one nobody is
-    // waiting for.
     if supervisor::running_source(Adapter::LibreOffice).as_deref() == Some(path) {
         return;
     }
@@ -343,8 +431,7 @@ fn request_artifact(path: &Path, whole: bool) {
         // the loader contains one: one document's failure is that document's, and the
         // thread goes on to the next hover — a thread that died on one document would
         // take every document after it with it, in silence.
-        let _ =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rendered(&document, whole)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&document)));
     });
 }
 
@@ -717,6 +804,59 @@ fn let_go_if_expired() {
     if expired {
         let_go();
     }
+}
+
+/// The one-conversion hover of a LibreOffice document whose pins start in Full Mode: the whole
+/// document is converted first and kept under its `-full` name — which is the hover's page as
+/// much as the pin's document — and where that conversion is turned down the ranged first
+/// page is asked for instead, under the engine's own name.
+///
+/// A whole conversion refused while the first page still works is answered by that first
+/// page: the whole conversion is a way to answer both in one launch, never a reason to show
+/// nothing where a page could be drawn. A pin of such a document reads the whole refusal and
+/// keeps the first page standing (see `pdf_viewer::whole_pdf_is_owed`).
+fn rendered_whole_for_hover(path: &Path) -> Option<PathBuf> {
+    if let Some(kept) = rendered_page(path) {
+        return Some(kept);
+    }
+    let whole_turned_down = || whole_refused(path);
+    let both_turned_down =
+        || document_cache::refused(path, OfficeEngine::LibreOffice.as_str()) && whole_turned_down();
+    if both_turned_down() {
+        return None;
+    }
+
+    let program = program()?;
+
+    // One engine at a time, and the seat is held across the conversion: LibreOffice's
+    // profile is a single seat, so a second run beside the first would wait on it anyway.
+    // A conversion in flight has had its chance by the give-up, so the seat is waited for
+    // with the conversion ended rather than for as long as the bound below allows.
+    end_hung_engine();
+
+    let _seat = CONVERTING.lock().ok()?;
+    if let Some(kept) = rendered_page(path) {
+        return Some(kept);
+    }
+    if both_turned_down() {
+        return None;
+    }
+
+    if !whole_turned_down() {
+        if let Some(page) = convert(&program, path, true) {
+            return Some(page.path);
+        }
+        document_cache::refuse(path, &artifact_engine(true));
+    }
+
+    if !document_cache::refused(path, OfficeEngine::LibreOffice.as_str()) {
+        if let Some(page) = convert(&program, path, false) {
+            return Some(page.path);
+        }
+        document_cache::refuse(path, &artifact_engine(false));
+    }
+
+    None
 }
 
 /// Convert a document whose page is not kept yet, and keep what the engine drew.

@@ -386,5 +386,6 @@
   "tray.video_hw_accel": "Akselerasi Perangkat Keras (Hanya MPV)",
   "tray.volume": "Volume",
   "tray.webview_idle": "TTL WebView2",
+  "tray.webview_pdf_idle": "TTL PDF WebView2",
   "tray.zoom_background": "Latar Belakang Zoom"
 }

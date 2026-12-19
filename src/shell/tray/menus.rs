@@ -52,8 +52,9 @@ use super::ids::{
     ID_TRAY_TYPE_VIDEOS, ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
     ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
     ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
-    ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES,
-    OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, TRAY_LANGUAGES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_WEBVIEW_PDF_IDLE_BASE, ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB,
+    MAX_TRAY_CUSTOM_THEMES, OTHERS_CACHE_SIZE_CHOICES_MB, TRAY_CUSTOM_THEMES, TRAY_LANGUAGES,
+    ZOOM_BACKGROUND_CHOICES,
 };
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
@@ -2151,6 +2152,16 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.webview_idle"),
         ID_TRAY_WEBVIEW_IDLE_BASE,
         webview_idle,
+        webview_preview::is_available(),
+    );
+
+    let webview_pdf_idle = snap.webview_pdf_idle;
+
+    append_engine_idle_menu(
+        engine_menu,
+        &crate::lang::tr!("tray.webview_pdf_idle"),
+        ID_TRAY_WEBVIEW_PDF_IDLE_BASE,
+        webview_pdf_idle,
         webview_preview::is_available(),
     );
 

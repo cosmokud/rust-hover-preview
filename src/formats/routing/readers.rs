@@ -64,13 +64,17 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
 
             match chosen {
                 Some(OfficeEngine::LibreOffice) => {
-                    libreoffice_render::available_in(config) && !libreoffice_render::refused(path)
+                    libreoffice_render::available_in(config)
+                        && !libreoffice_render::refused_in(config, path)
                 }
                 Some(engine) if engine.is_cli() => {
                     cli_office_render::available_in(config, engine)
-                        && !cli_office_render::refused(path, engine)
+                        && !cli_office_render::refused_in(config, path, engine)
                 }
-                _ => libreoffice_render::available_in(config) && !libreoffice_render::refused(path),
+                _ => {
+                    libreoffice_render::available_in(config)
+                        && !libreoffice_render::refused_in(config, path)
+                }
             }
         }
         Reader::ImageMagick => {

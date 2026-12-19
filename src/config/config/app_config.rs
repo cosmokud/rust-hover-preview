@@ -807,6 +807,13 @@ pub struct AppConfig {
     /// one is a browser start, and pointing a warm one at another document is a few
     /// milliseconds, so what this buys is every hover after the first.
     pub webview_idle: EngineIdle,
+    /// How long the WebView2 environment a pinned PDF is drawn by is kept after the last
+    /// pin's viewer closes, which is the tray's `Engine → WebView2 PDF TTL` setting.
+    ///
+    /// Only the browser environment is kept — the controller and its window belong to the
+    /// pin and close with it — so beginning another Full Mode pin skips the browser start
+    /// while a kept environment is warm (see `pdf_viewer`).
+    pub webview_pdf_idle: EngineIdle,
     /// How long Explorer has to be out of reach before an engine set to `Away` is let go,
     /// which is the tray's `Engine → AFK Timer` setting.
     ///
@@ -1138,6 +1145,7 @@ impl Default for AppConfig {
             f3d_idle: EngineIdle::Away,
             office_engine_idle: EngineIdle::Away,
             webview_idle: EngineIdle::Away,
+            webview_pdf_idle: EngineIdle::Away,
             afk_timer_seconds: DEFAULT_AFK_TIMER_SECS,
             decode_budget_gb: DEFAULT_DECODE_BUDGET_GB,
             animated_webp_budget_mb: DEFAULT_ANIMATED_WEBP_BUDGET_MB,
