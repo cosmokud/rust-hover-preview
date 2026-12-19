@@ -371,6 +371,33 @@ fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
     assert!(hover_asks_whole_in(&solo_full));
 }
 
+/// An Office family the condense path covers keeps its hover on the ranged first page even
+/// where a pin starts in Full Mode: condensing only makes the hover faster, and the whole
+/// document is the pin's own conversion on take-up. A format no condense reader covers keeps
+/// the one-conversion Full Mode hover.
+#[test]
+fn a_condensable_office_document_keeps_its_hover_on_the_first_page() {
+    let defaults = AppConfig::default();
+    for name in ["report.docx", "book.xlsx", "deck.pptx", "legacy.doc"] {
+        assert!(
+            hover_asks_whole_in(&defaults),
+            "{name} would ask whole in Full Mode without condensing"
+        );
+        assert!(
+            !hover_asks_whole_for(&defaults, Path::new(name)),
+            "{name} is condensed for a hover, never asked whole"
+        );
+    }
+    assert!(
+        hover_asks_whole_for(&defaults, Path::new("drawing.cdr")),
+        "a format the condense path does not cover keeps the one-conversion hover"
+    );
+    assert!(
+        hover_asks_whole_for(&defaults, Path::new("paper.odt")),
+        "an OpenDocument format keeps the one-conversion hover"
+    );
+}
+
 /// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's page
 /// too: `rendered_page` answers with it where the engine's own ranged name holds nothing, and
 /// prefers the ranged page where both are kept, while the pin's `whole_rendered_page` always
@@ -494,4 +521,20 @@ fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
     );
     clear(&refused_whole_only);
     let _ = std::fs::remove_file(&refused_whole_only);
+
+    let condensable = folder.join("condensable.docx");
+    std::fs::write(&condensable, b"a document").expect("a written document");
+    clear(&condensable);
+    document_cache::refuse(&condensable, &whole_name);
+    assert!(
+        !refused_in(&full_on, &condensable),
+        "a condensed Office hover never asks whole, so a whole refusal is not its answer"
+    );
+    document_cache::refuse(&condensable, &first_name);
+    assert!(
+        refused_in(&full_on, &condensable),
+        "its ranged first page turned down is the hover turned down"
+    );
+    clear(&condensable);
+    let _ = std::fs::remove_file(&condensable);
 }

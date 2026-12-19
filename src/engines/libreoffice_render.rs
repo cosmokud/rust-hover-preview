@@ -232,15 +232,27 @@ pub fn available_in(config: &AppConfig) -> bool {
 /// hover draws its first page from the whole PDF, and the pin opens the same artifact without
 /// a second launch — where a Full Mode pin of a page-only hover would otherwise commission
 /// another conversion of a document LibreOffice paginates in full either way.
+///
+/// An Office document whose family `office_condense` handles never takes that road: its hover
+/// is the condensed first page, and a Full Mode pin commissions the whole document on take-up
+/// if it needs one. Asking for the whole document here would bypass condensing and make the
+/// hover pay for every page again.
 fn hover_asks_whole_in(config: &AppConfig) -> bool {
     config.pinned_document_starts_full()
 }
 
-/// [`hover_asks_whole_in`] against the configuration in force.
-fn hover_asks_whole() -> bool {
+/// Whether a hover of `path` asks for the whole document in one conversion: the Full Mode
+/// one-conversion road (see [`hover_asks_whole_in`]) for the formats condensing does not
+/// cover, never for an Office family it does.
+fn hover_asks_whole_for(config: &AppConfig, path: &Path) -> bool {
+    hover_asks_whole_in(config) && crate::engines::office_condense::family_of(path).is_none()
+}
+
+/// [`hover_asks_whole_for`] against the configuration in force.
+fn hover_asks_whole(path: &Path) -> bool {
     CONFIG
         .lock()
-        .map(|config| hover_asks_whole_in(&config))
+        .map(|config| hover_asks_whole_for(&config, path))
         .unwrap_or(false)
 }
 
@@ -306,7 +318,7 @@ pub fn refused_in(config: &AppConfig, path: &Path) -> bool {
     }
 
     let first_page_turned_down = document_cache::refused(path, OfficeEngine::LibreOffice.as_str());
-    if hover_asks_whole_in(config) {
+    if hover_asks_whole_for(config, path) {
         first_page_turned_down && whole_refused(path)
     } else {
         first_page_turned_down
@@ -333,17 +345,18 @@ pub fn whole_refused(path: &Path) -> bool {
 
 /// Ask the engine for a page for `path`.
 ///
-/// Where a pin would start in Full Mode (see `hover_asks_whole_in`), the hover asks for the
+/// Where a pin would start in Full Mode (see `hover_asks_whole_for`), the hover asks for the
 /// whole document in one conversion — its page is the first page of that PDF, and the pin then
 /// opens the same kept artifact instead of commissioning a second conversion. Otherwise the
-/// hover asks for its ranged first page on its own, as it always did.
+/// hover asks for its ranged first page on its own, as it always did, condensed where this app
+/// can make one.
 ///
 /// Nothing is waited on and nothing is answered: the conversion runs on the engine thread
 /// below, and what a caller watches for is the page appearing in the folder it is kept in,
 /// or the mark that says it is not coming. A hover that asked for one is replayed when it
 /// is there.
 pub fn request(path: &Path) {
-    if hover_asks_whole() {
+    if hover_asks_whole(path) {
         request_whole_for_hover(path);
     } else {
         request_artifact(path, false);

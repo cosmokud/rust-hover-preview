@@ -17,7 +17,10 @@
 //!
 //! Condensing is for a hover's first page only. A pin or a Full Mode request that asks an
 //! engine for the whole document keeps using the original source unchanged, and every
-//! failure in here is answered with `None` so the caller falls back to that original.
+//! failure in here is answered with `None` so the caller falls back to that original. The
+//! engine callers keep a hover on its ranged first page for every family handled here, even
+//! where a pin starts in Full Mode, so condensing is never bypassed by the one-conversion
+//! whole-document hover; the pin commissions the whole document separately on take-up.
 
 mod excel;
 mod legacy_doc;

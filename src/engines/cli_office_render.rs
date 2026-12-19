@@ -231,17 +231,30 @@ fn artifact_engine(engine: OfficeEngine, whole: bool) -> String {
 /// a second launch — where a Full Mode pin of a page-only hover would otherwise commission
 /// another conversion of a document the engine lays out in full either way.
 ///
+/// An Office document whose family `office_condense` handles never takes that road: its hover
+/// is the condensed first page, and a Full Mode pin commissions the whole document on take-up
+/// if it needs one. Asking for the whole document here would bypass condensing and make the
+/// hover pay for every slide, sheet or page again.
+///
 /// ONLYOFFICE's one conversion is its whole document already, and Microsoft Office exports one
 /// page by design: neither is ranged, so neither has a choice to make here.
 fn hover_asks_whole_in(config: &AppConfig, engine: OfficeEngine) -> bool {
     engine.is_cli() && ranges_hover(engine) && config.pinned_document_starts_full()
 }
 
-/// [`hover_asks_whole_in`] against the configuration in force.
-fn hover_asks_whole(engine: OfficeEngine) -> bool {
+/// Whether a hover of `path` and `engine` asks for the whole document in one conversion: the
+/// Full Mode one-conversion road (see [`hover_asks_whole_in`]) for the formats condensing does
+/// not cover, never for an Office family it does.
+fn hover_asks_whole_for(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool {
+    hover_asks_whole_in(config, engine)
+        && crate::engines::office_condense::family_of(path).is_none()
+}
+
+/// [`hover_asks_whole_for`] against the configuration in force.
+fn hover_asks_whole(path: &Path, engine: OfficeEngine) -> bool {
     CONFIG
         .lock()
-        .map(|config| hover_asks_whole_in(&config, engine))
+        .map(|config| hover_asks_whole_for(&config, path, engine))
         .unwrap_or(false)
 }
 
@@ -296,7 +309,7 @@ pub fn refused_in(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool
     }
 
     let first_page_turned_down = document_cache::refused(path, engine.as_str());
-    if hover_asks_whole_in(config, engine) {
+    if hover_asks_whole_for(config, path, engine) {
         first_page_turned_down && document_cache::refused(path, &artifact_engine(engine, true))
     } else {
         first_page_turned_down
@@ -325,16 +338,16 @@ pub fn whole_refused(path: &Path, engine: OfficeEngine) -> bool {
 /// Ask the engine for a page for `path`.
 ///
 /// Where a pin would start in Full Mode and the engine ranges its hover (see
-/// `hover_asks_whole_in`), the hover asks for the whole document in one conversion — its
+/// `hover_asks_whole_for`), the hover asks for the whole document in one conversion — its
 /// page is the first page of that PDF, and the pin then opens the same kept artifact instead
 /// of commissioning a second conversion. Otherwise the hover asks for its ranged first page
-/// on its own, as it always did.
+/// on its own, as it always did, condensed where this app can make one.
 ///
 /// Nothing is waited on: the conversion runs on the worker above, and what a caller watches
 /// for is the page appearing in the folder it is kept in, or the mark that says it is not
 /// coming.
 pub fn request(path: &Path, engine: OfficeEngine) {
-    if hover_asks_whole(engine) {
+    if hover_asks_whole(path, engine) {
         request_whole_for_hover(path, engine);
     } else {
         request_artifact(path, engine, false);
@@ -1065,6 +1078,33 @@ mod tests {
         assert!(hover_asks_whole_in(&solo_full, OfficeEngine::WordCraft));
     }
 
+    /// An Office family the condense path covers keeps its hover on the ranged first page
+    /// even where a pin starts in Full Mode: condensing only makes the hover faster, and the
+    /// whole document is the pin's own conversion on take-up. A format no condense reader
+    /// covers keeps the one-conversion Full Mode hover.
+    #[test]
+    fn a_condensable_office_document_keeps_its_hover_on_the_first_page() {
+        let defaults = AppConfig::default();
+        for (name, engine) in [
+            ("talk.pptx", OfficeEngine::DeckCraft),
+            ("book.xlsx", OfficeEngine::GridCraft),
+            ("report.docx", OfficeEngine::WordCraft),
+        ] {
+            assert!(
+                hover_asks_whole_in(&defaults, engine),
+                "{name} would ask whole in Full Mode without condensing"
+            );
+            assert!(
+                !hover_asks_whole_for(&defaults, Path::new(name), engine),
+                "{name} is condensed for a hover, never asked whole"
+            );
+        }
+        assert!(
+            hover_asks_whole_for(&defaults, Path::new("paper.odt"), OfficeEngine::WordCraft),
+            "a format the condense path does not cover keeps the one-conversion hover"
+        );
+    }
+
     /// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's
     /// page too: `rendered_page` answers with it where the engine's own ranged name holds
     /// nothing, and prefers the ranged page where both are kept, while the pin's
@@ -1146,7 +1186,7 @@ mod tests {
             }
         };
 
-        let refused_both = folder.join("refused-both.docx");
+        let refused_both = folder.join("refused-both.odt");
         std::fs::write(&refused_both, b"a document").expect("a written document");
         clear(&refused_both);
         assert!(!refused_in(&full_on, &refused_both, engine));
@@ -1174,7 +1214,7 @@ mod tests {
         clear(&refused_both);
         let _ = std::fs::remove_file(&refused_both);
 
-        let refused_whole_only = folder.join("refused-whole-only.docx");
+        let refused_whole_only = folder.join("refused-whole-only.odt");
         std::fs::write(&refused_whole_only, b"a document").expect("a written document");
         clear(&refused_whole_only);
         document_cache::refuse(&refused_whole_only, &whole_name);
@@ -1189,5 +1229,21 @@ mod tests {
         );
         clear(&refused_whole_only);
         let _ = std::fs::remove_file(&refused_whole_only);
+
+        let condensable = folder.join("condensable.docx");
+        std::fs::write(&condensable, b"a document").expect("a written document");
+        clear(&condensable);
+        document_cache::refuse(&condensable, &whole_name);
+        assert!(
+            !refused_in(&full_on, &condensable, engine),
+            "a condensed Office hover never asks whole, so a whole refusal is not its answer"
+        );
+        document_cache::refuse(&condensable, engine.as_str());
+        assert!(
+            refused_in(&full_on, &condensable, engine),
+            "its ranged first page turned down is the hover turned down"
+        );
+        clear(&condensable);
+        let _ = std::fs::remove_file(&condensable);
     }
 }
