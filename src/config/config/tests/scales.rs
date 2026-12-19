@@ -1418,6 +1418,65 @@ fn affect_always_on_top_switches_default_and_round_trip_through_ini() {
     assert!(read_back.pin_shortcuts_global_mode_affect_always_on_top);
 }
 
+/// `Pin Mode → Shortcuts` offers two radio answers and starts at `Explorer Only`: the mode key
+/// and both older booleans default consistently, a file written before the mode key existed
+/// reads its `pin_shortcuts_global_mode` switch into the mode, and both forms round-trip.
+#[test]
+fn pin_shortcuts_mode_defaults_to_explorer_only_and_reads_the_older_switches() {
+    let defaults = AppConfig::default();
+    assert_eq!(defaults.pin_shortcuts_mode, DEFAULT_PIN_SHORTCUTS_MODE);
+    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::ExplorerOnly);
+    assert_eq!(
+        defaults.pin_shortcuts_mode_in_force(),
+        PinShortcutsMode::ExplorerOnly
+    );
+    assert!(!defaults.pin_shortcuts_global_mode);
+    assert_eq!(
+        defaults.pin_shortcuts_explorer_only,
+        DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY
+    );
+    assert!(defaults.pin_shortcuts_explorer_only);
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    let read = read_file(&mut older);
+    assert_eq!(
+        read.pin_shortcuts_mode_in_force(),
+        PinShortcutsMode::ExplorerOnly
+    );
+    assert!(read.pin_shortcuts_explorer_only);
+
+    let mut older_global = Ini::new();
+    older_global.set(
+        CONFIG_SECTION,
+        "pin_shortcuts_global_mode",
+        Some("true".to_string()),
+    );
+    let read = read_file(&mut older_global);
+    assert_eq!(read.pin_shortcuts_mode_in_force(), PinShortcutsMode::Global);
+    assert!(read.pin_shortcuts_global_mode);
+    assert!(!read.pin_shortcuts_explorer_only);
+
+    for mode in [PinShortcutsMode::Global, PinShortcutsMode::ExplorerOnly] {
+        let config = AppConfig {
+            pin_shortcuts_mode: mode,
+            pin_shortcuts_global_mode: mode == PinShortcutsMode::Global,
+            pin_shortcuts_explorer_only: mode == PinShortcutsMode::ExplorerOnly,
+            ..AppConfig::default()
+        };
+        let text = ordered_text(&config.to_ini());
+        let mut read_back = Ini::new();
+        read_back.read(text).expect("valid ini");
+        assert_eq!(
+            read_back.get(CONFIG_SECTION, "pin_shortcuts_mode"),
+            Some(mode.as_str().to_string())
+        );
+        let read_back = read_file(&mut read_back);
+        assert_eq!(read_back.pin_shortcuts_mode, mode);
+        assert_eq!(read_back.pin_shortcuts_mode_in_force(), mode);
+    }
+}
+
 /// The Preview Mode submenu's four answers and the toggle key's three targets, each from its
 /// own key, with the mode the gate in front of both switches and the target naming what the
 /// toggle key flips under it. A file written before either existed reads as `Both` and a hover

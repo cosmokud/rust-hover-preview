@@ -908,13 +908,17 @@ pub fn run_preview_window() {
             // feature was off is not acted on when it comes back on.
             let pin_presses = crate::app::seam::take_presses();
             if pin_presses > 0 && pin_invocation_allowed() {
+                let foreground = GetForegroundWindow();
+                let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
+                let shortcuts_mode = pin_shortcuts_mode();
                 if pinned() {
-                    // `Global Mode` is what the pin key has beyond the focused pin, and the two
-                    // bounds on it are the same for both answers below: a detached window is
-                    // immune to it, and an always-on-top pin is reached only where its own
-                    // `Affect Always On Top` row says so (see `global_mode_reaches_the_pin`).
-                    let global_mode = global_mode_reaches_the_pin(
-                        pin_shortcuts_global_mode(),
+                    // `Global Mode` and `Explorer Only` are what the pin key has beyond the focused
+                    // pin, and the bounds on it are the same for both answers below: a detached
+                    // window is immune to either, and an always-on-top pin is reached only where
+                    // its own `Affect Always On Top` row says so (see `shortcut_reaches_the_pin`).
+                    let shortcut_reach = shortcut_reaches_the_pin(
+                        shortcuts_mode,
+                        explorer_focused,
                         crate::app::detach::is_detached(),
                         pin_always_on_top(),
                         pin_shortcuts_global_mode_affect_always_on_top(),
@@ -922,12 +926,12 @@ pub fn run_preview_window() {
                     if pin_is_collapsed() {
                         // A bubble is a window the user put away on purpose, so the key that put
                         // it away is the key that brings it back — where the keyboard is in
-                        // Explorer, on the file picked behind it, and anywhere under `Global
-                        // Mode` (see `pin_key_restores_bubble` and `pin_bubble_pick`).
+                        // Explorer, on the file picked behind it, and anywhere the shortcut mode
+                        // reaches (see `pin_key_restores_bubble` and `pin_bubble_pick`).
                         if pin_key_restores_bubble(
                             true,
-                            crate::shell::window_classes::the_foreground_is_explorer(),
-                            global_mode,
+                            explorer_focused,
+                            shortcut_reach,
                             pin_bubble::bubble_is_focused(),
                         ) {
                             // The window comes back only where the swap has room to be made in the
@@ -953,9 +957,9 @@ pub fn run_preview_window() {
                         // close `Esc` and the close button ask for. A pin the user is already in
                         // answers its own keyboard (see `pinned_key_command`), so what arrives
                         // here is a mouse pin button pressed over a focused pin, or either half of
-                        // the key pressed while the pin does not hold the keyboard — which only
-                        // `Global Mode` lets answer it (see `pin_key_closes_the_pin`).
-                        let foreground = GetForegroundWindow();
+                        // the key pressed while the pin does not hold the keyboard — which the
+                        // shortcut mode lets answer it where its reach says so (see
+                        // `pin_key_closes_the_pin`).
                         let focused = the_pin_holds_the_keyboard(foreground.0 as u64);
                         let document_window_focused =
                             crate::engines::pdf_viewer::a_documents_window(foreground);
@@ -965,7 +969,7 @@ pub fn run_preview_window() {
                             focused && current_media_type_try() == Some(MediaType::Model);
                         if pin_key_closes_the_pin(
                             focused,
-                            global_mode,
+                            shortcut_reach,
                             document_window_focused,
                             pin_shortcuts_prioritize(),
                             model_band,
@@ -973,6 +977,12 @@ pub fn run_preview_window() {
                             pin_request = Some(end_pin_state(Reason::Closed));
                         }
                     }
+                } else if shortcuts_mode == PinShortcutsMode::ExplorerOnly && !explorer_focused {
+                    // **`Explorer Only` keeps the pin key the listing's.** With no pin up, a press
+                    // in another program does nothing here, exactly as a press of the same key in a
+                    // mode that does not own it; the cold file the hook published is spent so a
+                    // later press in a listing cannot answer with this one's name.
+                    let _ = take_the_cold_pins_file();
                 } else if f3d_player::the_press_over_a_model_is_the_engines() {
                     // **A middle press over a model's own window is the engine's**, and not also a
                     // pin: f3d's window is the one under the pointer, so the press is delivered to

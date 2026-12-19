@@ -108,6 +108,8 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "pin_out_of_focus",
             "pin_out_of_focus_affect_always_on_top",
             "pin_scaling_mode",
+            "pin_shortcuts_mode",
+            "pin_shortcuts_explorer_only",
             "pin_shortcuts_global_mode",
             "pin_shortcuts_global_mode_affect_always_on_top",
             "pin_shortcuts_prioritize",

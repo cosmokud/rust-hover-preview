@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Do zmiany rozmiaru",
   "tray.pin_scaling.use_scaling_settings": "Użyj ustawień skalowania",
   "tray.pin_shortcuts_global_mode": "Tryb globalny",
+  "tray.pin_shortcuts_explorer_only": "Tylko Eksplorator",
   "tray.pin_shortcuts_prioritize": "Nadaj priorytet skrótom",
   "tray.pin_update": "Aktualizuj podgląd",
   "tray.pin_update_move_to_top": "Przenieś na wierzch",

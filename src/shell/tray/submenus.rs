@@ -25,23 +25,25 @@ use super::ids::{
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
     ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
-    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
-    ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK,
-    OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES,
-    TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
+    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES,
+    OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
+    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
     AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinMinimizeTo,
-    PinNavFileTypes, PinOutOfFocus, PinScalingMode, PreviewMode, PreviewScale, ToggleKeyTarget,
-    TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
-    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE,
-    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
-    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
-    DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
-    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_SCALING_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
+    PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale,
+    ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS,
+    DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
+    DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_MINIMIZE_TO,
+    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE,
+    DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OUT_OF_FOCUS,
+    DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -548,13 +550,23 @@ pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, &crate::lang::tr!("tray.qol"));
 }
 
-/// What the `Shortcuts` submenu's rows are called, in the order the submenu lists them: whether
-/// the pin key wins where a file's own Space shortcut collides with it, and the pin key's reach
-/// beyond the focused pin window with the row beneath it for always-on-top pins (see
-/// `append_pin_shortcuts_menu`).
-///
+/// What a `Shortcuts` mode row is called, with the answer the app starts at marked as the
+/// default (see `default_label` and `PinShortcutsMode`).
+pub(super) fn pin_shortcuts_mode_label(choice: PinShortcutsMode) -> String {
+    let label = match choice {
+        PinShortcutsMode::Global => crate::lang::tr!("tray.pin_shortcuts_global_mode"),
+        PinShortcutsMode::ExplorerOnly => crate::lang::tr!("tray.pin_shortcuts_explorer_only"),
+    };
+
+    default_label(&label, choice == DEFAULT_PIN_SHORTCUTS_MODE)
+}
+
 pub(super) fn pin_shortcuts_global_mode_label() -> String {
-    crate::lang::tr!("tray.pin_shortcuts_global_mode")
+    pin_shortcuts_mode_label(PinShortcutsMode::Global)
+}
+
+pub(super) fn pin_shortcuts_explorer_only_label() -> String {
+    pin_shortcuts_mode_label(PinShortcutsMode::ExplorerOnly)
 }
 
 pub(super) fn pin_shortcuts_prioritize_label() -> String {
@@ -566,19 +578,18 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 ///
 /// `Prioritize Shortcuts` is off, so a Space the file has a shortcut for — a video's pause, a
 /// sound's hold, a document page's scroll — stays the file's; on, the pin key is the pin's own
-/// wherever the two collide and those shortcuts are disabled. A rule separates it from
-/// `Global Mode`, which is off where the app starts: on, pressing the pin key again closes a
-/// standing pin (or brings a bubble back) from wherever the user happens to be, in `Pin Mode
-/// Only` and in `Both Mode` alike; off, the pin key is the pin's own only while the pin holds the
-/// keyboard. Beneath `Global Mode` is `Affect Always On Top`, on where the app starts and greyed
-/// while `Global Mode` is off: ticked, global mode also reaches a pin whose `Always on Top` row is
-/// on; unticked, such a pin is answered only while it holds the keyboard — the same immunity a
-/// detached window has. All are plain switches rather than a choice, so none carries the default
-/// mark.
+/// wherever the two collide and those shortcuts are disabled. A rule separates it from the two
+/// radio answers of the pin key's reach: `Global Mode`, in which pressing the pin key again
+/// closes a standing pin (or brings a bubble back) from wherever the user happens to be, and
+/// `Explorer Only` (the default), in which the same answer is given only while Explorer or
+/// another supported listing is in the foreground — in `Pin Mode Only` and in `Both Mode` alike.
+/// Beneath the pair is `Affect Always On Top`, on where the app starts and applying to both
+/// modes: ticked, the mode also reaches a pin whose `Always on Top` row is on; unticked, such a
+/// pin is answered only while it holds the keyboard — the same immunity a detached window has.
 pub(super) fn append_pin_shortcuts_menu(
     parent: HMENU,
-    global_mode: bool,
-    global_mode_affect_always_on_top: bool,
+    mode: PinShortcutsMode,
+    affect_always_on_top: bool,
     prioritize: bool,
     pin_key: &str,
 ) {
@@ -593,26 +604,32 @@ pub(super) fn append_pin_shortcuts_menu(
         &pin_shortcuts_prioritize_label(),
     );
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-    append_labeled_item(
-        menu,
+    let mode_flag = |candidate: PinShortcutsMode| {
         MF_STRING
-            | if global_mode {
-                MF_CHECKED
+            | if mode == candidate {
+                MF_CHECKED | MF_RADIOCHECK
             } else {
                 MF_UNCHECKED
-            },
+            }
+    };
+    append_labeled_item(
+        menu,
+        mode_flag(PinShortcutsMode::Global),
         ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
         &pin_shortcuts_global_mode_label(),
     );
-    let mut affect_flags = MF_STRING
-        | if global_mode_affect_always_on_top {
+    append_labeled_item(
+        menu,
+        mode_flag(PinShortcutsMode::ExplorerOnly),
+        ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY,
+        &pin_shortcuts_explorer_only_label(),
+    );
+    let affect_flags = MF_STRING
+        | if affect_always_on_top {
             MF_CHECKED
         } else {
             MF_UNCHECKED
         };
-    if !global_mode {
-        affect_flags |= MF_GRAYED;
-    }
     append_labeled_item(
         menu,
         affect_flags,

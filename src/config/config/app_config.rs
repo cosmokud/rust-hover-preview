@@ -31,9 +31,9 @@ use super::defaults::{
 };
 use super::setting_types::{
     AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, OfficeFallback,
-    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PreviewMode,
-    PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine,
-    DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
+    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
+    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
+    VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
     DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
     DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
@@ -46,7 +46,8 @@ use super::setting_types::{
     DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
     DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
     DEFAULT_PIN_PAUSE_AUDIO, DEFAULT_PIN_PAUSE_VIDEO, DEFAULT_PIN_SCALING_MODE,
-    DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE, DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+    DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY, DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
+    DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP, DEFAULT_PIN_SHORTCUTS_MODE,
     DEFAULT_PIN_SHORTCUTS_PRIORITIZE, DEFAULT_PIN_UPDATE_ENABLED, DEFAULT_PIN_UPDATE_MOVE_TO_TOP,
     DEFAULT_PIN_UPDATE_ON_HOVER, DEFAULT_PREVIEW_MODE, DEFAULT_TEXT_SCALE,
     DEFAULT_TOGGLE_KEY_TARGET, DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE, DEFAULT_VECTOR_BACKGROUND,
@@ -221,15 +222,23 @@ pub struct AppConfig {
     /// ticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Out of Focus → Affect Always On Top`).
     pub pin_out_of_focus_affect_always_on_top: bool,
-    /// Whether the pin mode shortcut works globally rather than only while the pin window holds
-    /// the keyboard: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
+    /// Which windows the pin mode shortcut reaches beyond the focused pin: `Global` or
+    /// `ExplorerOnly` (see `DEFAULT_PIN_SHORTCUTS_MODE` and `Pin Mode → Shortcuts`). The two
+    /// older switches beside it are kept in step with this one.
+    pub pin_shortcuts_mode: PinShortcutsMode,
+    /// Whether the pin mode shortcut works globally rather than only while a supported listing is
+    /// in the foreground: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
-    /// Whether `Global Mode` also answers an `Always on Top` pin that does not hold the keyboard:
-    /// on where the app starts, so an always-on-top pin is answered like any other pin unless the
-    /// row beneath `Global Mode` is unticked (see
-    /// `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
-    /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
+    /// Whether `Explorer Only` is the pin shortcut's mode: on where the app starts, so the pin
+    /// key answers an unfocused pin only while Explorer or another supported listing is in front
+    /// (see `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
+    pub pin_shortcuts_explorer_only: bool,
+    /// Whether the pin shortcut's mode (`Global Mode` or `Explorer Only`) also answers an
+    /// `Always on Top` pin that does not hold the keyboard: on where the app starts, so an
+    /// always-on-top pin is answered like any other pin unless the row beneath the mode is
+    /// unticked (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
+    /// `Pin Mode → Shortcuts → Affect Always On Top`).
     pub pin_shortcuts_global_mode_affect_always_on_top: bool,
     /// Whether the pin mode shortcut wins over a conflicting Space shortcut of the file on screen
     /// (a video's pause, a sound's hold, a document's scroll): off where the app starts, so the
@@ -1009,7 +1018,9 @@ impl Default for AppConfig {
             pin_nav_audio: DEFAULT_PIN_NAV_AUDIO,
             pin_nav_others: DEFAULT_PIN_NAV_OTHERS,
             pin_ctrl_right_click_menu: DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+            pin_shortcuts_mode: DEFAULT_PIN_SHORTCUTS_MODE,
             pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
+            pin_shortcuts_explorer_only: DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY,
             pin_shortcuts_global_mode_affect_always_on_top:
                 DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
             pin_shortcuts_prioritize: DEFAULT_PIN_SHORTCUTS_PRIORITIZE,
@@ -1147,6 +1158,18 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` when the
+    /// mode or the older `pin_shortcuts_global_mode` switch says so, and `Explorer Only`
+    /// otherwise. The menu and the press both read this one answer, so the bullet and the
+    /// behaviour cannot disagree when a hand-edited file carries the keys inconsistently.
+    pub fn pin_shortcuts_mode_in_force(&self) -> PinShortcutsMode {
+        if self.pin_shortcuts_global_mode || self.pin_shortcuts_mode == PinShortcutsMode::Global {
+            PinShortcutsMode::Global
+        } else {
+            PinShortcutsMode::ExplorerOnly
+        }
+    }
+
     /// Whether a hover may be *raised*: the mode allows one and the toggle key's hover gate is on.
     ///
     /// An invocation answer, asked where a preview would be raised — never by the machinery

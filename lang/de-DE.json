@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Bis Größe geändert",
   "tray.pin_scaling.use_scaling_settings": "Skalierungseinstellungen verwenden",
   "tray.pin_shortcuts_global_mode": "Globaler Modus",
+  "tray.pin_shortcuts_explorer_only": "Nur Explorer",
   "tray.pin_shortcuts_prioritize": "Tastenkürzel priorisieren",
   "tray.pin_update": "Vorschau aktualisieren",
   "tray.pin_update_move_to_top": "Nach oben verschieben",

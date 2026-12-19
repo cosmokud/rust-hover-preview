@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Đến khi đổi kích thước",
   "tray.pin_scaling.use_scaling_settings": "Dùng thiết lập tỉ lệ",
   "tray.pin_shortcuts_global_mode": "Chế độ toàn cục",
+  "tray.pin_shortcuts_explorer_only": "Chỉ File Explorer",
   "tray.pin_shortcuts_prioritize": "Ưu tiên phím tắt",
   "tray.pin_update": "Cập nhật bản xem trước",
   "tray.pin_update_move_to_top": "Chuyển lên trên cùng",

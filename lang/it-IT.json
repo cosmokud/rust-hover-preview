@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Fino al ridimensionamento",
   "tray.pin_scaling.use_scaling_settings": "Usa impostazioni di ridimensionamento",
   "tray.pin_shortcuts_global_mode": "Modalità globale",
+  "tray.pin_shortcuts_explorer_only": "Solo Explorer",
   "tray.pin_shortcuts_prioritize": "Dai priorità alle scorciatoie",
   "tray.pin_update": "Aggiorna anteprima",
   "tray.pin_update_move_to_top": "Porta in cima",

@@ -594,25 +594,25 @@ pub(in super::super) fn toggle_pin_ctrl_right_click_menu() {
     });
 }
 
-/// Whether the pin key answers a pin window that is not focused, from
-/// `Pin Mode → Shortcuts → Global Mode`.
+/// Select `Global Mode` for the pin mode shortcut, the radio row above `Explorer Only`.
 ///
-/// **Nothing on screen changes and nothing is told.** The switch is read at the press on the
-/// preview loop, so a pin already up answers its next press the new way; a press the old setting
-/// refused was never counted or swallowed for the pin, so there is no half-answered press to
-/// reconcile. `refresh` is called beside the write so the hook's own atomics are read off the new
-/// configuration at once rather than at the config watcher's next tick.
+/// Kept under the name the switch had while it was a toggle so any caller that still names it
+/// selects the same answer the menu row does (see `set_pin_shortcuts_mode`).
+#[allow(dead_code)]
 pub(in super::super) fn toggle_pin_shortcuts_global_mode() {
-    commit_config(|config| {
-        config.pin_shortcuts_global_mode = !config.pin_shortcuts_global_mode;
-    });
-    crate::shell::key_input::refresh();
+    super::setters::set_pin_shortcuts_global_mode();
 }
 
-/// Whether `Global Mode` also reaches an `Always on Top` pin, from
-/// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`.
+/// Select `Explorer Only` for the pin mode shortcut, the default radio row below `Global Mode`.
+#[allow(dead_code)]
+pub(in super::super) fn toggle_pin_shortcuts_explorer_only() {
+    super::setters::set_pin_shortcuts_explorer_only();
+}
+
+/// Whether `Global Mode` or `Explorer Only` also reaches an `Always on Top` pin, from
+/// `Pin Mode → Shortcuts → Affect Always On Top`.
 ///
-/// Read at the press on the preview loop beside `Global Mode` itself, so nothing on screen is
+/// Read at the press on the preview loop beside the mode itself, so nothing on screen is
 /// rebuilt and a pin already up answers its next press the new way.
 pub(in super::super) fn toggle_pin_shortcuts_global_mode_affect_always_on_top() {
     commit_config(|config| {

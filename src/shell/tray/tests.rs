@@ -488,13 +488,33 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Enter` opens the focused pin's file until `pin_open_key` is rebound in the file"
     );
     assert_eq!(
+        defaults.pin_shortcuts_mode,
+        crate::config::config::DEFAULT_PIN_SHORTCUTS_MODE,
+        "the pin shortcut's mode starts where the setting's own default says"
+    );
+    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::ExplorerOnly);
+    assert_eq!(
+        defaults.pin_shortcuts_mode_in_force(),
+        PinShortcutsMode::ExplorerOnly,
+        "`Explorer Only` is the mode in force where the app starts"
+    );
+    assert_eq!(
         defaults.pin_shortcuts_global_mode,
         crate::config::config::DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
         "`Global Mode` starts where the setting's own default says"
     );
     assert!(
         !defaults.pin_shortcuts_global_mode,
-        "`Global Mode` starts off: the pin key is the pin's own until it is turned on"
+        "`Global Mode` starts off: the pin key reaches an unfocused pin only from a listing"
+    );
+    assert_eq!(
+        defaults.pin_shortcuts_explorer_only,
+        crate::config::config::DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY,
+        "`Explorer Only` starts where its own default says"
+    );
+    assert!(
+        defaults.pin_shortcuts_explorer_only,
+        "and `Explorer Only` starts enabled, as the default mode"
     );
     assert_eq!(
         defaults.pin_shortcuts_prioritize,
@@ -603,6 +623,27 @@ fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
     assert_ne!(
         ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
         ID_TRAY_PIN_SHORTCUTS_PRIORITIZE
+    );
+    assert_ne!(
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
+        ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY
+    );
+    assert_ne!(
+        ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY,
+        ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP
+    );
+    assert_eq!(pin_shortcuts_global_mode_label(), "Global Mode");
+    assert_eq!(
+        pin_shortcuts_explorer_only_label(),
+        "Explorer Only (Default)"
+    );
+    assert_eq!(
+        pin_shortcuts_mode_label(PinShortcutsMode::Global),
+        "Global Mode"
+    );
+    assert_eq!(
+        pin_shortcuts_mode_label(PinShortcutsMode::ExplorerOnly),
+        "Explorer Only (Default)"
     );
 }
 
@@ -2745,8 +2786,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // The default: Prioritize Shortcuts off, then a rule, Global Mode off, and its
-    // Affect Always On Top row on but greyed because Global Mode is off.
+    // The default: Prioritize Shortcuts off, then a rule, the two mode bullets with
+    // Explorer Only checked, and the Affect Always On Top row on and enabled for both modes.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -2759,36 +2800,44 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
             Some("Prioritize Shortcuts".to_string()),
             None,
             Some("Global Mode".to_string()),
+            Some("Explorer Only (Default)".to_string()),
             Some("Affect Always On Top".to_string()),
         ],
-        "the switches of the pin mode shortcut, in order, with the rule before Global Mode"
+        "the switches of the pin mode shortcut, in order, with the rule before the mode pair"
     );
+    let state = |position: u32| unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) };
     assert_eq!(
-        unsafe { GetMenuState(shortcuts, 0, MF_BYPOSITION) } & MF_CHECKED.0,
+        state(0) & MF_CHECKED.0,
         MF_UNCHECKED.0,
         "`Prioritize Shortcuts` starts unchecked"
     );
     assert_eq!(
-        unsafe { GetMenuState(shortcuts, 2, MF_BYPOSITION) } & MF_CHECKED.0,
+        state(2) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
         MF_UNCHECKED.0,
-        "`Global Mode` starts unticked, so the pin key is the pin's own"
+        "`Global Mode` starts unticked as an empty bullet"
     );
-    let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
     assert_eq!(
-        affect_state & MF_CHECKED.0,
+        state(3) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
+        MF_CHECKED.0 | MF_RADIOCHECK.0,
+        "`Explorer Only` starts bulleted as the default mode"
+    );
+    assert_eq!(
+        state(4) & MF_CHECKED.0,
         MF_CHECKED.0,
         "`Affect Always On Top` starts ticked"
     );
     assert_eq!(
-        affect_state & MF_GRAYED.0,
-        MF_GRAYED.0,
-        "and it is greyed while Global Mode is off"
+        state(4) & MF_GRAYED.0,
+        0,
+        "and it is enabled for Explorer Only too, not greyed"
     );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // All three ticked when every setting is on: the row draws what the settings hold.
+    // Choosing Global Mode moves the single bullet and keeps Affect Always On Top enabled.
     let snap = crate::config::config::AppConfig {
+        pin_shortcuts_mode: PinShortcutsMode::Global,
         pin_shortcuts_global_mode: true,
+        pin_shortcuts_explorer_only: false,
         pin_shortcuts_global_mode_affect_always_on_top: true,
         pin_shortcuts_prioritize: true,
         ..crate::config::config::AppConfig::default()
@@ -2798,19 +2847,34 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
     let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
         .expect("Pin Mode has a Shortcuts submenu");
-    for position in [0u32, 2, 3] {
+    let state = |position: u32| unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) };
+    for position in [0u32, 2, 4] {
         assert_eq!(
-            unsafe { GetMenuState(shortcuts, position, MF_BYPOSITION) } & MF_CHECKED.0,
+            state(position) & MF_CHECKED.0,
             MF_CHECKED.0,
-            "every switch is ticked once its setting is on (position {position})"
+            "the switch in force is ticked (position {position})"
         );
     }
+    assert_eq!(
+        state(2) & MF_RADIOCHECK.0,
+        MF_RADIOCHECK.0,
+        "`Global Mode` is bulleted while it is in force"
+    );
+    assert_eq!(
+        state(3) & MF_CHECKED.0,
+        MF_UNCHECKED.0,
+        "`Explorer Only` is cleared when Global Mode is chosen"
+    );
+    assert_eq!(
+        state(4) & MF_GRAYED.0,
+        0,
+        "`Affect Always On Top` stays enabled for Global Mode"
+    );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // With Global Mode off, Affect Always On Top is greyed — it would say nothing.
+    // Unchecking Affect Always On Top still draws its tick under either mode.
     let snap = crate::config::config::AppConfig {
-        pin_shortcuts_global_mode: false,
-        pin_shortcuts_global_mode_affect_always_on_top: true,
+        pin_shortcuts_global_mode_affect_always_on_top: false,
         ..crate::config::config::AppConfig::default()
     };
     let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -2818,16 +2882,16 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
     let shortcuts = submenu_named(pin_menu, "Shortcuts (Space, Mouse3)")
         .expect("Pin Mode has a Shortcuts submenu");
-    let affect_state = unsafe { GetMenuState(shortcuts, 3, MF_BYPOSITION) };
-    assert_eq!(
-        affect_state & MF_GRAYED.0,
-        MF_GRAYED.0,
-        "`Affect Always On Top` is greyed while Global Mode is off"
-    );
+    let affect_state = unsafe { GetMenuState(shortcuts, 4, MF_BYPOSITION) };
     assert_eq!(
         affect_state & MF_CHECKED.0,
-        MF_CHECKED.0,
-        "and its stored tick is still drawn"
+        MF_UNCHECKED.0,
+        "`Affect Always On Top` draws its own stored tick"
+    );
+    assert_eq!(
+        affect_state & MF_GRAYED.0,
+        0,
+        "and remains enabled under Explorer Only"
     );
     let _ = unsafe { DestroyMenu(menu) };
 }

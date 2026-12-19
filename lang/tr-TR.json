@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Yeniden Boyutlandırılana Dek",
   "tray.pin_scaling.use_scaling_settings": "Ölçekleme Ayarlarını Kullan",
   "tray.pin_shortcuts_global_mode": "Genel Mod",
+  "tray.pin_shortcuts_explorer_only": "Yalnızca Gezgin",
   "tray.pin_shortcuts_prioritize": "Kısayollara Öncelik Ver",
   "tray.pin_update": "Önizlemeyi Güncelle",
   "tray.pin_update_move_to_top": "En Üste Taşı",

@@ -559,26 +559,47 @@ pub(super) fn cold_pin_invocation_allowed() -> bool {
     a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
 }
 
-/// Whether the pin mode shortcut answers a pin window that is not focused, as
-/// `Pin Mode → Shortcuts → Global Mode` has it.
+/// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` or
+/// `Explorer Only` (see `PinShortcutsMode`). Read at the press, so moving the answer under a pin
+/// that is up costs nothing and changes what its next press does.
+pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_shortcuts_mode_in_force())
+        .unwrap_or(DEFAULT_PIN_SHORTCUTS_MODE)
+}
+
+/// Whether the pin mode shortcut is in `Global Mode`, as `Pin Mode → Shortcuts → Global Mode`
+/// has it.
 ///
-/// Off where the app starts, so the pin key is the pin's own only while the pin holds the
-/// keyboard; on, pressing the pin key again closes a standing pin — or brings a bubble back —
-/// from wherever the user is working, in `Pin Mode Only` and in `Both Mode` alike (see
-/// `pin_key_closes_the_pin` and `pin_key_restores_bubble`). It is read at the press, so moving the
-/// switch under a pin that is up costs nothing and changes what its next press does.
+/// Off where the app starts, because `Explorer Only` is the default mode; on, pressing the pin
+/// key again closes a standing pin — or brings a bubble back — from wherever the user is working,
+/// in `Pin Mode Only` and in `Both Mode` alike (see `pin_key_closes_the_pin` and
+/// `pin_key_restores_bubble`).
+#[allow(dead_code)]
 pub(super) fn pin_shortcuts_global_mode() -> bool {
     CONFIG
         .lock()
-        .map(|config| config.pin_shortcuts_global_mode)
+        .map(|config| config.pin_shortcuts_mode_in_force() == PinShortcutsMode::Global)
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
 }
 
-/// Whether `Global Mode` also answers a pin whose `Always on Top` row is on, as
-/// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top` has it.
+/// Whether the pin mode shortcut is in `Explorer Only`, the default mode (see
+/// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY`): the pin key answers a focused pin as always and an
+/// unfocused pin only while Explorer or another supported file listing is in the foreground.
+#[allow(dead_code)]
+pub(super) fn pin_shortcuts_explorer_only() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_shortcuts_mode_in_force() == PinShortcutsMode::ExplorerOnly)
+        .unwrap_or(DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY)
+}
+
+/// Whether the current `Shortcuts` mode also answers a pin whose `Always on Top` row is on, as
+/// `Pin Mode → Shortcuts → Affect Always On Top` has it.
 ///
 /// On where the app starts, so an always-on-top pin is answered like any other pin while it does
-/// not hold the keyboard (see `global_mode_reaches_the_pin`).
+/// not hold the keyboard (see `shortcut_reaches_the_pin`).
 pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
     CONFIG
         .lock()
@@ -586,11 +607,29 @@ pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP)
 }
 
+/// Whether the pin shortcut mode reaches a pin that does not hold the keyboard: in `Global Mode`
+/// from anywhere, in `Explorer Only` while Explorer or another supported listing is in front,
+/// with a detached window immune to both and an always-on-top pin reached only where `Affect
+/// Always On Top` says so.
+pub(super) fn shortcut_reaches_the_pin(
+    mode: PinShortcutsMode,
+    explorer_focused: bool,
+    detached: bool,
+    always_on_top: bool,
+    affect_always_on_top: bool,
+) -> bool {
+    let mode_reaches = match mode {
+        PinShortcutsMode::Global => true,
+        PinShortcutsMode::ExplorerOnly => explorer_focused,
+    };
+    global_mode_reaches_the_pin(mode_reaches, detached, always_on_top, affect_always_on_top)
+}
+
 /// Whether `Global Mode` reaches a pin that does not hold the keyboard, from the setting and the
 /// two facts that bound it: a detached window is immune to global mode, and an always-on-top pin
 /// is reached only where `Affect Always On Top` says so.
 ///
-/// The rule is the whole of both immunities: `Global Mode` is the only reach the pin key has
+/// The rule is the whole of both immunities: the shortcut mode is the only reach the pin key has
 /// beyond the focused pin, so a press it refuses does nothing to the window at all — the same
 /// answer a focused pin's own key table gives for a key it does not claim.
 pub(super) fn global_mode_reaches_the_pin(

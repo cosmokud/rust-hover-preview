@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "直到调整大小",
   "tray.pin_scaling.use_scaling_settings": "使用缩放设置",
   "tray.pin_shortcuts_global_mode": "全局模式",
+  "tray.pin_shortcuts_explorer_only": "仅文件资源管理器",
   "tray.pin_shortcuts_prioritize": "快捷键优先",
   "tray.pin_update": "更新预览",
   "tray.pin_update_move_to_top": "移到顶部",

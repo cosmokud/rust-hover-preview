@@ -40,8 +40,8 @@ use crate::config::config::{
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_image_disk_cache_mb,
     sanitize_others_cache_mb, sanitize_text_font_scale_percent, sanitize_tick_ms, AudioSeek,
     AvoidMode, MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
-    PinScalingMode, PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget,
-    TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
+    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, PreviewType, TextTheme,
+    ToggleKeyTarget, TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
 use crate::engines::cli_office_render;
@@ -918,6 +918,33 @@ pub(in super::super) fn set_pin_minimize_to(target: PinMinimizeTo) {
     commit_config(|config| {
         config.pin_minimize_to = target;
     });
+}
+
+/// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` or
+/// `Explorer Only`. The older boolean switches are kept in step with the choice, so every reader
+/// of either the mode or the booleans sees the one answer the menu bulleted.
+///
+/// Nothing on screen changes and nothing is rebuilt: the mode is read at the press on the preview
+/// loop, so a pin already up answers its next press the new way. `refresh` is called beside the
+/// write so the hook's own atomics are read off the new configuration at once.
+pub(in super::super) fn set_pin_shortcuts_mode(mode: PinShortcutsMode) {
+    commit_config(|config| {
+        config.pin_shortcuts_mode = mode;
+        config.pin_shortcuts_global_mode = mode == PinShortcutsMode::Global;
+        config.pin_shortcuts_explorer_only = mode == PinShortcutsMode::ExplorerOnly;
+    });
+    crate::shell::key_input::refresh();
+}
+
+/// Select `Global Mode`: the pin key answers an unfocused pin from anywhere on the desktop.
+pub(in super::super) fn set_pin_shortcuts_global_mode() {
+    set_pin_shortcuts_mode(PinShortcutsMode::Global);
+}
+
+/// Select `Explorer Only`: the pin key answers an unfocused pin only while Explorer or another
+/// supported listing is in the foreground.
+pub(in super::super) fn set_pin_shortcuts_explorer_only() {
+    set_pin_shortcuts_mode(PinShortcutsMode::ExplorerOnly);
 }
 
 /// What a pin that is up does when it loses the focus it held: nothing, or closing it (see

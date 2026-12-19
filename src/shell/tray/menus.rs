@@ -400,7 +400,7 @@ pub(super) unsafe fn populate_context_menu(
     let pin_nav_video = snap.pin_nav_video;
     let pin_nav_audio = snap.pin_nav_audio;
     let pin_nav_others = snap.pin_nav_others;
-    let pin_shortcuts_global_mode = snap.pin_shortcuts_global_mode;
+    let pin_shortcuts_mode = snap.pin_shortcuts_mode_in_force();
     let pin_shortcuts_global_mode_affect_always_on_top =
         snap.pin_shortcuts_global_mode_affect_always_on_top;
     let pin_shortcuts_prioritize = snap.pin_shortcuts_prioritize;
@@ -420,14 +420,14 @@ pub(super) unsafe fn populate_context_menu(
 
     // The `Shortcuts` submenu below `Always on Top`, above `Out of Focus`: the switches of the
     // pin mode shortcut's own precedence and reach — whether it wins over a Space shortcut the
-    // file on screen has (`Prioritize Shortcuts`, off), then whether the pin key answers a pin
-    // window that is not focused (`Global Mode`, off where the app starts) and whether that
+    // file on screen has (`Prioritize Shortcuts`, off), then the two radio answers of its reach
+    // (`Global Mode` and `Explorer Only`, the second the default) and whether the mode in force
     // reaches an always-on-top pin (`Affect Always On Top`, on). The submenu's name is plural
     // because it holds them, and it names the pin key the way `Pin Mode Only` does (see
     // `append_pin_shortcuts_menu`).
     append_pin_shortcuts_menu(
         pin_menu,
-        pin_shortcuts_global_mode,
+        pin_shortcuts_mode,
         pin_shortcuts_global_mode_affect_always_on_top,
         pin_shortcuts_prioritize,
         &snap.pin_key,

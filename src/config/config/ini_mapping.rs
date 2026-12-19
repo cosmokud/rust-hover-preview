@@ -24,8 +24,8 @@ use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
     OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
-    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
-    VideoEngine,
+    PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground,
+    TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -239,8 +239,18 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "pin_shortcuts_mode",
+            Some(self.pin_shortcuts_mode.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "pin_shortcuts_global_mode",
             Some(self.pin_shortcuts_global_mode.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_shortcuts_explorer_only",
+            Some(self.pin_shortcuts_explorer_only.to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -1003,13 +1013,53 @@ impl AppConfig {
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_ctrl_right_click_menu") {
             self.pin_ctrl_right_click_menu = value;
         }
-        // The two `Pin Mode → Shortcuts` switches: a file written before either existed is
-        // read as the arrangement it had — the pin key global, and a file's own Space shortcut
-        // in charge.
-        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode") {
-            self.pin_shortcuts_global_mode = value;
+        // Which of `Pin Mode → Shortcuts`' two radio answers is in force. The mode has a key of
+        // its own now; a file written before it holds the older `pin_shortcuts_global_mode`
+        // switch (and possibly `pin_shortcuts_explorer_only`), which are read as the same choice.
+        // A file naming neither starts at `Explorer Only`, the mode the app starts at.
+        let mode_key = ini
+            .get(CONFIG_SECTION, "pin_shortcuts_mode")
+            .and_then(|value| PinShortcutsMode::from_str(&value));
+        let global_key = ini
+            .getboolcoerce(CONFIG_SECTION, "pin_shortcuts_global_mode")
+            .ok()
+            .flatten();
+        let explorer_key = ini
+            .getboolcoerce(CONFIG_SECTION, "pin_shortcuts_explorer_only")
+            .ok()
+            .flatten();
+        if let Some(choice) = mode_key {
+            self.pin_shortcuts_mode = choice;
+        } else if let Some(global) = global_key {
+            self.pin_shortcuts_mode = if global {
+                PinShortcutsMode::Global
+            } else {
+                PinShortcutsMode::ExplorerOnly
+            };
+        } else if let Some(explorer_only) = explorer_key {
+            self.pin_shortcuts_mode = if explorer_only {
+                PinShortcutsMode::ExplorerOnly
+            } else {
+                PinShortcutsMode::Global
+            };
         }
-        // And whether global mode reaches an always-on-top pin too: off where it is absent.
+        if let Some(global) = global_key {
+            self.pin_shortcuts_global_mode = global;
+        } else if mode_key.is_some() {
+            self.pin_shortcuts_global_mode = self.pin_shortcuts_mode == PinShortcutsMode::Global;
+        } else if let Some(explorer_only) = explorer_key {
+            self.pin_shortcuts_global_mode = !explorer_only;
+        }
+        if let Some(explorer_only) = explorer_key {
+            self.pin_shortcuts_explorer_only = explorer_only;
+        } else if mode_key.is_some() {
+            self.pin_shortcuts_explorer_only =
+                self.pin_shortcuts_mode == PinShortcutsMode::ExplorerOnly;
+        } else if let Some(global) = global_key {
+            self.pin_shortcuts_explorer_only = !global;
+        }
+        // And whether the mode reaches an always-on-top pin too: on where the app starts and
+        // where the row is absent.
         if let Ok(Some(value)) = ini.getboolcoerce(
             CONFIG_SECTION,
             "pin_shortcuts_global_mode_affect_always_on_top",

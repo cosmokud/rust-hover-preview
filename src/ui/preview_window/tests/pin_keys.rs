@@ -2413,6 +2413,83 @@ fn global_mode_reaches_an_unfocused_pin_only_where_the_settings_allow() {
     assert!(!global_mode_reaches_the_pin(true, true, true, true));
 }
 
+/// `Explorer Only` is the same reach as `Global Mode` but limited to a foreground supported
+/// listing: an unfocused pin is reached there and only there, and both modes obey `Affect Always
+/// On Top` and the detached-window immunity.
+#[test]
+fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
+    use crate::config::config::PinShortcutsMode;
+
+    // Global Mode reaches from anywhere; Explorer Only only from a listing in front.
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::Global,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::ExplorerOnly,
+        true,
+        false,
+        false,
+        false
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::ExplorerOnly,
+        false,
+        false,
+        false,
+        true
+    ));
+
+    // An always-on-top pin is immune to either mode unless `Affect Always On Top` is on.
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::Global,
+        false,
+        false,
+        true,
+        false
+    ));
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::Global,
+        false,
+        false,
+        true,
+        true
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::ExplorerOnly,
+        true,
+        false,
+        true,
+        false
+    ));
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::ExplorerOnly,
+        true,
+        false,
+        true,
+        true
+    ));
+
+    // A detached window is never reached by either mode.
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::Global,
+        true,
+        true,
+        false,
+        true
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::ExplorerOnly,
+        true,
+        true,
+        false,
+        true
+    ));
+}
+
 /// A pick offered to the `Update Preview` door under `Out of Focus → Close` is still the update
 /// that setting asks for, never a close message: a key walking the listing presses nothing, while
 /// a mouse press elsewhere is counted by the mouse hook and closes the pin on the tick above (see

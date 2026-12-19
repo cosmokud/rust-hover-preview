@@ -1198,9 +1198,50 @@ pub const DEFAULT_PIN_PAUSE_AUDIO: bool = true;
 /// (see `Pin Mode -> QoL`).
 pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 
+/// Which windows the pin mode shortcut reaches beyond the focused pin: `Global` lets the pin key
+/// answer a standing pin (or bring a bubble back) from wherever the user is working, while
+/// `ExplorerOnly` keeps that reach to a foreground file listing — Explorer, Everything, Q-Dir and
+/// a browse dialog where those are listings — in `Pin Mode Only` and `Both Mode` alike (see
+/// `Pin Mode → Shortcuts` and `pin_key_closes_the_pin`).
+///
+/// A focused pin always answers its own key in either mode; the mode is what the shortcut has
+/// beyond that, and a detached window is immune to both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinShortcutsMode {
+    /// The pin key answers a pin from anywhere on the desktop.
+    Global,
+    /// The pin key answers a pin only while Explorer or another supported listing is in front.
+    ExplorerOnly,
+}
+
+impl PinShortcutsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::ExplorerOnly => "explorer_only",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names neither mode.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "global" | "global_mode" | "global mode" => Some(Self::Global),
+            "explorer_only" | "explorer only" | "explorer-only" | "explorer" => {
+                Some(Self::ExplorerOnly)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Which windows the pin mode shortcut reaches unless the configuration says otherwise: a
+/// foreground file listing only, so the shortcut is Explorer's and an unfocused pin behind
+/// another program is not closed by a key that program owns.
+pub const DEFAULT_PIN_SHORTCUTS_MODE: PinShortcutsMode = PinShortcutsMode::ExplorerOnly;
+
 /// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
-/// starts, so the pin key is the pin's own only while the pin is the window the user is in — and
-/// on, the shortcut works globally, in `Pin Mode Only` and in `Both Mode` alike (see
+/// starts, because `Explorer Only` is the default mode. On, the shortcut works globally in
+/// `Pin Mode Only` and in `Both Mode` alike (see `DEFAULT_PIN_SHORTCUTS_MODE` and
 /// `Pin Mode → Shortcuts → Global Mode`).
 ///
 /// On, it is what makes pressing the pin key again take a standing pin down from wherever the
@@ -1208,9 +1249,16 @@ pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 /// not the window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = false;
 
-/// Whether `Global Mode` reaches an `Always on Top` pin as well: on where the app starts, so an
-/// always-on-top pin is answered by the pin key like any other pin, from wherever the user is
-/// working (see `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
+/// Whether `Explorer Only` is the pin shortcut's mode where the app starts: on, so the pin key
+/// answers an unfocused pin only while a supported file listing is in the foreground — Explorer,
+/// Everything, Q-Dir and a browse dialog while their preview settings are on (see
+/// `Pin Mode → Shortcuts → Explorer Only`).
+pub const DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY: bool = true;
+
+/// Whether the pin shortcut's mode — `Global Mode` or `Explorer Only` — reaches an `Always on
+/// Top` pin as well: on where the app starts, so an always-on-top pin is answered by the pin key
+/// like any other pin in whichever mode is in force (see
+/// `Pin Mode → Shortcuts → Affect Always On Top`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = true;
 
 /// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where

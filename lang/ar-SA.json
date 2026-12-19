@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "حتى تغيير الحجم",
   "tray.pin_scaling.use_scaling_settings": "استخدام إعدادات التحجيم",
   "tray.pin_shortcuts_global_mode": "الوضع العام",
+  "tray.pin_shortcuts_explorer_only": "المستكشف فقط",
   "tray.pin_shortcuts_prioritize": "إعطاء الأولوية للاختصارات",
   "tray.pin_update": "تحديث المعاينة",
   "tray.pin_update_move_to_top": "النقل إلى الأعلى",

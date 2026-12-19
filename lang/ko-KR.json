@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "크기 조정 시까지",
   "tray.pin_scaling.use_scaling_settings": "크기 조정 설정 사용",
   "tray.pin_shortcuts_global_mode": "전역 모드",
+  "tray.pin_shortcuts_explorer_only": "탐색기만",
   "tray.pin_shortcuts_prioritize": "단축키 우선",
   "tray.pin_update": "미리 보기 업데이트",
   "tray.pin_update_move_to_top": "맨 위로 이동",

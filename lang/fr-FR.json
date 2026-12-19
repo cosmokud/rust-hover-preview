@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "Jusqu'au redimensionnement",
   "tray.pin_scaling.use_scaling_settings": "Utiliser les paramètres de mise à l'échelle",
   "tray.pin_shortcuts_global_mode": "Mode global",
+  "tray.pin_shortcuts_explorer_only": "Explorateur uniquement",
   "tray.pin_shortcuts_prioritize": "Prioriser les raccourcis",
   "tray.pin_update": "Mettre à jour l'aperçu",
   "tray.pin_update_move_to_top": "Déplacer en haut",

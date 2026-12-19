@@ -323,6 +323,7 @@
   "tray.pin_scaling.until_resized": "До изменения размера",
   "tray.pin_scaling.use_scaling_settings": "Использовать настройки масштабирования",
   "tray.pin_shortcuts_global_mode": "Глобальный режим",
+  "tray.pin_shortcuts_explorer_only": "Только Проводник",
   "tray.pin_shortcuts_prioritize": "Приоритет горячих клавиш",
   "tray.pin_update": "Обновить предпросмотр",
   "tray.pin_update_move_to_top": "Перемещать наверх",
