@@ -1294,7 +1294,7 @@ pub(super) unsafe fn populate_context_menu(
     // once that viewer stands in the band, and whether a solo pin mode's fresh pin starts whole or
     // as the single page. A document is the one kind whose pin can be either a reader or a picture
     // of a page, and the top row is which (see `pdf_full_mode`); everything below the rule is about
-    // the viewer, with `Solo Pin Mode` deciding whether that viewer is used when only a
+    // the viewer, with `Full Mode in Solo Pin Mode` deciding whether that viewer is used when only a
     // hand-invoked pin can be raised (see `solo_pin_mode`).
     //
     // It hangs under `Document` rather than `PDF`: the rows govern every pin handed to the

@@ -318,7 +318,7 @@ volume=100
   - Read at each reveal and resume, so a row moved under a pin that is up is answered by the next one.
   - The tray's **Document → Pin Mode → Get Focused** writes it, and the row is greyed out while `pdf_full_mode` is off — there is no viewer to put a caret in.
 - `solo_pin_mode`: `false` (default) keeps a fresh document pin opened in a **solo pin mode** as the single fast page this app reads and draws itself; `true` is the previous behaviour, where `pdf_full_mode` decides it. A solo pin mode is any gate combination where hover previews cannot be raised and only a hand-invoked pin is available: **Pin Mode Only** with its pin gate standing, or **Both Mode** with **Enable Preview** (the hover gate) off and the pin gate standing, whatever `toggle_key_target` names. **Hover Preview + Promotion** with hovers off is not one — it has no cold pin, so nothing at all can be raised there. Read only where a fresh pin starts (the next take-up and a pin's end), never under a pin that is already standing, and a standing document pin's own right-click menu still swaps that pin into **Full Mode** with this row off.
-  - The tray's **Document → Pin Mode → Solo Pin Mode** writes it, and the row is greyed out while `pdf_full_mode` is off.
+  - The tray's **Document → Pin Mode → Full Mode in Solo Pin Mode** writes it, and the row is greyed out while `pdf_full_mode` is off.
 
 ### Updates
 

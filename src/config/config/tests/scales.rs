@@ -1567,18 +1567,18 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     assert!(pin_off.hover_gate_allows() && !pin_off.pin_gate_allows());
 }
 
-/// `Document → Pin Mode → Solo Pin Mode` starts off, round-trips through the file, and only the
+/// `Document → Pin Mode → Full Mode in Solo Pin Mode` starts off, round-trips through the file, and only the
 /// gate combinations where a hand-invoked cold pin is the only preview available are its solo pin
 /// mode: `Pin Mode Only` with the pin gate on, or `Both` with the hover gate off and the pin gate
 /// on. A fresh document pin starts whole exactly when `Full Mode` is on and either the run is not
-/// such a solo pin mode or `Solo Pin Mode` is on.
+/// such a solo pin mode or `Full Mode in Solo Pin Mode` is on.
 #[test]
 fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
     let defaults = AppConfig::default();
     assert_eq!(defaults.solo_pin_mode, DEFAULT_SOLO_PIN_MODE);
     assert!(
         !defaults.solo_pin_mode,
-        "`Solo Pin Mode` starts off: the new hand-invoked pin behaviour is the single-page preview"
+        "`Full Mode in Solo Pin Mode` starts off: the new hand-invoked pin behaviour is the single-page preview"
     );
     assert!(defaults.pinned_document_starts_full());
 
@@ -1619,7 +1619,7 @@ fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
                     };
                     assert!(
                         on.pinned_document_starts_full(),
-                        "with Solo Pin Mode on, Full Mode decides it again {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
+                        "with Full Mode in Solo Pin Mode on, Full Mode decides it again {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
                     );
                     let full_off = AppConfig {
                         pdf_full_mode: false,

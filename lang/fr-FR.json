@@ -361,7 +361,7 @@
   "tray.shortcuts_with_key": "Raccourcis ({keys})",
   "tray.shuffle": "Lecture aléatoire",
   "tray.silent_auto_update": "Mise à jour automatique silencieuse",
-  "tray.solo_pin_mode": "Mode épinglé en solo",
+  "tray.solo_pin_mode": "Mode complet en mode épinglé en solo",
   "tray.system": "Système (v{version})",
   "tray.text_dont_preview_secrets": "Ne pas prévisualiser les fichiers secrets",
   "tray.text_show_extensionless": "Prévisualiser tous les fichiers sans extension",

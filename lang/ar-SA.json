@@ -361,7 +361,7 @@
   "tray.shortcuts_with_key": "الاختصارات ({keys})",
   "tray.shuffle": "خلط",
   "tray.silent_auto_update": "التحديث التلقائي الصامت",
-  "tray.solo_pin_mode": "وضع التثبيت المنفرد",
+  "tray.solo_pin_mode": "الوضع الكامل في وضع التثبيت المنفرد",
   "tray.system": "النظام (v{version})",
   "tray.text_dont_preview_secrets": "عدم معاينة الملفات السرية",
   "tray.text_show_extensionless": "معاينة كل ما بلا امتداد",

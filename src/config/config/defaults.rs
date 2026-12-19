@@ -327,7 +327,7 @@ pub const DEFAULT_METADATA_MAKER_NOTES: bool = false;
 /// pin that is up takes effect on the tick that follows it.
 pub const DEFAULT_PDF_FULL_MODE: bool = true;
 /// Whether a fresh document pin in a **solo pin mode** starts in `Full Mode` — the `Preview
-/// Settings → Document → Pin Mode → Solo Pin Mode` row, off where the app starts.
+/// Settings → Document → Pin Mode → Full Mode in Solo Pin Mode` row, off where the app starts.
 ///
 /// A solo pin mode is a run where no hover can be raised and a pin can still be taken up by
 /// hand (`Pin Mode Only` with the pin gate on, or `Both Mode` with the hover gate off and the

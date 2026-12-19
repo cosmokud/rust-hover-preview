@@ -361,7 +361,7 @@
   "tray.shortcuts_with_key": "Atalhos ({keys})",
   "tray.shuffle": "Aleatório",
   "tray.silent_auto_update": "Atualização Automática Silenciosa",
-  "tray.solo_pin_mode": "Modo Fixado Solo",
+  "tray.solo_pin_mode": "Modo Completo no Modo Fixado Solo",
   "tray.system": "Sistema (v{version})",
   "tray.text_dont_preview_secrets": "Não Visualizar Arquivos Secretos",
   "tray.text_show_extensionless": "Visualizar Todos sem Extensão",

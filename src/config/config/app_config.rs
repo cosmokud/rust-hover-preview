@@ -900,7 +900,7 @@ pub struct AppConfig {
     /// tick that follows it rather than at the next take-up.
     pub pdf_full_mode: bool,
     /// Whether a fresh document pin in a **solo pin mode** starts in `Full Mode` — `Preview
-    /// Settings → Document → Pin Mode → Solo Pin Mode`, off where the app starts (see
+    /// Settings → Document → Pin Mode → Full Mode in Solo Pin Mode`, off where the app starts (see
     /// `DEFAULT_SOLO_PIN_MODE`). A solo pin mode is the gate combination where no hover can be
     /// raised and a pin can still be taken up by hand: `Pin Mode Only` with the pin gate on, or
     /// `Both Mode` with the hover gate off and the pin gate on. `Hover Preview + Promotion`
@@ -1215,7 +1215,7 @@ impl AppConfig {
     /// Whether the gates leave a hand-invoked pin as the only preview this run can raise: no
     /// hover can be raised, and a cold pin can still be taken up.
     ///
-    /// That is the solo pin mode `Document → Pin Mode → Solo Pin Mode` names — `Pin Mode Only`
+    /// That is the solo pin mode `Document → Pin Mode → Full Mode in Solo Pin Mode` names — `Pin Mode Only`
     /// with the pin gate on, or `Both Mode` with the hover gate off and the pin gate on, in any
     /// toggle-key target. `Hover Preview + Promotion` answers no even with its hover gate off:
     /// it has no cold pin, so with hovers off nothing at all can be raised.

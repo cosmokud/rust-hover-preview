@@ -7346,16 +7346,16 @@ mod config_reload_tests {
         );
 
         // The standing pin's own right-click swap still asks for the whole mode, even with
-        // Solo Pin Mode off.
+        // Full Mode in Solo Pin Mode off.
         note_the_next_pins_document_mode(true);
         begin_a_take_up();
         assert!(
             the_pinned_document_is_full(),
-            "a pin's own menu ask to switch whole still takes it whole with Solo Pin Mode off"
+            "a pin's own menu ask to switch whole still takes it whole with Full Mode in Solo Pin Mode off"
         );
         clear_the_next_pins_document_mode();
 
-        // Solo Pin Mode on is the previous behaviour: Full Mode decides as it always did.
+        // Full Mode in Solo Pin Mode on is the previous behaviour: Full Mode decides as it always did.
         set(PreviewMode::Both, false, true, true);
         forget_the_pins_document_mode();
         assert!(the_pinned_document_is_full());
@@ -7363,7 +7363,7 @@ mod config_reload_tests {
         begin_a_take_up();
         assert!(
             the_pinned_document_is_full(),
-            "Solo Pin Mode on keeps the previous Full Mode start"
+            "Full Mode in Solo Pin Mode on keeps the previous Full Mode start"
         );
 
         // Pin Mode Only with its pin gate standing is the other solo pin mode.
@@ -7374,7 +7374,7 @@ mod config_reload_tests {
         begin_a_take_up();
         assert!(
             !the_pinned_document_is_full(),
-            "Pin Mode Only pins start as the single page with Solo Pin Mode off"
+            "Pin Mode Only pins start as the single page with Full Mode in Solo Pin Mode off"
         );
 
         // Outside the solo gates — Both Mode with its hover gate standing — Full Mode decides a

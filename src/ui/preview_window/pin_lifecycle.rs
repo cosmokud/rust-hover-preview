@@ -1226,7 +1226,7 @@ pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
 
 /// Whether a document pin taken up now starts in `Full Mode`: the `Full Mode` row, except in
-/// a solo pin mode where `Solo Pin Mode` has to be on as well (see
+/// a solo pin mode where `Full Mode in Solo Pin Mode` has to be on as well (see
 /// `AppConfig::pinned_document_starts_full`).
 ///
 /// The fallback for a poisoned configuration lock is `true`: a lock another thread's panic

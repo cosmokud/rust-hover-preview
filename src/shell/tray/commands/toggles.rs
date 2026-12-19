@@ -910,7 +910,7 @@ pub(in super::super) fn toggle_pdf_full_mode() {
 }
 
 /// Whether a fresh document pin in a solo pin mode starts in Chromium's viewer — `Preview
-/// Settings → Document → Pin Mode → Solo Pin Mode`, off where the app starts.
+/// Settings → Document → Pin Mode → Full Mode in Solo Pin Mode`, off where the app starts.
 ///
 /// Off, the new behaviour and the default, a pin pressed into being where no hover can be raised
 /// and only a hand-invoked pin is available (see `only_a_hand_invoked_pin_is_available`) starts

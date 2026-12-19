@@ -361,7 +361,7 @@
   "tray.shortcuts_with_key": "Tastenkürzel ({keys})",
   "tray.shuffle": "Zufallswiedergabe",
   "tray.silent_auto_update": "Stilles automatisches Update",
-  "tray.solo_pin_mode": "Solo-Pin-Modus",
+  "tray.solo_pin_mode": "Vollmodus im Solo-Pin-Modus",
   "tray.system": "System (v{version})",
   "tray.text_dont_preview_secrets": "Geheime Dateien nicht in der Vorschau zeigen",
   "tray.text_show_extensionless": "Alle Dateien ohne Erweiterung in der Vorschau zeigen",

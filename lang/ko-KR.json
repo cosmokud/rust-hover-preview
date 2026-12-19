@@ -361,7 +361,7 @@
   "tray.shortcuts_with_key": "단축키 ({keys})",
   "tray.shuffle": "셔플",
   "tray.silent_auto_update": "자동 업데이트 (알림 없이)",
-  "tray.solo_pin_mode": "솔로 고정 모드",
+  "tray.solo_pin_mode": "솔로 고정 모드의 전체 모드",
   "tray.system": "시스템 (v{version})",
   "tray.text_dont_preview_secrets": "비밀 파일 미리 보기 안 함",
   "tray.text_show_extensionless": "확장자 없는 파일 모두 미리 보기",

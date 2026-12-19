@@ -2994,11 +2994,12 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     }
 }
 
-/// `Document → Pin Mode` lists **Full Mode**, a rule, then **Get Focused** and **Solo Pin Mode**.
-/// Full Mode and Get Focused start ticked; Solo Pin Mode starts unticked. With Full Mode off the
-/// two rows below the rule are greyed, and with it on Solo Pin Mode draws its own setting.
+/// `Document → Pin Mode` lists **Full Mode**, a rule, then **Get Focused** and **Full Mode in
+/// Solo Pin Mode**. Full Mode and Get Focused start ticked; Full Mode in Solo Pin Mode starts
+/// unticked. With Full Mode off the two rows below the rule are greyed, and with it on Full Mode
+/// in Solo Pin Mode draws its own setting.
 #[test]
-fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_mode() {
+fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_full_mode_in_solo_pin_mode() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
         GetMenuStringW, GetSubMenu, HMENU, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_UNCHECKED,
@@ -3043,8 +3044,8 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_m
         (menu, pin_mode)
     };
 
-    // The default: Full Mode and Get Focused ticked, a rule after Full Mode, Solo Pin Mode
-    // unticked and enabled for the full-mode viewer the mode starts from.
+    // The default: Full Mode and Get Focused ticked, a rule after Full Mode, Full Mode in Solo
+    // Pin Mode unticked and enabled for the full-mode viewer the mode starts from.
     let (menu, pin_mode) = menu_for(crate::config::config::AppConfig::default());
     assert_eq!(
         rows_of(pin_mode),
@@ -3052,9 +3053,9 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_m
             Some("Full Mode (Default)".to_string()),
             None,
             Some("Get Focused (Default)".to_string()),
-            Some("Solo Pin Mode".to_string()),
+            Some("Full Mode in Solo Pin Mode".to_string()),
         ],
-        "Full Mode, a rule, Get Focused, then Solo Pin Mode"
+        "Full Mode, a rule, Get Focused, then Full Mode in Solo Pin Mode"
     );
     assert_eq!(
         unsafe { GetMenuItemID(pin_mode, 0) } as u16,
@@ -3082,17 +3083,18 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_m
     assert_eq!(
         state(3) & MF_CHECKED.0,
         MF_UNCHECKED.0,
-        "Solo Pin Mode starts unticked"
+        "Full Mode in Solo Pin Mode starts unticked"
     );
     assert_eq!(state(2) & MF_GRAYED.0, 0, "Get Focused is readable");
     assert_eq!(
         state(3) & MF_GRAYED.0,
         0,
-        "and Solo Pin Mode is readable while Full Mode is on"
+        "and Full Mode in Solo Pin Mode is readable while Full Mode is on"
     );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // Full Mode off greys both rows under the rule, whichever way Solo Pin Mode is set.
+    // Full Mode off greys both rows under the rule, whichever way Full Mode in Solo Pin Mode is
+    // set.
     let snap = crate::config::config::AppConfig {
         pdf_full_mode: false,
         solo_pin_mode: true,
@@ -3111,7 +3113,7 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_m
     assert_eq!(
         state(3) & MF_CHECKED.0,
         MF_CHECKED.0,
-        "and Solo Pin Mode still draws its own setting"
+        "and Full Mode in Solo Pin Mode still draws its own setting"
     );
     let _ = unsafe { DestroyMenu(menu) };
 }
@@ -3524,8 +3526,9 @@ fn toggle_pdf_full_mode_publishes_the_setting_and_closes_no_standing_pin() {
     );
 }
 
-/// `Document → Pin Mode → Solo Pin Mode` throws its own setting and tells the run to reload it;
-/// like Full Mode, nothing beside the reload and the repaint is sent, so no standing pin is moved.
+/// `Document → Pin Mode → Full Mode in Solo Pin Mode` throws its own setting and tells the run to
+/// reload it; like Full Mode, nothing beside the reload and the repaint is sent, so no standing
+/// pin is moved.
 #[test]
 fn toggle_solo_pin_mode_publishes_the_setting_and_closes_no_standing_pin() {
     use crate::app::seam::{self, PreviewMessage};
