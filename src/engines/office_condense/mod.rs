@@ -21,6 +21,7 @@
 
 mod excel;
 mod legacy_doc;
+mod ole;
 mod opc;
 mod powerpoint;
 mod word;

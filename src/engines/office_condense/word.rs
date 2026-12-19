@@ -389,13 +389,16 @@ fn attribute_is(tag: &str, name: &str, value: &str) -> bool {
 
 /// A synthetic minimal Word package is useful outside this module too (the legacy `.doc`
 /// reader writes one), so the shared part-building pieces live here as well.
-#[allow(dead_code)]
 pub(crate) mod minimal {
     use super::*;
 
     /// The content types of a minimal Word package, with an override for each optional part
     /// named and a default for the image extensions present.
-    pub(crate) fn content_types(image_extensions: &[&str]) -> String {
+    pub(crate) fn content_types(
+        image_extensions: &[&str],
+        has_header: bool,
+        has_footer: bool,
+    ) -> String {
         let mut out = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
              <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
@@ -424,9 +427,15 @@ pub(crate) mod minimal {
         }
         out.push_str(
             "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
-             <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>\
-             </Types>",
+             <Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>",
         );
+        if has_header {
+            out.push_str("<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>");
+        }
+        if has_footer {
+            out.push_str("<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>");
+        }
+        out.push_str("</Types>");
         out
     }
 
@@ -444,7 +453,11 @@ pub(crate) mod minimal {
 
     /// The document relationships of a minimal Word package: style plus one relationship per
     /// embedded image, in the order the images were numbered.
-    pub(crate) fn document_relationships(image_ids: &[(String, String)]) -> String {
+    pub(crate) fn document_relationships(
+        image_ids: &[(String, String)],
+        has_header: bool,
+        has_footer: bool,
+    ) -> String {
         let mut relationships = vec![Relationship {
             id: "rIdStyles".into(),
             kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"
@@ -452,6 +465,24 @@ pub(crate) mod minimal {
             target: "styles.xml".into(),
             external: false,
         }];
+        if has_header {
+            relationships.push(Relationship {
+                id: "rIdHeader".into(),
+                kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+                    .into(),
+                target: "header1.xml".into(),
+                external: false,
+            });
+        }
+        if has_footer {
+            relationships.push(Relationship {
+                id: "rIdFooter".into(),
+                kind: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+                    .into(),
+                target: "footer1.xml".into(),
+                external: false,
+            });
+        }
         for (id, target) in image_ids {
             relationships.push(Relationship {
                 id: id.clone(),
