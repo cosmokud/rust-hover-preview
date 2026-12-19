@@ -67,6 +67,13 @@ Two gaps. The first is a file that is shown only when its name is right, because
 - Any of them comes back with a reader, or an engine that has the filter: add the name to `[libre]` in `config.ini` on a machine whose LibreOffice reads it.
 - The engine also reads names the list has never held — `qxd` `qxt` (QuarkXPress) and `p65` (PageMaker) — which could be added just as the list stands; what is missing is a file of one to settle that it converts.
 
+## Legacy Office Formats Not Condensed for Hover
+
+The hover condense path handles OOXML packages and legacy Word 97–2003 `.doc` files. The two legacy binary families below keep using the original file for their hover (with the ranged first-page/first-sheet export where the engine can provide one).
+
+- **Excel 97–2003 `.xls`** — skipped for now as not worth the reader work: the sample workbooks already hover in milliseconds with the ranged first-sheet export, and a BIFF8 reader would need shared strings with `CONTINUE` chains, shared formulas, styles/formats, merged cells, page setup, and conservative fallback around charts and drawings. What would change it is a demand from large, media-heavy `.xls` files; the existing OLE compound-file reader could supply the `Workbook` stream ranges, and the writer could target a minimal `.xlsx` rather than rebuilding BIFF8.
+- **PowerPoint 97–2003 `.ppt`** — not a quick truncate: its records form a graph through the persist directory and offsets across the `PowerPoint Document` and `Pictures` streams, and slide 1 depends on masters, layouts, themes, pictures and embedded objects. A condense would be a binary PPT parser plus a minimal `.ppt`/`.pptx` writer, with fidelity risk in every shape; the ranged first-slide export on the original is the practical path for now.
+
 ## Unsupported ImageMagick File Format
 
 Every name an installed engine's own registry carries — `magick -list format`, the same list the built-in `[magick]` extensions were read out of one name at a time — and this app does not preview through it: 80 of them, measured against ImageMagick 7.1.2 Q16-HDRI for Windows, which is the build whose coders the `[magick]` list was settled on. Another build carries what its own coders are built with, so `magick -list format` on the machine in hand is the question to ask there. None of the names below is missing by accident: the groups are the reasons, and what each would take is beside it. Adding a name to `[magick]` in `config.ini` is the whole change wherever the engine here really reads the format; the rest is a reader, a delegate or a build feature.
