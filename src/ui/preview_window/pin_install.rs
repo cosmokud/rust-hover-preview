@@ -1334,7 +1334,7 @@ pub(super) fn take_up_pinned_window_with_facts(
     // off the top of the screen, with the buttons that close the pin on it.
     // So the box the media is given is the media's box shifted back into the
     // display by however much of the chrome fell off it.
-    let window = clamp_pinned_box(
+    let window = clamp_pinned_box_within_top(
         pinned_window_box_of(rect, dpi, transport_bar, overlay, caption),
         dpi,
         &DESKTOPS,

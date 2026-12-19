@@ -734,7 +734,7 @@ pub(super) fn pin_update_box(
 /// arriving — is the one place that can do better.
 fn pin_swap_content(content: ScreenRegion, space: PinSwapSpace, dpi: u32) -> ScreenRegion {
     content_box_of(
-        clamp_pinned_box(
+        clamp_pinned_box_within_top(
             pinned_window_box_of(
                 content,
                 dpi,

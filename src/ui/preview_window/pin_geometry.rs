@@ -1686,6 +1686,10 @@ pub(super) fn resize_pinned_content(
     // below does and which is the one thing a drag is never refused for.
     let (to_the_left, to_the_right) = (content.0 - room.left, room.right - content.2);
     let (above, below) = (content.1 - room.top, room.bottom - content.3);
+    // A box already carried past the top border has no room left above it to grow into, so the
+    // top edge grows without the room's ceiling while it stays outside: otherwise the negative
+    // `above` would cap the height below the box's own and a pull of that edge would shrink it.
+    let top_is_past_the_room = edge.top && above < 0;
 
     let to_grow = if edge.left {
         start_width + to_the_left
@@ -1694,7 +1698,9 @@ pub(super) fn resize_pinned_content(
     } else {
         room.right - room.left
     };
-    let to_grow_up = if edge.top {
+    let to_grow_up = if top_is_past_the_room {
+        i32::MAX / 2
+    } else if edge.top {
         start_height + above
     } else if edge.bottom {
         start_height + below
@@ -1704,7 +1710,14 @@ pub(super) fn resize_pinned_content(
 
     let ceiling = (
         to_grow.clamp(floor, (room.right - room.left).max(floor)),
-        to_grow_up.clamp(floor, (room.bottom - room.top).max(floor)),
+        to_grow_up.clamp(
+            floor,
+            if top_is_past_the_room {
+                i32::MAX / 2
+            } else {
+                (room.bottom - room.top).max(floor)
+            },
+        ),
     );
 
     // What the hand asked for: the box the press began on, with the distance the pointer has

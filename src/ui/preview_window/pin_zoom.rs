@@ -638,7 +638,13 @@ pub(super) fn pin_zoom_to(
     // floats before it because the rounding is of the ideal rect and the clamp is of the box that rect
     // is drawn as; a float clamp would be a second placement rule for the desk's edge, and the edge is
     // not what shakes.
-    let placed = clamp_pinned_box(placed, input.dpi, displays);
+    // A window already carried past the top border keeps that place as it zooms, while a box
+    // still on the display is kept under its top border exactly as before.
+    let placed = if input.content.1 < input.room.top {
+        clamp_pinned_box(placed, input.dpi, displays)
+    } else {
+        clamp_pinned_box_within_top(placed, input.dpi, displays)
+    };
     let size = region_size(placed);
     let box_centre = (
         (placed.0 + placed.2) as f32 / 2.0,

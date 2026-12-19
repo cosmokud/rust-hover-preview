@@ -438,6 +438,39 @@ fn a_pinned_window_is_pulled_smaller_from_every_edge_and_corner() {
     );
 }
 
+/// A box a drag carried past the top border is resized from its top edge without collapsing:
+/// the top edge may keep growing up past the border while the bottom stays where the drag left
+/// it, and pulling it down shrinks the same way.
+#[test]
+fn a_resize_from_a_box_past_the_top_border_grows_up_past_it() {
+    let moved = (100, -100, 500, 200);
+
+    assert_eq!(
+        dragged_overlay(
+            moved,
+            PinFrame::Free,
+            edge(false, true, false, false),
+            0,
+            -25,
+            true
+        ),
+        (100, -125, 500, 200),
+        "the top edge grows up past the top border with the bottom held"
+    );
+    assert_eq!(
+        dragged_overlay(
+            moved,
+            PinFrame::Free,
+            edge(false, true, false, false),
+            0,
+            25,
+            true
+        ),
+        (100, -75, 500, 200),
+        "and pulling it down shrinks the box without a jump"
+    );
+}
+
 /// A resize begun from a box a drag left partly off the room keeps the dragged place where
 /// the hand did not change the size: a maximized window fills the room in one dimension, so
 /// asking past the room is refused and the size comes back unchanged — and centering an

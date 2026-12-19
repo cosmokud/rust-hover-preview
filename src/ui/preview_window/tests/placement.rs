@@ -72,15 +72,24 @@ fn a_locked_window_keeps_a_caption_on_the_display_it_is_kept_on() {
         "and at the bottom, from the other direction"
     );
 
-    // The top edge is the odd one out and deliberately so: a caption is drawn *above* the
-    // media, so a window pulled off the top has its buttons still on screen with no help
-    // from a sliver, and the whole of the top edge is pulled back rather than a caption's
-    // worth.
+    // The top edge is the same rule as the other three: the window may be carried past the
+    // top border, leaving a caption's worth of its bottom on the display so it can be dragged
+    // back rather than stopping at the border.
     let past_top = clamp_pinned_box((300, -400, 700, 0), TEST_DPI, &desk);
     assert_eq!(
         past_top.1,
-        bounds().top,
-        "a window off the top is put back on it wholly"
+        bounds().top - 400 + keep,
+        "a window dragged off the top keeps a caption's worth on screen"
+    );
+    let still_past_top = clamp_pinned_box(
+        (300, bounds().top - 100, 700, bounds().top + 300),
+        TEST_DPI,
+        &desk,
+    );
+    assert_eq!(
+        still_past_top.1,
+        bounds().top - 100,
+        "and one already past the top border stays where the hand put it"
     );
 
     let past_left = clamp_pinned_box((-400, 300, 0, 700), TEST_DPI, &desk);

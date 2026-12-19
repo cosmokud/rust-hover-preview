@@ -1120,6 +1120,10 @@ pub(super) fn compute_keyboard_layout(
 /// worth of itself behind, and a window dragged wholly off one is put back on it. The display
 /// it is kept on is the one the caption is nearest — which is the one the hand is on.
 ///
+/// The top edge is kept by the same rule as the other three: the window may be carried past the
+/// top of the display as long as that caption's worth of its bottom stays on screen, rather than
+/// being stopped at the display's top border.
+///
 /// The display arrives as an argument rather than being worked out here, and that is the whole
 /// of why this function has tests at all. It is arithmetic on a rectangle, and it was untestable
 /// because it reached into the display driver for one of its two arguments: the one clamp in
@@ -1134,6 +1138,27 @@ pub(super) fn clamp_pinned_box(
     box_: ScreenRegion,
     dpi: u32,
     displays: &dyn Displays,
+) -> ScreenRegion {
+    clamp_pinned_box_by(box_, dpi, displays, true)
+}
+
+/// The same clamp, for the boxes that must arrive wholly under the display's top border: a pin
+/// taken up from a hover at the top of the screen and a zoom that has not already carried the
+/// window past it. The top edge is pinned to the work area's own rather than allowed to leave a
+/// caption's worth of the bottom behind (see `clamp_pinned_box`).
+pub(super) fn clamp_pinned_box_within_top(
+    box_: ScreenRegion,
+    dpi: u32,
+    displays: &dyn Displays,
+) -> ScreenRegion {
+    clamp_pinned_box_by(box_, dpi, displays, false)
+}
+
+fn clamp_pinned_box_by(
+    box_: ScreenRegion,
+    dpi: u32,
+    displays: &dyn Displays,
+    allow_past_top: bool,
 ) -> ScreenRegion {
     let keep = logical_px(dpi, PIN_KEEP_ON_SCREEN_PIXELS).max(8);
     let width = (box_.2 - box_.0).max(1);
@@ -1155,7 +1180,11 @@ pub(super) fn clamp_pinned_box(
     if top + vertical_keep > anchor.bottom {
         top = anchor.bottom - vertical_keep;
     }
-    if top < anchor.top {
+    if allow_past_top {
+        if top < anchor.top - height + vertical_keep {
+            top = anchor.top - height + vertical_keep;
+        }
+    } else if top < anchor.top {
         top = anchor.top;
     }
 
