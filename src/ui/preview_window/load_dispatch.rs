@@ -39,6 +39,7 @@ pub(super) fn load_media(
     max_height: u32,
     preview_scale: PreviewScale,
     dpi: u32,
+    screen_height: u32,
     text_font_scale_percent: Option<u32>,
     cancel: Arc<AtomicBool>,
     resume_at: usize,
@@ -102,6 +103,7 @@ pub(super) fn load_media(
         max_height,
         preview_scale,
         dpi,
+        screen_height,
         text_font_scale_percent,
         cancel,
         resume_at,
@@ -125,6 +127,7 @@ pub(super) fn load_media_of_kind(
     max_height: u32,
     preview_scale: PreviewScale,
     dpi: u32,
+    screen_height: u32,
     text_font_scale_percent: Option<u32>,
     cancel: Arc<AtomicBool>,
     resume_at: usize,
@@ -168,6 +171,7 @@ pub(super) fn load_media_of_kind(
             max_width,
             max_height,
             dpi,
+            screen_height,
             current_archive_options(),
             MediaType::Archive,
             &cancel,
@@ -211,6 +215,7 @@ pub(super) fn load_media_of_kind(
             max_width,
             max_height,
             dpi,
+            screen_height,
             current_archive_options(),
             MediaType::Peazip,
             &cancel,
@@ -252,7 +257,7 @@ pub(super) fn load_media_of_kind(
                     options.font_scale_percent = percent;
                 }
 
-                load_text_preview(path, max_width, max_height, dpi, options)
+                load_text_preview(path, max_width, max_height, dpi, screen_height, options)
             }
         }
         // A sound: a card of what the file holds, painted like an archive's page. The facts are
@@ -485,6 +490,9 @@ pub(super) struct LoadRequest {
     pub(super) max_height: u32,
     pub(super) preview_scale: PreviewScale,
     pub(super) dpi: u32,
+    /// The full pixel height of the display the load is for: a page of text's font size
+    /// is a share of this (see `load_media`).
+    pub(super) screen_height: u32,
     pub(super) cancel: Arc<AtomicBool>,
 }
 
@@ -565,6 +573,7 @@ pub(super) fn spawn_load_worker(
                     request.max_height,
                     request.preview_scale,
                     request.dpi,
+                    request.screen_height,
                     // No reader has sized the file this worker is loading, so it is drawn at what the
                     // configuration says (see `load_media`).
                     None,

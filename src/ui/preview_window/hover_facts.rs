@@ -19,6 +19,10 @@ pub(super) enum MeasureScope {
         cap_width: u32,
         cap_height: u32,
         dpi: u32,
+        /// The full height of the display the page is wrapped for: text glyphs are a
+        /// share of this rather than of `dpi`, so a box measured on one monitor is not
+        /// the answer for another of a different height.
+        screen_height: u32,
         theme: TextTheme,
         font_scale_percent: u32,
     },

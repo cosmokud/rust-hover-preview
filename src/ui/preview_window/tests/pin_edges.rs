@@ -41,6 +41,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
             cap_width: room.width,
             cap_height: room.height,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         }
@@ -75,7 +76,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
     let card_box = centred_at((240, 200), (960, 540));
 
     assert_eq!(
-        pin_update_content(space, &playable, bounds, 96),
+        pin_update_content(space, &playable, bounds, 96, TEST_SCREEN_HEIGHT),
         Some(PinBox::Measured(card_box)),
         "a measured card is drawn at its own size rather than at the box the pin has"
     );
@@ -94,7 +95,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
     };
 
     assert_eq!(
-        pin_update_content(after_a_picture, &playable, bounds, 96),
+        pin_update_content(after_a_picture, &playable, bounds, 96, TEST_SCREEN_HEIGHT),
         Some(PinBox::Measured(centred_at((240, 200), (300, 250)))),
         "the box and the bound another file left are no size for a card"
     );
@@ -114,7 +115,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
     };
 
     assert_eq!(
-        pin_update_content(maximized, &playable, bounds, 96),
+        pin_update_content(maximized, &playable, bounds, 96, TEST_SCREEN_HEIGHT),
         Some(PinBox::Measured(card_box)),
         "a maximized window is given a card's own box like any other"
     );
@@ -129,7 +130,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
     hold_box(&silent, &file_version(&silent), &scope, None);
 
     assert_eq!(
-        pin_update_content(space, &silent, bounds, 96),
+        pin_update_content(space, &silent, bounds, 96, TEST_SCREEN_HEIGHT),
         None,
         "a file no engine here plays has no card"
     );
@@ -147,7 +148,7 @@ fn a_sound_picked_into_a_pin_is_the_wait_for_its_probe_until_that_has_answered()
         .expect("a written file");
 
     assert_eq!(
-        pin_update_content(space, &fresh, bounds, 96),
+        pin_update_content(space, &fresh, bounds, 96, TEST_SCREEN_HEIGHT),
         Some(PinBox::Waiting),
         "a sound no probe has answered for is a wait"
     );
@@ -180,7 +181,7 @@ fn a_text_file_picked_into_a_pin_is_laid_out_in_the_room_and_not_fitted_into_the
     // it: what a swap lays out is an answer rather than the wait for one (see `text_box`).
     let (cap_width, cap_height) = text_box_room(bounds);
     let options = current_text_options();
-    let page = text_preview::measure(&path, cap_width, cap_height, 96, options);
+    let page = text_preview::measure(&path, cap_width, cap_height, TEST_SCREEN_HEIGHT, options);
     hold_box(
         &path,
         &file_version(&path),
@@ -188,6 +189,7 @@ fn a_text_file_picked_into_a_pin_is_laid_out_in_the_room_and_not_fitted_into_the
             cap_width,
             cap_height,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         },
@@ -205,7 +207,8 @@ fn a_text_file_picked_into_a_pin_is_laid_out_in_the_room_and_not_fitted_into_the
     };
 
     let laid_out = |bound| {
-        let Some(PinBox::Measured(laid_out)) = pin_update_content(space(bound), &path, bounds, 96)
+        let Some(PinBox::Measured(laid_out)) =
+            pin_update_content(space(bound), &path, bounds, 96, TEST_SCREEN_HEIGHT)
         else {
             panic!("a page of text was not laid out");
         };
@@ -643,6 +646,7 @@ fn a_pinned_window_says_which_of_its_edges_a_point_is_on() {
         zoom: Some(PinZoom::filling((100, 100, 700, 500))),
         restore: None,
         dpi: 96,
+        screen_height: TEST_SCREEN_HEIGHT,
         audio_scale: None,
         transport_bar: false,
         transport_live: false,
@@ -1135,14 +1139,16 @@ fn an_engine_drawn_file_is_given_the_box_its_own_preview_takes() {
             path.display()
         );
 
-        let shape = media_dimensions(path, bounds, 96).expect("the file's own shape");
+        let shape =
+            media_dimensions(path, bounds, 96, TEST_SCREEN_HEIGHT).expect("the file's own shape");
         let own = pinned_media_box(
             shape,
             bounds,
             effective_preview_scale(path, current_hover_scales()),
         );
 
-        let Some(PinBox::Measured(laid_out)) = pin_update_content(space(None), path, bounds, 96)
+        let Some(PinBox::Measured(laid_out)) =
+            pin_update_content(space(None), path, bounds, 96, TEST_SCREEN_HEIGHT)
         else {
             panic!("{} was not laid out", path.display());
         };
@@ -1225,7 +1231,8 @@ fn a_bound_does_not_halve_an_engine_drawn_file_below_the_box_its_own_preview_tak
 
     // `By Screen 50%`, which is the share the reported file was under.
     let _share = FontScale::stood_at(PreviewScale::Percent(50));
-    let shape = media_dimensions(&specimen, bounds, 96).expect("the specimen's shape");
+    let shape =
+        media_dimensions(&specimen, bounds, 96, TEST_SCREEN_HEIGHT).expect("the specimen's shape");
     let own = pinned_media_box(
         shape,
         bounds,
@@ -1240,9 +1247,13 @@ fn a_bound_does_not_halve_an_engine_drawn_file_below_the_box_its_own_preview_tak
     // The pin was given this file's own box as its bound, which is every pin taken up on a file
     // that was laid out at its own size.
     let bound = own.0.max(own.1);
-    let Some(PinBox::Measured(laid_out)) =
-        pin_update_content(space(Some(bound)), &specimen, bounds, 96)
-    else {
+    let Some(PinBox::Measured(laid_out)) = pin_update_content(
+        space(Some(bound)),
+        &specimen,
+        bounds,
+        96,
+        TEST_SCREEN_HEIGHT,
+    ) else {
         panic!("the specimen was not laid out");
     };
 
@@ -1333,13 +1344,13 @@ fn a_bound_fills_an_engine_drawn_file_up_as_well_as_down() {
     let bound = 1000;
     for (path, filled) in [(&square, (1000, 1000)), (&tall, (500, 1000))] {
         let own = pinned_media_box(
-            media_dimensions(path, bounds, 96).expect("the file's own box"),
+            media_dimensions(path, bounds, 96, TEST_SCREEN_HEIGHT).expect("the file's own box"),
             bounds,
             effective_preview_scale(path, current_hover_scales()),
         );
 
         let Some(PinBox::Measured(laid_out)) =
-            pin_update_content(space(Some(bound)), path, bounds, 96)
+            pin_update_content(space(Some(bound)), path, bounds, 96, TEST_SCREEN_HEIGHT)
         else {
             panic!("{} was not laid out", path.display());
         };

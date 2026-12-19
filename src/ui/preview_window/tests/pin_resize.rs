@@ -356,7 +356,8 @@ fn a_maximized_pin_walks_its_files_against_the_room_and_not_the_last_box() {
                 // against is a test of its own fixture.
                 room: pinned_room(bounds, 96, false, false, pinned_caption_height(96, None)),
             };
-            let Some(PinBox::Measured(laid_out)) = pin_update_content(space, path, bounds, 96)
+            let Some(PinBox::Measured(laid_out)) =
+                pin_update_content(space, path, bounds, 96, TEST_SCREEN_HEIGHT)
             else {
                 panic!("a measured picture was not laid out");
             };
@@ -458,7 +459,9 @@ fn a_maximized_pin_fits_a_file_smaller_than_the_room_to_the_room() {
         room,
     };
 
-    let Some(PinBox::Measured(laid_out)) = pin_update_content(space, &path, bounds, 96) else {
+    let Some(PinBox::Measured(laid_out)) =
+        pin_update_content(space, &path, bounds, 96, TEST_SCREEN_HEIGHT)
+    else {
         panic!("a measured picture was not laid out");
     };
 
@@ -1552,7 +1555,7 @@ fn a_page_of_text_answers_its_own_box() {
         full_mode: true,
         ..current_text_options()
     };
-    let Some(page) = load_text_preview(&path, 400, 300, 96, options) else {
+    let Some(page) = load_text_preview(&path, 400, 300, 96, TEST_SCREEN_HEIGHT, options) else {
         panic!("a page of text was not loaded")
     };
     if let Ok(mut media) = CURRENT_MEDIA.lock() {

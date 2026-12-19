@@ -17,6 +17,7 @@ impl TextPagePutBack {
             path: PathBuf::from("a-page-no-test-can-read.txt"),
             options: current_text_options(),
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             width: 200,
             height: 100,
             first_line: 0,
@@ -370,7 +371,14 @@ pub(super) fn a_page_of(text: &str, name: &str, width: u32, height: u32) -> Opti
     let path = folder.join(name);
     std::fs::write(&path, text).expect("a written page");
 
-    load_text_preview(&path, width, height, 96, current_text_options())
+    load_text_preview(
+        &path,
+        width,
+        height,
+        96,
+        TEST_SCREEN_HEIGHT,
+        current_text_options(),
+    )
 }
 
 /// A copy with nothing selected is the whole page rather than the frame the box shows: the pin's
@@ -866,7 +874,7 @@ fn a_control_wheel_draws_a_pinned_page_again_at_another_size() {
         font_scale_percent: 125,
         ..current_text_options()
     };
-    let Some(page) = load_text_preview(&path, 240, 80, 96, options) else {
+    let Some(page) = load_text_preview(&path, 240, 80, 96, TEST_SCREEN_HEIGHT, options) else {
         panic!("a page of text was not loaded")
     };
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
@@ -993,7 +1001,7 @@ fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
         font_scale_percent: 200,
         ..current_text_options()
     };
-    let Some(page) = load_text_preview(&path, 240, 120, 96, sized) else {
+    let Some(page) = load_text_preview(&path, 240, 120, 96, TEST_SCREEN_HEIGHT, sized) else {
         panic!("a page of text was not loaded")
     };
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
@@ -1008,7 +1016,14 @@ fn a_page_laid_out_again_keeps_the_size_the_reader_put_it_to() {
     // A relayout answers with a page read at the configuration's size rather than the pin's, which is
     // the road a take-up of another file still takes (see `relayout_pinned_media` and
     // `pin_media_load`).
-    let Some(relaid) = load_text_preview(&path, 320, 160, 96, current_text_options()) else {
+    let Some(relaid) = load_text_preview(
+        &path,
+        320,
+        160,
+        96,
+        TEST_SCREEN_HEIGHT,
+        current_text_options(),
+    ) else {
         panic!("the page was not laid out again")
     };
     assert_ne!(
@@ -1146,7 +1161,7 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
         font_scale_percent: 125,
         ..current_text_options()
     };
-    let Some(page) = load_text_preview(&path, 240, 120, 96, options) else {
+    let Some(page) = load_text_preview(&path, 240, 120, 96, TEST_SCREEN_HEIGHT, options) else {
         panic!("a page of text was not loaded")
     };
     if let Ok(mut slot) = CURRENT_MEDIA.lock() {
@@ -1252,6 +1267,79 @@ fn a_page_is_drawn_again_for_the_box_the_hand_took_it_to_and_a_picture_is_not() 
     );
 }
 
+/// A pinned page carried to a display of another height is laid out again at that display's
+/// share even when its box did not change: the font is a share of the screen height the pin now
+/// stands on, so the same window shows larger glyphs on a taller screen (see
+/// `relayout_text_for_the_box` and `TextMetrics::for_screen_height`).
+#[test]
+fn a_pinned_page_is_laid_out_again_at_the_screen_height_it_was_carried_to() {
+    let _room = the_room_to_itself();
+    let _pin = PinPutBack::take();
+    let _media = TextPagePutBack::put();
+    stand_pin(Some(PinnedPreview::for_test()));
+
+    let folder = std::env::temp_dir().join("rust-hover-preview-text-selection");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let path = folder.join("a-page-carried-between-displays.txt");
+    std::fs::write(
+        &path,
+        (0..40).map(|n| format!("line {n}\n")).collect::<String>(),
+    )
+    .expect("a written page");
+
+    let options = current_text_options();
+    let Some(page) = load_text_preview(&path, 240, 120, 96, 1_440, options) else {
+        panic!("a page of text was not loaded")
+    };
+    let before = page
+        .text_state
+        .as_ref()
+        .expect("a pinned page keeps state")
+        .lines[0]
+        .height;
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(page);
+    }
+
+    // The pin is carried to a 4K display: its screen height is the taller display's, and the box
+    // it stands in is unchanged.
+    if let Some(mut pinned) = pin_state() {
+        if let Some(pin) = pinned.pin_mut() {
+            pin.screen_height = 2_160;
+        }
+    }
+    relayout_text_for_the_box((0, 0, 240, 120));
+
+    let (screen_height, after, (width, height)) = CURRENT_MEDIA
+        .lock()
+        .ok()
+        .and_then(|media| {
+            media.as_ref().and_then(|media| {
+                media.text_state.as_ref().map(|state| {
+                    (
+                        state.screen_height,
+                        state.lines[0].height,
+                        (state.width, state.height),
+                    )
+                })
+            })
+        })
+        .expect("the page after the move");
+    assert_eq!(
+        screen_height, 2_160,
+        "the page remembers the screen height it was drawn at"
+    );
+    assert!(
+        after > before,
+        "the same box draws the same percentage in more pixels on the 4K screen: {after} vs {before}"
+    );
+    assert_eq!(
+        (width, height),
+        (240, 120),
+        "and the window is the box it already was"
+    );
+}
+
 /// A page the reader has put to a size of their own is *loaded* at that size, so the page a box
 /// change ends on is drawn at it rather than at the configuration's: the size carried onto the
 /// page laid out again is the size it was asked for as well, and a page that came back at the
@@ -1289,7 +1377,7 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         reader_size,
         "the configuration's own size has to be another one for this to say anything"
     );
-    let Some(page) = load_text_preview(&path, 240, 120, 96, options) else {
+    let Some(page) = load_text_preview(&path, 240, 120, 96, TEST_SCREEN_HEIGHT, options) else {
         panic!("a page of text was not loaded")
     };
     let sized_line = page
@@ -1308,6 +1396,7 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         400,
         300,
         96,
+        TEST_SCREEN_HEIGHT,
         PreviewScale::FitToScreen,
         0,
         Arc::new(AtomicBool::new(false)),
@@ -1348,6 +1437,7 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         400,
         300,
         96,
+        TEST_SCREEN_HEIGHT,
         PreviewScale::FitToScreen,
         0,
         Arc::new(AtomicBool::new(false)),
@@ -1425,7 +1515,7 @@ fn a_setting_draws_the_pinned_page_again_at_the_size_the_reader_put_it_to() {
         reader_size,
         "the configuration's own size has to be another one for this to say anything"
     );
-    let Some(page) = load_text_preview(&path, 240, 120, 96, options) else {
+    let Some(page) = load_text_preview(&path, 240, 120, 96, TEST_SCREEN_HEIGHT, options) else {
         panic!("a page of text was not loaded")
     };
     let sized_line = page
@@ -1535,6 +1625,7 @@ fn a_pinned_archive_is_a_page_of_text() {
         400,
         300,
         96,
+        TEST_SCREEN_HEIGHT,
         current_archive_options(),
         MediaType::Archive,
         &cancel,
@@ -1557,6 +1648,7 @@ fn a_pinned_archive_is_a_page_of_text() {
         400,
         300,
         96,
+        TEST_SCREEN_HEIGHT,
         current_archive_options(),
         MediaType::Archive,
         &cancel,

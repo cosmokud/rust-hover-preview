@@ -4908,6 +4908,9 @@ pub fn run_preview_window() {
                 let mut show_bypass_placement = false;
                 let mut preview_scale = current_hover_scales().picture;
                 let mut show_dpi = 96u32;
+                // The full pixel height of the display the hover is on, which a page of
+                // text's font size is a share of (see `TextMetrics::for_screen_height`).
+                let mut show_screen_height = crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT;
                 // The room the display the hover is on has, which is what an engine that
                 // has to draw the preview before the file can be measured is asked for.
                 // It is the display's room rather than the one this hover's layout comes
@@ -4957,6 +4960,7 @@ pub fn run_preview_window() {
 
                         let bounds = work_area_at(x, y);
                         let dpi = dpi_at(x, y);
+                        let screen_height = screen_height_at(x, y);
                         // One reading of the file and one of the configuration for the whole
                         // of this arm: the six questions below are asked of what comes back
                         // rather than of the path, which is what took about twenty
@@ -4983,7 +4987,9 @@ pub fn run_preview_window() {
                         // replayed when the answer lands (see `video_probe_due`).
                         let probing = video_probe_due(&hover);
 
-                        if let Some(orig_dims) = media_dimensions_of(&hover, &path, bounds, dpi) {
+                        if let Some(orig_dims) =
+                            media_dimensions_of(&hover, &path, bounds, dpi, screen_height)
+                        {
                             // A box that is being read is placed at the pointer's own corner the
                             // way every other wait is: what is on screen is the spinner for a
                             // measure the layout has just started, and it belongs at the hand
@@ -5006,7 +5012,7 @@ pub fn run_preview_window() {
                                     &path,
                                     layout,
                                     bounds,
-                                    dpi,
+                                    screen_height,
                                     |size| {
                                         compute_mouse_layout(
                                             x,
@@ -5051,6 +5057,7 @@ pub fn run_preview_window() {
                                 );
                                 show_path = Some(path);
                                 show_dpi = dpi;
+                                show_screen_height = screen_height;
                                 show_room = Some(bounds.room());
                                 show_facts = Some(hover);
                             }
@@ -5078,6 +5085,7 @@ pub fn run_preview_window() {
 
                         let bounds = work_area_at(center.0, center.1);
                         let dpi = dpi_at(center.0, center.1);
+                        let screen_height = screen_height_at(center.0, center.1);
                         // One reading of the file and one of the configuration for the whole of
                         // this arm, as the pointer's arm above does (see `HoverFacts`).
                         let hover = Arc::new(HoverFacts::read(&path));
@@ -5085,7 +5093,9 @@ pub fn run_preview_window() {
                         let bypass_placement = hover.bypass_placement;
                         preview_scale = effective_preview_scale_of(&hover, hover.scales);
 
-                        if let Some(orig_dims) = media_dimensions_of(&hover, &path, bounds, dpi) {
+                        if let Some(orig_dims) =
+                            media_dimensions_of(&hover, &path, bounds, dpi, screen_height)
+                        {
                             show_is_model = hover.is_a_model();
                             let is_video = hover.is_video() || show_is_model;
                             let placement = KeyboardPlacement {
@@ -5103,7 +5113,7 @@ pub fn run_preview_window() {
                                     &path,
                                     layout,
                                     bounds,
-                                    dpi,
+                                    screen_height,
                                     |size| {
                                         compute_keyboard_layout(
                                             KeyboardPlacement {
@@ -5139,6 +5149,7 @@ pub fn run_preview_window() {
                                 );
                                 show_path = Some(path);
                                 show_dpi = dpi;
+                                show_screen_height = screen_height;
                                 show_room = Some(bounds.room());
                                 show_facts = Some(hover);
                             }
@@ -5642,6 +5653,7 @@ pub fn run_preview_window() {
                             let update = PinUpdate {
                                 content,
                                 dpi: dpi_at(content.0, content.1),
+                                screen_height: screen_height_at(content.0, content.1),
                                 volume: pinned_level(drawn_as_audio(&path)),
                             };
                             pin_load = Some(PinLoad::start(&path, update, None));
@@ -6001,6 +6013,7 @@ pub fn run_preview_window() {
                             load_height,
                             load_preview_scale,
                             show_dpi,
+                            show_screen_height,
                             // A hover's own load: no page's reader has sized this one, so what it is
                             // drawn at is what the configuration says (see `load_media`).
                             None,
@@ -6232,6 +6245,7 @@ pub fn run_preview_window() {
                                 max_height: load_height,
                                 preview_scale: load_preview_scale,
                                 dpi: show_dpi,
+                                screen_height: show_screen_height,
                                 cancel: Arc::clone(&load_cancel),
                             },
                         );

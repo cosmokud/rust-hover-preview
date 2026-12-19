@@ -979,6 +979,7 @@ impl PinLoad {
             width,
             height,
             update.dpi,
+            update.screen_height,
             PreviewScale::FitToScreen,
             0,
             Arc::clone(&cancel),
@@ -1113,11 +1114,13 @@ fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
 /// same box, so what is drawn is what any other preview of the file would be. Nothing of the pin
 /// is touched while it runs, which is what lets a wait be shown over the file the pin is still
 /// showing: the old file is the pin's until the new one has answered.
+#[allow(clippy::too_many_arguments)] // The box, the display's scales, the reader's size and the wait's place.
 pub(super) fn pin_media_load(
     path: &Path,
     width: u32,
     height: u32,
     dpi: u32,
+    screen_height: u32,
     scale: PreviewScale,
     resume_at: usize,
     cancel: Arc<AtomicBool>,
@@ -1159,6 +1162,7 @@ pub(super) fn pin_media_load(
                 height,
                 scale,
                 dpi,
+                screen_height,
                 reader_size,
                 Arc::clone(&cancel),
                 resume_at,
@@ -1302,6 +1306,7 @@ pub(super) fn take_up_pinned_window_with_facts(
         })
         .unwrap_or((None, None));
     let dpi = dpi_at(rect.0, rect.1);
+    let screen_height = screen_height_at(rect.0, rect.1);
     let transport_bar = pin_transport_kind(kind);
     // Asked only of the browser's two kinds, and only they read it: the question behind the
     // overlay of an SVG or a specimen is whether the page in the band runs, and every other
@@ -1477,6 +1482,7 @@ pub(super) fn take_up_pinned_window_with_facts(
             .then(|| PinZoom::filling(content)),
         restore: carried.and_then(|(restore, ..)| restore),
         dpi,
+        screen_height,
         // The share the card was taken up at, which the card is
         // drawn at for as long as this pin is up: written only for a
         // sound, whose card is the one kind every repaint of it and
@@ -1657,6 +1663,11 @@ pub(super) fn relayout_pinned_media(
 ) -> Option<PinRelayout> {
     let width = (content.2 - content.0).max(1) as u32;
     let height = (content.3 - content.1).max(1) as u32;
+    // The screen height the pin stands on, which a page of text's font size is a share of.
+    // A road with no pin behind it — the box test harnesses hand this function directly —
+    // is answered at the height the 100% size is anchored to, the same scale 96 DPI gave.
+    let screen_height =
+        pinned_screen_height().unwrap_or(crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT);
 
     // What is on screen, read in one look: what it is decides which arm answers below, how big its
     // frame is decides whether this box owes it anything at all (see `box_is_covered`), and the place
@@ -1832,7 +1843,16 @@ pub(super) fn relayout_pinned_media(
             let cancel = Arc::new(AtomicBool::new(false));
             Some(PinRelayout {
                 path: path.to_path_buf(),
-                answer: pin_media_load(path, width, height, dpi, scale, place, Arc::clone(&cancel)),
+                answer: pin_media_load(
+                    path,
+                    width,
+                    height,
+                    dpi,
+                    screen_height,
+                    scale,
+                    place,
+                    Arc::clone(&cancel),
+                ),
                 cancel: Some(cancel),
                 decoded: None,
             })
@@ -2534,8 +2554,9 @@ pub(super) unsafe fn take_up_a_cold_pin(
     let hover = Arc::new(HoverFacts::read(path));
     let bounds = work_area_at(at.0, at.1);
     let dpi = dpi_at(at.0, at.1);
+    let screen_height = screen_height_at(at.0, at.1);
 
-    let measured = media_dimensions_of(&hover, path, bounds, dpi);
+    let measured = media_dimensions_of(&hover, path, bounds, dpi, screen_height);
 
     // What the file is owed, asked before anything is built: a box to wait for is no window at all, and
     // nothing here draws it is the press that answers nothing (see `a_cold_pins_file_is_owed`).
@@ -2979,7 +3000,12 @@ pub(super) fn take_a_cold_pins_answer(
     // display's, and its room and its scale are what the file is laid out in (see `a_cold_pins_box`).
     let at = cursor_screen_point().unwrap_or_default();
     let bounds = work_area_at(at.0, at.1);
-    let shape = media_dimensions(path, bounds, dpi_at(at.0, at.1));
+    let shape = media_dimensions(
+        path,
+        bounds,
+        dpi_at(at.0, at.1),
+        screen_height_at(at.0, at.1),
+    );
 
     match a_cold_pins_file_is_owed(path, generation, bounds.room(), shape, waiting) {
         // A second reader still owes its box, and the wait the loop watches for is already out (see

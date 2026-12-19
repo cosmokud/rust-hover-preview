@@ -775,6 +775,7 @@ fn a_pin_wait_puts_its_arc_up_only_once_it_has_outlasted_the_delay() {
         update: PinUpdate {
             content: (0, 0, 100, 100),
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 50,
         },
         arc: PinArc {
@@ -823,6 +824,7 @@ fn a_pin_wait_stops_its_decode_unless_the_answer_is_handed_on() {
     let update = || PinUpdate {
         content: (0, 0, 100, 100),
         dpi: 96,
+        screen_height: TEST_SCREEN_HEIGHT,
         volume: 50,
     };
     let arc = || PinArc {

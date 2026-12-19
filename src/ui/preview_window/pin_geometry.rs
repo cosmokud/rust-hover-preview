@@ -132,6 +132,7 @@ pub(super) fn replace_pinned_window() -> Option<PreviewMessage> {
     // displays of different scales are two rooms and two scales, and the pin's box is on one
     // of them now.
     let dpi = dpi_at(content.0, content.1);
+    let screen_height = screen_height_at(content.0, content.1);
     let bounds = work_area_at(content.0, content.1);
     // Caption's measurements are the scale's, as transport bar's are asked afresh on every
     // paint: a caption left at the old display's pixels is strip buttons no longer fit in.
@@ -146,8 +147,8 @@ pub(super) fn replace_pinned_window() -> Option<PreviewMessage> {
                 .as_deref()
                 .filter(|facts| facts.probe.path() == path.as_path())
             {
-                Some(facts) => media_dimensions_of(facts, &path, bounds, dpi),
-                None => media_dimensions(&path, bounds, dpi),
+                Some(facts) => media_dimensions_of(facts, &path, bounds, dpi, screen_height),
+                None => media_dimensions(&path, bounds, dpi, screen_height),
             };
             dims.filter(|shape| !box_is_the_wait(*shape))
         })
@@ -172,6 +173,7 @@ pub(super) fn replace_pinned_window() -> Option<PreviewMessage> {
         return None;
     }
     pin.dpi = dpi;
+    pin.screen_height = screen_height;
     pin.caption = caption;
     pin.content = content;
     reset_pin_zoom(pin);
@@ -237,6 +239,7 @@ pub(super) fn toggle_pin_maximized(request: &mut Option<PreviewMessage>) {
         path,
         hover_facts,
         dpi,
+        screen_height,
         frame,
         overlay,
         transport_bar,
@@ -255,8 +258,8 @@ pub(super) fn toggle_pin_maximized(request: &mut Option<PreviewMessage>) {
         .as_deref()
         .filter(|facts| facts.probe.path() == path.as_path())
     {
-        Some(facts) => media_dimensions_of(facts, &path, bounds, dpi),
-        None => media_dimensions(&path, bounds, dpi),
+        Some(facts) => media_dimensions_of(facts, &path, bounds, dpi, screen_height),
+        None => media_dimensions(&path, bounds, dpi, screen_height),
     }
     .filter(|shape| !box_is_the_wait(*shape));
 
@@ -340,6 +343,7 @@ pub(super) fn reset_pinned_size(request: &mut Option<PreviewMessage>) {
         path,
         hover_facts,
         dpi,
+        screen_height,
         frame,
         overlay,
         transport_bar,
@@ -373,9 +377,8 @@ pub(super) fn reset_pinned_size(request: &mut Option<PreviewMessage>) {
         .unwrap_or_else(|| Arc::new(HoverFacts::read(&path)));
     let shape = match frame {
         PinFrame::None => None,
-        _ => {
-            media_dimensions_of(&hover, &path, bounds, dpi).filter(|shape| !box_is_the_wait(*shape))
-        }
+        _ => media_dimensions_of(&hover, &path, bounds, dpi, screen_height)
+            .filter(|shape| !box_is_the_wait(*shape)),
     };
     let size = match shape {
         Some(shape) => pinned_media_box(
@@ -514,6 +517,7 @@ pub(super) struct PinBoxInputs {
     pub(super) path: PathBuf,
     pub(super) hover_facts: Option<Arc<HoverFacts>>,
     pub(super) dpi: u32,
+    pub(super) screen_height: u32,
     pub(super) frame: PinFrame,
     pub(super) overlay: bool,
     pub(super) transport_bar: bool,
@@ -535,6 +539,7 @@ pub(super) fn pin_box_inputs() -> Option<PinBoxInputs> {
         path: pin.path.clone(),
         hover_facts: pin.hover_facts.clone(),
         dpi: pin.dpi,
+        screen_height: pin.screen_height,
         frame: pin.frame,
         overlay: pin.overlay,
         transport_bar: pin.transport_bar,
@@ -1497,12 +1502,14 @@ pub(super) unsafe fn carry_pinned_window_to_the_display_beside_with(
             return;
         };
 
-        let target_dpi =
-            display_at(displays, (to.left + to.right) / 2, (to.top + to.bottom) / 2).dpi;
+        let target_display =
+            display_at(displays, (to.left + to.right) / 2, (to.top + to.bottom) / 2);
+        let target_dpi = target_display.dpi;
+        let target_screen_height = target_display.screen_height;
         let target_caption = pinned_caption_height(target_dpi, current_media_type());
         let room = pinned_room(to, target_dpi, transport_bar, overlay, target_caption);
-        let shape =
-            media_dimensions(&path, to, target_dpi).filter(|shape| !box_is_the_wait(*shape));
+        let shape = media_dimensions(&path, to, target_dpi, target_screen_height)
+            .filter(|shape| !box_is_the_wait(*shape));
 
         let (maximized_content, _) = pin_maximize_decided(PinMaximize {
             frame,
@@ -1522,6 +1529,7 @@ pub(super) unsafe fn carry_pinned_window_to_the_display_beside_with(
                 }
 
                 pin.dpi = target_dpi;
+                pin.screen_height = target_screen_height;
                 pin.caption = target_caption;
                 pin.content = maximized_content;
                 pin.restore = Some(new_restore);

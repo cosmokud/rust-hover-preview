@@ -31,8 +31,17 @@ impl PageOfAFile {
             font_scale_percent: 100,
             full_mode: true,
         };
-        let frame = text_preview::render_scrolled(&path, 0, 200, 100, 96, options, None, None)
-            .expect("a drawn page");
+        let frame = text_preview::render_scrolled(
+            &path,
+            0,
+            200,
+            100,
+            TEST_SCREEN_HEIGHT,
+            options,
+            None,
+            None,
+        )
+        .expect("a drawn page");
 
         let mut media = create_loading_media(200, 100);
         media.media_type = MediaType::Text;
@@ -41,6 +50,7 @@ impl PageOfAFile {
             path: path.clone(),
             options,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             width: 200,
             height: 100,
             first_line: frame.first_line,

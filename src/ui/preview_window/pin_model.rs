@@ -498,6 +498,10 @@ pub(super) struct PinnedPreview {
     /// The scale of the display the pin was put up on: what the caption's measurements are
     /// multiplied by, and what the media is laid out at again when the box changes.
     pub(super) dpi: u32,
+    /// The full pixel height of the display the pin was put up on: a pinned page's font size
+    /// is a share of this rather than of the display's DPI, so the page is laid out at the
+    /// height of the display it landed on (see `text_paint::TextMetrics::for_screen_height`).
+    pub(super) screen_height: u32,
     /// The share the sound's card this pin shows was taken up at, when
     /// the pin is showing a sound: the size the card's frame was
     /// painted at at the take-up, kept beside the dpi and the box the
@@ -648,6 +652,7 @@ impl PinnedPreview {
             zoom: Some(PinZoom::filling((0, 0, 100, 100))),
             restore: None,
             dpi: 96,
+            screen_height: crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT,
             audio_scale: None,
             transport_bar: false,
             transport_live: false,

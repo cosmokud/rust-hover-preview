@@ -1632,6 +1632,7 @@ fn a_swap_from_a_hosted_film_to_a_picture_takes_the_host_off_the_band() {
         update: PinUpdate {
             content: film.box_,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 100,
         },
         media: Some(picture),
@@ -1737,6 +1738,7 @@ fn a_hosted_swaps_wait_is_answered_by_the_picture_changing_hands() {
             update: PinUpdate {
                 content: film.box_,
                 dpi: 96,
+                screen_height: TEST_SCREEN_HEIGHT,
                 volume: 100,
             },
             media,
@@ -3673,6 +3675,7 @@ fn a_step_onto_the_next_film_at(content: ScreenRegion) -> PinSwap {
         update: PinUpdate {
             content,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 0,
         },
         media: Some(media),
@@ -4680,6 +4683,7 @@ fn a_step_into_an_ffplay_film_begins_it_in_the_pins_host_once() {
         update: PinUpdate {
             content: film.box_,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 0,
         },
         media: Some(media),

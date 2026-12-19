@@ -584,7 +584,7 @@ pub(super) unsafe fn scroll_text_preview(hwnd: HWND, first_line: usize) {
     // Taken out of the media so the lock is not held while the lines are styled
     // and painted — the frame on screen as well, as a handle rather than a copy: a screenful is a
     // megabyte and a half.
-    let Some((path, options, dpi, width, height, current, painted)) =
+    let Some((path, options, screen_height, width, height, current, painted)) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media.as_ref().and_then(|media| {
                 let scroll = media.text_state.as_ref()?;
@@ -600,7 +600,7 @@ pub(super) unsafe fn scroll_text_preview(hwnd: HWND, first_line: usize) {
                 Some((
                     scroll.path.clone(),
                     scroll.options,
-                    scroll.dpi,
+                    scroll.screen_height,
                     scroll.width,
                     scroll.height,
                     scroll.first_line,
@@ -658,7 +658,15 @@ pub(super) unsafe fn scroll_text_preview(hwnd: HWND, first_line: usize) {
     // Held: the page being scrolled is drawn from the document that drew it, so a line moved by a
     // caret or a notch is not a look at the file (see `render_scrolled_held`).
     let Some(frame) = text_preview::render_scrolled_held(
-        painted, &path, first_line, width, height, dpi, options, selection, find,
+        painted,
+        &path,
+        first_line,
+        width,
+        height,
+        screen_height,
+        options,
+        selection,
+        find,
     ) else {
         return;
     };
@@ -696,8 +704,8 @@ pub(super) unsafe fn scroll_text_preview(hwnd: HWND, first_line: usize) {
 /// is not the one being replaced, so the load the same box change starts for every other kind is that
 /// page drawn a second time from the top (see `relayout_pinned_media`).
 ///
-/// A box decides what a page of text shows rather than how large it is: the font is a fixed,
-/// display-scaled size, and the box decides how many lines it holds and how long each of them may
+/// A box decides what a page of text shows rather than how large it is: the font is a fixed
+/// share of the display's screen height, and the box decides how many lines it holds and how long each of them may
 /// be before it wraps (see `render_scrolled`). So a window under a hand is a page with more lines in
 /// it and longer ones — and not the page it was drawn as, stretched — which is what a resize does to
 /// every other kind and the one thing it may not do to this one (see `compose_media_into_band`).
@@ -715,7 +723,7 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
     // Read out of the media, so the lock is not held while the page is laid out and painted — and
     // answered with nothing at all where the pin is showing a page of another kind, or no page at
     // all, which is what keeps a resize of every other kind the paint it has always been.
-    let Some((path, options, dpi, drawn, first_line, selection, find)) =
+    let Some((path, options, drawn_screen_height, drawn, first_line, selection, find)) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media
                 .as_ref()
@@ -724,7 +732,7 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
                     (
                         state.path.clone(),
                         state.options,
-                        state.dpi,
+                        state.screen_height,
                         (state.width, state.height),
                         state.first_line,
                         state.selection,
@@ -736,9 +744,16 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
         return;
     };
 
-    // A box the page is already drawn for owes nothing: a drag that has met the room's edge brings
-    // the same size again, and a screenful laid out for it is the work below paid for nothing.
-    if drawn == (width, height) {
+    // The height the standing pin is on, where there is one: a page carried to another
+    // display of a different height is laid out again at that display's share even when
+    // its box is the one it already had. A test or a road with no pin keeps the height
+    // the page was drawn at.
+    let screen_height = pinned_screen_height().unwrap_or(drawn_screen_height);
+
+    // A box the page is already drawn for at the height it is on owes nothing: a drag that
+    // has met the room's edge brings the same size again, and a screenful laid out for it is
+    // the work below paid for nothing.
+    if drawn == (width, height) && drawn_screen_height == screen_height {
         return;
     }
 
@@ -746,7 +761,14 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
     // page laid out again draws the same places on the same lines, wherever the new width wraps them
     // (see `FindState`).
     let Some(frame) = text_preview::render_scrolled(
-        &path, first_line, width, height, dpi, options, selection, find,
+        &path,
+        first_line,
+        width,
+        height,
+        screen_height,
+        options,
+        selection,
+        find,
     ) else {
         return;
     };
@@ -764,6 +786,7 @@ pub(super) fn relayout_text_for_the_box(content: ScreenRegion) {
         media.frames[0] = Arc::new(ImageFrame::new(frame.pixels, frame.width, frame.height, 0));
 
         if let Some(state) = media.text_state.as_mut() {
+            state.screen_height = screen_height;
             state.width = frame.width;
             state.height = frame.height;
             state.first_line = frame.first_line;
@@ -897,14 +920,14 @@ pub(super) unsafe fn redraw_pinned_page(hwnd: HWND, font_scale: Option<u32>) {
         return;
     }
 
-    let Some((path, before, dpi, width, height, first_line, selection, find)) =
+    let Some((path, before, screen_height, width, height, first_line, selection, find)) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media.as_ref().and_then(|media| {
                 media.text_state.as_ref().map(|state| {
                     (
                         state.path.clone(),
                         state.options,
-                        state.dpi,
+                        state.screen_height,
                         state.width,
                         state.height,
                         state.first_line,
@@ -936,7 +959,14 @@ pub(super) unsafe fn redraw_pinned_page(hwnd: HWND, font_scale: Option<u32>) {
     // page redrawn at another size or theme is the same document, and its search is not thrown away
     // by a repaint (see `FindHighlights`).
     let Some(frame) = text_preview::render_scrolled(
-        &path, first_line, width, height, dpi, options, selection, find,
+        &path,
+        first_line,
+        width,
+        height,
+        screen_height,
+        options,
+        selection,
+        find,
     ) else {
         return;
     };
@@ -971,14 +1001,14 @@ pub(super) unsafe fn redraw_pinned_page(hwnd: HWND, font_scale: Option<u32>) {
 /// one costs a re-render of the window that is on screen — a screenful of lines,
 /// all of which are cached after the first pass.
 pub(super) unsafe fn repaint_text_preview(hwnd: HWND) {
-    let Some((path, options, dpi, width, height, first_line, selection, find)) =
+    let Some((path, options, screen_height, width, height, first_line, selection, find)) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media.as_ref().and_then(|media| {
                 media.text_state.as_ref().map(|state| {
                     (
                         state.path.clone(),
                         state.options,
-                        state.dpi,
+                        state.screen_height,
                         state.width,
                         state.height,
                         state.first_line,
@@ -995,7 +1025,15 @@ pub(super) unsafe fn repaint_text_preview(hwnd: HWND) {
     // Held, for the reason `scroll_text_preview` is: a selection painted into the page is a page
     // drawn again from the text it already has, not a look at the file (see `render_scrolled_held`).
     let Some(frame) = text_preview::render_scrolled_held(
-        None, &path, first_line, width, height, dpi, options, selection, find,
+        None,
+        &path,
+        first_line,
+        width,
+        height,
+        screen_height,
+        options,
+        selection,
+        find,
     ) else {
         return;
     };

@@ -883,9 +883,32 @@ pub(super) fn finish_pin_drag(hwnd: HWND, window: &dyn PinWindow) -> bool {
 
     // **A resize asks for its media to be laid out again at the box it settled on**, and for a
     // film that is the host fitted to the new box and nothing else — no player is ended for it
-    // (see `relayout_pinned_media`).
-    if matches!(drag.action, PinDragAction::Resize(_)) {
-        if let Some(content) = pinned_content() {
+    // (see `relayout_pinned_media`). **And a window carried to a display of another height asks
+    // for the same laid-out-again answer**: a page of text's font size is a share of the screen
+    // height it stands on, so a page carried from a 1440p display to a 4K one is drawn at that
+    // display's share even when its box did not change.
+    let resized = matches!(drag.action, PinDragAction::Resize(_));
+    let text_page = CURRENT_MEDIA.lock().ok().is_some_and(|media| {
+        media
+            .as_ref()
+            .is_some_and(|media| media.text_state.is_some())
+    });
+    if let Some(content) = pinned_content() {
+        let height_changed = text_page
+            && pin_state()
+                .and_then(|mut pinned| {
+                    let pin = pinned.pin_mut()?;
+                    let screen_height =
+                        screen_height_at((content.0 + content.2) / 2, (content.1 + content.3) / 2);
+                    if pin.screen_height == screen_height {
+                        return None;
+                    }
+                    pin.screen_height = screen_height;
+                    Some(())
+                })
+                .is_some();
+
+        if resized || height_changed {
             if let Ok(mut request) = PIN_BOX_REQUEST.lock() {
                 *request = Some(content);
             }

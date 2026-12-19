@@ -2285,6 +2285,14 @@ pub(super) fn pinned_media_owner() -> Option<(PathBuf, u32)> {
     Some((pin.path.clone(), pin.dpi))
 }
 
+/// The full pixel height of the display the standing pin is on, which a pinned page of
+/// text's font size is a share of (see `TextMetrics::for_screen_height`).
+pub(super) fn pinned_screen_height() -> Option<u32> {
+    let pinned = pin_state()?;
+    let pin = pinned.pin()?;
+    Some(pin.screen_height)
+}
+
 /// The box a pinned window is standing at, if one is up.
 pub(super) fn pinned_window_box() -> Option<(ScreenRegion, i32, i32)> {
     let pinned = pin_state()?;

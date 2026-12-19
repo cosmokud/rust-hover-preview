@@ -2377,14 +2377,14 @@ fn pin_text_caret_lag_probe() {
         })
         .expect("a page");
     println!("first line {first}, {visible} lines on the page");
-    if let Some((path, options, dpi, width, height, first_line, selection, find)) =
+    if let Some((path, options, screen_height, width, height, first_line, selection, find)) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media.as_ref().and_then(|media| {
                 media.text_state.as_ref().map(|state| {
                     (
                         state.path.clone(),
                         state.options,
-                        state.dpi,
+                        state.screen_height,
                         state.width,
                         state.height,
                         state.first_line,
@@ -2403,7 +2403,7 @@ fn pin_text_caret_lag_probe() {
                 first_line,
                 width,
                 height,
-                dpi,
+                screen_height,
                 options,
                 selection,
                 find.clone(),

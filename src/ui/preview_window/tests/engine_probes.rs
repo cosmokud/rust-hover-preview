@@ -59,7 +59,7 @@ fn office_hover_probe() {
         let scale = effective_preview_scale(&path, current_hover_scales());
         println!("scale: configured {configured:?}, effective {scale:?}");
 
-        let Some(dimensions) = media_dimensions(&path, bounds, dpi) else {
+        let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure: nothing — the hover shows no preview");
             continue;
         };
@@ -100,6 +100,7 @@ fn office_hover_probe() {
             layout.max_height,
             scale,
             dpi,
+            TEST_SCREEN_HEIGHT,
             // A probe's own load, with no reader's size to carry (see `load_media`), and
             // one that begins the file at its first frame.
             None,
@@ -198,7 +199,7 @@ fn libre_hover_probe() {
         println!("render due: {}", libre_render_is_due(&path));
         println!(
             "measure before the page: {:?} — the spinner's own box is {}",
-            media_dimensions(&path, bounds, dpi),
+            media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT),
             office_preview::WAITING_BOX
         );
 
@@ -235,7 +236,7 @@ fn libre_hover_probe() {
 
         // The replay, which is what the loop does when the page lands: the hover is
         // measured again — this time from the page — placed, and loaded.
-        let Some(dimensions) = media_dimensions(&path, bounds, dpi) else {
+        let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the page: nothing — the hover shows no preview");
             continue;
         };
@@ -267,6 +268,7 @@ fn libre_hover_probe() {
             layout.max_height,
             scale,
             dpi,
+            TEST_SCREEN_HEIGHT,
             // A probe's own load, with no reader's size to carry (see `load_media`), and
             // one that begins the file at its first frame.
             None,
@@ -350,7 +352,7 @@ fn peazip_hover_probe() {
         println!("scale: {scale:?}");
         println!(
             "measure before the listing: {:?} — the spinner's own box is {}",
-            media_dimensions(&path, bounds, dpi),
+            media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT),
             office_preview::WAITING_BOX
         );
 
@@ -398,7 +400,7 @@ fn peazip_hover_probe() {
 
         // The replay, which is what the loop does when the listing lands: the hover is
         // measured again — this time from the listing — placed, and loaded.
-        let Some(dimensions) = media_dimensions(&path, bounds, dpi) else {
+        let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the listing: nothing — the hover shows no preview");
             continue;
         };
@@ -439,6 +441,7 @@ fn peazip_hover_probe() {
             layout.max_height,
             scale,
             dpi,
+            TEST_SCREEN_HEIGHT,
             // A probe's own load, with no reader's size to carry (see `load_media`), and
             // one that begins the file at its first frame.
             None,
@@ -530,7 +533,7 @@ fn comic_hover_probe() {
         let scale = effective_preview_scale(&path, current_hover_scales());
         println!("scale: {scale:?}");
 
-        let Some(measured) = media_dimensions(&path, bounds, dpi) else {
+        let Some(measured) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure: nothing — the hover shows no preview");
             continue;
         };
@@ -571,6 +574,7 @@ fn comic_hover_probe() {
             layout.max_height,
             scale,
             dpi,
+            TEST_SCREEN_HEIGHT,
             // A probe's own load, with no reader's size to carry (see `load_media`), and
             // one that begins the file at its first frame.
             None,
@@ -662,7 +666,7 @@ fn calibre_hover_probe() {
         println!("scale: {scale:?}");
         println!(
             "measure before the page: {:?} — the spinner's own box is {}",
-            media_dimensions(&path, bounds, dpi),
+            media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT),
             office_preview::WAITING_BOX
         );
 
@@ -703,7 +707,7 @@ fn calibre_hover_probe() {
 
         // The replay, which is what the loop does when the page lands: the hover is measured
         // again — this time from the page — placed, and loaded.
-        let Some(dimensions) = media_dimensions(&path, bounds, dpi) else {
+        let Some(dimensions) = media_dimensions(&path, bounds, dpi, TEST_SCREEN_HEIGHT) else {
             println!("measure after the page: nothing — the hover shows no preview");
             continue;
         };
@@ -744,6 +748,7 @@ fn calibre_hover_probe() {
             layout.max_height,
             scale,
             dpi,
+            TEST_SCREEN_HEIGHT,
             // A probe's own load, with no reader's size to carry (see `load_media`), and
             // one that begins the file at its first frame.
             None,

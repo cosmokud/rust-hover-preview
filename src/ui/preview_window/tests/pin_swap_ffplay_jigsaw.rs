@@ -326,6 +326,7 @@ fn a_portrait_to_landscape_pick_on_ffplay() {
             update: PinUpdate {
                 content: (bx, by, br, bb),
                 dpi: 96,
+                screen_height: TEST_SCREEN_HEIGHT,
                 volume: 0,
             },
             media: Some(media),

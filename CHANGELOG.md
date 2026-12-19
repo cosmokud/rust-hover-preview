@@ -2,6 +2,10 @@
 
 ## [0.6.13] - Unreleased
 
+### Changed
+
+- **`Text → Font Size` is now a share of the display's screen height rather than of its DPI, so the same percentage takes the same fraction of the screen on monitors of different resolutions.** `125%` on a 1440p monitor and `125%` on a 4K one now draw the same proportion of the screen — the 4K preview gets proportionally more pixels for its glyphs instead of appearing smaller — and Windows display scaling no longer changes the result. `100%` is anchored at a 1080-pixel-tall display, so a 1080p screen at 100% keeps its old size. Text previews and archive listings both follow it; the audio card keeps its own DPI-scaled sizing.
+
 ## [0.6.12] - 2026-12-19
 
 ### Added

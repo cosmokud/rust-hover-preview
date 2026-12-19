@@ -81,6 +81,8 @@ const ICON_PDF: char = '\u{E9F9}';
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ArchivePreviewOptions {
     pub(crate) theme: TextTheme,
+    /// The tray's `Text → Font Size` percentage, a share of the display's screen
+    /// height like a text page's (see `TextMetrics::for_screen_height`).
     pub(crate) font_scale_percent: u32,
 }
 
@@ -89,7 +91,7 @@ pub(crate) fn measure(
     path: &Path,
     max_width: u32,
     max_height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: ArchivePreviewOptions,
 ) -> Option<(u32, u32)> {
     let listing = archive_listing::listing_for(path, None)?;
@@ -100,7 +102,7 @@ pub(crate) fn measure(
     if dc.0.is_null() {
         return None;
     }
-    let result = TextMetrics::new(dc, dpi, options.font_scale_percent)
+    let result = TextMetrics::for_screen_height(dc, screen_height, options.font_scale_percent)
         .map(|metrics| build_page(&listing, &name, theme, &metrics, max_width, max_height))
         .map(|page| (page.width, page.height));
     unsafe {
@@ -115,7 +117,7 @@ pub(crate) fn render(
     path: &Path,
     width: u32,
     height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: ArchivePreviewOptions,
 ) -> Option<(Vec<u8>, u32, u32)> {
     let listing = archive_listing::listing_for(path, None)?;
@@ -123,7 +125,8 @@ pub(crate) fn render(
     let name = file_name(path);
 
     let surface = DibSurface::create(width, height)?;
-    let metrics = TextMetrics::new(surface.dc, dpi, options.font_scale_percent)?;
+    let metrics =
+        TextMetrics::for_screen_height(surface.dc, screen_height, options.font_scale_percent)?;
     let page = build_page(&listing, &name, theme, &metrics, width, height);
     paint(&surface, &page, theme, metrics.scale);
 

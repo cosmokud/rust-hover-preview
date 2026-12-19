@@ -59,6 +59,14 @@ pub(crate) const MAX_DPI: u32 = 480;
 pub(crate) const MIN_SCALE: f32 = 0.25;
 pub(crate) const MAX_SCALE: f32 = 16.0;
 
+/// The screen height a text preview's font size is anchored to: 1920×1080, which
+/// is the display the 100% size was written for. A text preview's glyphs are a
+/// share of the display's own pixel height rather than of the display's DPI, so
+/// the same **Font Size** percentage takes the same fraction of the screen on a
+/// 1440p monitor and on a 4K one — more pixels on the taller display, which is
+/// what keeps the page the same apparent size on both.
+pub(crate) const TEXT_FONT_REFERENCE_HEIGHT: u32 = 1080;
+
 pub(crate) fn rgb(color: Color) -> [u8; 3] {
     [color.r, color.g, color.b]
 }
@@ -344,7 +352,17 @@ struct LevelMetrics {
     ink_bottom: [i32; SIZE_LEVELS],
 }
 
-static LEVEL_METRICS: Lazy<Mutex<crate::cache::BoundedCache<(u32, u32), LevelMetrics>>> =
+/// What a metrics entry was measured for. A display's DPI and a display's screen
+/// height are two different scales — the audio card is drawn by the first, a page
+/// of text by the second — so an entry measured for one is never answered for the
+/// other even when the two numbers happen to be equal.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum MetricsKey {
+    Dpi(u32, u32),
+    ScreenHeight(u32, u32),
+}
+
+static LEVEL_METRICS: Lazy<Mutex<crate::cache::BoundedCache<MetricsKey, LevelMetrics>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(LEVEL_METRICS_MAX_ENTRIES)));
 
 /// Font metrics for one display scale and font scale, taken from GDI once per
@@ -362,10 +380,12 @@ pub(crate) struct TextMetrics {
 }
 
 impl TextMetrics {
+    /// Metrics for a card drawn at a display's own DPI: the audio card's size is a
+    /// share of the display's work area and its font follows the display's scale.
+    ///
     /// `dpi` is the display's own scale and `font_scale_percent` the configured
     /// text size on top of it. They multiply into one scale, so the glyphs, the
-    /// line spacing and the page margin all grow together and a preview at 200%
-    /// is the same page twice the size rather than the same page in a bigger box.
+    /// line spacing and the card's margin all grow together.
     pub(crate) fn new(dc: HDC, dpi: u32, font_scale_percent: u32) -> Option<Self> {
         let dpi = dpi.clamp(MIN_DPI, MAX_DPI);
         let font_scale_percent = sanitize_text_font_scale_percent(font_scale_percent);
@@ -375,7 +395,39 @@ impl TextMetrics {
         // useful for.
         let scale = (dpi as f32 / 96.0 * font_scale).clamp(MIN_SCALE, MAX_SCALE);
 
-        let levels = level_metrics(dc, (dpi, font_scale_percent), scale)?;
+        Self::measured(dc, MetricsKey::Dpi(dpi, font_scale_percent), scale)
+    }
+
+    /// Metrics for a page of text, whose glyphs are a share of the display's own
+    /// pixel height rather than of its DPI: `screen_height` is the full height of
+    /// the monitor in machine pixels and `font_scale_percent` is the tray's
+    /// **Text → Font Size** row.
+    ///
+    /// The percentage is anchored at [`TEXT_FONT_REFERENCE_HEIGHT`] (1080 pixels),
+    /// so `125%` is the same fraction of the screen on every monitor whatever
+    /// Windows scaling each one runs at — the taller display gets more pixels for
+    /// its glyphs, never a larger share of the page. Glyphs, line spacing and the
+    /// page margin still grow together from that one scale.
+    pub(crate) fn for_screen_height(
+        dc: HDC,
+        screen_height: u32,
+        font_scale_percent: u32,
+    ) -> Option<Self> {
+        let screen_height = screen_height.max(1);
+        let font_scale_percent = sanitize_text_font_scale_percent(font_scale_percent);
+        let font_scale = font_scale_percent as f32 / 100.0;
+        let scale = (screen_height as f32 / TEXT_FONT_REFERENCE_HEIGHT as f32 * font_scale)
+            .clamp(MIN_SCALE, MAX_SCALE);
+
+        Self::measured(
+            dc,
+            MetricsKey::ScreenHeight(screen_height, font_scale_percent),
+            scale,
+        )
+    }
+
+    fn measured(dc: HDC, key: MetricsKey, scale: f32) -> Option<Self> {
+        let levels = level_metrics(dc, key, scale)?;
 
         Some(Self {
             scale,
@@ -402,9 +454,9 @@ impl TextMetrics {
     }
 }
 
-/// The five levels at `scale`, from the cache when this display scale and font
-/// size have been measured before.
-fn level_metrics(dc: HDC, key: (u32, u32), scale: f32) -> Option<LevelMetrics> {
+/// The five levels at `scale`, from the cache when this display scale (or screen
+/// height) and font size have been measured before.
+fn level_metrics(dc: HDC, key: MetricsKey, scale: f32) -> Option<LevelMetrics> {
     if let Ok(mut cache) = LEVEL_METRICS.lock() {
         if let Some(cached) = cache.get(&key) {
             return Some(*cached);
@@ -946,6 +998,47 @@ mod tests {
 
         let on_dark = readable([20, 20, 20], [10, 10, 10]);
         assert!((luminance(on_dark) - luminance([10, 10, 10])).abs() >= 0.45);
+    }
+
+    /// A page of text's font size is a share of the display's own height rather than of
+    /// its DPI: the same percentage takes the same share of a 1440p screen and a 4K one,
+    /// with the 4K display drawing more pixels for it. At the anchor height (1080) the
+    /// text page's metrics are what 96 DPI always gave, which is what keeps the 100% size
+    /// written for a 1080p display meaningful.
+    #[test]
+    fn a_text_font_size_is_a_share_of_the_screen_height_not_the_display_dpi() {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let on_1440 = TextMetrics::for_screen_height(dc, 1_440, 125).expect("1440 metrics");
+        let on_2160 = TextMetrics::for_screen_height(dc, 2_160, 125).expect("2160 metrics");
+        let on_1080 = TextMetrics::for_screen_height(dc, 1_080, 125).expect("1080 metrics");
+        let at_96_dpi = TextMetrics::new(dc, 96, 125).expect("96 dpi metrics");
+        unsafe {
+            let _ = DeleteDC(dc);
+        }
+
+        assert!(
+            (on_2160.scale / on_1440.scale - 1.5).abs() < 1e-5,
+            "a 2160-pixel screen draws the same 125% at 1.5 times the scale of a 1440-pixel one: \
+             {} vs {}",
+            on_2160.scale,
+            on_1440.scale
+        );
+        assert_eq!(
+            on_1080.line_height, at_96_dpi.line_height,
+            "1080 pixels tall is the anchor the 100% size was written at"
+        );
+        assert_eq!(on_1080.advance, at_96_dpi.advance);
+
+        let share_of_1440 = on_1440.line_height[BODY_LEVEL as usize] as f32 / 1_440.0;
+        let share_of_2160 = on_2160.line_height[BODY_LEVEL as usize] as f32 / 2_160.0;
+        assert!(
+            (share_of_1440 - share_of_2160).abs() <= 1.0 / 1_440.0,
+            "125% takes the same share of each screen's height: {share_of_1440} vs {share_of_2160}"
+        );
+        assert!(
+            on_2160.advance[BODY_LEVEL as usize] > on_1440.advance[BODY_LEVEL as usize],
+            "and the taller display draws the same percentage in more pixels"
+        );
     }
 
     #[test]

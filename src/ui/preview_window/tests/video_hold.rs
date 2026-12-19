@@ -248,6 +248,7 @@ fn a_swap_of_a_players_film_is_held_for_its_picture_until_the_bound() {
         update: PinUpdate {
             content: (10, 20, 650, 380),
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 100,
         },
         media: held,
@@ -301,6 +302,7 @@ fn a_hold_that_has_come_to_its_end_is_the_answer_the_tick_gives() {
             update: PinUpdate {
                 content: (10, 20, 210, 380),
                 dpi: 96,
+                screen_height: TEST_SCREEN_HEIGHT,
                 volume: 100,
             },
             media,
@@ -315,6 +317,7 @@ fn a_hold_that_has_come_to_its_end_is_the_answer_the_tick_gives() {
         PinUpdate {
             content: (10, 20, 210, 380),
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             volume: 100,
         },
     ));

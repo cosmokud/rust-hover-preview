@@ -178,7 +178,7 @@ fn ask_as_the_show_arm_does(path: &Path, bounds: ScreenBounds, dpi: u32) {
     let _ = effective_preview_scale_of(&hover, hover.scales);
     let _ = page_is_on_the_way(path);
     let _ = video_probe_due(&hover);
-    let _ = media_dimensions_of(&hover, path, bounds, dpi);
+    let _ = media_dimensions_of(&hover, path, bounds, dpi, TEST_SCREEN_HEIGHT);
     let _ = measure_waiting(path);
     let _ = hover.is_video();
 }
@@ -391,7 +391,7 @@ fn a_box_follows_the_content_rather_than_the_name() {
     // A picture's header is read off the preview thread, so what the hover is answered with
     // before the read lands is the wait for it (see `picture_box`).
     assert_eq!(
-        media_dimensions(&path, bounds(), TEST_DPI),
+        media_dimensions(&path, bounds(), TEST_DPI, TEST_SCREEN_HEIGHT),
         Some((
             crate::readers::office_preview::WAITING_BOX,
             crate::readers::office_preview::WAITING_BOX
@@ -405,7 +405,7 @@ fn a_box_follows_the_content_rather_than_the_name() {
         picture_dimensions(&path),
     );
     assert_eq!(
-        media_dimensions(&path, bounds(), TEST_DPI),
+        media_dimensions(&path, bounds(), TEST_DPI, TEST_SCREEN_HEIGHT),
         picture_dimensions(&path),
         "so the box is the picture's rather than the text measure's nothing"
     );
@@ -434,7 +434,7 @@ fn a_page_of_text_is_laid_out_as_the_wait_until_its_read_lands() {
     let wait = crate::readers::office_preview::WAITING_BOX;
 
     assert_eq!(
-        media_dimensions_of(&hover, &path, bounds(), TEST_DPI),
+        media_dimensions_of(&hover, &path, bounds(), TEST_DPI, TEST_SCREEN_HEIGHT),
         Some((wait, wait)),
         "the box of a page no read has answered for is the wait for it"
     );
@@ -455,7 +455,8 @@ fn a_page_of_text_is_laid_out_as_the_wait_until_its_read_lands() {
         !measure_waiting(&path),
         "the read of a page this size is answered in five seconds"
     );
-    let page = media_dimensions_of(&hover, &path, bounds(), TEST_DPI).expect("a page, measured");
+    let page = media_dimensions_of(&hover, &path, bounds(), TEST_DPI, TEST_SCREEN_HEIGHT)
+        .expect("a page, measured");
     assert!(
         page.0 > wait && page.1 > wait,
         "the wait is replaced by the page's own box rather than left standing: {page:?}"

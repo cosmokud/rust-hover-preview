@@ -24,9 +24,10 @@ use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DeleteDC};
 pub struct TextPreviewOptions {
     pub theme: TextTheme,
     pub markdown_mode: MarkdownMode,
-    /// Font scale as a percentage of the default text size. It sizes the glyphs,
-    /// the line spacing and the page margin together, and it is deliberately not
-    /// part of what a parsed document is cached by: the same styled lines are
+    /// Font scale as a percentage of the default text size, in turn a share of the
+    /// display's screen height (see `TextMetrics::for_screen_height`). It sizes the
+    /// glyphs, the line spacing and the page margin together, and it is deliberately
+    /// not part of what a parsed document is cached by: the same styled lines are
     /// drawn at any size.
     pub font_scale_percent: u32,
     /// Whether the preview is more than something to look at: it scrolls when the
@@ -555,7 +556,7 @@ pub fn measure(
     path: &Path,
     max_width: u32,
     max_height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: TextPreviewOptions,
 ) -> Option<(u32, u32)> {
     let document = document(path, options)?;
@@ -566,19 +567,21 @@ pub fn measure(
         return None;
     }
 
-    let result = TextMetrics::new(dc, dpi, options.font_scale_percent).map(|metrics| {
-        let laid_out = layout(
-            &document,
-            theme,
-            &metrics,
-            0,
-            max_width,
-            max_height,
-            0,
-            options.full_mode,
-        );
-        (laid_out.width, laid_out.height)
-    });
+    let result = TextMetrics::for_screen_height(dc, screen_height, options.font_scale_percent).map(
+        |metrics| {
+            let laid_out = layout(
+                &document,
+                theme,
+                &metrics,
+                0,
+                max_width,
+                max_height,
+                0,
+                options.full_mode,
+            );
+            (laid_out.width, laid_out.height)
+        },
+    );
 
     unsafe {
         let _ = DeleteDC(dc);
@@ -607,7 +610,7 @@ pub fn render_scrolled(
     first_line: usize,
     width: u32,
     height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: TextPreviewOptions,
     selection: Option<Selection>,
     find: Option<FindHighlights>,
@@ -622,7 +625,7 @@ pub fn render_scrolled(
         first_line,
         width,
         height,
-        dpi,
+        screen_height,
         options,
         selection,
         find,
@@ -644,7 +647,7 @@ pub fn render_scrolled_held(
     first_line: usize,
     width: u32,
     height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: TextPreviewOptions,
     selection: Option<Selection>,
     find: Option<FindHighlights>,
@@ -659,7 +662,7 @@ pub fn render_scrolled_held(
         first_line,
         width,
         height,
-        dpi,
+        screen_height,
         options,
         selection,
         find,
@@ -697,7 +700,7 @@ fn render_scrolled_from(
     first_line: usize,
     width: u32,
     height: u32,
-    dpi: u32,
+    screen_height: u32,
     options: TextPreviewOptions,
     selection: Option<Selection>,
     find: Option<FindHighlights>,
@@ -707,7 +710,8 @@ fn render_scrolled_from(
     let theme = text_theme::loaded(options.theme)?;
 
     let surface = DibSurface::create(width, height)?;
-    let metrics = TextMetrics::new(surface.dc, dpi, options.font_scale_percent)?;
+    let metrics =
+        TextMetrics::for_screen_height(surface.dc, screen_height, options.font_scale_percent)?;
     let scrollable_lines = document.doc.scrollable_lines();
 
     // Whether there is a scrollbar depends on how many lines fit, and the bar

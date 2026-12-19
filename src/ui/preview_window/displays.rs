@@ -77,6 +77,11 @@ pub(super) struct Display {
     /// How many machine pixels this display draws one of its own logical pixels at, which every
     /// margin a placement is written in is scaled by.
     pub(super) dpi: u32,
+    /// The full height of the display's own rectangle, in machine pixels — the screen itself
+    /// rather than its work area. A text preview's font size is a share of this height, so the
+    /// same **Font Size** percentage takes the same fraction of the screen on every display
+    /// (see `text_paint::TextMetrics::for_screen_height`).
+    pub(super) screen_height: u32,
 }
 
 /// What a caller is allowed to ask of the desk.
@@ -121,9 +126,13 @@ pub(super) trait Displays {
 /// somewhere it is wholly visible, rather than somewhere it is not. That is what the two
 /// adapters above share, which is why it is here and not in either of them.
 pub(super) fn display_at(displays: &dyn Displays, x: i32, y: i32) -> Display {
-    displays.nearest(x, y).unwrap_or(Display {
-        work_area: displays.primary(),
-        dpi: BASELINE_DPI,
+    displays.nearest(x, y).unwrap_or_else(|| {
+        let work_area = displays.primary();
+        Display {
+            screen_height: work_area.height().max(1) as u32,
+            work_area,
+            dpi: BASELINE_DPI,
+        }
     })
 }
 
@@ -179,6 +188,12 @@ pub(super) fn the_display_beside(
 /// The scale of the display a point is on, for the callers that size rather than place.
 pub(super) fn dpi_at(x: i32, y: i32) -> u32 {
     display_at(&DESKTOPS, x, y).dpi
+}
+
+/// The full pixel height of the display a point is on, which is the screen a text preview's
+/// font size is measured as a share of (see `Display::screen_height`).
+pub(super) fn screen_height_at(x: i32, y: i32) -> u32 {
+    display_at(&DESKTOPS, x, y).screen_height
 }
 
 /// This machine's displays, asked through Windows.
@@ -296,6 +311,7 @@ impl Displays for Desktop {
         }
 
         let mut work = None;
+        let mut screen_height = None;
         unsafe {
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -309,6 +325,7 @@ impl Displays for Desktop {
                     right: area.right,
                     bottom: area.bottom,
                 });
+                screen_height = Some((info.rcMonitor.bottom - info.rcMonitor.top).max(1) as u32);
             }
         }
 
@@ -318,8 +335,10 @@ impl Displays for Desktop {
         // pushing the whole thing up to `display_at` is what keeps the fallback *only* for a
         // display that could not be named at all — a much narrower branch, and the one the
         // decision above exists for.
+        let work_area = work.unwrap_or_else(|| self.primary_work_area());
         Some(Display {
-            work_area: work.unwrap_or_else(|| self.primary_work_area()),
+            screen_height: screen_height.unwrap_or_else(|| work_area.height().max(1) as u32),
+            work_area,
             dpi: self.scale_of(monitor.0 as isize),
         })
     }
@@ -505,6 +524,7 @@ impl Displays for RecordedDisplays {
         Some(Display {
             work_area: room,
             dpi: self.named_dpi,
+            screen_height: room.height().max(1) as u32,
         })
     }
 
@@ -583,6 +603,7 @@ mod tests {
             Display {
                 work_area: the_desk(),
                 dpi: BASELINE_DPI,
+                screen_height: the_desk().height() as u32,
             },
             "somewhere it is wholly visible, rather than somewhere it is not"
         );
@@ -593,6 +614,31 @@ mod tests {
                 DisplayAsk::Primary,
             ],
             "the display is looked for first and the fallback is only reached because it was not found"
+        );
+    }
+
+    /// The full screen height comes from the same display as the room and the scale, and each
+    /// display answers with its own: the height a text preview's font size is a share of is the
+    /// display the preview is placed on, not the desk's first display.
+    #[test]
+    fn the_screen_height_comes_from_the_same_display_as_the_room() {
+        let tall = ScreenBounds {
+            left: 1000,
+            top: 0,
+            right: 2920,
+            bottom: 2160,
+        };
+        let desk = RecordedDisplays::desk_of(&[the_desk(), tall], 96);
+
+        assert_eq!(
+            display_at(&desk, 1500, 300).screen_height,
+            tall.height() as u32,
+            "the taller display answers with its own height"
+        );
+        assert_eq!(
+            display_at(&desk, 10, 10).screen_height,
+            the_desk().height() as u32,
+            "and the short one with its own"
         );
     }
 
@@ -611,6 +657,7 @@ mod tests {
             Display {
                 work_area: the_second_display(),
                 dpi: 144,
+                screen_height: the_second_display().height() as u32,
             },
             "both halves are the display the point is on"
         );

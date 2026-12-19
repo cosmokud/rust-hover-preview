@@ -1049,6 +1049,7 @@ pub(super) fn pin_failure_plan() -> Option<PinUpdate> {
     }
 
     let dpi = dpi_at(space.current.0, space.current.1);
+    let screen_height = screen_height_at(space.current.0, space.current.1);
     let bounds = work_area_at(space.current.0, space.current.1);
 
     Some(PinUpdate {
@@ -1058,6 +1059,7 @@ pub(super) fn pin_failure_plan() -> Option<PinUpdate> {
             PreviewScale::Percent(100),
         ),
         dpi,
+        screen_height,
         volume,
     })
 }

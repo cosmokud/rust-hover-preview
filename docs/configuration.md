@@ -181,7 +181,7 @@ spinner_delay_ms=250
 - `theme`: `light`, `dark`, or `custom:<name>`.
 - `language`: `system` (default) or a locale code (e.g. `ja-JP`). `system` follows Windows' UI language (Traditional Chinese locales resolve to Traditional Chinese); an unknown code reads as English while the value is kept. The `lang` folder beside this file is read at start; a language picked in the tray applies at once.
 - `markdown_mode`: show Markdown as `rendered` or `source`.
-- `text_font_scale`: 1–1000%, default `125`; archive lists follow it too.
+- `text_font_scale`: 1–1000%, default `125`; archive lists follow it too. The percentage is a share of the display's full pixel height, anchored at `1080` (a 1080p display at `100%`), not of the display's DPI — the same percentage takes the same share of the screen on monitors of different resolutions and scaling, with more pixels on the taller display.
 - `render_html`: `false` by default.
   - On, `.htm` and `.html` files are run as the pages they hold by the browser engine, at the share of the screen **Document Scaling** names.
   - That is the one kind of preview a pointer and a keyboard reach: the page's own box holds the pointer, and a click into it gives the keys.

@@ -142,7 +142,7 @@ A setting marked `(Default)` is what an untouched setting would be. The check or
       - **Always Open Playlist** — Off by default: on, a sound taken up pinned comes up with the band under it already open, as if the hand had pressed the card's **Playlist** row. It opens at the height the hand last left it, and a band the hand puts away stays away until the card is taken up again — on another sound, or on the file the walk lands on.
       - **Camera Follows on Seek** — On by default: a **Next**, a **Previous** or the file an end of file goes on to puts the band's camera on the row it landed on, at the middle of the list and at the nearer end where the list runs out. Off, the band keeps the scroll the hand left it at. A row the band is already showing is not scrolled for either way.
   - **Text** — What a text preview is painted with: the font size, how Markdown is shown, whether a page of HTML runs, and which files count as text at all.
-    - **Font Size** — `400%` at the top down to `70%` at the bottom.
+    - **Font Size** — `400%` at the top down to `70%` at the bottom. It is a share of the display's own pixel height rather than of its DPI: `125%` takes the same fraction of the screen on a 1440p monitor and on a 4K one, so the 4K display draws the same percentage in more pixels rather than a smaller page. `100%` is anchored at a 1080-pixel-tall screen. Archive listings follow the same size.
     - **Markdown** — Rendered or Source.
     - **Render HTML** — Off by default.
       - On, a `.htm` or `.html` file is previewed as the page it holds rather than as its markup, run by the browser engine.

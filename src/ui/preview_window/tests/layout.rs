@@ -754,7 +754,8 @@ fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
         "the fixture is a page the switch hands to the engine"
     );
 
-    let page = media_dimensions_of(&hover, &path, bounds, dpi).expect("the page's box");
+    let page = media_dimensions_of(&hover, &path, bounds, dpi, TEST_SCREEN_HEIGHT)
+        .expect("the page's box");
     assert_eq!(
         page,
         html_page_box(),
@@ -789,7 +790,8 @@ fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
         )
     };
 
-    let (kept, size) = text_preview_layout(&hover, &path, layout, bounds, dpi, place);
+    let (kept, size) =
+        text_preview_layout(&hover, &path, layout, bounds, TEST_SCREEN_HEIGHT, place);
     assert_eq!(
         (kept.pos_x, kept.pos_y, kept.preview_w, kept.preview_h),
         placed,
@@ -810,7 +812,8 @@ fn a_page_the_engine_draws_keeps_the_box_it_was_measured_at() {
     // The same placement, laid out again: the arm above took the first layout with it.
     let layout = compute_mouse_layout(900, 500, placement, bounds, dpi).expect("a layout");
 
-    let (kept, size) = text_preview_layout(&hover, &path, layout, bounds, dpi, place);
+    let (kept, size) =
+        text_preview_layout(&hover, &path, layout, bounds, TEST_SCREEN_HEIGHT, place);
     let size = size.expect("a page of text is measured");
     assert_ne!(
         size, page,

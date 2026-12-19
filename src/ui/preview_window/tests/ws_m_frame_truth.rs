@@ -797,7 +797,9 @@ fn the_box_a_swap_measures_is_the_box_the_take_up_installs() {
         })
         .expect("a pin to swap away from");
 
-    let Some(PinBox::Measured(planned)) = pin_update_content(space, &next, bounds, dpi) else {
+    let Some(PinBox::Measured(planned)) =
+        pin_update_content(space, &next, bounds, dpi, TEST_SCREEN_HEIGHT)
+    else {
         panic!("a picture of a shape of its own is measured, not waited for");
     };
     let installed = take_up_pinned_window(&next, planned);
@@ -904,6 +906,7 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
             cap_width: room.width,
             cap_height: room.height,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         }
@@ -921,7 +924,9 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
             Some((space, work_area_at(pin.content.0, pin.content.1), dpi))
         })
         .expect("a pin to swap away from");
-    let Some(PinBox::Measured(card)) = pin_update_content(space, &song, bounds_at, dpi) else {
+    let Some(PinBox::Measured(card)) =
+        pin_update_content(space, &song, bounds_at, dpi, TEST_SCREEN_HEIGHT)
+    else {
         panic!("a measured card is its own size, not a wait")
     };
     assert_eq!(
@@ -965,7 +970,9 @@ fn a_maximize_a_card_steps_over_is_kept_for_the_file_after_the_card() {
             Some((space, work_area_at(pin.content.0, pin.content.1), dpi))
         })
         .expect("a pin to swap away from");
-    let Some(PinBox::Measured(planned)) = pin_update_content(space, &next, bounds_at, dpi) else {
+    let Some(PinBox::Measured(planned)) =
+        pin_update_content(space, &next, bounds_at, dpi, TEST_SCREEN_HEIGHT)
+    else {
         panic!("a picture of a shape of its own is measured, not waited for")
     };
     assert_ne!(

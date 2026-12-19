@@ -79,6 +79,7 @@ fn a_seek_made_while_a_pinned_video_is_paused_moves_the_second_it_is_drawn_at() 
             zoom: None,
             restore: None,
             dpi: 96,
+            screen_height: TEST_SCREEN_HEIGHT,
             audio_scale: None,
             transport_bar: true,
             transport_live: true,

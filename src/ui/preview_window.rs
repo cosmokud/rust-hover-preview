@@ -335,7 +335,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 #[cfg(test)]
 use displays::RecordedDisplays;
-use displays::{dpi_at, work_area_at, Displays, DESKTOPS};
+use displays::{dpi_at, screen_height_at, work_area_at, Displays, DESKTOPS};
 
 use pin_window::{
     ask_pin, end_pin, give_the_keyboard_back, install, note_pin_handed_off, pin_state,

@@ -1309,7 +1309,14 @@ impl PagePutBack {
         std::fs::write(&path, text).expect("a written page");
 
         if let Ok(mut slot) = CURRENT_MEDIA.lock() {
-            *slot = load_text_preview(&path, width, height, 96, current_text_options());
+            *slot = load_text_preview(
+                &path,
+                width,
+                height,
+                96,
+                TEST_SCREEN_HEIGHT,
+                current_text_options(),
+            );
         }
 
         Self { media, holding }

@@ -733,25 +733,29 @@ pub(super) fn load_office_preview(
 
 /// Render a text file into the box the layout planned for it.
 ///
-/// Unlike an image, text is not scaled to the box: the font is a fixed,
-/// display-scaled size, and the box decides how many lines and columns are shown.
-/// That is why the caller hands over the planned preview size rather than the
-/// free space around the cursor — the two are the same thing to this renderer,
-/// and using the planned size keeps the painted frame and the window in step.
+/// Unlike an image, text is not scaled to the box: the font is a fixed size,
+/// a share of the display's screen height, and the box decides how many lines and
+/// columns are shown. That is why the caller hands over the planned preview size
+/// rather than the free space around the cursor — the two are the same thing to
+/// this renderer, and using the planned size keeps the painted frame and the
+/// window in step.
 pub(super) fn load_text_preview(
     path: &Path,
     width: u32,
     height: u32,
     dpi: u32,
+    screen_height: u32,
     options: TextPreviewOptions,
 ) -> Option<MediaData> {
-    let frame = text_preview::render_scrolled(path, 0, width, height, dpi, options, None, None)?;
+    let frame =
+        text_preview::render_scrolled(path, 0, width, height, screen_height, options, None, None)?;
 
     Some(painted_text_media(
         path,
         frame,
         options,
         dpi,
+        screen_height,
         MediaType::Text,
     ))
 }
@@ -766,6 +770,7 @@ pub(super) fn painted_text_media(
     frame: text_preview::TextFrame,
     options: TextPreviewOptions,
     dpi: u32,
+    screen_height: u32,
     media_type: MediaType,
 ) -> MediaData {
     // Any text preview in full mode keeps its state, scrollable or not: the
@@ -775,6 +780,7 @@ pub(super) fn painted_text_media(
         path: path.to_path_buf(),
         options,
         dpi,
+        screen_height,
         width: frame.width,
         height: frame.height,
         first_line: frame.first_line,
@@ -837,11 +843,13 @@ pub(super) fn painted_text_media(
 /// The kind stays the caller's — an archive is an archive in the pin's walk and chrome —
 /// and only the page it is drawn as changes with the pin, the way a text file's does
 /// (see `current_text_options`).
+#[allow(clippy::too_many_arguments)] // The box, the display's scales and the options the page is drawn with.
 pub(super) fn load_archive_preview(
     path: &Path,
     width: u32,
     height: u32,
     dpi: u32,
+    screen_height: u32,
     options: ArchivePreviewOptions,
     media_type: MediaType,
     cancel: &AtomicBool,
@@ -853,8 +861,16 @@ pub(super) fn load_archive_preview(
             return None;
         }
         text_preview::register_listing_text(path, text);
-        let frame =
-            text_preview::render_scrolled(path, 0, width, height, dpi, text_options, None, None)?;
+        let frame = text_preview::render_scrolled(
+            path,
+            0,
+            width,
+            height,
+            screen_height,
+            text_options,
+            None,
+            None,
+        )?;
         if cancel.load(Ordering::Acquire) {
             return None;
         }
@@ -863,11 +879,13 @@ pub(super) fn load_archive_preview(
             frame,
             text_options,
             dpi,
+            screen_height,
             media_type,
         ));
     }
 
-    let (pixels, width, height) = archive_preview::render(path, width, height, dpi, options)?;
+    let (pixels, width, height) =
+        archive_preview::render(path, width, height, screen_height, options)?;
     if cancel.load(Ordering::Acquire) {
         return None;
     }

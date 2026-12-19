@@ -137,8 +137,22 @@ fn render_fixture(dir: &Path, name: &str, archive: &Path, theme: TextTheme, cap:
         theme,
         font_scale_percent: 125,
     };
-    let (width, height) = measure(archive, cap, 1_400, 96, options).expect("a measured page");
-    let (pixels, width, height) = render(archive, width, height, 96, options).expect("a page");
+    let (width, height) = measure(
+        archive,
+        cap,
+        1_400,
+        crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT,
+        options,
+    )
+    .expect("a measured page");
+    let (pixels, width, height) = render(
+        archive,
+        width,
+        height,
+        crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT,
+        options,
+    )
+    .expect("a page");
 
     let mut rgba = pixels;
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -409,7 +423,12 @@ fn a_name_the_face_has_no_glyph_for_is_laid_out_as_wide_as_it_is_drawn() {
     let listing = listing_for(&path, None).expect("a listing");
     let theme = text_theme::loaded(options.theme).expect("a theme");
     let dc = unsafe { CreateCompatibleDC(None) };
-    let metrics = TextMetrics::new(dc, 96, options.font_scale_percent).expect("metrics");
+    let metrics = TextMetrics::for_screen_height(
+        dc,
+        crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT,
+        options.font_scale_percent,
+    )
+    .expect("metrics");
     let page = build_page(&listing, "cjk-names.zip", theme, &metrics, 900, 700);
     let (page_width, rows) = (page.width, page.lines);
     unsafe {

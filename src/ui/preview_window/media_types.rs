@@ -512,6 +512,9 @@ pub(super) struct TextPreviewState {
     pub(super) path: PathBuf,
     pub(super) options: TextPreviewOptions,
     pub(super) dpi: u32,
+    /// The full pixel height of the display this page was drawn for: text glyphs are a
+    /// share of this height rather than of `dpi`, and laying the page out again keeps it.
+    pub(super) screen_height: u32,
     pub(super) width: u32,
     pub(super) height: u32,
     /// Document line the frame starts at, and how many it shows.

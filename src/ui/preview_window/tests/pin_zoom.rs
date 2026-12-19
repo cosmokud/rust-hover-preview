@@ -1931,7 +1931,14 @@ another
 ",
     )
     .expect("a written page");
-    let Some(page) = load_text_preview(&path, 400, 300, 96, current_text_options()) else {
+    let Some(page) = load_text_preview(
+        &path,
+        400,
+        300,
+        96,
+        TEST_SCREEN_HEIGHT,
+        current_text_options(),
+    ) else {
         panic!("a page of text was not loaded")
     };
     assert!(
@@ -2045,7 +2052,14 @@ fn a_pinned_page_takes_the_wheel_though_the_hover_window_is_down() {
     let path = folder.join("a-page-longer-than-its-box.txt");
     let written: String = (0..200).map(|line| format!("line {line}\n")).collect();
     std::fs::write(&path, written).expect("a written page");
-    let Some(page) = load_text_preview(&path, 400, 560, 96, current_text_options()) else {
+    let Some(page) = load_text_preview(
+        &path,
+        400,
+        560,
+        96,
+        TEST_SCREEN_HEIGHT,
+        current_text_options(),
+    ) else {
         panic!("a page of text was not loaded")
     };
     assert!(

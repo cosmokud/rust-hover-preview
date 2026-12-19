@@ -23,6 +23,7 @@ fn wide_banded_video_pin(content: ScreenRegion, from: f64) -> PinnedPreview {
         zoom: None,
         restore: None,
         dpi: 96,
+        screen_height: TEST_SCREEN_HEIGHT,
         audio_scale: None,
         transport_bar: true,
         transport_live: true,

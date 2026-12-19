@@ -14,6 +14,9 @@ use super::*;
 pub(super) struct PinUpdate {
     pub(super) content: ScreenRegion,
     pub(super) dpi: u32,
+    /// The full pixel height of the display this update is for: a page of text's font size
+    /// is a share of this height (see `load_media`).
+    pub(super) screen_height: u32,
     pub(super) volume: u32,
 }
 
@@ -171,6 +174,7 @@ fn plan_the_pin_file(path: &PathBuf, refuses_the_file_on_screen: bool) -> Option
     // kind's chrome at, and a media loaded at another one would be a picture and a caption that
     // disagree about how large a pixel is.
     let dpi = dpi_at(space.current.0, space.current.1);
+    let screen_height = screen_height_at(space.current.0, space.current.1);
     let bounds = work_area_at(space.current.0, space.current.1);
 
     // The level the file replacing the one on screen is played at is asked for by the kind of that
@@ -178,14 +182,17 @@ fn plan_the_pin_file(path: &PathBuf, refuses_the_file_on_screen: bool) -> Option
     // holding is the kind it is showing, and a film is not played at the sound's.
     let volume = pinned_level(drawn_as_audio(path));
 
-    Some(match pin_update_content(space, path, bounds, dpi)? {
-        PinBox::Measured(content) => PinPlan::Show(PinUpdate {
-            content,
-            dpi,
-            volume,
-        }),
-        PinBox::Waiting => PinPlan::Awaiting,
-    })
+    Some(
+        match pin_update_content(space, path, bounds, dpi, screen_height)? {
+            PinBox::Measured(content) => PinPlan::Show(PinUpdate {
+                content,
+                dpi,
+                screen_height,
+                volume,
+            }),
+            PinBox::Waiting => PinPlan::Awaiting,
+        },
+    )
 }
 
 /// The room an engine that has to draw a pin's new file is asked for: the room of the display the
@@ -286,13 +293,14 @@ pub(super) fn pin_update_content(
     path: &Path,
     bounds: ScreenBounds,
     dpi: u32,
+    screen_height: u32,
 ) -> Option<PinBox> {
     // Measured first and kept on the display afterwards, so that the one box this
     // answers is the box the take-up will install the file in: the swap begins a
     // player in this box before the take-up runs, and a box the take-up then
     // moves is a player and a band that never meet (see `pin_swap_content`).
     Some(
-        match pin_update_content_measured(space, path, bounds, dpi)? {
+        match pin_update_content_measured(space, path, bounds, dpi, screen_height)? {
             PinBox::Measured(content) => PinBox::Measured(pin_swap_content(content, space, dpi)),
             PinBox::Waiting => PinBox::Waiting,
         },
@@ -307,6 +315,7 @@ fn pin_update_content_measured(
     path: &Path,
     bounds: ScreenBounds,
     dpi: u32,
+    screen_height: u32,
 ) -> Option<PinBox> {
     // A sound is the one kind drawn to its box whose media is not in hand until a probe has
     // answered: the card is built from what the machine has for the file, and that verdict is a
@@ -315,7 +324,7 @@ fn pin_update_content_measured(
     // probe, which is the whole of why it is asked before the box is settled: what the card says,
     // and whether there is a card at all, is the answer this is for.
     if drawn_as_audio(path) {
-        let measured = media_dimensions(path, bounds, dpi);
+        let measured = media_dimensions(path, bounds, dpi, screen_height);
 
         return match measured {
             // Nothing here plays the file, so there is no card to swap in: the pin keeps what it
@@ -388,7 +397,7 @@ fn pin_update_content_measured(
 
     let hover = HoverFacts::read(path);
     let scale = effective_preview_scale_of(&hover, hover.scales);
-    let Some(shape) = media_dimensions_of(&hover, path, bounds, dpi) else {
+    let Some(shape) = media_dimensions_of(&hover, path, bounds, dpi, screen_height) else {
         note_a_swap_box(
             "none",
             path,

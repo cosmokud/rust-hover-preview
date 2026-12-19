@@ -79,7 +79,7 @@ impl HoverScales {
 /// already does (see `fit_reduced`). What share of that room a page is drawn at is
 /// `ebook_scale`'s to say, and it says the whole of it unless it is asked for less.
 ///
-/// Text is the opposite case: it is drawn at a fixed, display-scaled font size,
+/// Text is the opposite case: it is drawn at a fixed share of the screen height,
 /// so enlarging it would only stretch the window around text that stays the same
 /// size. `100%` is exactly the rule text wants — never enlarged, reduced only
 /// when the space beside the cursor cannot hold it — and the text renderer reads
@@ -216,7 +216,7 @@ pub(super) fn scale_of_kind(
         // the share is of the room — the rule a document follows (see `html_page_box`).
         PreviewType::Text if html_is_engine_drawn(path) => fit_reduced(scales.document),
 
-        // Text is drawn at a fixed, display-scaled font size and a listing is painted to
+        // Text is drawn at a fixed share of the screen height and a listing is painted to
         // the frame it is given, so neither is enlarged or reduced by a setting: the size
         // the box came out at is the size they are drawn at. A text page is measured
         // against the share its own `text_scale` setting asks for rather than at the share

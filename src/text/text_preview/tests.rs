@@ -64,9 +64,10 @@ fn draws_pages_of_text() {
             full_mode,
         };
 
-        let (width, height) = measure(path, 1_920, 1_200, 96, options).expect("a measured page");
-        let frame =
-            render_scrolled(path, 0, width, height, 96, options, None, None).expect("a page");
+        let (width, height) =
+            measure(path, 1_920, 1_200, SCREEN_HEIGHT, options).expect("a measured page");
+        let frame = render_scrolled(path, 0, width, height, SCREEN_HEIGHT, options, None, None)
+            .expect("a page");
 
         assert!(frame.width > 0 && frame.height > 0, "{name}");
         assert!(
@@ -82,6 +83,11 @@ fn draws_pages_of_text() {
         write_png(&dir, name, &frame);
     }
 }
+
+/// The screen height the tests draw their pages at: the height the 100% text size
+/// is anchored to, so a test's old 96-DPI pixel expectations hold (see
+/// `TextMetrics::for_screen_height`).
+const SCREEN_HEIGHT: u32 = crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT;
 
 /// The options a test's page is built with.
 fn options() -> TextPreviewOptions {
@@ -121,7 +127,8 @@ fn a_wrapped_line_says_which_characters_each_of_its_parts_holds() {
     let long: String = (0..60).map(|n| format!("{n:02} ")).collect();
     fs::write(&source, format!("{long}\nsecond\n")).expect("a written page");
 
-    let frame = render_scrolled(&source, 0, 140, 200, 96, options(), None, None).expect("a page");
+    let frame = render_scrolled(&source, 0, 140, 200, SCREEN_HEIGHT, options(), None, None)
+        .expect("a page");
 
     let wrapped: Vec<&FrameLine> = frame
         .lines
@@ -163,7 +170,8 @@ fn a_line_keeps_its_indent_and_a_find_lands_on_the_word_it_names() {
     fs::write(&source, "  janitor a human\n").expect("a written page");
 
     let options = options();
-    let plain = render_scrolled(&source, 0, 320, 160, 96, options, None, None).expect("a page");
+    let plain =
+        render_scrolled(&source, 0, 320, 160, SCREEN_HEIGHT, options, None, None).expect("a page");
     let found = find_all(&source, options, "janitor", false, false);
     assert_eq!(
         found.len(),
@@ -175,7 +183,7 @@ fn a_line_keeps_its_indent_and_a_find_lands_on_the_word_it_names() {
         0,
         320,
         160,
-        96,
+        SCREEN_HEIGHT,
         options,
         None,
         Some(FindHighlights {
@@ -287,7 +295,8 @@ fn a_copy_is_the_text_the_document_has() {
 
     // The box this is copied out of does not hold the whole page: what a copy takes is the
     // document's, not the frame's.
-    let frame = render_scrolled(&source, 0, 120, 40, 96, options(), None, None).expect("a page");
+    let frame =
+        render_scrolled(&source, 0, 120, 40, SCREEN_HEIGHT, options(), None, None).expect("a page");
     assert!(
         frame.visible_lines < 3,
         "the box shows less of the page than the page has, so the copy above came from the document"
@@ -761,7 +770,7 @@ fn a_find_highlights_every_place_and_the_current_one_apart() {
     };
     let matches = vec![at(0, 0), at(2, 2)];
     let render = |find: Option<FindHighlights>| {
-        render_scrolled(&source, 0, 320, 160, 96, options(), None, find).expect("a page")
+        render_scrolled(&source, 0, 320, 160, SCREEN_HEIGHT, options(), None, find).expect("a page")
     };
 
     let plain = render(None);
@@ -850,7 +859,17 @@ fn a_find_stands_out_from_the_selection_and_keeps_its_glyphs_readable() {
     for theme in [TextTheme::Light, TextTheme::Dark] {
         let options = TextPreviewOptions { theme, ..options() };
         let render = |selection, find| {
-            render_scrolled(&source, 0, 320, 160, 96, options, selection, find).expect("a page")
+            render_scrolled(
+                &source,
+                0,
+                320,
+                160,
+                SCREEN_HEIGHT,
+                options,
+                selection,
+                find,
+            )
+            .expect("a page")
         };
         let searched = FindHighlights {
             matches: vec![at(0), at(1)],
@@ -935,7 +954,7 @@ A paragraph, and a list:
     };
 
     let text_column = |path: &Path, options: TextPreviewOptions| {
-        render_scrolled(path, 0, 400, 300, 96, options, None, None)
+        render_scrolled(path, 0, 400, 300, SCREEN_HEIGHT, options, None, None)
             .expect("a page")
             .lines
             .first()
@@ -966,7 +985,8 @@ fn a_wrapped_line_is_numbered_once() {
         full_mode: true,
         ..options()
     };
-    let frame = render_scrolled(&source, 0, 200, 400, 96, options, None, None).expect("a page");
+    let frame =
+        render_scrolled(&source, 0, 200, 400, SCREEN_HEIGHT, options, None, None).expect("a page");
 
     let column = frame
         .lines
@@ -1252,8 +1272,17 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
     // Down the page, and back up it: a shift either way is the same rows moved towards the edge the
     // page is going.
     for (from, to) in [(0usize, 1usize), (0, 3), (3, 1)] {
-        let before = render_scrolled(&path, from, width, height, 96, options, None, None)
-            .expect("a page at the place it is scrolled from");
+        let before = render_scrolled(
+            &path,
+            from,
+            width,
+            height,
+            SCREEN_HEIGHT,
+            options,
+            None,
+            None,
+        )
+        .expect("a page at the place it is scrolled from");
 
         let shifted_before = shifted_frame_count();
         let shifted = render_scrolled_held(
@@ -1262,13 +1291,13 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
             to,
             width,
             height,
-            96,
+            SCREEN_HEIGHT,
             options,
             None,
             None,
         )
         .expect("the page moved");
-        let fresh = render_scrolled(&path, to, width, height, 96, options, None, None)
+        let fresh = render_scrolled(&path, to, width, height, SCREEN_HEIGHT, options, None, None)
             .expect("the page painted afresh");
 
         assert!(
@@ -1291,7 +1320,8 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
 
     // A page painted with something else in it is not a page that can be moved: a selection is a wash
     // laid under the text, and the pixels of a page without one are not the pixels of a page with it.
-    let plain = render_scrolled(&path, 0, width, height, 96, options, None, None).expect("a page");
+    let plain = render_scrolled(&path, 0, width, height, SCREEN_HEIGHT, options, None, None)
+        .expect("a page");
     let selected = Selection {
         anchor: (0, 0),
         caret: (2, 8),
@@ -1303,14 +1333,23 @@ fn a_page_scrolled_is_the_page_the_frame_after_it_would_have_painted() {
         1,
         width,
         height,
-        96,
+        SCREEN_HEIGHT,
         options,
         Some(selected),
         None,
     )
     .expect("a page with a selection on it");
-    let fresh = render_scrolled(&path, 1, width, height, 96, options, Some(selected), None)
-        .expect("the page painted afresh");
+    let fresh = render_scrolled(
+        &path,
+        1,
+        width,
+        height,
+        SCREEN_HEIGHT,
+        options,
+        Some(selected),
+        None,
+    )
+    .expect("the page painted afresh");
 
     assert_eq!(
         shifted_frame_count(),
@@ -1360,9 +1399,9 @@ fn the_caret_of_a_pinned_page_stands_on_the_glyph_it_precedes_at_any_scale() {
     };
 
     let mut gaps = Vec::new();
-    for dpi in [96u32, 144, 192] {
-        let frame =
-            render_scrolled(&source, 0, 400, 300, dpi, options, None, None).expect("a page");
+    for screen_height in [1_080u32, 1_620, 2_160] {
+        let frame = render_scrolled(&source, 0, 400, 300, screen_height, options, None, None)
+            .expect("a page");
         let text_column = frame
             .lines
             .first()
@@ -1374,7 +1413,7 @@ fn the_caret_of_a_pinned_page_stands_on_the_glyph_it_precedes_at_any_scale() {
         let caret = caret_rect(&frame.lines, (0, 0)).expect("a caret in the page");
         assert_eq!(
             caret.left, text_column,
-            "at {dpi} dpi the caret is where the text begins rather than where the numbers do"
+            "at {screen_height} height the caret is where the text begins rather than where the numbers do"
         );
 
         gaps.push(room_between_the_numbers_and_the_text(&frame));
@@ -1404,9 +1443,9 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
         ..options()
     };
 
-    for dpi in [96u32, 144] {
-        let frame =
-            render_scrolled(&source, 0, 400, 300, dpi, options, None, None).expect("a page");
+    for screen_height in [1_080u32, 1_620] {
+        let frame = render_scrolled(&source, 0, 400, 300, screen_height, options, None, None)
+            .expect("a page");
         let background = frame_pixel(&frame, frame.width - 1, frame.height - 1);
 
         // The column the text is drawn in, said by a line that has some on it.
@@ -1437,7 +1476,7 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
             let caret = caret_rect(&frame.lines, (line.source.0, 0)).expect("a caret on the line");
             assert_eq!(
                 caret.left, text_column,
-                "at {dpi} dpi a caret on an empty line stands where the line's text would begin"
+                "at {screen_height} height a caret on an empty line stands where the line's text would begin"
             );
 
             // The line's number is drawn in the gutter beside it, and the caret is past all of it:
@@ -1449,7 +1488,7 @@ fn a_caret_on_an_empty_line_stands_at_the_text_column_and_never_on_the_numbers()
                 .max();
             assert!(
                 number_ink_right.is_some_and(|number| caret.left > number),
-                "at {dpi} dpi the caret stands clear of the number drawn beside it"
+                "at {screen_height} height the caret stands clear of the number drawn beside it"
             );
         }
     }
@@ -1473,13 +1512,14 @@ fn a_copy_of_a_pinned_page_is_the_text_and_never_its_numbers() {
         full_mode: true,
         ..options()
     };
-    let frame = render_scrolled(&source, 0, 400, 300, 96, options, None, None).expect("a page");
+    let frame =
+        render_scrolled(&source, 0, 400, 300, SCREEN_HEIGHT, options, None, None).expect("a page");
     let hovered = render_scrolled(
         &source,
         0,
         400,
         300,
-        96,
+        SCREEN_HEIGHT,
         TextPreviewOptions {
             full_mode: false,
             ..options
@@ -1520,13 +1560,14 @@ fn a_find_is_drawn_over_the_text_and_never_over_the_numbers() {
         full_mode: true,
         ..options()
     };
-    let plain = render_scrolled(&source, 0, 400, 300, 96, options, None, None).expect("a page");
+    let plain =
+        render_scrolled(&source, 0, 400, 300, SCREEN_HEIGHT, options, None, None).expect("a page");
     let found = render_scrolled(
         &source,
         0,
         400,
         300,
-        96,
+        SCREEN_HEIGHT,
         options,
         None,
         Some(FindHighlights {
@@ -1589,7 +1630,8 @@ fn a_line_of_chinese_and_latin_is_laid_out_as_wide_as_it_is_drawn() {
     fs::write(&source, "漢字Kanji\n漢字資料Sample file\n漢字Sample name\n")
         .expect("a written page");
 
-    let page = render_scrolled(&source, 0, 600, 200, 96, options(), None, None).expect("a page");
+    let page = render_scrolled(&source, 0, 600, 200, SCREEN_HEIGHT, options(), None, None)
+        .expect("a page");
 
     for line in &page.lines {
         for pair in line.runs.windows(2) {
@@ -1679,7 +1721,8 @@ fn a_press_on_a_run_of_two_scripts_lands_on_the_character_it_is_over() {
     let source = dir.join("mixed-press.txt");
     fs::write(&source, "漢字Kanji\n").expect("a written page");
 
-    let page = render_scrolled(&source, 0, 600, 120, 96, options(), None, None).expect("a page");
+    let page = render_scrolled(&source, 0, 600, 120, SCREEN_HEIGHT, options(), None, None)
+        .expect("a page");
     let line = page.lines.first().expect("a painted line");
     let run = line.runs.first().expect("a run of text");
     let advances = run
@@ -1720,8 +1763,9 @@ fn a_line_of_chinese_is_wrapped_at_the_character_the_box_runs_out_on() {
     .expect("a written page");
 
     let options = options();
-    let (_, height) = measure(&source, 320, 400, 96, options).expect("a measured page");
-    let page = render_scrolled(&source, 0, 320, height, 96, options, None, None).expect("a page");
+    let (_, height) = measure(&source, 320, 400, SCREEN_HEIGHT, options).expect("a measured page");
+    let page = render_scrolled(&source, 0, 320, height, SCREEN_HEIGHT, options, None, None)
+        .expect("a page");
 
     let rows: Vec<&FrameLine> = page
         .lines
@@ -1791,13 +1835,14 @@ fn a_wash_over_latin_after_chinese_begins_at_the_latin() {
     fs::write(&source, "漢字Kanji\n").expect("a written page");
 
     let options = options();
-    let plain = render_scrolled(&source, 0, 320, 120, 96, options, None, None).expect("a page");
+    let plain =
+        render_scrolled(&source, 0, 320, 120, SCREEN_HEIGHT, options, None, None).expect("a page");
     let selected = render_scrolled(
         &source,
         0,
         320,
         120,
-        96,
+        SCREEN_HEIGHT,
         options,
         Some(Selection {
             anchor: (0, 2),
@@ -1875,9 +1920,18 @@ fn a_page_of_any_script_is_laid_out_as_wide_as_it_is_drawn() {
         fs::write(&source, text).expect("a written page");
 
         let (width, height) =
-            measure(&source, 1_000, 1_200, 96, options()).expect("a measured page");
-        let page =
-            render_scrolled(&source, 0, width, height, 96, options(), None, None).expect("a page");
+            measure(&source, 1_000, 1_200, SCREEN_HEIGHT, options()).expect("a measured page");
+        let page = render_scrolled(
+            &source,
+            0,
+            width,
+            height,
+            SCREEN_HEIGHT,
+            options(),
+            None,
+            None,
+        )
+        .expect("a page");
 
         for line in &page.lines {
             for pair in line.runs.windows(2) {
@@ -1953,9 +2007,19 @@ fn the_same_text_is_the_same_page_whatever_encoding_it_arrived_in() {
     let page_of = |name: &str, bytes: &[u8]| -> Vec<(String, i32, i32)> {
         let source = dir.join(name);
         fs::write(&source, bytes).expect("a written page");
-        let (width, height) = measure(&source, 900, 400, 96, options()).expect("a measured page");
-        let page =
-            render_scrolled(&source, 0, width, height, 96, options(), None, None).expect("a page");
+        let (width, height) =
+            measure(&source, 900, 400, SCREEN_HEIGHT, options()).expect("a measured page");
+        let page = render_scrolled(
+            &source,
+            0,
+            width,
+            height,
+            SCREEN_HEIGHT,
+            options(),
+            None,
+            None,
+        )
+        .expect("a page");
         page.lines
             .iter()
             .flat_map(|line| {
@@ -2043,9 +2107,18 @@ fn a_unicode_page_with_no_ascii_in_it_is_read_as_unicode() {
     let page = |name: &str, bytes: &[u8]| -> Option<Vec<String>> {
         let source = dir.join(name);
         fs::write(&source, bytes).expect("a written page");
-        let (width, height) = measure(&source, 900, 400, 96, options())?;
-        let page =
-            render_scrolled(&source, 0, width, height, 96, options(), None, None).expect("a page");
+        let (width, height) = measure(&source, 900, 400, SCREEN_HEIGHT, options())?;
+        let page = render_scrolled(
+            &source,
+            0,
+            width,
+            height,
+            SCREEN_HEIGHT,
+            options(),
+            None,
+            None,
+        )
+        .expect("a page");
         Some(
             page.lines
                 .iter()
@@ -2105,9 +2178,19 @@ fn a_code_page_page_is_not_read_as_unicode() {
     let shown = |name: &str, bytes: &[u8]| -> Vec<String> {
         let source = dir.join(name);
         fs::write(&source, bytes).expect("a written page");
-        let (width, height) = measure(&source, 900, 400, 96, options()).expect("a measured page");
-        let page =
-            render_scrolled(&source, 0, width, height, 96, options(), None, None).expect("a page");
+        let (width, height) =
+            measure(&source, 900, 400, SCREEN_HEIGHT, options()).expect("a measured page");
+        let page = render_scrolled(
+            &source,
+            0,
+            width,
+            height,
+            SCREEN_HEIGHT,
+            options(),
+            None,
+            None,
+        )
+        .expect("a page");
         page.lines
             .iter()
             .flat_map(|line| line.runs.iter())

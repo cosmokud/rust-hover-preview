@@ -67,6 +67,11 @@ fn layout(pos_x: i32, pos_y: i32, width: u32, height: u32) -> PreviewLayout {
 /// distances written in logical pixels are the same as the pixels of.
 const TEST_DPI: u32 = 96;
 
+/// The screen height a test's text is drawn against: the height the 100% font size
+/// is anchored to, so the old 96-DPI pixel expectations hold (see
+/// `TextMetrics::for_screen_height`).
+const TEST_SCREEN_HEIGHT: u32 = crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT;
+
 /// A placement kept off `name`, at the size the media's own scale allows — the
 /// arrangement the figures are easy to read in. It is the step a hover makes, so
 /// the gap is the pointer's standoff at this display's scale, and `cursor` is where

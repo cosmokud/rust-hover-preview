@@ -352,6 +352,7 @@ pub(super) fn archive_box_off_the_tick(
     path: &Path,
     bounds: ScreenBounds,
     dpi: u32,
+    screen_height: u32,
 ) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
     let cap_width = (bounds.right - bounds.left).max(1) as u32;
@@ -364,11 +365,12 @@ pub(super) fn archive_box_off_the_tick(
             cap_width,
             cap_height,
             dpi,
+            screen_height,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         },
         (office_preview::WAITING_BOX, office_preview::WAITING_BOX),
-        move || archive_preview::measure(&source, cap_width, cap_height, dpi, options),
+        move || archive_preview::measure(&source, cap_width, cap_height, screen_height, options),
     )
 }
 
@@ -386,7 +388,12 @@ pub(super) fn archive_box_off_the_tick(
 /// (see `measured_off_the_tick`). The wait is laid out at the room itself, so that the
 /// spinner stands at the box the card will take and does not jump size when the answer
 /// lands.
-pub(super) fn audio_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u32, u32)> {
+pub(super) fn audio_box(
+    path: &Path,
+    bounds: ScreenBounds,
+    dpi: u32,
+    screen_height: u32,
+) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
     let room = audio_box_room(bounds, current_audio_scale(), dpi);
     let options = current_audio_options();
@@ -397,6 +404,7 @@ pub(super) fn audio_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(
             cap_width: room.width,
             cap_height: room.height,
             dpi,
+            screen_height,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         },
@@ -797,8 +805,13 @@ pub(super) fn page_is_on_the_way(path: &Path) -> bool {
 /// measurement an intrinsic size in the same sense a PDF page's is: the layout
 /// can fit it into the space beside the cursor, and the text renderer is handed
 /// the box that comes out of that.
-pub(super) fn media_dimensions(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u32, u32)> {
-    media_dimensions_of(&HoverFacts::read(path), path, bounds, dpi)
+pub(super) fn media_dimensions(
+    path: &Path,
+    bounds: ScreenBounds,
+    dpi: u32,
+    screen_height: u32,
+) -> Option<(u32, u32)> {
+    media_dimensions_of(&HoverFacts::read(path), path, bounds, dpi, screen_height)
 }
 
 /// The same, of a file whose answer the caller already has — which is the form the `Show` arm
@@ -809,6 +822,7 @@ pub(super) fn media_dimensions_of(
     path: &Path,
     bounds: ScreenBounds,
     dpi: u32,
+    screen_height: u32,
 ) -> Option<(u32, u32)> {
     // What the file's own bytes say it is comes first, as it does for the loader that draws
     // it and for the share it is laid out at: a `.txt` whose bytes are a picture is measured
@@ -824,13 +838,13 @@ pub(super) fn media_dimensions_of(
             }
             // And a text file that is not one, which is the arm this group is about: the
             // room it is drawn in is a question `media_dimensions_of_kind` cannot answer.
-            PreviewType::Text => text_box(path, bounds, dpi),
-            PreviewType::Archives => archive_box_off_the_tick(path, bounds, dpi),
-            PreviewType::Peazip => peazip_box(path, bounds, dpi),
+            PreviewType::Text => text_box(path, bounds, dpi, screen_height),
+            PreviewType::Archives => archive_box_off_the_tick(path, bounds, dpi, screen_height),
+            PreviewType::Peazip => peazip_box(path, bounds, screen_height),
             // And the fourth kind that is wrapped to its room: a sound's card is painted at a
             // fixed font size and cut to the box it is given, and what stands in for it until
             // the probe beside it has answered is the waiting spinner.
-            PreviewType::Audio => audio_box(path, bounds, dpi),
+            PreviewType::Audio => audio_box(path, bounds, dpi, screen_height),
             _ => media_dimensions_of_kind(kind, path),
         };
     }
@@ -843,11 +857,11 @@ pub(super) fn media_dimensions_of(
     }
 
     if hover.is_text() {
-        return text_box(path, bounds, dpi);
+        return text_box(path, bounds, dpi, screen_height);
     }
 
     if previewed_as(path, PreviewType::Archives) {
-        return archive_box_off_the_tick(path, bounds, dpi);
+        return archive_box_off_the_tick(path, bounds, dpi, screen_height);
     }
 
     // And an archive an engine lists, measured where the hook asks it: beside the archive list
@@ -856,13 +870,13 @@ pub(super) fn media_dimensions_of(
     // engine's listing makes, and a listing that has not come back yet is the wait for one (see
     // `peazip_box`).
     if peazip_formats::is_peazip_file(path) && PreviewType::Peazip.enabled() {
-        return peazip_box(path, bounds, dpi);
+        return peazip_box(path, bounds, screen_height);
     }
 
     // A sound is the fourth kind measured against its room, and the last: what a hover on one
     // asks is a card whose facts a probe has to bring back first (see `audio_box`).
     if hover.is_audio() {
-        return audio_box(path, bounds, dpi);
+        return audio_box(path, bounds, dpi, screen_height);
     }
 
     get_media_dimensions_of(hover, path)
@@ -872,7 +886,7 @@ pub(super) fn media_dimensions_of(
 /// `text_scale` asks for.
 ///
 /// A page of text has no size of its own to be drawn at — it is measured at the font size the
-/// DPI beside it gives, and the answer is however many rows and columns that font takes in the
+/// display's screen height gives, and the answer is however many rows and columns that font takes in the
 /// room it is measured in — so what the setting names is that room rather than a share of
 /// anything the file holds. `Fit to Screen` is the whole of the work area, which is the room
 /// this kind was given before the setting existed, and a share past the whole is the whole: a
@@ -963,13 +977,19 @@ pub(super) fn audio_box_room(bounds: ScreenBounds, scale: PreviewScale, dpi: u32
 }
 
 /// The box a page of text asks for: as many lines and columns as the room its own setting
-/// gives it holds, at the font size its DPI gives them — read off the preview thread, because
-/// reading the page is what a hover on a large file waits for (see `measured_off_the_tick`).
+/// gives it holds, at the font size the display's screen height gives them — read off the
+/// preview thread, because reading the page is what a hover on a large file waits for (see
+/// `measured_off_the_tick`).
 ///
 /// The room it is measured against is part of what the box is held under rather than something
 /// this side keeps: a page wrapped to a narrower room takes more rows, so a box held for another
 /// room is a page laid out to the wrong one (see `MeasureScope`).
-pub(super) fn text_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u32, u32)> {
+pub(super) fn text_box(
+    path: &Path,
+    bounds: ScreenBounds,
+    dpi: u32,
+    screen_height: u32,
+) -> Option<(u32, u32)> {
     let (cap_width, cap_height) = text_box_room(bounds);
     let options = current_text_options();
     let source = path.to_path_buf();
@@ -980,21 +1000,32 @@ pub(super) fn text_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u
             cap_width,
             cap_height,
             dpi,
+            screen_height,
             theme: options.theme,
             font_scale_percent: options.font_scale_percent,
         },
         (office_preview::WAITING_BOX, office_preview::WAITING_BOX),
-        move || text_preview::measure(&source, cap_width, cap_height, dpi, options),
+        move || text_preview::measure(&source, cap_width, cap_height, screen_height, options),
     )
 }
 
 /// And the box a listing asks for, which is the same shape of question asked of an archive's
 /// own table of contents.
-pub(super) fn archive_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u32, u32)> {
+pub(super) fn archive_box(
+    path: &Path,
+    bounds: ScreenBounds,
+    screen_height: u32,
+) -> Option<(u32, u32)> {
     let cap_width = (bounds.right - bounds.left).max(1) as u32;
     let cap_height = bounds.height().max(1) as u32;
 
-    archive_preview::measure(path, cap_width, cap_height, dpi, current_archive_options())
+    archive_preview::measure(
+        path,
+        cap_width,
+        cap_height,
+        screen_height,
+        current_archive_options(),
+    )
 }
 
 /// The box an archive the PeaZip engine lists is placed at: the box the same listing would be
@@ -1008,7 +1039,11 @@ pub(super) fn archive_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option
 /// an engine's answer has not arrived for says nothing about how large it will be — so it is
 /// placed as the spinner, at the pointer's own corner, and laid out again by the replay that
 /// arrives with the answer.
-pub(super) fn peazip_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<(u32, u32)> {
+pub(super) fn peazip_box(
+    path: &Path,
+    bounds: ScreenBounds,
+    screen_height: u32,
+) -> Option<(u32, u32)> {
     if !peazip_render::available_for(path) {
         // Nothing to list it with, so there is nothing to show: a machine without the engine — or
         // with an installation that does not carry the one tool this name is read by — shows no
@@ -1016,7 +1051,7 @@ pub(super) fn peazip_box(path: &Path, bounds: ScreenBounds, dpi: u32) -> Option<
         return None;
     }
 
-    if let Some(size) = archive_box(path, bounds, dpi) {
+    if let Some(size) = archive_box(path, bounds, screen_height) {
         return Some(size);
     }
 
@@ -1060,7 +1095,7 @@ pub(super) fn text_preview_layout(
     path: &Path,
     layout: PreviewLayout,
     bounds: ScreenBounds,
-    dpi: u32,
+    screen_height: u32,
     place: impl FnOnce((u32, u32)) -> Option<PreviewLayout>,
 ) -> (PreviewLayout, Option<(u32, u32)>) {
     if !hover.is_text() {
@@ -1088,7 +1123,7 @@ pub(super) fn text_preview_layout(
         path,
         layout.preview_w.min(room.0),
         layout.max_height.min(room.1),
-        dpi,
+        screen_height,
         current_text_options(),
     ) else {
         return (layout, None);
@@ -1100,9 +1135,9 @@ pub(super) fn text_preview_layout(
     }
 }
 
-/// The effective DPI of the display nearest `(x, y)`, which is what a text preview's
-/// font size is scaled by — and what every margin a layout is written around is
-/// scaled by (see `logical_px`).
+/// The effective DPI of the display nearest `(x, y)`, which is what every margin a
+/// layout is written around is scaled by (see `logical_px`). A text preview's font size
+/// is scaled by that display's full screen height instead (see `screen_height_at`).
 ///
 /// The display is asked and not the window the point happens to be over, and the display's
 /// answer is kept for one display and asked about again for the next: both of those are the
