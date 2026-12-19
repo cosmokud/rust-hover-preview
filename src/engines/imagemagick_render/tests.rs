@@ -336,7 +336,10 @@ fn ends_a_conversion_only_once_it_has_outrun_the_give_up() {
 
     // A conversion that has just started is a file being read, and is left to it.
     supervisor::begin(Adapter::ImageMagick, Path::new("shot.nef"), pid);
-    supervisor::end_hung(Adapter::ImageMagick, CONVERSION_GIVE_UP);
+    supervisor::end_hung(
+        Adapter::ImageMagick,
+        crate::config::config::engine_give_up(),
+    );
     assert!(
         crate::app::engine_processes::is_running(pid),
         "a conversion that has just started is not an engine to end"

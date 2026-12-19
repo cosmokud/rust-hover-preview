@@ -59,6 +59,49 @@ fn the_spinner_delay_is_read_from_its_own_key() {
     assert_eq!(config.spinner_delay_ms, MAX_SPINNER_DELAY_MS);
 }
 
+/// The give-up bound every converter engine is ended by is one setting, read from its own
+/// key in seconds: sixty by default, a number past either end brought to that end.
+#[test]
+fn the_engine_give_up_bound_is_read_from_its_own_key() {
+    assert_eq!(
+        AppConfig::default().engine_give_up_seconds,
+        DEFAULT_ENGINE_GIVE_UP_SECS,
+        "a conversion is given a minute unless the file says otherwise"
+    );
+    assert_eq!(DEFAULT_ENGINE_GIVE_UP_SECS, 60);
+
+    let mut ini = Ini::new();
+    ini.set(
+        CONFIG_SECTION,
+        "engine_give_up_seconds",
+        Some("120".to_string()),
+    );
+    assert_eq!(read_file(&mut ini).engine_give_up_seconds, 120);
+
+    let mut ini = Ini::new();
+    ini.set(
+        CONFIG_SECTION,
+        "engine_give_up_seconds",
+        Some("0".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).engine_give_up_seconds,
+        MIN_ENGINE_GIVE_UP_SECS,
+        "a bound of nothing is brought to the shortest one"
+    );
+
+    let mut ini = Ini::new();
+    ini.set(
+        CONFIG_SECTION,
+        "engine_give_up_seconds",
+        Some((MAX_ENGINE_GIVE_UP_SECS + 1).to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).engine_give_up_seconds,
+        MAX_ENGINE_GIVE_UP_SECS
+    );
+}
+
 /// The duration a pinned image's bounce takes to settle is a setting of its own, read from
 /// its own key in milliseconds: `0` is no bounce, and a number past the ceiling is reduced to it.
 #[test]

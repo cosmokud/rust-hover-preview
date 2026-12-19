@@ -15,7 +15,7 @@
 //! installation folders below, then the `PATH`. A pointed-at path that has gone is not fatal:
 //! what is installed is used instead, and the tray re-marks it.
 
-use crate::config::config::{AppConfig, OfficeEngine};
+use crate::config::config::{engine_give_up, AppConfig, OfficeEngine};
 use crate::engines::document_cache::{self, Page, PageKind};
 use crate::engines::supervisor::{self, Worker};
 use crate::CONFIG;
@@ -26,11 +26,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How long a conversion is given. ONLYOFFICE's Document Builder starts its whole conversion
-/// core for a page, and a large document is the slow one; a document neither engine can read
-/// does not finish at all, which is what the bound is for.
-const CONVERSION_GIVE_UP: Duration = Duration::from_secs(60);
-/// How often the wait above looks.
+/// How often the give-up wait looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
 /// The thread conversions run on, and the one document waiting behind whatever is being drawn
@@ -560,7 +556,7 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
 
     crate::app::engine_processes::record(exe_name(engine), child.id());
 
-    let drawn = supervisor::wait(&mut child, CONVERSION_GIVE_UP, CONVERSION_POLL).is_some();
+    let drawn = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
 
     crate::app::engine_processes::forget(child.id());
 

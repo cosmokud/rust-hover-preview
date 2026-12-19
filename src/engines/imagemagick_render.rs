@@ -53,13 +53,13 @@
 //! An engine that has stopped answering is the other half of that. A file a coder cannot
 //! decode does not always fail quickly — a damaged raw, or a name in the list whose format
 //! the engine reads through a delegate this machine was never given, can leave a conversion
-//! running past any bound a hover is owed — so a conversion that has outrun
-//! [`CONVERSION_GIVE_UP`] is ended where it stands, and the file it was on is remembered as
+//! running past any bound a hover is owed — so a conversion that has outrun the give-up
+//! bound (`engine_give_up_seconds` in `config.ini`) is ended where it stands, and the file it was on is remembered as
 //! one the engine will not draw: the launch is paid for once and never again, and the hover
 //! that asked for it is answered rather than left spinning. What is remembered lives for the
 //! run rather than on disk, like the answer itself.
 
-use crate::config::config::decode_budget_bytes;
+use crate::config::config::{decode_budget_bytes, engine_give_up};
 use crate::engines::document_cache::{self, PageKind};
 use crate::engines::supervisor::{self, Adapter, Worker};
 use once_cell::sync::Lazy;
@@ -68,18 +68,7 @@ use std::process::Stdio;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// How long a conversion is given, and the point past which the engine is a stopped one
-/// rather than a busy one: the conversion is ended where it stands, and the picture it was
-/// on is remembered as one the engine will not draw.
-///
-/// A conversion of an ordinary raw is well under a second on the machine this was measured
-/// on — the launch included — so this is an order of magnitude past anything a picture the
-/// engine can read costs, while a file it cannot read does not finish at all, whether it
-/// fails slowly or spins. One number rather than two, for the reason the render engine's
-/// give-up is one: a hover waiting behind a hung conversion is waiting on the same
-/// question, and the answer is that engine being ended rather than a longer wait.
-const CONVERSION_GIVE_UP: Duration = Duration::from_secs(30);
-/// How often the wait above looks.
+/// How often the give-up wait looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(50);
 /// How long the bytes the engine wrote are waited for once the process that wrote them has
 /// ended.
@@ -540,7 +529,7 @@ pub fn request(path: &Path, room: (u32, u32), generation: u64) {
     // A conversion that has been inside one file for longer than any of them takes has
     // stopped answering, so it is ended here rather than queued behind: what that frees is
     // the thread it was holding and the file that is waiting for it.
-    supervisor::end_hung(Adapter::ImageMagick, CONVERSION_GIVE_UP);
+    supervisor::end_hung(Adapter::ImageMagick, engine_give_up());
 
     // A request for the file already being converted is that request. One that arrives
     // while another waits replaces it, the way the loader's slot does: the newest hover is
@@ -748,7 +737,7 @@ fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
     // answering while this one waits.
     supervisor::begin(Adapter::ImageMagick, source, child.id());
 
-    let finished = supervisor::wait(&mut child, CONVERSION_GIVE_UP, CONVERSION_POLL).is_some();
+    let finished = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
 
     supervisor::stop(Adapter::ImageMagick);
 

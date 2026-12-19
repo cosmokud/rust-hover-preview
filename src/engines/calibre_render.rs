@@ -34,7 +34,7 @@
 //! An engine that has stopped answering is the other half of that, and here it is the ordinary
 //! case rather than the exception: a book the engine cannot read — one whose DRM it will not open,
 //! one whose scan it cannot decode — can take minutes to say so, and some do not say so at all. A
-//! conversion that has outrun [`CONVERSION_GIVE_UP`] is therefore ended where it stands, and the
+//! conversion that has outrun the give-up bound (`engine_give_up_seconds` in `config.ini`) is therefore ended where it stands, and the
 //! book it was on is remembered as one the engine will not convert. What is bounded is also the
 //! *first* hover of a large book: a hover stops waiting after the app's own cap whatever the engine
 //! is doing, and the conversion runs on, so the book is drawn for the next hover rather than for
@@ -52,7 +52,7 @@
 //! cache: a second hover of a book whose page is still held costs no conversion at all — which is
 //! the same answer `peazip_render` gives, and the same reason.
 
-use crate::config::config::{decode_budget_bytes, AppConfig};
+use crate::config::config::{decode_budget_bytes, engine_give_up, AppConfig};
 use crate::engines::document_cache::{self, PageKind};
 use crate::engines::supervisor::{self, Adapter, Worker};
 use once_cell::sync::Lazy;
@@ -69,21 +69,7 @@ pub const ENGINE_NAME: &str = "calibre";
 /// entry point every one of these formats is opened through.
 const ENGINE_IMAGE: &str = "ebook-convert.exe";
 
-/// How long a conversion is given, and the point past which the engine is a stopped one rather
-/// than a busy one: the conversion is ended where it stands, and the book it was on is remembered
-/// as one the engine will not convert.
-///
-/// Twice the render engine's bound, and for a reason that is the format's rather than the
-/// engine's: what a document is converted *from* is one document, while what a book is converted
-/// from is every page of a book — a novel of five hundred pages, a scanned one of a thousand, a
-/// comic of a hundred plates. An ordinary book is a few seconds, most of which is the engine
-/// booting itself; the bound is an order of magnitude past that, and a book past it is one the
-/// engine is not going to finish. One number rather than two, for the reason every other engine's
-/// give-up is one: a hover waiting behind a hung conversion is waiting on the same question, and
-/// the answer is that conversion being ended rather than a longer wait.
-const CONVERSION_GIVE_UP: Duration = Duration::from_secs(60);
-
-/// How often the wait above looks.
+/// How often the give-up wait looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
 /// Where Calibre keeps its programs, for the two places the installer puts them and for a portable
@@ -170,7 +156,7 @@ pub fn request(path: &Path) {
     // A conversion that has been inside one book for longer than any of them takes has stopped
     // answering, so it is ended here rather than queued behind: what that frees is the thread it
     // was holding and the book that is waiting for it.
-    supervisor::end_hung(Adapter::Calibre, CONVERSION_GIVE_UP);
+    supervisor::end_hung(Adapter::Calibre, engine_give_up());
 
     // A request for the book already being converted is that request. One that arrives while
     // another waits replaces it, the way the loader's slot does: the newest hover is the one the
@@ -258,7 +244,7 @@ fn run(program: &Path, source: &Path, written: &Path) -> Option<Vec<u8>> {
     // The conversion's own bound, which is the same give-up every other thread reads: a book still
     // being converted and an engine that has stopped converting look the same from the outside,
     // and time is what tells them apart.
-    let converted = supervisor::wait(&mut child, CONVERSION_GIVE_UP, CONVERSION_POLL).is_some();
+    let converted = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
 
     supervisor::stop(Adapter::Calibre);
     crate::app::engine_processes::forget(child.id());

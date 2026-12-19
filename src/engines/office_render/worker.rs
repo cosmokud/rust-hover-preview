@@ -1,5 +1,5 @@
 use crate::app::engine_processes;
-use crate::config::config::{OfficeEngine, PreviewType};
+use crate::config::config::{engine_give_up, OfficeEngine, PreviewType};
 use crate::engines::document_cache::{self, Page, PageKind};
 use crate::formats::office_formats::{app_for, container_kind, OfficeApp};
 use crate::shell::cloud_files;
@@ -35,15 +35,6 @@ const FAILURE_BACKOFF: Duration = Duration::from_secs(120);
 const REQUEST_STALE_SECS: u64 = 30;
 
 /// How long the worker may be inside one piece of work before it is given up on.
-///
-/// The work that can block is not only the render: quitting an engine is another
-/// COM call, and a dialog inside Office holds any of them for as long as it is up.
-/// An Office start, an export and the dialogs in between are seconds at worst, so a
-/// worker that has been inside one of them this long is not coming back. It is
-/// minutes rather than seconds because a very large document — half a gigabyte of
-/// Word, say — is slow to open without being stuck at all, and abandoning it would
-/// throw away the page it was about to cache.
-const WORKER_GIVE_UP: Duration = Duration::from_secs(120);
 /// Files remembered as having refused a page. The map is cleared wholesale when it
 /// is full, the way the app's other memories are: what a refusal costs is a wait,
 /// so a few of them are worth remembering and a list of them is not.
@@ -261,14 +252,16 @@ fn work_in_flight() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the worker has been inside one piece of work for longer than any of
-/// them takes.
+/// Whether the worker has been inside one piece of work for longer than the give-up
+/// bound (`engine_give_up_seconds` in `config.ini`, 60 s by default): the work that can
+/// block is not only the render — quitting an engine is another COM call, and a dialog
+/// inside Office holds any of them for as long as it is up.
 fn work_is_stuck() -> bool {
     WORKER_BUSY
         .lock()
         .ok()
         .and_then(|busy| *busy)
-        .map(|(_, since)| since.elapsed() >= WORKER_GIVE_UP)
+        .map(|(_, since)| since.elapsed() >= engine_give_up())
         .unwrap_or(false)
 }
 

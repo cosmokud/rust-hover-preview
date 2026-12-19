@@ -621,6 +621,34 @@ pub const DEFAULT_AFK_TIMER_SECS: u64 = 60;
 /// say better. `0` is left as it is: it is the way to ask for an engine to go the moment
 /// Explorer goes out of reach.
 pub const MAX_AFK_TIMER_SECS: u64 = 86_400;
+/// How long an external converter is given before its give-up bound ends it, by default:
+/// sixty seconds. What the bound is for is the engine that never returns — a document, picture,
+/// archive or book an engine cannot read does not fail, it spins — while an ordinary conversion
+/// is well under it. The bound is one setting for every converter — LibreOffice, the Office
+/// command-line engines, Microsoft Office's worker, ImageMagick, PeaZip and Calibre — and it is
+/// a hand-edited `config.ini` setting rather than a tray row (see `engine_give_up_seconds`).
+pub const DEFAULT_ENGINE_GIVE_UP_SECS: u64 = 60;
+/// The shortest give-up bound a hand-edited `engine_give_up_seconds` is reduced to: a bound of
+/// nothing would end a conversion the moment it began.
+pub const MIN_ENGINE_GIVE_UP_SECS: u64 = 1;
+/// The ceiling a hand-edited `engine_give_up_seconds` is reduced to: an hour, which is as long
+/// as waiting for a conversion that has stopped answering is still worth calling a wait.
+pub const MAX_ENGINE_GIVE_UP_SECS: u64 = 3_600;
+/// The give-up bound a hand-edited `engine_give_up_seconds` is read through, so that a number
+/// past either end is brought to that end rather than taken as it is.
+pub fn sanitize_engine_give_up_secs(seconds: u64) -> u64 {
+    seconds.clamp(MIN_ENGINE_GIVE_UP_SECS, MAX_ENGINE_GIVE_UP_SECS)
+}
+/// The give-up bound in force: how long an external converter may run before it is ended,
+/// read from the configuration and reduced to the range the setting has.
+pub fn engine_give_up() -> std::time::Duration {
+    let seconds = crate::CONFIG
+        .lock()
+        .map(|config| sanitize_engine_give_up_secs(config.engine_give_up_seconds))
+        .unwrap_or(DEFAULT_ENGINE_GIVE_UP_SECS);
+    std::time::Duration::from_secs(seconds)
+}
+
 /// Whether the away timer reaches the app's own memory caches as well as its engines, which is the
 /// tray's `Performance → Memory → Respect Away Timer`.
 ///

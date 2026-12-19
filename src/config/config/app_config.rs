@@ -9,9 +9,10 @@ use super::defaults::{
     DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_MARK_OFFSET_Y, DEFAULT_AUDIO_VOLUME,
     DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED, DEFAULT_CHECK_FOR_UPDATES,
     DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECK_CRAFT_PATH, DEFAULT_DECODE_BUDGET_GB,
-    DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_EVERYTHING_PREVIEWS,
-    DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH, DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GRID_CRAFT_PATH,
-    DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
+    DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_ENGINE_GIVE_UP_SECS,
+    DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH,
+    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GRID_CRAFT_PATH, DEFAULT_HDR_EXPOSURE,
+    DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
     DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_LANGUAGE, DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA,
     DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
     DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
@@ -821,6 +822,11 @@ pub struct AppConfig {
     /// is reachable and let go once none has been for this long, whatever its idle time
     /// says (see `app::afk`).
     pub afk_timer_seconds: u64,
+    /// How long an external converter is given before its give-up bound ends it, in seconds:
+    /// the one bound every converter reads — LibreOffice, the Office command-line engines,
+    /// ImageMagick, PeaZip, Calibre and Microsoft Office's own worker (see
+    /// `DEFAULT_ENGINE_GIVE_UP_SECS`). A `config.ini` setting only; the tray has no row for it.
+    pub engine_give_up_seconds: u64,
     /// What one hover may decode or read for, in gigabytes.
     ///
     /// The one setting here that bounds a file rather than a cache: a reader is
@@ -1147,6 +1153,7 @@ impl Default for AppConfig {
             webview_idle: EngineIdle::Away,
             webview_pdf_idle: EngineIdle::Away,
             afk_timer_seconds: DEFAULT_AFK_TIMER_SECS,
+            engine_give_up_seconds: DEFAULT_ENGINE_GIVE_UP_SECS,
             decode_budget_gb: DEFAULT_DECODE_BUDGET_GB,
             animated_webp_budget_mb: DEFAULT_ANIMATED_WEBP_BUDGET_MB,
             respect_away_timer: DEFAULT_RESPECT_AWAY_TIMER,

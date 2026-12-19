@@ -155,6 +155,7 @@ video_hw_accel=true
 ; Engine
 afk_timer_seconds=60
 deckcraft_path=
+engine_give_up_seconds=60
 ffmpeg_path=
 gridcraft_path=
 libreoffice_path=
@@ -307,6 +308,7 @@ volume=100
 - `video_engine_fallback`: `true` (default) lets a chosen engine that cannot play a given file fall through to the engines it may — a chosen `mpv` to both of the others, `native` and `ffmpeg` to each other — and `false` makes the engine you chose stand alone. Read only where `video_engine` names an engine; **Best** is its own walk either way.
 - `video_engine_idle` / `office_engine_idle` / `webview_idle` / `webview_pdf_idle`: how long each engine is kept after its last file — `away` (default) keeps it while Explorer is reachable and lets it go after `afk_timer_seconds`, a number of seconds is that long after the last page (or film, for mpv), `indefinitely` until the app exits, and `0` lets it go at once. The tray's **MPV TTL**, **Office Engine TTL**, **WebView2 TTL** and **WebView2 PDF TTL** write them. `office_engine_idle` is the one setting for both Office applications — Microsoft Office and LibreOffice alike: each is kept between hovers, so it bounds both. A file written before the two Office TTLs became one may name `libreoffice_idle` instead: it is read into `office_engine_idle` where that key is absent, is not read where both are named, and is not written again. `webview_pdf_idle` bounds only the browser environment a pinned PDF is drawn by, after its last Full Mode viewer closes — no pin's window or controller outlives the pin.
 - `afk_timer_seconds`: seconds with no Explorer window before an engine set to `away` is released. Default `60`, max one day. `0` releases immediately.
+- `engine_give_up_seconds`: how long a converter engine may run on one file before its give-up bound ends it — the one bound shared by LibreOffice, the Office command-line engines (ONLYOFFICE, WordCraft, GridCraft and DeckCraft), Microsoft Office's automation worker, ImageMagick, PeaZip and Calibre. Default `60`, range `1`–`3600`. An engine still running at the bound is killed and the file is remembered as one it will not draw for two minutes, rather than leaving the hover spinning. A `config.ini` setting only; the tray has no row for it.
 
 ### Pinned documents
 

@@ -260,6 +260,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
         &[
             "afk_timer_seconds",
             "deckcraft_path",
+            "engine_give_up_seconds",
             "f3d_idle",
             "f3d_path",
             "ffmpeg_path",

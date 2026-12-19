@@ -78,7 +78,7 @@
 //! launch taken without a conversion: what the first hover of a session pays is the start, and
 //! what a warm does is begin it while the pointer is still settling on the file.
 
-use crate::config::config::{AppConfig, EngineIdle, OfficeEngine};
+use crate::config::config::{engine_give_up, AppConfig, EngineIdle, OfficeEngine};
 use crate::engines::document_cache::{self, Page, PageKind};
 use crate::engines::supervisor::{self, Adapter, Worker};
 use crate::CONFIG;
@@ -90,19 +90,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a conversion is given, and the point past which the engine is a stopped one
-/// rather than a busy one: the conversion is ended where it stands, and the document it
-/// was on is remembered as one the engine will not draw.
-///
-/// A conversion of an ordinary document is one to three seconds on the machine this was
-/// measured on, the profile's first one included, so this is an order of magnitude past
-/// anything a document the engine can draw costs — and a document it cannot draw does not
-/// finish at all, whether it fails or spins. One number rather than two, because a
-/// document waiting behind a hung engine is waiting on the same question, and the answer
-/// is not a longer wait: it is that engine being ended. Waiting the longer of two bounds
-/// would mean a hover that came after the stuck one paying the difference for nothing.
-const CONVERSION_GIVE_UP: Duration = Duration::from_secs(30);
-/// How often the wait above looks.
+/// How often the give-up wait looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
 /// The engine's own program, by the name a record carries: what a conversion that is given
@@ -479,7 +467,7 @@ fn on_idle() {
 /// held. It is let go of here, and the document behind it is answered by the engine that
 /// starts in its place.
 fn end_hung_engine() {
-    if let Some(pid) = supervisor::hung(Adapter::LibreOffice, CONVERSION_GIVE_UP) {
+    if let Some(pid) = supervisor::hung(Adapter::LibreOffice, engine_give_up()) {
         let_go();
 
         // Verified by name and start time before anything is ended, like every other
@@ -1007,7 +995,7 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
     // The conversion's own bound, which is the same give-up every other thread reads: a
     // document still being drawn and an engine that has stopped drawing look the same from
     // the outside, and time is what tells them apart.
-    let drawn = supervisor::wait(&mut child, CONVERSION_GIVE_UP, CONVERSION_POLL).is_some();
+    let drawn = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
 
     supervisor::stop(Adapter::LibreOffice);
     crate::app::engine_processes::forget(child.id());

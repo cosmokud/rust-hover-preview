@@ -48,7 +48,8 @@
 //! An engine that has stopped answering is the other half of that. A file one of these tools cannot
 //! open does not always fail quickly — a damaged archive, or one whose format it reads through a
 //! delegate this machine was never given, can leave a listing running past any bound a hover is
-//! owed — so a listing that has outrun [`LISTING_GIVE_UP`] is ended where it stands, and the file
+//! owed — so a listing that has outrun the give-up bound (`engine_give_up_seconds` in `config.ini`)
+//! is ended where it stands, and the file
 //! it was on is remembered as one the engine will not list: the launch is paid for once and never
 //! again, and the hover that asked for it is answered rather than left spinning. What is
 //! remembered lives for the run rather than on disk, like the answer itself. One of these tools was
@@ -64,6 +65,7 @@
 //! whose listing is still held costs no tool at all. See the `Engine` submenu, where the engines
 //! that *are* kept have their `… TTL` rows and this one has none.
 
+use crate::config::config::engine_give_up;
 use crate::engines::supervisor::{self, Adapter, Worker};
 use crate::formats::peazip_formats::Backend;
 use once_cell::sync::Lazy;
@@ -72,20 +74,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// How long a listing is given, and the point past which the engine is a stopped one rather than
-/// a busy one: the run is ended where it stands, and the file it was on is remembered as one the
-/// engine will not list.
-///
-/// Reading a table of contents is not the extraction that could take minutes — it is a walk over
-/// the archive's own headers, and every archive this was measured on answers inside a second —
-/// so this is an order of magnitude past anything an archive the engine can read costs, while a
-/// file it cannot read does not finish at all, whether it fails slowly or spins. One number
-/// rather than two, for the reason the image converter's give-up is one: a hover waiting behind a
-/// hung listing is waiting on the same question, and the answer is that engine being ended rather
-/// than a longer wait.
-const LISTING_GIVE_UP: Duration = Duration::from_secs(30);
-
-/// How often the wait above looks.
+/// How often the give-up wait looks.
 const LISTING_POLL: Duration = Duration::from_millis(50);
 
 /// How long the report the engine wrote is waited for once the process that wrote it has ended.
@@ -281,7 +270,7 @@ pub fn request(path: &Path, generation: u64) {
     // A listing that has been inside one file for longer than any of them takes has stopped
     // answering, so it is ended here rather than queued behind: what that frees is the thread it
     // was holding and the file that is waiting for it.
-    supervisor::end_hung(Adapter::PeaZip, LISTING_GIVE_UP);
+    supervisor::end_hung(Adapter::PeaZip, engine_give_up());
 
     // A request for the file already being listed is that request. One that arrives while another
     // waits replaces it, the way the loader's slot does: the newest hover is the one the pointer
@@ -429,7 +418,7 @@ fn contents(backend: Backend, program: &Path, source: &Path) -> Option<(String, 
     // answering while this one waits.
     supervisor::begin(Adapter::PeaZip, source, child.id());
 
-    let status = supervisor::wait(&mut child, LISTING_GIVE_UP, LISTING_POLL);
+    let status = supervisor::wait(&mut child, engine_give_up(), LISTING_POLL);
 
     supervisor::stop(Adapter::PeaZip);
 
@@ -573,7 +562,7 @@ mod tests {
 
         // A listing that has just started is a file being read, and is left to it.
         supervisor::begin(Adapter::PeaZip, Path::new("backup.cab"), pid);
-        supervisor::end_hung(Adapter::PeaZip, LISTING_GIVE_UP);
+        supervisor::end_hung(Adapter::PeaZip, crate::config::config::engine_give_up());
         assert!(
             crate::app::engine_processes::is_running(pid),
             "a listing that has just started is not an engine to end"
