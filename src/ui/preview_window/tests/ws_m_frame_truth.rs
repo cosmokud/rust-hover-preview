@@ -301,8 +301,15 @@ fn a_caption_button_point(kind: pin_chrome::CaptionButton) -> (i32, i32) {
     (0..caption.height)
         .flat_map(|y| (0..caption.width).map(move |x| (x, y)))
         .find(|(x, y)| {
-            pin_chrome::button_at(*x, *y, caption.width, caption.height, caption.dpi, framed)
-                == Some(kind)
+            pin_chrome::button_at(
+                *x,
+                *y,
+                caption.width,
+                caption.height,
+                caption.dpi,
+                framed,
+                caption.full_mode_offered,
+            ) == Some(kind)
                 && !pin_state().is_some_and(|pinned| {
                     pinned
                         .pin()

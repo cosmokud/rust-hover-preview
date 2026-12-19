@@ -672,6 +672,58 @@ fn distance_to_segment(point: (f32, f32), from: (f32, f32), to: (f32, f32)) -> f
     ((point.0 - nearest.0).powi(2) + (point.1 - nearest.1).powi(2)).sqrt()
 }
 
+/// A polyline stroked as the union of its capsule segments, so its ends are round and its joins
+/// are round with one coverage ramp per pixel.
+///
+/// It is the stroke a vector path is drawn with where a mark is a path rather than a set of
+/// separate strokes: the Lucide icons the caption carries (see `lucide`) are flattened to
+/// polylines, and stamping the union rather than each segment in turn avoids a second blend at
+/// every corner where two overlapping round ends would double the edge coverage.
+pub(super) fn stroke_polyline(
+    buffer: &mut [u8],
+    width: i32,
+    points: &[(f32, f32)],
+    thickness: f32,
+    color: [u8; 3],
+    coverage: f32,
+) {
+    let Some(&first) = points.first() else {
+        return;
+    };
+    let half = (thickness / 2.0).max(0.5);
+
+    let (mut min_x, mut max_x) = (first.0, first.0);
+    let (mut min_y, mut max_y) = (first.1, first.1);
+    for &(x, y) in points {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let left = (min_x - half - 1.0).floor() as i32;
+    let right = (max_x + half + 1.0).ceil() as i32;
+    let top = (min_y - half - 1.0).floor() as i32;
+    let bottom = (max_y + half + 1.0).ceil() as i32;
+
+    for y in top..=bottom {
+        for x in left..=right {
+            let point = (x as f32 + 0.5, y as f32 + 0.5);
+            let distance = if points.len() == 1 {
+                ((point.0 - first.0).powi(2) + (point.1 - first.1).powi(2)).sqrt()
+            } else {
+                points
+                    .windows(2)
+                    .map(|pair| distance_to_segment(point, pair[0], pair[1]))
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let edge = (half + 0.5 - distance).clamp(0.0, 1.0);
+            if edge > 0.0 {
+                put(buffer, width, x, y, color, coverage * edge);
+            }
+        }
+    }
+}
+
 /// The two diagonals of a cross, drawn as the two strokes they are rather than walked a column at
 /// a time so that a stroke is one width whoever draws it and whatever the display's scale is.
 ///
@@ -769,118 +821,6 @@ pub(super) fn draw_chevron(
             far,
             (vertex.0 - dx / length * stop, vertex.1 - dy / length * stop),
             edge,
-            color,
-            1.0,
-        );
-    }
-}
-
-/// An arrow leaving a box: the file handed to whatever the machine has filed it under.
-///
-/// Drawn as the box and the arrow together rather than as a box with a mark in it, because the
-/// button's whole meaning is the leaving. The box stands on the glyph square's own left, top
-/// and bottom edges, so it is as tall as the maximize box and the close cross beside it, and
-/// only its top right corner is left off — that is the corner the arrow goes out of. A box
-/// drawn inside a square of its own reads as the smaller mark in a row of them, however far its
-/// arrow reaches.
-///
-/// The lines are laid down in whole pixels rather than stroked, so an edge is the edge it is
-/// asked for and not a ramp either side of it: a stroked diagonal leaves a blended pixel down
-/// every row it crosses, and this mark is asked to be sharp at every display scale.
-pub(super) fn draw_open_with(
-    buffer: &mut [u8],
-    width: i32,
-    center_x: i32,
-    center_y: i32,
-    span: i32,
-    thickness: f32,
-    color: [u8; 3],
-) {
-    let thick = thickness.round().max(1.0) as i32;
-    // A one-pixel diagonal is a chain of pixels that only touch at their corners, which reads
-    // as a dotted staircase. The shaft takes a pixel more at the smallest size so every row of
-    // it is a run and the eye reads one straight line; the head keeps the box lines' weight.
-    let shaft = thick.max(2);
-    let half = (span / 2).max(1);
-    let side = 2 * half + 1;
-    let left = center_x - half;
-    let top = center_y - half;
-    let right = left + side;
-    let bottom = top + side;
-
-    // The box's right side is inset by the head's own stroke, which is the room the head
-    // needs at the corner, and its top stops short of the head, so the arrow leaves through
-    // a corner that is open and not a corner with a line across it.
-    let box_right = right - 1 - thick;
-    let right_start = top + side / 2;
-    let head_start = left + side * 3 / 4;
-    let top_end = head_start - 3;
-    let head_end = right_start - 1;
-
-    // The box, as the rows and columns it takes: left, bottom, right and top.
-    let box_left = RECT {
-        left,
-        top,
-        right: left + thick,
-        bottom,
-    };
-    let box_bottom = RECT {
-        left,
-        top: bottom - thick,
-        right: box_right + 1,
-        bottom,
-    };
-    let box_side = RECT {
-        left: box_right + 1 - thick,
-        top: right_start,
-        right: box_right + 1,
-        bottom,
-    };
-    let box_top = RECT {
-        left,
-        top,
-        right: top_end + 1,
-        bottom: top + thick,
-    };
-    for rect in [box_left, box_bottom, box_side, box_top] {
-        fill_box(buffer, width, rect, color, 1.0);
-    }
-
-    // The head: the corner the arrow ends in, at the square's top right.
-    let head_top = RECT {
-        left: head_start,
-        top,
-        right,
-        bottom: top + thick,
-    };
-    let head_side = RECT {
-        left: right - thick,
-        top,
-        right,
-        bottom: head_end + 1,
-    };
-    for rect in [head_top, head_side] {
-        fill_box(buffer, width, rect, color, 1.0);
-    }
-
-    // The shaft: a whole-pixel diagonal out of the box to the head's corner, drawn as the
-    // run of pixels its row takes rather than as a stroked line, so it neither ramps nor
-    // carries a round cap at either end.
-    let tip_x = right - 1;
-    let start_y = top + side / 2 + 1;
-    for y in top..=start_y {
-        let x = tip_x - (y - top);
-        let from = (x - (shaft - 1) / 2).max(left);
-        let to = (from + shaft).min(right);
-        fill_box(
-            buffer,
-            width,
-            RECT {
-                left: from,
-                top: y,
-                right: to,
-                bottom: y + 1,
-            },
             color,
             1.0,
         );
@@ -1023,7 +963,7 @@ pub(super) fn draw_open_with_list(
 /// The window behind is drawn as the two edges that are not under the one in front. Its whole
 /// outline would be a thicker square rather than two windows, and a square drawn inside a square
 /// reads as the smaller mark in a row of marks, however far it is stepped out. Everything is laid
-/// down in whole pixels for the reason `draw_open_with` gives: this mark is asked to be sharp at
+/// down in whole pixels for the reason the caption's other hand-drawn marks are: this mark is asked to be sharp at
 /// every display scale, and a stroked edge is a ramp either side of itself.
 pub(super) fn draw_detached_window(
     buffer: &mut [u8],

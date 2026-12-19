@@ -443,6 +443,7 @@ pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
 /// there — so there is no count to be stale and the hook intersects all of them.
 pub(super) fn publish_pin_button_boxes() {
     let mut boxes = [None; crate::app::seam::PIN_BUTTONS];
+    let full_mode_offered = full_mode_button_offered();
 
     if let Some(pinned) = pin_state() {
         if let Some(pin) = pinned.pin() {
@@ -461,15 +462,21 @@ pub(super) fn publish_pin_button_boxes() {
                 && pin.chrome.caption
                 && pin_chrome::caption_fits(width, pin.dpi, framed)
             {
-                boxes[crate::app::seam::PIN_BUTTONS - 1] =
-                    pin_chrome::button_strip(width, pin.caption, pin.dpi, framed).map(|strip| {
-                        (
-                            left + strip.left,
-                            top,
-                            left + strip.right,
-                            top + strip.bottom,
-                        )
-                    });
+                boxes[crate::app::seam::PIN_BUTTONS - 1] = pin_chrome::button_strip(
+                    width,
+                    pin.caption,
+                    pin.dpi,
+                    framed,
+                    full_mode_offered,
+                )
+                .map(|strip| {
+                    (
+                        left + strip.left,
+                        top,
+                        left + strip.right,
+                        top + strip.bottom,
+                    )
+                });
             }
         }
     }

@@ -248,6 +248,9 @@ pub(super) struct PinnedCaption {
     pub(super) dpi: u32,
     pub(super) width: i32,
     pub(super) frame: PinFrame,
+    /// Whether this pin offers the caption's **Full Mode** button, the same question the painter
+    /// and the hook's box strip ask (see `pin_chrome::Caption::full_mode`).
+    pub(super) full_mode_offered: bool,
     /// Whether this strip is showing: the buttons are answers to a hand that has come for the
     /// caption, and a caption that is not drawn is not something a press may act on — what is under
     /// it then is the picture, which is a handle for moving the window (see `PinChrome`).
@@ -266,13 +269,20 @@ fn caption_button_at(x: i32, y: i32, caption: &PinnedCaption) -> Option<pin_chro
         caption.height,
         caption.dpi,
         caption.frame != PinFrame::None,
+        caption.full_mode_offered,
     )?;
 
-    let offered = button != pin_chrome::CaptionButton::Detach || !crate::app::detach::is_detached();
+    let detached = crate::app::detach::is_detached();
+    let offered = !(detached
+        && matches!(
+            button,
+            pin_chrome::CaptionButton::Detach | pin_chrome::CaptionButton::FullMode
+        ));
     offered.then_some(button)
 }
 
 pub(super) fn pinned_caption_geometry() -> Option<PinnedCaption> {
+    let full_mode_offered = full_mode_button_offered();
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
     (!pin.collapsed).then(|| {
@@ -282,6 +292,7 @@ pub(super) fn pinned_caption_geometry() -> Option<PinnedCaption> {
             dpi: pin.dpi,
             width,
             frame: pin.frame,
+            full_mode_offered,
             // A caption that is showing, and its buttons are answered for wherever it drew them: a
             // narrow one has dropped the buttons it had no room for, and a bare one has dropped all of
             // them, so `button_at` finds nothing to press and what is under the pointer is the picture —
@@ -1903,7 +1914,15 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
         let _ = ReleaseCapture();
 
         let still_on_it = y < caption_height
-            && pin_chrome::button_at(x, y, width, caption_height, dpi, framed) == Some(button);
+            && pin_chrome::button_at(
+                x,
+                y,
+                width,
+                caption_height,
+                dpi,
+                framed,
+                full_mode_button_offered(),
+            ) == Some(button);
 
         if still_on_it {
             match button {
@@ -1923,6 +1942,10 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
                 // the pin it came from is taken down by that process's first paint rather than by
                 // this press (see `pin_detach`).
                 pin_chrome::CaptionButton::Detach => super::pin_detach::detach_the_pinned_window(),
+                // The document's mode turned over through its own menu's road: the pin is ended
+                // and taken up again through a hover of its file in the other mode, with the
+                // setting left standing (see `pin_bubble::switch_document_mode`).
+                pin_chrome::CaptionButton::FullMode => super::pin_bubble::switch_document_mode(),
                 // The file is in hand here and the Shell takes it as it stands, so this one
                 // is asked for where it was pressed rather than written down for the loop
                 // to pick up: nothing about opening a file is the loop's business.

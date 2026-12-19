@@ -647,6 +647,7 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
                 maximizable: paint.maximizable,
                 detachable: paint.detachable,
                 always_on_top: paint.always_on_top,
+                full_mode: paint.full_mode,
                 hovered: paint.hovered,
                 pressed: paint.pressed,
                 // The wait's arc beside the name, where a wait is published: the band's own
@@ -1094,6 +1095,10 @@ pub(super) struct PinnedPaint {
     /// window's own is read in (see `pin_chrome::Caption::detachable` and `app::detach`).
     pub(super) detachable: bool,
     pub(super) always_on_top: bool,
+    /// Whether this pin offers the caption's **Full Mode** button and whether its document is held
+    /// whole: `Some(true)` in full mode, `Some(false)` in normal mode, `None` for a kind with no
+    /// full mode to toggle (see `pin_chrome::Caption::full_mode`).
+    pub(super) full_mode: Option<bool>,
     pub(super) hovered: Option<pin_chrome::CaptionButton>,
     pub(super) pressed: Option<pin_chrome::CaptionButton>,
     /// What the caption's button under the pointer is saying, and which one it is — nothing,
@@ -1167,6 +1172,10 @@ pub(super) struct PinTooltipPaint {
 /// length are COM calls and the Explorer hook asks `pinned_path` on a tick of its own (see
 /// `pin_media_is_alive`, which lets go for the same reason).
 pub(super) fn pinned_paint() -> Option<PinnedPaint> {
+    // The document mode is asked before the pin's lock is taken, because the media slot is the
+    // first lock in this module's order (see `pinned_audio_chrome`): whether this kind has a Full
+    // Mode button is a question about the media, not about the pin's own fields.
+    let full_mode = full_mode_button_offered().then(the_pinned_document_is_full);
     let mut paint = {
         let pinned = pin_state()?;
         let pin = pinned.pin()?;
@@ -1218,6 +1227,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
             // (see `app::detach`).
             detachable: !crate::app::detach::is_detached(),
             always_on_top: pin_always_on_top(),
+            full_mode,
             hovered: pin.hovered,
             pressed: pin.pressed,
             tooltip: pin.tooltip.shown.and_then(|button| {
@@ -1867,12 +1877,16 @@ pub(super) unsafe fn paint_pin_tooltip(
 
     // The buttons the caption was drawn with, so the name hangs off the button it belongs to
     // rather than off a box worked out a second time and a half a step out of step with it.
-    let Some(anchor) =
-        pin_chrome::button_boxes(width, caption_height, paint.dpi, paint.maximizable)
-            .into_iter()
-            .find(|button| button.kind == tooltip.kind)
-            .map(|button| button.rect)
-    else {
+    let Some(anchor) = pin_chrome::button_boxes(
+        width,
+        caption_height,
+        paint.dpi,
+        paint.maximizable,
+        paint.full_mode.is_some(),
+    )
+    .into_iter()
+    .find(|button| button.kind == tooltip.kind)
+    .map(|button| button.rect) else {
         return;
     };
 

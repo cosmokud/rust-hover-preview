@@ -277,8 +277,15 @@ pub(super) fn a_caption_button_point(kind: pin_chrome::CaptionButton) -> (i32, i
     (0..caption.height)
         .flat_map(|y| (0..caption.width).map(move |x| (x, y)))
         .find(|(x, y)| {
-            pin_chrome::button_at(*x, *y, caption.width, caption.height, caption.dpi, framed)
-                == Some(kind)
+            pin_chrome::button_at(
+                *x,
+                *y,
+                caption.width,
+                caption.height,
+                caption.dpi,
+                framed,
+                caption.full_mode_offered,
+            ) == Some(kind)
                 && !pin_state().is_some_and(|pinned| {
                     pinned
                         .pin()
@@ -359,6 +366,144 @@ fn every_caption_button_asks_its_command_on_a_press_and_a_release() {
             "which asks for the command that button exists to ask for"
         );
     }
+
+    restore(previous_pin, previous_pid, previous_media);
+}
+
+/// The media slot and the standing pin's own document mode stood where a caption test asks, put
+/// back when the guard drops so a failing test leaves no document mode standing for the next one.
+struct DocumentCaptionPutBack {
+    media: Option<MediaData>,
+    full: bool,
+}
+
+impl DocumentCaptionPutBack {
+    fn stood_at(kind: MediaType, full: bool) -> Self {
+        let full_was = the_pinned_document_is_full();
+        set_the_pins_document_full(full);
+        let media_was = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+        let media = static_image_media(Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)), kind);
+        if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+            *slot = Some(media);
+        }
+        Self {
+            media: media_was,
+            full: full_was,
+        }
+    }
+}
+
+impl Drop for DocumentCaptionPutBack {
+    fn drop(&mut self) {
+        set_the_pins_document_full(self.full);
+        if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+            *slot = self.media.take();
+        }
+    }
+}
+
+/// The caption's **Full Mode** button is offered for a document pin and asks the pin to be taken
+/// up again in the other mode — ending it and re-promoting it through its hover, the same ask the
+/// document menu's own mode row makes, with the setting left standing (see `switch_document_mode`).
+///
+/// It is asked in both directions: a whole document press asks for the page, and a page press
+/// asks for the whole document, on Office's own kind as well as the viewer's `Pdf` kind it takes
+/// when held whole.
+#[test]
+fn the_full_mode_caption_button_toggles_the_document_mode() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let _media = DocumentCaptionPutBack::stood_at(MediaType::Pdf, true);
+    let _ = crate::app::seam::take_the_repin_ask();
+
+    let mut pin = wide_banded_video_pin((100, 80, 420, 320), 30.0);
+    pin.path = PathBuf::from("report.docx");
+    stand_pin(Some(pin));
+
+    let caption = pinned_caption_geometry().expect("a pin with a caption above it");
+    assert!(
+        caption.full_mode_offered,
+        "a document pin offers the Full Mode button"
+    );
+    assert!(
+        pin_chrome::button_boxes(
+            caption.width,
+            caption.height,
+            caption.dpi,
+            true,
+            caption.full_mode_offered,
+        )
+        .iter()
+        .any(|button| button.kind == pin_chrome::CaptionButton::FullMode),
+        "and the box list the press is read against carries it"
+    );
+
+    let press_and_release = |kind: pin_chrome::CaptionButton| {
+        let (x, y) = a_caption_button_point(kind);
+        assert!(
+            unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
+            "a hand on {kind:?} is the caption's to act on"
+        );
+        assert_eq!(the_pressed_button(), Some(kind), "so the press armed it");
+        let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
+        assert!(
+            unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) },
+            "and the release is the caption's own to answer"
+        );
+        assert_eq!(the_pressed_button(), None, "and it was let go of");
+    };
+
+    press_and_release(pin_chrome::CaptionButton::FullMode);
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some((PathBuf::from("report.docx"), false)),
+        "a Full Mode document asks to be taken up again as the single page"
+    );
+
+    // Now the pin stands as the page, with the source Office kind rather than the viewer's Pdf.
+    set_the_pins_document_full(false);
+    if let Ok(mut slot) = CURRENT_MEDIA.lock() {
+        *slot = Some(static_image_media(
+            Arc::new(ImageFrame::new(vec![0u8; 4], 1, 1, 0)),
+            MediaType::Office,
+        ));
+    }
+    press_and_release(pin_chrome::CaptionButton::FullMode);
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some((PathBuf::from("report.docx"), true)),
+        "and a normal-mode page asks to be taken up again whole"
+    );
+
+    stand_pin(previous_pin);
+}
+
+/// A caption of a kind with no document mode offers no **Full Mode** button and leaves the row the
+/// window has always had — the same answer the painter and the hook's box strip are given.
+#[test]
+fn a_picture_pin_offers_no_full_mode_caption_button() {
+    let _room = the_room_to_itself();
+    let previous_pid = VIDEO_PID.swap(101, Ordering::SeqCst);
+    let previous_pin = take_pin_for_a_test();
+    let previous_media = stand_video_media();
+
+    stand_pin(Some(wide_banded_video_pin((100, 80, 420, 320), 30.0)));
+    let caption = pinned_caption_geometry().expect("a pin with a caption above it");
+    assert!(
+        !caption.full_mode_offered,
+        "a film pin has no document mode to toggle"
+    );
+    let boxes = pin_chrome::button_boxes(
+        caption.width,
+        caption.height,
+        caption.dpi,
+        true,
+        caption.full_mode_offered,
+    );
+    assert_eq!(boxes.len(), 9);
+    assert!(boxes
+        .iter()
+        .all(|button| button.kind != pin_chrome::CaptionButton::FullMode));
 
     restore(previous_pin, previous_pid, previous_media);
 }

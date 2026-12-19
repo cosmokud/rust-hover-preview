@@ -3177,6 +3177,33 @@ fn the_two_hand_off_buttons_name_themselves_once_the_pointer_settles() {
     );
 }
 
+/// The Full Mode button names the mode a press switches to, the way the standing document's own
+/// menu row does: the highlighted state already says which mode holds the pin now.
+#[test]
+fn the_full_mode_caption_button_names_the_mode_a_press_switches_to() {
+    let _room = the_room_to_itself();
+    let was = the_pinned_document_is_full();
+    let tooltip = PinTooltip::default();
+
+    set_the_pins_document_full(true);
+    assert_eq!(
+        tooltip
+            .text_for(pin_chrome::CaptionButton::FullMode)
+            .as_deref(),
+        Some("Preview Mode"),
+        "a pin held in Full Mode says what a press will change it to"
+    );
+    set_the_pins_document_full(false);
+    assert_eq!(
+        tooltip
+            .text_for(pin_chrome::CaptionButton::FullMode)
+            .as_deref(),
+        Some("Full Mode"),
+        "and a pin standing as the single page says Full Mode"
+    );
+    set_the_pins_document_full(was);
+}
+
 /// Every kind of pin says the name of its two hand-off buttons — not only the kinds whose
 /// caption the pointer has to ask for.
 ///
@@ -3739,6 +3766,7 @@ fn a_sounds_bubble_takes_the_place_of_the_minimize_button() {
         picture.caption,
         picture.dpi,
         picture.frame != PinFrame::None,
+        false,
     )
     .into_iter()
     .find(|button| button.kind == pin_chrome::CaptionButton::Minimize)

@@ -145,30 +145,30 @@ fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
 /// and is not drawn, is a caption the hand and the eye disagree about.
 #[test]
 fn every_button_of_a_caption_is_the_one_under_the_pointer() {
-    let buttons = button_boxes(600, 30, 96, true);
+    let buttons = button_boxes(600, 30, 96, true, false);
     assert_eq!(buttons.len(), 9);
 
     for button in &buttons {
         let middle_x = (button.rect.left + button.rect.right) / 2;
         assert_eq!(
-            button_at(middle_x, 5, 600, 30, 96, true),
+            button_at(middle_x, 5, 600, 30, 96, true, false),
             Some(button.kind),
             "the middle of {:?} is not on it",
             button.kind
         );
         // Each end of the box is its own, and the pixel past the last one is the title's.
         assert_eq!(
-            button_at(button.rect.left, 0, 600, 30, 96, true),
+            button_at(button.rect.left, 0, 600, 30, 96, true, false),
             Some(button.kind)
         );
         assert_eq!(
-            button_at(button.rect.right - 1, 29, 600, 30, 96, true),
+            button_at(button.rect.right - 1, 29, 600, 30, 96, true, false),
             Some(button.kind)
         );
     }
 
     assert_eq!(
-        button_at(buttons[0].rect.left - 1, 5, 600, 30, 96, true),
+        button_at(buttons[0].rect.left - 1, 5, 600, 30, 96, true, false),
         None,
         "the strip to the left of the walk is the title's"
     );
@@ -185,8 +185,8 @@ fn every_button_of_a_caption_is_the_one_under_the_pointer() {
 fn the_strip_a_press_is_answered_by_is_the_buttons_the_caption_carries() {
     for width in [0, 40, 200, 600, 3_000] {
         for maximizable in [false, true] {
-            let buttons = button_boxes(width, 30, 96, maximizable);
-            let strip = button_strip(width, 30, 96, maximizable);
+            let buttons = button_boxes(width, 30, 96, maximizable, false);
+            let strip = button_strip(width, 30, 96, maximizable, false);
 
             assert_eq!(
                 strip,
@@ -211,7 +211,7 @@ fn the_strip_a_press_is_answered_by_is_the_buttons_the_caption_carries() {
 /// close keeps the right edge of the strip.
 #[test]
 fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
-    let narrow = button_boxes(200, 30, 96, true);
+    let narrow = button_boxes(200, 30, 96, true, false);
 
     // Buttons are 46 wide and never narrower, so a strip 200 wide holds four of them: the window's
     // own, taken from close at the right edge back to the left (see `button_boxes`) — the detach
@@ -226,11 +226,11 @@ fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
     // And the pointer agrees with the painter about what is there.
     for button in &narrow {
         assert_eq!(
-            button_at(button.rect.left + 1, 5, 200, 30, 96, true),
+            button_at(button.rect.left + 1, 5, 200, 30, 96, true, false),
             Some(button.kind)
         );
     }
-    assert_eq!(button_at(0, 5, 200, 30, 96, true), None);
+    assert_eq!(button_at(0, 5, 200, 30, 96, true, false), None);
     for kind in [
         CaptionButton::Previous,
         CaptionButton::Next,
@@ -242,6 +242,182 @@ fn a_caption_narrower_than_its_own_walk_keeps_the_window_s_buttons() {
             "a caption too narrow for the walk does not carry {kind:?}"
         );
     }
+}
+
+/// A document's caption carries the **Full Mode** button immediately left of **Open With**, and
+/// a caption for a kind with no document mode offers the same row it always did.
+#[test]
+fn a_document_caption_carries_full_mode_left_of_open_with() {
+    let buttons = button_boxes(600, 30, 96, true, true);
+    let kinds: Vec<CaptionButton> = buttons.iter().map(|button| button.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            CaptionButton::Previous,
+            CaptionButton::Next,
+            CaptionButton::FullMode,
+            CaptionButton::OpenWith,
+            CaptionButton::OpenWithList,
+            CaptionButton::AlwaysOnTop,
+            CaptionButton::Detach,
+            CaptionButton::Minimize,
+            CaptionButton::Maximize,
+            CaptionButton::Close,
+        ],
+        "a document's caption lists Full Mode to the left of Open With"
+    );
+
+    // The button is its own target in the strip, at the place the row says, and a caption without
+    // a document kind has no such button at all.
+    let full_mode = buttons
+        .iter()
+        .find(|button| button.kind == CaptionButton::FullMode)
+        .expect("a document caption carries Full Mode");
+    assert_eq!(
+        button_at(
+            (full_mode.rect.left + full_mode.rect.right) / 2,
+            (full_mode.rect.top + full_mode.rect.bottom) / 2,
+            600,
+            30,
+            96,
+            true,
+            true,
+        ),
+        Some(CaptionButton::FullMode)
+    );
+    let without = button_boxes(600, 30, 96, true, false);
+    assert_eq!(
+        without.len(),
+        9,
+        "a kind with no full mode carries nine buttons"
+    );
+    assert!(
+        without
+            .iter()
+            .all(|button| button.kind != CaptionButton::FullMode),
+        "and no Full Mode button on any other kind"
+    );
+
+    // The row is narrowed from its left end the same way whether or not the document button is
+    // there: Full Mode survives while the walk's own two buttons go first, and is gone before
+    // Open With stays.
+    let eight = button_boxes(8 * 46, 30, 96, true, true);
+    assert_eq!(eight.len(), 8);
+    assert_eq!(eight[0].kind, CaptionButton::FullMode);
+    let seven = button_boxes(7 * 46, 30, 96, true, true);
+    assert_eq!(seven.len(), 7);
+    assert_eq!(seven[0].kind, CaptionButton::OpenWith);
+    assert!(
+        seven
+            .iter()
+            .all(|button| button.kind != CaptionButton::FullMode),
+        "Full Mode drops before Open With, from the left end of the row"
+    );
+    assert_eq!(button_boxes(600, 30, 96, false, true).len(), 9);
+    assert_eq!(button_boxes(600, 30, 96, false, false).len(), 8);
+}
+
+/// The Full Mode button is highlighted while its document is held whole, in the same numbers' ink
+/// and persistent wash **Always On Top** wears while its pin is kept on top, and falls back to the
+/// faded ink of a state that is not in force in normal mode.
+#[test]
+fn full_mode_is_highlighted_like_always_on_top() {
+    let palette = ChromePalette {
+        background: [40, 44, 52],
+        foreground: [171, 178, 191],
+        accent: [97, 175, 239],
+        blue: [97, 175, 239],
+        number: [209, 154, 102],
+        dark: true,
+    };
+    let (width, height) = (10 * 46, 30);
+    let surface = DibSurface::create(width as u32, height as u32).expect("a surface");
+
+    let strip = |detachable: bool,
+                 full_mode: Option<bool>,
+                 hovered: Option<CaptionButton>,
+                 pressed: Option<CaptionButton>| {
+        let caption = Caption {
+            title: "report.docx",
+            read_only: false,
+            maximized: false,
+            maximizable: true,
+            detachable,
+            always_on_top: false,
+            full_mode,
+            hovered,
+            pressed,
+            loading: None,
+        };
+        paint_caption(&surface, &palette, &caption, 96);
+        surface.pixels().to_vec()
+    };
+
+    let box_ = button_boxes(width, height, 96, true, true)
+        .into_iter()
+        .find(|button| button.kind == CaptionButton::FullMode)
+        .expect("a document caption carries Full Mode");
+    let inks = |painted: &[u8]| {
+        let mut seen: Vec<[u8; 3]> = Vec::new();
+        for y in box_.rect.top..box_.rect.bottom {
+            for x in box_.rect.left..box_.rect.right {
+                let index = (y as usize * width as usize + x as usize) * 4;
+                let pixel = [painted[index + 2], painted[index + 1], painted[index]];
+                if !seen.contains(&pixel) {
+                    seen.push(pixel);
+                }
+            }
+        }
+        seen
+    };
+
+    // In Full Mode the mark stands in the numbers' ink over a persistent wash, and under the hand
+    // it lights a step further toward white, the way Always On Top does while kept on top.
+    let active = inks(&strip(true, Some(true), None, None));
+    assert!(active.contains(&palette.number));
+    assert!(active.contains(&palette.hover(0.10)));
+    assert!(!active.contains(&palette.foreground));
+    assert!(!active.contains(&palette.faded()));
+
+    let held = inks(&strip(
+        true,
+        Some(true),
+        Some(CaptionButton::FullMode),
+        None,
+    ));
+    assert!(held.contains(&palette.lit(palette.number)));
+    assert!(held.contains(&palette.hover(0.15)));
+
+    // In normal mode the mark is the faded ink of a state that is not in force, and only a hand on
+    // it gives it the strip's own ink and a hover wash.
+    let off = inks(&strip(true, Some(false), None, None));
+    assert!(off.contains(&palette.faded()));
+    assert!(!off.contains(&palette.number));
+
+    let hovered = inks(&strip(
+        true,
+        Some(false),
+        Some(CaptionButton::FullMode),
+        None,
+    ));
+    assert!(hovered.contains(&palette.foreground));
+    assert!(hovered.contains(&palette.hover(0.10)));
+    assert!(!hovered.contains(&palette.number));
+
+    // A detached window has no hover to take the pin up again through: the button keeps its place
+    // and still says the mode it holds, but a pointer on it is a pointer on nothing.
+    let detached = strip(false, Some(true), None, None);
+    let pointed = strip(false, Some(true), Some(CaptionButton::FullMode), None);
+    assert_eq!(
+        detached, pointed,
+        "a pointer on the mode toggle of a detached window changes nothing"
+    );
+    let detached_off = strip(false, Some(false), Some(CaptionButton::FullMode), None);
+    assert_eq!(
+        detached_off,
+        strip(false, Some(false), None, None),
+        "and a normal-mode detached window's toggle does not light under the hand either"
+    );
 }
 
 /// A caption narrows one button at a time, and in the one order a window owes: the walk from its own
@@ -287,13 +463,13 @@ fn a_caption_gives_up_its_buttons_one_at_a_time_from_the_left() {
         (1, 0),
     ];
     for (width, kept) in boundaries {
-        let boxes = button_boxes(width, 30, 96, true);
+        let boxes = button_boxes(width, 30, 96, true, false);
         assert_eq!(
             boxes.iter().map(|button| button.kind).collect::<Vec<_>>(),
             ORDER[ORDER.len() - kept..],
             "a caption {width} wide carries {kept} buttons, taken from the right"
         );
-        assert_eq!(buttons_fit(width, 96, true), kept == ORDER.len());
+        assert_eq!(buttons_fit(width, 96, true, false), kept == ORDER.len());
 
         // Close is against the right edge and its neighbours stand beside it without a gap: the
         // survivors keep the places they had on a caption wide enough to carry all of them.
@@ -328,7 +504,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
     };
     let (width, height) = (30u32, 30u32);
     assert!(
-        button_boxes(width as i32, height as i32, 96, true).is_empty(),
+        button_boxes(width as i32, height as i32, 96, true, false).is_empty(),
         "a caption narrower than one button has none"
     );
 
@@ -340,6 +516,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
         maximized: false,
         maximizable: true,
         always_on_top: true,
+        full_mode: None,
         hovered: None,
         pressed: None,
         loading: None,
@@ -394,6 +571,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
             maximized: false,
             maximizable: true,
             always_on_top: true,
+            full_mode: None,
             hovered: None,
             pressed: None,
             loading: None,
@@ -404,7 +582,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
 
     // A caption 240 wide has dropped four of its nine buttons and still says nothing.
     assert!(
-        !buttons_fit(240, 96, true) && !title_fits(240, 96, true),
+        !buttons_fit(240, 96, true, false) && !title_fits(240, 96, true, false),
         "a caption with buttons missing has given the name up"
     );
     assert_eq!(
@@ -415,7 +593,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
 
     // And a caption that carries all nine says the name it has room for.
     assert!(
-        buttons_fit(520, 96, true) && title_fits(520, 96, true),
+        buttons_fit(520, 96, true, false) && title_fits(520, 96, true, false),
         "a caption with every button has room for a name beside them"
     );
     assert_ne!(
@@ -427,7 +605,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
     // The two questions cannot disagree: no width says a name beside a row that is short a button.
     for width in 1..1200 {
         assert!(
-            !(title_fits(width, 96, true) && !buttons_fit(width, 96, true)),
+            !(title_fits(width, 96, true, false) && !buttons_fit(width, 96, true, false)),
             "a caption {width} wide gave the name room beside buttons it had given up"
         );
     }
@@ -457,6 +635,7 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
             maximized: false,
             maximizable: true,
             always_on_top: true,
+            full_mode: None,
             hovered: None,
             pressed: None,
             loading,
@@ -505,8 +684,8 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
 /// against the group and is measured off the same strip.
 #[test]
 fn a_caption_without_a_maximize_keeps_the_close_button_where_it_was() {
-    let three = button_boxes(600, 30, 96, true);
-    let two = button_boxes(600, 30, 96, false);
+    let three = button_boxes(600, 30, 96, true, false);
+    let two = button_boxes(600, 30, 96, false, false);
 
     assert_eq!(two.len(), 8);
     assert_eq!(two[0].kind, CaptionButton::Previous);
@@ -546,11 +725,11 @@ fn a_caption_without_a_maximize_keeps_the_close_button_where_it_was() {
         .expect("a maximize button")
         .rect;
     assert_eq!(
-        button_at(maximize.left + 1, 5, 600, 30, 96, false),
+        button_at(maximize.left + 1, 5, 600, 30, 96, false, false),
         Some(CaptionButton::Minimize)
     );
     assert_eq!(
-        button_at(maximize.left + 1, 5, 600, 30, 96, true),
+        button_at(maximize.left + 1, 5, 600, 30, 96, true, false),
         Some(CaptionButton::Maximize)
     );
 }
@@ -592,6 +771,7 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
             maximized: false,
             maximizable: true,
             always_on_top: true,
+            full_mode: None,
             hovered: Some(CaptionButton::OpenWith),
             pressed: None,
             loading: None,
@@ -651,6 +831,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         maximized: false,
         maximizable: true,
         always_on_top: true,
+        full_mode: None,
         hovered: Some(CaptionButton::OpenWith),
         pressed: None,
         loading: None,
@@ -735,6 +916,16 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
             &palette,
             &Caption {
                 always_on_top: false,
+                full_mode: None,
+                ..caption
+            },
+            96,
+        ),
+        (
+            "a document caption's full mode button appears",
+            &palette,
+            &Caption {
+                full_mode: Some(true),
                 ..caption
             },
             96,
@@ -793,6 +984,7 @@ fn draws_the_caption_glyphs() {
     let marks = [
         ("previous", CaptionButton::Previous, false),
         ("next", CaptionButton::Next, false),
+        ("full-mode", CaptionButton::FullMode, false),
         ("open-with", CaptionButton::OpenWith, false),
         ("open-with-list", CaptionButton::OpenWithList, false),
         ("always-on-top", CaptionButton::AlwaysOnTop, false),
@@ -844,40 +1036,6 @@ fn draws_the_caption_glyphs() {
 
             let painted = surface.pixels();
             let ink = |x: usize, y: usize| painted[(y * side as usize + x) * 4] < 128;
-
-            // The external link is drawn in whole pixels, not stroked: a stroked diagonal
-            // leaves a ramp of blended pixels down every row it crosses, and the mark is
-            // asked to be sharp. Sharp here means every pixel is either the bar or the ink,
-            // with nothing in between.
-            if *name == "open-with" {
-                for (index, pixel) in painted.as_chunks::<4>().0.iter().enumerate() {
-                    assert!(
-                        pixel[0] == bar[2] || pixel[0] == glyph_ink[2],
-                        "{tag} the external link is not sharp at pixel {index}: {}",
-                        pixel[0]
-                    );
-                }
-
-                // And no pixel of it is an island. A one-pixel diagonal touches its own
-                // neighbours only at their corners, which is the dotted staircase the shaft
-                // is drawn a pixel thicker to avoid; every pixel of this mark has to share
-                // an edge with another.
-                for y in 0..height as usize {
-                    for x in 0..side as usize {
-                        if !ink(x, y) {
-                            continue;
-                        }
-                        let beside = (x > 0 && ink(x - 1, y))
-                            || (x + 1 < side as usize && ink(x + 1, y))
-                            || (y > 0 && ink(x, y - 1))
-                            || (y + 1 < height as usize && ink(x, y + 1));
-                        assert!(
-                            beside,
-                            "{tag} the external link has an island pixel at ({x}, {y})"
-                        );
-                    }
-                }
-            }
 
             // The mark's own bounds in the surface it was painted into, as the min and
             // max of every row and column that carries any ink at all.
@@ -994,6 +1152,79 @@ fn draws_the_caption_glyphs() {
         let path = dir.join(format!("caption-glyphs-{tag}.png"));
         write_png(path.clone(), &out, width, height);
         println!("{}", path.display());
+    }
+}
+
+/// The two Lucide marks are stroked paths rather than the caption's older whole-pixel walks: each
+/// carries anti-aliased edge pixels, and each carries ink where its own Lucide path draws it.
+#[test]
+fn lucide_marks_are_stroked_paths_with_their_own_landmarks() {
+    let bar = [250u8, 250, 250];
+    let ink = [56u8, 58, 66];
+    let side = 46;
+    let render = |kind: CaptionButton| {
+        let surface = DibSurface::create(side as u32, side as u32).expect("a surface");
+        let filled = unsafe {
+            std::slice::from_raw_parts_mut(surface.bits(), 4 * side as usize * side as usize)
+        };
+        for pixel in filled.as_chunks_mut::<4>().0 {
+            pixel[0] = bar[2];
+            pixel[1] = bar[1];
+            pixel[2] = bar[0];
+            pixel[3] = 255;
+        }
+        paint_glyph(
+            &surface,
+            CaptionButtonBox {
+                kind,
+                rect: RECT {
+                    left: 0,
+                    top: 0,
+                    right: side,
+                    bottom: side,
+                },
+            },
+            false,
+            ink,
+            1.0,
+        );
+        surface.pixels().to_vec()
+    };
+    let red = |painted: &[u8], x: usize, y: usize| painted[(y * side as usize + x) * 4];
+    let is_ink = |painted: &[u8], x: usize, y: usize| red(painted, x, y) < 128;
+
+    for kind in [CaptionButton::OpenWith, CaptionButton::FullMode] {
+        let painted = render(kind);
+        let partial = painted
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[0] != bar[2] && pixel[0] != ink[2])
+            .count();
+        assert!(
+            partial > 0,
+            "{kind:?} is a stroked mark with anti-aliased pixels"
+        );
+    }
+
+    let external = render(CaptionButton::OpenWith);
+    // The arrow's corner at the square's top right, the box's bottom-left corner, and the shaft
+    // out of the box are ink; the empty corner inside the box is not.
+    for (x, y) in [(28, 18), (18, 25), (23, 28), (25, 21)] {
+        assert!(
+            is_ink(&external, x, y),
+            "the external-link mark carries ink at ({x}, {y})"
+        );
+    }
+    assert!(!is_ink(&external, 20, 26), "and not inside its box");
+
+    let document = render(CaptionButton::FullMode);
+    // The page outline, its folded corner and the three text lines inside are ink.
+    for (x, y) in [(19, 23), (27, 23), (21, 18), (21, 28), (24, 19), (23, 26)] {
+        assert!(
+            is_ink(&document, x, y),
+            "the file-text mark carries ink at ({x}, {y})"
+        );
     }
 }
 
@@ -1298,6 +1529,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
             maximizable: true,
             detachable,
             always_on_top,
+            full_mode: None,
             hovered,
             pressed,
             loading: None,
@@ -1307,7 +1539,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
     };
 
     let box_of = |kind: CaptionButton| {
-        button_boxes(width, height, 96, true)
+        button_boxes(width, height, 96, true, false)
             .into_iter()
             .find(|button| button.kind == kind)
             .expect("a caption this wide carries every button")
@@ -1433,27 +1665,27 @@ fn a_caption_gives_up_its_name_before_it_gives_up_itself() {
     // `button_boxes`), and its room for a name is its width less those buttons and less the 24 of
     // padding at either end of the run.
     assert_eq!(
-        title_room(600, 96, true),
+        title_room(600, 96, true, false),
         600 - 9 * 46 - 24,
         "a caption wide enough carries the walk as well"
     );
     assert_eq!(
-        title_room(240, 96, true),
+        title_room(240, 96, true, false),
         240 - 5 * 46 - 24,
         "and a narrower one carries only the five buttons that fit"
     );
 
     // The steps, at a width each of them is still worth taking at and one it is not.
     assert!(
-        title_fits(600, 96, true) && caption_fits(600, 96, true),
+        title_fits(600, 96, true, false) && caption_fits(600, 96, true),
         "a wide caption says the name of what is pinned"
     );
     assert!(
-        !title_fits(240, 96, true) && caption_fits(240, 96, true),
+        !title_fits(240, 96, true, false) && caption_fits(240, 96, true),
         "a narrow one gives the name up and keeps the strip: it still carries five buttons, which is not a name's worth of room"
     );
     assert!(
-        !title_fits(210, 96, true) && caption_fits(210, 96, true),
+        !title_fits(210, 96, true, false) && caption_fits(210, 96, true),
         "and one narrower still keeps its caption: four buttons and no name is a command bar, not a strip to give up"
     );
     assert!(
@@ -1465,14 +1697,14 @@ fn a_caption_gives_up_its_name_before_it_gives_up_itself() {
     // to say a name in: at 460 the caption with a maximize has given its name up and the one without
     // has not.
     assert!(
-        !title_fits(460, 96, true) && title_fits(460, 96, false),
+        !title_fits(460, 96, true, false) && title_fits(460, 96, false, false),
         "a caption's room is measured against the buttons it is actually carrying"
     );
 
     // And the whole rule is the display's own scale, because every width it is asked about is: a
     // caption on a display at 200% needs twice the room for the same name, and the window it is on is
     // measured in the same doubled pixels.
-    assert!(!title_fits(240, 96, true) && !title_fits(480, 192, true));
+    assert!(!title_fits(240, 96, true, false) && !title_fits(480, 192, true, false));
     assert!(caption_fits(240, 96, true) && caption_fits(480, 192, true));
 }
 
@@ -1506,6 +1738,7 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
                 maximized: false,
                 maximizable: true,
                 always_on_top: true,
+                full_mode: None,
                 hovered: None,
                 pressed: None,
                 loading: None,
@@ -1516,7 +1749,7 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
         let page = strip(true);
         let picture = strip(false);
 
-        let buttons = button_boxes(width as i32, height as i32, dpi, true);
+        let buttons = button_boxes(width as i32, height as i32, dpi, true, false);
         let title_right = buttons
             .iter()
             .map(|button| button.rect.left)
@@ -1574,6 +1807,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
             maximized: false,
             maximizable: true,
             always_on_top: true,
+            full_mode: None,
             hovered: None,
             pressed: None,
             loading: None,
@@ -1585,7 +1819,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
     // A caption wide enough for a name and the pill together, and one long enough to be cut.
     let width = 600u32;
     let surface = DibSurface::create(width, 30).expect("a surface");
-    let buttons = button_boxes(width as i32, 30, 96, true);
+    let buttons = button_boxes(width as i32, 30, 96, true, false);
     let title_right = buttons
         .iter()
         .map(|button| button.rect.left)
@@ -1619,7 +1853,9 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
     // the file, and a strip with no room to say what the file is has nothing for the pill to be
     // about. The width is found rather than written down, so the rule is asked rather than guessed.
     let narrow = (160..width as i32)
-        .find(|width| title_fits(*width, 96, true) && !title_fits_beside_pill(*width, 96, true))
+        .find(|width| {
+            title_fits(*width, 96, true, false) && !title_fits_beside_pill(*width, 96, true, false)
+        })
         .expect("a caption width where the pill's own room is the difference");
     let narrow = narrow as u32;
     let without_pill = strip(narrow, "notes.txt", false);
@@ -1659,7 +1895,7 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
         let scale = dpi as f32 / 96.0;
         let (width, height) = ((600.0 * scale) as u32, (30.0 * scale) as u32);
         let surface = DibSurface::create(width, height).expect("a surface");
-        let buttons = button_boxes(width as i32, height as i32, dpi, true);
+        let buttons = button_boxes(width as i32, height as i32, dpi, true, false);
         let title_right = buttons
             .iter()
             .map(|button| button.rect.left)

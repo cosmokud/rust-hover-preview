@@ -2,11 +2,11 @@
 //! edge, and the name of what is pinned.
 //!
 //! The window's own three - minimize, maximize or restore, close - are where Windows puts them,
-//! and the pin's own four - the file before this one, the file after it, the file handed to
-//! whatever the machine has filed it under, and the file handed to a program named out loud -
-//! are packed to their left. Both groups are measured off the window's three alone (`button_boxes`),
-//! so a close button that moved because a pin grew a walk is not a close button in a new place on
-//! every caption the moment this app was updated.
+//! and the pin's own are packed to their left: the file before this one, the file after it, the
+//! Full Mode toggle a document offers, the file handed to whatever the machine has filed it
+//! under, and the file handed to a program named out loud. Both groups are measured off the
+//! window's three alone (`button_boxes`), so a close button that moved because a pin grew a walk
+//! is not a close button in a new place on every caption the moment this app was updated.
 //!
 //! A caption never disappears for being narrow. As a window is narrowed the name is cut, then given
 //! up, and then the buttons go one at a time from the left, in the order `CaptionButton` writes them,
@@ -19,11 +19,12 @@
 //! bar rather than on this (`CaptionStrip`). What a button says is not drawn here at all: a tooltip
 //! is a panel over the media below the strip, and the window owns where it goes (see `bubble`).
 
+use super::lucide::{self, LucideIcon};
 use super::page_marks::READ_ONLY_PILL_GAP_PIXELS;
 use super::primitives::{
-    caption_style, draw_chevron, draw_cross, draw_detached_window, draw_open_with,
-    draw_open_with_list, draw_pin_top, fill_box, measure_text, stroke_box, surface_pixels,
-    ChromePalette, GLYPH_PIXELS, GLYPH_STROKE_PIXELS,
+    caption_style, draw_chevron, draw_cross, draw_detached_window, draw_open_with_list,
+    draw_pin_top, fill_box, measure_text, stroke_box, surface_pixels, ChromePalette, GLYPH_PIXELS,
+    GLYPH_STROKE_PIXELS,
 };
 use crate::text::text_paint::{self, DibSurface};
 use std::cell::RefCell;
@@ -187,6 +188,12 @@ pub(crate) enum CaptionButton {
     Previous,
     /// The file after the one pinned, the same walk the other way.
     Next,
+    /// Turn this document pin between the full view Chromium's viewer draws and the single page
+    /// this app draws itself — the caption's own button for `Document → Pin Mode → Full Mode`,
+    /// offered by the kinds a pin can hold whole (`pin_bubble::a_document_kind`). It stands to
+    /// the left of `OpenWith`, the first of the file's own actions, and is highlighted while the
+    /// pin is in Full Mode the way **Always On Top** is while the window is kept on top.
+    FullMode,
     /// Hand the pinned file to whatever the Shell has filed it under. A pin previews a file
     /// rather than opening it, so this is the only way out of it into the program that owns
     /// the format.
@@ -203,7 +210,7 @@ pub(crate) enum CaptionButton {
     /// hover, no listing, nothing this app's Explorer watch can reach (see
     /// `ui::preview_window::pin_detach` and `app::detach`).
     ///
-    /// It sits at the seam between the two groups — after the pin's own four, before the window's
+    /// It sits at the seam between the two groups — after the pin's own five, before the window's
     /// own three — because that is what it is: a road out of *being a pin* rather than one of the
     /// two things the groups are about.
     Detach,
@@ -240,6 +247,10 @@ pub(crate) struct Caption<'a> {
     /// own.
     pub(crate) detachable: bool,
     pub(crate) always_on_top: bool,
+    /// Whether this pin offers the **Full Mode** button, and which mode its document is held in:
+    /// `Some(true)` is full mode (the highlighted state), `Some(false)` is the single page, and
+    /// `None` is a kind that has no full mode to toggle and carries no such button at all.
+    pub(crate) full_mode: Option<bool>,
     pub(crate) hovered: Option<CaptionButton>,
     pub(crate) pressed: Option<CaptionButton>,
     /// The angle a loading arc at the left of the name has turned to, where the pin is
@@ -258,14 +269,27 @@ pub(crate) struct Caption<'a> {
 /// close button that moved because the window it is on has nothing to maximize would be a
 /// window whose close button is where a maximize is on every other one.
 ///
-/// The buttons a caption carries in the order they sit in, left to right: the pin's own four —
-/// the file before, the file after, the file opened by whatever the machine has filed it under,
-/// and the file opened by a program named out loud — and then the window's own.
+/// The buttons a caption carries in the order they sit in, left to right: the pin's own five —
+/// the file before, the file after, the Full Mode toggle where the kind offers one, the file
+/// opened by whatever the machine has filed it under, and the file opened by a program named out
+/// loud — and then the window's own.
 ///
 /// That order is the order they are given up in, reversed, which is why it is written down once
 /// (see `button_boxes`): close is the last button on the right and the last to go.
-fn caption_button_kinds(maximizable: bool) -> &'static [CaptionButton] {
-    const MAXIMIZABLE_KINDS: [CaptionButton; 9] = [
+fn caption_button_kinds(maximizable: bool, full_mode_offered: bool) -> &'static [CaptionButton] {
+    const MAXIMIZABLE_KINDS: [CaptionButton; 10] = [
+        CaptionButton::Previous,
+        CaptionButton::Next,
+        CaptionButton::FullMode,
+        CaptionButton::OpenWith,
+        CaptionButton::OpenWithList,
+        CaptionButton::AlwaysOnTop,
+        CaptionButton::Detach,
+        CaptionButton::Minimize,
+        CaptionButton::Maximize,
+        CaptionButton::Close,
+    ];
+    const MAXIMIZABLE_KINDS_NO_FULL_MODE: [CaptionButton; 9] = [
         CaptionButton::Previous,
         CaptionButton::Next,
         CaptionButton::OpenWith,
@@ -276,7 +300,18 @@ fn caption_button_kinds(maximizable: bool) -> &'static [CaptionButton] {
         CaptionButton::Maximize,
         CaptionButton::Close,
     ];
-    const KINDS: [CaptionButton; 8] = [
+    const KINDS: [CaptionButton; 9] = [
+        CaptionButton::Previous,
+        CaptionButton::Next,
+        CaptionButton::FullMode,
+        CaptionButton::OpenWith,
+        CaptionButton::OpenWithList,
+        CaptionButton::AlwaysOnTop,
+        CaptionButton::Detach,
+        CaptionButton::Minimize,
+        CaptionButton::Close,
+    ];
+    const KINDS_NO_FULL_MODE: [CaptionButton; 8] = [
         CaptionButton::Previous,
         CaptionButton::Next,
         CaptionButton::OpenWith,
@@ -287,17 +322,18 @@ fn caption_button_kinds(maximizable: bool) -> &'static [CaptionButton] {
         CaptionButton::Close,
     ];
 
-    if maximizable {
-        &MAXIMIZABLE_KINDS
-    } else {
-        &KINDS
+    match (maximizable, full_mode_offered) {
+        (true, true) => &MAXIMIZABLE_KINDS,
+        (true, false) => &MAXIMIZABLE_KINDS_NO_FULL_MODE,
+        (false, true) => &KINDS,
+        (false, false) => &KINDS_NO_FULL_MODE,
     }
 }
 
 /// How many buttons a caption carries when every one of them fits, which is the width at which a
 /// caption is whole (see `buttons_fit`).
-fn full_kind_count(maximizable: bool) -> usize {
-    caption_button_kinds(maximizable).len()
+fn full_kind_count(maximizable: bool, full_mode_offered: bool) -> usize {
+    caption_button_kinds(maximizable, full_mode_offered).len()
 }
 
 /// The buttons a caption's width has room for: as many of `caption_button_kinds` as fit at one
@@ -316,8 +352,9 @@ pub(crate) fn button_boxes(
     height: i32,
     dpi: u32,
     maximizable: bool,
+    full_mode_offered: bool,
 ) -> Vec<CaptionButtonBox> {
-    let kinds = caption_button_kinds(maximizable);
+    let kinds = caption_button_kinds(maximizable, full_mode_offered);
     // One size, measured once: the buttons a caption carries are all this width whatever else the
     // caption is doing (see the module documentation on the window's group keeping its places).
     let button = super::primitives::DpiScale::from_dpi(dpi)
@@ -352,8 +389,14 @@ pub(crate) fn button_boxes(
 /// it: a name that came back while a button was still missing would be a title bar that shifted its
 /// own buttons every time a window was dragged a few pixels wider, and the widened window would
 /// still be one whose close button was not where it was drawn a moment ago.
-pub(super) fn buttons_fit(width: i32, dpi: u32, maximizable: bool) -> bool {
-    button_boxes(width, 1, dpi, maximizable).len() == full_kind_count(maximizable)
+pub(super) fn buttons_fit(
+    width: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+) -> bool {
+    button_boxes(width, 1, dpi, maximizable, full_mode_offered).len()
+        == full_kind_count(maximizable, full_mode_offered)
 }
 
 /// The room a caption's buttons take as **one** box, for a caller that has to answer for a point
@@ -365,11 +408,18 @@ pub(super) fn buttons_fit(width: i32, dpi: u32, maximizable: bool) -> bool {
 /// keeps, at the same width, taken from the same end. What it is for is the hook, which reads a press on
 /// a pin's caption as a press on the listing behind it unless it is told where the buttons are, and which
 /// cannot build this `Vec` inside its own callback (see `ui::preview_window::publish_pin_button_boxes`).
-pub(crate) fn button_strip(width: i32, height: i32, dpi: u32, maximizable: bool) -> Option<RECT> {
+pub(crate) fn button_strip(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+) -> Option<RECT> {
     let button = super::primitives::DpiScale::from_dpi(dpi)
         .scaled(BUTTON_PIXELS as i32)
         .max(1);
-    let kept = ((width / button).max(0) as usize).min(caption_button_kinds(maximizable).len());
+    let kept = ((width / button).max(0) as usize)
+        .min(caption_button_kinds(maximizable, full_mode_offered).len());
     if kept == 0 {
         return None;
     }
@@ -397,8 +447,9 @@ pub(crate) fn button_at(
     height: i32,
     dpi: u32,
     maximizable: bool,
+    full_mode_offered: bool,
 ) -> Option<CaptionButton> {
-    button_boxes(width, height, dpi, maximizable)
+    button_boxes(width, height, dpi, maximizable, full_mode_offered)
         .into_iter()
         .find(|button| {
             x >= button.rect.left
@@ -415,10 +466,10 @@ pub(crate) fn button_at(
 /// It is `button_boxes`' answer rather than an arithmetic of its own, because the two have to be one
 /// answer: a room measured beside a group of buttons the caption was not drawn with is a name that
 /// either runs under the buttons or stops short of them.
-pub(crate) fn title_room(width: i32, dpi: u32, maximizable: bool) -> i32 {
+pub(crate) fn title_room(width: i32, dpi: u32, maximizable: bool, full_mode_offered: bool) -> i32 {
     // The height is a stand-in and not a measurement: only a button's left edge is read below, and a
     // button's left edge is its kind's own packing against the right of the strip.
-    let buttons = button_boxes(width, 1, dpi, maximizable);
+    let buttons = button_boxes(width, 1, dpi, maximizable, full_mode_offered);
     let right = buttons
         .iter()
         .map(|button| button.rect.left)
@@ -434,22 +485,28 @@ pub(crate) fn title_room_beside_pill_with(
     width: i32,
     dpi: super::primitives::DpiScale,
     maximizable: bool,
+    full_mode_offered: bool,
     measurer: &impl super::primitives::TextMeasurer,
 ) -> i32 {
     let pill = super::page_marks::read_only_pill_width_with(measurer, dpi)
         + 2 * dpi.scaled(READ_ONLY_PILL_GAP_PIXELS as i32);
 
-    title_room(width, dpi.dpi(), maximizable) - pill
+    title_room(width, dpi.dpi(), maximizable, full_mode_offered) - pill
 }
 
 /// The same room for a caption that carries the **Read only** pill: the pill's own measured width
 /// and the gaps it keeps off the name and buttons come out of what the name has left.
-pub(crate) fn title_room_beside_pill(width: i32, dpi: u32, maximizable: bool) -> i32 {
+pub(crate) fn title_room_beside_pill(
+    width: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+) -> i32 {
     let dpi = super::primitives::DpiScale::from_dpi(dpi);
     let pill = super::page_marks::read_only_pill_width_cached(dpi)
         + 2 * dpi.scaled(READ_ONLY_PILL_GAP_PIXELS as i32);
 
-    title_room(width, dpi.dpi(), maximizable) - pill
+    title_room(width, dpi.dpi(), maximizable, full_mode_offered) - pill
 }
 
 /// Whether a caption of this width can be shown at all, which is a question asked of two roads at
@@ -474,11 +531,12 @@ pub(crate) fn caption_fits(width: i32, _dpi: u32, _maximizable: bool) -> bool {
 /// The name is only said of a caption that carries every one of its buttons (`buttons_fit`). A name that
 /// came back the moment there was room for it beside the buttons that were left would be a title bar
 /// whose buttons moved out from under a hand still reaching for one, every few pixels of a drag.
-pub(crate) fn title_fits(width: i32, dpi: u32, maximizable: bool) -> bool {
+pub(crate) fn title_fits(width: i32, dpi: u32, maximizable: bool, full_mode_offered: bool) -> bool {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     let least = text_paint::scaled(TITLE_MIN_PIXELS as i32, scale);
 
-    buttons_fit(width, dpi, maximizable) && title_room(width, dpi, maximizable) >= least
+    buttons_fit(width, dpi, maximizable, full_mode_offered)
+        && title_room(width, dpi, maximizable, full_mode_offered) >= least
 }
 
 /// The same question for a caption carrying the **Read only** pill: a name and a pill together, at the
@@ -486,11 +544,17 @@ pub(crate) fn title_fits(width: i32, dpi: u32, maximizable: bool) -> bool {
 /// pill is what the strip is saying about the file, and a strip that cannot say the file's name has
 /// nothing for the pill to be about. It follows the name it describes, so it is given up wherever the
 /// name is (see `title_fits`).
-pub(super) fn title_fits_beside_pill(width: i32, dpi: u32, maximizable: bool) -> bool {
+pub(super) fn title_fits_beside_pill(
+    width: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+) -> bool {
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
     let least = text_paint::scaled(TITLE_MIN_PIXELS as i32, scale);
 
-    buttons_fit(width, dpi, maximizable) && title_room_beside_pill(width, dpi, maximizable) >= least
+    buttons_fit(width, dpi, maximizable, full_mode_offered)
+        && title_room_beside_pill(width, dpi, maximizable, full_mode_offered) >= least
 }
 
 /// Paint a caption into a surface the size of the strip: the bar, the three buttons with
@@ -535,6 +599,7 @@ pub(crate) fn paint_caption(
     let width = surface.width as i32;
     let height = surface.height as i32;
     let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
+    let full_mode_offered = caption.full_mode.is_some();
 
     text_paint::fill_rect(
         surface,
@@ -561,7 +626,7 @@ pub(crate) fn paint_caption(
         hairline,
     );
 
-    let buttons = button_boxes(width, height, dpi, caption.maximizable);
+    let buttons = button_boxes(width, height, dpi, caption.maximizable, full_mode_offered);
     for button in &buttons {
         paint_button(surface, palette, caption, *button, scale);
     }
@@ -583,7 +648,8 @@ pub(crate) fn paint_caption(
         .read_only
         .then(|| super::page_marks::read_only_pill_box(surface, width, height, title_right, dpi))
         .filter(|box_| {
-            box_.right - box_.left > 0 && title_fits_beside_pill(width, dpi, caption.maximizable)
+            box_.right - box_.left > 0
+                && title_fits_beside_pill(width, dpi, caption.maximizable, full_mode_offered)
         });
     if let Some(box_) = pill {
         super::page_marks::paint_read_only_pill(surface, palette, box_, dpi);
@@ -601,8 +667,8 @@ pub(crate) fn paint_caption(
         None => title_right,
     };
     let name_fits = match pill {
-        Some(_) => title_fits_beside_pill(width, dpi, caption.maximizable),
-        None => title_fits(width, dpi, caption.maximizable),
+        Some(_) => title_fits_beside_pill(width, dpi, caption.maximizable, full_mode_offered),
+        None => title_fits(width, dpi, caption.maximizable, full_mode_offered),
     };
     let title = if name_fits { caption.title } else { "" };
     // The loading arc stands at the left of the name, in the strip's own rows: drawn before
@@ -651,6 +717,7 @@ pub(crate) fn paint_caption(
             maximizable: caption.maximizable,
             detachable: caption.detachable,
             always_on_top: caption.always_on_top,
+            full_mode: caption.full_mode,
             hovered: caption.hovered,
             pressed: caption.pressed,
             loading: caption.loading,
@@ -684,6 +751,7 @@ struct CaptionStrip {
     maximizable: bool,
     detachable: bool,
     always_on_top: bool,
+    full_mode: Option<bool>,
     hovered: Option<CaptionButton>,
     pressed: Option<CaptionButton>,
     loading: Option<f32>,
@@ -723,6 +791,7 @@ impl CaptionStrip {
             && self.maximizable == caption.maximizable
             && self.detachable == caption.detachable
             && self.always_on_top == caption.always_on_top
+            && self.full_mode == caption.full_mode
             && self.hovered == caption.hovered
             && self.pressed == caption.pressed
             && self.loading == caption.loading
@@ -743,25 +812,35 @@ fn paint_button(
 ) {
     // A button the window does not offer anymore is not one a press or a pointer can be on: nothing
     // in answer to the hand is washed under it, and the ink it keeps is the one that says what became
-    // of the window rather than a choice it is still offering (see `Caption::detachable`).
-    let offered = caption.detachable || button.kind != CaptionButton::Detach;
+    // of the window rather than a choice it is still offering (see `Caption::detachable`). A caption
+    // with no document mode to toggle carries no `FullMode` box at all, so the box list already keeps
+    // that button off every other kind; a detached window keeps the box in its old place but it is a
+    // spent road too — a window of its own has no hover to take the pin up again through.
+    let offered = (caption.detachable || button.kind != CaptionButton::Detach)
+        && (caption.detachable || button.kind != CaptionButton::FullMode)
+        && (caption.full_mode.is_some() || button.kind != CaptionButton::FullMode);
     let pressed = offered && caption.pressed == Some(button.kind);
     let hovered = offered && caption.hovered == Some(button.kind);
 
-    // The two buttons that say a state of the window's own rather than a choice it still offers — that
-    // it is kept on top, that it is a window of its own — stand in a wash in every state, because a
-    // button that is saying something about the window is not a bare button waiting for a hand. The ink
-    // they are drawn in is the one those states are read in, and it is the ink the same two buttons wear
-    // on a sound's card rather than the strip's own (see `ChromePalette::number` and
-    // `audio_preview::page`).
+    // The buttons that say a state of the window's own rather than a choice it still offers — that
+    // it is kept on top, that it is a window of its own, that its document is held whole — stand in a
+    // wash in every state, because a button that is saying something about the window is not a bare
+    // button waiting for a hand. The ink they are drawn in is the one those states are read in, and
+    // it is the ink the same two window buttons wear on a sound's card rather than the strip's own
+    // (see `ChromePalette::number` and `audio_preview::page`).
     //
     // A window of its own is one whose detach has nothing left to hand over, which is the same question
     // as `Caption::detachable` answered the other way: the mark keeps saying what became of the window,
     // in the same ink and the same wash as the pin beside it, while a press on it reaches
     // `pin_detach::detach_the_pinned_window` and is refused there.
+    //
+    // A document held whole in Chromium's viewer is the third such state: its mark stands in the
+    // same wash and the same numbers' ink as **Always On Top** while it is in Full Mode, and goes
+    // back to the faded ink of a button whose state is not in force when it is in normal mode.
     let wearing_state = match button.kind {
         CaptionButton::AlwaysOnTop => caption.always_on_top,
         CaptionButton::Detach => !caption.detachable,
+        CaptionButton::FullMode => caption.full_mode == Some(true),
         _ => false,
     };
 
@@ -809,6 +888,10 @@ fn paint_button(
             && !caption.always_on_top
             && !pressed
             && !hovered)
+        || (button.kind == CaptionButton::FullMode
+            && caption.full_mode != Some(true)
+            && !pressed
+            && !hovered)
     {
         palette.faded()
     } else {
@@ -846,9 +929,24 @@ pub(super) fn paint_glyph(
         CaptionButton::Next => {
             draw_chevron(buffer, width, center_x, center_y, glyph, stroke, ink, true)
         }
-        CaptionButton::OpenWith => {
-            draw_open_with(buffer, width, center_x, center_y, glyph, stroke, ink)
-        }
+        CaptionButton::FullMode => lucide::draw(
+            buffer,
+            width,
+            LucideIcon::FileText,
+            center_x,
+            center_y,
+            glyph,
+            ink,
+        ),
+        CaptionButton::OpenWith => lucide::draw(
+            buffer,
+            width,
+            LucideIcon::ExternalLink,
+            center_x,
+            center_y,
+            glyph,
+            ink,
+        ),
         CaptionButton::OpenWithList => {
             draw_open_with_list(buffer, width, center_x, center_y, glyph, stroke, ink)
         }

@@ -479,7 +479,7 @@ fn a_models_band_leaves_the_chrome_and_the_frame_to_the_pin() {
     );
 
     // The caption's own buttons.
-    let (close, close_x) = pin_chrome::button_boxes(400, caption, 96, true)
+    let (close, close_x) = pin_chrome::button_boxes(400, caption, 96, true, false)
         .last()
         .map(|button| (button.kind, (button.rect.left + button.rect.right) / 2))
         .expect("a caption this wide carries its buttons");

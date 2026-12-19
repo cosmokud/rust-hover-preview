@@ -297,6 +297,17 @@ fn a_document_kind(kind: Option<MediaType>) -> bool {
     )
 }
 
+/// Whether the pin on screen offers the caption's **Full Mode** button: the kinds whose menu rows
+/// carry `FullMode` (see `a_document_kind`) and so the kinds a document pin can be held whole for.
+///
+/// It is asked of the media the pin is showing rather than of the pin's menu so that the caption
+/// button, the press read against its boxes and the hook's box strip all agree: in Full Mode a
+/// document's media is the viewer's `Pdf` kind, and outside it the source kind, and both are a
+/// document kind here.
+pub(super) fn full_mode_button_offered() -> bool {
+    a_document_kind(current_media_type())
+}
+
 /// What the kind behind the bubble has the `Pause on Minimize` switch at, or nothing where the
 /// kind has no switch: whether a pin the minimize button puts away holds what it is playing
 /// where it stands is a question a film and a sound have an answer to and nothing else has.
@@ -360,7 +371,7 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
 /// promoted from the hover stands in a window made fresh at its take-up, with nothing of the
 /// full pin's window — its strips, its surface, its still — repainted into it (see
 /// `pin_real_window::destroy_real_pin_window` and the loop's repin ask).
-fn switch_document_mode() {
+pub(super) fn switch_document_mode() {
     let Some(path) = pinned_path() else {
         return;
     };
@@ -1424,11 +1435,15 @@ pub(super) fn pinned_minimize_box(pin: &PinnedPreview) -> ScreenRegion {
 
     let caption = pin.caption;
 
+    // A document's Full Mode button sits left of OpenWith and the buttons are packed from the right
+    // edge, so whether a pin carries one cannot move the minimize box below: the rightmost buttons
+    // keep their places either way.
     let minimize = pin_chrome::button_boxes(
         window.2 - window.0,
         caption,
         pin.dpi,
         pin.frame != PinFrame::None,
+        false,
     )
     .into_iter()
     .find(|button| button.kind == pin_chrome::CaptionButton::Minimize);

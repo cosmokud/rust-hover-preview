@@ -1605,7 +1605,7 @@ fn a_page_too_narrow_for_all_of_its_caption_is_still_a_whole_window() {
         "a caption is drawn at any width the window has"
     );
     assert!(
-        pin_chrome::button_boxes(width, caption, 96, true).len() < 8,
+        pin_chrome::button_boxes(width, caption, 96, true, false).len() < 8,
         "and this page is narrow enough that it has given up buttons: {width} wide"
     );
 

@@ -480,8 +480,16 @@ fn a_caption_drag_area_point() -> (i32, i32) {
     (0..caption.height)
         .flat_map(|y| (0..caption.width).map(move |x| (x, y)))
         .find(|(x, y)| {
-            pin_chrome::button_at(*x, *y, caption.width, caption.height, caption.dpi, framed)
-                .is_none()
+            pin_chrome::button_at(
+                *x,
+                *y,
+                caption.width,
+                caption.height,
+                caption.dpi,
+                framed,
+                caption.full_mode_offered,
+            )
+            .is_none()
                 && !pin_state().is_some_and(|pinned| {
                     pinned
                         .pin()

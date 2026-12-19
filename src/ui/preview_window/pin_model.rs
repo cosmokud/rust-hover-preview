@@ -1126,9 +1126,10 @@ impl PinTooltip {
     }
 
     /// What the button under the pointer would say, or nothing for a button that has no name
-    /// to give — which is every button but the two that hand the file away. A button with a
-    /// glyph that already says what it is does not need to say it again in words, and the
-    /// default's own name is worth nothing where the machine has filed the format under nothing.
+    /// to give — which is every button but the hand-off pair, the window's two toggles and the
+    /// document's mode toggle. A button with a glyph that already says what it is does not need
+    /// to say it again in words, and the default's own name is worth nothing where the machine
+    /// has filed the format under nothing.
     pub(super) fn text_for(&self, button: pin_chrome::CaptionButton) -> Option<String> {
         match button {
             pin_chrome::CaptionButton::OpenWith if !self.default_app.is_empty() => {
@@ -1140,6 +1141,13 @@ impl PinTooltip {
             pin_chrome::CaptionButton::AlwaysOnTop => {
                 Some(crate::lang::tr!("tray.pin_always_on_top"))
             }
+            // Named for the mode a press switches to, the same way the document menu's own mode
+            // row is (see `pin_bubble::bubble_menu_row_label`): the highlighted state is already
+            // saying that Full Mode holds this pin, so the name says what a press will do.
+            pin_chrome::CaptionButton::FullMode if the_pinned_document_is_full() => {
+                Some(crate::lang::tr!("tray.preview_mode"))
+            }
+            pin_chrome::CaptionButton::FullMode => Some(crate::lang::tr!("tray.pdf_full_mode")),
             pin_chrome::CaptionButton::Detach => Some(crate::lang::tr!("pin.menu.detach")),
             _ => None,
         }

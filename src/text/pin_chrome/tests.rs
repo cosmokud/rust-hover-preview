@@ -79,7 +79,7 @@ fn dpi_scale_sanitizes_zero_and_non_finite_factors() {
     }
 
     // Zero DPI in caption/menu/transport/playlist never collapses to zero-size controls.
-    let buttons = button_boxes(400, 30, 0, true);
+    let buttons = button_boxes(400, 30, 0, true, false);
     assert!(!buttons.is_empty());
     assert!(playlist_row_height(0.0) > 0);
 }
@@ -98,8 +98,9 @@ fn read_only_pill_and_chrome_layout_scale_with_fake_text_measurer() {
 
     // Wider font (12px/char vs 8px/char) must reduce title room beside the Read-Only pill.
     let wide_fake = primitives::FixedWidthMeasurer::new(12.0);
-    let room_narrow = super::caption::title_room_beside_pill_with(600, dpi_150, true, &fake);
-    let room_wide = super::caption::title_room_beside_pill_with(600, dpi_150, true, &wide_fake);
+    let room_narrow = super::caption::title_room_beside_pill_with(600, dpi_150, true, false, &fake);
+    let room_wide =
+        super::caption::title_room_beside_pill_with(600, dpi_150, true, false, &wide_fake);
     assert!(room_wide < room_narrow);
 
     // Menu panel width and playlist name_travel both use TextMeasurer deterministically.

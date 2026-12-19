@@ -3,7 +3,7 @@
 //!
 //! Both are painted into a surface of their own and copied onto the frame's, which is what
 //! keeps the drawing of them out of the file that holds the preview window and its media: a
-//! caption is a bar, a title and three glyphs, and a bubble is a circle — none of it knows
+//! caption is a bar, a title and a row of glyphs, and a bubble is a circle — none of it knows
 //! what a file is.
 //!
 //! The colors are the text preview's own theme rather than a palette of this app's (see
@@ -16,20 +16,21 @@
 //! exception is GDI, which knows nothing of an alpha channel: what it draws leaves the alpha
 //! byte at zero, so a caption is closed by handing every pixel its coverage back.
 //!
-//! The chrome lives in eight files below: `transport` for the bar a playing file is driven and
+//! The chrome lives in nine files below: `transport` for the bar a playing file is driven and
 //! drawn from, `caption` for the strip above it, `bubble` for the two panels that float over
 //! the media rather than standing in it, `menu` for the panel a card's right-click opens,
 //! `find_bar` for the card a page's find bar floats in, `playlist` for the band a pinned sound's
 //! card grows under it, `page_marks` for the two marks a page of
-//! text wears — the caret over its text and the **Read only** pill on its caption — and
-//! `primitives` for the palette and the shapes, marks and text runs the other seven are drawn
-//! from. What is left in this file is the way in: every
-//! name the rest of the tree reaches as `pin_chrome::`, and the imports the tests beside it read
-//! the five through.
+//! text wears — the caret over its text and the **Read only** pill on its caption — `lucide` for
+//! the Lucide icons on the caption's buttons, and `primitives` for the palette and the shapes,
+//! marks and text runs the other eight are drawn from. What is left in this file is the way in:
+//! every name the rest of the tree reaches as `pin_chrome::`, and the imports the tests beside it
+//! read the five through.
 
 mod bubble;
 mod caption;
 mod find_bar;
+mod lucide;
 mod menu;
 mod page_marks;
 mod playlist;

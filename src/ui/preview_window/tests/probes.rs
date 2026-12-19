@@ -588,8 +588,15 @@ fn close_button_on_screen() -> (i32, i32) {
     let y = caption.height / 2;
     let closes: Vec<i32> = (0..width)
         .filter(|x| {
-            pin_chrome::button_at(*x, y, caption.width, caption.height, caption.dpi, false)
-                == Some(pin_chrome::CaptionButton::Close)
+            pin_chrome::button_at(
+                *x,
+                y,
+                caption.width,
+                caption.height,
+                caption.dpi,
+                false,
+                caption.full_mode_offered,
+            ) == Some(pin_chrome::CaptionButton::Close)
         })
         .collect();
     let Some(span) = closes.first().zip(closes.last()) else {

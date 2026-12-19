@@ -148,7 +148,7 @@ fn a_clock_is_written_the_way_a_player_writes_one() {
 
 #[test]
 fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
-    let buttons = button_boxes(600, 30, 96, true);
+    let buttons = button_boxes(600, 30, 96, true, false);
 
     // The walk comes first in the run and the window's three after it, because the
     // window's are the ones against the right edge and the walk hangs off them. The detach
@@ -199,11 +199,14 @@ fn the_buttons_sit_against_the_right_edge_in_the_order_windows_has_them() {
     // And a point is on the button it looks like it is on, or on none of them.
     let close = buttons[8].rect;
     assert_eq!(
-        button_at(close.left + 1, 5, 600, 30, 96, true),
+        button_at(close.left + 1, 5, 600, 30, 96, true, false),
         Some(CaptionButton::Close)
     );
-    assert_eq!(button_at(1, 5, 600, 30, 96, true), None);
-    assert_eq!(button_at(close.left + 1, 40, 600, 30, 96, true), None);
+    assert_eq!(button_at(1, 5, 600, 30, 96, true, false), None);
+    assert_eq!(
+        button_at(close.left + 1, 40, 600, 30, 96, true, false),
+        None
+    );
 }
 
 #[test]
