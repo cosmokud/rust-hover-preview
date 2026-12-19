@@ -228,12 +228,50 @@ fn artifact_engine(engine: OfficeEngine, whole: bool) -> String {
     }
 }
 
+/// Whether a hover of `engine` asks for the whole document in one conversion instead of the
+/// ranged first page: the ArtCraft trio, where a pin of this document would start in Full Mode
+/// (see `AppConfig::pinned_document_starts_full`). The one conversion then answers both — the
+/// hover draws its first page from the whole PDF, and the pin opens the same artifact without
+/// a second launch — where a Full Mode pin of a page-only hover would otherwise commission
+/// another conversion of a document the engine lays out in full either way.
+///
+/// ONLYOFFICE's one conversion is its whole document already, and Microsoft Office exports one
+/// page by design: neither is ranged, so neither has a choice to make here.
+fn hover_asks_whole_in(config: &AppConfig, engine: OfficeEngine) -> bool {
+    engine.is_cli() && ranges_hover(engine) && config.pinned_document_starts_full()
+}
+
+/// [`hover_asks_whole_in`] against the configuration in force.
+fn hover_asks_whole(engine: OfficeEngine) -> bool {
+    CONFIG
+        .lock()
+        .map(|config| hover_asks_whole_in(&config, engine))
+        .unwrap_or(false)
+}
+
 /// The page already drawn for this version of the document by this engine, if there is one:
 /// the hover's page — the first page, slide or sheet where the engine ranges its hover.
+///
+/// A ranged engine's whole artifact is a page too: the first page of the whole PDF is the
+/// hover's page, so where the hover asked for the whole document (see
+/// `hover_asks_whole_in`) and the engine's own ranged name holds nothing, the whole document
+/// stands in for it.
 pub fn rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
-    let page = document_cache::page(path, engine.as_str())?;
+    if let Some(page) = document_cache::page(path, engine.as_str()) {
+        if usable(&page) {
+            return Some(page.path);
+        }
+    }
 
-    usable(&page).then_some(page.path)
+    if engine.is_cli() && ranges_hover(engine) {
+        if let Some(page) = document_cache::page(path, &artifact_engine(engine, true)) {
+            if usable(&page) {
+                return Some(page.path);
+            }
+        }
+    }
+
+    None
 }
 
 /// The whole document this engine has already converted for this version of it, if there is
@@ -249,9 +287,32 @@ pub fn whole_rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf>
     usable(&page).then_some(page.path)
 }
 
+/// Whether this engine has already turned this version of the document down, under `config`:
+/// a hover page is not in hand and neither conversion that would answer it is coming.
+///
+/// A hover that asks for the whole document (see `hover_asks_whole_in`) is only turned down
+/// once the whole conversion has been refused and the first-page fallback beside it as well
+/// (see `rendered_whole_for_hover`): a whole refused alone leaves the first page still to try,
+/// and one refused after the first page succeeded is answered by that page.
+pub fn refused_in(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool {
+    if rendered_page(path, engine).is_some() {
+        return false;
+    }
+
+    let first_page_turned_down = document_cache::refused(path, engine.as_str());
+    if hover_asks_whole_in(config, engine) {
+        first_page_turned_down && document_cache::refused(path, &artifact_engine(engine, true))
+    } else {
+        first_page_turned_down
+    }
+}
+
 /// Whether this engine has already turned this version of the document down.
 pub fn refused(path: &Path, engine: OfficeEngine) -> bool {
-    document_cache::refused(path, engine.as_str())
+    match CONFIG.lock() {
+        Ok(config) => refused_in(&config, path, engine),
+        Err(_) => document_cache::refused(path, engine.as_str()),
+    }
 }
 
 /// Whether this engine has turned down the whole document for this version of it: a pin
@@ -267,11 +328,39 @@ pub fn whole_refused(path: &Path, engine: OfficeEngine) -> bool {
 
 /// Ask the engine for a page for `path`.
 ///
+/// Where a pin would start in Full Mode and the engine ranges its hover (see
+/// `hover_asks_whole_in`), the hover asks for the whole document in one conversion — its
+/// page is the first page of that PDF, and the pin then opens the same kept artifact instead
+/// of commissioning a second conversion. Otherwise the hover asks for its ranged first page
+/// on its own, as it always did.
+///
 /// Nothing is waited on: the conversion runs on the worker above, and what a caller watches
 /// for is the page appearing in the folder it is kept in, or the mark that says it is not
 /// coming.
 pub fn request(path: &Path, engine: OfficeEngine) {
-    request_artifact(path, engine, false);
+    if hover_asks_whole(engine) {
+        request_whole_for_hover(path, engine);
+    } else {
+        request_artifact(path, engine, false);
+    }
+}
+
+/// Ask for the whole document on a hover's behalf, where one conversion is to serve both the
+/// hover's page and the pin's whole document (see `hover_asks_whole_in`).
+fn request_whole_for_hover(path: &Path, engine: OfficeEngine) {
+    if !engine.is_cli() || !available(engine) {
+        return;
+    }
+    if rendered_page(path, engine).is_some() || refused(path, engine) {
+        return;
+    }
+
+    let document = path.to_path_buf();
+    WORKER.request(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rendered_whole_for_hover(&document, engine);
+        }));
+    });
 }
 
 /// Ask the engine for the whole document for `path`, for a pin that will open it in the PDF
@@ -301,6 +390,54 @@ fn request_artifact(path: &Path, engine: OfficeEngine, whole: bool) {
             rendered(&document, engine, whole);
         }));
     });
+}
+
+/// The one-conversion hover of a ranged engine whose pins start in Full Mode: the whole
+/// document is converted first and kept under its `-full` name — which is the hover's page as
+/// much as the pin's document — and where that conversion is turned down the ranged first
+/// page is asked for instead, under the engine's own name.
+///
+/// A whole conversion refused while the first page still works is answered by that first
+/// page: the whole conversion is a way to answer both in one launch, never a reason to show
+/// nothing where a page could be drawn. A pin of such a document reads the whole refusal and
+/// keeps the first page standing (see `pdf_viewer::whole_pdf_is_owed`).
+fn rendered_whole_for_hover(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
+    if let Some(kept) = rendered_page(path, engine) {
+        return Some(kept);
+    }
+    let whole_name = artifact_engine(engine, true);
+    let both_turned_down = || {
+        document_cache::refused(path, engine.as_str()) && document_cache::refused(path, &whole_name)
+    };
+    if both_turned_down() {
+        return None;
+    }
+
+    let program = program(engine)?;
+    let _seat = CONVERTING.lock().ok()?;
+
+    if let Some(kept) = rendered_page(path, engine) {
+        return Some(kept);
+    }
+    if both_turned_down() {
+        return None;
+    }
+
+    if !document_cache::refused(path, &whole_name) {
+        if let Some(page) = convert(&program, path, engine, true) {
+            return Some(page.path);
+        }
+        document_cache::refuse(path, &whole_name);
+    }
+
+    if !document_cache::refused(path, engine.as_str()) {
+        if let Some(page) = convert(&program, path, engine, false) {
+            return Some(page.path);
+        }
+        document_cache::refuse(path, engine.as_str());
+    }
+
+    None
 }
 
 /// Convert a document whose page is not kept yet, and keep what the engine drew.
@@ -818,5 +955,197 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// The ArtCraft trio asks for the whole document on a hover where a pin of it would start
+    /// in Full Mode — one conversion serving the hover's page and the pin's document — and for
+    /// the ranged first page wherever Full Mode is off or the pin starts as the page (a solo
+    /// pin mode without its own Full Mode row). ONLYOFFICE's conversion is already whole, and
+    /// Microsoft Office's one page is never in this module's hands.
+    #[test]
+    fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
+        let defaults = AppConfig::default();
+        assert!(
+            defaults.pdf_full_mode,
+            "Full Mode is on where the app starts"
+        );
+        for engine in [
+            OfficeEngine::WordCraft,
+            OfficeEngine::GridCraft,
+            OfficeEngine::DeckCraft,
+        ] {
+            assert!(
+                hover_asks_whole_in(&defaults, engine),
+                "{engine:?} ranges its hover and its pin starts whole"
+            );
+        }
+        for engine in [
+            OfficeEngine::OnlyOffice,
+            OfficeEngine::LibreOffice,
+            OfficeEngine::MicrosoftOffice,
+            OfficeEngine::ArtCraft,
+        ] {
+            assert!(
+                !hover_asks_whole_in(&defaults, engine),
+                "{engine:?} has no ranged hover to combine"
+            );
+        }
+
+        let page_only = AppConfig {
+            pdf_full_mode: false,
+            ..AppConfig::default()
+        };
+        for engine in [
+            OfficeEngine::WordCraft,
+            OfficeEngine::GridCraft,
+            OfficeEngine::DeckCraft,
+        ] {
+            assert!(
+                !hover_asks_whole_in(&page_only, engine),
+                "{engine:?} keeps its hover on the ranged first page where Full Mode is off"
+            );
+        }
+
+        // A solo pin mode starts its pins as the page unless its own Full Mode row is on.
+        let solo = AppConfig {
+            preview_mode: crate::config::config::PreviewMode::PinOnly,
+            pin_enabled: true,
+            solo_pin_mode: false,
+            ..AppConfig::default()
+        };
+        assert!(!solo.pinned_document_starts_full());
+        assert!(!hover_asks_whole_in(&solo, OfficeEngine::WordCraft));
+        let solo_full = AppConfig {
+            solo_pin_mode: true,
+            ..solo
+        };
+        assert!(solo_full.pinned_document_starts_full());
+        assert!(hover_asks_whole_in(&solo_full, OfficeEngine::WordCraft));
+    }
+
+    /// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's
+    /// page too: `rendered_page` answers with it where the engine's own ranged name holds
+    /// nothing, and prefers the ranged page where both are kept, while the pin's
+    /// `whole_rendered_page` always answers the whole document.
+    #[test]
+    fn the_whole_artifact_stands_in_for_the_hover_page() {
+        let folder = std::env::temp_dir().join("rust-hover-preview-cli-office-whole-hover-page");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let source = folder.join("report.docx");
+        std::fs::write(&source, b"a document").expect("a written document");
+
+        let engine = OfficeEngine::WordCraft;
+        let whole_name = artifact_engine(engine, true);
+        document_cache::forget(&source, engine.as_str());
+        document_cache::forget(&source, &whole_name);
+
+        let whole = document_cache::store(
+            &source,
+            &whole_name,
+            PageKind::Pdf,
+            b"%PDF-1.7 the whole document",
+        )
+        .expect("a kept whole document");
+        assert_eq!(
+            rendered_page(&source, engine),
+            Some(whole.path.clone()),
+            "the hover's page is the first page of the whole PDF"
+        );
+        assert_eq!(
+            whole_rendered_page(&source, engine),
+            Some(whole.path.clone()),
+            "and the pin opens the same artifact"
+        );
+
+        let first = document_cache::store(
+            &source,
+            engine.as_str(),
+            PageKind::Pdf,
+            b"%PDF-1.7 the first page",
+        )
+        .expect("a kept first page");
+        assert_eq!(
+            rendered_page(&source, engine),
+            Some(first.path.clone()),
+            "the engine's own ranged page is preferred where both are kept"
+        );
+        assert_eq!(
+            whole_rendered_page(&source, engine),
+            Some(whole.path.clone()),
+            "while the whole document stays the pin's"
+        );
+
+        document_cache::forget(&source, engine.as_str());
+        document_cache::forget(&source, &whole_name);
+        let _ = std::fs::remove_file(&source);
+    }
+
+    /// A hover that asked for the whole document is only refused once both the whole
+    /// conversion and the first-page fallback beside it have been turned down: a whole
+    /// refused alone leaves the first page to try, and a page still standing answers the
+    /// hover however the whole conversion went. With Full Mode off the first-page refusal is
+    /// the hover's answer on its own.
+    #[test]
+    fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
+        let folder = std::env::temp_dir().join("rust-hover-preview-cli-office-whole-refusal");
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let engine = OfficeEngine::WordCraft;
+        let whole_name = artifact_engine(engine, true);
+        let full_on = AppConfig::default();
+        let full_off = AppConfig {
+            pdf_full_mode: false,
+            ..AppConfig::default()
+        };
+        let clear = |source: &Path| {
+            for name in [engine.as_str(), whole_name.as_str()] {
+                document_cache::store(source, name, PageKind::Pdf, b"%PDF-1.7 clear")
+                    .expect("a kept clearing page");
+                document_cache::forget(source, name);
+            }
+        };
+
+        let refused_both = folder.join("refused-both.docx");
+        std::fs::write(&refused_both, b"a document").expect("a written document");
+        clear(&refused_both);
+        assert!(!refused_in(&full_on, &refused_both, engine));
+        document_cache::refuse(&refused_both, &whole_name);
+        assert!(
+            !refused_in(&full_on, &refused_both, engine),
+            "a whole refused alone leaves the first-page fallback still to try"
+        );
+        document_cache::refuse(&refused_both, engine.as_str());
+        assert!(
+            refused_in(&full_on, &refused_both, engine),
+            "both turned down is the hover turned down"
+        );
+        document_cache::store(
+            &refused_both,
+            engine.as_str(),
+            PageKind::Pdf,
+            b"%PDF-1.7 a kept first page",
+        )
+        .expect("a kept first page");
+        assert!(
+            !refused_in(&full_on, &refused_both, engine),
+            "a first page in hand answers the hover whatever the whole conversion said"
+        );
+        clear(&refused_both);
+        let _ = std::fs::remove_file(&refused_both);
+
+        let refused_whole_only = folder.join("refused-whole-only.docx");
+        std::fs::write(&refused_whole_only, b"a document").expect("a written document");
+        clear(&refused_whole_only);
+        document_cache::refuse(&refused_whole_only, &whole_name);
+        assert!(
+            !refused_in(&full_off, &refused_whole_only, engine),
+            "with Full Mode off, a whole refusal is not the hover's question"
+        );
+        document_cache::refuse(&refused_whole_only, engine.as_str());
+        assert!(
+            refused_in(&full_off, &refused_whole_only, engine),
+            "the hover's own ranged conversion turned down is the hover turned down"
+        );
+        clear(&refused_whole_only);
+        let _ = std::fs::remove_file(&refused_whole_only);
     }
 }

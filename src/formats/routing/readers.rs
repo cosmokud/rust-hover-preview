@@ -68,7 +68,7 @@ fn can_answer(reader: Reader, path: &Path, config: &AppConfig) -> bool {
                 }
                 Some(engine) if engine.is_cli() => {
                     cli_office_render::available_in(config, engine)
-                        && !cli_office_render::refused(path, engine)
+                        && !cli_office_render::refused_in(config, path, engine)
                 }
                 _ => libreoffice_render::available_in(config) && !libreoffice_render::refused(path),
             }
