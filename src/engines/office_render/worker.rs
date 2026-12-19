@@ -115,14 +115,12 @@ fn whole_key() -> String {
 
 /// Whether this tier exports a whole document for `source` as well as a first page.
 ///
-/// Word and PowerPoint can write their whole document as one PDF in the same export
-/// call that draws page one; Excel's workbook export is left to its own project
-/// for now, so a workbook stays single-page under Full Mode.
+/// Every family Office draws has a whole-document export: Word and PowerPoint write
+/// all pages or slides, and Excel lays every printable sheet out into one workbook
+/// PDF (through its print pipeline, so a machine with no printer refuses it and the
+/// pin keeps the first page).
 pub(crate) fn whole_supported(source: &Path) -> bool {
-    matches!(
-        app_for(source),
-        Some(OfficeApp::Word | OfficeApp::PowerPoint)
-    )
+    app_for(source).is_some()
 }
 
 /// The whole document held for this document, if one has been exported: the PDF a
@@ -868,9 +866,6 @@ fn render_whole_request(engines: &mut Engines, source: &Path, generation: u64) -
     let Some(app_kind) = app_for(source) else {
         return RenderOutcome::NoEngine;
     };
-    if !matches!(app_kind, OfficeApp::Word | OfficeApp::PowerPoint) {
-        return RenderOutcome::NoEngine;
-    }
 
     if cloud_files::needs_download(source) {
         return RenderOutcome::Refused;

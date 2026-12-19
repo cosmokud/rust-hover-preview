@@ -211,6 +211,51 @@ pub(super) fn render_excel(
     rendered
 }
 
+/// The whole workbook as one PDF, for a pin's Full Mode viewer.
+///
+/// The same hidden, read-only open as the page export above, with the export asked
+/// of the workbook itself and no page range: every printable sheet is laid out into
+/// the one file, under the `-full` cache name. Like a page export this goes through
+/// Excel's print pipeline, so a machine without a printer answers nothing and the pin
+/// keeps the first-page picture the hover road drew.
+pub(super) fn render_excel_whole(app: &Object, source: &Path, target: &RenderTarget) -> bool {
+    let Some(workbooks) = app.member("Workbooks") else {
+        return false;
+    };
+    let opened = workbooks.call(
+        "Open",
+        &[
+            ("FileName", path_variant(source)),
+            ("UpdateLinks", VARIANT::from(0i32)),
+            ("ReadOnly", VARIANT::from(true)),
+            ("AddToMru", VARIANT::from(false)),
+            ("IgnoreReadOnlyRecommended", VARIANT::from(true)),
+        ],
+    );
+    let Some(workbook) = opened.and_then(Object::from_variant) else {
+        return false;
+    };
+
+    // The whole-workbook export is the same print pipeline as a page's, so a
+    // machine with no printer cannot lay it out at all: answer false without
+    // asking, and let the pin keep the first-page picture the hover drew.
+    let has_printer = printer_installed(app);
+    let rendered = has_printer
+        && workbook
+            .call(
+                "ExportAsFixedFormat",
+                &[
+                    ("Type", VARIANT::from(0i32)), // xlTypePDF
+                    ("Filename", path_variant(&target.file("pdf"))),
+                    ("OpenAfterPublish", VARIANT::from(false)),
+                ],
+            )
+            .is_some();
+
+    let _ = workbook.call("Close", &[("SaveChanges", VARIANT::from(false))]);
+    rendered
+}
+
 /// The first worksheet's first printed page, as a PDF.
 ///
 /// A used range that reaches past a page is exported as the top-left window of

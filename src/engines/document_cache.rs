@@ -359,8 +359,8 @@ fn key(source: &Path, engine: &str) -> String {
 /// the engine is: the hover's one page and the whole document are two artifacts of one
 /// version of one document, kept side by side in the one folder and counted against the
 /// one budget, and neither is ever handed back as the other. An engine with no ranged
-/// hover keeps the one artifact under its own name and never asks for this one (Microsoft
-/// Office's workbook export, ONLYOFFICE's one conversion, and the book engine).
+/// hover keeps the one artifact under its own name and never asks for this one (ONLYOFFICE's
+/// one conversion and the book engine).
 pub(crate) fn whole_engine(engine: &str) -> String {
     format!("{engine}-full")
 }

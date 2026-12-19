@@ -1275,11 +1275,11 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(
 ///
 /// Only engines that convert whole are asked: LibreOffice and the command-line converters
 /// (ONLYOFFICE and the ArtCraft trio) for an Office document, LibreOffice for its own list,
-/// and the book engine for a book. Microsoft Office is asked for Word and PowerPoint, whose
-/// tier exports the whole document under the `-full` name for a pin; its Excel export is still
-/// the first page only, so a workbook answers `None` here. A page another engine drew is never
-/// opened as this engine's work, so an Office document in Microsoft Office's hands answers
-/// `None` where only another engine's converted PDF sits in the cache.
+/// and the book engine for a book. Microsoft Office is asked for Word, Excel and PowerPoint,
+/// whose tier exports the whole document under the `-full` name for a pin (Excel through its
+/// print pipeline). A page another engine drew is never opened as this engine's work, so an
+/// Office document in Microsoft Office's hands answers `None` where only another engine's
+/// converted PDF sits in the cache.
 ///
 /// **An engine whose hover is a ranged first page resolves its whole document, not its
 /// hover.** LibreOffice and the ArtCraft trio convert a first page for a hover and keep the
@@ -1294,9 +1294,8 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
 
     if let Some(engine) = office_formats::page_engine(path) {
         return match engine {
-            // Microsoft Office exports a whole document for a pin for Word and PowerPoint
-            // (not Excel, whose export is still the first-page road): the `-full` artifact
-            // is the only one its pins may open.
+            // Microsoft Office exports a whole document for a pin for every family it draws:
+            // the `-full` artifact is the only one its pins may open.
             OfficeEngine::MicrosoftOffice => crate::engines::office_render::whole_supported(path)
                 .then(|| office_preview::whole_page_for(path, engine))
                 .flatten(),
@@ -1324,10 +1323,9 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
 /// The engine whose whole document a pin of `path` opens in the viewer: one whose hover
 /// is a ranged first page and keeps the whole apart under `-full` (LibreOffice and the
 /// ArtCraft trio for an Office document, LibreOffice for its own lists), or Microsoft
-/// Office for a Word or PowerPoint document (whose tier exports the whole document under
-/// the same `-full` name on pin demand; Excel is still the first-page road). Nothing for
-/// ONLYOFFICE, whose one conversion is already whole, or a book, whose conversion is
-/// whole already.
+/// Office for an Office document (whose tier exports the whole document under the same
+/// `-full` name on pin demand for Word, Excel and PowerPoint). Nothing for ONLYOFFICE,
+/// whose one conversion is already whole, or a book, whose conversion is whole already.
 fn whole_conversion_engine_for(path: &Path) -> Option<OfficeEngine> {
     if let Some(engine) = office_formats::page_engine(path) {
         if engine.ranges_hover() {
@@ -2091,9 +2089,9 @@ mod tests {
         let _ = std::fs::remove_file(&ranged);
 
         // The Office families, under every engine the choice can name: owed where the
-        // engine in effect ranges its hover, and for Microsoft Office's Word/PowerPoint whole
-        // export, at the setting off — the forced-whole pin this is for — and never where the
-        // pin stands as the page. Microsoft Office's workbook export is still page-only.
+        // engine in effect ranges its hover, and for Microsoft Office's whole-document export,
+        // at the setting off — the forced-whole pin this is for — and never where the pin
+        // stands as the page.
         for name in [
             "mode-owed.docx",
             "mode-owed.doc",
@@ -2180,7 +2178,7 @@ mod tests {
                         } else {
                             assert!(
                                 !viewer_pdf_for(&source).is_some(),
-                                "{name}: Microsoft Office's workbook export stays single-page"
+                                "{name}: no whole export stays single-page"
                             );
                         }
                     }

@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::com::Object;
 use super::renderers::{
-    alerts_off, render_excel, render_powerpoint, render_powerpoint_whole, render_word,
-    render_word_whole, RenderTarget,
+    alerts_off, render_excel, render_excel_whole, render_powerpoint, render_powerpoint_whole,
+    render_word, render_word_whole, RenderTarget,
 };
 use super::worker::{pump_messages, wait_for_message};
 
@@ -168,9 +168,8 @@ impl Engine {
     }
 
     /// The whole document as one PDF, for a pin's Full Mode viewer: the same
-    /// hygiene as `render`, over the export that lays out every page rather than
-    /// the first one. Only Word and PowerPoint have a whole-document export here
-    /// (Excel's workbook export is still the page-only road).
+    /// hygiene as `render`, over the export that lays out every page, slide or
+    /// sheet rather than the first one.
     pub(super) fn render_whole(&mut self, source: &Path, target: &RenderTarget) -> bool {
         self.take_settings();
 
@@ -178,8 +177,8 @@ impl Engine {
 
         let rendered = match self.app_kind {
             OfficeApp::Word => render_word_whole(&self.app, source, target),
+            OfficeApp::Excel => render_excel_whole(&self.app, source, target),
             OfficeApp::PowerPoint => render_powerpoint_whole(&self.app, source, target),
-            OfficeApp::Excel => false,
         };
 
         self.restore_settings();

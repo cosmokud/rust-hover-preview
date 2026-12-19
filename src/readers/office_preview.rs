@@ -162,8 +162,8 @@ fn page_for(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
                 crate::engines::cli_office_render::rendered_page(path, engine)?
             }
         }
-        // The tier's first page is read through `usable_page`, and its whole document
-        // (Word and PowerPoint only) is the `-full` artifact a Full Mode pin opens.
+        // The tier's first page is read through `usable_page`, and its whole document is
+        // the `-full` artifact a Full Mode pin opens.
         OfficeEngine::MicrosoftOffice => {
             if !whole {
                 return None;

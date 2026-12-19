@@ -518,22 +518,23 @@ fn office_render_smoke_test() {
     }
 }
 
-/// Word and PowerPoint have a whole-document export for a pin's Full Mode viewer;
-/// Excel's workbook export is still the page-only road, so a workbook stays single-page.
+/// Every Office family Office draws has a whole-document export for a pin's Full
+/// Mode viewer: Word, Excel and PowerPoint. A name outside those families is not.
 #[test]
-fn whole_export_covers_word_and_powerpoint_not_excel() {
+fn whole_export_covers_every_office_family() {
     for name in [
-        "a.doc", "a.docx", "a.docm", "a.dot", "a.ppt", "a.pptx", "a.pps",
+        "a.doc", "a.docx", "a.docm", "a.dot", "a.xls", "a.xlsx", "a.xlsm", "a.xltx", "a.ppt",
+        "a.pptx", "a.pps",
     ] {
         assert!(
             whole_supported(Path::new(name)),
             "{name} has a whole document exported for a pin"
         );
     }
-    for name in ["a.xls", "a.xlsx", "a.xlsm", "notes.txt"] {
+    for name in ["notes.txt", "page.pdf"] {
         assert!(
             !whole_supported(Path::new(name)),
-            "{name} stays on the first-page road"
+            "{name} is not an Office document"
         );
     }
 }
@@ -614,9 +615,8 @@ fn reads_a_whole_document_refusal_from_its_own_mark() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A legacy `.doc` or `.ppt` written by the installed Office with more than one page or
-/// slide, so the whole export can be told from the hover's first page.
-#[cfg(test)]
+/// A legacy `.doc`, `.xls` or `.ppt` written by the installed Office with some
+/// content, so the whole export can be told from the hover's first page.
 fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
     let app = Object::create(app_kind.prog_id())?;
     let _ = app.set("DisplayAlerts", alerts_off(app_kind));
@@ -642,7 +642,36 @@ fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
                 let _ = slides.call_args("Add", &[VARIANT::from(2i32), VARIANT::from(1i32)]);
             }
         }
-        OfficeApp::Excel => {}
+        OfficeApp::Excel => {
+            if let Some(sheet) = document
+                .member("Worksheets")
+                .and_then(|sheets| sheets.item(1))
+            {
+                for (cell, value) in [("A1", "Item"), ("B1", "Qty"), ("A2", "Widget"), ("B2", "3")]
+                {
+                    if let Some(range) = sheet
+                        .call_args("Range", &[VARIANT::from(cell)])
+                        .and_then(Object::from_variant)
+                    {
+                        let _ = range.set("Value2", VARIANT::from(value));
+                    }
+                }
+            }
+            // A second sheet so a whole-workbook export can be told from a page of
+            // the first sheet alone.
+            if let Some(second) = document
+                .member("Worksheets")
+                .and_then(|sheets| sheets.call("Add", &[]))
+                .and_then(Object::from_variant)
+            {
+                if let Some(range) = second
+                    .call_args("Range", &[VARIANT::from("A1")])
+                    .and_then(Object::from_variant)
+                {
+                    let _ = range.set("Value2", VARIANT::from("SecondSheetMarker"));
+                }
+            }
+        }
     }
 
     let saved = match app_kind {
@@ -653,6 +682,13 @@ fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
                 ("FileFormat", VARIANT::from(0i32)), // wdFormatDocument (.doc)
             ],
         ),
+        OfficeApp::Excel => document.call(
+            "SaveAs",
+            &[
+                ("FileName", path_variant(path)),
+                ("FileFormat", VARIANT::from(56i32)), // xlExcel8 (.xls)
+            ],
+        ),
         OfficeApp::PowerPoint => document.call(
             "SaveAs",
             &[
@@ -660,7 +696,6 @@ fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
                 ("Format", VARIANT::from(1i32)), // ppSaveAsPresentation (.ppt)
             ],
         ),
-        OfficeApp::Excel => None,
     };
 
     let _ = document.call("Close", &[("SaveChanges", VARIANT::from(false))]);
@@ -706,6 +741,7 @@ fn office_whole_probe() {
             let mut samples = Vec::new();
             for (app_kind, name) in [
                 (OfficeApp::Word, "sample.doc"),
+                (OfficeApp::Excel, "sample.xls"),
                 (OfficeApp::PowerPoint, "sample.ppt"),
             ] {
                 let path = folder.join(name);
