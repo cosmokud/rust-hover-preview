@@ -8,19 +8,21 @@
 //! same coverage every other mark in this chrome is painted with. No new dependency and no
 //! browser window is involved.
 //!
-//! **Each icon's ink fills the caption's glyph square.** Its centerline bounds are normalized
-//! into the square the window's own maximize and close marks are drawn in, with half the stroke
-//! on either side, so the topmost and bottommost inked rows are exactly the rows those marks
-//! occupy and the stroke's outer edge touches the square's continuous border. The stroke itself
-//! is the caption's own `GLYPH_STROKE_PIXELS` weight, not Lucide's thinner two-unit line scaled
-//! with the path, so the icons weigh the same as the marks beside them. A per-icon normalization
-//! is used rather than one viewbox scale because Lucide's paths carry different insets — the
-//! external link reaches its stroke to 2..22 while the document reaches 1..23 vertically and
-//! 3..21 across — and only a per-icon fit puts both marks' top and bottom on the maximize box's
-//! own rows at every display scale. The document's centerline rectangle is stretched to the
-//! square in both axes, filling the same footprint as the other marks rather than standing
-//! narrower than them; `stroke_polyline` is clipped to the square so no anti-aliased fringe
-//! leaks past those rows.
+//! **Each icon's ink fills the caption's glyph square in Lucide's own proportions.** Its
+//! centerline bounds are scaled by one factor — the tighter of the square's two axes — and
+//! centered in the square the window's own maximize and close marks are drawn in, with half the
+//! stroke on either side, so the topmost and bottommost inked rows are exactly the rows those
+//! marks occupy and the stroke's outer edge touches the square's continuous border. The document
+//! keeps the page's taller-than-wide ratio instead of being stretched across to the square's
+//! width; the external link's ink is square, so it meets the square on all four borders. The
+//! stroke is the whole-pixel weight the rest of the caption's marks are drawn at (see
+//! `stroke_box`), which puts the marks' straight edges on the same rows and columns as the
+//! window's own and makes the top and bottom rows solid rather than a sub-pixel fringe. A
+//! per-icon normalization is used rather than one viewbox scale because Lucide's paths carry
+//! different insets — the external link reaches its stroke to 2..22 while the document reaches
+//! 1..23 vertically and 3..21 across — and only a per-icon fit puts both marks' top and bottom on
+//! the maximize box's own rows at every display scale. `stroke_polyline` is clipped to the square
+//! so no anti-aliased fringe leaks past those rows.
 
 use super::primitives::stroke_polyline;
 use std::sync::OnceLock;
@@ -90,27 +92,30 @@ pub(super) fn draw(
         bottom,
     };
 
-    // The outer edge of the stroke lands on the square's border, so the centerline is fitted
-    // between the borders less half the stroke on either side — the whole of the square in ink,
-    // and the top and bottom rows the maximize box's own rows at every display scale.
-    let (min_x, min_y, max_x, max_y) = icon.centerline_bounds();
+    // The caption's marks are drawn in whole pixels (see `stroke_box`), so the Lucide stroke is
+    // the same weight: its straight edges then land on the square's own rows and columns, full
+    // coverage on its border pixels, as the window's own marks do.
+    let thickness = thickness.round().max(1.0);
     let half_stroke = thickness / 2.0;
+
+    let (min_x, min_y, max_x, max_y) = icon.centerline_bounds();
     let inner_left = left as f32 + half_stroke;
     let inner_top = top as f32 + half_stroke;
     let inner_right = right as f32 - half_stroke;
     let inner_bottom = bottom as f32 - half_stroke;
-    let scale_x = (inner_right - inner_left) / (max_x - min_x);
-    let scale_y = (inner_bottom - inner_top) / (max_y - min_y);
+
+    // One scale for both axes, the tighter of the two: the outer edge of the stroke lands on
+    // the square's border on the constraining axis and the mark keeps Lucide's proportions on
+    // the other, centered between the borders it does not reach.
+    let scale = ((inner_right - inner_left) / (max_x - min_x))
+        .min((inner_bottom - inner_top) / (max_y - min_y));
+    let offset_x = (inner_left + inner_right) / 2.0 - (min_x + max_x) / 2.0 * scale;
+    let offset_y = (inner_top + inner_bottom) / 2.0 - (min_y + max_y) / 2.0 * scale;
 
     for subpath in geometry(icon) {
         let points: Vec<(f32, f32)> = subpath
             .iter()
-            .map(|&(x, y)| {
-                (
-                    inner_left + (x - min_x) * scale_x,
-                    inner_top + (y - min_y) * scale_y,
-                )
-            })
+            .map(|&(x, y)| (offset_x + x * scale, offset_y + y * scale))
             .collect();
         stroke_polyline(buffer, width, &points, thickness, color, 1.0, clip);
     }

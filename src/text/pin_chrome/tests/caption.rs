@@ -1155,11 +1155,13 @@ fn draws_the_caption_glyphs() {
     }
 }
 
-/// Both Lucide marks fill the caption's glyph square at every display scale: their topmost and
-/// bottommost inked rows are exactly the maximize box's own rows, with no anti-aliased pixel above
-/// or below them, and their left and right borders are the square's own columns too.
+/// Both Lucide marks stand on the caption's own glyph square at every display scale: their
+/// topmost and bottommost inked rows are exactly the maximize box's own rows, with solid ink on
+/// those rows and no anti-aliased pixel above or below them. The external link's ink is square,
+/// so it meets the square's left and right columns too; the document keeps Lucide's
+/// taller-than-wide page proportions inside them, centered between the columns it does not reach.
 #[test]
-fn lucide_marks_fill_the_maximize_square_at_every_display_scale() {
+fn lucide_marks_stand_on_the_maximize_rows_at_every_display_scale() {
     let bar = [250u8, 250, 250];
     let ink = [56u8, 58, 66];
 
@@ -1195,33 +1197,78 @@ fn lucide_marks_fill_the_maximize_square_at_every_display_scale() {
             let painted = surface.pixels();
             let mut low = (i32::MAX, i32::MAX);
             let mut high = (i32::MIN, i32::MIN);
+            let mut solid_low = (i32::MAX, i32::MAX);
+            let mut solid_high = (i32::MIN, i32::MIN);
             let mut partial = 0usize;
             for (x, y) in (0..side as usize).flat_map(|y| (0..side as usize).map(move |x| (x, y))) {
                 let pixel = painted[(y * side as usize + x) * 4];
                 if pixel != bar[2] {
                     low = (low.0.min(x as i32), low.1.min(y as i32));
                     high = (high.0.max(x as i32), high.1.max(y as i32));
-                    if pixel != ink[2] {
+                    if pixel == ink[2] {
+                        solid_low = (solid_low.0.min(x as i32), solid_low.1.min(y as i32));
+                        solid_high = (solid_high.0.max(x as i32), solid_high.1.max(y as i32));
+                    } else {
                         partial += 1;
                     }
                 }
             }
-            (low.0, low.1, high.0, high.1, partial)
+            (
+                low.0,
+                low.1,
+                high.0,
+                high.1,
+                solid_low.0,
+                solid_low.1,
+                solid_high.0,
+                solid_high.1,
+                partial,
+            )
         };
 
         let maximize = bounds(CaptionButton::Maximize);
-        for kind in [CaptionButton::FullMode, CaptionButton::OpenWith] {
-            let mark = bounds(kind);
+        let link = bounds(CaptionButton::OpenWith);
+        let page = bounds(CaptionButton::FullMode);
+
+        for (name, mark) in [("OpenWith", link), ("FullMode", page)] {
             assert_eq!(
-                (mark.0, mark.1, mark.2, mark.3),
-                (maximize.0, maximize.1, maximize.2, maximize.3),
-                "{dpi}dpi {kind:?} bounds {mark:?} differ from maximize's {maximize:?}"
+                (mark.1, mark.3),
+                (maximize.1, maximize.3),
+                "{dpi}dpi {name} rows {mark:?} differ from maximize's {maximize:?}"
             );
             assert!(
-                mark.4 > 0,
-                "{dpi}dpi {kind:?} is a stroked mark with partial pixels"
+                mark.0 >= maximize.0 && mark.2 <= maximize.2,
+                "{dpi}dpi {name} columns {mark:?} spill past maximize's {maximize:?}"
+            );
+            assert_eq!(
+                (mark.5, mark.7),
+                (maximize.5, maximize.7),
+                "{dpi}dpi {name} has no solid ink on the maximize box's top and bottom rows"
+            );
+            assert!(
+                mark.8 > 0,
+                "{dpi}dpi {name} is a stroked mark with partial pixels"
             );
         }
+
+        // The external link's ink is square and fills the square on both axes.
+        assert_eq!(
+            (link.0, link.2),
+            (maximize.0, maximize.2),
+            "{dpi}dpi the external link's columns {link:?} differ from maximize's {maximize:?}"
+        );
+
+        // The document is a page, not a square stretched across: taller than wide, centered in
+        // the square's columns, its top and bottom on the square's own rows.
+        let (page_wide, page_tall) = (page.2 - page.0, page.3 - page.1);
+        assert!(
+            page_wide < page_tall,
+            "{dpi}dpi the document is {page_wide}x{page_tall}, no longer a taller page"
+        );
+        assert!(
+            (page.0 + page.2 - maximize.0 - maximize.2).abs() <= 1,
+            "{dpi}dpi the document's columns {page:?} are off the square's center {maximize:?}"
+        );
     }
 }
 
