@@ -338,6 +338,21 @@ pub(super) fn selected_item_of_focused_list(
     }
 }
 
+/// Whether the keyboard focus of the supported listing in front is in its file view rather than
+/// its chrome: Everything's list is asked where its own focus is drawn (its search box and toolbar
+/// are the frame's, not the list's), and every other listing's focused element is already read
+/// through UI Automation for an item of its view (see `get_focused_explorer_item`).
+///
+/// Asked only for `Pin Mode → Shortcuts → In-Focus Only`, where a caret in Everything's search box
+/// is not an item focused in the listing even though the list still holds a focused row behind it.
+pub(super) fn the_file_view_holds_the_keyboard() -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    if let Some(frame) = everything::the_everything_frame_of(foreground) {
+        return everything::the_keyboard_is_in_the_list(frame);
+    }
+    true
+}
+
 /// The item Explorer says holds the keyboard focus, as the view reports it.
 pub(super) fn get_focused_explorer_item(resolver: &mut ItemResolver) -> Option<FocusedItemInfo> {
     // Only works when Explorer is the foreground window

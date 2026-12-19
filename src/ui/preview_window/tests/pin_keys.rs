@@ -2450,9 +2450,10 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     use crate::config::config::PinShortcutsMode;
 
     // Global Mode reaches from anywhere; Explorer Only only from a listing in front, whether or
-    // not that listing is followed.
+    // not that listing is followed or has an item focused.
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::Global,
+        false,
         false,
         false,
         false,
@@ -2465,11 +2466,13 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         false,
         false,
         false,
+        false,
         false
     ));
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         false,
+        true,
         true,
         false,
         false,
@@ -2481,6 +2484,7 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         PinShortcutsMode::Global,
         false,
         true,
+        true,
         false,
         true,
         false
@@ -2488,6 +2492,7 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::Global,
         false,
+        true,
         true,
         false,
         true,
@@ -2498,12 +2503,14 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         true,
         false,
         false,
+        false,
         true,
         false
     ));
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         true,
+        false,
         false,
         false,
         true,
@@ -2516,12 +2523,14 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         true,
         true,
         true,
+        true,
         false,
         true
     ));
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         true,
+        false,
         false,
         true,
         false,
@@ -2530,10 +2539,9 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
 }
 
 /// `In-Focus Only` — the default — reaches an unfocused pin only while a supported listing is
-/// in front and the pin follows that listing's focused item (`Follow Selection`), on keyboard
-/// picks and mouse clicks alike: a pin that follows nothing in a listing is not in focus, and
-/// being in a listing alone is not enough. A detached window and an always-on-top pin without
-/// `Affect Always On Top` are still immune.
+/// in front, the pin follows that listing's focused item (`Follow Selection`), and the focus is
+/// on an item of the file view rather than the listing's chrome or an empty folder. A detached
+/// window and an always-on-top pin without `Affect Always On Top` are still immune.
 #[test]
 fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     use crate::config::config::PinShortcutsMode;
@@ -2542,6 +2550,7 @@ fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
         false,
+        true,
         true,
         false,
         false,
@@ -2552,6 +2561,18 @@ fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
         PinShortcutsMode::InFocusOnly,
         true,
         false,
+        true,
+        false,
+        false,
+        true
+    ));
+    // A listing in front with the focus on its chrome — address or search bar, toolbar, navigation
+    // pane, title bar — or in a folder holding no item: not in focus.
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
+        true,
+        false,
         false,
         false,
         true
@@ -2559,6 +2580,7 @@ fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     // A supported listing in front whose focused item the pin follows: in focus.
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
+        true,
         true,
         true,
         false,
@@ -2571,12 +2593,14 @@ fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
         PinShortcutsMode::InFocusOnly,
         true,
         true,
+        true,
         false,
         true,
         false
     ));
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
+        true,
         true,
         true,
         false,
@@ -2587,6 +2611,7 @@ fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     // A detached window is never reached.
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
+        true,
         true,
         true,
         true,

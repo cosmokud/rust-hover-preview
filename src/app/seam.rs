@@ -106,6 +106,9 @@ pub(crate) struct ViewerFacts {
     pin_keys_video: AtomicU64,
     pin_keys_topmost: AtomicBool,
     pin_follows_the_listing: AtomicBool,
+    /// Whether the supported listing in front has an item of its file view focused (see
+    /// `PIN_LISTING_ITEM_FOCUSED`).
+    pin_listing_item_focused: AtomicBool,
     /// Pin-key commands seen since this was last called, one per press, in the order pressed.
     ///
     /// Drained by the preview loop on the same tick that drains the pin key's own counter, so a
@@ -223,6 +226,7 @@ impl ViewerFacts {
             pin_keys_video: AtomicU64::new(0),
             pin_keys_topmost: AtomicBool::new(false),
             pin_follows_the_listing: AtomicBool::new(false),
+            pin_listing_item_focused: AtomicBool::new(false),
             pin_key_presses: [const { AtomicU32::new(0) }; PIN_COMMAND_COUNT],
             pin_win_chords: [const { AtomicU32::new(0) }; PIN_WIN_CHORD_COUNT],
             pin_find_bar_up: AtomicBool::new(false),
@@ -286,6 +290,8 @@ impl ViewerFacts {
         self.pin_keys_video.store(0, Ordering::Relaxed);
         self.pin_keys_topmost.store(false, Ordering::Relaxed);
         self.pin_follows_the_listing.store(false, Ordering::Relaxed);
+        self.pin_listing_item_focused
+            .store(false, Ordering::Relaxed);
         for slot in &self.pin_key_presses {
             slot.store(0, Ordering::Relaxed);
         }
@@ -1884,6 +1890,28 @@ pub(crate) fn publish_the_pin_follows_the_listing(follows: bool) {
 /// it (see `PIN_FOLLOWS_THE_LISTING`).
 pub(crate) fn the_pin_follows_the_listing() -> bool {
     PIN_FOLLOWS_THE_LISTING.load(Ordering::Acquire)
+}
+
+/// Whether the supported listing in front has an item of its file view focused — a row the mouse
+/// selected or the keyboard walked — rather than its navigation pane, address bar, search box,
+/// toolbar, title bar, a press on another program, or a view holding no item at all.
+///
+/// Published by the explorer hook each pinned tick for `Pin Mode → Shortcuts → In-Focus Only`: a
+/// pin following the focused item of a supported listing in front counts as in focus there, and no
+/// press or focus in the listing's chrome does (see `shortcut_reaches_the_pin`).
+pub(crate) static PIN_LISTING_ITEM_FOCUSED: Fact<AtomicBool> =
+    Fact::of(|facts| &facts.pin_listing_item_focused);
+
+/// Tell the pin's shortcut reach whether the listing in front has an item of its file view focused
+/// (see `PIN_LISTING_ITEM_FOCUSED`).
+pub(crate) fn publish_pin_listing_item_focused(focused: bool) {
+    PIN_LISTING_ITEM_FOCUSED.store(focused, Ordering::Release);
+}
+
+/// Whether the listing in front has an item of its file view focused, as the hook last published
+/// it (see `PIN_LISTING_ITEM_FOCUSED`).
+pub(crate) fn the_pin_listing_item_focused() -> bool {
+    PIN_LISTING_ITEM_FOCUSED.load(Ordering::Acquire)
 }
 
 /// The pin's own key commands, one count per command of `PIN_COMMAND_COUNT`, in the order that table

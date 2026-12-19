@@ -17,6 +17,9 @@
 //! `uia_item_from_point` and `uia_item_from_focus`, which is where every walk starts.
 
 use super::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+};
 
 /// The Everything frame a window stands in, where the app previews in that listing.
 ///
@@ -50,6 +53,33 @@ pub(super) fn row_at(
 pub(super) fn focused_row(resolver: &mut ItemResolver, frame: isize) -> Option<ListViewRow> {
     let list = the_list_in(HWND(frame as *mut core::ffi::c_void))?;
     focused_row_in_list(resolver, list)
+}
+
+/// Whether the Everything frame's keyboard focus is in its result list — the rows — rather than
+/// its search box or another control of its own chrome. Asked only where a row is read for the
+/// `In-Focus Only` question, which must not take a caret in the search box for an item focused
+/// in the listing (see `a_listing_item_is_focused`).
+pub(super) fn the_keyboard_is_in_the_list(frame: isize) -> bool {
+    let frame = HWND(frame as *mut core::ffi::c_void);
+    let Some(list) = the_list_in(frame) else {
+        return false;
+    };
+
+    let mut pid = 0u32;
+    let thread = unsafe { GetWindowThreadProcessId(frame, Some(&mut pid)) };
+    if thread == 0 {
+        return false;
+    }
+
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() {
+        return false;
+    }
+
+    !info.hwndFocus.is_invalid() && hwnd_is_same_or_ancestor(info.hwndFocus, list)
 }
 
 /// The file a row's cells name, or nothing where they name none.

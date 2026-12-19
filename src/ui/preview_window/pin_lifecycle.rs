@@ -598,7 +598,7 @@ pub(super) fn pin_shortcuts_explorer_only() -> bool {
 /// Whether the pin mode shortcut is in `In-Focus Only`, the default mode (see
 /// `DEFAULT_PIN_SHORTCUTS_MODE`): the pin key answers a standing pin only while the pin itself
 /// holds the keyboard, while the bubble holds it, or while a supported listing is in front and
-/// the pin follows its focused item (`Update Preview → Follow Selection`).
+/// the pin follows an item focused in its file view (`Update Preview → Follow Selection`).
 #[allow(dead_code)]
 pub(super) fn pin_shortcuts_in_focus_only() -> bool {
     CONFIG
@@ -621,15 +621,16 @@ pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
 
 /// Whether the pin shortcut mode reaches a pin that does not hold the keyboard: in `Global Mode`
 /// from anywhere, in `Explorer Only` while Explorer or another supported listing is in front,
-/// and in `In-Focus Only` while a supported listing is in front and the pin follows its focused
-/// item — `Update Preview → Follow Selection` is on, so the file selected by keyboard or mouse
-/// is the file the pin shows and the pin is the live preview the user is working in — with a
-/// detached window immune to all three and an always-on-top pin reached only where `Affect
-/// Always On Top` says so.
+/// and in `In-Focus Only` while a supported listing is in front, the pin follows its focused
+/// item (`Update Preview → Follow Selection`), and that item is in the listing's file view rather
+/// than its chrome — no toolbar button, navigation pane, address bar, search box, title bar or
+/// empty folder counts (`listing_item_focused`) — with a detached window immune to all three
+/// and an always-on-top pin reached only where `Affect Always On Top` says so.
 pub(super) fn shortcut_reaches_the_pin(
     mode: PinShortcutsMode,
     explorer_focused: bool,
     follow_selection: bool,
+    listing_item_focused: bool,
     detached: bool,
     always_on_top: bool,
     affect_always_on_top: bool,
@@ -637,7 +638,9 @@ pub(super) fn shortcut_reaches_the_pin(
     let mode_reaches = match mode {
         PinShortcutsMode::Global => true,
         PinShortcutsMode::ExplorerOnly => explorer_focused,
-        PinShortcutsMode::InFocusOnly => explorer_focused && follow_selection,
+        PinShortcutsMode::InFocusOnly => {
+            explorer_focused && follow_selection && listing_item_focused
+        }
     };
     global_mode_reaches_the_pin(mode_reaches, detached, always_on_top, affect_always_on_top)
 }

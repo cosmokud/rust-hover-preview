@@ -82,6 +82,15 @@ pub(super) struct PinUpdateWatch {
     /// The item the keyboard was last seen on. What is on it when a watch begins is a
     /// baseline and not a choice.
     pub(super) focused: Option<FocusedItemKey>,
+    /// Whether the supported listing in front has an item of its file view focused, as the focus
+    /// probe last read it (see `focus_items::the_file_view_holds_the_keyboard`). Only
+    /// `Pin Mode → Shortcuts → In-Focus Only` reads this, through `app::seam`.
+    pub(super) focused_listing_item: bool,
+    /// Whether a press that landed on no item of the listing's file view has hidden the focus
+    /// above until a press lands on an item or the focus probe sees one come in: a click on the
+    /// toolbar, navigation pane, address bar, search box, title bar or an empty view is no item,
+    /// even where the list behind it still reports a focused row.
+    pub(super) press_on_no_item: bool,
     /// The place the keyboard's item was read in: the baseline `note_place` measures a
     /// landing against.
     pub(super) place: Option<HoverLocation>,
@@ -133,6 +142,13 @@ pub(super) struct PendingClick {
 }
 
 impl PinUpdateWatch {
+    /// Whether the supported listing in front has an item of its file view focused, as the focus
+    /// probe and the last press read it: the `In-Focus Only` half of the pin shortcut's reach,
+    /// published by the hook as `app::seam::PIN_LISTING_ITEM_FOCUSED`.
+    pub(super) fn listing_item_focused(&self) -> bool {
+        self.focused_listing_item && !self.press_on_no_item
+    }
+
     /// Follow a pin for one tick: whether the file the user has picked while it is up has changed,
     /// and whether the reason is one the settings count.
     ///
@@ -297,6 +313,15 @@ impl PinUpdateWatch {
             self.pending = None;
         }
 
+        // A press starts out saying the user is on no item of the listing's file view — a press in
+        // the toolbar, the navigation pane, the address or search bar, the title bar, an empty
+        // view, one of this app's own windows or another program — and the press answer below
+        // clears it only where the point names an item of the file view (see
+        // `PinUpdateWatch::listing_item_focused`). It holds for `In-Focus Only` alone.
+        if clicked {
+            self.press_on_no_item = true;
+        }
+
         // Whether this tick looks at what the pointer is on, and why. A click is the pointer acting
         // on the view — what it does in Explorer is select, and the file it selected is the pin's to
         // show — and it counts whatever else is on: it is the one reason the setting leaves on when
@@ -435,7 +460,15 @@ impl PinUpdateWatch {
             // `where_the_band_goes_back`). A gap between the rows still reads as no file either way, and
             // so does a folder.
             let under_the_point = get_file_under_cursor(resolver, &pointer);
-            let row = match uia_item_from_point(resolver, pointer.point, false) {
+            let item_at_point = uia_item_from_point(resolver, pointer.point, false);
+            if item_at_point.is_some() {
+                // The press landed on an item of the listing's file view: the user is selecting it,
+                // so `In-Focus Only` counts the listing as in focus at once rather than waiting
+                // out the focus probe's next turn.
+                self.press_on_no_item = false;
+                self.focused_listing_item = true;
+            }
+            let row = match item_at_point {
                 Some(_) => Some(under_the_point.as_deref()),
                 None => under_the_point.as_deref().map(Some),
             };
@@ -620,18 +653,27 @@ impl PinUpdateWatch {
         // another file is a file the user picked as surely as one a click selected: another folder,
         // another tab and another window move the focus onto an item as well, and those are moves
         // this setting does not follow.
-        if is_foreground_explorer()
-            && last_focus_probe.elapsed() >= Duration::from_millis(KEYBOARD_FOCUS_PROBE_MS)
-        {
+        if !is_foreground_explorer() {
+            self.focused_listing_item = false;
+            self.press_on_no_item = false;
+        } else if last_focus_probe.elapsed() >= Duration::from_millis(KEYBOARD_FOCUS_PROBE_MS) {
             *last_focus_probe = Instant::now();
 
-            if let Some(focused) = get_focused_explorer_item(resolver) {
+            let focused_item = get_focused_explorer_item(resolver);
+            let focused_in_view = focused_item.is_some() && the_file_view_holds_the_keyboard();
+            if focused_in_view && !self.focused_listing_item {
+                self.press_on_no_item = false;
+            }
+            self.focused_listing_item = focused_in_view;
+
+            if let Some(focused) = focused_item {
                 let key = FocusedItemKey::new(focused.item.name.clone(), &focused.item.bounds);
                 let changed = self.focused.as_ref() != Some(&key);
                 let known = self.focused.is_some();
                 self.focused = Some(key);
 
                 if changed {
+                    self.press_on_no_item = false;
                     // Why the focus has moved, which is what tells a key the user pressed from a
                     // folder, a tab or a window the user moved to. The place is read for the watch's
                     // first item as much as for a move — a baseline is taken in a place too.
@@ -760,6 +802,8 @@ impl PinUpdateWatch {
             next.focused = self.focused.clone();
             next.place = self.place.clone();
             next.arrived = self.arrived;
+            next.focused_listing_item = self.focused_listing_item;
+            next.press_on_no_item = self.press_on_no_item;
             // The selection the listing holds goes with the listing, for the same reason the
             // keyboard's item does: a swap is the window being shown another file, and what the
             // listing has selected is where it was — so the first pick after one is still a

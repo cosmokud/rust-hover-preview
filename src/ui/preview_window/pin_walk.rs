@@ -1090,7 +1090,8 @@ pub(super) fn show_pin_failure(path: &Path, pin_load: &mut Option<PinLoad>) -> b
 /// it, which is what the listing behind a bubble is being worked in for (see `pin_bubble_pick`).
 /// It is answered only where the keyboard is in Explorer, because anywhere else the key is that
 /// program's — except under `In-Focus Only`, where the listing reaches a bubble only while the
-/// pin follows its focused item (`shortcut_reach`), never merely because a listing is in front;
+/// pin follows an item focused in its file view (`shortcut_reach`), never merely because a
+/// listing is in front or its chrome is focused;
 /// and it is answered wherever it is pressed under `Pin Mode → Shortcuts → Global Mode`, which
 /// is the user saying the shortcut is global rather than the listing's.
 ///

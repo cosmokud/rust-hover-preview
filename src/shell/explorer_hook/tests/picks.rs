@@ -1614,3 +1614,38 @@ fn a_rest_a_menu_already_answered_is_not_a_hover() {
         "nor has one that has not been still for the delay a preview is given"
     );
 }
+
+/// `Pin Mode → Shortcuts → In-Focus Only` counts the listing as in focus only while the probe
+/// saw an item focused in its file view and no press has since landed on the listing's chrome, an
+/// empty view, another program or one of this app's own windows; a swap keeps both facts (see
+/// `PinUpdateWatch::listing_item_focused`).
+#[test]
+fn a_press_on_no_item_hides_the_listings_focus_until_an_item_is_focused() {
+    let mut watch = PinUpdateWatch::default();
+    assert!(!watch.listing_item_focused());
+
+    watch.focused_listing_item = true;
+    assert!(
+        watch.listing_item_focused(),
+        "a probe that saw an item focused is in focus while no press landed elsewhere"
+    );
+
+    watch.press_on_no_item = true;
+    assert!(
+        !watch.listing_item_focused(),
+        "a press on the toolbar, navigation pane, address or search bar, title bar or an empty view is no item"
+    );
+
+    watch.showing = Some(PathBuf::from("one.png"));
+    watch.note_shown(Path::new("two.png"));
+    assert!(
+        !watch.listing_item_focused(),
+        "a swap keeps a press's suppression"
+    );
+
+    watch.press_on_no_item = false;
+    assert!(
+        watch.listing_item_focused(),
+        "and a swap keeps the focused item the probe saw"
+    );
+}

@@ -213,6 +213,7 @@ pub fn run_explorer_hook() {
                     }
                 }
 
+                crate::app::seam::publish_pin_listing_item_focused(false);
                 crate::app::seam::wait_for_the_tray(MEDIUM_SLEEP_MS);
                 continue;
             }
@@ -334,6 +335,7 @@ pub fn run_explorer_hook() {
                 // outright. **A run with a pin key is never one of those**: the pointer is resolved every tick
                 // above, so the name a press is answered with is at most one tick old, and a long sleep would be
                 // a press answered half a second late with whatever was under the hand when it began.
+                crate::app::seam::publish_pin_listing_item_focused(false);
                 crate::app::seam::wait_for_the_tray(if previews_allowed && !pin_may_stand {
                     LONG_SLEEP_MS
                 } else {
@@ -371,6 +373,7 @@ pub fn run_explorer_hook() {
         let pin_up = crate::app::seam::the_pin_is_up();
         if !pin_up {
             pin_front.pin_is_down();
+            crate::app::seam::publish_pin_listing_item_focused(false);
         }
 
         if pin_up {
@@ -473,12 +476,19 @@ pub fn run_explorer_hook() {
                     &mut session.last_keyboard_focus_probe,
                     focus_move,
                 );
+                // What tells `Pin Mode → Shortcuts → In-Focus Only` whether the pin is following an
+                // item focused in the listing in front, rather than the listing's chrome or an
+                // empty view: published every pinned tick, false everywhere else.
+                crate::app::seam::publish_pin_listing_item_focused(
+                    pin_watch.listing_item_focused(),
+                );
             } else {
                 // A pin that follows nothing watches nothing, so that a setting switched back on
                 // begins from what the pin is showing rather than from what the pointer was doing
                 // while it was off. The reading above is still made and still dropped, and dropping
                 // it is the only thing that spends the press bits.
                 pin_watch = PinUpdateWatch::default();
+                crate::app::seam::publish_pin_listing_item_focused(false);
             }
 
             crate::app::seam::wait_for_the_tray(tick_ms);

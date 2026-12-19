@@ -949,8 +949,8 @@ pub(in super::super) fn set_pin_shortcuts_explorer_only() {
 }
 
 /// Select `In-Focus Only`: the pin key answers a standing pin only while the pin itself holds
-/// the keyboard, the bubble holds it, or a foreground listing's focused item is followed by the
-/// pin (`Update Preview → Follow Selection`).
+/// the keyboard, the bubble holds it, or a foreground listing's file view holds a focused item the
+/// pin follows (`Update Preview → Follow Selection`) — never its chrome or an empty folder.
 pub(in super::super) fn set_pin_shortcuts_in_focus_only() {
     set_pin_shortcuts_mode(PinShortcutsMode::InFocusOnly);
 }

@@ -917,13 +917,16 @@ pub fn run_preview_window() {
                     // answers below: a detached window is immune to each, and an always-on-top pin
                     // is reached only where its own `Affect Always On Top` row says so (see
                     // `shortcut_reaches_the_pin`). `In-Focus Only` keeps the pin in focus while a
-                    // supported listing is in front and it follows that listing's focused item
-                    // (`pin_update_enabled`, the `Follow Selection` row), on keyboard picks and
-                    // mouse clicks alike.
+                    // supported listing is in front, it follows that listing's focused item
+                    // (`pin_update_enabled`, the `Follow Selection` row), and the focus is on an
+                    // item of the listing's file view — not its toolbar, navigation pane, address
+                    // or search bar, title bar or an empty folder — on keyboard picks and mouse
+                    // clicks alike (see `app::seam::PIN_LISTING_ITEM_FOCUSED`).
                     let shortcut_reach = shortcut_reaches_the_pin(
                         shortcuts_mode,
                         explorer_focused,
                         pin_update_enabled(),
+                        crate::app::seam::the_pin_listing_item_focused(),
                         crate::app::detach::is_detached(),
                         pin_always_on_top(),
                         pin_shortcuts_global_mode_affect_always_on_top(),
