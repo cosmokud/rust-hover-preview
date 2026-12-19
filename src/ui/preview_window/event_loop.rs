@@ -912,10 +912,11 @@ pub fn run_preview_window() {
                 let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
                 let shortcuts_mode = pin_shortcuts_mode();
                 if pinned() {
-                    // `Global Mode` and `Explorer Only` are what the pin key has beyond the focused
-                    // pin, and the bounds on it are the same for both answers below: a detached
-                    // window is immune to either, and an always-on-top pin is reached only where
-                    // its own `Affect Always On Top` row says so (see `shortcut_reaches_the_pin`).
+                    // `Global Mode`, `Explorer Only` and `In-Focus Only` are what the pin key has
+                    // beyond the focused pin, and the bounds on it are the same for all three
+                    // answers below: a detached window is immune to each, and an always-on-top pin
+                    // is reached only where its own `Affect Always On Top` row says so (see
+                    // `shortcut_reaches_the_pin`).
                     let shortcut_reach = shortcut_reaches_the_pin(
                         shortcuts_mode,
                         explorer_focused,
@@ -930,6 +931,7 @@ pub fn run_preview_window() {
                         // reaches (see `pin_key_restores_bubble` and `pin_bubble_pick`).
                         if pin_key_restores_bubble(
                             true,
+                            shortcuts_mode,
                             explorer_focused,
                             shortcut_reach,
                             pin_bubble::bubble_is_focused(),
@@ -977,11 +979,17 @@ pub fn run_preview_window() {
                             pin_request = Some(end_pin_state(Reason::Closed));
                         }
                     }
-                } else if shortcuts_mode == PinShortcutsMode::ExplorerOnly && !explorer_focused {
-                    // **`Explorer Only` keeps the pin key the listing's.** With no pin up, a press
-                    // in another program does nothing here, exactly as a press of the same key in a
-                    // mode that does not own it; the cold file the hook published is spent so a
-                    // later press in a listing cannot answer with this one's name.
+                } else if matches!(
+                    shortcuts_mode,
+                    PinShortcutsMode::ExplorerOnly | PinShortcutsMode::InFocusOnly
+                ) && !explorer_focused
+                {
+                    // **`Explorer Only` and `In-Focus Only` keep the pin key the listing's.** With
+                    // no pin up, a press in another program does nothing here, exactly as a press
+                    // of the same key in a mode that does not own it; the cold file the hook
+                    // published is spent so a later press in a listing cannot answer with this
+                    // one's name. Raising a pin from a hover in a listing is answered in both
+                    // modes, since there is no pin in focus for `In-Focus Only` to answer yet.
                     let _ = take_the_cold_pins_file();
                 } else if f3d_player::the_press_over_a_model_is_the_engines() {
                     // **A middle press over a model's own window is the engine's**, and not also a

@@ -920,9 +920,10 @@ pub(in super::super) fn set_pin_minimize_to(target: PinMinimizeTo) {
     });
 }
 
-/// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` or
-/// `Explorer Only`. The older boolean switches are kept in step with the choice, so every reader
-/// of either the mode or the booleans sees the one answer the menu bulleted.
+/// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode`,
+/// `Explorer Only` or `In-Focus Only`. The older boolean switches are kept in step with the
+/// choice, so every reader of either the mode or the booleans sees the one answer the menu
+/// bulleted.
 ///
 /// Nothing on screen changes and nothing is rebuilt: the mode is read at the press on the preview
 /// loop, so a pin already up answers its next press the new way. `refresh` is called beside the
@@ -945,6 +946,12 @@ pub(in super::super) fn set_pin_shortcuts_global_mode() {
 /// supported listing is in the foreground.
 pub(in super::super) fn set_pin_shortcuts_explorer_only() {
     set_pin_shortcuts_mode(PinShortcutsMode::ExplorerOnly);
+}
+
+/// Select `In-Focus Only`: the pin key answers a standing pin only while the pin itself holds
+/// the keyboard, or the bubble holds it — no unfocused pin is reached, even in a listing.
+pub(in super::super) fn set_pin_shortcuts_in_focus_only() {
+    set_pin_shortcuts_mode(PinShortcutsMode::InFocusOnly);
 }
 
 /// What a pin that is up does when it loses the focus it held: nothing, or closing it (see

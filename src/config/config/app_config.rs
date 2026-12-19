@@ -223,22 +223,23 @@ pub struct AppConfig {
     /// ticked (see `DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Out of Focus → Affect Always On Top`).
     pub pin_out_of_focus_affect_always_on_top: bool,
-    /// Which windows the pin mode shortcut reaches beyond the focused pin: `Global` or
-    /// `ExplorerOnly` (see `DEFAULT_PIN_SHORTCUTS_MODE` and `Pin Mode → Shortcuts`). The two
-    /// older switches beside it are kept in step with this one.
+    /// Which windows the pin mode shortcut reaches beyond the focused pin: `Global`,
+    /// `ExplorerOnly` or `InFocusOnly` (see `DEFAULT_PIN_SHORTCUTS_MODE` and
+    /// `Pin Mode → Shortcuts`). The two older switches beside it are kept in step with this one.
     pub pin_shortcuts_mode: PinShortcutsMode,
     /// Whether the pin mode shortcut works globally rather than only while a supported listing is
     /// in the foreground: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
-    /// Whether `Explorer Only` is the pin shortcut's mode: on where the app starts, so the pin
-    /// key answers an unfocused pin only while Explorer or another supported listing is in front
-    /// (see `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
+    /// Whether `Explorer Only` is the pin shortcut's mode: off where the app starts, now that
+    /// `In-Focus Only` is the default, so the pin key answers an unfocused pin only while
+    /// Explorer or another supported listing is in front (see
+    /// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
     pub pin_shortcuts_explorer_only: bool,
-    /// Whether the pin shortcut's mode (`Global Mode` or `Explorer Only`) also answers an
-    /// `Always on Top` pin that does not hold the keyboard: on where the app starts, so an
-    /// always-on-top pin is answered like any other pin unless the row beneath the mode is
-    /// unticked (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
+    /// Whether the pin shortcut's mode (`Global Mode`, `Explorer Only` or `In-Focus Only`)
+    /// also answers an `Always on Top` pin that does not hold the keyboard: on where the app
+    /// starts, so an always-on-top pin is answered like any other pin unless the row beneath the
+    /// mode is unticked (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Shortcuts → Affect Always On Top`).
     pub pin_shortcuts_global_mode_affect_always_on_top: bool,
     /// Whether the pin mode shortcut wins over a conflicting Space shortcut of the file on screen
@@ -1176,15 +1177,16 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` when the
-    /// mode or the older `pin_shortcuts_global_mode` switch says so, and `Explorer Only`
-    /// otherwise. The menu and the press both read this one answer, so the bullet and the
-    /// behaviour cannot disagree when a hand-edited file carries the keys inconsistently.
+    /// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode` when
+    /// the mode or the older `pin_shortcuts_global_mode` switch says so, and the mode itself
+    /// otherwise — `Explorer Only` or `In-Focus Only`. The menu and the press both read this
+    /// one answer, so the bullet and the behaviour cannot disagree when a hand-edited file
+    /// carries the keys inconsistently.
     pub fn pin_shortcuts_mode_in_force(&self) -> PinShortcutsMode {
         if self.pin_shortcuts_global_mode || self.pin_shortcuts_mode == PinShortcutsMode::Global {
             PinShortcutsMode::Global
         } else {
-            PinShortcutsMode::ExplorerOnly
+            self.pin_shortcuts_mode
         }
     }
 

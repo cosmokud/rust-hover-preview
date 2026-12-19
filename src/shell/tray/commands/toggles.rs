@@ -603,13 +603,20 @@ pub(in super::super) fn toggle_pin_shortcuts_global_mode() {
     super::setters::set_pin_shortcuts_global_mode();
 }
 
-/// Select `Explorer Only` for the pin mode shortcut, the default radio row below `Global Mode`.
+/// Select `Explorer Only` for the pin mode shortcut, the radio row below `Global Mode`.
 #[allow(dead_code)]
 pub(in super::super) fn toggle_pin_shortcuts_explorer_only() {
     super::setters::set_pin_shortcuts_explorer_only();
 }
 
-/// Whether `Global Mode` or `Explorer Only` also reaches an `Always on Top` pin, from
+/// Select `In-Focus Only` for the pin mode shortcut, the default radio row below `Explorer
+/// Only`.
+#[allow(dead_code)]
+pub(in super::super) fn toggle_pin_shortcuts_in_focus_only() {
+    super::setters::set_pin_shortcuts_in_focus_only();
+}
+
+/// Whether the pin mode shortcut's mode in force also reaches an `Always on Top` pin, from
 /// `Pin Mode → Shortcuts → Affect Always On Top`.
 ///
 /// Read at the press on the preview loop beside the mode itself, so nothing on screen is

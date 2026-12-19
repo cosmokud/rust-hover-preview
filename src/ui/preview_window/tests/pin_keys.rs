@@ -768,23 +768,48 @@ fn the_keyboard_is_dropped_on_every_road_out_of_a_pin() {
 /// The second press of the pin mode shortcut takes pin mode down again — the same close `Esc`
 /// and the close button ask for — in the focused case it always had, and from wherever the user
 /// is working under `Global Mode`. A bubble is the collapsed half: the key that put it away brings
-/// it back where the keyboard is in Explorer, and anywhere under `Global Mode`.
+/// it back where the keyboard is in Explorer under `Explorer Only`, anywhere under `Global
+/// Mode`, and under `In-Focus Only` only where the bubble itself holds the keyboard.
 #[test]
 fn the_pin_key_closes_a_standing_pin_and_brings_a_bubble_back() {
+    use crate::config::config::PinShortcutsMode;
+
     // The bubble: answered where the listing is in front, and anywhere under `Global Mode`.
-    assert!(pin_key_restores_bubble(true, true, false, false));
+    assert!(pin_key_restores_bubble(
+        true,
+        PinShortcutsMode::ExplorerOnly,
+        true,
+        false,
+        false
+    ));
     assert!(
-        !pin_key_restores_bubble(true, false, false, false),
+        !pin_key_restores_bubble(
+            true,
+            PinShortcutsMode::ExplorerOnly,
+            false,
+            false,
+            false
+        ),
         "a bubble behind another program is not brought back by a key that program's without Global Mode"
     );
     assert!(
-        pin_key_restores_bubble(true, false, true, false),
+        pin_key_restores_bubble(true, PinShortcutsMode::Global, false, true, false),
         "Global Mode brings a bubble back from wherever the shortcut is pressed"
     );
-    assert!(!pin_key_restores_bubble(false, true, true, false));
+    assert!(!pin_key_restores_bubble(
+        false,
+        PinShortcutsMode::Global,
+        true,
+        true,
+        false
+    ));
     assert!(
-        !pin_key_restores_bubble(true, true, true, true),
+        !pin_key_restores_bubble(true, PinShortcutsMode::Global, true, true, true),
         "a bubble that holds the keyboard answers its own Space, so the counted press is not answered twice"
+    );
+    assert!(
+        !pin_key_restores_bubble(true, PinShortcutsMode::InFocusOnly, true, false, false),
+        "In-Focus Only leaves a bubble behind the listing alone until the bubble itself is focused"
     );
 
     // The standing pin: a pin the user is in closes on the key with `Global Mode` off, and one
@@ -2483,6 +2508,43 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     ));
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
+        true,
+        true,
+        false,
+        true
+    ));
+}
+
+/// `In-Focus Only` — the default — never reaches a pin that does not hold the keyboard: neither
+/// in a foreground listing nor under `Affect Always On Top`, and a focused pin still answers its
+/// own key.
+#[test]
+fn in_focus_only_never_reaches_an_unfocused_pin() {
+    use crate::config::config::PinShortcutsMode;
+
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
+        false,
+        false,
+        true
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
+        false,
+        true,
+        true
+    ));
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
         true,
         true,
         false,

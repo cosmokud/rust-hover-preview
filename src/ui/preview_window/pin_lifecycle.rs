@@ -559,9 +559,9 @@ pub(super) fn cold_pin_invocation_allowed() -> bool {
     a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
 }
 
-/// Which of `Pin Mode → Shortcuts`' two radio answers is in force: `Global Mode` or
-/// `Explorer Only` (see `PinShortcutsMode`). Read at the press, so moving the answer under a pin
-/// that is up costs nothing and changes what its next press does.
+/// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode`,
+/// `Explorer Only` or `In-Focus Only` (see `PinShortcutsMode`). Read at the press, so moving the
+/// answer under a pin that is up costs nothing and changes what its next press does.
 pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
     CONFIG
         .lock()
@@ -572,7 +572,7 @@ pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
 /// Whether the pin mode shortcut is in `Global Mode`, as `Pin Mode → Shortcuts → Global Mode`
 /// has it.
 ///
-/// Off where the app starts, because `Explorer Only` is the default mode; on, pressing the pin
+/// Off where the app starts, because `In-Focus Only` is the default mode; on, pressing the pin
 /// key again closes a standing pin — or brings a bubble back — from wherever the user is working,
 /// in `Pin Mode Only` and in `Both Mode` alike (see `pin_key_closes_the_pin` and
 /// `pin_key_restores_bubble`).
@@ -584,7 +584,7 @@ pub(super) fn pin_shortcuts_global_mode() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
 }
 
-/// Whether the pin mode shortcut is in `Explorer Only`, the default mode (see
+/// Whether the pin mode shortcut is in `Explorer Only` (see
 /// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY`): the pin key answers a focused pin as always and an
 /// unfocused pin only while Explorer or another supported file listing is in the foreground.
 #[allow(dead_code)]
@@ -593,6 +593,17 @@ pub(super) fn pin_shortcuts_explorer_only() -> bool {
         .lock()
         .map(|config| config.pin_shortcuts_mode_in_force() == PinShortcutsMode::ExplorerOnly)
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY)
+}
+
+/// Whether the pin mode shortcut is in `In-Focus Only`, the default mode (see
+/// `DEFAULT_PIN_SHORTCUTS_MODE`): the pin key answers a standing pin only while the pin itself
+/// holds the keyboard, or while the bubble holds it, and an unfocused pin is never reached.
+#[allow(dead_code)]
+pub(super) fn pin_shortcuts_in_focus_only() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_shortcuts_mode_in_force() == PinShortcutsMode::InFocusOnly)
+        .unwrap_or(DEFAULT_PIN_SHORTCUTS_MODE == PinShortcutsMode::InFocusOnly)
 }
 
 /// Whether the current `Shortcuts` mode also answers a pin whose `Always on Top` row is on, as
@@ -609,8 +620,9 @@ pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
 
 /// Whether the pin shortcut mode reaches a pin that does not hold the keyboard: in `Global Mode`
 /// from anywhere, in `Explorer Only` while Explorer or another supported listing is in front,
-/// with a detached window immune to both and an always-on-top pin reached only where `Affect
-/// Always On Top` says so.
+/// and in `In-Focus Only` never — the pin that holds the keyboard answers its own key there,
+/// with a detached window immune to all three and an always-on-top pin reached only where
+/// `Affect Always On Top` says so.
 pub(super) fn shortcut_reaches_the_pin(
     mode: PinShortcutsMode,
     explorer_focused: bool,
@@ -621,6 +633,7 @@ pub(super) fn shortcut_reaches_the_pin(
     let mode_reaches = match mode {
         PinShortcutsMode::Global => true,
         PinShortcutsMode::ExplorerOnly => explorer_focused,
+        PinShortcutsMode::InFocusOnly => false,
     };
     global_mode_reaches_the_pin(mode_reaches, detached, always_on_top, affect_always_on_top)
 }

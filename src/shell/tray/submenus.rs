@@ -26,10 +26,10 @@ use super::ids::{
     ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
     ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
-    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
-    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES,
-    OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
-    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP, ID_TRAY_PIN_SHORTCUTS_IN_FOCUS_ONLY,
+    ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK,
+    OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES,
+    TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -556,6 +556,7 @@ pub(super) fn pin_shortcuts_mode_label(choice: PinShortcutsMode) -> String {
     let label = match choice {
         PinShortcutsMode::Global => crate::lang::tr!("tray.pin_shortcuts_global_mode"),
         PinShortcutsMode::ExplorerOnly => crate::lang::tr!("tray.pin_shortcuts_explorer_only"),
+        PinShortcutsMode::InFocusOnly => crate::lang::tr!("tray.pin_shortcuts_in_focus_only"),
     };
 
     default_label(&label, choice == DEFAULT_PIN_SHORTCUTS_MODE)
@@ -569,6 +570,10 @@ pub(super) fn pin_shortcuts_explorer_only_label() -> String {
     pin_shortcuts_mode_label(PinShortcutsMode::ExplorerOnly)
 }
 
+pub(super) fn pin_shortcuts_in_focus_only_label() -> String {
+    pin_shortcuts_mode_label(PinShortcutsMode::InFocusOnly)
+}
+
 pub(super) fn pin_shortcuts_prioritize_label() -> String {
     crate::lang::tr!("tray.pin_shortcuts_prioritize")
 }
@@ -576,16 +581,17 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// The `Shortcuts` submenu: the switches of the pin mode shortcut's own behaviour, hung under
 /// `Pin Mode` below `Always on Top` and above `Out of Focus`.
 ///
-/// The two radio answers of the pin key's reach come first: `Global Mode`, in which pressing the
-/// pin key again closes a standing pin (or brings a bubble back) from wherever the user happens
-/// to be, and `Explorer Only` (the default), in which the same answer is given only while
-/// Explorer or another supported listing is in the foreground — in `Pin Mode Only` and in `Both
-/// Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a Space the file
-/// has a shortcut for stays the file's; on, the pin key is the pin's own wherever the two collide
-/// and those shortcuts are disabled. Last is `Affect Always On Top`, on where the app starts and
-/// applying to both modes: ticked, the mode also reaches a pin whose `Always on Top` row is on;
-/// unticked, such a pin is answered only while it holds the keyboard — the same immunity a
-/// detached window has.
+/// The three radio answers of the pin key's reach come first: `Global Mode`, in which pressing
+/// the pin key again closes a standing pin (or brings a bubble back) from wherever the user
+/// happens to be, `Explorer Only`, in which the same answer is given only while Explorer or
+/// another supported listing is in the foreground, and `In-Focus Only` (the default), in which
+/// only the pin that holds the keyboard (or a focused bubble) is answered — in `Pin Mode Only`
+/// and in `Both Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a
+/// Space the file has a shortcut for stays the file's; on, the pin key is the pin's own wherever
+/// the two collide and those shortcuts are disabled. Last is `Affect Always On Top`, on where
+/// the app starts and applying to all three modes: ticked, the mode also reaches a pin whose
+/// `Always on Top` row is on; unticked, such a pin is answered only while it holds the keyboard —
+/// the same immunity a detached window has.
 pub(super) fn append_pin_shortcuts_menu(
     parent: HMENU,
     mode: PinShortcutsMode,
@@ -616,6 +622,12 @@ pub(super) fn append_pin_shortcuts_menu(
         mode_flag(PinShortcutsMode::ExplorerOnly),
         ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY,
         &pin_shortcuts_explorer_only_label(),
+    );
+    append_labeled_item(
+        menu,
+        mode_flag(PinShortcutsMode::InFocusOnly),
+        ID_TRAY_PIN_SHORTCUTS_IN_FOCUS_ONLY,
+        &pin_shortcuts_in_focus_only_label(),
     );
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     append_labeled_item(

@@ -1018,10 +1018,10 @@ impl AppConfig {
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pin_ctrl_right_click_menu") {
             self.pin_ctrl_right_click_menu = value;
         }
-        // Which of `Pin Mode → Shortcuts`' two radio answers is in force. The mode has a key of
+        // Which of `Pin Mode → Shortcuts`' three radio answers is in force. The mode has a key of
         // its own now; a file written before it holds the older `pin_shortcuts_global_mode`
         // switch (and possibly `pin_shortcuts_explorer_only`), which are read as the same choice.
-        // A file naming neither starts at `Explorer Only`, the mode the app starts at.
+        // A file naming neither starts at `In-Focus Only`, the mode the app starts at.
         let mode_key = ini
             .get(CONFIG_SECTION, "pin_shortcuts_mode")
             .and_then(|value| PinShortcutsMode::from_str(&value));
