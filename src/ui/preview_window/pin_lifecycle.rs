@@ -1219,10 +1219,21 @@ pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 ///
 /// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
 /// the mode a repin asked for where one is owed, the standing pin's own where one stands and
-/// none is owed (a swap's second take-up of the same pin), and the setting where no pin stands.
-/// Put back to the setting's mode at a pin's end (`forget_the_pins_document_mode`), where no
-/// pin stands to have a mode of its own.
+/// none is owed (a swap's second take-up of the same pin), and the effective default where no
+/// pin stands (`pinned_document_starts_full`, including the solo pin mode gate). Put back to
+/// that default at a pin's end (`forget_the_pins_document_mode`), where no pin stands to have
+/// a mode of its own.
 pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
+
+/// Whether a document pin taken up now starts in `Full Mode`: the `Full Mode` row, except in
+/// a solo pin mode where `Solo Pin Mode` has to be on as well (see
+/// `AppConfig::pinned_document_starts_full`).
+///
+/// The fallback for a poisoned configuration lock is `true`: a lock another thread's panic
+/// poisoned leaves the mode where the settings start it rather than silently changing it.
+fn a_new_pins_document_is_full() -> bool {
+    a_pin_gate_answers_true(|config| config.pinned_document_starts_full())
+}
 
 /// The mode the next take-up starts in, where a repin has asked for one (see
 /// `note_the_next_pins_document_mode`): taken by the take-up that follows it, so an ordinary
@@ -1251,8 +1262,9 @@ pub(super) fn the_pinned_document_is_full() -> bool {
 }
 
 /// The document mode a take-up in flight starts in: the standing pin's own where one
-/// stands (a swap), and the mode the next take-up starts in where none does — the setting,
-/// or a repin's ask (see `the_pinned_document_is_full` and `the_next_take_ups_document_mode`).
+/// stands (a swap), and the mode the next take-up starts in where none does — the effective
+/// default or a repin's ask (see `the_pinned_document_is_full` and
+/// `the_next_take_ups_document_mode`).
 /// Asked where a pin is being built and its own fact is not written yet: the placeholder
 /// swap at its take-up, and the kind a cold pin's stand-in anticipates for it.
 pub(super) fn the_take_ups_document_mode() -> bool {
@@ -1264,13 +1276,14 @@ pub(super) fn the_take_ups_document_mode() -> bool {
 }
 
 /// The mode the next take-up starts in, without taking it: the mode a repin has asked for
-/// where one is owed, and the setting where none is (see `PIN_FULL_MODE_NEXT`).
+/// where one is owed, and the effective default where none is (see `PIN_FULL_MODE_NEXT` and
+/// `pinned_document_starts_full`).
 pub(super) fn the_next_take_ups_document_mode() -> bool {
     PIN_FULL_MODE_NEXT
         .lock()
         .ok()
         .and_then(|next| *next)
-        .unwrap_or_else(crate::engines::pdf_viewer::pdf_full_mode)
+        .unwrap_or_else(a_new_pins_document_is_full)
 }
 
 /// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
@@ -1281,7 +1294,7 @@ pub(crate) fn set_the_pins_document_full(full: bool) {
     PIN_DOCUMENT_FULL.store(full, Ordering::Release);
 }
 
-/// Put the pin's document mode back to the setting's, where no pin stands.
+/// Put the pin's document mode back to the effective default, where no pin stands.
 ///
 /// Written at a pin's end (`pin_window::end_pin`), beside the published copies of whether
 /// a pin is up. **Order-checked against the repin**: a repin's ask ends the pin first and
@@ -1291,7 +1304,7 @@ pub(crate) fn set_the_pins_document_full(full: bool) {
 /// likewise untouched: no end intervenes between a swap's two take-ups, and the standing
 /// pin's own mode carries across it (see `begin_a_take_up`).
 pub(super) fn forget_the_pins_document_mode() {
-    set_the_pins_document_full(crate::engines::pdf_viewer::pdf_full_mode());
+    set_the_pins_document_full(a_new_pins_document_is_full());
 }
 
 /// Ask for the next take-up to start in `full` rather than in the setting's mode: a repin,
@@ -1315,8 +1328,9 @@ pub(super) fn clear_the_next_pins_document_mode() {
 
 /// Begin a take-up: the pin's document mode becomes the mode this take-up starts in — the
 /// mode a repin asked for where one is owed, taken here so it answers exactly one take-up;
-/// the standing pin's own where none is owed and a pin already stands; and the setting where
-/// no pin stands (see `PIN_FULL_MODE_NEXT` and `the_pinned_document_is_full`).
+/// the standing pin's own where none is owed and a pin already stands; and the effective
+/// default where no pin stands (see `PIN_FULL_MODE_NEXT`, `the_pinned_document_is_full` and
+/// `pinned_document_starts_full`).
 ///
 /// **The standing pin's own, where one stands**: a swap's install queues a second take-up
 /// (`PreviewMessage::Pin`) for the file it has just installed onto the pin that is up, and
@@ -1335,7 +1349,7 @@ pub(super) fn begin_a_take_up() {
     let full = match noted {
         Some(full) => full,
         None if pinned() => the_pinned_document_is_full(),
-        None => crate::engines::pdf_viewer::pdf_full_mode(),
+        None => a_new_pins_document_is_full(),
     };
     set_the_pins_document_full(full);
 }

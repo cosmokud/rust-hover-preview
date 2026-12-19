@@ -1567,6 +1567,117 @@ fn preview_mode_and_toggle_key_target_default_and_round_trip_through_ini() {
     assert!(pin_off.hover_gate_allows() && !pin_off.pin_gate_allows());
 }
 
+/// `Document → Pin Mode → Solo Pin Mode` starts off, round-trips through the file, and only the
+/// gate combinations where a hand-invoked cold pin is the only preview available are its solo pin
+/// mode: `Pin Mode Only` with the pin gate on, or `Both` with the hover gate off and the pin gate
+/// on. A fresh document pin starts whole exactly when `Full Mode` is on and either the run is not
+/// such a solo pin mode or `Solo Pin Mode` is on.
+#[test]
+fn solo_pin_mode_defaults_off_and_decides_only_the_hand_invoked_pin_gates() {
+    let defaults = AppConfig::default();
+    assert_eq!(defaults.solo_pin_mode, DEFAULT_SOLO_PIN_MODE);
+    assert!(
+        !defaults.solo_pin_mode,
+        "`Solo Pin Mode` starts off: the new hand-invoked pin behaviour is the single-page preview"
+    );
+    assert!(defaults.pinned_document_starts_full());
+
+    for mode in [
+        PreviewMode::Both,
+        PreviewMode::HoverPromotion,
+        PreviewMode::HoverOnly,
+        PreviewMode::PinOnly,
+    ] {
+        for target in [
+            ToggleKeyTarget::HoverOnly,
+            ToggleKeyTarget::Both,
+            ToggleKeyTarget::PinOnly,
+        ] {
+            for preview_enabled in [false, true] {
+                for pin_enabled in [false, true] {
+                    let config = AppConfig {
+                        preview_mode: mode,
+                        toggle_key_target: target,
+                        preview_enabled,
+                        pin_enabled,
+                        ..AppConfig::default()
+                    };
+                    let solo = !config.hover_gate_allows() && config.cold_pin_gate_allows();
+                    assert_eq!(
+                        config.only_a_hand_invoked_pin_is_available(),
+                        solo,
+                        "solo pin mode for {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
+                    );
+                    assert_eq!(
+                        config.pinned_document_starts_full(),
+                        !solo,
+                        "a fresh document pin starts whole outside solo pin mode, and as the page in it {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
+                    );
+                    let on = AppConfig {
+                        solo_pin_mode: true,
+                        ..config.clone()
+                    };
+                    assert!(
+                        on.pinned_document_starts_full(),
+                        "with Solo Pin Mode on, Full Mode decides it again {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
+                    );
+                    let full_off = AppConfig {
+                        pdf_full_mode: false,
+                        ..config
+                    };
+                    assert!(
+                        !full_off.pinned_document_starts_full(),
+                        "Full Mode off starts every fresh document pin as the page {mode:?}/{target:?} hover={preview_enabled} pin={pin_enabled}"
+                    );
+                }
+            }
+        }
+    }
+
+    // The two solo pin modes the tray describes: Both with the hover gate off and the pin gate
+    // standing, and Pin Mode Only with the pin gate standing.
+    let both_hover_off = AppConfig {
+        preview_mode: PreviewMode::Both,
+        preview_enabled: false,
+        pin_enabled: true,
+        ..AppConfig::default()
+    };
+    assert!(both_hover_off.only_a_hand_invoked_pin_is_available());
+    assert!(!both_hover_off.pinned_document_starts_full());
+    let pin_only = AppConfig {
+        preview_mode: PreviewMode::PinOnly,
+        pin_enabled: true,
+        ..AppConfig::default()
+    };
+    assert!(pin_only.only_a_hand_invoked_pin_is_available());
+    assert!(!pin_only.pinned_document_starts_full());
+
+    // Hover Preview + Promotion has no cold pin: with its hover gate off nothing at all can be
+    // raised, so it is not a solo pin mode however its pin gate stands.
+    let promotion_hover_off = AppConfig {
+        preview_mode: PreviewMode::HoverPromotion,
+        preview_enabled: false,
+        pin_enabled: true,
+        ..AppConfig::default()
+    };
+    assert!(!promotion_hover_off.only_a_hand_invoked_pin_is_available());
+
+    // And the setting round-trips through the file.
+    let config = AppConfig {
+        solo_pin_mode: true,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&config.to_ini());
+    let mut read_back = Ini::new();
+    read_back.read(text).expect("valid ini");
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "solo_pin_mode"),
+        Some("true".to_string())
+    );
+    let read_back = read_file(&mut read_back);
+    assert!(read_back.solo_pin_mode);
+}
+
 /// The pin gate is stranded exactly under `Both` with the hover-only target and the pin gate
 /// off: that target cannot turn the pin gate and has no tray row of its own. Repair restores
 /// the pin gate alone, and every other state keeps its pin gate as it stood.

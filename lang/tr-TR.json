@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Kısayollar ({keys})",
   "tray.shuffle": "Karıştır",
   "tray.silent_auto_update": "Sessiz Otomatik Güncelleme",
+  "tray.solo_pin_mode": "Solo Sabitleme Modu",
   "tray.system": "Sistem (v{version})",
   "tray.text_dont_preview_secrets": "Gizli Dosyaları Önizleme",
   "tray.text_show_extensionless": "Uzantısız Tüm Dosyaları Önizle",

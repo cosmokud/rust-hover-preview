@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Горячие клавиши ({keys})",
   "tray.shuffle": "Перемешать",
   "tray.silent_auto_update": "Тихое автообновление",
+  "tray.solo_pin_mode": "Режим одиночного закрепления",
   "tray.system": "Система (v{version})",
   "tray.text_dont_preview_secrets": "Не показывать секретные файлы",
   "tray.text_show_extensionless": "Показывать все файлы без расширения",

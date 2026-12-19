@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Shortcuts ({keys})",
   "tray.shuffle": "Shuffle",
   "tray.silent_auto_update": "Silent Auto-Update",
+  "tray.solo_pin_mode": "Solo Pin Mode",
   "tray.system": "System (v{version})",
   "tray.text_dont_preview_secrets": "Don't Preview Secret Files",
   "tray.text_show_extensionless": "Preview All Extensionless",

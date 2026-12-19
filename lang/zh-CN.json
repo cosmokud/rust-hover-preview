@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "快捷键 ({keys})",
   "tray.shuffle": "随机播放",
   "tray.silent_auto_update": "静默自动更新",
+  "tray.solo_pin_mode": "单独固定模式",
   "tray.system": "系统（v{version}）",
   "tray.text_dont_preview_secrets": "不预览机密文件",
   "tray.text_show_extensionless": "预览所有无扩展名文件",

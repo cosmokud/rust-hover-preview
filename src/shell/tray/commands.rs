@@ -66,9 +66,10 @@ pub(super) use toggles::{
     toggle_pin_update_on_hover, toggle_preview_type, toggle_prioritize_keyboard,
     toggle_q_dir_previews, toggle_remember_audio_volume, toggle_remember_video_volume,
     toggle_render_html, toggle_respect_away_timer, toggle_run_as_administrator,
-    toggle_silent_auto_update, toggle_startup, toggle_text_dont_preview_secrets,
-    toggle_text_show_extensionless, toggle_trigger_key_affect_pin_mode, toggle_trigger_key_enabled,
-    toggle_video_engine_fallback, toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily,
+    toggle_silent_auto_update, toggle_solo_pin_mode, toggle_startup,
+    toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
+    toggle_trigger_key_affect_pin_mode, toggle_trigger_key_enabled, toggle_video_engine_fallback,
+    toggle_video_hw_accel, toggle_video_subtitles, MetadataFamily,
 };
 
 // The four that turn an id back into the choice it was listed for. No window proc asks for

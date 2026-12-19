@@ -211,7 +211,7 @@ mod tests {
             crate::app::seam::the_pin_is_up(),
             "the tray copy stands before the end, whatever the window is"
         );
-        let setting = crate::engines::pdf_viewer::pdf_full_mode();
+        let setting = crate::config::snapshot().pdf_full_mode;
         super::super::pin_lifecycle::set_the_pins_document_full(!setting);
 
         end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));

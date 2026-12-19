@@ -326,6 +326,18 @@ pub const DEFAULT_METADATA_MAKER_NOTES: bool = false;
 /// Read where a document would be asked for and where one would be let go of, so a row moved under a
 /// pin that is up takes effect on the tick that follows it.
 pub const DEFAULT_PDF_FULL_MODE: bool = true;
+/// Whether a fresh document pin in a **solo pin mode** starts in `Full Mode` — the `Preview
+/// Settings → Document → Pin Mode → Solo Pin Mode` row, off where the app starts.
+///
+/// A solo pin mode is a run where no hover can be raised and a pin can still be taken up by
+/// hand (`Pin Mode Only` with the pin gate on, or `Both Mode` with the hover gate off and the
+/// pin gate on — not `Hover Preview + Promotion`, which has no cold pin to take up). **Off,
+/// the new behaviour and the default**, pressing the pin key in that run starts a document as
+/// the single page this app reads and draws itself, the fast preview a hover of the same file
+/// shows; **on, the previous behaviour**, `Full Mode` decides it as it does in every other
+/// run. Neither answer touches a pin already standing, and a standing document pin's own
+/// right-click menu still swaps that pin into the other mode.
+pub const DEFAULT_SOLO_PIN_MODE: bool = false;
 /// Master switch for user-defined custom preview presets; false routes all files to built-in previewers.
 pub const DEFAULT_CUSTOM_PREVIEW_ENABLED: bool = true;
 /// How long the pointer rests on a file before a preview is put up for it, in

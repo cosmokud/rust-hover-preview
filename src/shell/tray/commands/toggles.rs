@@ -909,6 +909,24 @@ pub(in super::super) fn toggle_pdf_full_mode() {
     refresh_preview();
 }
 
+/// Whether a fresh document pin in a solo pin mode starts in Chromium's viewer — `Preview
+/// Settings → Document → Pin Mode → Solo Pin Mode`, off where the app starts.
+///
+/// Off, the new behaviour and the default, a pin pressed into being where no hover can be raised
+/// and only a hand-invoked pin is available (see `only_a_hand_invoked_pin_is_available`) starts
+/// its document as the single fast page this app draws itself. On, the previous behaviour,
+/// `Full Mode` decides it as it does in every other run. **The row is only where a fresh pin's
+/// mode starts**, read at the next take-up and at a pin's end: it moves no pin already standing,
+/// and a standing document pin's own right-click menu still swaps that pin over. Nothing is
+/// closed and nothing is rebuilt on screen, so the reload `ConfigChanged` wakes each process
+/// with puts the new value where the next take-up reads it (see `pinned_document_starts_full`).
+pub(in super::super) fn toggle_solo_pin_mode() {
+    commit_config(|config| {
+        config.solo_pin_mode = !config.solo_pin_mode;
+    });
+    refresh_preview();
+}
+
 /// The switch above a sound's levels: whether a file's measured loudness is brought to one level
 /// before it is played, which is read where a player is started the way the level
 /// beside it is — nothing on screen is rebuilt, and a sound already playing is left where it is.

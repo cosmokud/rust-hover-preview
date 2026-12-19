@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Scorciatoie ({keys})",
   "tray.shuffle": "Ordine casuale",
   "tray.silent_auto_update": "Aggiornamento automatico silenzioso",
+  "tray.solo_pin_mode": "Modalità blocco singolo",
   "tray.system": "Sistema (v{version})",
   "tray.text_dont_preview_secrets": "Non visualizzare file segreti",
   "tray.text_show_extensionless": "Visualizza tutti senza estensione",

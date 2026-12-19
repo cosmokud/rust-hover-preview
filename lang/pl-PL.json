@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Skróty ({keys})",
   "tray.shuffle": "Losowo",
   "tray.silent_auto_update": "Cicha automatyczna aktualizacja",
+  "tray.solo_pin_mode": "Tryb przypinania solo",
   "tray.system": "System (v{version})",
   "tray.text_dont_preview_secrets": "Nie twórz podglądu plików z sekretami",
   "tray.text_show_extensionless": "Podglądaj wszystkie pliki bez rozszerzenia",

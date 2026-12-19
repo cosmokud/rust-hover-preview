@@ -760,6 +760,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "solo_pin_mode",
+            Some(self.solo_pin_mode.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "custom_preview_enabled",
             Some(self.custom_preview_enabled.to_string()),
         );
@@ -1705,6 +1710,9 @@ impl AppConfig {
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "pdf_full_mode") {
             self.pdf_full_mode = value;
+        }
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "solo_pin_mode") {
+            self.solo_pin_mode = value;
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "custom_preview_enabled") {
             self.custom_preview_enabled = value;

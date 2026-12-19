@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Pintasan ({keys})",
   "tray.shuffle": "Acak",
   "tray.silent_auto_update": "Pembaruan Otomatis Senyap",
+  "tray.solo_pin_mode": "Mode Pin Solo",
   "tray.system": "Sistem (v{version})",
   "tray.text_dont_preview_secrets": "Jangan Pratinjau File Rahasia",
   "tray.text_show_extensionless": "Pratinjau Semua Tanpa Ekstensi",

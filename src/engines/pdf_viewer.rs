@@ -1242,23 +1242,6 @@ pub(crate) fn pdf_autofocus() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether a pinned document is handed to Chromium's own viewer — `Preview Settings → Document → Pin Mode
-/// → Full Mode`, on where the app starts (see `DEFAULT_PDF_FULL_MODE`).
-///
-/// **A setting of where a pin's mode starts, never a switch thrown under one that stands**: it is read
-/// at a take-up (`begin_a_take_up`) and at a pin's end (`forget_the_pins_document_mode`), and nowhere
-/// that would move a pin already up. A row moved while a pin stands is answered by the next pin taken
-/// up — in this process' or a detached window's — rather than by that pin (see
-/// `the_pinned_document_is_full`). Off, there is no viewer on any road a pin begun in that mode takes:
-/// the band is the single page this app reads and draws itself, which is what a hover of the same file
-/// shows — no ask, no window, no browser.
-pub(crate) fn pdf_full_mode() -> bool {
-    crate::CONFIG
-        .lock()
-        .map(|config| config.pdf_full_mode)
-        .unwrap_or(true)
-}
-
 /// Whether a walk from the document a pin is showing to the document it is about to show is a
 /// navigation of the browser standing in the band rather than a browser taken down and another
 /// begun — which is the whole of what makes a step of a walk read as one document replacing another

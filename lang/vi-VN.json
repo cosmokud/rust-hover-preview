@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "Phím tắt ({keys})",
   "tray.shuffle": "Xáo trộn",
   "tray.silent_auto_update": "Tự động cập nhật im lặng",
+  "tray.solo_pin_mode": "Chế độ ghim đơn",
   "tray.system": "Hệ thống (v{version})",
   "tray.text_dont_preview_secrets": "Không xem trước tệp bí mật",
   "tray.text_show_extensionless": "Xem trước mọi tệp không có phần mở rộng",

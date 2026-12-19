@@ -22,12 +22,13 @@ use super::defaults::{
     DEFAULT_PREVIEW_SCALE_PERCENT, DEFAULT_Q_DIR_PREVIEWS, DEFAULT_REMEMBER_AUDIO_VOLUME,
     DEFAULT_REMEMBER_VIDEO_VOLUME, DEFAULT_RENDER_HTML, DEFAULT_RESPECT_AWAY_TIMER,
     DEFAULT_RUN_AS_ADMINISTRATOR, DEFAULT_SAME_FILE_REHOVER_DELAY_MS, DEFAULT_SETTLING_DELAY_MS,
-    DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SPINNER_DELAY_MS, DEFAULT_TEXT_DONT_PREVIEW_SECRETS,
-    DEFAULT_TEXT_FONT_SCALE_PERCENT, DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS,
-    DEFAULT_TEXT_SHOW_EXTENSIONLESS, DEFAULT_TICK_MS, DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE,
-    DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE, DEFAULT_VIDEO_ENGINE_FALLBACK,
-    DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT, DEFAULT_VIDEO_SUBTITLES,
-    DEFAULT_VIDEO_VOLUME, DEFAULT_WEBP_PLAYBACK_FPS, DEFAULT_WORDCRAFT_PATH,
+    DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SOLO_PIN_MODE, DEFAULT_SPINNER_DELAY_MS,
+    DEFAULT_TEXT_DONT_PREVIEW_SECRETS, DEFAULT_TEXT_FONT_SCALE_PERCENT,
+    DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS, DEFAULT_TEXT_SHOW_EXTENSIONLESS, DEFAULT_TICK_MS,
+    DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE, DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE,
+    DEFAULT_VIDEO_ENGINE_FALLBACK, DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT,
+    DEFAULT_VIDEO_SUBTITLES, DEFAULT_VIDEO_VOLUME, DEFAULT_WEBP_PLAYBACK_FPS,
+    DEFAULT_WORDCRAFT_PATH,
 };
 use super::setting_types::{
     AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, OfficeFallback,
@@ -898,6 +899,22 @@ pub struct AppConfig {
     /// `the_bands_pdf_viewer_is_owed`), so a row moved under a pin that is up takes effect on the
     /// tick that follows it rather than at the next take-up.
     pub pdf_full_mode: bool,
+    /// Whether a fresh document pin in a **solo pin mode** starts in `Full Mode` — `Preview
+    /// Settings → Document → Pin Mode → Solo Pin Mode`, off where the app starts (see
+    /// `DEFAULT_SOLO_PIN_MODE`). A solo pin mode is the gate combination where no hover can be
+    /// raised and a pin can still be taken up by hand: `Pin Mode Only` with the pin gate on, or
+    /// `Both Mode` with the hover gate off and the pin gate on. `Hover Preview + Promotion`
+    /// answers no here even with its hover gate off, because it has no cold pin to take up
+    /// (see `only_a_hand_invoked_pin_is_available`).
+    ///
+    /// **Off, the default and the new behaviour**, the pin key pressed in that run starts a
+    /// document as the single page this app reads and draws itself — the same fast page a hover
+    /// shows — rather than `Full Mode`'s Chromium viewer. **On, the previous behaviour**,
+    /// `pdf_full_mode` decides it as it does in every other run. Like `pdf_full_mode`, it is
+    /// read only where a fresh pin starts (see `pinned_document_starts_full`): no standing pin
+    /// is moved by it, and a standing document pin's right-click menu still turns that pin over
+    /// by itself.
+    pub solo_pin_mode: bool,
     /// Master switch for custom preview presets; false bypasses all presets so built-in previewers handle files.
     pub custom_preview_enabled: bool,
     /// Extensions previewed as images, already normalized for lookup.
@@ -1133,6 +1150,7 @@ impl Default for AppConfig {
             text_dont_preview_secrets: DEFAULT_TEXT_DONT_PREVIEW_SECRETS,
             pdf_autofocus: DEFAULT_PDF_AUTOFOCUS,
             pdf_full_mode: DEFAULT_PDF_FULL_MODE,
+            solo_pin_mode: DEFAULT_SOLO_PIN_MODE,
             custom_preview_enabled: DEFAULT_CUSTOM_PREVIEW_ENABLED,
             custom_presets: Vec::new(),
             image_extensions: Vec::new(),
@@ -1192,6 +1210,27 @@ impl AppConfig {
     /// a pin there is only ever a hover that was already alive.
     pub fn cold_pin_gate_allows(&self) -> bool {
         self.preview_mode.allows_cold_pin() && self.pin_enabled
+    }
+
+    /// Whether the gates leave a hand-invoked pin as the only preview this run can raise: no
+    /// hover can be raised, and a cold pin can still be taken up.
+    ///
+    /// That is the solo pin mode `Document → Pin Mode → Solo Pin Mode` names — `Pin Mode Only`
+    /// with the pin gate on, or `Both Mode` with the hover gate off and the pin gate on, in any
+    /// toggle-key target. `Hover Preview + Promotion` answers no even with its hover gate off:
+    /// it has no cold pin, so with hovers off nothing at all can be raised.
+    pub fn only_a_hand_invoked_pin_is_available(&self) -> bool {
+        !self.hover_gate_allows() && self.cold_pin_gate_allows()
+    }
+
+    /// Whether a document pin taken up now starts in `Full Mode`: the `Full Mode` row, except
+    /// where the run is a solo pin mode (`only_a_hand_invoked_pin_is_available`) and `Solo Pin
+    /// Mode` is off, which starts the pin as the single page this app draws itself.
+    ///
+    /// It is where a fresh pin's mode starts and nothing more: a pin already standing keeps its
+    /// own mode, and a repin's ask (a standing pin's menu swap) is read ahead of this.
+    pub fn pinned_document_starts_full(&self) -> bool {
+        self.pdf_full_mode && (self.solo_pin_mode || !self.only_a_hand_invoked_pin_is_available())
     }
 
     /// What the toggle key turns on and off under the mode: the target as written in `Both`, and

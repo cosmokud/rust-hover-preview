@@ -71,6 +71,7 @@ text_show_extensionless=false
 ; PDF Preview
 pdf_autofocus=true
 pdf_full_mode=true
+solo_pin_mode=false
 
 ; Metadata
 metadata_c2pa=false
@@ -301,7 +302,7 @@ volume=100
 
 ### Pinned documents
 
-- `pdf_full_mode`: `true` (default) hands a pinned PDF to WebView2's own viewer, so the document is worked in — it scrolls, searches, selects and zooms as it does in a browser, and the pin's chrome is the frame around it. `false` makes a pinned PDF exactly what a hover of the same file is: the single page this app reads and draws itself, in the pin's band, with no browser and no second window in the pin's path.
+- `pdf_full_mode`: `true` (default) hands a pinned PDF to WebView2's own viewer, so the document is worked in — it scrolls, searches, selects and zooms as it does in a browser, and the pin's chrome is the frame around it. `false` makes a pinned PDF exactly what a hover of the same file is: the single page this app reads and draws itself, in the pin's band, with no browser and no second window in the pin's path. In a solo pin mode a fresh pin starts as the single page instead unless `solo_pin_mode` is on (see below).
   - **The row is where a pin's mode starts and is never applied to a pin already open**: changing it — off or on — leaves every standing pin (a pinned window or a detached window) in the mode it was taken up in, with its viewer standing, and the pin's own menu stays the road that turns that pin over. The new value is read at the next pin's take-up and at a pin's end, so a pin opened after the change starts from it.
   - On, a pinned page is never rasterised and a walk between two documents navigates the one browser rather than taking it down and beginning another, so what stands in the band between the two files is the page before it. The one exception is a document whose whole conversion is still owed: the hover's first page stands in the band until the document lands.
   - A document or book an engine converted whole — LibreOffice, ONLYOFFICE, the ArtCraft trio (kept apart under the `-full` cache name, the only artifact the viewer resolves for them, never a hover's one page opened as the document) and Calibre — joins this road and opens in the viewer from its cached PDF, while the pin keeps naming the source file. Microsoft Office never resolves to a viewer file, so its pins stay single-page.
@@ -309,6 +310,8 @@ volume=100
 - `pdf_autofocus`: `true` (default) puts the caret in a pinned document's viewer as it is revealed and as it is resumed, so a notch over the page scrolls it and `Ctrl`, `Ctrl+F` and the arrows are the document's own — bringing the pin in front of Explorer first where a late reveal (a whole conversion still owed when the file was pinned) would otherwise land behind it. `false` keeps the keyboard in the pin: its key table answers the arrows so a folder walks with them, and a notch over the page is handed to the browser by this app rather than delivered to a window Windows has not put in front.
   - Read at each reveal and resume, so a row moved under a pin that is up is answered by the next one.
   - The tray's **Document → Pin Mode → Get Focused** writes it, and the row is greyed out while `pdf_full_mode` is off — there is no viewer to put a caret in.
+- `solo_pin_mode`: `false` (default) keeps a fresh document pin opened in a **solo pin mode** as the single fast page this app reads and draws itself; `true` is the previous behaviour, where `pdf_full_mode` decides it. A solo pin mode is any gate combination where hover previews cannot be raised and only a hand-invoked pin is available: **Pin Mode Only** with its pin gate standing, or **Both Mode** with **Enable Preview** (the hover gate) off and the pin gate standing, whatever `toggle_key_target` names. **Hover Preview + Promotion** with hovers off is not one — it has no cold pin, so nothing at all can be raised there. Read only where a fresh pin starts (the next take-up and a pin's end), never under a pin that is already standing, and a standing document pin's own right-click menu still swaps that pin into **Full Mode** with this row off.
+  - The tray's **Document → Pin Mode → Solo Pin Mode** writes it, and the row is greyed out while `pdf_full_mode` is off.
 
 ### Updates
 

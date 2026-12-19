@@ -7303,4 +7303,101 @@ mod config_reload_tests {
             cfg.save();
         }
     }
+
+    /// **A fresh document pin in a solo pin mode starts as the fast single page unless `Solo
+    /// Pin Mode` is on.** The solo gates are the two the tray describes — `Both` with the hover
+    /// gate off and the pin gate standing, and `Pin Mode Only` with the pin gate standing — and
+    /// the note a standing pin's own menu swap carries still starts its pin whole with the row
+    /// off. Outside those gates `Full Mode` decides as it always did.
+    #[test]
+    fn a_fresh_document_pin_in_solo_pin_mode_starts_as_the_page_unless_solo_pin_mode_is_on() {
+        use crate::config::config::PreviewMode;
+
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _folder = ConfigFolderOfItsOwn::take();
+        let was = crate::config::snapshot();
+        let fact_was = the_pinned_document_is_full();
+        clear_the_next_pins_document_mode();
+        assert!(
+            !pinned(),
+            "no pin stands, so a take-up below starts a fresh pin rather than keeping one's mode"
+        );
+
+        let set =
+            |mode: PreviewMode, preview_enabled: bool, pin_enabled: bool, solo_pin_mode: bool| {
+                let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.preview_mode = mode;
+                cfg.preview_enabled = preview_enabled;
+                cfg.pin_enabled = pin_enabled;
+                cfg.solo_pin_mode = solo_pin_mode;
+                cfg.pdf_full_mode = true;
+            };
+
+        // Both Mode with Enable Preview (F7) off and the pin gate standing is a solo pin mode:
+        // the new default starts a fresh document pin as the single fast page.
+        set(PreviewMode::Both, false, true, false);
+        forget_the_pins_document_mode();
+        assert!(!the_pinned_document_is_full());
+        assert!(!the_next_take_ups_document_mode());
+        begin_a_take_up();
+        assert!(
+            !the_pinned_document_is_full(),
+            "a fresh pin in Both Mode with the hover gate off starts as the single page"
+        );
+
+        // The standing pin's own right-click swap still asks for the whole mode, even with
+        // Solo Pin Mode off.
+        note_the_next_pins_document_mode(true);
+        begin_a_take_up();
+        assert!(
+            the_pinned_document_is_full(),
+            "a pin's own menu ask to switch whole still takes it whole with Solo Pin Mode off"
+        );
+        clear_the_next_pins_document_mode();
+
+        // Solo Pin Mode on is the previous behaviour: Full Mode decides as it always did.
+        set(PreviewMode::Both, false, true, true);
+        forget_the_pins_document_mode();
+        assert!(the_pinned_document_is_full());
+        assert!(the_next_take_ups_document_mode());
+        begin_a_take_up();
+        assert!(
+            the_pinned_document_is_full(),
+            "Solo Pin Mode on keeps the previous Full Mode start"
+        );
+
+        // Pin Mode Only with its pin gate standing is the other solo pin mode.
+        set(PreviewMode::PinOnly, true, true, false);
+        forget_the_pins_document_mode();
+        assert!(!the_pinned_document_is_full());
+        assert!(!the_next_take_ups_document_mode());
+        begin_a_take_up();
+        assert!(
+            !the_pinned_document_is_full(),
+            "Pin Mode Only pins start as the single page with Solo Pin Mode off"
+        );
+
+        // Outside the solo gates — Both Mode with its hover gate standing — Full Mode decides a
+        // fresh pin as before.
+        set(PreviewMode::Both, true, true, false);
+        forget_the_pins_document_mode();
+        assert!(the_pinned_document_is_full());
+        begin_a_take_up();
+        assert!(
+            the_pinned_document_is_full(),
+            "outside solo pin mode Full Mode decides a fresh pin as it always did"
+        );
+
+        clear_the_next_pins_document_mode();
+        set_the_pins_document_full(fact_was);
+        {
+            let mut cfg = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.preview_mode = was.preview_mode;
+            cfg.preview_enabled = was.preview_enabled;
+            cfg.pin_enabled = was.pin_enabled;
+            cfg.solo_pin_mode = was.solo_pin_mode;
+            cfg.pdf_full_mode = was.pdf_full_mode;
+            cfg.save();
+        }
+    }
 }

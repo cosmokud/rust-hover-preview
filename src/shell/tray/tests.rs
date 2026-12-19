@@ -2994,6 +2994,128 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     }
 }
 
+/// `Document → Pin Mode` lists **Full Mode**, a rule, then **Get Focused** and **Solo Pin Mode**.
+/// Full Mode and Get Focused start ticked; Solo Pin Mode starts unticked. With Full Mode off the
+/// two rows below the rule are greyed, and with it on Solo Pin Mode draws its own setting.
+#[test]
+fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_solo_pin_mode() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
+        GetMenuStringW, GetSubMenu, HMENU, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_UNCHECKED,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if written == 0 {
+                rows.push(None);
+                continue;
+            }
+            rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    let menu_for = |snap: crate::config::config::AppConfig| {
+        let menu = unsafe { CreatePopupMenu().unwrap() };
+        assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+        let preview_settings = submenu_named(menu, "Preview Settings")
+            .expect("the tray has a Preview Settings submenu");
+        let document = submenu_named(preview_settings, "Document")
+            .expect("Preview Settings has a Document submenu");
+        let pin_mode =
+            submenu_named(document, "Pin Mode").expect("Document has a Pin Mode submenu");
+        (menu, pin_mode)
+    };
+
+    // The default: Full Mode and Get Focused ticked, a rule after Full Mode, Solo Pin Mode
+    // unticked and enabled for the full-mode viewer the mode starts from.
+    let (menu, pin_mode) = menu_for(crate::config::config::AppConfig::default());
+    assert_eq!(
+        rows_of(pin_mode),
+        vec![
+            Some("Full Mode (Default)".to_string()),
+            None,
+            Some("Get Focused (Default)".to_string()),
+            Some("Solo Pin Mode".to_string()),
+        ],
+        "Full Mode, a rule, Get Focused, then Solo Pin Mode"
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(pin_mode, 0) } as u16,
+        ids::ID_TRAY_PDF_FULL_MODE
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(pin_mode, 2) } as u16,
+        ids::ID_TRAY_PDF_AUTOFOCUS
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(pin_mode, 3) } as u16,
+        ids::ID_TRAY_SOLO_PIN_MODE
+    );
+    let state = |position: u32| unsafe { GetMenuState(pin_mode, position, MF_BYPOSITION) };
+    assert_eq!(
+        state(0) & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "Full Mode starts ticked"
+    );
+    assert_eq!(
+        state(2) & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "Get Focused starts ticked"
+    );
+    assert_eq!(
+        state(3) & MF_CHECKED.0,
+        MF_UNCHECKED.0,
+        "Solo Pin Mode starts unticked"
+    );
+    assert_eq!(state(2) & MF_GRAYED.0, 0, "Get Focused is readable");
+    assert_eq!(
+        state(3) & MF_GRAYED.0,
+        0,
+        "and Solo Pin Mode is readable while Full Mode is on"
+    );
+    let _ = unsafe { DestroyMenu(menu) };
+
+    // Full Mode off greys both rows under the rule, whichever way Solo Pin Mode is set.
+    let snap = crate::config::config::AppConfig {
+        pdf_full_mode: false,
+        solo_pin_mode: true,
+        ..crate::config::config::AppConfig::default()
+    };
+    let (menu, pin_mode) = menu_for(snap);
+    let state = |position: u32| unsafe { GetMenuState(pin_mode, position, MF_BYPOSITION) };
+    assert_eq!(state(0) & MF_CHECKED.0, MF_UNCHECKED.0);
+    for position in [2u32, 3] {
+        assert_eq!(
+            state(position) & MF_GRAYED.0,
+            MF_GRAYED.0,
+            "row {position} is greyed while Full Mode is off"
+        );
+    }
+    assert_eq!(
+        state(3) & MF_CHECKED.0,
+        MF_CHECKED.0,
+        "and Solo Pin Mode still draws its own setting"
+    );
+    let _ = unsafe { DestroyMenu(menu) };
+}
+
 /// The tray leads **Enable Preview**, **Pin Mode**, **Preview Mode**; the last one reads its
 /// four modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
 /// row is greyed while any mode but `Both` stands, there being only the one gate under it to
@@ -3399,6 +3521,72 @@ fn toggle_pdf_full_mode_publishes_the_setting_and_closes_no_standing_pin() {
         msgs.iter()
             .all(|m| matches!(m, PreviewMessage::ConfigChanged | PreviewMessage::Refresh)),
         "and no standing pin is touched turning it back on either"
+    );
+}
+
+/// `Document → Pin Mode → Solo Pin Mode` throws its own setting and tells the run to reload it;
+/// like Full Mode, nothing beside the reload and the repaint is sent, so no standing pin is moved.
+#[test]
+fn toggle_solo_pin_mode_publishes_the_setting_and_closes_no_standing_pin() {
+    use crate::app::seam::{self, PreviewMessage};
+    use std::sync::mpsc::channel;
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    crate::config::commit_config(|cfg| {
+        cfg.solo_pin_mode = false;
+    });
+
+    let (tx, rx) = channel();
+    let prev_sender = seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx);
+    let gen_before = seam::config_generation();
+
+    commands::toggle_solo_pin_mode();
+
+    let gen_after = seam::config_generation();
+    *seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = prev_sender;
+
+    assert!(gen_after > gen_before);
+    assert!(
+        crate::config::snapshot().solo_pin_mode,
+        "the row turned the setting over"
+    );
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, PreviewMessage::ConfigChanged)),
+        "ConfigChanged must be sent so the next take-up reads the new value"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| matches!(m, PreviewMessage::ConfigChanged | PreviewMessage::Refresh)),
+        "and nothing beside the reload and the repaint is sent: no standing pin is touched"
+    );
+
+    let (tx, rx) = channel();
+    let prev_sender = seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx);
+    commands::toggle_solo_pin_mode();
+    *seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = prev_sender;
+    assert!(!crate::config::snapshot().solo_pin_mode);
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, PreviewMessage::ConfigChanged)),
+        "ConfigChanged must be sent when the row turns back off too"
+    );
+    assert!(
+        msgs.iter()
+            .all(|m| matches!(m, PreviewMessage::ConfigChanged | PreviewMessage::Refresh)),
+        "and no standing pin is touched turning it back off either"
     );
 }
 

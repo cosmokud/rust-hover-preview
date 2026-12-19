@@ -41,15 +41,15 @@ use super::ids::{
     ID_TRAY_Q_DIR_PREVIEWS, ID_TRAY_REHOVER_DELAY_BASE, ID_TRAY_REMEMBER_VIDEO_VOLUME,
     ID_TRAY_REMEMBER_VOLUME, ID_TRAY_RENDER_HTML, ID_TRAY_RESET_LISTS, ID_TRAY_RESET_SETTINGS,
     ID_TRAY_RESPECT_AWAY_TIMER, ID_TRAY_RUN_AS_ADMINISTRATOR, ID_TRAY_SCALE_BASE,
-    ID_TRAY_SETTLING_DELAY_BASE, ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_STARTUP,
-    ID_TRAY_TEXT_DONT_PREVIEW_SECRETS, ID_TRAY_TEXT_SCALE_BASE, ID_TRAY_TEXT_SHOW_EXTENSIONLESS,
-    ID_TRAY_THEME_CUSTOM_BASE, ID_TRAY_THEME_DARK, ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE,
-    ID_TRAY_TOGGLE_KEY_BOTH, ID_TRAY_TOGGLE_KEY_HOVER, ID_TRAY_TOGGLE_KEY_PIN,
-    ID_TRAY_TRIGGER_AFFECT_PIN, ID_TRAY_TRIGGER_DISABLE, ID_TRAY_TRIGGER_ENABLE,
-    ID_TRAY_TRIGGER_ENABLED, ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO, ID_TRAY_TYPE_DESIGN,
-    ID_TRAY_TYPE_DOCUMENT, ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS, ID_TRAY_TYPE_IMAGES,
-    ID_TRAY_TYPE_MODELS, ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR, ID_TRAY_TYPE_VIDEOS,
-    ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
+    ID_TRAY_SETTLING_DELAY_BASE, ID_TRAY_SILENT_AUTO_UPDATE, ID_TRAY_SOLO_PIN_MODE,
+    ID_TRAY_STARTUP, ID_TRAY_TEXT_DONT_PREVIEW_SECRETS, ID_TRAY_TEXT_SCALE_BASE,
+    ID_TRAY_TEXT_SHOW_EXTENSIONLESS, ID_TRAY_THEME_CUSTOM_BASE, ID_TRAY_THEME_DARK,
+    ID_TRAY_THEME_LIGHT, ID_TRAY_TICK_BASE, ID_TRAY_TOGGLE_KEY_BOTH, ID_TRAY_TOGGLE_KEY_HOVER,
+    ID_TRAY_TOGGLE_KEY_PIN, ID_TRAY_TRIGGER_AFFECT_PIN, ID_TRAY_TRIGGER_DISABLE,
+    ID_TRAY_TRIGGER_ENABLE, ID_TRAY_TRIGGER_ENABLED, ID_TRAY_TYPE_ARCHIVES, ID_TRAY_TYPE_AUDIO,
+    ID_TRAY_TYPE_DESIGN, ID_TRAY_TYPE_DOCUMENT, ID_TRAY_TYPE_EBOOK, ID_TRAY_TYPE_FONTS,
+    ID_TRAY_TYPE_IMAGES, ID_TRAY_TYPE_MODELS, ID_TRAY_TYPE_TEXT, ID_TRAY_TYPE_VECTOR,
+    ID_TRAY_TYPE_VIDEOS, ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
     ID_TRAY_VIDEO_HW_ACCEL, ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE,
     ID_TRAY_VIDEO_SUBTITLES, ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE,
     ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, MAX_TRAY_CUSTOM_THEMES,
@@ -1289,11 +1289,13 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.text"),
     );
 
-    // The document kind's own half: what a *pinned* document does, which is two rows — whether the
-    // pin hands the document to Chromium's own viewer at all, and, where it does, whose the keyboard
-    // is once that viewer stands in the band. A document is the one kind whose pin can be either a
-    // reader or a picture of a page, and the top row is which (see `pdf_full_mode`); everything below
-    // it is about the reader.
+    // The document kind's own half: what a *pinned* document does — whether the pin hands the
+    // document to Chromium's own viewer at all, and, where it does, a rule, whose the keyboard is
+    // once that viewer stands in the band, and whether a solo pin mode's fresh pin starts whole or
+    // as the single page. A document is the one kind whose pin can be either a reader or a picture
+    // of a page, and the top row is which (see `pdf_full_mode`); everything below the rule is about
+    // the viewer, with `Solo Pin Mode` deciding whether that viewer is used when only a
+    // hand-invoked pin can be raised (see `solo_pin_mode`).
     //
     // It hangs under `Document` rather than `PDF`: the rows govern every pin handed to the
     // viewer, and most of those files are not PDFs — an office document or a book an engine
@@ -1302,6 +1304,7 @@ pub(super) unsafe fn populate_context_menu(
     // pages this app reads itself rather than of the pin's document.
     let pdf_autofocus = snap.pdf_autofocus;
     let pdf_full_mode = snap.pdf_full_mode;
+    let solo_pin_mode = snap.solo_pin_mode;
     let pdf_pin_mode_guard = MenuGuard::new()?;
     let pdf_pin_mode = pdf_pin_mode_guard.handle();
     append_labeled_item(
@@ -1318,6 +1321,7 @@ pub(super) unsafe fn populate_context_menu(
             DEFAULT_PDF_FULL_MODE,
         ),
     );
+    let _ = AppendMenuW(pdf_pin_mode, MF_SEPARATOR, 0, PCWSTR::null());
     append_labeled_item(
         pdf_pin_mode,
         MF_STRING
@@ -1339,6 +1343,24 @@ pub(super) unsafe fn populate_context_menu(
             &crate::lang::tr!("tray.pdf_autofocus"),
             DEFAULT_PDF_AUTOFOCUS,
         ),
+    );
+    append_labeled_item(
+        pdf_pin_mode,
+        MF_STRING
+            // About the page the viewer would stand over, so it goes grey with Get Focused while
+            // Full Mode is off: no pin starts whole then for the row to decide anything about.
+            | if pdf_full_mode {
+                MF_ENABLED
+            } else {
+                MF_GRAYED
+            }
+            | if solo_pin_mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_SOLO_PIN_MODE,
+        &crate::lang::tr!("tray.solo_pin_mode"),
     );
     let pdf_menu_guard = MenuGuard::new()?;
     let pdf_menu = pdf_menu_guard.handle();

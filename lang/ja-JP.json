@@ -361,6 +361,7 @@
   "tray.shortcuts_with_key": "ショートカット ({keys})",
   "tray.shuffle": "シャッフル",
   "tray.silent_auto_update": "サイレント自動更新",
+  "tray.solo_pin_mode": "ソロピン留めモード",
   "tray.system": "システム (v{version})",
   "tray.text_dont_preview_secrets": "シークレットファイルをプレビューしない",
   "tray.text_show_extensionless": "拡張子なしもプレビュー",
