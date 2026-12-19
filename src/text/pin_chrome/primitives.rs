@@ -686,6 +686,7 @@ pub(super) fn stroke_polyline(
     thickness: f32,
     color: [u8; 3],
     coverage: f32,
+    clip: RECT,
 ) {
     let Some(&first) = points.first() else {
         return;
@@ -700,10 +701,13 @@ pub(super) fn stroke_polyline(
         min_y = min_y.min(y);
         max_y = max_y.max(y);
     }
-    let left = (min_x - half - 1.0).floor() as i32;
-    let right = (max_x + half + 1.0).ceil() as i32;
-    let top = (min_y - half - 1.0).floor() as i32;
-    let bottom = (max_y + half + 1.0).ceil() as i32;
+    let left = ((min_x - half - 1.0).floor() as i32).max(clip.left);
+    let right = ((max_x + half + 1.0).ceil() as i32).min(clip.right - 1);
+    let top = ((min_y - half - 1.0).floor() as i32).max(clip.top);
+    let bottom = ((max_y + half + 1.0).ceil() as i32).min(clip.bottom - 1);
+    if left > right || top > bottom {
+        return;
+    }
 
     for y in top..=bottom {
         for x in left..=right {

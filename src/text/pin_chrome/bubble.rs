@@ -5,7 +5,9 @@
 //! common and the whole of why they are here together: each is placed by the window rather than
 //! by the strip it belongs to, each is put down straight into the window's own pixels with the
 //! picture behind it, and each carries a shadow of its own so that it reads as lying over the
-//! desktop rather than as a hole cut in it.
+//! desktop rather than as a hole cut in it. A name over a full-mode document viewer is the one
+//! exception: the viewer covers the pin's own surface below the caption, so that panel is
+//! carried in a popup of its own above the pin (see `pin_chrome_strips`).
 //!
 //! A bubble is the theme's own page colour with a ring of its accent around it and the picture
 //! that was pinned inside it where there is one (`paint_bubble`). Where there is not, it carries a
@@ -25,6 +27,33 @@ use windows::Win32::Foundation::RECT;
 pub(super) const TOOLTIP_PADDING_PIXELS: f32 = 8.0;
 pub(super) const TOOLTIP_GAP_PIXELS: f32 = 6.0;
 pub(super) const TOOLTIP_RADIUS: f32 = 4.0;
+
+/// The size of a caption tooltip's panel for `text_width` at `dpi`, before the caller clamps it
+/// to the room it has: the panel's own padding on either side of the text and the text cell with
+/// the padding above and below it.
+pub(crate) fn tooltip_panel_size(text_width: i32, dpi: u32) -> (i32, i32) {
+    let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
+    let padding = text_paint::scaled(TOOLTIP_PADDING_PIXELS as i32, scale);
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+
+    (text_width + padding * 2, cell + padding)
+}
+
+/// The standoff a caption tooltip keeps off the anchor it belongs to, in pixels at `dpi`.
+pub(crate) fn tooltip_gap(dpi: u32) -> i32 {
+    let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
+    text_paint::scaled(TOOLTIP_GAP_PIXELS as i32, scale)
+}
+
+/// The shadow under a caption tooltip's panel, in pixels at `dpi`, which a popup sized for the
+/// tooltip includes so the shadow's own rows are not cut off.
+pub(crate) fn tooltip_shadow(dpi: u32) -> i32 {
+    let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
+    (2.0 * scale).round().max(1.0) as i32
+}
 
 /// Where a caption's tooltip is, in the window's own coordinates: the panel it is drawn in,
 /// which is a panel of its own rather than any part of the strip.
@@ -46,16 +75,9 @@ pub(crate) fn tooltip_layout(
     text_width: i32,
     dpi: u32,
 ) -> Option<RECT> {
-    let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
-    let padding = text_paint::scaled(TOOLTIP_PADDING_PIXELS as i32, scale);
-    let gap = text_paint::scaled(TOOLTIP_GAP_PIXELS as i32, scale);
-    let cell = text_paint::scaled(
-        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
-        scale,
-    );
-
-    let panel_width = (text_width + padding * 2).min(width.max(0));
-    let panel_height = cell + padding;
+    let gap = tooltip_gap(dpi);
+    let (unclamped_width, panel_height) = tooltip_panel_size(text_width, dpi);
+    let panel_width = unclamped_width.min(width.max(0));
     // The panel is hung *below* the caption, so the room it needs is measured from the bottom of
     // the strip and not from the top of the window: a guard that asked only whether the panel is
     // taller than the window would admit a panel that runs off the bottom of one, and a name cut

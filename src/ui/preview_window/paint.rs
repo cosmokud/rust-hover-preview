@@ -11,6 +11,11 @@ thread_local! {
     /// than the window's because the band is all that is carried off it (see
     /// `pin_playlist::paint_the_band`, and `surfaces` for the surfaces kept the same way).
     static PLAYLIST_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
+    /// The GDI surface a tooltip popup's name is drawn on: the popup's panel-sized surface, kept
+    /// between paints like `TOOLTIP_SURFACE` rather than allocated per repaint.
+    static TOOLTIP_POPUP_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
+    /// The premultiplied pixels a tooltip popup carries, kept between paints for the same reason.
+    static TOOLTIP_POPUP_PIXELS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 pub(super) unsafe fn render_layered_preview(hwnd: HWND) {
@@ -902,7 +907,7 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
     // and a tooltip drawn inside the strip would cover them for as long as it was up (see
     // `tooltip_layout`). It is drawn last of everything, like the volume popup, because it is
     // over everything.
-    paint_pin_tooltip(out, width, height, &paint, caption_height);
+    paint_pin_tooltip(hwnd, out, width, height, &paint, caption_height);
 
     // Where the window stands: one row higher for every row the picture is pushed down into the
     // surface, so that the picture itself lands exactly on the box the pin gave this paint.
@@ -1099,6 +1104,11 @@ pub(super) struct PinnedPaint {
     /// whole: `Some(true)` in full mode, `Some(false)` in normal mode, `None` for a kind with no
     /// full mode to toggle (see `pin_chrome::Caption::full_mode`).
     pub(super) full_mode: Option<bool>,
+    /// Whether this pin's band is a document viewer's — a document kind held in Full Mode, where
+    /// Chromium's viewer window stands over the pin's band below the caption. The caption tooltip
+    /// cannot be painted into the pin's surface there, so it is carried in its own popup above
+    /// the pin window (see `paint_pin_tooltip` and `pin_chrome_strips::the_tooltip_popup_at`).
+    pub(super) document_viewer: bool,
     pub(super) hovered: Option<pin_chrome::CaptionButton>,
     pub(super) pressed: Option<pin_chrome::CaptionButton>,
     /// What the caption's button under the pointer is saying, and which one it is — nothing,
@@ -1176,6 +1186,8 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
     // first lock in this module's order (see `pinned_audio_chrome`): whether this kind has a Full
     // Mode button is a question about the media, not about the pin's own fields.
     let full_mode = full_mode_button_offered().then(the_pinned_document_is_full);
+    let document_viewer =
+        current_media_type() == Some(MediaType::Pdf) && the_pinned_document_is_full();
     let mut paint = {
         let pinned = pin_state()?;
         let pin = pinned.pin()?;
@@ -1228,6 +1240,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
             detachable: !crate::app::detach::is_detached(),
             always_on_top: pin_always_on_top(),
             full_mode,
+            document_viewer,
             hovered: pin.hovered,
             pressed: pin.pressed,
             tooltip: pin.tooltip.shown.and_then(|button| {
@@ -1769,7 +1782,12 @@ pub(super) fn sample_bilinear(
 /// It is a panel of its own hanging below the caption rather than a part of the caption, and it
 /// is the one piece of chrome that is not a strip of its own: it needs a name measured through
 /// GDI, a surface with a device context to measure and draw it on, and a place in the window
-/// that is neither the strip nor the bar (see `pin_chrome::tooltip_layout`).
+/// that is neither the strip nor the bar (see `pin_chrome::tooltip_layout`). **Except over a
+/// document viewer**: in Full Mode Chromium's window stands over the pin's band below the caption,
+/// so the panel is painted into a panel-sized surface and carried in its own layered popup owned
+/// by the pin, placed above the caption button (above the pin window) while the work area has
+/// room and horizontally beside the button, clear of the mouse cursor, when it does not (see
+/// `paint_pin_tooltip_in_a_popup` and `pin_chrome_strips::place_the_tooltip`).
 ///
 /// Nothing about it is asked of the window while it is up, and nothing is asked of it beyond
 /// the one string the pin already holds: a name is a word or two of a program's own name, and
@@ -1863,6 +1881,7 @@ pub(super) fn paint_pin_find_bar(out: &mut [u8], width: i32, paint: &PinnedPaint
 }
 
 pub(super) unsafe fn paint_pin_tooltip(
+    hwnd: HWND,
     out: &mut [u8],
     width: i32,
     height: i32,
@@ -1872,6 +1891,7 @@ pub(super) unsafe fn paint_pin_tooltip(
     let (Some(tooltip), Some(palette)) =
         (paint.tooltip.as_ref(), pin_chrome::ChromePalette::current())
     else {
+        pin_chrome_strips::hide_the_tooltip_popup();
         return;
     };
 
@@ -1887,6 +1907,7 @@ pub(super) unsafe fn paint_pin_tooltip(
     .into_iter()
     .find(|button| button.kind == tooltip.kind)
     .map(|button| button.rect) else {
+        pin_chrome_strips::hide_the_tooltip_popup();
         return;
     };
 
@@ -1896,6 +1917,39 @@ pub(super) unsafe fn paint_pin_tooltip(
     // that is carried across rather than on a device, and it is kept between paints and rebuilt
     // only when the window changes size (see `TOOLTIP_SURFACE`).
     let wanted = (width.max(1) as u32, height.max(1) as u32);
+    let text_width = TOOLTIP_SURFACE.with(|cell| {
+        let mut surface = cell.borrow_mut();
+        if surface
+            .as_ref()
+            .map(|surface| (surface.width, surface.height))
+            != Some(wanted)
+        {
+            *surface = DibSurface::create(wanted.0, wanted.1);
+        }
+        let surface = surface.as_ref()?;
+        Some(pin_chrome::measure_caption_text(
+            surface,
+            &tooltip.text,
+            paint.dpi,
+        ))
+    });
+    let Some(text_width) = text_width.filter(|width| *width > 0) else {
+        pin_chrome_strips::hide_the_tooltip_popup();
+        return;
+    };
+
+    // **A tooltip over a document viewer is carried in its own popup.** In Full Mode the
+    // document's Chromium window stands over the pin's band below the caption, so a panel drawn
+    // in the pin's own surface there is behind the viewer and unreadable. Its popup is placed
+    // above the caption button, or horizontally beside it where the work area has no room
+    // above, without changing the pin and viewer's z-order.
+    if paint.document_viewer
+        && paint_pin_tooltip_in_a_popup(hwnd, &palette, tooltip, paint, anchor, text_width)
+    {
+        return;
+    }
+    pin_chrome_strips::hide_the_tooltip_popup();
+
     TOOLTIP_SURFACE.with(|cell| {
         let mut surface = cell.borrow_mut();
         if surface
@@ -1920,7 +1974,6 @@ pub(super) unsafe fn paint_pin_tooltip(
         };
         blanked.fill(0);
 
-        let text_width = pin_chrome::measure_caption_text(surface, &tooltip.text, paint.dpi);
         let Some(panel) = pin_chrome::tooltip_layout(
             width,
             height,
@@ -1945,6 +1998,121 @@ pub(super) unsafe fn paint_pin_tooltip(
             paint.dpi as f32 / 96.0,
         );
     });
+}
+
+/// Paint a caption tooltip into its own panel-sized pixels and show them in the pin's tooltip
+/// popup, above the document viewer. Answers whether the popup took the tooltip; false leaves the
+/// pin's own surface as the fallback where there is no real window to own the popup (tests, or a
+/// popup that could not be made).
+unsafe fn paint_pin_tooltip_in_a_popup(
+    hwnd: HWND,
+    palette: &pin_chrome::ChromePalette,
+    tooltip: &PinTooltipPaint,
+    paint: &PinnedPaint,
+    anchor: RECT,
+    text_width: i32,
+) -> bool {
+    let (natural_width, panel_height) = pin_chrome::tooltip_panel_size(text_width, paint.dpi);
+    if natural_width <= 0 || panel_height <= 0 {
+        return false;
+    }
+
+    // The hovered caption button in screen coordinates, and the work area of the display it is
+    // on: the popup is placed against the screen the pin is really on, not against the pin's box.
+    let (anchor_x, anchor_y) = client_to_screen(hwnd, anchor.left, anchor.top);
+    let anchor_screen = RECT {
+        left: anchor_x,
+        top: anchor_y,
+        right: anchor_x + (anchor.right - anchor.left),
+        bottom: anchor_y + (anchor.bottom - anchor.top),
+    };
+    let work = work_area_at(
+        (anchor_screen.left + anchor_screen.right) / 2,
+        (anchor_screen.top + anchor_screen.bottom) / 2,
+    );
+    let edge = logical_px(paint.dpi, 4.0);
+    let panel_width = natural_width.min((work.right - work.left - 2 * edge).max(1));
+    if panel_width <= 0 {
+        return false;
+    }
+    let shadow = pin_chrome::tooltip_shadow(paint.dpi);
+    let window_height = panel_height + shadow;
+    let cursor = cursor_screen_point();
+    let (x, y) = pin_chrome_strips::place_the_tooltip(
+        anchor_screen,
+        (panel_width, window_height),
+        work,
+        cursor,
+        paint.dpi,
+    );
+    let panel = RECT {
+        left: 0,
+        top: 0,
+        right: panel_width,
+        bottom: panel_height,
+    };
+    let scale = paint.dpi as f32 / 96.0;
+
+    let painted = TOOLTIP_POPUP_PIXELS.with(|pixels_cell| {
+        let mut pixels = pixels_cell.borrow_mut();
+        let length = panel_width as usize * window_height as usize * 4;
+        if pixels.len() != length {
+            pixels.resize(length, 0);
+        } else {
+            pixels.fill(0);
+        }
+        TOOLTIP_POPUP_SURFACE.with(|surface_cell| {
+            let mut surface = surface_cell.borrow_mut();
+            let wanted = (panel_width as u32, panel_height as u32);
+            if surface
+                .as_ref()
+                .map(|surface| (surface.width, surface.height))
+                != Some(wanted)
+            {
+                *surface = DibSurface::create(wanted.0, wanted.1);
+            }
+            let Some(surface) = surface.as_ref() else {
+                return false;
+            };
+            let blanked = unsafe {
+                std::slice::from_raw_parts_mut(
+                    surface.bits(),
+                    surface.width as usize * surface.height as usize * 4,
+                )
+            };
+            blanked.fill(0);
+            pin_chrome::paint_tooltip(
+                &mut pixels,
+                panel_width,
+                palette,
+                panel,
+                pin_chrome::TooltipText {
+                    text: &tooltip.text,
+                    width: text_width,
+                    surface,
+                },
+                scale,
+            );
+            true
+        })
+    });
+    if !painted {
+        return false;
+    }
+
+    TOOLTIP_POPUP_PIXELS.with(|cell| {
+        let pixels = cell.borrow();
+        unsafe {
+            pin_chrome_strips::show_the_tooltip(
+                hwnd,
+                &pixels,
+                panel_width,
+                window_height,
+                (x, y),
+                pin_always_on_top(),
+            )
+        }
+    })
 }
 
 /// A window that is not on screen is moved before the spinner is installed, so a

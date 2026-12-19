@@ -38,8 +38,9 @@ mod primitives;
 mod transport;
 
 pub(crate) use bubble::{
-    average_color, paint_bubble, paint_failure_mark, paint_tooltip, peak_bars, tooltip_layout,
-    BubbleArt, BubbleMark, TooltipText, BUBBLE_BARS,
+    average_color, paint_bubble, paint_failure_mark, paint_tooltip, peak_bars, tooltip_gap,
+    tooltip_layout, tooltip_panel_size, tooltip_shadow, BubbleArt, BubbleMark, TooltipText,
+    BUBBLE_BARS,
 };
 pub(crate) use caption::{
     button_at, button_boxes, button_strip, caption_fits, measure_caption_text, paint_caption,

@@ -1902,6 +1902,7 @@ pub(super) unsafe fn hide_pinned_windows() {
     // nothing it owns. Left to the paint road it stands there until the next pin paints — a title
     // bar over a window nobody can see, and one that takes no press.
     pin_chrome_strips::hide_the_caption_popup();
+    pin_chrome_strips::hide_the_tooltip_popup();
 
     hide_pinned_siblings();
 }

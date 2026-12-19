@@ -1137,7 +1137,7 @@ fn draws_the_caption_glyphs() {
                 .unwrap_or_else(|| panic!("{tag} has no {name}"));
             (*top, *bottom)
         };
-        for mark in ["always-on-top", "open-with"] {
+        for mark in ["always-on-top", "full-mode", "open-with"] {
             let mark_rows = rows(mark);
             for beside in ["maximize", "close"] {
                 assert_eq!(
@@ -1155,76 +1155,73 @@ fn draws_the_caption_glyphs() {
     }
 }
 
-/// The two Lucide marks are stroked paths rather than the caption's older whole-pixel walks: each
-/// carries anti-aliased edge pixels, and each carries ink where its own Lucide path draws it.
+/// Both Lucide marks fill the caption's glyph square at every display scale: their topmost and
+/// bottommost inked rows are exactly the maximize box's own rows, with no anti-aliased pixel above
+/// or below them, and their left and right borders are the square's own columns too.
 #[test]
-fn lucide_marks_are_stroked_paths_with_their_own_landmarks() {
+fn lucide_marks_fill_the_maximize_square_at_every_display_scale() {
     let bar = [250u8, 250, 250];
     let ink = [56u8, 58, 66];
-    let side = 46;
-    let render = |kind: CaptionButton| {
-        let surface = DibSurface::create(side as u32, side as u32).expect("a surface");
-        let filled = unsafe {
-            std::slice::from_raw_parts_mut(surface.bits(), 4 * side as usize * side as usize)
-        };
-        for pixel in filled.as_chunks_mut::<4>().0 {
-            pixel[0] = bar[2];
-            pixel[1] = bar[1];
-            pixel[2] = bar[0];
-            pixel[3] = 255;
-        }
-        paint_glyph(
-            &surface,
-            CaptionButtonBox {
-                kind,
-                rect: RECT {
-                    left: 0,
-                    top: 0,
-                    right: side,
-                    bottom: side,
+
+    for dpi in [96u32, 120, 144, 168, 192, 240] {
+        let scale = dpi as f32 / 96.0;
+        let side = text_paint::scaled(BUTTON_PIXELS as i32, scale).max(1);
+        let bounds = |kind: CaptionButton| {
+            let surface = DibSurface::create(side as u32, side as u32).expect("a surface");
+            let filled = unsafe {
+                std::slice::from_raw_parts_mut(surface.bits(), 4 * side as usize * side as usize)
+            };
+            for pixel in filled.as_chunks_mut::<4>().0 {
+                pixel[0] = bar[2];
+                pixel[1] = bar[1];
+                pixel[2] = bar[0];
+                pixel[3] = 255;
+            }
+            paint_glyph(
+                &surface,
+                CaptionButtonBox {
+                    kind,
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: side,
+                        bottom: side,
+                    },
                 },
-            },
-            false,
-            ink,
-            1.0,
-        );
-        surface.pixels().to_vec()
-    };
-    let red = |painted: &[u8], x: usize, y: usize| painted[(y * side as usize + x) * 4];
-    let is_ink = |painted: &[u8], x: usize, y: usize| red(painted, x, y) < 128;
+                false,
+                ink,
+                scale,
+            );
+            let painted = surface.pixels();
+            let mut low = (i32::MAX, i32::MAX);
+            let mut high = (i32::MIN, i32::MIN);
+            let mut partial = 0usize;
+            for (x, y) in (0..side as usize).flat_map(|y| (0..side as usize).map(move |x| (x, y))) {
+                let pixel = painted[(y * side as usize + x) * 4];
+                if pixel != bar[2] {
+                    low = (low.0.min(x as i32), low.1.min(y as i32));
+                    high = (high.0.max(x as i32), high.1.max(y as i32));
+                    if pixel != ink[2] {
+                        partial += 1;
+                    }
+                }
+            }
+            (low.0, low.1, high.0, high.1, partial)
+        };
 
-    for kind in [CaptionButton::OpenWith, CaptionButton::FullMode] {
-        let painted = render(kind);
-        let partial = painted
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[0] != bar[2] && pixel[0] != ink[2])
-            .count();
-        assert!(
-            partial > 0,
-            "{kind:?} is a stroked mark with anti-aliased pixels"
-        );
-    }
-
-    let external = render(CaptionButton::OpenWith);
-    // The arrow's corner at the square's top right, the box's bottom-left corner, and the shaft
-    // out of the box are ink; the empty corner inside the box is not.
-    for (x, y) in [(28, 18), (18, 25), (23, 28), (25, 21)] {
-        assert!(
-            is_ink(&external, x, y),
-            "the external-link mark carries ink at ({x}, {y})"
-        );
-    }
-    assert!(!is_ink(&external, 20, 26), "and not inside its box");
-
-    let document = render(CaptionButton::FullMode);
-    // The page outline, its folded corner and the three text lines inside are ink.
-    for (x, y) in [(19, 23), (27, 23), (21, 18), (21, 28), (24, 19), (23, 26)] {
-        assert!(
-            is_ink(&document, x, y),
-            "the file-text mark carries ink at ({x}, {y})"
-        );
+        let maximize = bounds(CaptionButton::Maximize);
+        for kind in [CaptionButton::FullMode, CaptionButton::OpenWith] {
+            let mark = bounds(kind);
+            assert_eq!(
+                (mark.0, mark.1, mark.2, mark.3),
+                (maximize.0, maximize.1, maximize.2, maximize.3),
+                "{dpi}dpi {kind:?} bounds {mark:?} differ from maximize's {maximize:?}"
+            );
+            assert!(
+                mark.4 > 0,
+                "{dpi}dpi {kind:?} is a stroked mark with partial pixels"
+            );
+        }
     }
 }
 

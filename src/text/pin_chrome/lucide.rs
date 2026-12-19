@@ -8,13 +8,23 @@
 //! same coverage every other mark in this chrome is painted with. No new dependency and no
 //! browser window is involved.
 //!
-//! The viewbox is mapped so the marks land on the same square as the caption's other glyphs:
-//! the caption hands a mark a span in logical pixels, the other marks take the span plus one
-//! pixel, and the Lucide paths are scaled a little past that square so a 20-unit path with its
-//! two-unit stroke fills the same rows as the window's own marks (see `LUCIDE_FILL`).
+//! **Each icon's ink fills the caption's glyph square.** Its centerline bounds are normalized
+//! into the square the window's own maximize and close marks are drawn in, with half the stroke
+//! on either side, so the topmost and bottommost inked rows are exactly the rows those marks
+//! occupy and the stroke's outer edge touches the square's continuous border. The stroke itself
+//! is the caption's own `GLYPH_STROKE_PIXELS` weight, not Lucide's thinner two-unit line scaled
+//! with the path, so the icons weigh the same as the marks beside them. A per-icon normalization
+//! is used rather than one viewbox scale because Lucide's paths carry different insets — the
+//! external link reaches its stroke to 2..22 while the document reaches 1..23 vertically and
+//! 3..21 across — and only a per-icon fit puts both marks' top and bottom on the maximize box's
+//! own rows at every display scale. The document's centerline rectangle is stretched to the
+//! square in both axes, filling the same footprint as the other marks rather than standing
+//! narrower than them; `stroke_polyline` is clipped to the square so no anti-aliased fringe
+//! leaks past those rows.
 
 use super::primitives::stroke_polyline;
 use std::sync::OnceLock;
+use windows::Win32::Foundation::RECT;
 
 /// Which Lucide mark is being drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +33,18 @@ pub(super) enum LucideIcon {
     ExternalLink,
     /// Lucide `file-text`: the toggle between a document's full and normal modes.
     FileText,
+}
+
+impl LucideIcon {
+    /// The path centerline's own bounds in viewbox units, stroke excluded: `(min_x, min_y,
+    /// max_x, max_y)`. Half the stroke is given to either side when the centerline is fitted
+    /// into the glyph square.
+    fn centerline_bounds(self) -> (f32, f32, f32, f32) {
+        match self {
+            LucideIcon::ExternalLink => (3.0, 3.0, 21.0, 21.0),
+            LucideIcon::FileText => (4.0, 2.0, 20.0, 22.0),
+        }
+    }
 }
 
 /// Lucide's stock `external-link` path data, as its own SVG carries it.
@@ -41,14 +63,10 @@ const FILE_TEXT_PATHS: &[&str] = &[
     "M16 17H8",
 ];
 
-/// How far past the glyph square the 24-unit viewbox is scaled so a Lucide mark's ink comes out
-/// the height of the window's own marks: a 20-unit path plus its two-unit stroke fills 12.5
-/// logical pixels where the glyph square is 11, which keeps a horizontal stroke on the row the
-/// maximize box's top edge is on and its bottom on the row that box's bottom edge is on.
-const LUCIDE_FILL: f32 = 1.17;
-
-/// Draw `icon` into a caption buffer, centered on `(center_x, center_y)` and sized from the same
-/// `span` every other glyph in the strip is asked for.
+/// Draw `icon` into a caption buffer, centered on `(center_x, center_y)` and sized to the glyph
+/// square the other marks are drawn in: `span` is the glyph span, `thickness` the stroke weight
+/// the caption's other marks are drawn at.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     buffer: &mut [u8],
     width: i32,
@@ -56,20 +74,45 @@ pub(super) fn draw(
     center_x: i32,
     center_y: i32,
     span: i32,
+    thickness: f32,
     color: [u8; 3],
 ) {
-    let square = span as f32 + 1.0;
-    let scale = square * LUCIDE_FILL / 24.0;
-    let origin_x = center_x as f32 + 0.5;
-    let origin_y = center_y as f32 + 0.5;
-    let stroke = 2.0 * scale;
+    let half = (span / 2).max(1);
+    let side = 2 * half + 1;
+    let left = center_x - half;
+    let top = center_y - half;
+    let right = left + side;
+    let bottom = top + side;
+    let clip = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+
+    // The outer edge of the stroke lands on the square's border, so the centerline is fitted
+    // between the borders less half the stroke on either side — the whole of the square in ink,
+    // and the top and bottom rows the maximize box's own rows at every display scale.
+    let (min_x, min_y, max_x, max_y) = icon.centerline_bounds();
+    let half_stroke = thickness / 2.0;
+    let inner_left = left as f32 + half_stroke;
+    let inner_top = top as f32 + half_stroke;
+    let inner_right = right as f32 - half_stroke;
+    let inner_bottom = bottom as f32 - half_stroke;
+    let scale_x = (inner_right - inner_left) / (max_x - min_x);
+    let scale_y = (inner_bottom - inner_top) / (max_y - min_y);
 
     for subpath in geometry(icon) {
         let points: Vec<(f32, f32)> = subpath
             .iter()
-            .map(|&(x, y)| (origin_x + (x - 12.0) * scale, origin_y + (y - 12.0) * scale))
+            .map(|&(x, y)| {
+                (
+                    inner_left + (x - min_x) * scale_x,
+                    inner_top + (y - min_y) * scale_y,
+                )
+            })
             .collect();
-        stroke_polyline(buffer, width, &points, stroke, color, 1.0);
+        stroke_polyline(buffer, width, &points, thickness, color, 1.0, clip);
     }
 }
 

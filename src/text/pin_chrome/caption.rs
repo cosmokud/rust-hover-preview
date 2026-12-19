@@ -936,6 +936,7 @@ pub(super) fn paint_glyph(
             center_x,
             center_y,
             glyph,
+            stroke,
             ink,
         ),
         CaptionButton::OpenWith => lucide::draw(
@@ -945,6 +946,7 @@ pub(super) fn paint_glyph(
             center_x,
             center_y,
             glyph,
+            stroke,
             ink,
         ),
         CaptionButton::OpenWithList => {

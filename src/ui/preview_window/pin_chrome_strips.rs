@@ -13,6 +13,12 @@
 //! pixels still took the press. Its strip is a third one, covering only the popup's footprint, and
 //! it stands over the film while the popup is open.
 //!
+//! **A caption tooltip over a document viewer is the popup of its own placement**: in Full Mode
+//! Chromium's viewer stands over the pin's band below the caption, so the panel is carried in a
+//! layered popup owned by the pin, placed above the caption button (above the pin window) or
+//! horizontally beside it when the work area has no room above (see `the_tooltip_popup_at` and
+//! `show_the_tooltip`).
+//!
 //! **What they carry, and when.** Their surfaces are what the pin paints — the caption's strip, the
 //! transport's, and the volume popup's footprint, taken as they were painted (see `CHROME_SURFACE`,
 //! `TRANSPORT_SURFACE` and `VOLUME_SURFACE`) — and each strip is on the screen while the chrome
@@ -40,11 +46,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, NULL_BRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible,
-    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_CHILD, WS_DISABLED, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsIconic, IsWindow,
+    IsWindowVisible, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWL_STYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_CHILD, WS_DISABLED,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use super::*;
@@ -84,6 +90,11 @@ static STRIP_CLASS_REGISTERED: Once = Once::new();
 /// window that owns it (see `the_caption_popup_at`).
 static CAPTION_POPUP: AtomicIsize = AtomicIsize::new(0);
 static CAPTION_POPUP_OWNER: AtomicIsize = AtomicIsize::new(0);
+
+/// The caption tooltip's own layered popup, for a pin whose band is a document viewer (see
+/// `the_tooltip_popup_at`, `show_the_tooltip` and `place_the_tooltip`).
+static TOOLTIP_POPUP: AtomicIsize = AtomicIsize::new(0);
+static TOOLTIP_POPUP_OWNER: AtomicIsize = AtomicIsize::new(0);
 
 pub(super) fn caption_strip() -> Option<HWND> {
     let hwnd = CAPTION_STRIP.load(Ordering::SeqCst);
@@ -248,6 +259,253 @@ pub(super) fn hide_the_caption_popup() {
     if up {
         let _ = unsafe { ShowWindow(popup, SW_HIDE) };
         note_pin_trace!("caption popup: hidden {:#x}", popup.0 as isize);
+    }
+}
+
+/// The caption tooltip's popup: made on the first tooltip that needs a window above a document
+/// viewer, kept between tooltips and owned by the pin its window stands over.
+///
+/// It carries the tooltip panel's own pixels rather than the pin's surface because a full-mode
+/// document has Chromium's viewer window over the pin's band: a panel painted into the pin's
+/// surface below the caption is under the viewer and unreadable. The popup is a top-level window
+/// of the pin's own band, made the same way the caption popup is (`WS_EX_LAYERED |
+/// WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_DISABLED`, owned through
+/// `GWLP_HWNDPARENT`), so it takes no input and leaves the pin and viewer's z-order alone.
+unsafe fn the_tooltip_popup_at(pin: HWND) -> Option<HWND> {
+    if !unsafe { IsWindow(pin) }.as_bool() {
+        return None;
+    }
+
+    let mut popup = HWND(TOOLTIP_POPUP.load(Ordering::SeqCst) as *mut _);
+    let standing = popup.0 as isize != 0
+        && unsafe { IsWindow(popup) }.as_bool()
+        && TOOLTIP_POPUP_OWNER.load(Ordering::SeqCst) == pin.0 as isize;
+
+    if !standing {
+        if unsafe { IsWindow(popup) }.as_bool() {
+            let _ = unsafe { DestroyWindow(popup) };
+            note_pin_trace!("tooltip popup: destroyed {:#x}", popup.0 as isize);
+        }
+        TOOLTIP_POPUP.store(0, Ordering::SeqCst);
+        TOOLTIP_POPUP_OWNER.store(0, Ordering::SeqCst);
+
+        let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
+        popup = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                STRIP_CLASS,
+                w!("pinned tooltip"),
+                WS_POPUP | WS_DISABLED,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                hinstance,
+                None,
+            )
+        }
+        .ok()?;
+        unsafe { SetWindowLongPtrW(popup, GWLP_HWNDPARENT, pin.0 as isize) };
+        TOOLTIP_POPUP.store(popup.0 as isize, Ordering::SeqCst);
+        TOOLTIP_POPUP_OWNER.store(pin.0 as isize, Ordering::SeqCst);
+        note_pin_trace!(
+            "tooltip popup: made {:#x} owned by pin {:#x}",
+            popup.0 as isize,
+            pin.0 as isize
+        );
+    }
+    Some(popup)
+}
+
+fn tooltip_popup() -> Option<HWND> {
+    let hwnd = TOOLTIP_POPUP.load(Ordering::SeqCst);
+    (hwnd != 0).then_some(HWND(hwnd as *mut _))
+}
+
+/// Keep a tooltip panel clear of the mouse cursor where the work area leaves room: a panel whose
+/// rectangle would cover the cursor is moved to the cursor's left or right when that fits, or
+/// above/below it when a work area too narrow for either side leaves only the vertical room.
+fn clear_of_cursor(
+    at: (i32, i32),
+    size: (i32, i32),
+    cursor: Option<(i32, i32)>,
+    limits: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (min_x, min_y, max_x, max_y) = limits;
+    let (width, height) = size;
+    let Some((cursor_x, cursor_y)) = cursor else {
+        return at;
+    };
+    let covers = |x: i32, y: i32| {
+        cursor_x >= x && cursor_x < x + width && cursor_y >= y && cursor_y < y + height
+    };
+    if !covers(at.0, at.1) {
+        return at;
+    }
+
+    let left = cursor_x - width;
+    let right = cursor_x + 1;
+    if cursor_y >= at.1 && cursor_y < at.1 + height {
+        if left >= min_x {
+            return (left, at.1);
+        }
+        if right <= max_x {
+            return (right, at.1);
+        }
+    }
+    let above = cursor_y - height;
+    let below = cursor_y + 1;
+    if above >= min_y {
+        return (at.0, above);
+    }
+    if below <= max_y {
+        return (at.0, below);
+    }
+    (at.0.clamp(min_x, max_x), at.1.clamp(min_y, max_y))
+}
+
+/// Where a caption tooltip panel goes on screen when its pin's band is a document viewer.
+///
+/// `anchor` is the hovered caption button's rectangle in screen coordinates, `size` the panel's
+/// width and height including its shadow, and `work` the monitor work area the pin stands on.
+/// The panel goes above the button (and so above the pin's window, clear of the viewer below the
+/// caption) while the work area has room there. With no room above — a pin moved to the top edge
+/// of its display is the ordinary case — it goes horizontally beside the button, left or right
+/// whichever has room, inside the work area and clear of the mouse cursor; `clear_of_cursor` is
+/// what keeps a panel clamped by a narrow work area from landing under the pointer.
+pub(super) fn place_the_tooltip(
+    anchor: RECT,
+    size: (i32, i32),
+    work: ScreenBounds,
+    cursor: Option<(i32, i32)>,
+    dpi: u32,
+) -> (i32, i32) {
+    const EDGE_LOGICAL: f32 = 4.0;
+    let gap = pin_chrome::tooltip_gap(dpi);
+    let edge = logical_px(dpi, EDGE_LOGICAL);
+    let width = size.0.max(1);
+    let height = size.1.max(1);
+    let min_x = work.left + edge;
+    let min_y = work.top + edge;
+    let max_x = (work.right - edge - width).max(min_x);
+    let max_y = (work.bottom - edge - height).max(min_y);
+    let limits = (min_x, min_y, max_x, max_y);
+
+    let above = anchor.top - gap - height;
+    if above >= min_y {
+        let centred = (anchor.left + anchor.right - width) / 2;
+        let at = (centred.clamp(min_x, max_x), above);
+        return clear_of_cursor(at, (width, height), cursor, limits);
+    }
+
+    let centred_y = anchor.top + (anchor.bottom - anchor.top - height) / 2;
+    let y = centred_y.clamp(min_y, max_y);
+    let left_x = anchor.left - gap - width;
+    let right_x = anchor.right + gap;
+    let left_fits = left_x >= min_x;
+    let right_fits = right_x <= max_x;
+    let x = match (left_fits, right_fits) {
+        (true, true) => {
+            let left_room = anchor.left - min_x;
+            let right_room = max_x - anchor.right;
+            if left_room >= right_room {
+                left_x
+            } else {
+                right_x
+            }
+        }
+        (true, false) => left_x,
+        (false, true) => right_x,
+        (false, false) => {
+            let centred = (anchor.left + anchor.right - width) / 2;
+            centred.clamp(min_x, max_x)
+        }
+    };
+    clear_of_cursor((x, y), (width, height), cursor, limits)
+}
+
+/// Carry a tooltip panel's pixels into its own layered popup and show it at `at` in the pin's own
+/// band. Answers whether the pixels were carried into a live popup, so a failed popup can leave
+/// the caller's ordinary in-surface tooltip as the fallback.
+pub(super) unsafe fn show_the_tooltip(
+    pin: HWND,
+    pixels: &[u8],
+    width: i32,
+    height: i32,
+    at: (i32, i32),
+    always_on_top: bool,
+) -> bool {
+    if width <= 0 || height <= 0 || pixels.len() < width as usize * height as usize * 4 {
+        return false;
+    }
+    let Some(popup) = (unsafe { the_tooltip_popup_at(pin) }) else {
+        return false;
+    };
+    let Some(bits) = ensure_layered_surface(popup.0 as isize, width as u32, height as u32) else {
+        return false;
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits, width as usize * height as usize * 4);
+    }
+    let Some(mem_dc) = layered_surface_dc(popup.0 as isize) else {
+        return false;
+    };
+    let dst_point = POINT { x: at.0, y: at.1 };
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let src_point = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let painted = unsafe {
+        UpdateLayeredWindow(
+            popup,
+            None,
+            Some(&dst_point),
+            Some(&size),
+            mem_dc,
+            Some(&src_point),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
+        .is_ok()
+    };
+    if !painted {
+        return false;
+    }
+    let band = the_popup_band(always_on_top);
+    let _ = unsafe { SetWindowPos(popup, band, at.0, at.1, width, height, SWP_NOACTIVATE) };
+    let _ = unsafe { ShowWindow(popup, SW_SHOWNOACTIVATE) };
+    note_pin_trace!(
+        "tooltip popup: shown {:#x} at {},{}+{}x{} topmost {}",
+        popup.0 as isize,
+        at.0,
+        at.1,
+        width,
+        height,
+        band == HWND_TOPMOST
+    );
+    true
+}
+
+/// Take the tooltip popup off the screen, keeping its window for the next tooltip: a popup
+/// nothing asks for left showing is a name over the desktop after the pointer has moved on.
+pub(super) fn hide_the_tooltip_popup() {
+    let Some(popup) = tooltip_popup() else {
+        return;
+    };
+    let up = unsafe { GetWindowLongPtrW(popup, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
+    if up {
+        let _ = unsafe { ShowWindow(popup, SW_HIDE) };
+        note_pin_trace!("tooltip popup: hidden {:#x}", popup.0 as isize);
     }
 }
 
@@ -532,12 +790,17 @@ pub(super) unsafe fn take_the_strips_down() {
     if let Some(popup) = caption_popup() {
         let _ = DestroyWindow(popup);
     }
+    if let Some(popup) = tooltip_popup() {
+        let _ = DestroyWindow(popup);
+    }
     CAPTION_STRIP.store(0, Ordering::SeqCst);
     TRANSPORT_STRIP.store(0, Ordering::SeqCst);
     VOLUME_STRIP.store(0, Ordering::SeqCst);
     FPS_STRIP.store(0, Ordering::SeqCst);
     CAPTION_POPUP.store(0, Ordering::SeqCst);
     CAPTION_POPUP_OWNER.store(0, Ordering::SeqCst);
+    TOOLTIP_POPUP.store(0, Ordering::SeqCst);
+    TOOLTIP_POPUP_OWNER.store(0, Ordering::SeqCst);
 }
 
 /// Put the strips where the chrome is painted: the caption across the window's first rows and
@@ -752,6 +1015,7 @@ pub(super) unsafe fn sync_the_chrome_strips() {
             transport_strip(),
             volume_strip(),
             caption_popup(),
+            tooltip_popup(),
         ]
         .into_iter()
         .flatten()
@@ -883,6 +1147,142 @@ mod tests {
             None,
         ] {
             assert!(!the_caption_rides_in_a_popup(true, true, kind), "{kind:?}");
+        }
+    }
+
+    /// A caption tooltip over a document viewer stands above the caption button while the work
+    /// area has room, and goes horizontally beside the button — clear of the mouse cursor — when
+    /// the pin is moved to the top edge of its display and there is no room above.
+    #[test]
+    fn a_tooltip_over_a_document_viewer_stands_above_it_or_horizontally_beside_it() {
+        let work = ScreenBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let panel = (160, 23);
+
+        // Room above the button: the panel stands above the pin's window, centred on the button.
+        let anchor = RECT {
+            left: 900,
+            top: 500,
+            right: 946,
+            bottom: 530,
+        };
+        let (x, y) = place_the_tooltip(anchor, panel, work, Some((923, 515)), 96);
+        assert_eq!(y, 500 - 6 - 23, "the panel hangs above the button");
+        assert_eq!(x, (900 + 946 - 160) / 2, "and is centred on it");
+
+        // A pin at the top edge of the work area has no room above: the panel is moved
+        // horizontally beside the button instead, staying inside the work area and away from the
+        // cursor in the button.
+        let at_top = RECT {
+            left: 900,
+            top: 0,
+            right: 946,
+            bottom: 30,
+        };
+        let (x, y) = place_the_tooltip(at_top, panel, work, Some((923, 15)), 96);
+        assert_eq!(x, 900 - 6 - 160, "the panel stands left of the button");
+        assert_eq!(
+            y, 4,
+            "centred in the caption row and kept off the work area edge"
+        );
+        assert!(
+            !(923 >= x && 923 < x + 160 && 15 >= y && 15 < y + 23),
+            "the panel does not cover the cursor at ({x}, {y})"
+        );
+
+        // A button against the left edge has no room on its left, so the panel takes the right.
+        let at_left = RECT {
+            left: 0,
+            top: 0,
+            right: 46,
+            bottom: 30,
+        };
+        let (x, y) = place_the_tooltip(at_left, panel, work, Some((23, 15)), 96);
+        assert_eq!(x, 46 + 6, "the panel stands right of the button");
+        assert_eq!(y, 4);
+        assert!(
+            !(23 >= x && 23 < x + 160 && 15 >= y && 15 < y + 23),
+            "and clear of the cursor"
+        );
+
+        // A work area too narrow to fit the panel on either side of the button shifts it off the
+        // cursor vertically rather than letting it cover the pointer.
+        let narrow = ScreenBounds {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 120,
+        };
+        let middle = RECT {
+            left: 77,
+            top: 0,
+            right: 123,
+            bottom: 30,
+        };
+        let (x, y) = place_the_tooltip(middle, (180, 23), narrow, Some((100, 15)), 96);
+        assert!(
+            !(100 >= x && 100 < x + 180 && 15 >= y && 15 < y + 23),
+            "the clamped panel at ({x}, {y}) still does not cover the cursor"
+        );
+    }
+
+    /// The tooltip popup carries the panel's own pixels at the placed box, is owned by the pin,
+    /// sits in the pin's own band, and goes away when hidden.
+    #[test]
+    fn the_tooltip_popup_carries_its_panel_and_hides_again() {
+        use super::super::tests::{
+            a_window_of_the_suite, put_away_a_window_of_the_suite, the_room_to_itself,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, GetWindowRect, GWLP_HWNDPARENT, WINDOW_EX_STYLE,
+        };
+
+        let _room = the_room_to_itself();
+        let pin = unsafe {
+            a_window_of_the_suite(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                WS_POPUP,
+                (40, 40, 360, 220),
+            )
+        };
+
+        // The strip class the popup is made from is registered with the pin's chrome strips.
+        unsafe { take_the_strips_up(pin) };
+
+        // One part in 255 so the test's popup is on the desktop and drawn as nothing.
+        let pixels: Vec<u8> = [0u8, 0, 0, 1].repeat(40 * 12);
+        let shown = unsafe { show_the_tooltip(pin, &pixels, 40, 12, (100, 100), true) };
+        assert!(shown, "the popup window was made and carried the panel");
+
+        let popup = tooltip_popup().expect("a tooltip popup was made");
+        assert!(unsafe { IsWindowVisible(popup) }.as_bool());
+        assert_eq!(
+            unsafe { GetWindowLongPtrW(popup, GWLP_HWNDPARENT) },
+            pin.0 as isize,
+            "the popup is owned by the pin's window"
+        );
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(popup, &mut rect) }.expect("the popup's box");
+        assert_eq!((rect.left, rect.top), (100, 100));
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (40, 12));
+        let (carried, width, height) = layered_surface_pixels(popup.0 as isize).expect("a surface");
+        assert_eq!((width, height), (40, 12));
+        assert_eq!(
+            &carried[..4],
+            &[0, 0, 0, 1],
+            "the panel's pixels were carried"
+        );
+
+        hide_the_tooltip_popup();
+        assert!(!unsafe { IsWindowVisible(popup) }.as_bool());
+        unsafe {
+            take_the_strips_down();
+            put_away_a_window_of_the_suite(pin);
         }
     }
 
