@@ -386,5 +386,6 @@
   "tray.video_hw_accel": "Donanım Hızlandırma (Yalnızca MPV)",
   "tray.volume": "Ses",
   "tray.webview_idle": "WebView2 TTL",
+  "tray.webview_pdf_idle": "WebView2 PDF TTL",
   "tray.zoom_background": "Yakınlaştırma Arka Planı"
 }

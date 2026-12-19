@@ -386,5 +386,6 @@
   "tray.video_hw_accel": "하드웨어 가속 (MPV 전용)",
   "tray.volume": "볼륨",
   "tray.webview_idle": "WebView2 TTL",
+  "tray.webview_pdf_idle": "WebView2 PDF TTL",
   "tray.zoom_background": "배경 확대"
 }

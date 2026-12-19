@@ -386,5 +386,6 @@
   "tray.video_hw_accel": "Tăng tốc phần cứng (chỉ MPV)",
   "tray.volume": "Âm lượng",
   "tray.webview_idle": "TTL của WebView2",
+  "tray.webview_pdf_idle": "TTL PDF của WebView2",
   "tray.zoom_background": "Phóng nền"
 }

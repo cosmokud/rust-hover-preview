@@ -30,7 +30,7 @@ use super::commands::{
     set_preview_scale, set_same_file_rehover_delay, set_settling_delay, set_text_font_scale,
     set_text_scale, set_theme, set_theme_from_menu, set_tick_ms, set_toggle_key_target,
     set_trigger_key_mode, set_vector_background, set_vector_scale, set_video_engine,
-    set_video_scale, set_video_volume, set_webview_idle, set_zoom_background,
+    set_video_scale, set_video_volume, set_webview_idle, set_webview_pdf_idle, set_zoom_background,
     toggle_browse_dialog_preview, toggle_by_the_toggle_key, toggle_bypass_placement,
     toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_loop, toggle_metadata, toggle_normalize_video_volume,
@@ -106,13 +106,13 @@ use super::ids::{
     ID_TRAY_TYPE_VIDEOS, ID_TRAY_UPDATE, ID_TRAY_VECTOR_BACKGROUND_BASE, ID_TRAY_VECTOR_SCALE_BASE,
     ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, ID_TRAY_VIDEO_HW_ACCEL,
     ID_TRAY_VIDEO_LOOP, ID_TRAY_VIDEO_SCALE_BASE, ID_TRAY_VIDEO_SHUFFLE, ID_TRAY_VIDEO_SUBTITLES,
-    ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE, ID_TRAY_ZOOM_BACKGROUND_BASE,
-    IMAGE_CACHE_SIZE_CHOICES_MB, INSTALL_COMMANDS, MAX_TRAY_CUSTOM_THEMES, MAX_TRAY_LANGUAGES,
-    MPV_COMMANDS, OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS,
-    OTHERS_CACHE_SIZE_CHOICES_MB, PIN_END_OF_FILE_CHOICES, TASKBAR_CREATED, TICK_CHOICES_MS,
-    TIMER_CHECK, TIMER_DUE, TIMING_DELAY_CHOICES_MS, TRAY_CLASS, TRAY_HWND, VIDEO_ENGINE_CHOICES,
-    WM_TRAYICON, WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE, WM_TRAY_UPDATE_INSTALLED,
-    ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_WEBVIEW_IDLE_BASE, ID_TRAY_WEBVIEW_PDF_IDLE_BASE,
+    ID_TRAY_ZOOM_BACKGROUND_BASE, IMAGE_CACHE_SIZE_CHOICES_MB, INSTALL_COMMANDS,
+    MAX_TRAY_CUSTOM_THEMES, MAX_TRAY_LANGUAGES, MPV_COMMANDS, OFFICE_FALLBACK_CHOICES,
+    OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, OTHERS_CACHE_SIZE_CHOICES_MB, PIN_END_OF_FILE_CHOICES,
+    TASKBAR_CREATED, TICK_CHOICES_MS, TIMER_CHECK, TIMER_DUE, TIMING_DELAY_CHOICES_MS, TRAY_CLASS,
+    TRAY_HWND, VIDEO_ENGINE_CHOICES, WM_TRAYICON, WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE,
+    WM_TRAY_UPDATE_INSTALLED, ZOOM_BACKGROUND_CHOICES,
 };
 use super::menus::show_context_menu;
 use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
@@ -766,6 +766,13 @@ unsafe extern "system" fn tray_window_proc(
                         .contains(&cmd) =>
                     {
                         set_webview_idle(cmd - ID_TRAY_WEBVIEW_IDLE_BASE)
+                    }
+                    // And the environment a pinned PDF is drawn by, after its last viewer.
+                    cmd if (ID_TRAY_WEBVIEW_PDF_IDLE_BASE
+                        ..ID_TRAY_WEBVIEW_PDF_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
+                        .contains(&cmd) =>
+                    {
+                        set_webview_pdf_idle(cmd - ID_TRAY_WEBVIEW_PDF_IDLE_BASE)
                     }
                     // And the viewer a model is drawn by, which is the one kept engine with a
                     // window of its own in the range beside it.

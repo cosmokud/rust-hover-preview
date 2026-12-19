@@ -274,6 +274,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "video_engine_fallback",
             "video_engine_idle",
             "webview_idle",
+            "webview_pdf_idle",
             "wordcraft_path",
         ],
     ),

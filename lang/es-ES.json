@@ -386,5 +386,6 @@
   "tray.video_hw_accel": "Aceleración por hardware (solo MPV)",
   "tray.volume": "Volumen",
   "tray.webview_idle": "TTL de WebView2",
+  "tray.webview_pdf_idle": "TTL de PDF de WebView2",
   "tray.zoom_background": "Fondo al hacer zoom"
 }

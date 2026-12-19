@@ -683,6 +683,21 @@ pub(in super::super) fn set_webview_idle(index: u16) {
     });
 }
 
+/// How long the WebView2 environment a pinned PDF is drawn by is kept after the last pin's
+/// viewer closes, from `Engine → WebView2 PDF TTL`. Every value is the setting the environment
+/// is kept by, and `Until away` is the AFK timer (see `EngineIdle`). Nothing is rebuilt here:
+/// the viewer thread reads the setting whenever it looks at a warm environment, so a shorter
+/// time applies to the environment already kept (see `pdf_viewer`).
+pub(in super::super) fn set_webview_pdf_idle(index: u16) {
+    let Some(idle) = engine_idle_at(index) else {
+        return;
+    };
+
+    commit_config(|config| {
+        config.webview_pdf_idle = idle;
+    });
+}
+
 /// How long the viewer a model was hovered by is kept after that hover ends, from
 /// `Engine → F3D TTL`. `Until away` is the AFK timer and a time is the engine's own
 /// (see `EngineIdle`).

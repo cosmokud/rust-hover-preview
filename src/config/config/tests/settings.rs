@@ -309,7 +309,12 @@ fn the_engine_settings_are_written_under_a_heading_of_their_own() {
     assert!(engine < advanced, "and the engines above the rest");
 
     let under_engine = &written[engine..advanced];
-    for key in ["office_engine", "office_engine_idle", "webview_idle"] {
+    for key in [
+        "office_engine",
+        "office_engine_idle",
+        "webview_idle",
+        "webview_pdf_idle",
+    ] {
         assert!(under_engine.contains(key), "`{key}` is under `Engine`");
     }
     for key in [

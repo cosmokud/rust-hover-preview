@@ -692,6 +692,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "webview_pdf_idle",
+            Some(self.webview_pdf_idle.as_str()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "afk_timer_seconds",
             Some(sanitize_afk_timer_secs(self.afk_timer_seconds).to_string()),
         );
@@ -1658,6 +1663,10 @@ impl AppConfig {
                 engine_idle_from_ini(ini, "libreoffice_idle", "libreoffice_persistent");
         }
         self.webview_idle = engine_idle_from_ini(ini, "webview_idle", "webview_persistent");
+        self.webview_pdf_idle = ini
+            .get(CONFIG_SECTION, "webview_pdf_idle")
+            .and_then(|value| EngineIdle::from_str(&value))
+            .unwrap_or(EngineIdle::Away);
         if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "afk_timer_seconds") {
             self.afk_timer_seconds = sanitize_afk_timer_secs(value);
         }
