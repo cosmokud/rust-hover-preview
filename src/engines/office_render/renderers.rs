@@ -126,6 +126,47 @@ pub(super) fn render_word(app: &Object, source: &Path, target: &RenderTarget) ->
     rendered
 }
 
+/// The whole document as one PDF, for a pin's Full Mode viewer.
+///
+/// The same open and close as the first page above, with the export's range left at
+/// its all-document default (`wdExportAllDocument`) rather than first to first: what
+/// is kept is the document itself, under the `-full` name in the document cache.
+pub(super) fn render_word_whole(app: &Object, source: &Path, target: &RenderTarget) -> bool {
+    let Some(documents) = app.member("Documents") else {
+        return false;
+    };
+    let opened = documents.call(
+        "Open",
+        &[
+            ("FileName", path_variant(source)),
+            ("ReadOnly", VARIANT::from(true)),
+            ("AddToRecentFiles", VARIANT::from(false)),
+            ("ConfirmConversions", VARIANT::from(false)),
+            // The document opens in a hidden window even when the application
+            // itself is the user's and visible.
+            ("Visible", VARIANT::from(false)),
+        ],
+    );
+    let Some(document) = opened.and_then(Object::from_variant) else {
+        return false;
+    };
+
+    let rendered = document
+        .call(
+            "ExportAsFixedFormat",
+            &[
+                ("OutputFileName", path_variant(&target.file("pdf"))),
+                ("ExportFormat", VARIANT::from(17i32)), // wdExportFormatPDF
+                ("OpenAfterExport", VARIANT::from(false)),
+                ("Range", VARIANT::from(0i32)), // wdExportAllDocument
+            ],
+        )
+        .is_some();
+
+    let _ = document.call("Close", &[("SaveChanges", VARIANT::from(false))]);
+    rendered
+}
+
 pub(super) fn render_excel(
     app: &Object,
     source: &Path,
@@ -591,6 +632,56 @@ pub(super) fn render_powerpoint(
                 .is_some()
         })
         .unwrap_or(false);
+
+    let _ = presentation.call("Close", &[]);
+    rendered
+}
+
+/// The whole deck as one PDF, for a pin's Full Mode viewer.
+///
+/// The same hidden, read-only open as the slide export above, written through
+/// `SaveCopyAs` with `ppSaveAsPDF` (32): PowerPoint's own
+/// `Presentation.ExportAsFixedFormat` rejects the late-bound arguments with a type
+/// mismatch, while a copy saved as PDF writes every slide (unlike the single
+/// `Slide.Export` the hover asks for) and leaves the open presentation unmodified.
+/// `SaveAs` is the fallback for an Office that does not answer `SaveCopyAs`.
+pub(super) fn render_powerpoint_whole(app: &Object, source: &Path, target: &RenderTarget) -> bool {
+    let Some(presentations) = app.member("Presentations") else {
+        return false;
+    };
+    let opened = presentations.call(
+        "Open",
+        &[
+            ("FileName", path_variant(source)),
+            ("ReadOnly", VARIANT::from(-1i32)), // msoTrue
+            ("Untitled", VARIANT::from(0i32)),  // msoFalse
+            ("WithWindow", VARIANT::from(0i32)),
+        ],
+    );
+    let Some(presentation) = opened.and_then(Object::from_variant) else {
+        return false;
+    };
+
+    let output = target.file("pdf");
+    let save_copy = presentation
+        .call(
+            "SaveCopyAs",
+            &[
+                ("FileName", path_variant(&output)),
+                ("FileFormat", VARIANT::from(32i32)), // ppSaveAsPDF
+            ],
+        )
+        .is_some();
+    let rendered = save_copy
+        || presentation
+            .call(
+                "SaveAs",
+                &[
+                    ("FileName", path_variant(&output)),
+                    ("FileFormat", VARIANT::from(32i32)), // ppSaveAsPDF
+                ],
+            )
+            .is_some();
 
     let _ = presentation.call("Close", &[]);
     rendered

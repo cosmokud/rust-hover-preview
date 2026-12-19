@@ -162,9 +162,16 @@ fn page_for(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
                 crate::engines::cli_office_render::rendered_page(path, engine)?
             }
         }
-        // The tier's page is read through `usable_page`, and the trio choice is expanded to
-        // its member before a page is ever asked of it — neither is drawn here.
-        OfficeEngine::MicrosoftOffice | OfficeEngine::ArtCraft => return None,
+        // The tier's first page is read through `usable_page`, and its whole document
+        // (Word and PowerPoint only) is the `-full` artifact a Full Mode pin opens.
+        OfficeEngine::MicrosoftOffice => {
+            if !whole {
+                return None;
+            }
+            office_render::held_whole_page(path)?.path
+        }
+        // The trio choice is expanded to its member before a page is ever asked of it.
+        OfficeEngine::ArtCraft => return None,
     };
 
     if pdf_preview::page_dimensions(&page).is_none() {
@@ -172,7 +179,7 @@ fn page_for(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
         // CLI engine's whole document, where the hover asked for that one conversion
         // (see `cli_office_render::request`), stands in for the hover's page too.
         let from_whole_artifact = if whole {
-            engine.ranges_hover()
+            engine.ranges_hover() || engine == OfficeEngine::MicrosoftOffice
         } else if engine.is_cli() {
             engine.ranges_hover()
                 && crate::engines::cli_office_render::whole_rendered_page(path, engine).as_deref()

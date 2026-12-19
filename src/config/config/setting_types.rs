@@ -260,8 +260,10 @@ impl OfficeEngine {
     ///
     /// LibreOffice and the ArtCraft trio can each be asked for one page; ONLYOFFICE's
     /// Document Builder has no page selection to ask for, so its one conversion is both.
-    /// Microsoft Office exports one page already and keeps no whole document to convert, and
-    /// `ArtCraft` is a choice rather than an engine: neither is ranged.
+    /// Microsoft Office exports one page for a hover and, for Word and PowerPoint only, the
+    /// whole document on pin demand under the same `-full` name (see `office_render`): its
+    /// hover is not a ranged CLI/LO conversion, so it is not listed here. `ArtCraft` is a
+    /// choice rather than an engine: neither is ranged.
     pub(crate) fn ranges_hover(self) -> bool {
         matches!(
             self,

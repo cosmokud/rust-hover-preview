@@ -1275,10 +1275,11 @@ pub(crate) fn a_walk_between_documents_keeps_the_viewer(
 ///
 /// Only engines that convert whole are asked: LibreOffice and the command-line converters
 /// (ONLYOFFICE and the ArtCraft trio) for an Office document, LibreOffice for its own list,
-/// and the book engine for a book. Microsoft
-/// Office is not among them — its tier exports one page by design, and a page another engine drew
-/// is never opened as this engine's work, so an Office document in Microsoft Office's hands
-/// answers `None` here even where a stale converted PDF sits in the cache under another name.
+/// and the book engine for a book. Microsoft Office is asked for Word and PowerPoint, whose
+/// tier exports the whole document under the `-full` name for a pin; its Excel export is still
+/// the first page only, so a workbook answers `None` here. A page another engine drew is never
+/// opened as this engine's work, so an Office document in Microsoft Office's hands answers
+/// `None` where only another engine's converted PDF sits in the cache.
 ///
 /// **An engine whose hover is a ranged first page resolves its whole document, not its
 /// hover.** LibreOffice and the ArtCraft trio convert a first page for a hover and keep the
@@ -1293,7 +1294,12 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
 
     if let Some(engine) = office_formats::page_engine(path) {
         return match engine {
-            OfficeEngine::MicrosoftOffice => None,
+            // Microsoft Office exports a whole document for a pin for Word and PowerPoint
+            // (not Excel, whose export is still the first-page road): the `-full` artifact
+            // is the only one its pins may open.
+            OfficeEngine::MicrosoftOffice => crate::engines::office_render::whole_supported(path)
+                .then(|| office_preview::whole_page_for(path, engine))
+                .flatten(),
             // An engine whose hover is one ranged page: the whole document, kept apart under
             // the `-full` name, is the only artifact a pin may open.
             engine if engine.ranges_hover() => office_preview::whole_page_for(path, engine),
@@ -1315,14 +1321,24 @@ pub(crate) fn viewer_pdf_for(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The engine whose whole document a pin of `path` opens in the viewer, where that engine
-/// ranges its hover to a first page and so keeps the whole apart: LibreOffice or an ArtCraft
-/// member for an Office document, LibreOffice for a document of its own lists, and nothing
-/// for a file no ranged engine draws — Microsoft Office's one page, ONLYOFFICE's one
-/// conversion that is already whole, and a book, whose conversion is whole already.
-fn ranged_engine_for(path: &Path) -> Option<OfficeEngine> {
+/// The engine whose whole document a pin of `path` opens in the viewer: one whose hover
+/// is a ranged first page and keeps the whole apart under `-full` (LibreOffice and the
+/// ArtCraft trio for an Office document, LibreOffice for its own lists), or Microsoft
+/// Office for a Word or PowerPoint document (whose tier exports the whole document under
+/// the same `-full` name on pin demand; Excel is still the first-page road). Nothing for
+/// ONLYOFFICE, whose one conversion is already whole, or a book, whose conversion is
+/// whole already.
+fn whole_conversion_engine_for(path: &Path) -> Option<OfficeEngine> {
     if let Some(engine) = office_formats::page_engine(path) {
-        return engine.ranges_hover().then_some(engine);
+        if engine.ranges_hover() {
+            return Some(engine);
+        }
+        if engine == OfficeEngine::MicrosoftOffice
+            && crate::engines::office_render::whole_supported(path)
+        {
+            return Some(engine);
+        }
+        return None;
     }
 
     (libre_formats::engine_page_kind(path) == Some(PreviewType::Libre))
@@ -1335,6 +1351,9 @@ fn ranged_engine_for(path: &Path) -> Option<OfficeEngine> {
 /// (`viewer_pdf_for`).
 fn whole_pdf_is_present(path: &Path, engine: OfficeEngine) -> bool {
     match engine {
+        OfficeEngine::MicrosoftOffice => {
+            crate::engines::office_render::held_whole_page(path).is_some()
+        }
         OfficeEngine::LibreOffice => {
             crate::engines::libreoffice_render::whole_rendered_page(path).is_some()
         }
@@ -1350,6 +1369,7 @@ fn whole_pdf_is_present(path: &Path, engine: OfficeEngine) -> bool {
 /// `whole_pdf_is_owed`).
 fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
     match engine {
+        OfficeEngine::MicrosoftOffice => crate::engines::office_render::whole_refused(path),
         OfficeEngine::LibreOffice => crate::engines::libreoffice_render::whole_refused(path),
         engine if engine.is_cli() => crate::engines::cli_office_render::whole_refused(path, engine),
         _ => false,
@@ -1370,7 +1390,10 @@ fn whole_pdf_was_refused(path: &Path, engine: OfficeEngine) -> bool {
 /// down, because a document whose whole conversion failed is still a document the hover
 /// could show.
 pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
-    full && ranged_engine_for(path).is_some_and(|engine| {
+    full && whole_conversion_engine_for(path).is_some_and(|engine| {
+        if engine == OfficeEngine::MicrosoftOffice && !crate::engines::office_render::enabled() {
+            return false;
+        }
         !whole_pdf_is_present(path, engine) && !whole_pdf_was_refused(path, engine)
     })
 }
@@ -1379,7 +1402,8 @@ pub(crate) fn whole_pdf_is_owed(path: &Path, full: bool) -> bool {
 /// (see `whole_pdf_is_owed`): the conversion runs on the engine's own thread, and a whole
 /// already landed or already turned down asks for nothing.
 pub(crate) fn request_the_whole_pdf(path: &Path) {
-    match ranged_engine_for(path) {
+    match whole_conversion_engine_for(path) {
+        Some(OfficeEngine::MicrosoftOffice) => crate::engines::office_render::request_whole(path),
         Some(OfficeEngine::LibreOffice) => crate::engines::libreoffice_render::request_whole(path),
         Some(engine) if engine.is_cli() => {
             crate::engines::cli_office_render::request_whole(path, engine)
@@ -2066,9 +2090,10 @@ mod tests {
         forget_every_engine(&ranged);
         let _ = std::fs::remove_file(&ranged);
 
-        // The Office families, under every engine the choice can name: owed exactly where
-        // the engine in effect ranges its hover, at the setting off — the forced-whole pin
-        // this is for — and never where the pin stands as the page.
+        // The Office families, under every engine the choice can name: owed where the
+        // engine in effect ranges its hover, and for Microsoft Office's Word/PowerPoint whole
+        // export, at the setting off — the forced-whole pin this is for — and never where the
+        // pin stands as the page. Microsoft Office's workbook export is still page-only.
         for name in [
             "mode-owed.docx",
             "mode-owed.doc",
@@ -2087,11 +2112,13 @@ mod tests {
                 put(false, engine);
                 let in_effect = crate::formats::office_formats::page_engine(&source);
                 let ranged = in_effect.is_some_and(|engine| engine.ranges_hover());
+                let office_whole = in_effect == Some(OfficeEngine::MicrosoftOffice)
+                    && crate::engines::office_render::whole_supported(&source);
                 assert_eq!(
                     whole_pdf_is_owed(&source, true),
-                    ranged,
-                    "{name} under {engine:?} (in effect {in_effect:?}), setting off: owed \
-                     exactly where the engine ranges its hover"
+                    ranged || office_whole,
+                    "{name} under {engine:?} (in effect {in_effect:?}), setting off: owed where \
+                     the engine ranges its hover or Microsoft Office exports the whole family"
                 );
                 assert!(
                     !whole_pdf_is_owed(&source, false),
@@ -2101,13 +2128,13 @@ mod tests {
                 // What the pin resolves to once a whole PDF is in the cache, per kind.
                 match in_effect {
                     Some(OfficeEngine::MicrosoftOffice) => {
-                        // By design in both modes: a page another engine drew is never
-                        // opened as this engine's work, however the pin stands.
-                        let whole =
+                        // A page another engine drew is never opened as this engine's work,
+                        // however the pin stands.
+                        let other =
                             document_cache::whole_engine(OfficeEngine::LibreOffice.as_str());
                         document_cache::store(
                             &source,
-                            &whole,
+                            &other,
                             document_cache::PageKind::Pdf,
                             ONE_PAGE_PDF.as_bytes(),
                         )
@@ -2115,12 +2142,47 @@ mod tests {
                         assert_eq!(
                             viewer_pdf_for(&source),
                             None,
-                            "{name}: Microsoft Office resolves to no viewer file"
+                            "{name}: another engine's whole document is not Microsoft Office's"
                         );
                         assert!(
                             !chromium_draws(&source, true),
                             "{name}: and so no mode hands it to Chromium"
                         );
+
+                        if office_whole {
+                            let whole = document_cache::whole_engine(
+                                OfficeEngine::MicrosoftOffice.as_str(),
+                            );
+                            let kept = document_cache::store(
+                                &source,
+                                &whole,
+                                document_cache::PageKind::Pdf,
+                                ONE_PAGE_PDF.as_bytes(),
+                            )
+                            .expect("a kept whole document");
+                            assert_eq!(
+                                viewer_pdf_for(&source),
+                                Some(kept.path.clone()),
+                                "{name}: Microsoft Office's whole export is the viewer file"
+                            );
+                            assert!(
+                                chromium_draws(&source, true),
+                                "{name}: and a pin standing whole hands it to Chromium"
+                            );
+                            assert!(
+                                !chromium_draws(&source, false),
+                                "{name}: while a pin standing as the page does not"
+                            );
+                            assert!(
+                                !whole_pdf_is_owed(&source, true),
+                                "{name}: and a landed whole export is owed nothing"
+                            );
+                        } else {
+                            assert!(
+                                !viewer_pdf_for(&source).is_some(),
+                                "{name}: Microsoft Office's workbook export stays single-page"
+                            );
+                        }
                     }
                     Some(engine) if engine.ranges_hover() => {
                         let whole = document_cache::whole_engine(engine.as_str());

@@ -1,6 +1,12 @@
 //! The Office render tier: Word, Excel or PowerPoint draws a document's first
 //! page, once, and the preview then draws from it.
 //!
+//! Word and PowerPoint also export the whole document as one PDF for a pin's Full
+//! Mode viewer, on a whole request kept apart from the hover's page slot and cached
+//! under the `-full` name (see `worker::request_whole` and `render_word_whole` /
+//! `render_powerpoint_whole` in `renderers`). The whole export never uses the hover's
+//! condensed copy; Excel's workbook export is still the page-only road.
+//!
 //! Nothing here is ever on the hover path. A page is asked for the moment a
 //! hover needs one, it is drawn on a thread of its own, and the preview shows a
 //! spinner in the meantime — so what a document costs is bounded by the render
@@ -34,8 +40,9 @@ mod renderers;
 mod worker;
 
 pub(crate) use worker::{
-    enabled, held_page, hover_ended, page_is_narrower_than, page_is_workbook_picture, request,
-    shutdown, stop_engines,
+    enabled, held_page, held_whole_page, hover_ended, page_is_narrower_than,
+    page_is_workbook_picture, request, request_whole, shutdown, stop_engines, whole_refused,
+    whole_supported,
 };
 
 /// Kept at the tier's own path: a refusal may be remembered from outside the worker,

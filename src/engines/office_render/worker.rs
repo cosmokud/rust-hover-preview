@@ -5,6 +5,7 @@ use crate::formats::office_formats::{app_for, container_kind, OfficeApp};
 use crate::shell::cloud_files;
 use crate::ui::preview_window;
 use once_cell::sync::Lazy;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -58,6 +59,15 @@ struct Failure {
 }
 
 static REQUEST: Lazy<Mutex<Option<RenderRequest>>> = Lazy::new(|| Mutex::new(None));
+/// Whole-document conversions asked for by pins, kept apart from the hover's page
+/// slot: a hover request is newest-wins and short-lived, while a pin waiting on its
+/// whole document has asked for that file by name and must not have its request
+/// replaced by another hover. Entries are deduplicated; the worker takes the oldest.
+static WHOLE_REQUESTS: Lazy<Mutex<VecDeque<PathBuf>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+/// The whole document this worker is exporting now, with the generation that took it.
+/// What abandonment and switching the tier off read to end a pin's wait with a refusal
+/// rather than leaving it polling for a conversion no worker will finish.
+static WHOLE_ACTIVE: Lazy<Mutex<Option<(u64, PathBuf)>>> = Lazy::new(|| Mutex::new(None));
 static FAILURES: Lazy<Mutex<crate::cache::BoundedCache<PathBuf, Failure>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(FAILURE_CACHE_MAX_ENTRIES)));
 static WORKER_HANDLE: Lazy<Mutex<Option<std::thread::JoinHandle<()>>>> =
@@ -94,6 +104,46 @@ pub(crate) fn enabled() -> bool {
 /// on from here would deadlock.
 pub(crate) fn held_page(source: &Path) -> Option<Page> {
     document_cache::page(source, OfficeEngine::MicrosoftOffice.as_str())
+}
+
+/// The cache name a whole document exported by this tier is kept under: the same
+/// `-full` name the ranged engines use, side by side with the hover's first page
+/// (see `document_cache::whole_engine`).
+fn whole_key() -> String {
+    document_cache::whole_engine(OfficeEngine::MicrosoftOffice.as_str())
+}
+
+/// Whether this tier exports a whole document for `source` as well as a first page.
+///
+/// Word and PowerPoint can write their whole document as one PDF in the same export
+/// call that draws page one; Excel's workbook export is left to its own project
+/// for now, so a workbook stays single-page under Full Mode.
+pub(crate) fn whole_supported(source: &Path) -> bool {
+    matches!(
+        app_for(source),
+        Some(OfficeApp::Word | OfficeApp::PowerPoint)
+    )
+}
+
+/// The whole document held for this document, if one has been exported: the PDF a
+/// pin hands to Chromium in Full Mode (see `pdf_viewer::viewer_pdf_for`).
+pub(crate) fn held_whole_page(source: &Path) -> Option<Page> {
+    document_cache::page(source, &whole_key())
+}
+
+/// Whether this tier has turned down the whole document for this version of `source`:
+/// a pin waiting on that conversion reads it as the conversion not coming and keeps
+/// the hover's first page it already has.
+pub(crate) fn whole_refused(source: &Path) -> bool {
+    document_cache::refused(source, &whole_key())
+}
+
+/// Mark a whole conversion refused when no whole page has landed for it: ending a
+/// pin's wait is what the mark is for, and a page that did land is never marked over.
+fn refuse_whole_if_missing(source: &Path) {
+    if held_whole_page(source).is_none() {
+        document_cache::refuse(source, &whole_key());
+    }
 }
 
 /// Whether the page held for this document is narrower than one rendered for a box `width` wide
@@ -183,6 +233,109 @@ pub(crate) fn request(source: &Path, width: u32, height: u32, generation: u64) {
     start_worker();
 }
 
+/// Ask for the whole document for `source`, for a pin that will open it in the PDF
+/// viewer: the original file is exported whole, kept under the `-full` name, and never
+/// condensed (see `office_render::render_whole_request`).
+///
+/// Separate from `request`, which serves a hover's first page: a pin's whole
+/// conversion must not be replaced by a later hover's page request, and a hover's
+/// cached page is not the whole document. Nothing is waited on here; the caller polls
+/// `pdf_viewer::whole_pdf_is_owed` until the conversion lands or is refused.
+pub(crate) fn request_whole(source: &Path) {
+    if !enabled() || !whole_supported(source) {
+        return;
+    }
+    if held_whole_page(source).is_some() || whole_refused(source) {
+        return;
+    }
+
+    if work_is_stuck() {
+        abandon_worker();
+    }
+
+    if WHOLE_ACTIVE.lock().ok().is_some_and(|active| {
+        active
+            .as_ref()
+            .is_some_and(|(_, active_source)| active_source == source)
+    }) {
+        return;
+    }
+
+    let Ok(mut requests) = WHOLE_REQUESTS.lock() else {
+        return;
+    };
+    if requests.iter().any(|queued| queued == source) {
+        return;
+    }
+    requests.push_back(source.to_path_buf());
+
+    let thread = WORKER_THREAD.load(Ordering::Acquire);
+    if thread != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(thread, WM_OFFICE_RENDER, WPARAM(0), LPARAM(0));
+        }
+        return;
+    }
+
+    start_worker();
+}
+
+/// Take the next whole-document request and record it as this generation's active
+/// work, so abandonment can end the right pin's wait.
+fn take_whole_request(generation: u64) -> Option<PathBuf> {
+    let source = WHOLE_REQUESTS.lock().ok()?.pop_front()?;
+    if let Ok(mut active) = WHOLE_ACTIVE.lock() {
+        *active = Some((generation, source.clone()));
+    }
+    Some(source)
+}
+
+/// Clear the active whole document if it is still this generation's.
+fn finish_whole(generation: u64, source: &Path) {
+    if let Ok(mut active) = WHOLE_ACTIVE.lock() {
+        if active
+            .as_ref()
+            .is_some_and(|(active_generation, active_source)| {
+                *active_generation == generation && active_source == source
+            })
+        {
+            *active = None;
+        }
+    }
+}
+
+fn has_whole_requests() -> bool {
+    WHOLE_REQUESTS
+        .lock()
+        .ok()
+        .is_some_and(|requests| !requests.is_empty())
+}
+
+/// End the pin wait for the whole document the worker is inside: called when the
+/// worker is given up on or the tier is switched off, where the COM call cannot be
+/// cancelled and no completion will reach a live worker.
+fn refuse_the_whole_in_flight() {
+    let source = WHOLE_ACTIVE
+        .lock()
+        .ok()
+        .and_then(|mut active| active.take().map(|(_, source)| source));
+    if let Some(source) = source {
+        refuse_whole_if_missing(&source);
+    }
+}
+
+/// End every queued whole conversion's pin wait and drop the queue: a tier being
+/// switched off will not run them.
+fn refuse_queued_whole_requests() {
+    let queued: Vec<PathBuf> = match WHOLE_REQUESTS.lock() {
+        Ok(mut requests) => requests.drain(..).collect(),
+        Err(_) => return,
+    };
+    for source in queued {
+        refuse_whole_if_missing(&source);
+    }
+}
+
 /// Remember that this version of the file produced no page, so the next hover
 /// does not ask again.
 pub(crate) fn remember_failure(source: &Path) {
@@ -234,6 +387,8 @@ pub(crate) fn shutdown() {
 /// processes are this process's children, so a tray that ended them would end nothing.
 /// Every call here is a request and none waits.
 pub(crate) fn stop_engines() {
+    refuse_the_whole_in_flight();
+    refuse_queued_whole_requests();
     engine_processes::terminate_all_owned();
 
     let thread = WORKER_THREAD.load(Ordering::Acquire);
@@ -274,6 +429,7 @@ fn work_is_stuck() -> bool {
 /// clearing the thread id, ending an engine — is conditional on it still being the
 /// current worker, which it no longer is.
 fn abandon_worker() {
+    refuse_the_whole_in_flight();
     engine_processes::terminate_all_owned();
     WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
     WORKER_THREAD.store(0, Ordering::Release);
@@ -416,6 +572,23 @@ fn worker_main() {
             continue;
         }
 
+        if enabled() {
+            if let Some(source) = take_whole_request(generation) {
+                begin_work(generation);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    render_whole_request(&mut engines, &source, generation)
+                }))
+                .unwrap_or(RenderOutcome::Refused);
+                end_work(generation);
+
+                if is_current_worker(generation) && outcome != RenderOutcome::Rendered {
+                    refuse_whole_if_missing(&source);
+                }
+                finish_whole(generation, &source);
+                continue;
+            }
+        }
+
         // Nothing to do. An engine that has gone long enough without a page is let
         // go, each on its own clock — so the family asked for most recently is the
         // one that outlives the others — and this thread ends with the last of
@@ -429,6 +602,10 @@ fn worker_main() {
         // over a process that is gone, and the hover that would have been answered
         // from one is never even asked for, since the gate is what asks.
         let switched_off = !enabled();
+        if switched_off {
+            refuse_the_whole_in_flight();
+            refuse_queued_whole_requests();
+        }
         if engines.has_idle() || switched_off {
             begin_work(generation);
             if switched_off {
@@ -458,7 +635,9 @@ fn worker_main() {
     // would leave two of them running.
     if is_current_worker(generation) {
         WORKER_THREAD.store(0, Ordering::Release);
-        if take_request().is_some() && crate::RUNNING.load(Ordering::Acquire) {
+        let hover_waiting = REQUEST.lock().ok().is_some_and(|slot| slot.is_some());
+        let whole_waiting = has_whole_requests();
+        if (hover_waiting || whole_waiting) && crate::RUNNING.load(Ordering::Acquire) {
             start_worker();
         }
     }
@@ -668,6 +847,88 @@ pub(super) fn render_request(
 
             // What is started next is not started beside it: the process is waited
             // out, and one that outlasts the wait is not replaced at all.
+            if owned && !wait_for_exit(pid) {
+                return RenderOutcome::NoEngine;
+            }
+        }
+        retried = true;
+    }
+}
+
+/// Export the whole document for a pin's Full Mode viewer and keep it under the
+/// `-full` cache name.
+///
+/// The original source is what Office opens, never the hover's condensed first-pages
+/// copy: a whole document is the one thing the condensed copy deliberately is not.
+/// The engine slot and the give-up rule are the same as a hover page's — one engine
+/// per family and one retry on a fresh instance — and the PDF is stored only when
+/// the worker is still the current one, so a worker given up on part-way cannot
+/// replace a newer one's state.
+fn render_whole_request(engines: &mut Engines, source: &Path, generation: u64) -> RenderOutcome {
+    let Some(app_kind) = app_for(source) else {
+        return RenderOutcome::NoEngine;
+    };
+    if !matches!(app_kind, OfficeApp::Word | OfficeApp::PowerPoint) {
+        return RenderOutcome::NoEngine;
+    }
+
+    if cloud_files::needs_download(source) {
+        return RenderOutcome::Refused;
+    }
+    if container_kind(source).is_none() {
+        return RenderOutcome::Refused;
+    }
+    if held_whole_page(source).is_some() {
+        return RenderOutcome::Rendered;
+    }
+
+    let Some(target) = render_target() else {
+        return RenderOutcome::Refused;
+    };
+
+    let mut retried = false;
+    loop {
+        if !is_current_worker(generation) {
+            return RenderOutcome::NoEngine;
+        }
+
+        if engines.get(app_kind).is_none() {
+            if !engine_processes::end_recorded(app_kind.image_name()) {
+                return RenderOutcome::NoEngine;
+            }
+            let Some(created) = Engine::create(app_kind) else {
+                return RenderOutcome::NoEngine;
+            };
+            *engines.slot(app_kind) = Some(created);
+        }
+
+        let rendered = {
+            let engine = engines
+                .slot(app_kind)
+                .as_mut()
+                .expect("an engine was just created");
+            let prepared = PreparedSource::new(source);
+            let rendered = engine.render_whole(&prepared.path, &target);
+            engine.idle_since = Instant::now();
+            prepared.cleanup();
+            rendered
+        };
+
+        let page = take_render(&target);
+        if let Some((PageKind::Pdf, bytes)) = page.filter(|_| rendered) {
+            if bytes.starts_with(b"%PDF-") {
+                document_cache::store(source, &whole_key(), PageKind::Pdf, &bytes);
+                return RenderOutcome::Rendered;
+            }
+        }
+
+        if retried {
+            return RenderOutcome::Refused;
+        }
+
+        if let Some(engine) = engines.slot(app_kind).take() {
+            let (pid, owned) = (engine.owned_pid, !engine.attached);
+            engine.abandon();
             if owned && !wait_for_exit(pid) {
                 return RenderOutcome::NoEngine;
             }

@@ -16,7 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::com::Object;
-use super::renderers::{alerts_off, render_excel, render_powerpoint, render_word, RenderTarget};
+use super::renderers::{
+    alerts_off, render_excel, render_powerpoint, render_powerpoint_whole, render_word,
+    render_word_whole, RenderTarget,
+};
 use super::worker::{pump_messages, wait_for_message};
 
 /// How long the engines are kept after each family's last page, which is the
@@ -158,6 +161,25 @@ impl Engine {
             OfficeApp::Word => render_word(&self.app, source, target),
             OfficeApp::Excel => render_excel(&self.app, source, target, retrying),
             OfficeApp::PowerPoint => render_powerpoint(&self.app, source, target, width, height),
+        };
+
+        self.restore_settings();
+        rendered
+    }
+
+    /// The whole document as one PDF, for a pin's Full Mode viewer: the same
+    /// hygiene as `render`, over the export that lays out every page rather than
+    /// the first one. Only Word and PowerPoint have a whole-document export here
+    /// (Excel's workbook export is still the page-only road).
+    pub(super) fn render_whole(&mut self, source: &Path, target: &RenderTarget) -> bool {
+        self.take_settings();
+
+        let _hider = (self.owned_pid != 0).then(|| ProgressWindowHider::new(self.owned_pid));
+
+        let rendered = match self.app_kind {
+            OfficeApp::Word => render_word_whole(&self.app, source, target),
+            OfficeApp::PowerPoint => render_powerpoint_whole(&self.app, source, target),
+            OfficeApp::Excel => false,
         };
 
         self.restore_settings();

@@ -518,6 +518,285 @@ fn office_render_smoke_test() {
     }
 }
 
+/// Word and PowerPoint have a whole-document export for a pin's Full Mode viewer;
+/// Excel's workbook export is still the page-only road, so a workbook stays single-page.
+#[test]
+fn whole_export_covers_word_and_powerpoint_not_excel() {
+    for name in [
+        "a.doc", "a.docx", "a.docm", "a.dot", "a.ppt", "a.pptx", "a.pps",
+    ] {
+        assert!(
+            whole_supported(Path::new(name)),
+            "{name} has a whole document exported for a pin"
+        );
+    }
+    for name in ["a.xls", "a.xlsx", "a.xlsm", "notes.txt"] {
+        assert!(
+            !whole_supported(Path::new(name)),
+            "{name} stays on the first-page road"
+        );
+    }
+}
+
+/// The whole document a pin opens lives under the `-full` cache name, apart from
+/// the hover's first page: keeping or forgetting one never answers for the other,
+/// and a refusal is read from the whole artifact's own mark.
+#[test]
+fn keeps_the_whole_document_apart_from_the_hover_page() {
+    let source = document("whole-held.doc");
+    let whole_key = document_cache::whole_engine(OfficeEngine::MicrosoftOffice.as_str());
+
+    assert!(
+        held_whole_page(&source).is_none(),
+        "nothing whole is held before a pin asks"
+    );
+
+    let first = document_cache::store(
+        &source,
+        OfficeEngine::MicrosoftOffice.as_str(),
+        PageKind::Pdf,
+        b"%PDF-1.7 the first page",
+    )
+    .expect("a kept hover page");
+    assert!(
+        held_whole_page(&source).is_none(),
+        "the hover's first page is not the whole document"
+    );
+
+    let whole = document_cache::store(
+        &source,
+        &whole_key,
+        PageKind::Pdf,
+        b"%PDF-1.7 the whole document",
+    )
+    .expect("a kept whole document");
+    assert_eq!(
+        held_whole_page(&source).expect("the whole document").path,
+        whole.path
+    );
+    assert_eq!(
+        held_page(&source).expect("the hover page still").path,
+        first.path,
+        "keeping the whole document leaves the hover's page untouched"
+    );
+
+    document_cache::forget(&source, &whole_key);
+    assert!(
+        held_whole_page(&source).is_none(),
+        "the whole document given up is gone"
+    );
+    assert!(
+        held_page(&source).is_some(),
+        "and the hover's page it stood beside is untouched"
+    );
+
+    document_cache::forget(&source, OfficeEngine::MicrosoftOffice.as_str());
+    let _ = std::fs::remove_file(&source);
+}
+
+#[test]
+fn reads_a_whole_document_refusal_from_its_own_mark() {
+    let source = document("whole-refused.doc");
+    let whole_key = document_cache::whole_engine(OfficeEngine::MicrosoftOffice.as_str());
+
+    assert!(!whole_refused(&source));
+    document_cache::refuse(&source, &whole_key);
+    assert!(
+        whole_refused(&source),
+        "the whole conversion was turned down"
+    );
+    assert!(
+        !document_cache::refused(&source, OfficeEngine::MicrosoftOffice.as_str()),
+        "and the hover page is not refused by it"
+    );
+
+    document_cache::forget(&source, &whole_key);
+    let _ = std::fs::remove_file(&source);
+}
+
+/// A legacy `.doc` or `.ppt` written by the installed Office with more than one page or
+/// slide, so the whole export can be told from the hover's first page.
+#[cfg(test)]
+fn write_legacy_sample(app_kind: OfficeApp, path: &Path) -> Option<()> {
+    let app = Object::create(app_kind.prog_id())?;
+    let _ = app.set("DisplayAlerts", alerts_off(app_kind));
+
+    let collection = app.member(match app_kind {
+        OfficeApp::Word => "Documents",
+        OfficeApp::Excel => "Workbooks",
+        OfficeApp::PowerPoint => "Presentations",
+    })?;
+    let document = Object::from_variant(collection.call("Add", &[])?)?;
+
+    match app_kind {
+        OfficeApp::Word => {
+            if let Some(content) = document.member("Content") {
+                let _ = content.call_args("InsertAfter", &[VARIANT::from("First page")]);
+                let _ = content.call_args("InsertBreak", &[VARIANT::from(7i32)]); // wdPageBreak
+                let _ = content.call_args("InsertAfter", &[VARIANT::from("Second page")]);
+            }
+        }
+        OfficeApp::PowerPoint => {
+            if let Some(slides) = document.member("Slides") {
+                let _ = slides.call_args("Add", &[VARIANT::from(1i32), VARIANT::from(1i32)]);
+                let _ = slides.call_args("Add", &[VARIANT::from(2i32), VARIANT::from(1i32)]);
+            }
+        }
+        OfficeApp::Excel => {}
+    }
+
+    let saved = match app_kind {
+        OfficeApp::Word => document.call(
+            "SaveAs2",
+            &[
+                ("FileName", path_variant(path)),
+                ("FileFormat", VARIANT::from(0i32)), // wdFormatDocument (.doc)
+            ],
+        ),
+        OfficeApp::PowerPoint => document.call(
+            "SaveAs",
+            &[
+                ("FileName", path_variant(path)),
+                ("Format", VARIANT::from(1i32)), // ppSaveAsPresentation (.ppt)
+            ],
+        ),
+        OfficeApp::Excel => None,
+    };
+
+    let _ = document.call("Close", &[("SaveChanges", VARIANT::from(false))]);
+    let _ = app.call("Quit", &[]);
+    saved.map(|_| ())
+}
+
+/// Exports the whole document for the files named in `RHP_OFFICE_WHOLE_PROBE`
+/// (separated by `;`) through `office_render::request_whole`, the worker queue and the
+/// PDF viewer's own resolver, reporting what each step produced.
+///
+/// Ignored because it starts the installed Office. Run it when a whole export needs
+/// looking at:
+/// ```
+/// RHP_OFFICE_WHOLE_PROBE="C:\docs\one.doc;C:\docs\two.ppt" \
+///   cargo test -- --ignored --nocapture office_whole_probe
+/// ```
+#[test]
+#[ignore = "starts the installed Office"]
+fn office_whole_probe() {
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.office_engine = crate::config::config::OfficeEngine::MicrosoftOffice;
+    }
+    crate::config::config::latch_engines();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let paths: Vec<PathBuf> = match std::env::var("RHP_OFFICE_WHOLE_PROBE") {
+        Ok(list) => list
+            .split(';')
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        Err(_) => {
+            let folder = std::env::var_os("COMMANDCODE_SCRATCHPAD")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("office-whole-smoke");
+            std::fs::create_dir_all(&folder).expect("a scratch folder");
+            let mut samples = Vec::new();
+            for (app_kind, name) in [
+                (OfficeApp::Word, "sample.doc"),
+                (OfficeApp::PowerPoint, "sample.ppt"),
+            ] {
+                let path = folder.join(name);
+                let _ = std::fs::remove_file(&path);
+                match write_legacy_sample(app_kind, &path) {
+                    Some(()) => println!("written: {} ({name})", path.display()),
+                    None => {
+                        println!(
+                            "{name}: not written, skipped ({})",
+                            last_failure().unwrap_or_else(|| "no failure recorded".to_string())
+                        );
+                        continue;
+                    }
+                }
+                samples.push(path);
+            }
+            samples
+        }
+    };
+
+    for path in paths {
+        println!("\n--- {} ---", path.display());
+        println!(
+            "exists: {} container: {:?} engine: {:?} whole-supported: {} owned-whole: {}",
+            path.exists(),
+            container_kind(&path),
+            app_for(&path),
+            whole_supported(&path),
+            held_whole_page(&path).is_some(),
+        );
+        let engine = crate::formats::office_formats::page_engine(&path);
+        println!(
+            "page engine: {engine:?}, owed before ask: {}, viewer: {:?}",
+            crate::engines::pdf_viewer::whole_pdf_is_owed(&path, true),
+            crate::engines::pdf_viewer::viewer_pdf_for(&path),
+        );
+
+        let started = Instant::now();
+        crate::engines::office_render::request_whole(&path);
+        let landed = loop {
+            if held_whole_page(&path).is_some() {
+                break true;
+            }
+            if whole_refused(&path) {
+                break false;
+            }
+            if started.elapsed() > Duration::from_secs(45) {
+                println!("timed out after {:?}", started.elapsed());
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        println!(
+            "whole landed: {} in {:?}, last failure: {}",
+            landed,
+            started.elapsed(),
+            last_failure().unwrap_or_else(|| "none recorded".to_string())
+        );
+        if let Some(page) = held_whole_page(&path) {
+            println!(
+                "whole page: {:?} ({} bytes)",
+                page.kind,
+                std::fs::metadata(&page.path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0)
+            );
+            let drawing = path.clone();
+            let dimensions = std::thread::spawn(move || {
+                crate::readers::pdf_preview::initialize_apartment();
+                crate::readers::office_preview::whole_page_for(
+                    &drawing,
+                    crate::config::config::OfficeEngine::MicrosoftOffice,
+                )
+                .and_then(|page| crate::readers::pdf_preview::page_dimensions(&page))
+            })
+            .join()
+            .ok()
+            .flatten();
+            println!("whole dimensions: {dimensions:?}");
+        }
+        println!(
+            "owed after ask: {}, viewer: {:?}",
+            crate::engines::pdf_viewer::whole_pdf_is_owed(&path, true),
+            crate::engines::pdf_viewer::viewer_pdf_for(&path),
+        );
+    }
+
+    crate::engines::office_render::stop_engines();
+}
+
 /// The engines the tier holds, one per family, side by side.
 ///
 /// A folder can hold a document, a workbook and a deck, and one engine for the
