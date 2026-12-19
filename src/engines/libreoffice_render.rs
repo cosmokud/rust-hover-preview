@@ -947,6 +947,11 @@ fn convert_filter(whole: bool) -> &'static str {
 /// Convert `source` into a page, by running the engine the way a user would: headless, with a
 /// profile of this app's own so that a LibreOffice the user has open is untouched, and with a
 /// wait that ends rather than holding a hover for good.
+///
+/// A hover's first page is drawn from a condensed first-pages copy of an Office document when
+/// one can be made; a whole-document conversion (a pin, or a hover that asks for the whole PDF)
+/// always uses the original. The original `source` stays the document every cache key, log and
+/// refusal names; only the engine's input argument changes.
 fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
     let folder = workspace()?;
     let stage = folder.join("stage");
@@ -955,7 +960,46 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
     std::fs::remove_dir_all(&stage).ok();
     std::fs::create_dir_all(&stage).ok()?;
 
-    let profile_url = profile_url(&folder);
+    let condensed = crate::engines::office_condense::family_of(source).and_then(|family| {
+        crate::engines::office_condense::prepare_for_request(source, family, &stage, whole)
+    });
+    let mut condensed_guard = condensed
+        .as_ref()
+        .map(|path| supervisor::TempFileGuard::new(path.clone()));
+
+    let mut page = convert_attempt(
+        program,
+        condensed.as_deref().unwrap_or(source),
+        source,
+        whole,
+        &folder,
+        &stage,
+    );
+
+    // A condensed copy the engine would not draw is this attempt's failure, not the
+    // document's: ask for the original in its place before anything is refused.
+    if page.is_none() && condensed.is_some() {
+        drop(condensed_guard.take());
+        std::fs::remove_dir_all(&stage).ok();
+        std::fs::create_dir_all(&stage).ok()?;
+        page = convert_attempt(program, source, source, whole, &folder, &stage);
+    }
+
+    let page = page?;
+    document_cache::store(source, &artifact_engine(whole), PageKind::Pdf, &page)
+}
+
+/// One run of the engine for `input`, keeping `source` as the document the in-flight record
+/// names. `input` is either `source` itself or the condensed copy written for this hover.
+fn convert_attempt(
+    program: &Path,
+    input: &Path,
+    source: &Path,
+    whole: bool,
+    folder: &Path,
+    stage: &Path,
+) -> Option<Vec<u8>> {
+    let profile_url = profile_url(folder);
 
     // The engine the setting keeps holds a document of this app's own, and a page asked for
     // beside it is drawn by it rather than by an engine started for this one document. A
@@ -974,8 +1018,8 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
         .arg("--convert-to")
         .arg(convert_filter(whole))
         .arg("--outdir")
-        .arg(&stage)
-        .arg(source)
+        .arg(stage)
+        .arg(input)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1012,7 +1056,7 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
     // and the name is the document's own, dots and all, which is why it is appended to
     // rather than replaced: a file called `drawing.v2.cdr` is written as
     // `drawing.v2.pdf`, not as `drawing.pdf`.
-    let stem = source.file_stem()?;
+    let stem = input.file_stem()?;
     let written =
         supervisor::TempFileGuard::new(stage.join(format!("{}.pdf", stem.to_string_lossy())));
     let page = supervisor::read_file_within_budget(
@@ -1023,9 +1067,7 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
         return None;
     }
 
-    drop(written);
-
-    document_cache::store(source, &artifact_engine(whole), PageKind::Pdf, &page)
+    Some(page)
 }
 
 /// The one conversion running at a time, for the reason the engine has one profile.

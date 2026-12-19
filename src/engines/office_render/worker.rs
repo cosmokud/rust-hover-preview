@@ -565,6 +565,24 @@ pub(super) fn render_request(
     // instance is dropped rather than asked again, since a warm one is exactly
     // where a license runs out. Once, so that a document which will never render is
     // not asked for twice on every hover.
+    // A hover's page is drawn from a condensed first-pages copy of an Office document
+    // when one can be made in process; the engine renders that small document instead of
+    // opening the whole file. The original source stays the document every cache key,
+    // failure and notification names. If the condensed copy cannot be drawn, the
+    // original is asked in its place before the document is given up on.
+    let condensed =
+        crate::engines::office_condense::family_of(&request.source).and_then(|family| {
+            crate::engines::office_condense::prepare_for_hover(
+                &request.source,
+                family,
+                &document_cache::temp_folder(),
+            )
+        });
+    let mut condensed_guard = condensed
+        .as_ref()
+        .map(|path| crate::engines::supervisor::TempFileGuard::new(path.clone()));
+    let mut use_condensed = condensed.is_some();
+
     let mut retried = false;
     loop {
         // A worker that has been given up on starts nothing. Its own engines have
@@ -592,12 +610,18 @@ pub(super) fn render_request(
             *engines.slot(app_kind) = Some(created);
         }
 
+        let attempted_condensed = use_condensed;
+        let input = if attempted_condensed {
+            condensed.as_deref().unwrap_or(&request.source)
+        } else {
+            &request.source
+        };
         let rendered = {
             let engine = engines
                 .slot(app_kind)
                 .as_mut()
                 .expect("an engine was just created");
-            let source = PreparedSource::new(&request.source);
+            let source = PreparedSource::new(input);
             let width = request.width.max(1);
             let height = request.height.max(1);
             let rendered = engine.render(&source.path, &target, width, height, retried);
@@ -623,6 +647,13 @@ pub(super) fn render_request(
                 &bytes,
             );
             return RenderOutcome::Rendered;
+        }
+        if attempted_condensed {
+            // The synthetic copy is our input, not the document's: fall back to the
+            // original on the same engine before deciding the document refused.
+            use_condensed = false;
+            drop(condensed_guard.take());
+            continue;
         }
         if retried {
             return RenderOutcome::Refused;

@@ -523,6 +523,57 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
     std::fs::remove_dir_all(&stage).ok();
     std::fs::create_dir_all(&stage).ok()?;
 
+    // Only a ranged hover asks for a page rather than the whole document. ONLYOFFICE's one
+    // conversion is both the hover's page and the pin's whole document, so condensing its
+    // input would condense what a Full Mode pin later opens; the ArtCraft trio ranges its
+    // hover and is condensed here, while a whole conversion always uses the original.
+    let condensed = crate::engines::office_condense::family_of(source).and_then(|family| {
+        crate::engines::office_condense::prepare_for_request(
+            source,
+            family,
+            &stage,
+            whole || !ranges_hover(engine),
+        )
+    });
+    let mut condensed_guard = condensed
+        .as_ref()
+        .map(|path| supervisor::TempFileGuard::new(path.clone()));
+
+    let mut page = convert_attempt(
+        program,
+        condensed.as_deref().unwrap_or(source),
+        engine,
+        whole,
+        &stage,
+    );
+
+    // A condensed copy the converter would not draw is this attempt's failure, not the
+    // document's: ask for the original in its place before anything is refused.
+    if page.is_none() && condensed.is_some() {
+        drop(condensed_guard.take());
+        std::fs::remove_dir_all(&stage).ok();
+        std::fs::create_dir_all(&stage).ok()?;
+        page = convert_attempt(program, source, engine, whole, &stage);
+    }
+
+    let page = page?;
+    document_cache::store(
+        source,
+        &artifact_engine(engine, whole),
+        PageKind::Pdf,
+        &page,
+    )
+}
+
+/// One run of the converter for `input`, returning the PDF it wrote. The cache key and
+/// refusal remain the original `source`'s wherever the caller stores the result.
+fn convert_attempt(
+    program: &Path,
+    input: &Path,
+    engine: OfficeEngine,
+    whole: bool,
+    stage: &Path,
+) -> Option<Vec<u8>> {
     let output = stage.join("page.pdf");
 
     let mut command = supervisor::hidden_command(program);
@@ -536,11 +587,11 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
                 command.current_dir(folder);
             }
             let script = stage.join("convert.js");
-            std::fs::write(&script, onlyoffice_script(source, &output)).ok()?;
+            std::fs::write(&script, onlyoffice_script(input, &output)).ok()?;
             command.arg(&script);
         }
         OfficeEngine::WordCraft | OfficeEngine::GridCraft | OfficeEngine::DeckCraft => {
-            for argument in artcraft_args(engine, source, &output, whole) {
+            for argument in artcraft_args(engine, input, &output, whole) {
                 command.arg(argument);
             }
         }
@@ -570,12 +621,7 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
         return None;
     }
 
-    document_cache::store(
-        source,
-        &artifact_engine(engine, whole),
-        PageKind::Pdf,
-        &page,
-    )
+    Some(page)
 }
 
 /// The arguments an ArtCraft CLI is run with to write `output` for `source`: the whole
