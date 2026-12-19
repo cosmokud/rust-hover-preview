@@ -585,8 +585,9 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 /// the pin key again closes a standing pin (or brings a bubble back) from wherever the user
 /// happens to be, `Explorer Only`, in which the same answer is given only while Explorer or
 /// another supported listing is in the foreground, and `In-Focus Only` (the default), in which
-/// only the pin that holds the keyboard (or a focused bubble) is answered — in `Pin Mode Only`
-/// and in `Both Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a
+/// the pin that holds the keyboard (or a focused bubble) is answered and the pin that follows a
+/// foreground listing's focused item (`Update Preview → Follow Selection`) counts as in focus —
+/// in `Pin Mode Only` and in `Both Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a
 /// Space the file has a shortcut for stays the file's; on, the pin key is the pin's own wherever
 /// the two collide and those shortcuts are disabled. Last is `Affect Always On Top`, on where
 /// the app starts and applying to all three modes: ticked, the mode also reaches a pin whose

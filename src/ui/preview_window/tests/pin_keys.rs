@@ -809,7 +809,11 @@ fn the_pin_key_closes_a_standing_pin_and_brings_a_bubble_back() {
     );
     assert!(
         !pin_key_restores_bubble(true, PinShortcutsMode::InFocusOnly, true, false, false),
-        "In-Focus Only leaves a bubble behind the listing alone until the bubble itself is focused"
+        "In-Focus Only leaves a bubble behind the listing alone while the pin follows nothing"
+    );
+    assert!(
+        pin_key_restores_bubble(true, PinShortcutsMode::InFocusOnly, true, true, false),
+        "and reaches it while the listing in front follows the pin, the same in-focus reach the standing pin has"
     );
 
     // The standing pin: a pin the user is in closes on the key with `Global Mode` off, and one
@@ -2445,9 +2449,11 @@ fn global_mode_reaches_an_unfocused_pin_only_where_the_settings_allow() {
 fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     use crate::config::config::PinShortcutsMode;
 
-    // Global Mode reaches from anywhere; Explorer Only only from a listing in front.
+    // Global Mode reaches from anywhere; Explorer Only only from a listing in front, whether or
+    // not that listing is followed.
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::Global,
+        false,
         false,
         false,
         false,
@@ -2458,11 +2464,13 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         true,
         false,
         false,
+        false,
         false
     ));
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         false,
+        true,
         false,
         false,
         true
@@ -2472,6 +2480,7 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::Global,
         false,
+        true,
         false,
         true,
         false
@@ -2479,6 +2488,7 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::Global,
         false,
+        true,
         false,
         true,
         true
@@ -2487,12 +2497,14 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         PinShortcutsMode::ExplorerOnly,
         true,
         false,
+        false,
         true,
         false
     ));
     assert!(shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         true,
+        false,
         false,
         true,
         true
@@ -2503,48 +2515,79 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
         PinShortcutsMode::Global,
         true,
         true,
+        true,
         false,
         true
     ));
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::ExplorerOnly,
         true,
+        false,
         true,
         false,
         true
     ));
 }
 
-/// `In-Focus Only` — the default — never reaches a pin that does not hold the keyboard: neither
-/// in a foreground listing nor under `Affect Always On Top`, and a focused pin still answers its
-/// own key.
+/// `In-Focus Only` — the default — reaches an unfocused pin only while a supported listing is
+/// in front and the pin follows that listing's focused item (`Follow Selection`), on keyboard
+/// picks and mouse clicks alike: a pin that follows nothing in a listing is not in focus, and
+/// being in a listing alone is not enough. A detached window and an always-on-top pin without
+/// `Affect Always On Top` are still immune.
 #[test]
-fn in_focus_only_never_reaches_an_unfocused_pin() {
+fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     use crate::config::config::PinShortcutsMode;
 
+    // No listing in front: not in focus, however the pin follows.
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
         false,
-        false,
-        false,
-        true
-    ));
-    assert!(!shortcut_reaches_the_pin(
-        PinShortcutsMode::InFocusOnly,
         true,
         false,
         false,
         true
     ));
+    // A listing in front that the pin does not follow: not in focus.
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
+        true,
+        false,
+        false,
+        false,
+        true
+    ));
+    // A supported listing in front whose focused item the pin follows: in focus.
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
+        true,
+        false,
+        false,
+        true
+    ));
+
+    // Always-on-top pin: reached only where `Affect Always On Top` is on.
+    assert!(!shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
+        true,
+        false,
+        true,
+        false
+    ));
+    assert!(shortcut_reaches_the_pin(
+        PinShortcutsMode::InFocusOnly,
+        true,
         true,
         false,
         true,
         true
     ));
+
+    // A detached window is never reached.
     assert!(!shortcut_reaches_the_pin(
         PinShortcutsMode::InFocusOnly,
+        true,
         true,
         true,
         false,

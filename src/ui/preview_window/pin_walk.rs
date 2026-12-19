@@ -1089,9 +1089,10 @@ pub(super) fn show_pin_failure(path: &Path, pin_load: &mut Option<PinLoad>) -> b
 /// purpose, so the key that put it away is the key that brings it back — on the file picked behind
 /// it, which is what the listing behind a bubble is being worked in for (see `pin_bubble_pick`).
 /// It is answered only where the keyboard is in Explorer, because anywhere else the key is that
-/// program's — except under `In-Focus Only`, where the listing does not reach a bubble at all;
-/// and it is answered wherever it is pressed under `Pin Mode → Shortcuts → Global Mode`, which is
-/// the user saying the shortcut is global rather than the listing's.
+/// program's — except under `In-Focus Only`, where the listing reaches a bubble only while the
+/// pin follows its focused item (`shortcut_reach`), never merely because a listing is in front;
+/// and it is answered wherever it is pressed under `Pin Mode → Shortcuts → Global Mode`, which
+/// is the user saying the shortcut is global rather than the listing's.
 ///
 /// A bubble that holds the keyboard itself is the one window the press is not answered for here:
 /// the bubble's own procedure answers its Space (see `pin_bubble`'s `bubble_space_command`), and

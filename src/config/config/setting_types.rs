@@ -1201,10 +1201,11 @@ pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 /// Which windows the pin mode shortcut reaches beyond the focused pin: `Global` lets the pin key
 /// answer a standing pin (or bring a bubble back) from wherever the user is working,
 /// `ExplorerOnly` keeps that reach to a foreground file listing — Explorer, Everything, Q-Dir and
-/// a browse dialog where those are listings — and `InFocusOnly` keeps the key the focused pin's
-/// own, answering no unfocused pin at all — in `Pin Mode Only` and `Both Mode` alike (see
-/// `Pin Mode → Shortcuts` and `pin_key_closes_the_pin`). Raising a pin from a hovered file in a
-/// foreground listing is `ExplorerOnly`'s and `InFocusOnly`'s alike.
+/// a browse dialog where those are listings — and `InFocusOnly` counts a pin that follows the
+/// focused item of a foreground listing (`Update Preview → Follow Selection`) as in focus too —
+/// in `Pin Mode Only` and `Both Mode` alike (see `Pin Mode → Shortcuts` and
+/// `pin_key_closes_the_pin`). Raising a pin from a hovered file in a foreground listing is
+/// `ExplorerOnly`'s and `InFocusOnly`'s alike.
 ///
 /// A focused pin always answers its own key in every mode; the mode is what the shortcut has
 /// beyond that, and a detached window is immune to all three.
@@ -1214,8 +1215,9 @@ pub enum PinShortcutsMode {
     Global,
     /// The pin key answers a pin only while Explorer or another supported listing is in front.
     ExplorerOnly,
-    /// The pin key answers a standing pin only while the pin itself holds the keyboard, or the
-    /// bubble holds it; no unfocused pin is reached, even in a foreground listing.
+    /// The pin key answers a standing pin only while the pin itself holds the keyboard, the
+    /// bubble holds it, or a foreground listing's focused item is being followed by the pin
+    /// (`Update Preview → Follow Selection`); an unrelated program's key never reaches a pin.
     InFocusOnly,
 }
 
@@ -1242,9 +1244,9 @@ impl PinShortcutsMode {
     }
 }
 
-/// Which windows the pin mode shortcut reaches unless the configuration says otherwise: only the
-/// pin that holds the keyboard itself, so a key pressed in a listing or another program does not
-/// close a pin the user is not working in.
+/// Which windows the pin mode shortcut reaches unless the configuration says otherwise: the pin
+/// that holds the keyboard itself, or that follows the focused item of a supported listing in
+/// front, so a key pressed in another program does not close a pin the user is not working in.
 pub const DEFAULT_PIN_SHORTCUTS_MODE: PinShortcutsMode = PinShortcutsMode::InFocusOnly;
 
 /// Whether the pin key answers a pin window that does not hold the keyboard: off where the app
