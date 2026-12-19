@@ -226,8 +226,8 @@ pub struct AppConfig {
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
     /// Whether `Global Mode` also answers an `Always on Top` pin that does not hold the keyboard:
-    /// off where the app starts, so an always-on-top pin is answered only while it holds the
-    /// keyboard unless the row beneath `Global Mode` is ticked (see
+    /// on where the app starts, so an always-on-top pin is answered like any other pin unless the
+    /// row beneath `Global Mode` is unticked (see
     /// `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP` and
     /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
     pub pin_shortcuts_global_mode_affect_always_on_top: bool,

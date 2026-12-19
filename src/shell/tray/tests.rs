@@ -511,8 +511,8 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Global Mode`'s always-on-top row starts where its default says"
     );
     assert!(
-        !defaults.pin_shortcuts_global_mode_affect_always_on_top,
-        "and `Affect Always On Top` starts off: an always-on-top pin is answered only while it holds the keyboard"
+        defaults.pin_shortcuts_global_mode_affect_always_on_top,
+        "and `Affect Always On Top` starts on: an always-on-top pin is answered from anywhere, like any other pin"
     );
     assert_eq!(
         defaults.pin_out_of_focus,

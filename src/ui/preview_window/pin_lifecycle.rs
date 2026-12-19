@@ -577,8 +577,8 @@ pub(super) fn pin_shortcuts_global_mode() -> bool {
 /// Whether `Global Mode` also answers a pin whose `Always on Top` row is on, as
 /// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top` has it.
 ///
-/// Off where the app starts, so an always-on-top pin is left exactly as a detached window is
-/// while it does not hold the keyboard (see `global_mode_reaches_the_pin`).
+/// On where the app starts, so an always-on-top pin is answered like any other pin while it does
+/// not hold the keyboard (see `global_mode_reaches_the_pin`).
 pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
     CONFIG
         .lock()

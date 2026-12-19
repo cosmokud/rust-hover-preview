@@ -1208,11 +1208,10 @@ pub const DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU: bool = false;
 /// window in front (see `pin_key_closes_the_pin` and `pin_key_restores_bubble`).
 pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE: bool = true;
 
-/// Whether `Global Mode` reaches an `Always on Top` pin as well: off where the app starts, so an
-/// always-on-top pin is answered only while it holds the keyboard, the same immunity a detached
-/// window has — on, the pin key answers it too (see
-/// `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
-pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = false;
+/// Whether `Global Mode` reaches an `Always on Top` pin as well: on where the app starts, so an
+/// always-on-top pin is answered by the pin key like any other pin, from wherever the user is
+/// working (see `Pin Mode → Shortcuts → Global Mode → Affect Always On Top`).
+pub const DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP: bool = true;
 
 /// Whether the pin key's own answer wins over a Space shortcut the file on screen has: off where
 /// the app starts, so a video's pause, a sound's hold and a document page's own Space stay the
