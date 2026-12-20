@@ -97,6 +97,26 @@ static PIN_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
 /// been quiet about the toggle key long enough for a missed release to be a release.
 static TOGGLE_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Every keyboard edge the hook has seen, counted once for each `WM_KEYDOWN`,
+/// `WM_SYSKEYDOWN`, `WM_KEYUP` or `WM_SYSKEYUP` in any window. The Explorer hook's polling
+/// caches read it to tell a tick with keyboard activity from one that can reuse its last
+/// read (see `key_hook_proc`).
+static KEYBOARD_EDGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The keyboard edge count the hook has reached so far this run (see `KEYBOARD_EDGE_SEQ`).
+pub(crate) fn keyboard_edge_seq() -> u64 {
+    KEYBOARD_EDGE_SEQ.load(Ordering::Acquire)
+}
+
+/// The last trigger read the tick made: the keyboard-edge count it was taken at, when it was
+/// taken (this run's milliseconds), and the answer. The tick reads the trigger key on the same
+/// gate as the Explorer hook's keyboard polls — a new keyboard edge or the fallback resync —
+/// so an idle desktop spends no `GetAsyncKeyState` on the trigger key at all (see
+/// `trigger_is_held`).
+static TRIGGER_READ_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+static TRIGGER_READ_AT_MS: AtomicU64 = AtomicU64::new(0);
+static TRIGGER_READ_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// **A latch nobody lets go of is a preview nobody gets.** A key released while another program had
 /// the foreground, or a hook the OS removed without saying so, leaves a bit standing with nothing
 /// holding it, and the trigger key would hold every preview back for the rest of the run. So a bit
@@ -610,6 +630,7 @@ pub(crate) fn refresh() {
     };
 
     TRIGGER_CLOCK_ORIGIN.get_or_init(Instant::now);
+    TRIGGER_READ_SEQ.store(u64::MAX, Ordering::Release);
     install_chords(&PIN_CHORDS, &PIN_MAIN_DOWN, wanted);
     install_chords(&TOGGLE_CHORDS, &TOGGLE_MAIN_DOWN, toggle_wanted);
     install_chords(&TRIGGER_CHORDS, &TRIGGER_MAIN_DOWN, trigger_wanted);
@@ -963,6 +984,13 @@ fn the_latch_still_stands(seen_ago: Option<u64>, poll_down: bool) -> bool {
     }
 }
 
+/// Whether a cached trigger read is too old for the keyboard edge count: no read yet, a new
+/// keyboard edge since it, or `A_LATCH_RESYNCS_AFTER_MS` of quiet, sends the read back to the
+/// keyboard. The sentinel (`u64::MAX`) never matches, so the first read is always due.
+fn trigger_read_is_due(last_seq: u64, last_at_ms: u64, seq: u64, now_ms: u64) -> bool {
+    last_seq != seq || now_ms.saturating_sub(last_at_ms) >= A_LATCH_RESYNCS_AFTER_MS
+}
+
 /// Whether the trigger key is held right now: the hook's latch of the edge it saw, or the poll of
 /// the keyboard state where it saw none.
 ///
@@ -975,7 +1003,33 @@ fn the_latch_still_stands(seen_ago: Option<u64>, poll_down: bool) -> bool {
 /// it: a timer would be a thread kept for a comparison, and a lock is what a hook cannot take. The
 /// poll is asked only once the hook has been quiet long enough for a latch to be suspect, so a tick
 /// spent with the key up touches nothing but a number.
+///
+/// The read itself is cached on the keyboard edge count and the same 200 ms quiet: an idle tick
+/// with no keyboard edge reuses the last answer instead of polling the trigger key again, and a
+/// remap program that changes the key state with no hook edge is answered by the resync bound.
 pub(crate) fn trigger_is_held() -> bool {
+    let seq = keyboard_edge_seq();
+    let now_ms = this_runs_ms();
+    if TRIGGER_CLOCK_ORIGIN.get().is_some()
+        && !trigger_read_is_due(
+            TRIGGER_READ_SEQ.load(Ordering::Acquire),
+            TRIGGER_READ_AT_MS.load(Ordering::Acquire),
+            seq,
+            now_ms,
+        )
+    {
+        return TRIGGER_READ_DOWN.load(Ordering::Acquire);
+    }
+
+    let held = read_trigger_is_held();
+    TRIGGER_READ_DOWN.store(held, Ordering::Release);
+    TRIGGER_READ_AT_MS.store(now_ms, Ordering::Release);
+    TRIGGER_READ_SEQ.store(seq, Ordering::Release);
+    held
+}
+
+/// The uncached trigger question `trigger_is_held` asks when its gate opens (see there).
+fn read_trigger_is_held() -> bool {
     if !the_latch_holds_a_trigger_key() {
         return trigger_poll_is_down();
     }
@@ -1037,6 +1091,13 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     let event = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
     let vk = event.vkCode as i32;
     let message = wparam.0 as u32;
+
+    // Every keyboard edge in any window is counted before the document check below, so both
+    // paths advance the count the Explorer hook's keyboard polling caches gate on (see
+    // `keyboard_edge_seq`).
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+        KEYBOARD_EDGE_SEQ.fetch_add(1, Ordering::Release);
+    }
 
     // **A document's window is the document's.** While a pinned PDF's viewer — or Chromium's own
     // child of it, the search box included — is the window the user is typing in, nothing here is
@@ -2054,6 +2115,28 @@ mod tests {
             ),
             0,
             "a hand still on the key polls down and keeps its bit"
+        );
+    }
+
+    #[test]
+    fn a_trigger_read_is_cached_until_a_keyboard_edge_or_the_resync_quiet() {
+        let seq = 10u64;
+        let now = 1_000u64;
+        assert!(
+            !trigger_read_is_due(seq, now - A_LATCH_RESYNCS_AFTER_MS + 1, seq, now),
+            "no edge and inside the quiet: the cached trigger answer stands"
+        );
+        assert!(
+            trigger_read_is_due(seq, now - A_LATCH_RESYNCS_AFTER_MS, seq, now),
+            "the quiet bound sends the read back to the keyboard"
+        );
+        assert!(
+            trigger_read_is_due(seq + 1, now, seq, now),
+            "a new keyboard edge sends the read back to the keyboard"
+        );
+        assert!(
+            trigger_read_is_due(u64::MAX, now, seq, now),
+            "a read that has not happened yet is always due"
         );
     }
 

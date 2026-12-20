@@ -298,6 +298,105 @@ pub(super) fn navigation_input() -> NavigationInput {
     input
 }
 
+/// How long a cached keyboard read may be reused with no new keyboard edge before the
+/// fallback poll runs again, matching `key_input::A_LATCH_RESYNCS_AFTER_MS`. A remap
+/// program between the keyboard and the desktop can change key state with no hook edge to
+/// announce it, so this bounds how long a cached answer can outlive that change.
+pub(super) const KEYBOARD_POLL_RESYNC_MS: u64 = 200;
+
+/// Whether a cached keyboard read must be replaced by a fresh poll: no read yet, a new
+/// keyboard edge since the last one, or the fallback resync quiet elapsed.
+fn a_keyboard_poll_is_due(
+    last_seq: Option<u64>,
+    last_at: Option<Instant>,
+    now: Instant,
+    seq: u64,
+) -> bool {
+    match (last_seq, last_at) {
+        (Some(last_seq), Some(last_at)) => {
+            last_seq != seq
+                || now.saturating_duration_since(last_at)
+                    >= Duration::from_millis(KEYBOARD_POLL_RESYNC_MS)
+        }
+        _ => true,
+    }
+}
+
+/// The held half of one `ActiveFocus` keyboard poll, and whether this poll saw an edge press.
+#[derive(Clone, Copy, Default)]
+pub(super) struct KeyboardPoll {
+    pub(super) active: bool,
+    pub(super) pressed: bool,
+    pub(super) shortcut: bool,
+    pub(super) activation_active: bool,
+    pub(super) activation_pressed: bool,
+}
+
+/// The `ActiveFocus` tick's keyboard read: navigation keys plus the activation key, polled
+/// afresh only when `key_input::keyboard_edge_seq()` has moved or `KEYBOARD_POLL_RESYNC_MS`
+/// has elapsed since the last poll, and otherwise answered from the last held state with
+/// `pressed = false`.
+///
+/// The edge-only press bits are what a skipped tick must not repeat: a held key keeps
+/// reporting `active` (and `shortcut` / `activation_active`) on every tick, while `pressed`
+/// is true only on the tick that actually polled and found a new press. That is what keeps
+/// `keyboard_navigation_press_seq` and `allow_keyboard_preview_on_first_observation` from
+/// firing on every tick a key is held (see `navigation_input` and `main_loop`).
+#[derive(Default)]
+pub(super) struct KeyboardPollCache {
+    seq: Option<u64>,
+    at: Option<Instant>,
+    active: bool,
+    shortcut: bool,
+    activation: bool,
+}
+
+impl KeyboardPollCache {
+    /// Poll the keyboard through `read` when due, or return the held state cached by the
+    /// last poll with no press reported.
+    pub(super) fn read_or_reuse(
+        &mut self,
+        now: Instant,
+        seq: u64,
+        read: impl FnOnce() -> (NavigationInput, (bool, bool)),
+    ) -> KeyboardPoll {
+        if a_keyboard_poll_is_due(self.seq, self.at, now, seq) {
+            let (navigation, (activation_active, activation_pressed)) = read();
+            self.seq = Some(seq);
+            self.at = Some(now);
+            self.active = navigation.active;
+            self.shortcut = navigation.shortcut;
+            self.activation = activation_active;
+            return KeyboardPoll {
+                active: navigation.active,
+                pressed: navigation.pressed,
+                shortcut: navigation.shortcut,
+                activation_active,
+                activation_pressed,
+            };
+        }
+
+        KeyboardPoll {
+            active: self.active,
+            pressed: false,
+            shortcut: self.shortcut,
+            activation_active: self.activation,
+            activation_pressed: false,
+        }
+    }
+
+    /// Forget the last poll so the next tick reads the keyboard afresh: the folder-change
+    /// drain spends the standing press bits outside this cache, and the held booleans it
+    /// leaves behind are not to be trusted (see `main_loop`).
+    pub(super) fn invalidate(&mut self) {
+        self.seq = None;
+        self.at = None;
+        self.active = false;
+        self.shortcut = false;
+        self.activation = false;
+    }
+}
+
 pub(super) fn mouse_navigation_buttons(
 ) -> [windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY; 2] {
     [VK_XBUTTON1, VK_XBUTTON2]
@@ -342,8 +441,8 @@ pub(super) fn a_press_is_a_pick_button(
 }
 
 /// Which of the two things that move the focus did so on one tick, as the rule that tells a pin's
-/// keyboard pick from a listing that changed under it reads them (see `focus_move_input` and
-/// `PinUpdateWatch::focus_moved_by_key`).
+/// keyboard pick from a listing that changed under it reads them (see `focus_move_keyboard_input`
+/// and `PinUpdateWatch::focus_moved_by_key`).
 ///
 /// Two things move the focus in Explorer, and only one of them lands it on a file the user picked.
 /// A key the user presses — an arrow, Home, End, a page key, or a letter or a digit, which Explorer
@@ -369,23 +468,11 @@ pub(super) struct FocusMoveInput {
     pub(super) clicked: bool,
 }
 
-/// What the keyboard and the pointer did on one tick, for the rule above.
-///
-/// Read on every tick a pin is up — where the setting asks the pin to follow and where it does
-/// not, so a click nobody asked about is not left standing as the answer the next read gets — and
-/// a pinned tick is the one place that reads these keys at all: the loop returns at the pin before
-/// its own input reads, so the press bits this spends are ones nothing else in the tick was going
-/// to have (see `navigation_input`, whose one read per key per tick has to be the first).
-pub(super) fn focus_move_input() -> FocusMoveInput {
-    let navigation = navigation_input();
-    let (_, activation_pressed) = activation_key_input_state();
-    let (_, deletion_pressed) = key_input_state(&[VK_DELETE]);
-    // A Tab is not a key that walks a listing: it moves between the view's own elements, and a Tab
-    // under Ctrl is a tab of Explorer's switched — the one move onto another listing that neither
-    // the shortcut set nor a button of the mouse's answers (see `is_explorer_navigation_shortcut_key`).
-    let (_, tab_pressed) = key_input_state(&[VK_TAB]);
-    // Read once per tick, and the left button kept apart within it: this pass is the only
-    // read of the buttons in the app, and a press bit is spent by the first reader of a key.
+/// The always-run mouse half of a pinned tick's input: the three mouse buttons read fresh every
+/// tick, the left button kept apart within the pass and published for the pin's own press handling
+/// (see `MouseButtons` and `publish_pin_media_press`). `MouseButtons::picked` is what
+/// `FocusMoveInput.clicked` of the tick comes from.
+pub(super) fn pinned_mouse_buttons() -> MouseButtons {
     let mouse = mouse_buttons();
 
     // What the pin's own press handling needs, published rather than read again there — it
@@ -394,17 +481,257 @@ pub(super) fn focus_move_input() -> FocusMoveInput {
     // answered by (see `MouseButtons` and `settle_pinned_engine_press`).
     publish_pin_media_press(mouse.left_down, mouse.left_pressed);
 
-    FocusMoveInput {
-        walked_by_key: navigation.active,
-        moved_otherwise: navigation.shortcut
+    mouse
+}
+
+/// The keyboard and modifier half of a pinned tick's `FocusMoveInput`, read fresh: what walks the
+/// listing, and what moves the focus by other means (see `FocusMoveInput`). The mouse navigation
+/// buttons are read separately and fresh on every tick the pin is following, and the mouse buttons
+/// themselves are `pinned_mouse_buttons`.
+pub(super) fn focus_move_keyboard_input() -> (bool, bool) {
+    let navigation = navigation_input();
+    let (_, activation_pressed) = activation_key_input_state();
+    let (_, deletion_pressed) = key_input_state(&[VK_DELETE]);
+    // A Tab is not a key that walks a listing: it moves between the view's own elements, and a Tab
+    // under Ctrl is a tab of Explorer's switched — the one move onto another listing that neither
+    // the shortcut set nor a button of the mouse's answers (see `is_explorer_navigation_shortcut_key`).
+    let (_, tab_pressed) = key_input_state(&[VK_TAB]);
+
+    (
+        navigation.active,
+        navigation.shortcut
             || activation_pressed
             || deletion_pressed
             || tab_pressed
-            || is_mouse_navigation_button_detected()
             || is_key_down(VK_CONTROL_CODE)
             || is_key_down(VK_MENU_CODE)
             || is_key_down(VK_LWIN_CODE)
             || is_key_down(VK_RWIN_CODE),
-        clicked: mouse.picked,
+    )
+}
+
+/// Spend the press bits of every key the pinned focus-move poll reads, and of the mouse's
+/// navigation buttons, without acting on them. Called once when the poll resumes after being
+/// skipped (`Update Preview` off to on, or a pin closed): a key pressed while nothing was reading
+/// would otherwise leave a standing press bit that the next poll reported as a fresh press.
+pub(super) fn drain_focus_move_press_bits() {
+    let _ = navigation_input();
+    let _ = activation_key_input_state();
+    let _ = key_input_state(&[VK_DELETE]);
+    let _ = key_input_state(&[VK_TAB]);
+    let _ = is_mouse_navigation_button_detected();
+    let _ = is_key_down(VK_CONTROL_CODE);
+    let _ = is_key_down(VK_MENU_CODE);
+    let _ = is_key_down(VK_LWIN_CODE);
+    let _ = is_key_down(VK_RWIN_CODE);
+}
+
+/// The pinned tick's keyboard half of `FocusMoveInput`, gated on the same keyboard edge + 200 ms
+/// resync as `KeyboardPollCache`. Both answers are held state, so a skipped tick reports the same
+/// `walked_by_key` / `moved_otherwise` booleans the last poll did: a held walking key keeps
+/// reporting a walk on every tick, and a held modifier keeps counting as a move by other means
+/// (see `picks.rs`). `clicked` and the mouse navigation buttons are read fresh outside this cache.
+#[derive(Default)]
+pub(super) struct FocusMovePollCache {
+    seq: Option<u64>,
+    at: Option<Instant>,
+    walked_by_key: bool,
+    moved_otherwise: bool,
+}
+
+impl FocusMovePollCache {
+    /// Poll the keyboard half through `read` when due, or return the held booleans cached by
+    /// the last poll.
+    pub(super) fn read_or_reuse(
+        &mut self,
+        now: Instant,
+        seq: u64,
+        read: impl FnOnce() -> (bool, bool),
+    ) -> (bool, bool) {
+        if a_keyboard_poll_is_due(self.seq, self.at, now, seq) {
+            let (walked_by_key, moved_otherwise) = read();
+            self.seq = Some(seq);
+            self.at = Some(now);
+            self.walked_by_key = walked_by_key;
+            self.moved_otherwise = moved_otherwise;
+            return (walked_by_key, moved_otherwise);
+        }
+
+        (self.walked_by_key, self.moved_otherwise)
+    }
+
+    /// Forget the last poll so the next tick reads the keyboard afresh.
+    pub(super) fn invalidate(&mut self) {
+        self.seq = None;
+        self.at = None;
+        self.walked_by_key = false;
+        self.moved_otherwise = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn navigation(active: bool, pressed: bool, shortcut: bool) -> NavigationInput {
+        NavigationInput {
+            active,
+            pressed,
+            shortcut,
+        }
+    }
+
+    #[test]
+    fn a_keyboard_poll_reuses_held_state_and_reports_no_press_on_a_skipped_tick() {
+        let started = Instant::now();
+        let mut cache = KeyboardPollCache::default();
+        let calls = std::cell::Cell::new(0);
+
+        let first = cache.read_or_reuse(started, 7, || {
+            calls.set(calls.get() + 1);
+            (navigation(true, true, true), (true, true))
+        });
+        assert_eq!(
+            calls.get(),
+            1,
+            "the first tick has no cached answer to reuse"
+        );
+        assert!(first.active && first.pressed && first.shortcut);
+        assert!(first.activation_active && first.activation_pressed);
+
+        let skipped = cache.read_or_reuse(started + Duration::from_millis(50), 7, || {
+            calls.set(calls.get() + 1);
+            (navigation(false, false, false), (false, false))
+        });
+        assert_eq!(
+            calls.get(),
+            1,
+            "no edge and inside the resync interval: reuse"
+        );
+        assert!(skipped.active, "a held key keeps reporting active");
+        assert!(
+            skipped.shortcut,
+            "and a held shortcut keeps reporting shortcut"
+        );
+        assert!(skipped.activation_active, "and held activation stays held");
+        assert!(
+            !skipped.pressed && !skipped.activation_pressed,
+            "a skipped tick reports no edge press"
+        );
+    }
+
+    #[test]
+    fn a_keyboard_poll_reads_again_on_an_edge_or_after_the_resync_interval() {
+        let started = Instant::now();
+        let mut cache = KeyboardPollCache::default();
+        let calls = std::cell::Cell::new(0);
+
+        cache.read_or_reuse(started, 3, || {
+            calls.set(calls.get() + 1);
+            (navigation(true, false, false), (false, false))
+        });
+        let on_edge = cache.read_or_reuse(started, 4, || {
+            calls.set(calls.get() + 1);
+            (navigation(false, true, false), (true, true))
+        });
+        assert_eq!(
+            calls.get(),
+            2,
+            "a new keyboard edge reads the keyboard again"
+        );
+        assert!(!on_edge.active && on_edge.pressed);
+        assert!(on_edge.activation_active && on_edge.activation_pressed);
+
+        let on_resync = cache.read_or_reuse(
+            started + Duration::from_millis(KEYBOARD_POLL_RESYNC_MS),
+            4,
+            || {
+                calls.set(calls.get() + 1);
+                (navigation(false, false, false), (false, false))
+            },
+        );
+        assert_eq!(calls.get(), 3, "the 200 ms resync reads with no edge");
+        assert!(!on_resync.active && !on_resync.pressed);
+    }
+
+    #[test]
+    fn invalidating_a_keyboard_poll_forces_the_next_tick_to_read_again() {
+        let started = Instant::now();
+        let mut cache = KeyboardPollCache::default();
+        let calls = std::cell::Cell::new(0);
+
+        cache.read_or_reuse(started, 9, || {
+            calls.set(calls.get() + 1);
+            (navigation(true, true, false), (true, true))
+        });
+        assert_eq!(calls.get(), 1);
+
+        cache.invalidate();
+        let after_drain = cache.read_or_reuse(started, 9, || {
+            calls.set(calls.get() + 1);
+            (navigation(false, false, false), (false, false))
+        });
+        assert_eq!(
+            calls.get(),
+            2,
+            "invalidation after a drain must not reuse the stale held booleans"
+        );
+        assert!(!after_drain.active && !after_drain.pressed);
+        assert!(!after_drain.activation_active && !after_drain.activation_pressed);
+    }
+
+    #[test]
+    fn a_focus_move_poll_keeps_held_booleans_across_skipped_ticks() {
+        let started = Instant::now();
+        let mut cache = FocusMovePollCache::default();
+        let calls = std::cell::Cell::new(0);
+
+        let first = cache.read_or_reuse(started, 2, || {
+            calls.set(calls.get() + 1);
+            (true, true)
+        });
+        assert_eq!(first, (true, true));
+        assert_eq!(calls.get(), 1);
+
+        let held = cache.read_or_reuse(started + Duration::from_millis(30), 2, || {
+            calls.set(calls.get() + 1);
+            (false, false)
+        });
+        assert_eq!(
+            calls.get(),
+            1,
+            "a held key and modifier stay held between edges"
+        );
+        assert_eq!(
+            held,
+            (true, true),
+            "held walking and modified keys keep their booleans every tick"
+        );
+
+        let released = cache.read_or_reuse(started + Duration::from_millis(40), 3, || {
+            calls.set(calls.get() + 1);
+            (false, false)
+        });
+        assert_eq!(calls.get(), 2, "the release edge reads the keyboard again");
+        assert_eq!(released, (false, false));
+
+        cache.invalidate();
+        let after_reset = cache.read_or_reuse(started + Duration::from_millis(45), 3, || {
+            calls.set(calls.get() + 1);
+            (true, false)
+        });
+        assert_eq!(calls.get(), 3, "invalidation forces a fresh read");
+        assert_eq!(after_reset, (true, false));
+
+        let on_resync = cache.read_or_reuse(
+            started + Duration::from_millis(45 + KEYBOARD_POLL_RESYNC_MS),
+            3,
+            || {
+                calls.set(calls.get() + 1);
+                (false, false)
+            },
+        );
+        assert_eq!(calls.get(), 4, "the 200 ms resync reads with no edge");
+        assert_eq!(on_resync, (false, false));
     }
 }

@@ -3196,7 +3196,66 @@ pub(crate) fn publish_the_pinned_path(path: Option<&Path>) {
 /// window that took the pin at its detach published no name of its own to be read here (see
 /// `app::detach`).
 pub(crate) fn pinned_path() -> Option<PathBuf> {
-    the_pin_block().and_then(a_pinned_path_of)
+    the_pin_block()
+        .and_then(a_pinned_path_and_writing_of)
+        .and_then(|(_, path)| path)
+}
+
+/// A reader of the file a pin is showing for a caller that asks every tick: the name is only
+/// decoded when the pin's block or its seqlock write count has moved since the last read, so an
+/// unchanged path costs two atomic loads rather than a `PathBuf` allocation (see `pinned_path`
+/// and `publish_the_pinned_path`).
+#[derive(Default)]
+pub(crate) struct PinnedPathReader {
+    seen: Option<(usize, u32)>,
+    path: Option<PathBuf>,
+}
+
+impl PinnedPathReader {
+    /// Re-read the published pin path if the pin's block or its write count has changed, and
+    /// otherwise keep the name decoded on the last read.
+    pub(crate) fn refresh(&mut self) {
+        self.refresh_from(the_pin_block());
+    }
+
+    fn refresh_from(&mut self, block: Option<&ViewerFacts>) {
+        let Some(facts) = block else {
+            self.seen = None;
+            self.path = None;
+            return;
+        };
+
+        let block_id = facts as *const ViewerFacts as usize;
+        let writing = facts.pin_path_writing.load(Ordering::Acquire);
+        if self.seen == Some((block_id, writing)) {
+            return;
+        }
+
+        match a_pinned_path_and_writing_of(facts) {
+            Some((writing, path)) => {
+                self.seen = Some((block_id, writing));
+                self.path = path;
+            }
+            None => {
+                // A writer held the seqlock odd for every retry: answer nothing this tick and
+                // read the seam again on the next one.
+                self.seen = None;
+                self.path = None;
+            }
+        }
+    }
+
+    /// The file the pin is showing as of the last `refresh`, or `None` where no pin is up or
+    /// the name was being written when it was asked for.
+    pub(crate) fn current(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Drop the cached name so the next refresh reads the seam afresh.
+    pub(crate) fn invalidate(&mut self) {
+        self.seen = None;
+        self.path = None;
+    }
 }
 
 /// Bounded retry limit for seqlock readers under concurrent writes.
@@ -3210,8 +3269,10 @@ fn seqlock_backoff(attempt: usize) {
     }
 }
 
-/// The name the block `facts` holds, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`.
-fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
+/// The name the block `facts` holds, together with the write count the whole read was made
+/// at, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`; `None` where every attempt
+/// saw a writer mid-update (see `a_pinned_path_of`).
+fn a_pinned_path_and_writing_of(facts: &ViewerFacts) -> Option<(u32, Option<PathBuf>)> {
     let mut units = [0u16; SEAM_PIN_PATH_UNITS];
     for attempt in 0..SEQLOCK_MAX_ATTEMPTS {
         let before = facts.pin_path_writing.load(Ordering::Acquire);
@@ -3226,7 +3287,7 @@ fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
                 seqlock_backoff(attempt);
                 continue;
             }
-            return None;
+            return Some((before, None));
         }
 
         for (at, slot) in units[..len].iter_mut().enumerate() {
@@ -3238,10 +3299,19 @@ fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
             continue;
         }
 
-        return Some(PathBuf::from(OsString::from_wide(&units[..len])));
+        return Some((
+            before,
+            Some(PathBuf::from(OsString::from_wide(&units[..len]))),
+        ));
     }
 
     None
+}
+
+/// The name the block `facts` holds, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`.
+#[cfg(test)]
+fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
+    a_pinned_path_and_writing_of(facts).and_then(|(_, path)| path)
 }
 
 /// Publish the file under the pointer, or `None` where the pointer is on no file: what a pin press names
@@ -4336,6 +4406,49 @@ mod tests {
         at_rest(&facts.viewers[1]);
         facts.viewers[0].owner.store(0, Ordering::Release);
         facts.viewers[1].owner.store(0, Ordering::Release);
+    }
+
+    /// **A reader of the pinned path reuses the name it decoded until the seam republishes it.**
+    /// The hook asks every pinned tick; without the write-count check every ask rebuilt the
+    /// `PathBuf` and decoded the UTF-16 buffer again. Changing the buffer without advancing the
+    /// write count must stay invisible, and a real publish (including an empty one) must be read.
+    #[test]
+    fn the_pinned_path_reader_reuses_a_name_until_the_seam_republishes_it() {
+        let facts = ViewerFacts::new();
+        let path_a = Path::new("listing/a note.txt");
+        let path_b = Path::new("listing/another note.png");
+        let mut reader = PinnedPathReader::default();
+
+        write_pin_path_into(&facts, path_a);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_a));
+
+        // A change to the buffer that bumped no write count is not a publish.
+        facts.pin_path[0].store(u32::from('z'), Ordering::Relaxed);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(
+            reader.current(),
+            Some(path_a),
+            "an unchanged write generation answers from the cached name"
+        );
+
+        write_pin_path_into(&facts, path_b);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_b));
+
+        write_pin_path_into(&facts, Path::new(""));
+        reader.refresh_from(Some(&facts));
+        assert_eq!(
+            reader.current(),
+            None,
+            "a republished empty path clears the cached name"
+        );
+
+        write_pin_path_into(&facts, path_a);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_a));
+        reader.refresh_from(None);
+        assert_eq!(reader.current(), None, "no pin block means no pinned path");
     }
 
     /// **The file under the pointer is taken, not read** (see `take_the_pointer_file`): a press that has

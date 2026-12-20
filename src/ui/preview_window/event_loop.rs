@@ -414,6 +414,12 @@ pub fn run_preview_window() {
             // `preview_stall_ms`).
             note_preview_alive();
 
+            // The viewer owns the low-level mouse hook in two-process mode, so the preview
+            // shortcut's latch a mouse button can leave standing is resynced here as well as
+            // beside the tray loop's resync (see `key_input::resync_toggle_main_down`). A latch
+            // with no bit set is answered by one atomic load and nothing else.
+            crate::shell::key_input::resync_toggle_main_down();
+
             // And the same note for the pin, which is a narrower question with a much
             // shorter bound: a loop that is not turning while a window the user is
             // looking at is up is a window whose buttons do nothing, and the thread that

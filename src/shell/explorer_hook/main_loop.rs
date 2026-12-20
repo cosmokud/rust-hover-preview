@@ -35,6 +35,21 @@ pub fn run_explorer_hook() {
     // the pin is showing, where the pointer was the last time it was read, and the item the
     // keyboard is on (see `PinUpdateWatch`).
     let mut pin_watch = PinUpdateWatch::default();
+    // The keyboard-edge gates for the loop's two input readers: the `ActiveFocus` navigation and
+    // activation reads, and the pinned tick's focus-move reads. Each polls the keyboard only when
+    // the hook has seen a keyboard edge since the last poll or the 200 ms fallback resync elapsed,
+    // reusing held state between (see `KeyboardPollCache` and `FocusMovePollCache`).
+    let mut keyboard_poll = KeyboardPollCache::default();
+    let mut focus_move_poll = FocusMovePollCache::default();
+    // Whether `Update Preview` was on for the previous pinned tick, and whether the previous
+    // tick was a pinned one: the two transitions that drain standing press bits, because the
+    // pinned poll skips them while the setting is off and the ActiveFocus poll skips them while
+    // a pin is up (see `drain_focus_move_press_bits`).
+    let mut pin_update_was_enabled = false;
+    let mut was_in_pin_tick = false;
+    // The file the pin is showing, decoded on the seam and reused while its write generation is
+    // unchanged (see `seam::PinnedPathReader`).
+    let mut pinned_path_reader = crate::app::seam::PinnedPathReader::default();
     // Where the pin's front stands: whether Explorer held the foreground on the last pinned tick,
     // whether a pin was up on it, and whether the pin itself has held the foreground since it came up.
     let mut pin_front = PinFront::default();
@@ -47,6 +62,10 @@ pub fn run_explorer_hook() {
     const VIDEO_PROCESS_SWEEP_MS: u64 = 1000;
     const CUSTOM_GUARD_RECHECK_MS: u64 = 50;
     const ORPHAN_CUSTOM_HIDE_THROTTLE_MS: u64 = 100;
+    // `preview_stall_ms` reads a second process's wall clock through `SystemTime::now`, and
+    // its answer is only ever compared against the three-second `PREVIEW_STALL_MS` bound, so
+    // sampling it every 250 ms is as good as every tick and costs a fraction of the clock reads.
+    const PREVIEW_STALL_CHECK_MS: u64 = 250;
 
     let mut cached_config = CachedHookConfig::capture_initial();
     let mut last_display_signature = current_display_signature();
@@ -68,6 +87,7 @@ pub fn run_explorer_hook() {
     // been ended for the stall it is in; cleared the moment it ticks again (see
     // `PREVIEW_STALL_MS`).
     let mut stalled_preview_engines_ended = false;
+    let mut last_preview_stall_check: Option<Instant> = None;
 
     while RUNNING.load(Ordering::SeqCst) {
         if let Some(path) = probe_trace_path.as_deref() {
@@ -78,15 +98,21 @@ pub fn run_explorer_hook() {
 
         // A preview loop that has stopped ticking cannot end what it is holding, so
         // what it keeps warm is ended from here instead — once for the stall, and not
-        // again until it ticks (see `PREVIEW_STALL_MS`).
-        let preview_quiet_ms = preview_stall_ms();
-        if preview_quiet_ms >= PREVIEW_STALL_MS {
-            if !stalled_preview_engines_ended {
-                stalled_preview_engines_ended = true;
-                end_engines_of_a_stalled_preview(preview_quiet_ms, probe_trace_path.as_deref());
+        // again until it ticks (see `PREVIEW_STALL_MS`). The quiet age is sampled on its
+        // own slow clock: its only use is a comparison against a three-second bound.
+        if last_preview_stall_check
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(PREVIEW_STALL_CHECK_MS))
+        {
+            last_preview_stall_check = Some(Instant::now());
+            let preview_quiet_ms = preview_stall_ms();
+            if preview_quiet_ms >= PREVIEW_STALL_MS {
+                if !stalled_preview_engines_ended {
+                    stalled_preview_engines_ended = true;
+                    end_engines_of_a_stalled_preview(preview_quiet_ms, probe_trace_path.as_deref());
+                }
+            } else {
+                stalled_preview_engines_ended = false;
             }
-        } else {
-            stalled_preview_engines_ended = false;
         }
         // Explorer restarting is not something the resolver can recover from by
         // itself: the window collection it holds and the view that answered through
@@ -471,7 +497,16 @@ pub fn run_explorer_hook() {
 
             let update = config.pin_update_enabled;
             let on_hover = config.pin_update_on_hover;
-            let focus_move = focus_move_input();
+            // The mouse buttons are the one part of a pinned tick's input read every tick, whatever
+            // `Update Preview` says: the press bits they carry are spent by this pass, and the left
+            // button's state is published for the pin's own press handling (see
+            // `pinned_mouse_buttons`). `clicked` comes from the same pass.
+            let mouse = pinned_mouse_buttons();
+            let clicked = mouse.picked;
+            let mut focus_move = FocusMoveInput {
+                clicked,
+                ..Default::default()
+            };
 
             // A press the pin's own window cannot see — it is `WS_EX_NOACTIVATE` and holds no
             // capture, so a hand on another app's window, the tray, or the pin's own bubble never
@@ -507,13 +542,31 @@ pub fn run_explorer_hook() {
             if focus_move.clicked {
                 note_pin_click!(
                     "LOOP press  fg {}  update {}  on_hover {}",
-                    is_foreground_explorer() as u8,
+                    explorer_fg as u8,
                     update as u8,
                     on_hover as u8,
                 );
             }
 
             if update {
+                if !pin_update_was_enabled {
+                    // `Update Preview` was off on the previous pinned tick, so the keyboard and
+                    // mouse-navigation press bits have not been read since: spend them once and
+                    // forget the cached held state before the gated poll resumes, or a key pressed
+                    // while static would arrive as a fresh press on this tick.
+                    drain_focus_move_press_bits();
+                    focus_move_poll.invalidate();
+                }
+                let (walked_by_key, moved_keyboard) = focus_move_poll.read_or_reuse(
+                    Instant::now(),
+                    crate::shell::key_input::keyboard_edge_seq(),
+                    focus_move_keyboard_input,
+                );
+                focus_move.walked_by_key = walked_by_key;
+                focus_move.moved_otherwise =
+                    moved_keyboard || is_mouse_navigation_button_detected();
+
+                pinned_path_reader.refresh();
                 // The hover's own delay, and the settling it must outlast as well.
                 let delay = hover_delay_ms.max(settling_delay_ms);
                 pin_watch.follow(
@@ -523,6 +576,8 @@ pub fn run_explorer_hook() {
                     delay,
                     &mut session.last_keyboard_focus_probe,
                     focus_move,
+                    explorer_fg,
+                    pinned_path_reader.current(),
                 );
                 // What tells `Pin Mode → Shortcuts → In-Focus Only` whether the pin is following an
                 // item focused in the listing in front, rather than the listing's chrome or an
@@ -533,14 +588,31 @@ pub fn run_explorer_hook() {
             } else {
                 // A pin that follows nothing watches nothing, so that a setting switched back on
                 // begins from what the pin is showing rather than from what the pointer was doing
-                // while it was off. The reading above is still made and still dropped, and dropping
-                // it is the only thing that spends the press bits.
+                // while it was off. `Update Preview` off skips the keyboard/modifier/xbutton reads
+                // altogether; the mouse buttons above were still read and published.
                 pin_watch = PinUpdateWatch::default();
+                focus_move_poll.invalidate();
                 crate::app::seam::publish_pin_listing_item_focused(false);
             }
+            pin_update_was_enabled = update;
+            was_in_pin_tick = true;
 
             crate::app::seam::wait_for_the_tray(tick_ms);
             continue;
+        }
+
+        if was_in_pin_tick {
+            // A pin has just gone down and the loop is back on the hover side: the pinned poll read
+            // none of the keyboard or mouse-navigation keys while the pin was static, and the
+            // ActiveFocus poll has not read them since before the pin. Spend their standing press
+            // bits once and forget both caches, so a key pressed behind the pin cannot arrive as a
+            // fresh press on this tick (see `drain_focus_move_press_bits`).
+            was_in_pin_tick = false;
+            pin_update_was_enabled = false;
+            drain_focus_move_press_bits();
+            focus_move_poll.invalidate();
+            keyboard_poll.invalidate();
+            pinned_path_reader.invalidate();
         }
 
         let hover_delay = Duration::from_millis(hover_delay_ms);
@@ -776,14 +848,25 @@ pub fn run_explorer_hook() {
             // an iteration, and that fresh press is what a folder change has to
             // tell apart from a held key. The keys a shortcut is made of are read
             // with them, once, for the same reason (see `navigation_input`).
-            let navigation = navigation_input();
-            let keyboard_navigation_active = navigation.active;
-            let keyboard_navigation_press = navigation.pressed;
-            let explorer_navigation_shortcut_input = navigation.shortcut;
+            //
+            // The keyboard reads go through the edge gate: a fresh poll runs only when the hook
+            // has seen a keyboard edge since the last one or the 200 ms fallback resync elapsed;
+            // on the ticks between, the held booleans are reused and no press is reported (see
+            // `KeyboardPollCache`). The mouse navigation buttons are read every tick because the
+            // low-level mouse hook lives in the viewer process in two-process mode.
+            let poll = keyboard_poll.read_or_reuse(
+                loop_now,
+                crate::shell::key_input::keyboard_edge_seq(),
+                || (navigation_input(), activation_key_input_state()),
+            );
+            let keyboard_navigation_active = poll.active;
+            let keyboard_navigation_press = poll.pressed;
+            let explorer_navigation_shortcut_input = poll.shortcut;
             let keyboard_navigation_input =
                 explorer_navigation_shortcut_input || keyboard_navigation_active;
             let mouse_navigation_input = is_mouse_navigation_button_detected();
-            let (activation_key_input, activation_key_press) = activation_key_input_state();
+            let activation_key_input = poll.activation_active;
+            let activation_key_press = poll.activation_pressed;
 
             // A wheel tick only counts while the wheel is driving Explorer: the
             // pointer is over it, or over a keyboard preview that covers the
@@ -1141,6 +1224,7 @@ pub fn run_explorer_hook() {
                         // press may lift this suspension, so key state left over
                         // from the navigation that opened the folder cannot.
                         let _ = navigation_input();
+                        keyboard_poll.invalidate();
                         if session.reset_for_folder_change(Instant::now(), user_navigation) {
                             hide_preview();
                         }
