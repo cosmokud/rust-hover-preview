@@ -1178,6 +1178,60 @@ fn a_handed_off_pin_s_end_is_published_as_a_hand_off() {
     );
 }
 
+/// **A pin's end withdraws every fact it published.** The Explorer and mouse hooks read these
+/// without a lock, so a box, button set, key owner, topmost flag or follows flag left standing
+/// after the pin came down shadows the window's next pin — and a detached window's stale box is
+/// a click refused for the rest of the run (see `crate::app::seam::preview_window_rect`).
+#[test]
+fn ending_a_pin_withdraws_its_published_facts() {
+    let _room = the_room_to_itself();
+    use std::sync::atomic::Ordering::Release;
+
+    install(a_pin());
+    let box_ = (10, 20, 300, 200);
+    crate::app::seam::PIN_WINDOW_BOX.publish(Some(box_));
+    crate::app::seam::PIN_ZOOM_REGION.publish(Some(box_));
+    crate::app::seam::MODELS_BAND.publish(Some(box_));
+    crate::app::seam::PIN_PLAYLIST_BAND.publish(Some(box_));
+    crate::app::seam::publish_pin_buttons([Some((10, 20, 30, 40)); crate::app::seam::PIN_BUTTONS]);
+    crate::app::seam::publish_pin_key_owner(0xAB00, 0xAB01);
+    crate::app::seam::publish_pin_always_on_top(true);
+    crate::app::seam::publish_the_pin_follows_the_listing(true);
+    crate::app::seam::PIN_BUBBLE_HWND.store(0x1001, Release);
+    crate::app::seam::PIN_MENU_HWND.store(0x1002, Release);
+
+    assert!(
+        crate::app::seam::the_pin_is_up(),
+        "the pin stands before its end"
+    );
+
+    end_pin(Reason::Closed, &RecordedPinWindow::new(0x1000));
+
+    assert!(!crate::app::seam::the_pin_is_up(), "the pin is down");
+    assert_eq!(crate::app::seam::PIN_WINDOW_BOX.get(), None);
+    assert_eq!(crate::app::seam::PIN_ZOOM_REGION.get(), None);
+    assert_eq!(crate::app::seam::MODELS_BAND.get(), None);
+    assert_eq!(crate::app::seam::PIN_PLAYLIST_BAND.get(), None);
+    let facts = crate::app::seam::the_facts();
+    assert_eq!(crate::app::seam::the_windows_of_the_pin(facts), (0, 0));
+    assert!(!crate::app::seam::the_pin_stands_over_everything(facts));
+    assert!(!crate::app::seam::the_pin_follows_the_listing());
+    assert_eq!(
+        crate::app::seam::PIN_BUBBLE_HWND.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+    assert_eq!(
+        crate::app::seam::PIN_MENU_HWND.load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
+
+    // `pin_button_covers` asks only the block whose pin is up, and the end has just cleared that
+    // flag: stand it back up for one read to prove the button boxes themselves were withdrawn too.
+    crate::app::seam::PIN_UP.store(true, Release);
+    assert!(!crate::app::seam::pin_button_covers((15, 25)));
+    crate::app::seam::PIN_UP.store(false, Release);
+}
+
 /// Headless contract test: bubble HWND creation & destruction maintain 1:1 parity through `PinWindow`.
 #[test]
 fn bubble_lifecycle_maintains_create_destroy_parity_through_pin_window() {

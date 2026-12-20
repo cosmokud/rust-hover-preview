@@ -409,8 +409,8 @@ impl FilmHostSession {
 pub(super) struct Win32FilmSurface;
 
 impl FilmSurface for Win32FilmSurface {
-    fn create_host(&self, always_on_top: bool) -> Option<isize> {
-        unsafe { pin_film_host::create_raw_host(always_on_top) }.map(|hwnd| hwnd.0 as isize)
+    fn create_host(&self, _always_on_top: bool) -> Option<isize> {
+        unsafe { pin_film_host::create_raw_host() }.map(|hwnd| hwnd.0 as isize)
     }
 
     fn destroy_host(&self, host: isize) -> bool {

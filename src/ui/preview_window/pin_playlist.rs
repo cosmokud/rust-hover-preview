@@ -2222,3 +2222,11 @@ const MOST_OF_THE_DISPLAY: f32 = 0.9;
 /// The shortest a band may be dragged: two rows, because a band of one is a row a hand cannot
 /// scroll to the next one of.
 const TWO_ROWS: i32 = 2;
+
+/// Give back the rows and the band state a pin's playlist held, which is what closing a pin and
+/// the away flush do (see `end_pin_beside_the_state` and `app::away_flush`).
+pub(crate) fn clear_playlist() {
+    if let Ok(mut playlist) = THE_PLAYLIST.lock() {
+        *playlist = PinPlaylist::default();
+    }
+}

@@ -946,3 +946,68 @@ fn a_kept_model_is_let_go_on_the_tick_its_ttl_runs_out() {
 
     unsafe { put_away_a_window_of_the_suite(source) };
 }
+
+/// **A warm model that is the hover's picture on screen is not let go by its TTL**, however low the
+/// setting is: the clock counts the time it is off the screen, starting again when it is hidden
+/// (see `hover_film_host::the_warm_model_is_back` and `hide_the_hover_film_host`).
+#[test]
+fn a_warm_model_on_screen_is_not_let_go_by_its_ttl_until_it_is_hidden_again() {
+    use crate::config::config::EngineIdle;
+
+    let _room = the_room_to_itself();
+    let _stand = HoverHostStand::new(true);
+    let pid = unsafe { GetCurrentProcessId() };
+    let path = PathBuf::from("a-hovered-model.glb");
+
+    let host = unsafe { hover_film_host::take_up_the_hover_film_host((0, 0, 320, 180)) }
+        .expect("the host");
+    hover_film_host::note_hover_film_host_player(pid, &path);
+    let source = unsafe { a_source_of_the_host(pid) };
+    VIDEO_PID.store(pid, Ordering::SeqCst);
+    let mut media = video_media();
+    media.media_type = MediaType::Model;
+    media.video_process = Some(PlayerProcess::Noted(pid));
+    kill_player_process(&mut media);
+    assert!(hover_film_host::a_model_is_kept_warm());
+
+    assert!(
+        unsafe { hover_film_host::the_warm_model_is_back(&path, (0, 0, 320, 180)) },
+        "the repeat hover puts the warm model back"
+    );
+
+    let before = CONFIG
+        .lock()
+        .map(|config| config.f3d_idle)
+        .unwrap_or(EngineIdle::Away);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.f3d_idle = EngineIdle::Seconds(0);
+    }
+    hover_film_host::tick_the_warm_model();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.f3d_idle = before;
+    }
+    assert!(
+        hover_film_host::a_model_is_kept_warm(),
+        "a model that is the hover's picture on screen has no idle time to expire"
+    );
+    assert!(unsafe { IsWindow(host) }.as_bool(), "and its host stays up");
+
+    hover_film_host::hide_the_hover_film_host();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.f3d_idle = EngineIdle::Seconds(0);
+    }
+    hover_film_host::tick_the_warm_model();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.f3d_idle = before;
+    }
+    assert!(
+        !hover_film_host::a_model_is_kept_warm(),
+        "hidden again, the TTL counts from there and lets it go"
+    );
+    assert!(
+        !unsafe { IsWindow(host) }.as_bool(),
+        "and its host goes with it"
+    );
+
+    unsafe { put_away_a_window_of_the_suite(source) };
+}

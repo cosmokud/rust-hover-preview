@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
     SendMessageW, ShowWindow, GW_HWNDPREV, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
     SW_SHOWNOACTIVATE, WA_ACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_SYSCOMMAND, WS_CHILD,
-    WS_EX_LAYERED, WS_POPUP,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_POPUP,
 };
 
 /// A SPACE with a focused bubble holds a film or a sound, and nothing else.
@@ -2950,6 +2950,10 @@ fn the_shells_show_desktop_minimizes_a_pin_that_is_a_window_of_its_own() {
     let previous_pin = take_pin_for_a_test();
     let previous_window = pin_real_window::real_pin_window();
     let previous_end = PIN_END_REQUESTED.swap(false, Ordering::SeqCst);
+    let previous_topmost = pin_always_on_top();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = true;
+    }
 
     // The box the pin says it stands in, where no display is, and the window the pin's own window is
     // made from for it: what answers the Shell's command here is the class and procedure the app's
@@ -2994,6 +2998,15 @@ fn the_shells_show_desktop_minimizes_a_pin_that_is_a_window_of_its_own() {
         unsafe { IsIconic(pin_hwnd).as_bool() },
         "and it is the window that went down: the command reaches the default procedure, which is \
          where a window minimizes"
+    );
+
+    // **An Always On Top pin keeps its taskbar button while it is minimized**, so the window the
+    // Shell put down with the desktop can still be found and restored from the taskbar.
+    unsafe { pin_film_host::the_button_follows_the_setting() };
+    assert_ne!(
+        unsafe { GetWindowLongPtrW(pin_hwnd, GWL_EXSTYLE) } & WS_EX_APPWINDOW.0 as isize,
+        0,
+        "the minimized Always On Top pin window keeps the app-window bit its taskbar button is read from"
     );
 
     // And the road that puts it back up: the tick's own show, which runs on a tick where the pin's
@@ -3097,6 +3110,9 @@ fn the_shells_show_desktop_minimizes_a_pin_that_is_a_window_of_its_own() {
     );
 
     // Safety: the window is this test's own, and every global written here is put back.
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = previous_topmost;
+    }
     pin_real_window::stand_real_pin_window_for_a_test(previous_window);
     unsafe {
         let _ = DestroyWindow(pin_hwnd);

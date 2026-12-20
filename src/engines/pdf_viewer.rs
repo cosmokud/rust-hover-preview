@@ -150,8 +150,8 @@ const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often a kept browser environment looks at the clock that says whether it is still kept
 /// (`webview_pdf_idle`): a viewer arriving or standing is polled every few milliseconds for its
 /// messages, while an environment with nothing on screen needs only to notice the setting's
-/// clock — `Away` is published by the tray's Explorer hook and a time is counted from the last
-/// viewer closing (see `warm_expired`).
+/// clock — `Away` is the run's last hover/preview/pin activity and a time is counted from the
+/// last viewer closing (see `warm_expired`).
 const WARM_POLL: Duration = Duration::from_millis(250);
 
 /// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
@@ -1226,13 +1226,10 @@ fn a_reveal_must_raise_its_owner(
     autofocus && !always_on_top && !owner_is_the_foreground
 }
 
-/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top`, on where the
-/// app starts (see `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
+/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top` (see
+/// `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
 fn pin_always_on_top() -> bool {
-    crate::CONFIG
-        .lock()
-        .map(|config| config.pin_always_on_top)
-        .unwrap_or(true)
+    crate::ui::preview_window::pin_always_on_top()
 }
 
 /// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →
@@ -1500,10 +1497,9 @@ fn register_class() {
 /// PDF TTL` says.
 ///
 /// The clock is the setting's own answer, read from the configuration each time so a changed time
-/// applies to the environment already kept: `Away` is the AFK answer the tray publishes
-/// (`seam::AWAY`), because this thread runs in the viewer process which cannot see Explorer itself
-/// (see `app::afk`); a time counts from the last viewer closing; `Indefinite` keeps the environment
-/// for the life of the run (see `EngineIdle`).
+/// applies to the environment already kept: `Away` is the run's last hover/preview/pin activity
+/// (`app::afk`), which every process reads from the run's own facts; a time counts from the last
+/// viewer closing; `Indefinite` keeps the environment for the life of the run (see `EngineIdle`).
 fn warm_expired_for(idle: EngineIdle, away: bool, idle_for: Duration) -> bool {
     match idle {
         EngineIdle::Away => away,
@@ -1520,6 +1516,19 @@ fn warm_expired(idle_for: Duration) -> bool {
         .unwrap_or(EngineIdle::Away);
 
     warm_expired_for(idle, crate::app::afk::the_run_is_away(), idle_for)
+}
+
+/// Let go of the browsers the kept environment brought up: dropping the environment usually takes
+/// the browser with it, and one that does not is still a process this app started and recorded, so
+/// it is ended here and its record dropped (see `webview_preview::host`'s own drop).
+fn let_go_of_the_browsers(browser_pids: &mut Vec<u32>) {
+    for pid in browser_pids.drain(..) {
+        if crate::app::engine_processes::is_running(pid) {
+            crate::app::engine_processes::terminate_owned(pid);
+        } else {
+            crate::app::engine_processes::forget(pid);
+        }
+    }
 }
 
 /// A viewer window answers nothing of its own: the pin that owns it is the window with the buttons,
@@ -1556,6 +1565,9 @@ fn viewer_thread(commands: Receiver<Command>) {
     let mut environment: Option<ICoreWebView2Environment> = None;
     let mut hosts: Vec<Host> = Vec::new();
     let mut warm_since: Option<Instant> = None;
+    // The browser processes this thread's environment started, and only those: the hover engine's
+    // browser is a different one and is not this thread's to end (see `new_browser_pids`).
+    let mut browser_pids: Vec<u32> = Vec::new();
 
     loop {
         // **A kept environment is let go of by its own clock.** With no viewer standing the browser
@@ -1567,6 +1579,7 @@ fn viewer_thread(commands: Receiver<Command>) {
                 if environment.is_some() && warm_expired(since.elapsed()) {
                     trace("pdf: warm environment let go");
                     environment = None;
+                    let_go_of_the_browsers(&mut browser_pids);
                     warm_since = None;
                 }
             }
@@ -1641,6 +1654,7 @@ fn viewer_thread(commands: Receiver<Command>) {
                         for pid in new_browser_pids(&before) {
                             trace(&format!("pdf: browser {pid}"));
                             engine_processes::record(engine_processes::BROWSER_IMAGE, pid);
+                            browser_pids.push(pid);
                         }
                     }
 
@@ -1747,6 +1761,7 @@ fn viewer_thread(commands: Receiver<Command>) {
     }
 
     drop(environment);
+    let_go_of_the_browsers(&mut browser_pids);
 
     publish_the_live_owners(Vec::new());
     publish_the_arriving_owners(Vec::new());
@@ -1789,6 +1804,12 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
     name == VIEWER_CLASS.as_wide()
 }
 
+/// Whether any document viewer is standing, in this process or in another viewer of the run: one
+/// atomic read before the window calls a hook would otherwise make for every desktop event.
+pub(crate) fn any_viewer_is_up() -> bool {
+    ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up()
+}
+
 /// Whether `window` is a document's: a viewer's own window, or Chromium's child of one.
 ///
 /// **The root above the window is what answers it.** Chromium's furniture — the find box, the page,
@@ -1801,9 +1822,7 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
 /// One atomic read before the two calls, because it is asked for every key typed on the desktop, and
 /// the calls are what a desktop with no live viewer never pays for.
 pub(crate) fn a_documents_window(window: HWND) -> bool {
-    if window.is_invalid()
-        || !(ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up())
-    {
+    if window.is_invalid() || !any_viewer_is_up() {
         return false;
     }
 

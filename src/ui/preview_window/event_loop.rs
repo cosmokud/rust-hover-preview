@@ -414,6 +414,12 @@ pub fn run_preview_window() {
             // `preview_stall_ms`).
             note_preview_alive();
 
+            // The viewer owns the low-level mouse hook in two-process mode, so the preview
+            // shortcut's latch a mouse button can leave standing is resynced here as well as
+            // beside the tray loop's resync (see `key_input::resync_toggle_main_down`). A latch
+            // with no bit set is answered by one atomic load and nothing else.
+            crate::shell::key_input::resync_toggle_main_down();
+
             // And the same note for the pin, which is a narrower question with a much
             // shorter bound: a loop that is not turning while a window the user is
             // looking at is up is a window whose buttons do nothing, and the thread that
@@ -664,8 +670,12 @@ pub fn run_preview_window() {
             // tells a press in the listing from a press anywhere else on the press road: a pick is the
             // listing naming the file the pin is about to be shown, and the pin goes behind the listing
             // for it only where it is following nothing (see `crate::app::seam::PIN_FOLLOWS_THE_LISTING`).
+            // **A detached window follows no listing**: it is a window of its own, so a press in File
+            // Explorer is the user working elsewhere and is the lowering's, not a pick's.
             crate::app::seam::publish_the_pin_follows_the_listing(
-                pin_keys_owner != 0 && super::pin_lifecycle::pin_update_enabled(),
+                pin_keys_owner != 0
+                    && super::pin_lifecycle::pin_update_enabled()
+                    && !crate::app::detach::is_detached(),
             );
             // And whether the preview is the surface the pointer is standing on, which is what the
             // wheel asks instead of the keyboard's question once a pin is raised over the listing
@@ -705,7 +715,14 @@ pub fn run_preview_window() {
             // against: a press inside it is the pin's own whatever is under the point, and a pin dragged
             // under a hand that did not move is noticed by the box moving rather than by asking the
             // desktop for a window handle this side does not own (see `crate::app::seam::PIN_WINDOW_BOX`).
-            crate::app::seam::PIN_WINDOW_BOX.publish(preview_window_rect());
+            // **Only while a pin stands**: a pin that ended withdrew its box with the rest of its facts
+            // (see `pin_window::end_pin`), and a hidden preview window's last rectangle published here
+            // after it would put a stale box straight back.
+            crate::app::seam::PIN_WINDOW_BOX.publish(if pinned() {
+                preview_window_rect()
+            } else {
+                None
+            });
             // And a notch the hook turned over that band, which it cannot hand to the engine itself: the
             // window to post it to is this thread's to ask, and the point is where the hand turned it
             // rather than where the engine's client starts (see `crate::app::seam::MODELS_NOTCHES`).
@@ -907,6 +924,7 @@ pub fn run_preview_window() {
             // The key is drained whether or not it is watched, so that a press made while the
             // feature was off is not acted on when it comes back on.
             let pin_presses = crate::app::seam::take_presses();
+            let press_seq = crate::app::seam::pin_press_seq();
             if pin_presses > 0 && pin_invocation_allowed() {
                 let foreground = GetForegroundWindow();
                 let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
@@ -1065,6 +1083,17 @@ pub fn run_preview_window() {
                             );
                         }
                     }
+                } else if crate::app::seam::pin_press_answered_seq() < press_seq {
+                    // **A cold press waits for the hook's answer before taking the pointer's file.**
+                    // The hook resolves the file under the hand (see `PIN_PRESS_SEQ` and
+                    // `PIN_PRESS_ANSWERED_SEQ`): a press drained before the hook has answered it is
+                    // one the pointer file cannot name yet, so the count is put back and taken
+                    // again on the tick the hook's answer wakes this loop (see
+                    // `requeue_presses`), rather than spending the press on an empty name. No pin
+                    // is up, nothing on screen is being promoted, the shortcuts gate has passed
+                    // and the cold road is allowed — this branch is reached only where the press
+                    // would have been a cold take-up.
+                    crate::app::seam::requeue_presses(pin_presses);
                 } else if let Some(path) = take_the_cold_pins_file() {
                     // **A press with nothing on screen names the file under the hand**, and the hook
                     // is what wrote that name down: the pointer is resolved by the side that watches
@@ -1747,6 +1776,17 @@ pub fn run_preview_window() {
             // standing goes with it (see `keep_the_stand_in_up`). Nothing is asked of the Shell
             // here: the window is this app's own, and both reads are of it.
             keep_the_stand_in_up();
+
+            // **A window of this app's the Shell has minimized is a window in the taskbar**, and the
+            // hover's preview window is a tool window that asks for none of its own: while it is
+            // iconic it is given the app-window bit back and its tab added, and the two are taken
+            // away again when it comes up (see
+            // `pin_real_window::sync_hidden_window_taskbar_when_minimized`). A window standing as
+            // itself is read and asked for nothing, so this costs the tick no COM or `SetWindowPos`.
+            let preview = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
+            if !preview.is_invalid() {
+                pin_real_window::sync_hidden_window_taskbar_when_minimized(preview);
+            }
 
             // A player that has been started and has not put its window up yet is being
             // waited for: what is on screen is the spinner standing in for the video, at
@@ -2525,6 +2565,7 @@ pub fn run_preview_window() {
                         if let Some(path) = session.on_hide() {
                             office_render::hover_ended(&path);
                         }
+                        note_the_shown_hover(None);
 
                         page_render_pending = None;
                     } else {
@@ -3190,9 +3231,9 @@ pub fn run_preview_window() {
             }
 
             // **What a sweep of a folder left in memory, given back once the user has been away long
-            // enough** — the `Performance → Memory → Respect Away Timer` row. The clock is the
-            // Explorer hook's and is read here as the one bit it publishes (see `app::afk`), so this
-            // costs one atomic load per tick and nothing at all while a user is present.
+            // enough** — the `Performance → Memory → Respect Away Timer` row. The clock is the run's
+            // last hover/preview/pin activity (see `app::afk`), so this costs one atomic load per
+            // tick and nothing at all while a user is present.
             //
             // A tick with anything on screen answers nothing and owes the same flush it did before:
             // a window of this app's that is up — pinned, minimized, a bubble, a detached window of
@@ -4937,6 +4978,8 @@ pub fn run_preview_window() {
 
                 match preview_msg {
                     PreviewMessage::Show(path, x, y, avoid) => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(Some(&path));
                         show_requested = true;
                         // A file a custom preset claims is drawn by that preset's program rather
                         // than by this app: its window is the picture, composed into a host of
@@ -5064,6 +5107,8 @@ pub fn run_preview_window() {
                         }
                     }
                     PreviewMessage::ShowKeyboard(path, il, it, ir, ib, avoid, columns) => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(Some(&path));
                         show_requested = true;
                         // The focused item lives inside the Explorer window, so
                         // its center resolves to that window's monitor.
@@ -5156,6 +5201,8 @@ pub fn run_preview_window() {
                         }
                     }
                     PreviewMessage::Hide => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(None);
                         // A custom preview is a window of this hover's as much as this one is,
                         // and it goes with it (see `custom_preview`).
                         custom_preview::hide();
@@ -6273,6 +6320,7 @@ pub fn run_preview_window() {
                     current_video_path = None;
                     video_pos = (0, 0, 0, 0);
                     let _ = session.on_hide();
+                    note_the_shown_hover(None);
                     page_render_pending = None;
                 }
             } else if refresh_requested {
@@ -6480,6 +6528,12 @@ pub fn run_preview_window() {
         pin_lifecycle::flush_deferred_preview_hide();
         let _ = destroy_pin_bubble();
 
+        // The loop leaves only when the process is ending (the flag went false or the tray
+        // asked for shutdown), so the workers waiting on `RUNNING` are told rather than left
+        // to time out — or, with blocking waits, to wait for ever.
+        RUNNING.store(false, Ordering::SeqCst);
+        super::pin_walk::stop_the_pin_planner();
+
         // Signal the dedicated loader worker to stop and wait for shutdown.
         if let Some(cancel) = pending_load_cancel.take() {
             cancel.store(true, Ordering::Release);
@@ -6545,7 +6599,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
     let mut config = config.lock().unwrap_or_else(|e| e.into_inner());
     let before_language = config.language.clone();
     let before_text_font = config.text_font_scale_percent;
-    let before_topmost = config.pin_always_on_top;
+    let before_topmost = pin_always_on_top_for(&config);
     let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let before_scales = (
         HoverScales::of(&config),
@@ -6557,7 +6611,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
         config.reload_from_disk_keeping_our_own_levels();
 
     let after_text_font = config.text_font_scale_percent;
-    let after_topmost = config.pin_always_on_top;
+    let after_topmost = pin_always_on_top_for(&config);
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
@@ -6580,15 +6634,16 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
 }
 
 unsafe fn apply_pin_topmost_change(hwnd: HWND) {
+    // A detached window with `Affect Detached Window` off keeps the answer it had: remember it
+    // here so switching the row off does not snap the window back to its detach-time state.
+    if crate::app::detach::is_detached() {
+        crate::app::detach::remember_the_detached_windows_always_on_top(pin_always_on_top());
+    }
     place_the_pin_where_the_setting_names();
     pin_film_host::the_button_follows_the_setting();
-    if pin_always_on_top() {
-        if !pin_is_collapsed() {
-            hide_pin_taskbar();
-        }
-    } else {
-        show_pin_taskbar();
-    }
+    // **The setting never takes the taskbar button away**: both settings wear one, so the row shows
+    // it rather than hiding it when `Always On Top` turns on (see `the_button_follows_the_setting`).
+    show_pin_taskbar();
     place_pinned_siblings();
     settle_pinned_mpv_ontop();
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
@@ -7232,6 +7287,80 @@ mod config_reload_tests {
         assert!(!reloaded.pin_always_on_top);
         assert!(!reloaded.pdf_full_mode);
         assert_eq!(reloaded.preview_scale, PreviewScale::Percent(50));
+    }
+
+    /// **A detached window follows the setting only when `Affect Detached Window` is on.** With
+    /// the row off its own remembered answer stands against a global flip; with the row on a
+    /// global flip reaches it; and switching the row either way changes the effective value
+    /// whenever the global setting and the window's own answer differ.
+    #[test]
+    fn a_detached_window_follows_the_setting_only_when_affect_detached_window_is_on() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _folder = ConfigFolderOfItsOwn::take();
+
+        struct AWindowOfItsOwnNoLonger;
+        impl Drop for AWindowOfItsOwnNoLonger {
+            fn drop(&mut self) {
+                crate::app::detach::forget_this_window_is_its_own();
+            }
+        }
+        crate::app::detach::this_window_is_its_own();
+        let _flipped = AWindowOfItsOwnNoLonger;
+
+        let settings = |affect: bool, global: bool| crate::config::config::AppConfig {
+            pin_always_on_top: global,
+            pin_always_on_top_affect_detached_window: affect,
+            ..crate::config::config::AppConfig::default()
+        };
+        let reload = |local: bool,
+                      in_memory: crate::config::config::AppConfig,
+                      on_disk: crate::config::config::AppConfig| {
+            crate::app::detach::remember_the_detached_windows_always_on_top(local);
+            on_disk.save();
+            let config = std::sync::Arc::new(Mutex::new(in_memory));
+            let diff = reload_config_under(&config);
+            let reloaded = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            (diff, reloaded)
+        };
+
+        // Detached with the row off: a global flip leaves the effective answer where it was.
+        let (diff, reloaded) = reload(false, settings(false, true), settings(false, false));
+        assert!(
+            !diff.pin_always_on_top_changed,
+            "a detached window with Affect Detached Window off ignores a global flip"
+        );
+        assert!(
+            !reloaded.pin_always_on_top,
+            "while its copy of the setting moved"
+        );
+        assert!(!pin_always_on_top_for(&reloaded));
+
+        // With the row on, the same flip reaches the detached window.
+        let (diff, reloaded) = reload(false, settings(true, true), settings(true, false));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "with Affect Detached Window on the global flip reaches the detached window"
+        );
+        assert!(!reloaded.pin_always_on_top);
+        assert!(!pin_always_on_top_for(&reloaded));
+
+        // The row itself moves the effective value when the global setting and the window's
+        // own stored answer differ.
+        let (diff, reloaded) = reload(false, settings(false, true), settings(true, true));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "switching Affect Detached Window on brings the global answer to a window that differs"
+        );
+        assert!(reloaded.pin_always_on_top_affect_detached_window);
+        assert!(pin_always_on_top_for(&reloaded));
+
+        let (diff, reloaded) = reload(false, settings(true, true), settings(false, true));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "and switching it off returns the window to its own stored answer"
+        );
+        assert!(!reloaded.pin_always_on_top_affect_detached_window);
+        assert!(!pin_always_on_top_for(&reloaded));
     }
 
     /// **`pdf_full_mode` is where a pin's mode starts, not a turn thrown under one that stands.**

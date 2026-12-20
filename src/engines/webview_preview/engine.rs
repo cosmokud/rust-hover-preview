@@ -57,11 +57,13 @@ impl Engine {
 /// the engine that is already warm. Which clock decides is the setting's own answer: `Away`
 /// is the AFK timer, and a time is the browser's own idle time (see `EngineIdle`).
 fn idle_expired(idle_since: Instant) -> bool {
-    CONFIG
+    // Read before the question is asked: `Away` reads the configuration itself, and holding this
+    // lock across that read is a thread waiting on a lock it owns.
+    let idle = CONFIG
         .lock()
         .map(|config| config.webview_idle)
-        .unwrap_or(EngineIdle::Away)
-        .has_expired(idle_since.elapsed())
+        .unwrap_or(EngineIdle::Away);
+    idle.has_expired(idle_since.elapsed())
 }
 
 /// Write one line to the trace file when `RHP_WEBVIEW_TRACE` is set, for the same

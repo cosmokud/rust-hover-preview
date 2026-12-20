@@ -32,14 +32,6 @@ pub(super) const HOVER_RESOLVER_INPUT_GRACE_MS: u64 = 1500;
 /// keyboard's own input is given to move something in, and a hand that clicks and then leaves has
 /// not asked for anything to be looked up on its behalf after that.
 pub(super) const PIN_CLICK_RETRY_MS: u64 = 500;
-/// How often the file the listing under the pointer has selected is read while a pin follows
-/// picks rather than hovers: the selection is answered out of live shell objects on every
-/// read, so it is polled on its own cadence rather than on every tick of a loop that runs
-/// several dozen times a second. A click is still answered on its own tick — the press is
-/// what schedules a read outside this cadence — so what this bounds is the keyboard's lag
-/// behind a parked hand, and what a folder opened under one costs (see
-/// `PinUpdateWatch::follow_selection`).
-pub(super) const PIN_SELECTION_POLL_MS: u64 = 120;
 /// How often the item the keyboard is on is looked at, while a key is being pressed or while a
 /// preview is pinned and the pin follows the keyboard: the focus is read through UI Automation,
 /// which is a crossing into Explorer, so it is asked no faster than this — fast enough that a list
@@ -78,7 +70,7 @@ pub(super) const PREVIEW_STALL_MS: u64 = 3000;
 /// scaled by the display the pointer is on: a hand moves the same distance whatever
 /// the display it is over is scaled to.
 pub(super) const MOUSE_MOVE_PIXELS: f32 = 5.0;
-pub(super) const KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS: f32 = 20.0;
+pub(crate) const KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS: f32 = 20.0;
 pub(super) const KEYBOARD_PREVIEW_BOX_WATCH_MS: u64 = 2500;
 pub(super) const VK_BACK_CODE: i32 = 0x08;
 pub(super) const VK_CONTROL_CODE: i32 = 0x11;

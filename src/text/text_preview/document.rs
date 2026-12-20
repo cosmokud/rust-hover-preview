@@ -390,12 +390,33 @@ pub(crate) fn drop_the_oldest_document() -> Option<usize> {
     Some(bytes_of(&document))
 }
 
-/// Empty the parsed documents, which is what the away timer asks for once nobody is at the
-/// keyboard to hover a page (see `app::away_flush`).
+/// Empty the parsed documents, and the listing texts and highlighter progress beside them, which
+/// is what the away timer asks for once nobody is at the keyboard to hover a page (see
+/// `app::away_flush`).
 pub(crate) fn clear_documents() {
     if let Ok(mut cache) = DOCUMENTS.lock() {
         cache.clear();
     }
+    clear_document_workspace();
+}
+
+/// Give back the listing texts and the highlighter progress kept beside the parsed documents,
+/// on this thread's own copy of the highlighter progress.
+///
+/// What is cleared is what nobody is looking at: an archive listing's text is small and a
+/// highlighter position is what saves a re-parse of a long file, but neither is bounded by a
+/// budget and both would otherwise stay for the rest of the run. The away flush and an idle
+/// `TrimCaches` ask for this (see `app::away_flush` and `trim_caches`).
+pub(crate) fn clear_document_workspace() {
+    if let Ok(mut texts) = LISTING_TEXTS.lock() {
+        texts.clear();
+    }
+    SYNTAX_PROGRESS.with(|cell| {
+        if let Ok(mut map) = cell.try_borrow_mut() {
+            map.clear();
+            map.shrink_to_fit();
+        }
+    });
 }
 
 /// Syntax definitions from syntect plus the ones it does not bundle, built once

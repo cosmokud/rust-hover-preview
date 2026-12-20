@@ -342,9 +342,18 @@ pub(super) fn pin_presses_at_take_up() -> u64 {
 /// every such press dropped for the rest of the run. Writing `false` to a window of its own,
 /// whose tray copy a detach already cleared, changes nothing it publishes.
 fn publish_pin_up(up: bool) {
-    PIN_UP_HERE.store(up, Ordering::Release);
+    let was_up = PIN_UP_HERE.swap(up, Ordering::AcqRel);
     if !up || !crate::app::detach::is_detached() {
         PIN_UP.store(up, Ordering::Release);
+    }
+    // **A pin installing wakes the Explorer hook where it sleeps.** A held-back hook (`Pin Mode
+    // Only`, `Enable Preview` off) waits out 500 ms or 1000 ms between presses, and a pin that
+    // came up would otherwise leave it blind to the new `PIN_UP` for up to that long — its first
+    // pinned tick, and the click-ticket baseline that comes with it, delayed by the sleep (see
+    // `app::seam::wake_tray` and `wait_for_the_tray`). The transition is the wake, not every
+    // swap, so a file swapped into a standing pin costs no wake of its own.
+    if up && !was_up {
+        crate::app::seam::wake_tray();
     }
 }
 
@@ -464,6 +473,9 @@ pub(crate) fn take_pin_handed_off() -> bool {
 /// press of a session — a playlist drawn afresh, which is a **Previous** that lands on a file
 /// nobody was shown. A file in another folder starts fresh (see `install_walk`).
 pub(super) fn install(pin: PinnedPreview) {
+    crate::app::afk::note_activity();
+    // A pin is now what this process's window shows, not the hover it was taken up from.
+    super::requests::note_the_shown_hover(None);
     if let Some(mut state) = pin_state() {
         let was_up = matches!(&*state, PinState::Up(_));
         let (commands, standing) = match &mut *state {
@@ -773,6 +785,7 @@ pub(super) enum PinHide {
 pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
     let hwnd = window.hwnd();
     let exit = reason.exit();
+    crate::app::afk::note_activity();
     note_pin_trace!(
         "pin end {:?} own {} path {}",
         reason,
@@ -799,6 +812,7 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
         .end(reason);
 
     if ended.was_up {
+        super::requests::note_the_shown_hover(None);
         match ended.keyboard {
             // The keyboard goes back to the window it came from, outside the lock: `SetFocus` and
             // `SetForegroundWindow` are messages to this app's own window and to the one behind
@@ -854,6 +868,25 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
     // there is still one place a road out of a pin is written down.
     super::end_pin_beside_the_state();
 
+    // **A pin's published facts go with it, whichever end brought it down.** The hooks read them
+    // without a lock, so a fact left in this block after the pin ended is a standing pin another
+    // window's pin is shadowed by — a detached viewer's stale box refusing clicks for the rest of
+    // the run (see `crate::app::seam::PIN_WINDOW_BOX` and `the_pin_block`).
+    crate::app::seam::PIN_WINDOW_BOX.publish(None);
+    crate::app::seam::PIN_ZOOM_REGION.publish(None);
+    crate::app::seam::MODELS_BAND.publish(None);
+    crate::app::seam::PIN_PLAYLIST_BAND.publish(None);
+    crate::app::seam::publish_pin_buttons([None; crate::app::seam::PIN_BUTTONS]);
+    crate::app::seam::publish_pin_key_owner(0, 0);
+    crate::app::seam::publish_pin_always_on_top(false);
+    crate::app::seam::publish_the_pin_follows_the_listing(false);
+    crate::app::seam::PIN_MENU_HWND.store(0, Ordering::Release);
+
+    // The bubble's handle stays for the hide its own road owes (see the arms below): the loop's
+    // own tick hides the bubble before withdrawing it, and the watchdog's hide runs on a thread of
+    // its own that must not wait on this one.
+    let bubble = crate::app::seam::PIN_BUBBLE_HWND.load(Ordering::Acquire);
+
     match exit {
         PinExit::Loop => {
             // The loop's own take-down is the ordinary one a hover's dismissal goes through, so
@@ -862,15 +895,25 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
             // whose state has been cleared but whose bubble is still on screen is a window
             // nothing will ever take away again.
             window.hide_pin_bubble();
+            super::pin_bubble::retire_the_bubble_window(true);
             PinHide::WithTheTakeDown
         }
         PinExit::Watchdog => {
+            // Hide the bubble the pin leaves from a thread of the watchdog's own, by the handle
+            // taken before it was withdrawn: the pin's loop is the thread that has given up on
+            // answering, so nothing here calls its window directly.
+            if bubble != 0 {
+                std::thread::spawn(move || {
+                    super::pin_bubble::hide_this_bubble_window(bubble);
+                });
+            }
             // Asked by message rather than taken: the loop being given up on is the thing that
             // must not be waited on, and a loop that was slow rather than gone does come back
             // to a window that is still holding the pointer.
             if hwnd != 0 {
                 window.post(hwnd, WM_PIN_RELEASE_POINTER);
             }
+            super::pin_bubble::retire_the_bubble_window(false);
             PinHide::OnItsOwnThread
         }
     }

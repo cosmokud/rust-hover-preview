@@ -189,8 +189,8 @@ use crate::config::config::{
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
     DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB, DEFAULT_MODEL_SCALE,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_PIN_ALWAYS_ON_TOP,
-    DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
-    DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
+    DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_OUT_OF_FOCUS,
@@ -288,9 +288,9 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 #[cfg(test)]
 use windows::Win32::System::Threading::ResetEvent;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, SetEvent,
-    TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE,
+    CreateEventW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
+    SetEvent, SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetCapture, GetDoubleClickTime, GetFocus, ReleaseCapture, SetCapture,
@@ -361,6 +361,7 @@ pub(crate) use mpv_resident::shut_down_the_resident;
 pub(crate) use pin_drag::publish_pin_media_press;
 pub(crate) use pin_lifecycle::band_place;
 pub(crate) use pin_lifecycle::pin_always_on_top;
+pub(crate) use pin_lifecycle::pin_always_on_top_for;
 /// Whether a pin may be taken up at all: the mode allows one and the toggle key's pin gate is on.
 ///
 /// Asked by a detached window's own configuration watch, which must not hand itself the message the
@@ -397,11 +398,78 @@ pub(crate) use pointer::ScreenRegion;
 /// and every one of these is a *second* reference to a frame rather than the last: the run a pin is
 /// drawn from, the frame a still was decoded into and the frame a drag left behind all stay with
 /// the picture that is on screen, and what goes is the room the next hover would have found them
-/// in.
+/// in. The preview thread's own idle GDI surfaces and unbudgeted caches go with the frames (see
+/// `release_idle_surfaces` and `clear_idle_caches`).
 pub(crate) fn flush_the_memory_caches() {
     clear_image_cache();
     pin_index::forget();
     pin_scrub::forget();
+    release_idle_surfaces();
+    clear_idle_caches();
+}
+
+/// Whether nothing of this preview window — a pin, a hover, a page, a hosted player or a custom
+/// preview — is on screen, so what the preview thread keeps between paints may be given back.
+///
+/// The tick's own `nothing_is_on_screen` is the loop's fuller question; this is the same answer
+/// asked where the surfaces and caches are given back, so a `TrimCaches` from the tray cannot
+/// take a surface out from under a preview, a pin, a menu or a tooltip that is still showing.
+fn nothing_is_on_screen_here() -> bool {
+    !pinned()
+        && !pin_window::pin_take_up_in_flight()
+        && !pin_lifecycle::is_deferred_preview_hide_pending()
+        && !custom_preview::has_live_preview()
+        && webview_preview::showing_path().is_none()
+        && VIDEO_HWND.load(Ordering::SeqCst) == 0
+        && VIDEO_PID.load(Ordering::SeqCst) == 0
+        && {
+            let preview = PREVIEW_HWND.load(Ordering::SeqCst);
+            preview == 0 || !unsafe { IsWindowVisible(HWND(preview as *mut _)).as_bool() }
+        }
+}
+
+/// Give back the layered-window and GDI surfaces the preview thread keeps between paints, once
+/// nothing of this app's is on screen. Answers whether the preview was idle and they were taken.
+///
+/// A surface that is on screen is the pixels a window is drawn from, so this is asked only on
+/// the preview thread between ticks and only once `nothing_is_on_screen_here` holds. Every paint
+/// creates the surface it needs lazily (see `ensure_layered_surface` and the `DibSurface`
+/// strips), so the next preview reallocates its own rather than finding an empty one.
+pub(crate) fn release_idle_surfaces() -> bool {
+    if !nothing_is_on_screen_here() {
+        return false;
+    }
+
+    surfaces::release_layered_surfaces();
+    paint::release_painted_surfaces();
+    crate::text::pin_chrome::release_caption_surface();
+    true
+}
+
+/// Give back the unbudgeted caches the preview thread keeps beside the budgeted ones, once
+/// nothing of this app's is on screen. Answers whether the preview was idle and they were taken.
+fn clear_idle_caches() -> bool {
+    if !nothing_is_on_screen_here() {
+        return false;
+    }
+
+    crate::text::text_paint::clear_character_advances();
+    crate::text::text_preview::clear_document_workspace();
+    pin_navigation::clear_folders();
+    pin_playlist::clear_playlist();
+    true
+}
+
+/// Ask Windows to trim this process's working set once the caches it was holding have been given
+/// back, which is the away flush's and an idle budget trim's last step (see `app::away_flush`
+/// and `trim_caches`).
+pub(crate) fn trim_the_working_set() {
+    // SAFETY: `GetCurrentProcess` is this process's own pseudo-handle, and asking for both
+    // working-set sizes at `usize::MAX` is the documented way to let the system trim the pages
+    // it can give back now.
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub(crate) use crate::app::seam::{
@@ -500,8 +568,11 @@ pub(crate) fn note_a_playback_trace_line(line: &str) {
     #[cfg(test)]
     playback_trace::note_a_line_for_a_test(line.to_string());
 }
+pub(crate) use engine_render::libreoffice_draws;
 pub(crate) use pin_window::take_pin_handed_off;
+pub(crate) use requests::a_local_preview_shows;
 pub(crate) use requests::is_preview_window;
+pub(crate) use requests::note_the_shown_hover;
 pub(crate) use requests::notify_magick_ready;
 pub(crate) use requests::notify_office_render;
 pub(crate) use requests::notify_peazip_ready;

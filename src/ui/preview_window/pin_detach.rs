@@ -58,10 +58,16 @@ pub(super) fn detach_the_pinned_window() {
     // keeps (see `pin_window::PIN_UP_HERE`).
     crate::app::seam::publish_the_pinned_path(None);
     PIN_UP.store(false, Ordering::Release);
+    // And no press in the listing is a pick this window follows: the fact goes down with the pin, before
+    // the flip below gives a press a tick to read the old one (see `app::seam::PIN_FOLLOWS_THE_LISTING`).
+    crate::app::seam::publish_the_pin_follows_the_listing(false);
 
     // And the window's own, last: nothing is taken up, nothing is read, no box is rebuilt, and every press
     // the chrome draws from here on reads the window as one of its own (see
-    // `crate::app::detach::this_window_is_its_own`).
+    // `crate::app::detach::this_window_is_its_own`). What it stays always on top with is the answer it
+    // was detached with, remembered before the flip so the window keeps the band it had.
+    let inherited = super::pin_lifecycle::pin_always_on_top();
+    crate::app::detach::remember_the_detached_windows_always_on_top(inherited);
     crate::app::detach::this_window_is_its_own();
 }
 
@@ -225,6 +231,77 @@ mod tests {
             setting,
             "and the pin's document mode is the setting's again, where no pin stands"
         );
+    }
+
+    /// **A window of its own follows no listing, and the press road is told so from the detach itself.**
+    /// The preview loop publishes the fact down on every tick a detached window draws (see `event_loop`),
+    /// and the detach writes it down here too, so there is no tick between the detach and a press in
+    /// File Explorer in which the press road reads the old fact and suppresses the lowering.
+    #[test]
+    fn detaching_clears_the_pin_follows_the_listing_fact() {
+        let _room = the_room_to_itself();
+        let follows_before = crate::app::seam::the_pin_follows_the_listing();
+
+        let mut pin = PinnedPreview::for_test();
+        pin.path = PathBuf::from("sound.flac");
+        install(pin);
+        crate::app::seam::publish_the_pin_follows_the_listing(true);
+
+        let _flipped = AWindowOfItsOwnNoLonger;
+        detach_the_pinned_window();
+
+        assert!(
+            !crate::app::seam::the_pin_follows_the_listing(),
+            "a detached window follows no listing, from the detach itself"
+        );
+
+        end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
+        crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
+    }
+
+    /// **A detached window keeps the `Always on Top` answer it inherited.** Detaching snapshots
+    /// the setting before the flip, so the first tick and every reload after keep the window in
+    /// the band it had until `Affect Detached Window` reaches it or its own button moves it.
+    #[test]
+    fn detaching_remembers_the_always_on_top_answer_it_inherited() {
+        let _room = the_room_to_itself();
+        let before = {
+            let config = crate::config::snapshot();
+            (
+                config.pin_always_on_top,
+                config.pin_always_on_top_affect_detached_window,
+            )
+        };
+
+        for inherited in [false, true] {
+            {
+                let mut config = crate::CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+                config.pin_always_on_top = inherited;
+                config.pin_always_on_top_affect_detached_window = false;
+            }
+
+            install(PinnedPreview::for_test());
+            let _flipped = AWindowOfItsOwnNoLonger;
+            detach_the_pinned_window();
+
+            assert_eq!(
+                crate::app::detach::detached_always_on_top(),
+                Some(inherited),
+                "the answer in force at the detach is the one the window keeps"
+            );
+            assert_eq!(
+                super::super::pin_lifecycle::pin_always_on_top(),
+                inherited,
+                "and the detached window reads that answer back"
+            );
+            end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
+        }
+
+        {
+            let mut config = crate::CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+            config.pin_always_on_top = before.0;
+            config.pin_always_on_top_affect_detached_window = before.1;
+        }
     }
 
     fn row_at(rows: &[crate::text::pin_chrome::MenuRow], label: &str) -> usize {

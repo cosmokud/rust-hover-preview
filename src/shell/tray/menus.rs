@@ -29,7 +29,8 @@ use super::ids::{
     ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_MODEL_SCALE_BASE, ID_TRAY_MPV_IDLE_BASE,
     ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME, ID_TRAY_OPEN_CONFIG,
     ID_TRAY_OTHERS_CACHE_BASE, ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE,
-    ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
+    ID_TRAY_PIN_ALWAYS_ON_TOP, ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+    ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE,
     ID_TRAY_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP, ID_TRAY_PIN_OUT_OF_FOCUS_CLOSE,
@@ -390,6 +391,7 @@ pub(super) unsafe fn populate_context_menu(
     // and the toggle key's gates (`Preview Mode` below it), so there is no Enable row of its own
     // here any more.
     let pin_always_on_top = snap.pin_always_on_top;
+    let pin_always_on_top_affect_detached_window = snap.pin_always_on_top_affect_detached_window;
     let pin_minimize_to = snap.pin_minimize_to;
     let pin_out_of_focus = snap.pin_out_of_focus;
     let pin_out_of_focus_affect_always_on_top = snap.pin_out_of_focus_affect_always_on_top;
@@ -407,8 +409,14 @@ pub(super) unsafe fn populate_context_menu(
     let pin_shortcuts_prioritize = snap.pin_shortcuts_prioritize;
     let pin_menu_guard = MenuGuard::new()?;
     let pin_menu = pin_menu_guard.handle();
+    // The `Always on Top` submenu: whether a pin stays over other windows, and the switch
+    // under it that says whether that also reaches a detached window — a window of its own
+    // keeps the answer it was detached with unless `Affect Detached Window` says otherwise
+    // (see `pin_always_on_top_for`).
+    let always_on_top_guard = MenuGuard::new()?;
+    let always_on_top_menu = always_on_top_guard.handle();
     append_labeled_item(
-        pin_menu,
+        always_on_top_menu,
         MF_STRING
             | if pin_always_on_top {
                 MF_CHECKED
@@ -416,6 +424,24 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_PIN_ALWAYS_ON_TOP,
+        &crate::lang::tr!("tray.pin_always_on_top.enable"),
+    );
+    let _ = unsafe { AppendMenuW(always_on_top_menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    append_labeled_item(
+        always_on_top_menu,
+        MF_STRING
+            | if pin_always_on_top_affect_detached_window {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+        &crate::lang::tr!("tray.affect_detached_window"),
+    );
+    let _ = append_translated_submenu(
+        pin_menu,
+        MF_STRING,
+        always_on_top_guard,
         &crate::lang::tr!("tray.pin_always_on_top"),
     );
 

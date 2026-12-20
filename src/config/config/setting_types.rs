@@ -454,9 +454,10 @@ impl VideoEngine {
 /// in `config.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineIdle {
-    /// Kept while the user is at the keyboard, and let go once Explorer has been out of reach
-    /// for `afk_timer_seconds`: what an older build said with its `Persistent` toggle off and
-    /// its TTL ignored, said in one list rather than two controls (see `app::afk`).
+    /// Kept while the user is at the keyboard, and let go once the run has gone
+    /// `afk_timer_seconds` without hover, preview or pin activity: what an older build said with
+    /// its `Persistent` toggle off and its TTL ignored, said in one list rather than two controls
+    /// (see `app::afk`).
     Away,
     /// Kept for this many seconds after the family's last page, `0` included: an
     /// engine let go as soon as it has drawn one.
@@ -498,11 +499,12 @@ impl EngineIdle {
     /// idle long enough to be let go.
     ///
     /// `Away` is the one value an idle time does not answer: what bounds that engine is the
-    /// away timer, which is a clock of its own and is asked here so that every engine's test is
-    /// the same test (see `app::afk`). An engine that is kept for the life of the app never has.
+    /// away timer, the time since the run's last hover, preview or pin activity, which every
+    /// process reads from the run's own facts (see `app::afk`). An engine that is kept for the
+    /// life of the app never has.
     pub fn has_expired(self, idle_for: Duration) -> bool {
         match self {
-            Self::Away => crate::app::afk::expired(),
+            Self::Away => crate::app::afk::the_run_is_away(),
             Self::Seconds(seconds) => idle_for >= Duration::from_secs(seconds),
             Self::Indefinite => false,
         }
@@ -515,8 +517,8 @@ fn sanitize_engine_idle_secs(seconds: u64) -> u64 {
 
 /// The away time a hand-edited `afk_timer_seconds` is read through, so that a number past
 /// what the menu offers is brought to the ceiling rather than taken as it is. `0` is left
-/// alone: the menu does not offer it either, and an engine let go the moment Explorer goes
-/// out of reach is a setting someone may mean.
+/// alone: the menu does not offer it either, and an engine let go the moment the activity
+/// clock starts is a setting someone may mean.
 pub(super) fn sanitize_afk_timer_secs(seconds: u64) -> u64 {
     seconds.min(MAX_AFK_TIMER_SECS)
 }
@@ -1146,6 +1148,11 @@ pub const DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE: bool = false;
 
 /// Whether a pinned window stays always on top of other windows by default.
 pub const DEFAULT_PIN_ALWAYS_ON_TOP: bool = true;
+
+/// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
+/// window of its own keeps the answer it was detached with until `Pin Mode → Always on Top →
+/// Affect Detached Window` says otherwise (see `pin_always_on_top_for`).
+pub const DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW: bool = false;
 
 /// Whether a pin is shown another file while it is up unless the configuration says otherwise:
 /// a file the pointer clicks, or one the keyboard selects, becomes what the pin is showing.

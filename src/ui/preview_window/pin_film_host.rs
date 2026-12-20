@@ -67,11 +67,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE,
     GWL_STYLE, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, SC_CLOSE,
     SC_MINIMIZE, SIZE_MINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_ACTIVE, WA_CLICKACTIVE,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_CLOSE, WM_DPICHANGED,
-    WM_DWMSENDICONICLIVEPREVIEWBITMAP, WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND, WM_NCHITTEST,
-    WM_PAINT, WM_QUERYOPEN, WM_SETFOCUS, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_CLOSE, WM_DPICHANGED, WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+    WM_DWMSENDICONICTHUMBNAIL, WM_ERASEBKGND, WM_NCHITTEST, WM_PAINT, WM_QUERYOPEN, WM_SETFOCUS,
+    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use super::pin_trace::{
@@ -607,11 +607,9 @@ pub(super) fn stand_the_caret_moved_at(since: Option<Instant>) {
 /// Whether a minimize of this window is the pin's own going away: **this is the host the pair's button
 /// is worn by, and there is a pin on the screen for the button to put away.**
 ///
-/// **`Pin Mode → Always On Top` is the answer that must not be left out.** With the setting on the
-/// pair wears no button at all (see `own_the_pin_window`), so nothing the Shell can press belongs to
-/// it, and a minimize arriving on the host is the user's own — `Win`+`D`, or a call of something
-/// else's — which is a window going down with the desktop and coming back with it. Turned into a
-/// collapse, it would leave a pin over everything with no button to bring it back (see
+/// **`Pin Mode → Always On Top` does not take that button away**: the pair wears its taskbar button
+/// under either setting (see `own_the_pin_window`), so a minimize arriving on the host — `Win`+`D`
+/// or the button's own minimize — is read as the pin's own going away (see
 /// `the_button_follows_the_setting`).
 ///
 /// **And a pin already away, or on its way, is nothing to put away.** A collapse sets `collapsed`
@@ -636,7 +634,6 @@ pub(super) fn the_chrome_wears_the_pins_button() -> bool {
     film_host().is_some()
         && pinned()
         && pin_is_its_own_window()
-        && !pin_lifecycle::pin_always_on_top()
         && !pin_is_collapsed()
         && !the_pin_is_being_put_down()
 }
@@ -1479,15 +1476,14 @@ pub(super) unsafe fn place_the_pin_in_the_band(pin: HWND, after: HWND) {
     }
 }
 
-/// Ask for the pair's taskbar button on the window of it the Shell can list, or give it up with the
-/// setting.
+/// Ask for the pair's taskbar button on the window of it the Shell can list.
 ///
-/// **`Pin Mode → Always On Top` is the row that decides whether the pair has a button at all**: a pin
-/// over everything is one the user finds without one, and a pin that is not is an ordinary window with
-/// an ordinary window's button (see `pin_taskbar::a_button_is_owed`, which is the same rule for the
-/// stand-in of a pin standing in this app's own window).
+/// **The pair wears its taskbar button whatever `Pin Mode → Always On Top` says**: a pin over
+/// everything is one the user finds in the taskbar like any other window, and it wears an ordinary
+/// window's button (see `pin_taskbar::a_button_is_owed`, which is the same rule for the stand-in of a
+/// pin standing in this app's own window).
 ///
-/// **With the setting off the button belongs to the window the Shell lists for the pair**, which is the
+/// **The button belongs to the window the Shell lists for the pair**, which is the
 /// host while the host is on the screen: the chrome is owned by it and never listed beside it (see
 /// `own_the_pin_window`). **And while the host is down the chrome carries it**, because that is the
 /// window the user still has: a swap hides the host for the whole wait of the next player (see
@@ -1508,42 +1504,38 @@ pub(super) unsafe fn the_button_follows_the_screen(the_host_is_up: bool) {
     let Some(pin) = pin_real_window::real_pin_window() else {
         return;
     };
-    let app_window = !pin_lifecycle::pin_always_on_top();
     match film_host() {
         Some(host) => {
-            unsafe { pin_real_window::write_the_pin_window_appwindow(host, app_window) };
-            unsafe {
-                pin_real_window::write_the_pin_window_appwindow(pin, app_window && !the_host_is_up)
-            };
+            unsafe { pin_real_window::write_the_pin_window_appwindow(host, true) };
+            unsafe { pin_real_window::write_the_pin_window_appwindow(pin, !the_host_is_up) };
         }
-        // A pair with no host is the chrome's own window, and it wears the button the setting names.
-        None => unsafe { pin_real_window::write_the_pin_window_appwindow(pin, app_window) },
+        // A pair with no host is the chrome's own window, and it wears the button too.
+        None => unsafe { pin_real_window::write_the_pin_window_appwindow(pin, true) },
     }
 }
 
-/// Ask for the pair's taskbar button, or give it up, as the setting now reads.
+/// Ask for the pair's taskbar button on the window of it the Shell lists as the setting now reads.
 ///
-/// **`Pin Mode → Always On Top` is the row that decides whether a pin has a button at all**: a pin
-/// over everything is one the user finds without one, and a pin that is not is an ordinary window with
-/// an ordinary window's button (see `own_the_pin_window` and `pin_taskbar::a_button_is_owed`, which is
-/// the same rule for the stand-in of a pin standing in this app's own window).
+/// **`Pin Mode → Always On Top` no longer takes a pin's button away**: a pin over everything is one
+/// the user still finds in the taskbar, and both settings wear an ordinary window's button (see
+/// `own_the_pin_window` and `pin_taskbar::a_button_is_owed`, which is the same rule for the stand-in
+/// of a pin standing in this app's own window). What the row changes is the band, not the button.
 ///
 /// The bit is the Shell's to read, and it reads it as a window is shown (see
 /// `pin_real_window::set_the_pin_window_appwindow`), so this is the call a row that changes the setting
-/// makes: a pin already on the screen is the one the user is looking at, and it is the one that has to
-/// gain or lose the button.
+/// makes: the host wears the button while it is up, and the pin's own window carries it while the host
+/// is down.
 pub(super) unsafe fn the_button_follows_the_setting() {
     let host_is_up = film_host().is_some_and(|host| unsafe { IsWindowVisible(host) }.as_bool());
     let Some(pin) = pin_real_window::real_pin_window() else {
         return;
     };
-    let app_window = !pin_lifecycle::pin_always_on_top();
     // **The one road that pays the show**, because the user is looking at a window whose list bit has
     // just changed and only a show makes the Shell read it (see
     // `pin_real_window::set_the_pin_window_appwindow`).
-    unsafe { pin_real_window::set_the_pin_window_appwindow(pin, app_window && !host_is_up) };
+    unsafe { pin_real_window::set_the_pin_window_appwindow(pin, !host_is_up) };
     if let Some(host) = film_host() {
-        unsafe { pin_real_window::set_the_pin_window_appwindow(host, app_window) };
+        unsafe { pin_real_window::set_the_pin_window_appwindow(host, true) };
     }
 }
 
@@ -1597,8 +1589,8 @@ fn the_film_host_box(content: ScreenRegion) -> (i32, i32, i32, i32) {
 /// and is out of Alt+Tab and the taskbar — which is the whole of what the film road needs from the OS,
 /// and the whole of what the pin owes the host for holding its film (see
 /// `the_pins_chrome_is_owned`). `WS_EX_APPWINDOW` is what asks for a taskbar
-/// button regardless of ownership, so it goes with the road that owns the pin and comes back with the
-/// one that does not (see `pin_real_window::real_pin_style`).
+/// button regardless of ownership, so it stays on the host that owns the pin, and goes to the chrome
+/// when no host does (see `pin_real_window::real_pin_style`).
 ///
 /// Both are same-process calls into a window of this app's own: there is no cross-process send here,
 /// and nothing of this app's is locked across either.
@@ -1611,28 +1603,26 @@ unsafe fn own_the_pin_window(owned: bool) {
         unsafe { SetWindowLongPtrW(pin, GWLP_HWNDPARENT, owner) };
     }
 
-    // **The button is the setting's, and whose window wears it is the host's.** A pair owes no button
-    // at all while `Pin Mode → Always On Top` says the pin is over everything already (see
-    // `a_button_is_owed`, which is the same rule for the stand-in of a pin standing in this app's own
-    // window); with the setting off the host is the window that wears it, because it is the window the
-    // Shell lists for the pair, and the chrome is never listed beside it *while the host is on the
-    // screen* — the one road that hands it to the chrome is the host going down, and that is asked at
-    // the hide rather than here (see `the_button_follows_the_screen`).
+    // **The button is the host's while it owns the pin, whatever `Pin Mode → Always On Top` says**:
+    // the host is the window the Shell lists for the pair, and the chrome is never listed beside it
+    // *while the host is on the screen* — the one road that hands it to the chrome is the host going
+    // down, and that is asked at the hide rather than here (see `the_button_follows_the_screen`). A
+    // pair wears its button under either setting (see `a_button_is_owed`, which is the same rule for
+    // the stand-in of a pin standing in this app's own window).
     //
     // **And the chrome takes it back the moment no host owns it**, because the pin's window is kept
     // between pins: a film's pin closes and the next pin of a file this app draws the whole way stands
     // in that same window, so a chrome left without a button is a file with no way back from the
     // taskbar. The two calls are one pass on the same thread, so the show the Shell reads for it is
     // the show the next pin makes.
-    let app_window = !pin_lifecycle::pin_always_on_top();
     // **An arrival writes the pair's bits and pays no show for them**, because the pair is about to be
     // shown and that show is the one the Shell reads the bit with (see
     // `pin_real_window::write_the_pin_window_appwindow`). A hide here was the flash: the host is the
     // window the user is looking at, and every frame the compositor made between its two shows had
     // nothing of the film behind the pin's band.
-    unsafe { pin_real_window::write_the_pin_window_appwindow(pin, !owned && app_window) };
+    unsafe { pin_real_window::write_the_pin_window_appwindow(pin, !owned) };
     if let Some(host) = film_host() {
-        unsafe { pin_real_window::write_the_pin_window_appwindow(host, app_window) };
+        unsafe { pin_real_window::write_the_pin_window_appwindow(host, true) };
     }
 
     // **The chrome is put in the band the setting names, worn or not.** A window given an owner or
@@ -2514,7 +2504,11 @@ pub(super) unsafe fn sync_chrome_ownership(owned: bool) {
 }
 
 /// Raw Win32 host HWND creation for `Win32FilmSurface` and `create()`.
-pub(super) unsafe fn create_raw_host(always_on_top: bool) -> Option<HWND> {
+///
+/// **The host always asks for the Shell's taskbar button** (`WS_EX_APPWINDOW`), whichever `Pin
+/// Mode → Always On Top` says: a pin over everything is found in the taskbar like any other window
+/// (see `the_button_follows_the_screen`).
+pub(super) unsafe fn create_raw_host() -> Option<HWND> {
     FILM_HOST_CLASS_REGISTERED.call_once(|| {
         let hinstance = GetModuleHandleW(None).expect("the module's own handle");
         let icon = unsafe { crate::app::app_icon::app_icon() };
@@ -2532,13 +2526,8 @@ pub(super) unsafe fn create_raw_host(always_on_top: bool) -> Option<HWND> {
     });
 
     let hinstance = GetModuleHandleW(None).ok()?;
-    let ex_style = if always_on_top {
-        WINDOW_EX_STYLE(0)
-    } else {
-        WS_EX_APPWINDOW
-    };
     let host = CreateWindowExW(
-        ex_style,
+        WS_EX_APPWINDOW,
         FILM_HOST_CLASS,
         w!("film host"),
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -2575,7 +2564,7 @@ fn a_client_box(hwnd: HWND) -> Option<(i32, i32)> {
 }
 
 unsafe fn create() -> Option<HWND> {
-    let host = create_raw_host(pin_lifecycle::pin_always_on_top())?;
+    let host = create_raw_host()?;
 
     // **An ordinary window of the desktop's, enabled and activatable.** Its presses are kept for the
     // pin by its own hit test rather than by `WS_DISABLED`, so that the Shell can activate and put
@@ -2583,8 +2572,8 @@ unsafe fn create() -> Option<HWND> {
     // Disabling it here is what made a click on that button deliver nothing to it at all.
     HOST_ATOMICS.host.store(host.0 as isize, Ordering::SeqCst);
     // **A log has a starting point**: what the host was made as, which every line about it is read
-    // against — whether it wears the Shell's own button (the `WS_EX_APPWINDOW` this app asks for
-    // with `Always On Top` off), which band the pair stands in, and who owns whom. The owner is
+    // against — whether it wears the Shell's own button (the `WS_EX_APPWINDOW` this app always asks
+    // for on the host), which band the pair stands in, and who owns whom. The owner is
     // written as it stands here: the host is made with none, and the pin's chrome is given to it by
     // `own_the_pin_window` afterwards (see it for the road that writes the relation).
     note_pin_trace!(

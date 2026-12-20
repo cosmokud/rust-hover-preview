@@ -356,6 +356,18 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE_HOVER),
         (ID_TRAY_PIN_RESTORE, ID_TRAY_PIN_UPDATE_TOP),
+        (
+            ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+            ID_TRAY_PIN_ALWAYS_ON_TOP,
+        ),
+        (
+            ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+            ID_TRAY_PIN_RESTORE,
+        ),
+        (
+            ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+            ID_TRAY_PIN_UPDATE,
+        ),
         (ID_TRAY_PIN_UPDATE, ID_TRAY_TRIGGER_ENABLED),
         (ID_TRAY_PIN_UPDATE_HOVER, ID_TRAY_TRIGGER_ENABLED),
         (ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY),
@@ -455,6 +467,7 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
             ID_TRAY_PIN_NAV_OTHERS_CATEGORY,
             ID_TRAY_PIN_MINIMIZE_BUBBLE,
             ID_TRAY_PIN_MINIMIZE_TASKBAR,
+            ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
         ] {
             assert!(
                 !(base..base + len).contains(&row),
@@ -550,6 +563,21 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     assert!(
         defaults.pin_shortcuts_global_mode_affect_always_on_top,
         "and `Affect Always On Top` starts on: an always-on-top pin is answered from anywhere, like any other pin"
+    );
+    assert_eq!(
+        defaults.pin_always_on_top,
+        crate::config::config::DEFAULT_PIN_ALWAYS_ON_TOP,
+        "a fresh pin is always on top, where its own default says"
+    );
+    assert!(defaults.pin_always_on_top, "and `Enable` starts on");
+    assert_eq!(
+        defaults.pin_always_on_top_affect_detached_window,
+        crate::config::config::DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
+        "`Affect Detached Window` starts where its own default says"
+    );
+    assert!(
+        !defaults.pin_always_on_top_affect_detached_window,
+        "and it starts off: a detached window keeps the answer it was detached with"
     );
     assert_eq!(
         defaults.pin_out_of_focus,
@@ -2542,20 +2570,34 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
 #[test]
 fn populate_context_menu_uses_single_snapshot_consistently() {
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, GetMenuState, MFS_CHECKED, MF_BYCOMMAND,
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu,
+        HMENU, MFS_CHECKED, MF_BYCOMMAND, MF_BYPOSITION,
     };
+
+    fn submenu_named(menu: HMENU, label: &str) -> HMENU {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return unsafe { GetSubMenu(menu, position as i32) };
+            }
+        }
+        panic!("the tray has a {label} submenu");
+    }
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     // Mutate global CONFIG to opposite values from our snapshot.
     crate::config::commit_config(|cfg| {
         cfg.preview_enabled = false;
         cfg.pin_always_on_top = false;
+        cfg.pin_always_on_top_affect_detached_window = false;
         cfg.pdf_full_mode = false;
     });
 
     let snap = crate::config::config::AppConfig {
         preview_enabled: true,
         pin_always_on_top: true,
+        pin_always_on_top_affect_detached_window: true,
         pdf_full_mode: true,
         ..Default::default()
     };
@@ -2569,6 +2611,35 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
         enable_state & MFS_CHECKED.0,
         0,
         "menu must reflect snapshot preview_enabled=true rather than global CONFIG"
+    );
+
+    // The Enable row inside `Pin Mode → Always on Top`, and the row under it, come from the
+    // same snapshot rather than from the global configuration.
+    let pin_mode = submenu_named(menu, "Pin Mode");
+    let always_on_top = submenu_named(pin_mode, "Always on Top");
+    let pin_state = unsafe {
+        GetMenuState(
+            always_on_top,
+            ids::ID_TRAY_PIN_ALWAYS_ON_TOP as u32,
+            MF_BYCOMMAND,
+        )
+    };
+    assert_ne!(
+        pin_state & MFS_CHECKED.0,
+        0,
+        "the Enable row reflects snapshot pin_always_on_top=true rather than global CONFIG"
+    );
+    let affect_state = unsafe {
+        GetMenuState(
+            always_on_top,
+            ids::ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW as u32,
+            MF_BYCOMMAND,
+        )
+    };
+    assert_ne!(
+        affect_state & MFS_CHECKED.0,
+        0,
+        "Affect Detached Window reflects the snapshot too rather than global CONFIG"
     );
     let _ = unsafe { DestroyMenu(menu) };
 }
@@ -2783,6 +2854,93 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     );
 
     let _ = unsafe { DestroyMenu(menu) };
+}
+
+/// `Pin Mode → Always on Top` holds its `Enable` switch, a rule, then `Affect Detached Window`,
+/// each drawing its own setting and carrying an id of its own.
+#[test]
+fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
+        GetMenuStringW, GetSubMenu, HMENU, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_UNCHECKED,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if written == 0 {
+                rows.push(None);
+                continue;
+            }
+            rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+
+    for (enable, affect) in [(true, false), (true, true), (false, false), (false, true)] {
+        let snap = crate::config::config::AppConfig {
+            pin_always_on_top: enable,
+            pin_always_on_top_affect_detached_window: affect,
+            ..crate::config::config::AppConfig::default()
+        };
+        let menu = unsafe { CreatePopupMenu().unwrap() };
+        assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+        let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+        let always_on_top = submenu_named(pin_menu, "Always on Top")
+            .expect("Pin Mode has an Always on Top submenu");
+
+        assert_eq!(
+            rows_of(always_on_top),
+            vec![
+                Some("Enable".to_string()),
+                None,
+                Some("Affect Detached Window".to_string()),
+            ],
+            "the Enable switch, a rule, and Affect Detached Window"
+        );
+        assert_eq!(
+            unsafe { GetMenuItemID(always_on_top, 0) },
+            ids::ID_TRAY_PIN_ALWAYS_ON_TOP as u32,
+            "the Enable row carries the pin's always-on-top id"
+        );
+        assert_eq!(
+            unsafe { GetMenuItemID(always_on_top, 2) },
+            ids::ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW as u32,
+            "and Affect Detached Window an id of its own"
+        );
+        let separator = unsafe { GetMenuState(always_on_top, 1, MF_BYPOSITION) };
+        assert_ne!(
+            separator & MF_SEPARATOR.0,
+            0,
+            "a rule stands at index 1 between the two switches"
+        );
+        assert_eq!(
+            unsafe { GetMenuState(always_on_top, 0, MF_BYPOSITION) } & MF_CHECKED.0,
+            if enable { MF_CHECKED.0 } else { MF_UNCHECKED.0 },
+            "Enable draws the setting's own tick ({enable})"
+        );
+        assert_eq!(
+            unsafe { GetMenuState(always_on_top, 2, MF_BYPOSITION) } & MF_CHECKED.0,
+            if affect { MF_CHECKED.0 } else { MF_UNCHECKED.0 },
+            "and Affect Detached Window draws its own ({affect})"
+        );
+        let _ = unsafe { DestroyMenu(menu) };
+    }
 }
 
 /// `Pin Mode → Shortcuts` holds `Prioritize Shortcuts`, a rule, then `Global Mode` and its own

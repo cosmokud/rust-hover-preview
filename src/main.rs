@@ -260,11 +260,6 @@ fn main() {
     // before the thread is started, so the first press is already the configured one.
     shell::key_input::refresh();
     let key_handle = shell::key_input::spawn_key_watcher();
-    // The toggle key's second hand, begun here in the tray process beside the hook it backs up:
-    // a poll of the same chords through the same latch, so the key still works where the hook
-    // cannot — swallowed upstream, removed by Windows, never installed, or missing its release
-    // (see `shell::key_input::spawn_toggle_poll`).
-    let toggle_poll_handle = shell::key_input::spawn_toggle_poll();
     trace.step("threads");
 
     // The check for a newer release is asked for here, as the run starts: the row
@@ -324,9 +319,6 @@ fn main() {
         let _ = wheel_handle.join();
     }
     let _ = key_handle.join();
-    if let Some(toggle_poll_handle) = toggle_poll_handle {
-        let _ = toggle_poll_handle.join();
-    }
     let _ = config_watch_handle.join();
 
     // Cleanup COM
@@ -442,7 +434,7 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     app::detach::watch_the_process(tray);
 
     while RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested() {
-        std::thread::sleep(Duration::from_millis(25));
+        app::seam::wait_for_the_viewer_exit();
     }
     RUNNING.store(false, Ordering::SeqCst);
     app::seam::wake_preview_loop();
@@ -458,6 +450,11 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     let _ = preview_handle.join();
     let _ = wheel_handle.join();
     let _ = config_watch_handle.join();
+
+    // Every thread that published into this viewer's block has stopped, so the block goes back to the
+    // run at rest: the next viewer claims it again, and no stale pin box or key owner is left in a
+    // block whose process has gone (see `app::seam::release_this_block`).
+    app::seam::release_this_block();
 
     unsafe {
         CoUninitialize();
@@ -488,8 +485,10 @@ fn watch_the_configuration() {
     let mut mtime_ticks: u32 = 0;
 
     while RUNNING.load(Ordering::Acquire) {
-        // Fast 50ms check of atomic config_generation; fall back to 1s mtime poll for manual edits.
-        std::thread::sleep(Duration::from_millis(50));
+        // Half-second check of atomic config_generation; manual edits are looked for every
+        // second (two iterations), which is what keeps a hand-edited config.ini landing within
+        // about a second without waking thirty times a second across the two processes.
+        std::thread::sleep(Duration::from_millis(500));
         if !RUNNING.load(Ordering::Acquire) {
             break;
         }
@@ -508,7 +507,7 @@ fn watch_the_configuration() {
         }
 
         mtime_ticks = mtime_ticks.wrapping_add(1);
-        if !mtime_ticks.is_multiple_of(20) {
+        if !mtime_ticks.is_multiple_of(2) {
             continue;
         }
 
@@ -524,7 +523,10 @@ fn watch_the_configuration() {
 
         let before = {
             let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            (config.text_font_scale_percent, config.pin_always_on_top)
+            (
+                config.text_font_scale_percent,
+                ui::preview_window::pin_always_on_top_for(&config),
+            )
         };
 
         let changed = {
@@ -536,6 +538,7 @@ fn watch_the_configuration() {
         if !app::detach::is_detached() {
             last_gen = app::seam::bump_config_generation();
             app::seam::send_preview(app::seam::PreviewMessage::ConfigChanged);
+            app::seam::wake_tray();
         }
 
         // Lock released first: the message a publish sends locks `CONFIG` again.
@@ -549,7 +552,10 @@ fn watch_the_configuration() {
         if crate::app::detach::is_detached() {
             let after = {
                 let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-                (config.text_font_scale_percent, config.pin_always_on_top)
+                (
+                    config.text_font_scale_percent,
+                    ui::preview_window::pin_always_on_top_for(&config),
+                )
             };
             if after.0 != before.0 {
                 ui::preview_window::publish_text_font_size(after.0);

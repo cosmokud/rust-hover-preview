@@ -170,6 +170,15 @@ pub(crate) fn forget_folder(folder: &Path) {
     }
 }
 
+/// Give back every folder scan the walk has held, which is what the away flush asks for once
+/// nobody is at the keyboard and no pin is walking a folder (see `app::away_flush`).
+pub(crate) fn clear_folders() {
+    if let Ok(mut folders) = FOLDERS.lock() {
+        folders.clear();
+        folders.shrink_to_fit();
+    }
+}
+
 fn entries_for(folder: &Path, config: &AppConfig) -> Option<Vec<NavEntry>> {
     if let Ok(folders) = FOLDERS.lock() {
         if let Some(cached) = folders.get(folder) {

@@ -483,6 +483,10 @@ fn end_hung_engine() {
     if let Some(pid) = supervisor::hung(Adapter::LibreOffice, engine_give_up()) {
         let_go();
 
+        // The launcher is what is recorded against the run, and the engine behind it is what holds
+        // the document and the core: both are ended here, the engine first, before the launcher's
+        // record goes.
+        end_the_engine_behind(pid);
         // Verified by name and start time before anything is ended, like every other
         // process this app holds a record of.
         crate::app::engine_processes::terminate_owned(pid);
@@ -700,7 +704,7 @@ fn wait_until_ready(pid: u32) -> bool {
     let ready = wait_until_ready_for(pid, &holder, READY_WAIT);
     // Whatever the wait answered, the engine behind the launcher is on the machine now or
     // soon will be, and what a run that never gets to end it leaves is that one.
-    track_engine_child(pid);
+    let _ = track_engine_child(pid);
 
     ready
 }
@@ -747,11 +751,24 @@ fn let_go() {
         // The engine behind the launcher goes first, because it is the half that holds the
         // document and the half the setting is about; the launcher is what carries the record
         // and what is left of the instance once its engine is gone.
-        if let Some(engine) = engine_child(kept.pid) {
-            crate::app::engine_processes::terminate_verified(engine, ENGINE_BIN_IMAGE, None);
-        }
+        end_the_engine_behind(kept.pid);
 
         crate::app::engine_processes::terminate_owned(kept.pid);
+    }
+}
+
+/// End the engine behind a launcher this app started, where it is there, and drop its record.
+///
+/// A `--convert-to` launch runs the engine as a child of the small process that is spawned,
+/// waited on and recorded, and it is the child that holds the document and the one a give-up has
+/// to reach. It is found by its parent, so an engine a kept instance is holding — a child of that
+/// instance's own launcher — is never one of these.
+fn end_the_engine_behind(launcher: u32) {
+    for engine in
+        crate::app::engine_processes::processes_named_by_parent(ENGINE_BIN_IMAGE, launcher)
+    {
+        crate::app::engine_processes::terminate_verified(engine, ENGINE_BIN_IMAGE, None);
+        crate::app::engine_processes::forget(engine);
     }
 }
 
@@ -770,10 +787,28 @@ fn engine_child(launcher: u32) -> Option<u32> {
 /// the launcher alone does not answer for the engine: what holds the document is the child,
 /// and a run that is gone leaves that one running until it is reached. It is written down
 /// beside its launcher as soon as it is there, which is what the wait below is watching for.
-fn track_engine_child(launcher: u32) {
-    if let Some(pid) = engine_child(launcher) {
-        crate::app::engine_processes::record(ENGINE_BIN_IMAGE, pid);
-    }
+fn track_engine_child(launcher: u32) -> Option<u32> {
+    let pid = engine_child(launcher)?;
+    crate::app::engine_processes::record(ENGINE_BIN_IMAGE, pid);
+    Some(pid)
+}
+
+/// Whether the kept engine is let go: `idle` has expired and, where that is the away timer, the
+/// local preview is not showing a document LibreOffice draws.
+///
+/// `Away` spares the engine while the hover or pin on this process's screen is showing one of its
+/// documents; once that is hidden, closed or switched to another file the engine is let go.
+/// `Seconds` and `Indefinite` keep their own answers unchanged.
+fn the_kept_engine_is_let_go(idle: EngineIdle, idle_for: Duration) -> bool {
+    idle.has_expired(idle_for) && !(idle == EngineIdle::Away && local_preview_uses_libreoffice())
+}
+
+/// Whether this process's own hover or pin preview is showing a document LibreOffice draws.
+///
+/// **This process's preview only**, so a detached window spares the engine its own pin is drawn
+/// by and never one another process is showing.
+fn local_preview_uses_libreoffice() -> bool {
+    crate::ui::preview_window::a_local_preview_shows(crate::ui::preview_window::libreoffice_draws)
 }
 
 /// Let the engine go once it is time, which is one of two questions rather than one.
@@ -784,25 +819,25 @@ fn track_engine_child(launcher: u32) {
 ///
 /// Which question is asked is the TTL setting. `Away` — the way this starts — is the AFK
 /// timer, and the idle time is not consulted at all: what is being bounded is the few hundred
-/// megabytes an engine holds while the user is somewhere else. A time is how long the engine
-/// is kept after its last page, and `Never (0 seconds)` — the bottom of the list — lets go of
-/// an engine that is already running the moment it is looked at.
+/// megabytes an engine holds while the user is somewhere else — except for the document a
+/// local hover or pin is still showing, which is spared until it goes. A time is how long the
+/// engine is kept after its last page, and `Never (0 seconds)` — the bottom of the list — lets
+/// go of an engine that is already running the moment it is looked at.
 fn let_go_if_expired() {
     let Some(idle) = kept_idle() else {
         let_go();
         return;
     };
 
-    let expired = KEPT
+    let idle_for = KEPT
         .lock()
         .ok()
-        .and_then(|kept| {
-            kept.as_ref()
-                .map(|kept| idle.has_expired(kept.idle_since.elapsed()))
-        })
-        .unwrap_or(false);
+        .and_then(|kept| kept.as_ref().map(|kept| kept.idle_since.elapsed()));
+    let Some(idle_for) = idle_for else {
+        return;
+    };
 
-    if expired {
+    if the_kept_engine_is_let_go(idle, idle_for) {
         let_go();
     }
 }
@@ -1020,7 +1055,8 @@ fn convert_attempt(
     // — the one thing keeping an engine is not for — so what the wait is for is the engine
     // that is starting. The page is asked for either way: what differs is whose engine draws
     // it.
-    if let Some(pid) = keep_engine(program) {
+    let kept_engine = keep_engine(program);
+    if let Some(pid) = kept_engine {
         wait_until_ready(pid);
     }
 
@@ -1052,10 +1088,25 @@ fn convert_attempt(
     // The conversion's own bound, which is the same give-up every other thread reads: a
     // document still being drawn and an engine that has stopped drawing look the same from
     // the outside, and time is what tells them apart.
-    let drawn = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
+    //
+    // A conversion handed to a kept engine runs inside it; one with no kept engine to go to is
+    // the one-off launch whose engine is the launcher's own child, and that child is tracked and
+    // ended with the launcher when the bound runs out (see `wait_for_a_conversion`).
+    let (drawn, engine) = match kept_engine {
+        Some(_) => (
+            supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some(),
+            None,
+        ),
+        None => wait_for_a_conversion(&mut child, engine_give_up()),
+    };
 
     supervisor::stop(Adapter::LibreOffice);
     crate::app::engine_processes::forget(child.id());
+    if let Some(engine) = engine {
+        if !crate::app::engine_processes::is_running(engine) {
+            crate::app::engine_processes::forget(engine);
+        }
+    }
 
     // Whatever the engine made of the document, it has drawn what it was going to draw: the
     // idle time the setting names counts from here.
@@ -1081,6 +1132,38 @@ fn convert_attempt(
     }
 
     Some(page)
+}
+
+/// Wait for a one-off conversion, tracking the engine behind the launcher and ending it with the
+/// launcher when the conversion outruns the give-up.
+///
+/// `supervisor::wait` ends only the process it is handed, and a `--convert-to` launch runs the
+/// engine itself as that process's child: a conversion given up on there left `soffice.bin`
+/// running with the document still open. The child is looked for while the conversion runs, so it
+/// is recorded for a run that never gets to end it and is there to end wherever the bound is hit.
+fn wait_for_a_conversion(
+    child: &mut std::process::Child,
+    give_up: Duration,
+) -> (bool, Option<u32>) {
+    let launcher = child.id();
+    let deadline = Instant::now() + give_up;
+    let mut engine = None;
+
+    loop {
+        if engine.is_none() {
+            engine = track_engine_child(launcher);
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => return (true, engine),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(CONVERSION_POLL),
+            _ => {
+                end_the_engine_behind(launcher);
+                let _ = child.kill();
+                let _ = child.wait();
+                return (false, engine);
+            }
+        }
+    }
 }
 
 /// The one conversion running at a time, for the reason the engine has one profile.

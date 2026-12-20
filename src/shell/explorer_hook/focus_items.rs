@@ -21,6 +21,9 @@ use super::*;
 ///
 /// A selection nothing names a file for is an answer rather than a reason to ask the
 /// element above: the list holds this item, and nothing above it holds another selection.
+/// Where several items are selected, the one with the keyboard focus is the item the view
+/// is acting on, and the first visible selected candidate is the fallback so multi-selection
+/// stays deterministic (see `selected_item_of_focused_list` for the same rule on a focused list).
 /// Nothing at all is answered where the point is on no list, or where the shell will not
 /// describe the item the list holds.
 pub(super) fn selected_file_in_view(
@@ -64,6 +67,8 @@ pub(super) fn selected_file_in_view(
         } {
             if let Ok(selection) = unsafe { pattern.GetCurrentSelection() } {
                 if let Ok(count) = unsafe { selection.Length() } {
+                    let mut first_named: Option<IUIAutomationElement> = None;
+                    let mut focused_named: Option<IUIAutomationElement> = None;
                     for index in 0..count.min(16) {
                         let Ok(candidate) = (unsafe { selection.GetElement(index) }) else {
                             continue;
@@ -71,6 +76,18 @@ pub(super) fn selected_file_in_view(
                         if !element_names_an_item(&candidate) {
                             continue;
                         }
+                        let has_keyboard_focus = unsafe { candidate.CurrentHasKeyboardFocus() }
+                            .map(|focused| focused.as_bool())
+                            .unwrap_or(false);
+                        if has_keyboard_focus {
+                            focused_named = Some(candidate);
+                            break;
+                        }
+                        if first_named.is_none() {
+                            first_named = Some(candidate);
+                        }
+                    }
+                    if let Some(candidate) = focused_named.or(first_named) {
                         if let Some(item) = walk_to_item(resolver, &candidate, None, false) {
                             return item_file_path(resolver, &window, &item);
                         }

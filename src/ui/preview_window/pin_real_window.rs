@@ -34,11 +34,11 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowLongPtrW, IsWindowVisible, MoveWindow,
+    CreateWindowExW, DestroyWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, MoveWindow,
     RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
     ICON_BIG, ICON_SMALL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETICON, WNDCLASSEXW, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use super::window_proc;
@@ -98,7 +98,7 @@ pub(super) unsafe fn set_the_pin_window_appwindow(hwnd: HWND, app_window: bool) 
 }
 
 // Non-hiding Shell taskbar button sync for already-visible windows (fails soft if COM uninitialized).
-unsafe fn sync_taskbar_tab(hwnd: HWND, app_window: bool) {
+pub(super) unsafe fn sync_taskbar_tab(hwnd: HWND, app_window: bool) {
     let list: ITaskbarList =
         match unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) } {
             Ok(list) => list,
@@ -111,6 +111,35 @@ unsafe fn sync_taskbar_tab(hwnd: HWND, app_window: bool) {
         let _ = unsafe { list.AddTab(hwnd) };
     } else {
         let _ = unsafe { list.DeleteTab(hwnd) };
+    }
+}
+
+/// Give a `WS_EX_TOOLWINDOW` window of this app's the taskbar entry it is owed while the Shell has
+/// it minimized, and take that entry back when it comes up.
+///
+/// **The hover's preview window is a tool window**, which is what keeps it out of the taskbar and
+/// Alt+Tab while it is only a hover. The Shell still minimizes it with the desktop (`Win`+`D`), and
+/// a minimized window is one the user looks for in the taskbar: while it is iconic it wears
+/// `WS_EX_APPWINDOW` and not `WS_EX_TOOLWINDOW` and its tab is added, and once it is up again the
+/// two bits are restored and the tab removed.
+///
+/// **A window standing as its ordinary self is asked for nothing**: the bits are read first and the
+/// style re-read and the Shell's list are paid only where a bit changed, so a tick of a preview
+/// window that is not minimized costs one `IsIconic` and no COM or `SetWindowPos`.
+pub(super) unsafe fn sync_hidden_window_taskbar_when_minimized(hwnd: HWND) {
+    let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+    let changed = if iconic {
+        let cleared = unsafe { set_an_ex_style(hwnd, WS_EX_TOOLWINDOW, false) };
+        let set = unsafe { set_an_ex_style(hwnd, WS_EX_APPWINDOW, true) };
+        cleared || set
+    } else {
+        let set = unsafe { set_an_ex_style(hwnd, WS_EX_TOOLWINDOW, true) };
+        let cleared = unsafe { set_an_ex_style(hwnd, WS_EX_APPWINDOW, false) };
+        set || cleared
+    };
+    if changed {
+        unsafe { ask_the_window_to_re_read_its_style(hwnd) };
+        unsafe { sync_taskbar_tab(hwnd, iconic) };
     }
 }
 

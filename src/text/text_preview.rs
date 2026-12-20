@@ -26,7 +26,8 @@ pub(crate) use document::document_stat_count;
 #[cfg(test)]
 pub use document::drawn_lines;
 pub(crate) use document::{
-    clear_documents, document_bytes_held, drop_the_oldest_document, register_listing_text,
+    clear_document_workspace, clear_documents, document_bytes_held, drop_the_oldest_document,
+    register_listing_text,
 };
 pub use document::{drawn_lines_held, find_all, find_next, text_of, Place};
 pub use frame::{

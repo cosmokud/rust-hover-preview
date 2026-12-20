@@ -39,11 +39,12 @@ use crate::shell::explorer_hook::{a_win_key_is_down, the_shift_key_is_down};
 use crate::CONFIG;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// The chords the pin key is bound to, packed as `key_binding` packs them, or zero
@@ -60,9 +61,9 @@ static PIN_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
 static PIN_SHORTCUTS_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 /// The chord the preview shortcut is bound to, packed the same way and read by the hook
-/// for the same reason — and by the toggle poll beside it (see `spawn_toggle_poll`), which
-/// samples each main key here through the same latch so a press the hook is never shown, or a
-/// release it is never shown, is answered by the poll instead.
+/// for the same reason. A mouse button bound here is counted from the mouse hook beside the
+/// keyboard one (see `note_toggle_mouse_button`), because a button never reaches the keyboard
+/// hook.
 static TOGGLE_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
     [const { AtomicU64::new(0) }; crate::shell::key_binding::MAX_ALTERNATIVES];
 
@@ -92,6 +93,31 @@ static TRIGGER_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 /// quiet about the pin key long enough for a missed release to be a release.
 static PIN_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The toggle chords' own edge stamp, beside the pin's: the tick's resync of a toggle main
+/// key left marked down (see `resync_toggle_main_down`) is asked only once the hook has
+/// been quiet about the toggle key long enough for a missed release to be a release.
+static TOGGLE_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Every keyboard edge the hook has seen, counted once for each `WM_KEYDOWN`,
+/// `WM_SYSKEYDOWN`, `WM_KEYUP` or `WM_SYSKEYUP` in any window. The Explorer hook's polling
+/// caches read it to tell a tick with keyboard activity from one that can reuse its last
+/// read (see `key_hook_proc`).
+static KEYBOARD_EDGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The keyboard edge count the hook has reached so far this run (see `KEYBOARD_EDGE_SEQ`).
+pub(crate) fn keyboard_edge_seq() -> u64 {
+    KEYBOARD_EDGE_SEQ.load(Ordering::Acquire)
+}
+
+/// The last trigger read the tick made: the keyboard-edge count it was taken at, when it was
+/// taken (this run's milliseconds), and the answer. The tick reads the trigger key on the same
+/// gate as the Explorer hook's keyboard polls — a new keyboard edge or the fallback resync —
+/// so an idle desktop spends no `GetAsyncKeyState` on the trigger key at all (see
+/// `trigger_is_held`).
+static TRIGGER_READ_SEQ: AtomicU64 = AtomicU64::new(u64::MAX);
+static TRIGGER_READ_AT_MS: AtomicU64 = AtomicU64::new(0);
+static TRIGGER_READ_DOWN: AtomicBool = AtomicBool::new(false);
+
 /// **A latch nobody lets go of is a preview nobody gets.** A key released while another program had
 /// the foreground, or a hook the OS removed without saying so, leaves a bit standing with nothing
 /// holding it, and the trigger key would hold every preview back for the rest of the run. So a bit
@@ -118,7 +144,17 @@ static TOGGLE_MAIN_DOWN: AtomicU32 = AtomicU32::new(0);
 /// only counted in Explorer read as broken with a pin focused, on the desktop, or in any other
 /// program. It is still never swallowed — the program in front gets its own key beside the
 /// count — and a held key is one press, by the edge rule `note_key_edge` keeps.
+///
+/// A key nothing in the table names is answered on the table's own fast path, before any
+/// companion is read: this runs on every keystroke and every middle or extra button edge of
+/// the desktop. Every edge of a named main key is stamped, which is what tells
+/// `resync_toggle_main_down` whether the hook has been quiet about the shortcut long enough
+/// for a missed release to be a release.
 fn note_toggle_edge(vk: i32, down: bool) -> bool {
+    if main_slots_of(&TOGGLE_CHORDS, vk) == 0 {
+        return false;
+    }
+    TOGGLE_LAST_EDGE_MS.store(this_runs_ms(), Ordering::Release);
     note_key_edge(
         &TOGGLE_CHORDS,
         &TOGGLE_MAIN_DOWN,
@@ -147,7 +183,10 @@ fn let_the_document_have_the_key(vk: i32, message: u32) {
     let _ = note_key_edge(
         &PIN_CHORDS,
         &PIN_MAIN_DOWN,
-        Presses::InEveryViewer,
+        Presses::InEveryViewer {
+            point: (0, 0),
+            explorer_fg: false,
+        },
         vk,
         false,
         nothing,
@@ -595,6 +634,7 @@ pub(crate) fn refresh() {
     };
 
     TRIGGER_CLOCK_ORIGIN.get_or_init(Instant::now);
+    TRIGGER_READ_SEQ.store(u64::MAX, Ordering::Release);
     install_chords(&PIN_CHORDS, &PIN_MAIN_DOWN, wanted);
     install_chords(&TOGGLE_CHORDS, &TOGGLE_MAIN_DOWN, toggle_wanted);
     install_chords(&TRIGGER_CHORDS, &TRIGGER_MAIN_DOWN, trigger_wanted);
@@ -627,7 +667,12 @@ fn install_chords(
 #[derive(Clone, Copy)]
 enum Presses<'a> {
     Once(&'a AtomicU32),
-    InEveryViewer,
+    /// A pin-key press counted in every standing block, with the hook's press-time snapshot
+    /// (see `app::seam::note_a_pin_press_at`).
+    InEveryViewer {
+        point: (i32, i32),
+        explorer_fg: bool,
+    },
 }
 
 impl Presses<'_> {
@@ -636,7 +681,9 @@ impl Presses<'_> {
             Self::Once(cell) => {
                 cell.fetch_add(1, Ordering::AcqRel);
             }
-            Self::InEveryViewer => crate::app::seam::note_a_pin_press(),
+            Self::InEveryViewer { point, explorer_fg } => {
+                crate::app::seam::note_a_pin_press_at(point, explorer_fg)
+            }
         }
     }
 }
@@ -653,16 +700,39 @@ pub(crate) fn pin_key_is_bound() -> bool {
 
 /// Count a mouse pin button's edge the way the keyboard hook counts a key's.
 ///
-/// Called from the mouse hook, so it touches atomics only: no lock, no desktop call.
-pub(crate) fn note_mouse_button(vk: i32, down: bool) {
+/// Called from the mouse hook, so it touches atomics only: no lock, no desktop call. `point` is the
+/// press the mouse hook saw and `foreground_is_listing` whether a supported listing was in front at
+/// that moment, both carried into the press snapshot (see `app::seam::note_a_pin_press_at`).
+pub(crate) fn note_mouse_button(
+    vk: i32,
+    down: bool,
+    point: (i32, i32),
+    foreground_is_listing: bool,
+) {
     if note_key_edge(
         &PIN_CHORDS,
         &PIN_MAIN_DOWN,
-        Presses::InEveryViewer,
+        Presses::InEveryViewer {
+            point,
+            explorer_fg: foreground_is_listing,
+        },
         vk,
         down,
         || true,
     ) {
+        crate::app::seam::wake_preview_loop();
+    }
+}
+
+/// Count a mouse toggle button's edge the way the keyboard hook counts a key's.
+///
+/// Called from the mouse hook for each middle and extra button edge, outside the gate the
+/// pin key's own mouse half is counted behind: the preview shortcut is global, counted
+/// wherever it is pressed — a document's window included — and it is never swallowed.
+/// Called for a button no toggle chord names, this costs the chord table one read and
+/// nothing else: no companion is asked and no desktop call is made.
+pub(crate) fn note_toggle_mouse_button(vk: i32, down: bool) {
+    if note_toggle_edge(vk, down) {
         crate::app::seam::wake_preview_loop();
     }
 }
@@ -757,6 +827,21 @@ pub(crate) fn a_mouse_button_is_the_pin_key(vk: i32) -> bool {
     chords_bind_main(&PIN_CHORDS, vk)
 }
 
+/// Whether `vk` is a key that walks a listing's selection or starts a type-ahead pick in it: the
+/// arrows, Home/End/PageUp/PageDown, the number-row and numpad digits, and the letters. Held with
+/// `Ctrl` or `Alt` it is a chord rather than navigation, so it is not one.
+fn is_navigation_or_typeahead_key(vk: i32, ctrl_down: bool, alt_down: bool) -> bool {
+    if ctrl_down || alt_down {
+        return false;
+    }
+
+    // 0x21..=0x28 are VK_PRIOR, VK_NEXT, VK_END, VK_HOME and the four arrows.
+    matches!(
+        vk,
+        0x21..=0x28 | 0x30..=0x39 | 0x60..=0x69 | 0x41..=0x5A
+    )
+}
+
 /// Pure check of whether any latched trigger slot also has all companion modifiers held.
 fn latch_holds_a_trigger_chord_with(
     chords: &[AtomicU64],
@@ -828,6 +913,11 @@ fn the_pin_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
     edge_ago(&PIN_LAST_EDGE_MS, now_ms)
 }
 
+/// How long ago the hook last saw a toggle chord's edge, or `None` in a run that has seen none.
+fn the_toggle_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
+    edge_ago(&TOGGLE_LAST_EDGE_MS, now_ms)
+}
+
 /// How long ago an edge stamp was last written, or `None` where it never was.
 fn edge_ago(stamp: &AtomicU64, now_ms: u64) -> Option<u64> {
     match stamp.load(Ordering::Acquire) {
@@ -894,6 +984,28 @@ pub(crate) fn resync_pin_main_down() {
     }
 }
 
+/// Let go of any toggle main key the poll says is up and the hook has been quiet about.
+///
+/// The pin key's own resync (see `resync_pin_main_down`) asked of the preview shortcut's
+/// latch: a release neither hook was given leaves its bit standing, and every later press
+/// of that key would read as a repeat and count nothing. A latch that is not standing is
+/// answered without asking the keyboard state at all: nothing is read until a bit is set.
+pub(crate) fn resync_toggle_main_down() {
+    let down = TOGGLE_MAIN_DOWN.load(Ordering::Acquire);
+    if down == 0 {
+        return;
+    }
+    let clear = pin_main_down_bits_to_resync(
+        down,
+        &TOGGLE_CHORDS,
+        the_toggle_hook_saw_an_edge_ago(this_runs_ms()),
+        crate::shell::key_binding::key_is_down,
+    );
+    if clear != 0 {
+        TOGGLE_MAIN_DOWN.fetch_and(!clear, Ordering::AcqRel);
+    }
+}
+
 /// Whether a latched chord may still be read as held, from how long ago the hook last saw an edge
 /// of a trigger chord and whether the poll says one is down.
 ///
@@ -908,6 +1020,13 @@ fn the_latch_still_stands(seen_ago: Option<u64>, poll_down: bool) -> bool {
     }
 }
 
+/// Whether a cached trigger read is too old for the keyboard edge count: no read yet, a new
+/// keyboard edge since it, or `A_LATCH_RESYNCS_AFTER_MS` of quiet, sends the read back to the
+/// keyboard. The sentinel (`u64::MAX`) never matches, so the first read is always due.
+fn trigger_read_is_due(last_seq: u64, last_at_ms: u64, seq: u64, now_ms: u64) -> bool {
+    last_seq != seq || now_ms.saturating_sub(last_at_ms) >= A_LATCH_RESYNCS_AFTER_MS
+}
+
 /// Whether the trigger key is held right now: the hook's latch of the edge it saw, or the poll of
 /// the keyboard state where it saw none.
 ///
@@ -920,7 +1039,33 @@ fn the_latch_still_stands(seen_ago: Option<u64>, poll_down: bool) -> bool {
 /// it: a timer would be a thread kept for a comparison, and a lock is what a hook cannot take. The
 /// poll is asked only once the hook has been quiet long enough for a latch to be suspect, so a tick
 /// spent with the key up touches nothing but a number.
+///
+/// The read itself is cached on the keyboard edge count and the same 200 ms quiet: an idle tick
+/// with no keyboard edge reuses the last answer instead of polling the trigger key again, and a
+/// remap program that changes the key state with no hook edge is answered by the resync bound.
 pub(crate) fn trigger_is_held() -> bool {
+    let seq = keyboard_edge_seq();
+    let now_ms = this_runs_ms();
+    if TRIGGER_CLOCK_ORIGIN.get().is_some()
+        && !trigger_read_is_due(
+            TRIGGER_READ_SEQ.load(Ordering::Acquire),
+            TRIGGER_READ_AT_MS.load(Ordering::Acquire),
+            seq,
+            now_ms,
+        )
+    {
+        return TRIGGER_READ_DOWN.load(Ordering::Acquire);
+    }
+
+    let held = read_trigger_is_held();
+    TRIGGER_READ_DOWN.store(held, Ordering::Release);
+    TRIGGER_READ_AT_MS.store(now_ms, Ordering::Release);
+    TRIGGER_READ_SEQ.store(seq, Ordering::Release);
+    held
+}
+
+/// The uncached trigger question `trigger_is_held` asks when its gate opens (see there).
+fn read_trigger_is_held() -> bool {
     if !the_latch_holds_a_trigger_key() {
         return trigger_poll_is_down();
     }
@@ -961,97 +1106,25 @@ pub(crate) fn spawn_key_watcher() -> std::thread::JoinHandle<()> {
     KEY_THREAD.spawn(WH_KEYBOARD_LL, Some(key_hook_proc), "keyboard")
 }
 
-/// How often the toggle poll samples the keyboard, in milliseconds. Short enough that a human
-/// tap is still down at the next sample, long enough that the thread is a sleep with a read in
-/// it rather than a spin.
-const TOGGLE_POLL_INTERVAL_MS: u64 = 25;
-
-/// Whether the toggle poll thread has been begun: begun exactly once, by the tray run beside
-/// `spawn_key_watcher`, so a second ask cannot put a second hand between the hook and the latch.
-static TOGGLE_POLL_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// The distinct main keys of a chord table, in slot order: the keys a poll of that table has to
-/// sample, each once however many alternatives name it.
-fn main_keys_of(chords: &[AtomicU64]) -> Vec<i32> {
-    let mut mains: Vec<i32> = Vec::new();
-    for slot in chords {
-        let packed = slot.load(Ordering::Acquire);
-        if packed == 0 {
-            continue;
-        }
-        let main = crate::shell::key_binding::packed_main(packed);
-        if main != 0 && !mains.contains(&main) {
-            mains.push(main);
-        }
-    }
-    mains
-}
-
-/// One poll of a chord table against `is_down`, fed through the same edge rule the hook feeds:
-/// a key the poll finds down that the latch does not yet hold is a press, a key it finds up lets
-/// its latch go, and companions are still asked inside `note_key_edge` — so a combo is counted
-/// only with its companions held, exactly as the hook counts it.
-///
-/// **This is the second hand the trigger key has, given to the toggle key as well.** The trigger
-/// key is held if either the hook's latch or `GetAsyncKeyState` says so, because a program
-/// between the keyboard and the desktop can deny either one the key. The toggle key used to have
-/// only the hook: a press an upstream low-level hook or remapper swallowed, a hook Windows
-/// removed for a slow callback, a hook that never installed, and a key-up nobody was given —
-/// leaving `TOGGLE_MAIN_DOWN` set so every later press read as a repeat — each took the key away
-/// for the rest of the run. Polling into the same latch answers all four: the latch is what
-/// dedupes the two hands (a press either hand counts, the other reads as its repeat), and a
-/// physical key-up the poll sees clears a latch a missed release left standing.
-fn poll_chords_with(
-    chords: &[AtomicU64],
-    main_down: &AtomicU32,
-    presses: Presses<'_>,
-    is_down: impl Fn(i32) -> bool,
-) -> bool {
-    let mut counted = false;
-    for vk in main_keys_of(chords) {
-        if note_key_edge(chords, main_down, presses, vk, is_down(vk), || true) {
-            counted = true;
-        }
-    }
-    counted
-}
-
-/// One poll of the toggle chords against the keyboard state Windows keeps.
-fn poll_toggle_once() -> bool {
-    poll_chords_with(
-        &TOGGLE_CHORDS,
-        &TOGGLE_MAIN_DOWN,
-        Presses::Once(&TOGGLE_PRESSES),
-        crate::shell::key_binding::key_is_down,
-    )
-}
-
-/// Starts the toggle poll thread — the tray process only, beside the keyboard hook it backs up;
-/// `main` joins the returned handle at shutdown, where `RUNNING` going false ends the loop
-/// within one interval. `None` where the poll is already standing: it is begun exactly once.
-///
-/// The binding is re-read from `TOGGLE_CHORDS` on every sample, so a `toggle_key` change through
-/// `refresh` moves the poll with it and needs no restart and no second thread.
-pub(crate) fn spawn_toggle_poll() -> Option<std::thread::JoinHandle<()>> {
-    if TOGGLE_POLL_STARTED.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    Some(std::thread::spawn(|| {
-        while crate::RUNNING.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(TOGGLE_POLL_INTERVAL_MS));
-            if !crate::RUNNING.load(Ordering::Acquire) {
-                break;
-            }
-            if poll_toggle_once() {
-                crate::app::seam::wake_preview_loop();
-            }
-        }
-    }))
-}
-
 /// Wakes the hook thread's message pump so `main` can join it.
 pub(crate) fn request_stop() {
     KEY_THREAD.request_stop()
+}
+
+/// The cursor point a pin-key press is counted at (see `app::seam::note_a_pin_press_at`).
+fn current_cursor_point() -> (i32, i32) {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_ok() {
+        (point.x, point.y)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Whether `foreground` is a supported listing, asked without a lock: the hook's half of the press
+/// snapshot's foreground answer (see `app::seam::note_a_pin_press_at`).
+fn foreground_is_a_listing(foreground: HWND) -> bool {
+    !foreground.is_invalid() && crate::app::seam::a_listing_is_previewed(foreground)
 }
 
 pub(crate) unsafe extern "system" fn key_hook_proc(
@@ -1071,13 +1144,21 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     let vk = event.vkCode as i32;
     let message = wparam.0 as u32;
 
+    // Every keyboard edge in any window is counted before the document check below, so both
+    // paths advance the count the Explorer hook's keyboard polling caches gate on (see
+    // `keyboard_edge_seq`).
+    if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
+        KEYBOARD_EDGE_SEQ.fetch_add(1, Ordering::Release);
+    }
+
     // **A document's window is the document's.** While a pinned PDF's viewer — or Chromium's own
     // child of it, the search box included — is the window the user is typing in, nothing here is
     // claimed at all: no pin key, no key of the pin's table, no Win chord, nothing swallowed and
     // nothing counted. Our chrome claims input only on its own strips, and a document's window
     // is none of it (see `a_documents_window`). The preview shortcut is the one exception: it is
     // global, counted wherever it is pressed, here included (see `note_toggle_edge`).
-    if a_documents_window(GetForegroundWindow()) {
+    let foreground = GetForegroundWindow();
+    if a_documents_window(foreground) {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             if note_toggle_edge(vk, down) {
@@ -1101,7 +1182,10 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
                 note_pin_edge();
                 if pin_chord_matches(vk, main_slots) {
                     if pin_first_press(main_slots) {
-                        crate::app::seam::note_a_pin_press();
+                        crate::app::seam::note_a_pin_press_at(
+                            current_cursor_point(),
+                            foreground_is_a_listing(foreground),
+                        );
                         crate::app::seam::wake_preview_loop();
                     }
                     return LRESULT(1);
@@ -1118,10 +1202,29 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     // The preview shortcut, counted wherever it is pressed (see `note_toggle_edge`). The key is
     // still passed on whatever happens: another program's F7 is that program's, and a press in
     // Explorer goes on to Explorer as well. A repeat is not a press.
+    let main_slots = pin_main_slots(vk);
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
         if note_toggle_edge(vk, down) {
             crate::app::seam::wake_preview_loop();
+        }
+
+        // **A navigation key or a type-ahead character typed into a supported listing is the
+        // keyboard driving the screen.** It is noted for the cold-pin road's keyboard-vs-mouse
+        // question, and only while a listing is in front: typing in Notepad or Edge is nobody's
+        // listing and must never steal Explorer's ownership of the screen. The pin key's own
+        // main key is excluded: pressing it is a request for the pin, not a walk of the listing.
+        if down
+            && main_slots == 0
+            && is_navigation_or_typeahead_key(
+                vk,
+                crate::shell::key_binding::key_is_down(VK_CONTROL.0 as i32),
+                crate::shell::key_binding::key_is_down(VK_MENU.0 as i32),
+            )
+            && !foreground.is_invalid()
+            && crate::app::seam::a_listing_is_previewed(foreground)
+        {
+            crate::app::seam::note_a_keyboard_navigation_action();
         }
 
         // The trigger key's latch, which is a state rather than a press: nothing is counted and
@@ -1137,7 +1240,6 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
         None
     };
 
-    let main_slots = pin_main_slots(vk);
     if main_slots != 0 {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
             note_pin_edge();
@@ -1152,7 +1254,10 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
                 if should_count_pin_press(caret.is_some(), command.is_some())
                     && pin_chord_matches(vk, main_slots)
                 {
-                    crate::app::seam::note_a_pin_press();
+                    crate::app::seam::note_a_pin_press_at(
+                        current_cursor_point(),
+                        foreground_is_a_listing(foreground),
+                    );
                     crate::app::seam::wake_preview_loop();
                 }
             }
@@ -1358,6 +1463,79 @@ mod tests {
             !chords_bind_main(&table, 0x04),
             "a press button nothing binds is no mouse pin key"
         );
+    }
+
+    /// **The middle and extra buttons are the pin key only while a chord binds them**, asked of
+    /// the run's own table by the wheel hook before it counts a button as a mouse action (see
+    /// `a_mouse_button_is_the_pin_key`).
+    #[test]
+    fn a_mouse_button_is_the_pin_key_reads_the_bound_pin_chords() {
+        struct RestorePinChords([u64; crate::shell::key_binding::MAX_ALTERNATIVES]);
+        impl Drop for RestorePinChords {
+            fn drop(&mut self) {
+                for (slot, value) in PIN_CHORDS.iter().zip(self.0) {
+                    slot.store(value, Ordering::Release);
+                }
+            }
+        }
+        let _restore = RestorePinChords(std::array::from_fn(|index| {
+            PIN_CHORDS[index].load(Ordering::Acquire)
+        }));
+
+        let binding =
+            crate::shell::key_binding::parse_binding("mouse3,space").expect("the built-in pin key");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        for (slot, value) in PIN_CHORDS.iter().zip(packed) {
+            slot.store(value, Ordering::Release);
+        }
+
+        assert!(
+            a_mouse_button_is_the_pin_key(0x04),
+            "mouse3 is the main key of its own chord"
+        );
+        assert!(
+            !a_mouse_button_is_the_pin_key(0x05) && !a_mouse_button_is_the_pin_key(0x06),
+            "extra buttons no chord binds are no pin key"
+        );
+        assert!(
+            !a_mouse_button_is_the_pin_key(0x01) && !a_mouse_button_is_the_pin_key(0x02),
+            "the left and right buttons are press buttons, never the pin key"
+        );
+    }
+
+    /// **Navigation and type-ahead keys are the keyboard walking a listing, and a chord with
+    /// Ctrl or Alt is not**: only the plain arrows, Home/End/PageUp/PageDown, digits and letters
+    /// count, so shortcuts and other keys never claim the keyboard moved last.
+    #[test]
+    fn navigation_and_typeahead_keys_are_read_without_ctrl_or_alt() {
+        for vk in [0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x21, 0x22] {
+            assert!(
+                is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is a navigation key"
+            );
+            assert!(
+                !is_navigation_or_typeahead_key(vk, true, false)
+                    && !is_navigation_or_typeahead_key(vk, false, true),
+                "0x{vk:x} with Ctrl or Alt is a chord, not navigation"
+            );
+        }
+        for vk in [0x30, 0x39, 0x60, 0x69, 0x41, 0x5A] {
+            assert!(
+                is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is a type-ahead key"
+            );
+            assert!(
+                !is_navigation_or_typeahead_key(vk, true, false)
+                    && !is_navigation_or_typeahead_key(vk, false, true),
+                "0x{vk:x} with Ctrl or Alt is a shortcut, not type-ahead"
+            );
+        }
+        for vk in [0x20, 0x0D, 0x09, 0x1B, 0x08, 0x2D, 0x2E, 0x71, 0x72] {
+            assert!(
+                !is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is neither navigation nor type-ahead"
+            );
+        }
     }
 
     /// The latch is a bit per slot against the packed table, main key only: the companions are the
@@ -1938,56 +2116,178 @@ mod tests {
         assert_eq!(presses.load(Ordering::Acquire), 2);
     }
 
-    /// **The toggle poll is the hook's second hand, through the same latch.** A press the hook
-    /// was never shown is counted by the poll; a press the hook did show is not counted twice,
-    /// because the latch already holds the key; and a key-up the hook missed is let go by the
-    /// poll seeing the key physically up, so the next press is a press again rather than a
-    /// repeat of one nobody is holding.
+    /// **The preview shortcut has one hand on the keyboard hook and another on the mouse
+    /// hook, and the tick's resync lets go of a release neither was given.** A custom
+    /// binding of `f7,mouse4`: the keyboard hook counts `f7` once per press and not its
+    /// repeat, the mouse hook's own call counts the extra button through the same latch,
+    /// and a bit left standing by a missed release is cleared by `resync_toggle_main_down`
+    /// once the hook has been quiet about the key and the poll says it is up — so the next
+    /// press counts as a press again.
     #[test]
-    fn the_toggle_poll_counts_a_press_the_hook_missed_and_lets_go_of_a_missed_release() {
-        let binding = crate::shell::key_binding::parse_binding("f7,f8").expect("two keys");
-        let packed = crate::shell::key_binding::packed_binding(&binding);
-        let chords: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
-            std::array::from_fn(|index| AtomicU64::new(packed[index]));
-        let down = AtomicU32::new(0);
-        let presses = AtomicU32::new(0);
-        let poll = |is_down: fn(i32) -> bool| {
-            poll_chords_with(&chords, &down, Presses::Once(&presses), is_down)
+    fn the_toggle_counts_the_hook_and_a_mouse_button_and_resyncs_a_missed_release() {
+        struct RestoreToggle {
+            chords: [u64; crate::shell::key_binding::MAX_ALTERNATIVES],
+            main_down: u32,
+            presses: u32,
+            last_edge_ms: u64,
+        }
+        impl Drop for RestoreToggle {
+            fn drop(&mut self) {
+                for (slot, value) in TOGGLE_CHORDS.iter().zip(self.chords) {
+                    slot.store(value, Ordering::Release);
+                }
+                TOGGLE_MAIN_DOWN.store(self.main_down, Ordering::Release);
+                TOGGLE_PRESSES.store(self.presses, Ordering::Release);
+                TOGGLE_LAST_EDGE_MS.store(self.last_edge_ms, Ordering::Release);
+            }
+        }
+
+        let _restore = RestoreToggle {
+            chords: std::array::from_fn(|index| TOGGLE_CHORDS[index].load(Ordering::Acquire)),
+            main_down: TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            presses: TOGGLE_PRESSES.load(Ordering::Acquire),
+            last_edge_ms: TOGGLE_LAST_EDGE_MS.load(Ordering::Acquire),
         };
 
-        assert_eq!(
-            main_keys_of(&chords),
-            vec![0x76, 0x77],
-            "each alternative's main key is sampled once"
-        );
+        let binding = crate::shell::key_binding::parse_binding("f7,mouse4").expect("two keys");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        for (slot, value) in TOGGLE_CHORDS.iter().zip(packed) {
+            slot.store(value, Ordering::Release);
+        }
+        TOGGLE_MAIN_DOWN.store(0, Ordering::Release);
+        TOGGLE_PRESSES.store(0, Ordering::Release);
+        TRIGGER_CLOCK_ORIGIN.get_or_init(Instant::now);
+        // A stamp of zero is the run having seen no edge: wait out the first millisecond so
+        // the edge below can be stamped and the resync can tell how long ago it was.
+        while this_runs_ms() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
-        // A press the hook never saw (swallowed upstream, or no hook at all): the poll counts it.
-        assert!(poll(|vk| vk == 0x76), "f7 down at the poll is a press");
-        assert_eq!(presses.load(Ordering::Acquire), 1);
-        // Still held at the next sample: a repeat, not another toggle — and a hook edge arriving
-        // in between (the same latch) is likewise not a second press.
-        assert!(!poll(|vk| vk == 0x76), "and holding it is one press");
-        assert!(!note_key_edge(
-            &chords,
-            &down,
-            Presses::Once(&presses),
-            0x76,
-            true,
-            || true
-        ));
-        assert_eq!(presses.load(Ordering::Acquire), 1);
-
-        // The release nobody gave the hook: the poll sees f7 physically up and lets the latch go.
-        assert!(!poll(|_| false), "a release counts nothing of its own");
-        assert_eq!(
-            down.load(Ordering::Acquire),
+        // The keyboard hook's edge rule: F7 counts once per press, a repeat counts nothing,
+        // and the release lets the latch go.
+        assert!(note_toggle_edge(0x76, true), "f7 down is a toggle");
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 1);
+        assert_ne!(
+            TOGGLE_LAST_EDGE_MS.load(Ordering::Acquire),
             0,
-            "the latch a missed release left standing is cleared"
+            "the hook's edge is stamped so the resync knows when it was last seen"
+        );
+        assert!(
+            !note_toggle_edge(0x76, true),
+            "holding the key is one toggle, not another press"
+        );
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 1);
+        assert!(!note_toggle_edge(0x76, false), "a release counts nothing");
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "and lets the latch go"
         );
 
-        // So the next press — by either hand — toggles again.
-        assert!(poll(|vk| vk == 0x77), "the other alternative presses too");
-        assert_eq!(presses.load(Ordering::Acquire), 2);
+        // The mouse button never reaches the keyboard hook: the mouse hook's own call counts
+        // it through the same latch, once per press.
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(
+            TOGGLE_PRESSES.load(Ordering::Acquire),
+            2,
+            "mouse4 down counts a toggle through the mouse hook"
+        );
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(
+            TOGGLE_PRESSES.load(Ordering::Acquire),
+            2,
+            "holding the button is one toggle"
+        );
+        note_toggle_mouse_button(0x05, false);
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "releasing the button lets its latch go"
+        );
+
+        // A press whose release neither hook was given: the bit stands, and a resync the hook
+        // has just had an edge for leaves it standing rather than disagreeing with a hand it
+        // watched arrive.
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(TOGGLE_MAIN_DOWN.load(Ordering::Acquire), 0b10);
+        resync_toggle_main_down();
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0b10,
+            "an edge the hook has just seen stands whatever the poll says"
+        );
+
+        // Once the hook has been quiet about the key and the poll says it is up, the resync
+        // lets the standing bit go: the next press is a first press again, not a repeat.
+        TOGGLE_LAST_EDGE_MS.store(0, Ordering::Release);
+        resync_toggle_main_down();
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "a release the hook was never given is let go by the resync"
+        );
+        assert!(
+            note_toggle_edge(0x76, true),
+            "the next press after the resync counts as a press again"
+        );
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 4);
+
+        // And the quiet the resync waits for is `A_LATCH_RESYNCS_AFTER_MS`: a hand still on
+        // the key polls down and keeps its bit, while the same latch with the hook quiet
+        // long enough is let go.
+        let standing = 0b1;
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS - 1),
+                |_| false,
+            ),
+            0,
+            "an edge the hook saw inside the quiet period stands"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS),
+                |_| false,
+            ),
+            standing,
+            "quiet hook, poll up: the bit is let go"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS),
+                |_| true,
+            ),
+            0,
+            "a hand still on the key polls down and keeps its bit"
+        );
+    }
+
+    #[test]
+    fn a_trigger_read_is_cached_until_a_keyboard_edge_or_the_resync_quiet() {
+        let seq = 10u64;
+        let now = 1_000u64;
+        assert!(
+            !trigger_read_is_due(seq, now - A_LATCH_RESYNCS_AFTER_MS + 1, seq, now),
+            "no edge and inside the quiet: the cached trigger answer stands"
+        );
+        assert!(
+            trigger_read_is_due(seq, now - A_LATCH_RESYNCS_AFTER_MS, seq, now),
+            "the quiet bound sends the read back to the keyboard"
+        );
+        assert!(
+            trigger_read_is_due(seq + 1, now, seq, now),
+            "a new keyboard edge sends the read back to the keyboard"
+        );
+        assert!(
+            trigger_read_is_due(u64::MAX, now, seq, now),
+            "a read that has not happened yet is always due"
+        );
     }
 
     #[test]

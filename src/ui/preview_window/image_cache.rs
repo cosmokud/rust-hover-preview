@@ -130,6 +130,7 @@ pub(crate) fn trim_image_cache() {
 pub(crate) fn clear_image_cache() {
     if let Ok(mut cache) = IMAGE_CACHE.lock() {
         cache.entries.clear();
+        cache.entries.shrink_to_fit();
         cache.bytes = 0;
         cache.tick = 0;
     }

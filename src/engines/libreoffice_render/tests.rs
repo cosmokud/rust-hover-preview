@@ -538,3 +538,100 @@ fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
     clear(&condensable);
     let _ = std::fs::remove_file(&condensable);
 }
+
+/// Under `Away`, the kept LibreOffice engine is spared while a local hover is showing a document
+/// it draws, and let go once the hover shows another kind or goes. `Seconds` and `Indefinite`
+/// keep their own answers unchanged.
+#[test]
+fn the_away_timer_spares_the_kept_engine_while_a_local_hover_shows_its_document() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    preview_window::note_the_shown_hover(Some(Path::new("letter.odt")));
+    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+
+    assert!(
+        !the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
+        "the engine is spared while its document is on screen"
+    );
+    assert!(
+        the_kept_engine_is_let_go(EngineIdle::Seconds(60), Duration::from_secs(60)),
+        "a time still counts its own idle time with a document on screen"
+    );
+
+    preview_window::note_the_shown_hover(Some(Path::new("photo.png")));
+    assert!(
+        the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
+        "and let go once the hover shows another kind"
+    );
+
+    preview_window::note_the_shown_hover(Some(Path::new("letter.odt")));
+    preview_window::note_the_shown_hover(None);
+    assert!(
+        the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
+        "and once the hover has gone"
+    );
+
+    assert!(the_kept_engine_is_let_go(
+        EngineIdle::Seconds(0),
+        Duration::ZERO
+    ));
+    assert!(!the_kept_engine_is_let_go(
+        EngineIdle::Indefinite,
+        Duration::from_secs(365 * 24 * 60 * 60)
+    ));
+
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}
+
+/// And a local pin showing a LibreOffice document spares the engine the same way, letting it go
+/// once the pin has closed.
+#[test]
+fn the_away_timer_spares_the_kept_engine_while_a_local_pin_shows_its_document() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::note_the_shown_hover(None);
+    preview_window::tests::stand_the_local_pin_showing(Some(Path::new("letter.odt")));
+    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+
+    assert!(
+        !the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
+        "the engine is spared while the pin's document is on screen"
+    );
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    assert!(
+        the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
+        "and let go once the pin has closed"
+    );
+
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}

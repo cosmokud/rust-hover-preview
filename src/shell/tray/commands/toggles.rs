@@ -484,6 +484,18 @@ pub fn toggle_pin_always_on_top() {
     );
 }
 
+/// Whether `Always on Top` also reaches a detached window, from
+/// `Pin Mode → Always on Top → Affect Detached Window`.
+///
+/// A detached window reads the row off its own configuration reload, and a normal pin is
+/// untouched by it, so nothing on screen is rebuilt here.
+pub(in super::super) fn toggle_pin_always_on_top_affect_detached_window() {
+    commit_config(|config| {
+        config.pin_always_on_top_affect_detached_window =
+            !config.pin_always_on_top_affect_detached_window;
+    });
+}
+
 /// Whether a preview is made where a **browse dialog** is showing is a setting rather than a view of
 /// one, and it is read by the Explorer hook on its next tick like the pick switches above (see
 /// `browse_dialog_preview_enabled`).

@@ -740,6 +740,16 @@ thread_local! {
     static CAPTION_STRIP: RefCell<Option<CaptionStrip>> = const { RefCell::new(None) };
 }
 
+/// Give back the caption strip this thread keeps between paints, once nothing of this app's is
+/// on screen (see `release_idle_surfaces`). The next caption paint builds it again.
+pub(crate) fn release_caption_surface() {
+    CAPTION_STRIP.with(|cell| {
+        if let Ok(mut strip) = cell.try_borrow_mut() {
+            *strip = None;
+        }
+    });
+}
+
 /// A caption strip, and the whole of what it was drawn from.
 struct CaptionStrip {
     width: u32,

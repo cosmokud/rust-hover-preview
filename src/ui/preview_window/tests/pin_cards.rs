@@ -3460,6 +3460,163 @@ fn a_sounds_always_on_top_button_toggles_pin_always_on_top() {
     stand_pin(previous_pin);
 }
 
+/// The two `Always on Top` switches, stood where a test asks and put back on drop — the house
+/// pattern (`CardFontSettings`).
+struct PinAlwaysOnTopSettings {
+    always_on_top: bool,
+    affect_detached_window: bool,
+}
+
+impl PinAlwaysOnTopSettings {
+    fn stood_at(always_on_top: bool, affect_detached_window: bool) -> Self {
+        let mut config = crate::CONFIG.lock().expect("the configuration");
+        let was = Self {
+            always_on_top: config.pin_always_on_top,
+            affect_detached_window: config.pin_always_on_top_affect_detached_window,
+        };
+        config.pin_always_on_top = always_on_top;
+        config.pin_always_on_top_affect_detached_window = affect_detached_window;
+        was
+    }
+}
+
+impl Drop for PinAlwaysOnTopSettings {
+    fn drop(&mut self) {
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            config.pin_always_on_top = self.always_on_top;
+            config.pin_always_on_top_affect_detached_window = self.affect_detached_window;
+        }
+    }
+}
+
+/// A process declared a window of its own for the length of a test, with the answer it was
+/// detached with remembered; dropping it forgets both.
+struct DetachedWindowForTheTest;
+
+impl DetachedWindowForTheTest {
+    fn detached_with(always_on_top: bool) -> Self {
+        crate::app::detach::this_window_is_its_own();
+        crate::app::detach::remember_the_detached_windows_always_on_top(always_on_top);
+        Self
+    }
+}
+
+impl Drop for DetachedWindowForTheTest {
+    fn drop(&mut self) {
+        crate::app::detach::forget_this_window_is_its_own();
+    }
+}
+
+/// **A detached window's own `Always on Top` button moves only its own answer unless `Affect
+/// Detached Window` is on.** With the row off the button flips the window's own remembered
+/// state and asks its own loop to repaint — no tray toggle, no configuration write, no effect
+/// on the parent or on a normal pin. With the row on the button still asks the tray, and the
+/// global setting flips for the detached window to follow.
+#[test]
+fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affect_detached_window_is_on(
+) {
+    let _room = the_room_to_itself();
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    // A press the band answered and left standing in an earlier test is spent here, or the
+    // release the card's button asks for is read as that press's and the button is never clicked.
+    let _ = unsafe { pin_playlist::release(HWND(0x1000 as *mut _)) };
+    let previous_pin = take_pin_for_a_test();
+    let _settings = PinAlwaysOnTopSettings::stood_at(true, false);
+
+    let mut shown = sound_pin();
+    shown.audio_window_buttons = true;
+    stand_pin(Some(shown));
+
+    let (x, y) = a_sound_window_button_point(&sound_pin(), CardControl::AlwaysOnTop);
+    let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
+
+    // Detached, Affect Detached Window off: only the window's own answer moves.
+    {
+        let _detached = DetachedWindowForTheTest::detached_with(true);
+        crate::app::seam::take_tray_messages();
+        let (sender, asked) = channel();
+        let previous_sender = PREVIEW_SENDER
+            .lock()
+            .ok()
+            .and_then(|mut held| held.replace(sender));
+        assert!(
+            unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
+            "a hand on AlwaysOnTop is the card's to act on"
+        );
+        assert!(unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) });
+        if let Ok(mut held) = PREVIEW_SENDER.lock() {
+            *held = previous_sender;
+        }
+        let asked: Vec<PreviewMessage> = asked.try_iter().collect();
+        assert!(
+            asked
+                .iter()
+                .any(|message| matches!(message, PreviewMessage::PinChanged)),
+            "the detached window asks its own loop to repaint"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|message| !matches!(message, PreviewMessage::ConfigChanged)),
+            "and publishes no configuration change"
+        );
+        assert_eq!(
+            crate::app::detach::detached_always_on_top(),
+            Some(false),
+            "the window's own answer flipped"
+        );
+        assert!(!pin_always_on_top(), "the detached window answers off now");
+        assert!(
+            crate::config::snapshot().pin_always_on_top,
+            "the global setting is untouched"
+        );
+        assert!(
+            !crate::app::seam::take_tray_messages()
+                .iter()
+                .any(|message| matches!(
+                    message,
+                    crate::app::seam::TrayMessage::TogglePinAlwaysOnTop
+                )),
+            "no toggle was sent to the tray"
+        );
+        assert_eq!(the_pressed_control(), None, "and the button is let go of");
+    }
+
+    // Detached, Affect Detached Window on: the button asks the tray and the global setting
+    // flips for the detached window to follow.
+    {
+        let _detached = DetachedWindowForTheTest::detached_with(true);
+        {
+            let mut config = crate::CONFIG.lock().expect("the configuration");
+            config.pin_always_on_top = true;
+            config.pin_always_on_top_affect_detached_window = true;
+        }
+        crate::app::seam::take_tray_messages();
+        assert!(unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) });
+        assert!(unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) });
+        let told = crate::app::seam::take_tray_messages();
+        assert!(
+            told.iter().any(|message| matches!(
+                message,
+                crate::app::seam::TrayMessage::TogglePinAlwaysOnTop
+            )),
+            "with Affect Detached Window on the button asks the tray to flip the setting"
+        );
+        crate::shell::tray::toggle_pin_always_on_top();
+        assert!(
+            !crate::config::snapshot().pin_always_on_top,
+            "the global setting moved"
+        );
+        assert!(
+            !pin_always_on_top(),
+            "and the detached window follows the new global answer"
+        );
+        assert_eq!(the_pressed_control(), None, "and the button is let go of");
+    }
+
+    stand_pin(previous_pin);
+}
+
 /// The two window buttons come and go with the hand's every move, on both
 /// axes: a pointer move onto them — in the top band, the band as tall as the
 /// buttons' own hit boxes, and across the columns they stand in — brings them

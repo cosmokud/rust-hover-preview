@@ -341,12 +341,19 @@ fn stand_in_style() -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
     (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, WS_EX_APPWINDOW)
 }
 
-/// Whether the pin wants a taskbar button at all: on the screen with `Pin Mode → Always On Top`
-/// off — the setting whose button this stands in for — or put away into the taskbar rather than
-/// into the bubble.
+/// Whether the pin wants a taskbar button at all: on the screen, whatever `Pin Mode → Always On
+/// Top` says, or put away into the taskbar rather than into the round bubble. A collapsed pin
+/// whose bubble the Shell has minimized stands in the taskbar under that button too, so the
+/// minimized bubble is still found there (see `pin_bubble::bubble_is_minimized`).
 fn a_button_is_owed() -> bool {
     if !pinned() {
         return false;
+    }
+
+    // A bubble the Shell minimized with the desktop is a window the user looks for in the taskbar:
+    // the stand-in stands in for it, minimized, until the Shell restores it.
+    if pin_is_collapsed() && pin_bubble::bubble_is_minimized() {
+        return true;
     }
 
     // A pin standing in a window of its own holds a taskbar button of its own, named after its file
@@ -365,7 +372,7 @@ fn a_button_is_owed() -> bool {
         return pin_bubble::showing_bubble_window().is_none();
     }
 
-    !pin_always_on_top()
+    true
 }
 
 /// Put the stand-in in the form the pin asks for, and make it where the Shell has taken it away.

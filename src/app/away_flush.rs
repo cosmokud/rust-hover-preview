@@ -2,16 +2,17 @@
 //! the `Performance → Memory → Respect Away Timer` row.
 //!
 //! **`Engine → Away Timer` was a rule about processes and is now a rule about memory too.** An
-//! engine set to `Until away` is a process let go once no Explorer window has been reachable for
-//! that long (`app::afk`), which is the app deciding it is no longer being used. The caches a hover
-//! leaves behind are the other half of that: a decoded frame, a run of an animation, a parsed page,
-//! an archive's listing are all held for a hover nobody is there to make, and every one of them is
-//! bounded by a budget under `Memory` that says how much may be held — not how long. With this row
-//! on, the same moment the engines are let go is the one those caches are given back at.
+//! engine set to `Until away` is a process let go once the run has gone that long without hover,
+//! preview or pin activity (`app::afk`), which is the app deciding it is no longer being used. The
+//! caches a hover leaves behind are the other half of that: a decoded frame, a run of an animation,
+//! a parsed page, an archive's listing are all held for a hover nobody is there to make, and every
+//! one of them is bounded by a budget under `Memory` that says how much may be held — not how
+//! long. With this row on, the same moment the engines are let go is the one those caches are
+//! given back at.
 //!
 //! **It fires once per away period and not on every tick.** What it is for is a machine left alone:
 //! nothing accumulates while nobody is at the keyboard, so the flush that matters is the first, and
-//! the latch is re-armed the moment Explorer is reachable again. A flush on every look would be the
+//! the latch is re-armed the moment activity is recorded again. A flush on every look would be the
 //! app doing work for the whole of an evening to keep a cache that is already empty.
 //!
 //! **Nothing on screen is ever taken by it.** A window of this app's that is up — pinned, minimized
@@ -82,7 +83,9 @@ pub(crate) fn the_flush_is_owed(something_is_on_screen: bool) -> bool {
 ///
 /// What is given back is everything under `Performance → Memory` that is *held* rather than being
 /// drawn: the decoded stills, the run a pinned picture was walked into and the one a drag is
-/// kept in, the timings of a picture that plays, and the three caches under `Others`. The metadata
+/// kept in, the timings of a picture that plays, the preview thread's idle surfaces and unbudgeted
+/// caches, and the three caches under `Others`. The process's working set is trimmed once they
+/// are gone. The metadata
 /// memos beside them — a film's probed geometry, a file's content type, a sound's track, an
 /// engine's refusal — are left where they are: they are tens of kilobytes rather than tens of
 /// megabytes, and the refusal markers are the one thing here whose loss costs a process launch
@@ -92,12 +95,17 @@ pub(crate) fn flush_the_caches() {
     crate::others_cache::flush();
     crate::formats::animation_frames::clear_timelines();
 
+    // Everything held has been given back, and the preview thread's own surfaces and unbudgeted
+    // caches are gone with it; asking the system to trim the working set hands the pages they
+    // were using back now rather than leaving them resident until the next hover touches them.
+    crate::ui::preview_window::trim_the_working_set();
+
     FLUSHED_THIS_AWAY.store(true, Ordering::Release);
 }
 
 /// Note that a flush is owed again — which is what a user coming back is.
 ///
-/// Called from the tick that finds Explorer reachable: the away period is over, whatever it
+/// Called from the tick that finds the user present again: the away period is over, whatever it
 /// answered has been spent, and the next one is a flush of its own.
 pub(crate) fn the_user_is_back() {
     FLUSHED_THIS_AWAY.store(false, Ordering::Release);

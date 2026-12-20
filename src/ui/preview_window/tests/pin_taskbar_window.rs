@@ -714,23 +714,24 @@ fn a_host_activation_hands_the_keyboard_to_the_pin() {
         "and the pin holds the claim a press gives it, so its own keys are answered"
     );
 
-    // **With `Always On Top` on the pair has no button at all**, so no click on one can arrive: the
-    // setting takes the app-window bit off both windows a button could be worn by (see
-    // `own_the_pin_window`).
+    // **`Always On Top` keeps the pair's taskbar button**, on the host that owns the pin's chrome:
+    // the setting takes the band, not the button (see `the_button_follows_the_setting`). The host is
+    // shown first because a host that is down is the window whose button the chrome carries.
+    unsafe { pin_film_host::set_the_pin_film_host_visible(true) };
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
     // Safety: the pair is this test's own, and the road only re-reads the setting on it.
     unsafe { pin_film_host::the_button_follows_the_setting() };
-    assert_eq!(
+    assert_ne!(
         unsafe { GetWindowLongPtrW(host, GWL_EXSTYLE) } & app_window,
         0,
-        "with `Always On Top` on the host wears no taskbar button"
+        "with `Always On Top` on the host keeps the pair's taskbar button"
     );
     assert_eq!(
         unsafe { GetWindowLongPtrW(film.pin_hwnd, GWL_EXSTYLE) } & app_window,
         0,
-        "and neither does the pin the host owns, so the pair has no button to click"
+        "and the pin the host owns stays clear of the app-window bit, because its owner carries the button"
     );
 
     if let Ok(mut config) = CONFIG.lock() {
@@ -2318,6 +2319,95 @@ fn a_button_is_not_shown_for_a_pin_put_away_into_its_bubble() {
     stand_pin(previous_pin);
 }
 
+/// A pin put away into its round bubble **wears a taskbar button once the Shell has minimized that
+/// bubble**, so the window the user put down with the desktop is still found in the taskbar.
+///
+/// The bubble is a tool-window popup with no button of its own, and the pin behind it has every
+/// window off the screen — so the Shell's `Win`+`D` minimizing the bubble would leave nothing in the
+/// taskbar to bring the pin back from. A minimized bubble is read as a taskbar thing whatever the pin
+/// stands in, its own window included, and the stand-in goes down minimized with it (see
+/// `a_button_is_owed` and `pin_bubble::bubble_is_minimized`).
+#[test]
+fn a_minimized_bubble_is_shown_minimized_in_the_taskbar() {
+    let _room = the_room_to_itself();
+
+    let previous_pin = take_pin_for_a_test();
+    let previous_bubble = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    let previous_own = pin_is_its_own_window();
+    let before = pin_always_on_top();
+
+    register_the_stand_in_class();
+    forget_the_stand_in();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = false;
+    }
+
+    // The bubble a collapse into the bubble leaves, minimized the way the Shell does it: visible and
+    // iconic, which is the one form of it that owes the taskbar a button.
+    let bubble = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            TASKBAR_OFFSCREEN,
+            TASKBAR_OFFSCREEN,
+            120,
+            120,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("a window for the bubble")
+    };
+    // Safety: the window is this test's own, and it is shown and minimized as the Shell would.
+    unsafe {
+        let _ = ShowWindow(bubble, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(bubble, SW_MINIMIZE);
+    }
+    assert!(
+        unsafe { IsWindowVisible(bubble).as_bool() && IsIconic(bubble).as_bool() },
+        "the bubble is on the screen and minimized, which is the state a minimized bubble is"
+    );
+    PIN_BUBBLE_HWND.store(bubble.0 as isize, Ordering::SeqCst);
+
+    let mut pin = overlay_pin((100, 80, 420, 320), PinChrome::always());
+    pin.collapsed = true;
+    stand_pin(Some(pin));
+
+    // A pin standing in the preview's own window and one standing in a window of its own are both
+    // owed the button: the bubble behind them is the window the Shell put down.
+    for own in [false, true] {
+        pin_stands_in_its_own_window(own);
+        forget_the_stand_in();
+
+        // Safety: the road the tick takes to read the button back against the pin's place.
+        keep_the_stand_in_up();
+
+        let stand_in = showing_taskbar_window().unwrap_or_else(|| {
+            panic!("a minimized bubble owes a taskbar button (pin in own window: {own})")
+        });
+        assert!(
+            unsafe { IsIconic(stand_in).as_bool() },
+            "and the stand-in stands minimized with it, in the form a hover holds the frozen frame \
+             in (pin in own window: {own})"
+        );
+    }
+
+    // Safety: the bubble's window is this test's own and the stand-in is the app's own.
+    unsafe {
+        let _ = DestroyWindow(bubble);
+    }
+    PIN_BUBBLE_HWND.store(previous_bubble, Ordering::SeqCst);
+    pin_stands_in_its_own_window(previous_own);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = before;
+    }
+    forget_the_stand_in();
+    stand_pin(previous_pin);
+}
+
 /// A pin that stands in a window of its own is minimized *as a window* when it is put away into the
 /// taskbar: the button it wears is that window's own, and hiding the window is the one thing that takes
 /// the button away with it.
@@ -3137,16 +3227,16 @@ fn the_hosts_button_is_a_window_the_shell_has_a_system_menu_for() {
     }
 }
 
-/// **The button is the setting's, and it is asked of the window that wears it.** `Pin Mode -> Always
-/// On Top` on is a pin over everything already, which owes no taskbar button; off is an ordinary window
-/// with an ordinary window's button. The pair's button belongs to the host that owns the pin's chrome,
-/// and the pin's own window is the one that must not carry a second one.
+/// **The button is the pair's under either setting, and it is asked of the window that wears it.**
+/// `Pin Mode -> Always On Top` keeps the pair's taskbar button: both settings wear an ordinary
+/// window's button on the host that owns the pin's chrome, and the pin's own window is the one that
+/// must not carry a second one. While the host is down the chrome carries the button so the pin can
+/// still be brought back from the taskbar.
 ///
 /// The fault this is a regression test for is the intermittent one: the app-window bit was added to a
 /// host that was *already on the screen* at the promotion, with a style re-read and no show, and a
 /// button is the Shell's answer to a window being shown - so the pair wore the button it happened to
-/// be shown with. And the row that changes the setting recomputed nothing, so a pin with the setting
-/// turned on kept the button it was taken up with.
+/// be shown with. The bits are written before the show the Shell reads them with instead.
 #[test]
 fn the_pairs_taskbar_button_is_the_settings() {
     let _room = the_room_to_itself();
@@ -3210,27 +3300,27 @@ fn the_pairs_taskbar_button_is_the_settings() {
         "and a host that comes back takes the button back with it, once"
     );
 
-    // The row turns `Always On Top` on with the pin standing: the button goes with it.
+    // The row turns `Always On Top` on with the pin standing: the button stays on the host.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = true;
     }
     unsafe { pin_film_host::the_button_follows_the_setting() };
     assert!(
-        !wears_a_button(host) && !wears_a_button(pin),
-        "a pin that is Always On Top owes no button, and the row takes the one it had"
+        wears_a_button(host) && !wears_a_button(pin),
+        "a pin that is Always On Top keeps its taskbar button on the host that owns its chrome"
     );
 
-    // **A pair over everything owes no button whether its host is up or down**: the setting is the
-    // whole of the question, so the hide that hands the button to the chrome hands it nothing.
+    // **The hide that takes the host off the screen hands the button to the chrome**: the host wears
+    // its bit regardless, and the pin's own window carries the pair's button while the host is down.
     unsafe { pin_film_host::set_the_pin_film_host_visible(false) };
     assert!(
-        !wears_a_button(host) && !wears_a_button(pin),
-        "a hidden host of a pin that is Always On Top leaves no button on the chrome either"
+        wears_a_button(host) && wears_a_button(pin),
+        "a hidden host of a pin that is Always On Top hands the button to the chrome"
     );
     unsafe { pin_film_host::set_the_pin_film_host_visible(true) };
     assert!(
-        !wears_a_button(host) && !wears_a_button(pin),
-        "and the show of it asks for none"
+        wears_a_button(host) && !wears_a_button(pin),
+        "and the show of it takes the button back"
     );
 
     // And off again: the same button comes back, on the same window.
@@ -3249,15 +3339,15 @@ fn the_pairs_taskbar_button_is_the_settings() {
     unsafe { put_away_a_window_of_the_suite(picture) };
 }
 
-/// **A pair promoted out of a hover asks for no button while the setting says the pin is on top**,
-/// and the bit is written before the host is shown rather than on an already-visible window's back.
+/// **A pair promoted out of a hover wears its taskbar button while the setting says the pin is on
+/// top**, asked of the host that owns its chrome rather than the pin's own window.
 ///
 /// The promotion is the road the intermittent button was reported on: it added `WS_EX_APPWINDOW` to a
 /// host that was on the screen as a hover's, re-read the style and showed nothing, and the Shell's list
 /// is a window being shown (see `pin_real_window::set_the_pin_window_appwindow`). Here the bit is
-/// written with the rest of the pin's bits, which is the style write the promotion was already making.
+/// written with the rest of the pin's bits, and `Always On Top` no longer takes it away.
 #[test]
-fn a_promoted_pair_owes_no_button_with_always_on_top() {
+fn a_promoted_pair_wears_its_button_with_always_on_top() {
     let _room = the_room_to_itself();
 
     let film = super::pin_film_host_window::StandingFilm::new();
@@ -3275,18 +3365,18 @@ fn a_promoted_pair_owes_no_button_with_always_on_top() {
         "the hover's host is the pin's host"
     );
     assert!(
-        unsafe { GetWindowLongPtrW(hover.host, GWL_EXSTYLE) } & WS_EX_APPWINDOW.0 as isize == 0,
-        "a pair promoted out of a hover with Always On Top on asks for no button at all"
+        unsafe { GetWindowLongPtrW(hover.host, GWL_EXSTYLE) } & WS_EX_APPWINDOW.0 as isize != 0,
+        "a pair promoted out of a hover with Always On Top on wears its taskbar button on the host"
     );
 
-    // And the setting off puts the button on that same host, since it is the window the Shell lists.
+    // And the setting off keeps the button on that same host, since it is the window the Shell lists.
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_always_on_top = false;
     }
     unsafe { pin_film_host::the_button_follows_the_setting() };
     assert!(
         unsafe { GetWindowLongPtrW(hover.host, GWL_EXSTYLE) } & WS_EX_APPWINDOW.0 as isize != 0,
-        "and a setting turned off gives the promoted pair its button"
+        "and a setting turned off keeps the promoted pair's button on the host"
     );
 
     if let Ok(mut config) = CONFIG.lock() {

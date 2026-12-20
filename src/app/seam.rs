@@ -59,7 +59,8 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE,
@@ -398,6 +399,33 @@ pub(crate) struct SeamFacts {
     toggle_presses: AtomicU32,
     /// Wheel notches the run's one wheel hook has seen (see `WHEEL_TICKS`).
     wheel_ticks: AtomicU64,
+    /// The ticket the next keyboard or mouse action is numbered with (see
+    /// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+    input_action_ticket: AtomicU64,
+    /// The ticket of the last keyboard navigation action over a listing (see
+    /// `note_a_keyboard_navigation_action`).
+    last_keyboard_action: AtomicU64,
+    /// The ticket of the last mouse action (see `note_a_mouse_action`).
+    last_mouse_action: AtomicU64,
+    /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
+    pin_press_seq: AtomicU64,
+    /// The press-time snapshot of the last counted pin-key press (see `note_a_pin_press_at`):
+    /// whether the keyboard moved last, whether a supported listing was in front, the point the
+    /// press was made at, the wheel count when it was counted, and whether any snapshot has been
+    /// written yet.
+    pin_press_keyboard_last: AtomicBool,
+    pin_press_explorer_fg: AtomicBool,
+    pin_press_point: AtomicU64,
+    pin_press_wheel_tick: AtomicU64,
+    pin_press_has_snapshot: AtomicBool,
+    /// The ticket of the last pick click the mouse hook counted, the point it landed at, and
+    /// whether it landed outside this app's own windows (see `note_a_click`).
+    click_ticket: AtomicU64,
+    click_point: AtomicU64,
+    click_outside_ours: AtomicBool,
+    /// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
+    /// `PIN_PRESS_ANSWERED_SEQ`).
+    pin_press_answered_seq: AtomicU64,
     /// Whether a browse dialog is a listing the app previews a file in (see
     /// `BROWSE_DIALOG_PREVIEWS`): the run's rather than a block's, a setting being one setting for
     /// every window of the run.
@@ -408,17 +436,21 @@ pub(crate) struct SeamFacts {
     /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
     /// reason.
     q_dir_previews: AtomicBool,
-    /// Whether Explorer has been out of reach for longer than `Engine → Away Timer` names, as the
-    /// hook last read it (see `app::afk`).
+    /// When the run last saw a hover, preview or pin event, in milliseconds since the epoch: the
+    /// clock `Engine → Away Timer` counts from (see `app::afk`).
     ///
     /// **It is the run's own rather than a window's because the two things it bounds live in
-    /// different processes.** The clock is the hook's, which is the tray's, and what the clock
-    /// decides — an engine let go, a cache flushed — is the viewer's. An `Instant` is a process's
-    /// own and means nothing across that boundary, so what crosses is the answer.
-    away: AtomicBool,
+    /// different processes.** The event that stamps it may be seen in either process, and what
+    /// the clock decides — an engine let go, a cache flushed — is read in either. An `Instant` is
+    /// a process's own and means nothing across that boundary, so what crosses is the wall-clock
+    /// instant in milliseconds; `0` means no activity has been recorded yet.
+    last_activity_unix_ms: AtomicU64,
     /// Whether a document's own viewer window is on the screen in any viewer of the run (see
     /// `A_DOCUMENT_VIEWER_IS_UP`).
     document_viewer_up: AtomicBool,
+    /// Whether any viewer of the run may have a player process standing (see
+    /// `A_PLAYER_MAY_BE_RUNNING`).
+    player_may_be_running: AtomicBool,
     /// Monotonic config revision counter bumped on live config publication.
     config_generation: AtomicU64,
     /// Set by tray on graceful exit so serving and detached viewers tear down cleanly before job close.
@@ -440,11 +472,25 @@ impl SeamFacts {
             pin_main_down: AtomicU32::new(0),
             toggle_presses: AtomicU32::new(0),
             wheel_ticks: AtomicU64::new(0),
+            input_action_ticket: AtomicU64::new(0),
+            last_keyboard_action: AtomicU64::new(0),
+            last_mouse_action: AtomicU64::new(0),
+            pin_press_seq: AtomicU64::new(0),
+            pin_press_keyboard_last: AtomicBool::new(false),
+            pin_press_explorer_fg: AtomicBool::new(false),
+            pin_press_point: AtomicU64::new(0),
+            pin_press_wheel_tick: AtomicU64::new(0),
+            pin_press_has_snapshot: AtomicBool::new(false),
+            click_ticket: AtomicU64::new(0),
+            click_point: AtomicU64::new(0),
+            click_outside_ours: AtomicBool::new(false),
+            pin_press_answered_seq: AtomicU64::new(0),
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
-            away: AtomicBool::new(false),
+            last_activity_unix_ms: AtomicU64::new(0),
             document_viewer_up: AtomicBool::new(false),
+            player_may_be_running: AtomicBool::new(false),
             config_generation: AtomicU64::new(0),
             shutdown_requested: AtomicBool::new(false),
         }
@@ -779,16 +825,218 @@ fn claim_a_block() -> Option<&'static ViewerFacts> {
     Some(&the_run_facts().viewers[at])
 }
 
+/// Give this process's block of the run's facts back at rest: a viewer that is ending resets what it
+/// published and clears its owner, so the next viewer claims this block again and no dead block keeps
+/// a stale pin box, key owner or handle standing in `asked_blocks()`.
+///
+/// **The block index is left in `THE_OWN_BLOCK`**: a thread that still touched the facts while the
+/// process ends writes into this at-rest block and not into the run's first block, which is the
+/// fallback for a process with no block of its own.
+pub(crate) fn release_this_block() {
+    let at = THE_OWN_BLOCK.load(Ordering::Acquire);
+    let Some(block) = the_run_facts().viewers.get(at) else {
+        return;
+    };
+    if block.owner.load(Ordering::Acquire) != std::process::id() {
+        return;
+    }
+
+    // Reset before releasing, so no viewer claims the slot while its old facts are still in it.
+    block.reset();
+    block.owner.store(0, Ordering::Release);
+}
+
 /// Whether a viewer begun now could stand in the run's facts (see `SeamFacts::a_block_can_be_had`).
 pub(crate) fn a_block_can_be_had() -> bool {
     the_run_facts().a_block_can_be_had()
 }
 
+/// What a test's two temporary blocks held before it stood them up, put back when the guard goes.
+#[cfg(test)]
+struct TwoBlocksPutBack {
+    saved: [(usize, u32, bool, u64, u64, isize, isize); 2],
+}
+
+#[cfg(test)]
+impl Drop for TwoBlocksPutBack {
+    fn drop(&mut self) {
+        let facts = the_run_facts();
+        for (at, owner, pin_up, pin_window_box, pin_button, bubble, menu) in self.saved {
+            let block = &facts.viewers[at];
+            block.owner.store(owner, Ordering::Release);
+            block.pin_up.store(pin_up, Ordering::Release);
+            block
+                .pin_window_box
+                .store(pin_window_box, Ordering::Release);
+            block.pin_buttons[0].store(pin_button, Ordering::Release);
+            block.pin_bubble_hwnd.store(bubble, Ordering::Release);
+            block.pin_menu_hwnd.store(menu, Ordering::Release);
+        }
+    }
+}
+
+/// Stand two blocks for a test: block 0 is a dead viewer's block with a stale pin box, stale button
+/// and stale bubble/menu handles and no `PIN_UP`; block 1 is the live pin's block with `PIN_UP` set,
+/// its box in `live_box` and nothing else pretending to be a standing window. Both are put back as
+/// they were when the guard goes.
+#[cfg(test)]
+pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
+    stale_box: (i32, i32, i32, i32),
+    live_box: (i32, i32, i32, i32),
+    body: impl FnOnce() -> R,
+) -> R {
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
+    let _the_section_is_mine = THE_ONE_SECTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = the_run_facts();
+    let saved = std::array::from_fn(|at| {
+        let block = &facts.viewers[at];
+        (
+            at,
+            block.owner.load(Ordering::Acquire),
+            block.pin_up.load(Ordering::Acquire),
+            block.pin_window_box.load(Ordering::Acquire),
+            block.pin_buttons[0].load(Ordering::Acquire),
+            block.pin_bubble_hwnd.load(Ordering::Acquire),
+            block.pin_menu_hwnd.load(Ordering::Acquire),
+        )
+    });
+    let _put_back = TwoBlocksPutBack { saved };
+
+    facts.viewers[0].owner.store(0x00DE_AD01, Ordering::Release);
+    facts.viewers[0].pin_up.store(false, Ordering::Release);
+    facts.viewers[0]
+        .pin_window_box
+        .store(pack_a_box(Some(stale_box)), Ordering::Release);
+    facts.viewers[0].pin_buttons[0].store(pack_a_box(Some(stale_box)), Ordering::Release);
+    facts.viewers[0]
+        .pin_bubble_hwnd
+        .store(0x1B0B, Ordering::Release);
+    facts.viewers[0]
+        .pin_menu_hwnd
+        .store(0x1A0A, Ordering::Release);
+
+    facts.viewers[1].owner.store(0x00DE_AD02, Ordering::Release);
+    facts.viewers[1].pin_up.store(true, Ordering::Release);
+    facts.viewers[1]
+        .pin_window_box
+        .store(pack_a_box(Some(live_box)), Ordering::Release);
+    facts.viewers[1].pin_buttons[0].store(NO_REGION, Ordering::Release);
+    facts.viewers[1]
+        .pin_bubble_hwnd
+        .store(0x2B0B, Ordering::Release);
+    facts.viewers[1]
+        .pin_menu_hwnd
+        .store(0x2A0A, Ordering::Release);
+
+    body()
+}
+
 /// Count one press of the pin key, in every block the run has standing: what a press means is each
 /// window's own, so the tray counts it for all of them and only the blocks a viewer stands in (see
 /// `PIN_PRESSES`).
+///
+/// **The press is numbered before it is counted, and the hook's wait is woken.** A cold press with
+/// nothing hovered is answered with the file under the pointer by the hook loop, and the preview loop
+/// waits for that answer before taking the name (see `PIN_PRESS_SEQ` and `PIN_PRESS_ANSWERED_SEQ`):
+/// the number going up first is what makes a drained press one the answer can be compared with, and
+/// the wake is what lets a held-back hook sleep between presses rather than poll for one.
+///
+/// A caller that has the press's own point and foreground answer in hand counts it with
+/// `note_a_pin_press_at`; this one reads the pointer and the foreground here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_a_pin_press() {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    let point =
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_ok() {
+            (point.x, point.y)
+        } else {
+            (0, 0)
+        };
+    note_a_pin_press_at(point, crate::shell::explorer_hook::is_foreground_explorer());
+}
+
+/// Count one press of the pin key with the snapshot of the moment it was pressed (see
+/// `PIN_PRESS_SEQ` and `PinPressSnapshot`): the keyboard/mouse choice, whether a supported listing
+/// was in front, the point it was pressed at, and the wheel count when it was counted.
+///
+/// **The snapshot is written before the press is numbered, and the number goes up last.** A cold
+/// press is answered a tick later, and a fast scroll or mouse move between the press and that tick
+/// must not flip the choice or swap the row the press named: the reader that sees the new number
+/// sees the snapshot of the press that number belongs to (see `pin_press_snapshot`). The press is
+/// then counted in every standing block and the hook's wait is woken, as `note_a_pin_press` does.
+pub(crate) fn note_a_pin_press_at(point: (i32, i32), explorer_fg: bool) {
+    PIN_PRESS_KEYBOARD_LAST.store(keyboard_was_the_last_action(), Ordering::Release);
+    PIN_PRESS_EXPLORER_FG.store(explorer_fg, Ordering::Release);
+    PIN_PRESS_POINT.store(pack_point(point), Ordering::Release);
+    PIN_PRESS_WHEEL_TICK.store(wheel_ticks_seen(), Ordering::Release);
+    PIN_PRESS_HAS_SNAPSHOT.store(true, Ordering::Release);
+    PIN_PRESS_SEQ.fetch_add(1, Ordering::Release);
     count_a_pin_press_in(asked_blocks());
+    wake_tray();
+}
+
+/// The press-time facts one counted pin-key press carries (see `note_a_pin_press_at`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct PinPressSnapshot {
+    pub(crate) keyboard_last: bool,
+    pub(crate) explorer_fg: bool,
+    pub(crate) point: (i32, i32),
+    pub(crate) wheel_tick: u64,
+    pub(crate) has_snapshot: bool,
+}
+
+/// The snapshot of the last counted pin-key press (see `note_a_pin_press_at`).
+///
+/// The reader has already loaded `PIN_PRESS_SEQ` with `Acquire` (see `pin_press_seq`), so the
+/// snapshot fields, written before the number went up with `Release`, are the press that number
+/// names.
+pub(crate) fn pin_press_snapshot() -> PinPressSnapshot {
+    PinPressSnapshot {
+        keyboard_last: PIN_PRESS_KEYBOARD_LAST.load(Ordering::Acquire),
+        explorer_fg: PIN_PRESS_EXPLORER_FG.load(Ordering::Acquire),
+        point: unpack_point(PIN_PRESS_POINT.load(Ordering::Acquire)),
+        wheel_tick: PIN_PRESS_WHEEL_TICK.load(Ordering::Acquire),
+        has_snapshot: PIN_PRESS_HAS_SNAPSHOT.load(Ordering::Acquire),
+    }
+}
+
+/// Note a pick click the mouse hook saw: the point it landed at and whether it landed outside this
+/// app's own windows (see `wheel_input::wheel_hook_proc`).
+///
+/// The point and the side are written before the ticket is bumped, so a reader that sees the new
+/// ticket sees the click they belong to (see `click_ticket`, `click_point` and
+/// `click_outside_ours`).
+pub(crate) fn note_a_click(point: (i32, i32), outside_ours: bool) {
+    CLICK_POINT.store(pack_point(point), Ordering::Release);
+    CLICK_OUTSIDE_OURS.store(outside_ours, Ordering::Release);
+    CLICK_TICKET.fetch_add(1, Ordering::Release);
+}
+
+/// The ticket of the last pick click the mouse hook counted (see `note_a_click`).
+pub(crate) fn click_ticket() -> u64 {
+    CLICK_TICKET.load(Ordering::Acquire)
+}
+
+/// The point the last pick click landed at (see `note_a_click`).
+pub(crate) fn click_point() -> (i32, i32) {
+    unpack_point(CLICK_POINT.load(Ordering::Acquire))
+}
+
+/// Whether the last pick click landed outside this app's own windows (see `note_a_click`).
+pub(crate) fn click_outside_ours() -> bool {
+    CLICK_OUTSIDE_OURS.load(Ordering::Acquire)
+}
+
+/// Pack a screen point into one word: the x coordinate in the low half, the y in the high half.
+fn pack_point(point: (i32, i32)) -> u64 {
+    (point.0 as u32 as u64) | ((point.1 as u32 as u64) << 32)
+}
+
+/// The point `packed` holds (see `pack_point`).
+fn unpack_point(packed: u64) -> (i32, i32) {
+    ((packed as u32) as i32, ((packed >> 32) as u32) as i32)
 }
 
 /// Count one press of the pin key in `blocks` (see `note_a_pin_press`).
@@ -1359,6 +1607,68 @@ pub(crate) fn wake_preview_loop() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(preview_channel_event());
+    }
+}
+
+/// The event a viewer's main thread waits on for the tray app's graceful shutdown (see
+/// `request_shutdown` and `run_a_viewer`).
+///
+/// Named for the run like the channel events, so the tray process's signal reaches the viewer
+/// across the process boundary without a polling loop.
+fn preview_shutdown_event() -> HANDLE {
+    // Kept as the number a handle is rather than as the handle, for the reason `NOACTIVATE_WAKE`
+    // is: a handle is a raw pointer, and this is shared across threads.
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        let name = the_seam_name("-shutdown");
+        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
+        // which is what a signal set before the wait is armed wants.
+        unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// The event a viewer's own process sets when it alone is ending (see `wake_the_viewer_exit`).
+///
+/// Process-local rather than named for the run: a detached window ending itself must not signal
+/// the tray's shutdown event, which the fresh viewer begun for the hovers after it waits on too.
+fn viewer_exit_event() -> HANDLE {
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        // Safety: an unnamed event of this process's own, manual-reset.
+        unsafe { CreateEventW(None, true, false, None) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// Wake this process's viewer main thread because the process is ending (see
+/// `app::detach::the_process_may_go`).
+pub(crate) fn wake_the_viewer_exit() {
+    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(viewer_exit_event());
+    }
+}
+
+/// Block a viewer's main thread until the tray asks the run to shut down or this process ends
+/// itself, answering when either event is signalled.
+pub(crate) fn wait_for_the_viewer_exit() {
+    let handles = [viewer_exit_event(), preview_shutdown_event()];
+    if handles.iter().any(|handle| handle.0.is_null()) {
+        // An event that could not be created is not one to wait on: a failed wait returns at
+        // once, and the loop rechecking its condition would spin. Fall back to the bounded poll
+        // this replaces rather than turning the thread.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        return;
+    }
+
+    // Safety: two events of this run's own, waited on for the stop alone; nothing is dereferenced.
+    unsafe {
+        let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
     }
 }
 
@@ -2208,17 +2518,19 @@ pub(crate) fn publish_pin_buttons(boxes: [Option<(i32, i32, i32, i32)>; PIN_BUTT
 /// Half-open on every edge, which is how a window hit-test reads a rectangle and how the button's own
 /// press is read: a point on a box's right or bottom edge is outside it.
 ///
-/// **Every block is asked**, because the pin whose button it is is one window of the run's wherever it
-/// stands: a press on a detached window's caption button is answered for the same way. Half-open on
-/// every edge, which is how a window hit-test reads a rectangle and how the button's own press is read.
+/// **The block whose pin is up is asked and no other**: buttons published by a block with no pin up
+/// — a viewer that left the ring with its detached window, or one that has already ended its pin —
+/// are no standing pin's buttons. A window of its own publishes no pin of the tray's at all, and a
+/// press on it is read off its box (`preview_window_rect`).
 pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     let (x, y) = point;
+    let Some(block) = the_pin_block() else {
+        return false;
+    };
 
-    asked_blocks().iter().flatten().any(|block| {
-        block.pin_buttons.iter().any(|cell| {
-            unpack_a_box(cell.load(Ordering::Acquire)).is_some_and(|(left, top, right, bottom)| {
-                x >= left && x < right && y >= top && y < bottom
-            })
+    block.pin_buttons.iter().any(|cell| {
+        unpack_a_box(cell.load(Ordering::Acquire)).is_some_and(|(left, top, right, bottom)| {
+            x >= left && x < right && y >= top && y < bottom
         })
     })
 }
@@ -2260,7 +2572,7 @@ pub(crate) fn note_the_preview_ticked() {
 }
 
 /// Milliseconds since the epoch, which is the only clock two processes can both read.
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|age| age.as_millis() as u64)
@@ -2771,6 +3083,20 @@ pub(crate) fn tray_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
+/// Wake the hook where it stands, without a message: what a pin-key press counted on a hook's own
+/// thread asks for (see `note_a_pin_press`), and what a config change the hook has not looked at
+/// yet asks for too.
+///
+/// The wait this ends is the hook loop's own (see `wait_for_the_tray`): a press is answered on the
+/// loop's next turn, and a loop sitting out its held-back sleep would otherwise answer it up to a
+/// second late.
+pub(crate) fn wake_tray() {
+    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(tray_channel_event());
+    }
+}
+
 /// Tell the tray side something, and wake it where it stands, answering whether the message was
 /// carried — as `send_preview_here` answers for the other direction.
 ///
@@ -2944,7 +3270,20 @@ pub(crate) fn take_a_pin_flag(flag: &Fact<AtomicBool>) -> bool {
 }
 
 /// The window of `window` that a block published, where one did (see `PIN_BUBBLE_HWND`).
+///
+/// **The block whose pin is up is asked first**: a stale handle left by a block with no pin up
+/// must not stand in for the standing pin's own window. Where that pin has no such window — a
+/// bubble or a menu is only up when one is — the other blocks are asked too, because a detached
+/// window of the run is a window of the pin's own that publishes its bubble and menu while no
+/// `PIN_UP` of the tray's is up.
 fn a_window_of_the_pin(window: &Fact<AtomicIsize>) -> isize {
+    if let Some(block) = the_pin_block() {
+        let handle = window.in_block(block).load(Ordering::Acquire);
+        if handle != 0 {
+            return handle;
+        }
+    }
+
     asked_blocks()
         .iter()
         .flatten()
@@ -3100,7 +3439,66 @@ pub(crate) fn publish_the_pinned_path(path: Option<&Path>) {
 /// window that took the pin at its detach published no name of its own to be read here (see
 /// `app::detach`).
 pub(crate) fn pinned_path() -> Option<PathBuf> {
-    the_pin_block().and_then(a_pinned_path_of)
+    the_pin_block()
+        .and_then(a_pinned_path_and_writing_of)
+        .and_then(|(_, path)| path)
+}
+
+/// A reader of the file a pin is showing for a caller that asks every tick: the name is only
+/// decoded when the pin's block or its seqlock write count has moved since the last read, so an
+/// unchanged path costs two atomic loads rather than a `PathBuf` allocation (see `pinned_path`
+/// and `publish_the_pinned_path`).
+#[derive(Default)]
+pub(crate) struct PinnedPathReader {
+    seen: Option<(usize, u32)>,
+    path: Option<PathBuf>,
+}
+
+impl PinnedPathReader {
+    /// Re-read the published pin path if the pin's block or its write count has changed, and
+    /// otherwise keep the name decoded on the last read.
+    pub(crate) fn refresh(&mut self) {
+        self.refresh_from(the_pin_block());
+    }
+
+    fn refresh_from(&mut self, block: Option<&ViewerFacts>) {
+        let Some(facts) = block else {
+            self.seen = None;
+            self.path = None;
+            return;
+        };
+
+        let block_id = facts as *const ViewerFacts as usize;
+        let writing = facts.pin_path_writing.load(Ordering::Acquire);
+        if self.seen == Some((block_id, writing)) {
+            return;
+        }
+
+        match a_pinned_path_and_writing_of(facts) {
+            Some((writing, path)) => {
+                self.seen = Some((block_id, writing));
+                self.path = path;
+            }
+            None => {
+                // A writer held the seqlock odd for every retry: answer nothing this tick and
+                // read the seam again on the next one.
+                self.seen = None;
+                self.path = None;
+            }
+        }
+    }
+
+    /// The file the pin is showing as of the last `refresh`, or `None` where no pin is up or
+    /// the name was being written when it was asked for.
+    pub(crate) fn current(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Drop the cached name so the next refresh reads the seam afresh.
+    pub(crate) fn invalidate(&mut self) {
+        self.seen = None;
+        self.path = None;
+    }
 }
 
 /// Bounded retry limit for seqlock readers under concurrent writes.
@@ -3114,8 +3512,10 @@ fn seqlock_backoff(attempt: usize) {
     }
 }
 
-/// The name the block `facts` holds, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`.
-fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
+/// The name the block `facts` holds, together with the write count the whole read was made
+/// at, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`; `None` where every attempt
+/// saw a writer mid-update (see `a_pinned_path_of`).
+fn a_pinned_path_and_writing_of(facts: &ViewerFacts) -> Option<(u32, Option<PathBuf>)> {
     let mut units = [0u16; SEAM_PIN_PATH_UNITS];
     for attempt in 0..SEQLOCK_MAX_ATTEMPTS {
         let before = facts.pin_path_writing.load(Ordering::Acquire);
@@ -3130,7 +3530,7 @@ fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
                 seqlock_backoff(attempt);
                 continue;
             }
-            return None;
+            return Some((before, None));
         }
 
         for (at, slot) in units[..len].iter_mut().enumerate() {
@@ -3142,10 +3542,19 @@ fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
             continue;
         }
 
-        return Some(PathBuf::from(OsString::from_wide(&units[..len])));
+        return Some((
+            before,
+            Some(PathBuf::from(OsString::from_wide(&units[..len]))),
+        ));
     }
 
     None
+}
+
+/// The name the block `facts` holds, retrying on concurrent writes up to `SEQLOCK_MAX_ATTEMPTS`.
+#[cfg(test)]
+fn a_pinned_path_of(facts: &ViewerFacts) -> Option<PathBuf> {
+    a_pinned_path_and_writing_of(facts).and_then(|(_, path)| path)
 }
 
 /// Publish the file under the pointer, or `None` where the pointer is on no file: what a pin press names
@@ -3376,8 +3785,15 @@ pub(crate) static PIN_WINDOW_BOX: PublishedRegion =
 ///
 /// It is published rather than read off the desktop because the window is not this process's: a handle
 /// belongs to the process that made it, and what the hook needs is where that window is, not its handle.
-/// **Every block is asked**, because a pin dragged under a hand is a box of whichever window holds it.
+/// **The block whose pin is up answers and no other**: a box published by a block with no pin up —
+/// a viewer that has left the ring with its detached window, or one whose pin has ended — must not
+/// shadow the standing pin. Only where no `PIN_UP` block exists (a detached viewer's own hook, or a
+/// single-process hover) is every block asked.
 pub(crate) fn preview_window_rect() -> Option<(i32, i32, i32, i32)> {
+    if let Some(block) = the_pin_block() {
+        return unpack_a_box(PIN_WINDOW_BOX.in_block(block).load(Ordering::Acquire));
+    }
+
     asked_blocks()
         .iter()
         .flatten()
@@ -3433,6 +3849,36 @@ pub(crate) fn take_the_models_notch() -> Option<((i32, i32), i32)> {
     Some(((edge(0), edge(16)), notches))
 }
 
+/// The monotonic number of the last pin-key press counted (see `note_a_pin_press`).
+///
+/// **`PIN_PRESSES` cannot say whether a press has been answered**, because the preview loop swaps the
+/// count to zero as it drains it: a cold press drained before the Explorer hook has named the file under
+/// the pointer is a press with nothing to pin, and the hook names it a tick later. A number only ever
+/// added to can: the hook counts the press beside it and notes the number it answered with the pointer's
+/// file (see `PIN_PRESS_ANSWERED_SEQ`), so the loop waits for an answer covering the press it has taken
+/// instead of taking an empty pointer file and dropping the press.
+pub(crate) static PIN_PRESS_SEQ: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_seq);
+
+/// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
+/// `note_pin_press_answered`).
+pub(crate) static PIN_PRESS_ANSWERED_SEQ: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.pin_press_answered_seq);
+
+/// The press-time snapshot fields of the last counted pin-key press (see `note_a_pin_press_at`).
+static PIN_PRESS_KEYBOARD_LAST: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_keyboard_last);
+static PIN_PRESS_EXPLORER_FG: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_explorer_fg);
+static PIN_PRESS_POINT: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_point);
+static PIN_PRESS_WHEEL_TICK: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_wheel_tick);
+static PIN_PRESS_HAS_SNAPSHOT: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_has_snapshot);
+
+/// The click-event fields of the last pick click the mouse hook counted (see `note_a_click`).
+static CLICK_TICKET: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_ticket);
+static CLICK_POINT: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_point);
+static CLICK_OUTSIDE_OURS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.click_outside_ours);
+
 /// Pin-key presses seen since this was last drained, one per press of the key or of the mouse button it
 /// is bound to.
 ///
@@ -3471,9 +3917,85 @@ pub(crate) fn wheel_ticks_seen() -> u64 {
     WHEEL_TICKS.load(Ordering::Relaxed)
 }
 
+/// The ticket the next keyboard or mouse action is numbered with (see
+/// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+pub(crate) static INPUT_ACTION_TICKET: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.input_action_ticket);
+
+/// The ticket of the last keyboard navigation action over a listing (see
+/// `note_a_keyboard_navigation_action`).
+pub(crate) static LAST_KEYBOARD_ACTION: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_keyboard_action);
+
+/// The ticket of the last mouse action (see `note_a_mouse_action`).
+pub(crate) static LAST_MOUSE_ACTION: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_mouse_action);
+
+/// Note a keyboard navigation action over a listing: an arrow, Home/End/PageUp/PageDown or a
+/// type-ahead character typed into a supported listing (see `key_input::key_hook_proc`).
+///
+/// The run's own rather than a window's: it is one hand, and the cold-pin road asks which hand moved
+/// last whichever process holds the keyboard hook (see `the_last_action_is_the_keyboard`).
+pub(crate) fn note_a_keyboard_navigation_action() {
+    let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+    LAST_KEYBOARD_ACTION.store(n, Ordering::Release);
+}
+
+/// Note a mouse action: an unclaimed wheel notch, a press on a window that is not ours, or a
+/// pointer move past the keyboard tolerance (see `wheel_input::wheel_hook_proc`).
+pub(crate) fn note_a_mouse_action() {
+    let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+    LAST_MOUSE_ACTION.store(n, Ordering::Release);
+}
+
+/// The ticket of the last keyboard navigation action (see `note_a_keyboard_navigation_action`).
+pub(crate) fn last_keyboard_action() -> u64 {
+    LAST_KEYBOARD_ACTION.load(Ordering::Acquire)
+}
+
+/// The ticket of the last mouse action (see `note_a_mouse_action`).
+pub(crate) fn last_mouse_action() -> u64 {
+    LAST_MOUSE_ACTION.load(Ordering::Acquire)
+}
+
+/// Whether the keyboard moved after the mouse, from the two tickets: `kb > mouse`. Both `0` is a
+/// run that has seen neither action, and it is the mouse's screen by default.
+pub(crate) fn the_last_action_is_the_keyboard(kb: u64, mouse: u64) -> bool {
+    kb > mouse
+}
+
+/// Whether the last action the run saw was the keyboard's (see `the_last_action_is_the_keyboard`).
+pub(crate) fn keyboard_was_the_last_action() -> bool {
+    the_last_action_is_the_keyboard(last_keyboard_action(), last_mouse_action())
+}
+
 /// Pin-key presses since this was last called (see `PIN_PRESSES`).
 pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
+}
+
+/// The number of the last pin-key press counted (see `PIN_PRESS_SEQ`).
+pub(crate) fn pin_press_seq() -> u64 {
+    PIN_PRESS_SEQ.load(Ordering::Acquire)
+}
+
+/// The last press the Explorer hook answered with the pointer's file (see `PIN_PRESS_ANSWERED_SEQ`).
+pub(crate) fn pin_press_answered_seq() -> u64 {
+    PIN_PRESS_ANSWERED_SEQ.load(Ordering::Acquire)
+}
+
+/// Note that the Explorer hook has answered the press numbered `seq` with the pointer's file (see
+/// `PIN_PRESS_ANSWERED_SEQ`).
+pub(crate) fn note_pin_press_answered(seq: u64) {
+    PIN_PRESS_ANSWERED_SEQ.store(seq, Ordering::Release);
+}
+
+/// Put `count` drained pin-key presses back on the serving block's count (see `take_presses` and
+/// `PIN_PRESSES`): the preview loop took the press before the Explorer hook had answered it with a file,
+/// so it gives the count back and takes it again on the tick the hook's answer wakes (see
+/// `PIN_PRESS_SEQ`).
+pub(crate) fn requeue_presses(count: u32) {
+    PIN_PRESSES.fetch_add(count, Ordering::AcqRel);
 }
 
 /// Whether a pin-key press has been counted and the viewer has not drained it yet (see
@@ -3623,10 +4145,11 @@ pub(crate) fn an_everything_is_previewed(hwnd: HWND) -> bool {
     everything_previews() && crate::shell::window_classes::everything_class_matches(hwnd)
 }
 
-/// Whether Explorer has been out of reach for longer than `Engine → Away Timer` names, as the hook
-/// last read it — the run's own answer rather than a window's, because the clock is the tray's and
-/// what it bounds is the viewer's (see `app::afk`).
-pub(crate) static AWAY: RunFact<AtomicBool> = RunFact::of(|facts| &facts.away);
+/// When the run last saw a hover, preview or pin event, in milliseconds since the epoch — the
+/// clock `Engine → Away Timer` counts from, kept in the run's own facts because the event and the
+/// engine kept warm for it may be in two processes (see `app::afk`).
+pub(crate) static LAST_ACTIVITY_UNIX_MS: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_activity_unix_ms);
 
 /// Whether a document's own viewer window (`RhpPdfViewer`) is up anywhere in the run.
 ///
@@ -3649,6 +4172,23 @@ pub(crate) fn publish_a_document_viewer_is_up(up: bool) {
 /// Whether a document's viewer window is up anywhere in the run (see `A_DOCUMENT_VIEWER_IS_UP`).
 pub(crate) fn a_document_viewer_is_up() -> bool {
     A_DOCUMENT_VIEWER_IS_UP.load(Ordering::Acquire)
+}
+
+/// Whether any viewer of the run may have a player process standing — one `VIDEO_PID` names or
+/// one a relaunch has parked. The Explorer hook's stray-player sweep is sent only while this is
+/// true, so a desktop that never played anything pays one atomic load a tick rather than a
+/// message to the viewer every second (see `explorer_hook::main_loop`).
+pub(crate) static A_PLAYER_MAY_BE_RUNNING: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.player_may_be_running);
+
+/// Publish whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+pub(crate) fn publish_a_player_may_be_running(may: bool) {
+    A_PLAYER_MAY_BE_RUNNING.store(may, Ordering::Release);
+}
+
+/// Whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+pub(crate) fn a_player_may_be_running() -> bool {
+    A_PLAYER_MAY_BE_RUNNING.load(Ordering::Acquire)
 }
 
 /// Whether a preview is made where **Q-Dir** is showing its panes (`Preview Settings → General → Enable
@@ -3866,6 +4406,10 @@ pub(crate) fn request_shutdown() {
         .shutdown_requested
         .store(true, Ordering::Release);
     wake_preview_loop();
+    // Safety: an event of this run's own, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(preview_shutdown_event());
+    }
 }
 
 /// Whether the tray has requested graceful shutdown.
@@ -3921,6 +4465,16 @@ pub(crate) use crate::ui::preview_window::{
     take_pin_resumed, trim_subtitle_cache, update_pinned_preview,
 };
 
+/// The press, click and run-input facts of a test binary are one process-wide copy, so the tests
+/// that write them take turns rather than reading each other's writes (see `the_input_facts`).
+#[cfg(test)]
+pub(crate) static THE_INPUT_FACTS: Mutex<()> = Mutex::new(());
+
+/// **The one section a test binary can make is named for this process** (see `a_section_of_this_run`),
+/// so the two tests that make one take turns rather than resetting the other's facts under it.
+#[cfg(test)]
+pub(crate) static THE_ONE_SECTION: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3928,12 +4482,16 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::WAIT_OBJECT_0;
 
-    /// **The one section a test binary can make is named for this process** (see `a_section_of_this_run`),
-    /// so the two tests that make one take turns rather than resetting the other's facts under it.
-    static THE_ONE_SECTION: Mutex<()> = Mutex::new(());
-
     fn the_one_section() -> std::sync::MutexGuard<'static, ()> {
         THE_ONE_SECTION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The press and click facts of the run are one process-wide copy in a test binary, so the
+    /// tests that write them take turns rather than reading each other's writes.
+    fn the_input_facts() -> std::sync::MutexGuard<'static, ()> {
+        THE_INPUT_FACTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -4103,6 +4661,105 @@ mod tests {
         assert!(SeamMessage::of_preview(&PreviewMessage::PinUpdate(long)).is_none());
     }
 
+    /// **A block with no pin up never shadows the standing pin's box or buttons.** Only the block
+    /// whose `PIN_UP` is set answers the pin's geometry (see `the_pin_block`): a dead viewer's block
+    /// still holding its last box and button boxes — the stale rectangle that refused every click
+    /// inside it after a detached window closed — is asked for nothing while a live pin stands.
+    #[test]
+    fn a_stale_block_never_shadows_the_live_pins_box_or_buttons() {
+        let stale = (100, 100, 300, 200);
+        let live = (500, 500, 700, 600);
+
+        with_a_stale_block_and_a_live_pin(stale, live, || {
+            assert_eq!(
+                preview_window_rect(),
+                Some(live),
+                "the standing pin's block is the box, not the dead block ahead of it"
+            );
+            assert!(
+                !pin_button_covers((stale.0 + 1, stale.1 + 1)),
+                "and the dead block's stale button boxes are no standing pin's buttons"
+            );
+            assert_eq!(
+                the_bubble_window(),
+                0x2B0B,
+                "the live pin's bubble window is preferred to the dead block's"
+            );
+            assert_eq!(the_menu_window(), 0x2A0A, "and so is its menu window");
+
+            // The live block's own button still answers for the live pin.
+            the_run_facts().viewers[1].pin_buttons[0].store(
+                pack_a_box(Some((live.0, live.1, live.0 + 20, live.1 + 20))),
+                Ordering::Release,
+            );
+            assert!(pin_button_covers((live.0 + 1, live.1 + 1)));
+            assert!(!pin_button_covers((stale.0 + 1, stale.1 + 1)));
+        });
+    }
+
+    /// **Releasing a viewer's block leaves nothing of the viewer's pin behind.** The block goes
+    /// back to the pool with `owner = 0` and every published fact at rest, so a viewer begun after
+    /// it claims the block again and nothing reads the stale box, key owner or windows.
+    #[test]
+    fn releasing_a_viewers_block_clears_its_owner_and_pin_facts() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _input = THE_INPUT_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _the_section_is_mine = the_one_section();
+        let facts = the_run_facts();
+        let previous_own = THE_OWN_BLOCK.swap(0, Ordering::AcqRel);
+        let block = &facts.viewers[0];
+        block.reset();
+        block.owner.store(std::process::id(), Ordering::Release);
+        block.pin_up.store(true, Ordering::Release);
+        block
+            .pin_window_box
+            .store(pack_a_box(Some((1, 2, 3, 4))), Ordering::Release);
+        block
+            .pin_zoom_region
+            .store(pack_a_box(Some((5, 6, 7, 8))), Ordering::Release);
+        block
+            .models_band
+            .store(pack_a_box(Some((9, 10, 11, 12))), Ordering::Release);
+        block
+            .pin_playlist_band
+            .store(pack_a_box(Some((13, 14, 15, 16))), Ordering::Release);
+        block.pin_buttons[0].store(pack_a_box(Some((17, 18, 19, 20))), Ordering::Release);
+        block.pin_buttons[1].store(pack_a_box(Some((21, 22, 23, 24))), Ordering::Release);
+        block.pin_keys_owner.store(0xABC0, Ordering::Release);
+        block.pin_keys_topmost.store(true, Ordering::Release);
+        block.pin_follows_the_listing.store(true, Ordering::Release);
+        block.pin_bubble_hwnd.store(0xB0B, Ordering::Release);
+        block.pin_menu_hwnd.store(0xE0E, Ordering::Release);
+
+        release_this_block();
+
+        assert_eq!(
+            block.owner.load(Ordering::Acquire),
+            0,
+            "the slot is free again"
+        );
+        assert!(
+            !block.pin_up.load(Ordering::Acquire),
+            "and no pin of the released block is up"
+        );
+        assert_eq!(block.pin_window_box.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_zoom_region.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.models_band.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_playlist_band.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_buttons[0].load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_buttons[1].load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_keys_owner.load(Ordering::Acquire), 0);
+        assert!(!block.pin_keys_topmost.load(Ordering::Acquire));
+        assert!(!block.pin_follows_the_listing.load(Ordering::Acquire));
+        assert_eq!(block.pin_bubble_hwnd.load(Ordering::Acquire), 0);
+        assert_eq!(block.pin_menu_hwnd.load(Ordering::Acquire), 0);
+
+        block.reset();
+        THE_OWN_BLOCK.store(previous_own, Ordering::Release);
+    }
+
     /// **The facts of a pin are its own block's, and a name is published whole or not at all.**
     ///
     /// A name published by a block with no pin up is no pin's file, and a file in flight there is no
@@ -4113,6 +4770,8 @@ mod tests {
     /// whole binary.
     #[test]
     fn the_facts_of_a_pin_are_its_own_blocks_and_a_name_is_whole_or_nothing() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
         let facts = the_run_facts();
         let path = Path::new("listing/a note.txt");
         let other = Path::new("listing/on its way.png");
@@ -4182,6 +4841,49 @@ mod tests {
         facts.viewers[1].owner.store(0, Ordering::Release);
     }
 
+    /// **A reader of the pinned path reuses the name it decoded until the seam republishes it.**
+    /// The hook asks every pinned tick; without the write-count check every ask rebuilt the
+    /// `PathBuf` and decoded the UTF-16 buffer again. Changing the buffer without advancing the
+    /// write count must stay invisible, and a real publish (including an empty one) must be read.
+    #[test]
+    fn the_pinned_path_reader_reuses_a_name_until_the_seam_republishes_it() {
+        let facts = ViewerFacts::new();
+        let path_a = Path::new("listing/a note.txt");
+        let path_b = Path::new("listing/another note.png");
+        let mut reader = PinnedPathReader::default();
+
+        write_pin_path_into(&facts, path_a);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_a));
+
+        // A change to the buffer that bumped no write count is not a publish.
+        facts.pin_path[0].store(u32::from('z'), Ordering::Relaxed);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(
+            reader.current(),
+            Some(path_a),
+            "an unchanged write generation answers from the cached name"
+        );
+
+        write_pin_path_into(&facts, path_b);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_b));
+
+        write_pin_path_into(&facts, Path::new(""));
+        reader.refresh_from(Some(&facts));
+        assert_eq!(
+            reader.current(),
+            None,
+            "a republished empty path clears the cached name"
+        );
+
+        write_pin_path_into(&facts, path_a);
+        reader.refresh_from(Some(&facts));
+        assert_eq!(reader.current(), Some(path_a));
+        reader.refresh_from(None);
+        assert_eq!(reader.current(), None, "no pin block means no pinned path");
+    }
+
     /// **The file under the pointer is taken, not read** (see `take_the_pointer_file`): a press that has
     /// already been answered is not one to answer again, and a second tick holding the same name is the same
     /// press pinning the same file twice.
@@ -4211,6 +4913,8 @@ mod tests {
 
     #[test]
     fn the_ask_to_go_behind_reaches_every_viewer_and_is_taken_once() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
         let facts = the_run_facts();
         let stood_in = facts.blocks(&facts.viewers[0], false);
 
@@ -4237,6 +4941,7 @@ mod tests {
 
     #[test]
     fn a_viewer_that_is_named_is_the_process_a_window_is_judged_by() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         note_the_viewer_process(4242);
         assert_eq!(the_viewer_process(), 4242);
         assert!(!window_is_a_viewers(0), "no window belongs to anybody");
@@ -5128,5 +5833,104 @@ mod tests {
         assert_eq!(cursor_preview_hover(), all);
 
         publish_preview_cursor_hover(previous);
+    }
+
+    /// **A press is numbered before it is counted, and its answer is a number of its own.** A cold press
+    /// drained before the Explorer hook has answered is one the preview loop puts back rather than one it
+    /// pins nothing with: the count it gives back lands on the serving block, and the answer is noted
+    /// against the press's number (see `PIN_PRESS_SEQ`, `note_pin_press_answered` and `requeue_presses`).
+    ///
+    /// The facts are this process's own copy in a test (see `LOCAL_FACTS`), so every number here is read
+    /// against what it was before the call: another test in this binary may count a press beside it.
+    #[test]
+    fn a_pin_press_is_numbered_and_its_answer_covers_the_press_it_answers() {
+        let _facts = the_input_facts();
+        let seq_before = pin_press_seq();
+        let answered_before = pin_press_answered_seq();
+        assert!(
+            answered_before <= seq_before,
+            "no press is answered before it was counted"
+        );
+
+        note_a_pin_press();
+        let counted = pin_press_seq();
+        assert!(
+            counted > seq_before,
+            "a counted press is a number the answer can name"
+        );
+
+        note_pin_press_answered(counted);
+        assert!(
+            pin_press_answered_seq() >= counted,
+            "the hook's answer covers the press it answered"
+        );
+
+        // The serving block is where the count lives, and putting a drained press back lands there.
+        let block = the_serving_facts();
+        let held = PIN_PRESSES.in_block(block).load(Ordering::Acquire);
+        requeue_presses(2);
+        assert!(
+            PIN_PRESSES.in_block(block).load(Ordering::Acquire) >= held + 2,
+            "the drained press is back on the count it was taken from"
+        );
+        let _ = take_presses();
+    }
+
+    /// **A counted press carries the moment it was pressed before its number goes up.** The snapshot
+    /// fields are written and marked present before `PIN_PRESS_SEQ` is bumped, so a reader that sees
+    /// the new number reads the press that number names; an unwritten snapshot is the zero value and
+    /// is marked absent (see `note_a_pin_press_at` and `pin_press_snapshot`).
+    #[test]
+    fn a_pin_press_snapshot_round_trips_through_the_run_facts() {
+        let _facts = the_input_facts();
+        let fresh = SeamFacts::new();
+        assert!(
+            !fresh.pin_press_has_snapshot.load(Ordering::Acquire),
+            "a run that has counted no press has no snapshot"
+        );
+        assert_eq!(fresh.pin_press_point.load(Ordering::Acquire), 0);
+        assert_eq!(fresh.pin_press_wheel_tick.load(Ordering::Acquire), 0);
+        assert!(!fresh.pin_press_keyboard_last.load(Ordering::Acquire));
+        assert!(!fresh.pin_press_explorer_fg.load(Ordering::Acquire));
+
+        assert_eq!(unpack_point(pack_point((-1234, 5678))), (-1234, 5678));
+        assert_eq!(unpack_point(pack_point((0, 0))), (0, 0));
+
+        let seq_before = pin_press_seq();
+        let wheel_before = wheel_ticks_seen();
+        note_a_pin_press_at((-42, 77), true);
+        let snapshot = pin_press_snapshot();
+        assert!(
+            snapshot.has_snapshot,
+            "the snapshot is marked present before the press is numbered"
+        );
+        assert_eq!(snapshot.point, (-42, 77));
+        assert!(snapshot.explorer_fg);
+        assert_eq!(snapshot.keyboard_last, keyboard_was_the_last_action());
+        assert_eq!(snapshot.wheel_tick, wheel_before);
+        assert!(pin_press_seq() > seq_before);
+    }
+
+    /// **A click's point and side are published before its ticket is bumped.** A reader that sees the
+    /// new ticket sees the click they belong to, and a run that has counted no click holds zeros (see
+    /// `note_a_click`).
+    #[test]
+    fn a_click_is_numbered_after_its_point_and_side_are_published() {
+        let _facts = the_input_facts();
+        let fresh = SeamFacts::new();
+        assert_eq!(fresh.click_ticket.load(Ordering::Acquire), 0);
+        assert_eq!(fresh.click_point.load(Ordering::Acquire), 0);
+        assert!(!fresh.click_outside_ours.load(Ordering::Acquire));
+
+        let before = click_ticket();
+        note_a_click((-12, 345), true);
+        assert_eq!(click_ticket(), before + 1);
+        assert_eq!(click_point(), (-12, 345));
+        assert!(click_outside_ours());
+
+        note_a_click((67, -8), false);
+        assert_eq!(click_ticket(), before + 2);
+        assert_eq!(click_point(), (67, -8));
+        assert!(!click_outside_ours());
     }
 }

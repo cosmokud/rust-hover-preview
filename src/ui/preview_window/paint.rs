@@ -18,6 +18,27 @@ thread_local! {
     static TOOLTIP_POPUP_PIXELS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Give back the GDI surfaces and pixel scratch this thread keeps between paints, once
+/// nothing of this app's is on screen (see `release_idle_surfaces`).
+pub(super) fn release_painted_surfaces() {
+    PLAYLIST_SURFACE.with(|cell| {
+        if let Ok(mut held) = cell.try_borrow_mut() {
+            *held = None;
+        }
+    });
+    TOOLTIP_POPUP_SURFACE.with(|cell| {
+        if let Ok(mut held) = cell.try_borrow_mut() {
+            *held = None;
+        }
+    });
+    TOOLTIP_POPUP_PIXELS.with(|cell| {
+        if let Ok(mut pixels) = cell.try_borrow_mut() {
+            pixels.clear();
+            pixels.shrink_to_fit();
+        }
+    });
+}
+
 pub(super) unsafe fn render_layered_preview(hwnd: HWND) {
     // **A pin is painted into the window the pin stands in**, and the handle a road carries is only
     // whichever window its message came to: the loop's own is the hover's, which a picture pin has put

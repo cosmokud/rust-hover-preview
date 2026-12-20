@@ -110,9 +110,18 @@ pub(super) struct PinUpdateWatch {
     /// The file the listing above last had selected, as the view's own selection pattern
     /// reported it, whoever has the foreground.
     pub(super) sel_selected: Option<PathBuf>,
-    /// When the selection above was last polled: the poll answers out of live shell objects
-    /// on every read, so it runs on its own cadence rather than on every tick.
-    pub(super) sel_polled_at: Option<Instant>,
+    /// The keyboard-walk ticket the selection read last saw, or nothing until the watch's first
+    /// tick: a key that walks the listing is one witness that reads the selection without a click
+    /// (see `PinUpdateWatch::selection_witness`).
+    pub(super) sel_keyboard_ticket: Option<u64>,
+    /// The wheel count the selection read last saw, or nothing until the watch's first tick. A
+    /// wheel notch that advances with no click or key witness means the list moved under a parked
+    /// hand, which is no pick, and marks `sel_needs_rebaseline`.
+    pub(super) sel_wheel_ticket: Option<u64>,
+    /// Whether the selection baseline has to be taken again before the next read: set by a
+    /// scroll with no click/key witness so the next real click or key re-baselines
+    /// `sel_place`/`sel_selected` rather than offering against a baseline read before the scroll.
+    pub(super) sel_needs_rebaseline: bool,
     /// Where the pointer was when the last press was read, and when it was read, or nothing
     /// where this watch has not seen one. It is what tells a press of its own from a later press
     /// inside the same gesture — one gesture is two presses at one spot in one window of time,
@@ -122,6 +131,15 @@ pub(super) struct PinUpdateWatch {
     /// nothing: a spot with no clock beside it is a spot that is never past, so every press
     /// after it at that pixel is read as part of a gesture that ended long ago.
     pub(super) press_point: Option<(POINT, Instant)>,
+}
+
+/// What a tick's selection read is owed (see `PinUpdateWatch::selection_witness`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SelectionWitness {
+    /// A click this tick selected the file: read it and offer it as the click's pick.
+    Click,
+    /// A key walked the listing since the last tick: read it and offer a changed selection.
+    Keyboard,
 }
 
 /// A click in hand: the three things that are always said of it together — when it was read,
@@ -171,6 +189,7 @@ impl PinUpdateWatch {
     /// the tick a click that lands as a pin takes the focus away from Explorer, or as Explorer takes
     /// it back, is asked about, with the shell not yet answering for the listing under it. Such a
     /// click is held and asked again while the hand stays where it left it (see `pending`).
+    #[allow(clippy::too_many_arguments)] // The watch, the tick's input, and the two readings the loop already holds.
     pub(super) fn follow(
         &mut self,
         resolver: &mut ItemResolver,
@@ -179,6 +198,8 @@ impl PinUpdateWatch {
         hover_delay_ms: u64,
         last_focus_probe: &mut Instant,
         focus_move: FocusMoveInput,
+        explorer_foreground: bool,
+        showing: Option<&Path>,
     ) {
         let now = Instant::now();
 
@@ -186,21 +207,21 @@ impl PinUpdateWatch {
         // takes the witness away, and a tick that takes it away has to be a tick that keeps it taken
         // (see `walk_at`).
         self.note_focus_move(focus_move, now);
-        let Some(showing) = pinned_path() else {
+        let Some(showing) = showing else {
             // Nothing is pinned, so there is nothing to show anybody: the watch starts again from
             // what the next pin is showing (see `showing`).
             *self = Self::default();
             return;
         };
 
-        if self.showing.as_ref() != Some(&showing) {
+        if self.showing.as_deref() != Some(showing) {
             // A pin taken up, and a pin shown another file — by this watch, or by a key the preview
             // loop answered in between. What a swap from here is measured against is the file the
             // pin has now, and the tick is not abandoned over it: the press bits this tick was
             // given have already been spent by the read above, so a watch that returned here would
             // drop the very pick they are the answer to — which is a click on the file the pin is
             // being swapped to, arriving on the tick the swap is noticed on.
-            self.note_shown(&showing);
+            self.note_shown(showing);
         }
 
         // Where this app's own window stands, taken before anything about the pointer is: a pin
@@ -211,21 +232,6 @@ impl PinUpdateWatch {
         let Some(&pointer) = pointer else {
             return;
         };
-
-        // What is under the pointer is asked about only where a listing can be: the pinned window
-        // is this app's own and stands over the listing the file was picked in, and neither the
-        // desktop nor a player of this app's own is a file anybody picked.
-        let over_explorer = is_cursor_over_explorer_full(pointer.window);
-
-        // Whether this app's own window is what the pointer is on. A pinned window stands over
-        // the listing it came from, and it stands over it *where the files are* — a click that
-        // lands on it is a click on the listing underneath, and a listing is what is being read
-        // for it. Left out, every such click answers "there is no listing here" and is asked
-        // again against the same answer until its hold runs out, which is the whole of why the
-        // first click after a pin was focused did nothing and the next one worked: whether the
-        // spot the hand was on happened to be under the window or beside it (see
-        // `click_is_over_a_listing`).
-        let over_our_own = is_our_own_window(pointer.window);
 
         // How far the hand has come since the last tick of the watch, by the tolerance the hover
         // machinery measures a move with. The first tick of a watch has nothing to measure against,
@@ -251,12 +257,36 @@ impl PinUpdateWatch {
             self.probed = false;
         }
 
+        let clicked = focus_move.clicked;
+
         // What the press was read on, on both ticks: a menu or flyout is chrome, whether it is the
         // shell's own popup over its rows or this app's panel over them (see
         // `window_is_menu_popup_chrome`), and the press bit is spent on whichever tick finds it.
-        let current_is_chrome = window_is_menu_popup_chrome(pointer.window);
-        let previous_was_chrome = previous_window.is_some_and(window_is_menu_popup_chrome);
-        let clicked = focus_move.clicked;
+        // The class lookups are only needed by a press (pick and trace) and are skipped on the
+        // no-click ticks between.
+        let (current_is_chrome, previous_was_chrome) = if clicked {
+            (
+                window_is_menu_popup_chrome(pointer.window),
+                previous_window.is_some_and(window_is_menu_popup_chrome),
+            )
+        } else {
+            (false, false)
+        };
+
+        // Whether this app's own window is what the pointer is on. A pinned window stands over
+        // the listing it came from, and it stands over it *where the files are* — a click that
+        // lands on it is a click on the listing underneath, and a listing is what is being read
+        // for it. Left out, every such click answers "there is no listing here" and is asked
+        // again against the same answer until its hold runs out, which is the whole of why the
+        // first click after a pin was focused did nothing and the next one worked: whether the
+        // spot the hand was on happened to be under the window or beside it (see
+        // `click_is_over_a_listing`). Asked only of a press or a held click (the pending retry),
+        // the only two readings that consult it.
+        let over_our_own = if clicked || self.pending.is_some() {
+            is_our_own_window(pointer.window)
+        } else {
+            false
+        };
 
         // A press on one of the pin's own buttons — the caption's, or a sound's card's — is the
         // pin's own button, not a pick of the file the chrome is drawn over: the hook reads a press
@@ -332,8 +362,21 @@ impl PinUpdateWatch {
             .map(|at| at.elapsed() >= Duration::from_millis(hover_delay_ms))
             .unwrap_or(false);
         let hovered = a_rest_is_a_hover(on_hover, self.arrived, self.probed, settled);
+
+        // What is under the pointer is asked about only where a listing can be: the pinned window
+        // is this app's own and stands over the listing the file was picked in, and neither the
+        // desktop nor a player of this app's own is a file anybody picked. Only a click, a hover
+        // that is due, or a held click reads it here; the selection read asks for itself when a
+        // click or keyboard witness says so (see `follow_selection`).
+        let over_explorer_known = if clicked || hovered || self.pending.is_some() {
+            Some(is_cursor_over_explorer_full(pointer.window))
+        } else {
+            None
+        };
+        let over_explorer = over_explorer_known.unwrap_or(false);
+
         // Read by the tick that hands the watch its input rather than here, because the press bit is
-        // the one thing about a click that can only be read once a tick (see `focus_move_input`).
+        // the one thing about a click that can only be read once a tick (see `pinned_mouse_buttons`).
         //
         // A press the hand has not moved for, and that landed inside the machine's own
         // double-click window of the press before it, is another press of a gesture it has
@@ -387,7 +430,7 @@ impl PinUpdateWatch {
         if clicked {
             note_pin_click!(
                 "press read  fg {}  at {},{}  win {}  prev win {}  gone {}  chrome {}/{}",
-                is_foreground_explorer() as u8,
+                explorer_foreground as u8,
                 pointer.point.x,
                 pointer.point.y,
                 window_class_of(pointer.window),
@@ -517,11 +560,11 @@ impl PinUpdateWatch {
             if let Some(path) = resolved_path {
                 // What was resolved is answered whatever it turned out to be — a file nothing can
                 // be shown for is one of them — so there is nothing here left to ask about again.
-                let offered = self.offer(&path, &showing);
-                self.answer_click(&path, &showing, pick, now, pointer.point);
+                let offered = self.offer(&path, showing);
+                self.answer_click(&path, showing, pick, now, pointer.point);
                 trace_click(
                     &pointer,
-                    &showing,
+                    showing,
                     over_explorer,
                     pick,
                     Some(&path),
@@ -542,7 +585,7 @@ impl PinUpdateWatch {
                 });
                 trace_click(
                     &pointer,
-                    &showing,
+                    showing,
                     over_explorer,
                     true,
                     None,
@@ -581,7 +624,7 @@ impl PinUpdateWatch {
                     self.pending = None;
                     trace_click(
                         &pointer,
-                        &showing,
+                        showing,
                         over_explorer,
                         false,
                         None,
@@ -621,11 +664,11 @@ impl PinUpdateWatch {
                             if path.is_dir() {
                                 pin_press_was_not_a_pick(press_frame(&pointer));
                             }
-                            let offered = self.offer(&path, &showing);
-                            self.answer_click(&path, &showing, clicked, now, pointer.point);
+                            let offered = self.offer(&path, showing);
+                            self.answer_click(&path, showing, clicked, now, pointer.point);
                             trace_click(
                                 &pointer,
-                                &showing,
+                                showing,
                                 over_explorer,
                                 false,
                                 Some(&path),
@@ -635,7 +678,7 @@ impl PinUpdateWatch {
                         }
                         None => trace_click(
                             &pointer,
-                            &showing,
+                            showing,
                             over_explorer,
                             false,
                             None,
@@ -653,7 +696,7 @@ impl PinUpdateWatch {
         // another file is a file the user picked as surely as one a click selected: another folder,
         // another tab and another window move the focus onto an item as well, and those are moves
         // this setting does not follow.
-        if !is_foreground_explorer() {
+        if !explorer_foreground {
             self.focused_listing_item = false;
             self.press_on_no_item = false;
         } else if last_focus_probe.elapsed() >= Duration::from_millis(KEYBOARD_FOCUS_PROBE_MS) {
@@ -702,7 +745,7 @@ impl PinUpdateWatch {
 
                     if by_key || by_click {
                         if let Some(path) = resolve_focused_item_to_path(resolver, &focused) {
-                            let offered = self.offer(&path, &showing);
+                            let offered = self.offer(&path, showing);
 
                             // Which of the two readings answered is the one thing a click lost to the
                             // wrong reading cannot say for itself, so it is written down where a
@@ -727,7 +770,12 @@ impl PinUpdateWatch {
         // this runs on every such tick rather than only where the press or the focus above
         // answered (see `PinUpdateWatch::follow_selection`).
         if !on_hover {
-            self.follow_selection(resolver, &pointer, &showing, over_explorer, pick);
+            // The selection read's `is_cursor_over_explorer_full` is asked only when a click or
+            // keyboard witness is due: on the ticks between, `over_explorer_known` is absent and
+            // the closure is not called.
+            self.follow_selection(resolver, &pointer, showing, pick, || {
+                over_explorer_known.unwrap_or_else(|| is_cursor_over_explorer_full(pointer.window))
+            });
         }
     }
 
@@ -810,6 +858,9 @@ impl PinUpdateWatch {
             // change, and still a pick (see `PinUpdateWatch::follow_selection`).
             next.sel_place = self.sel_place.clone();
             next.sel_selected = self.sel_selected.clone();
+            next.sel_keyboard_ticket = self.sel_keyboard_ticket;
+            next.sel_wheel_ticket = self.sel_wheel_ticket;
+            next.sel_needs_rebaseline = self.sel_needs_rebaseline;
         }
 
         *self = next;
@@ -1092,33 +1143,31 @@ impl PinUpdateWatch {
     /// before the shell has caught up with it and the focus is not read until Explorer is in
     /// front again.
     ///
-    /// Nothing is asked where the pointer is not over Explorer at all: the selection of a
-    /// listing the hand is not in is not a file anybody just picked. Nothing is asked twice
-    /// a dozen times a second either: the poll runs on its own cadence, and a click schedules
-    /// a read outside it (see `PIN_SELECTION_POLL_MS`).
+    /// **The selection is read only on a witness, never on a clock.** A click the mouse hook saw
+    /// or a key the keyboard hook saw walk the listing is what a pick is made of; a wheel notch is
+    /// not a witness, because it moves the list under a parked hand without selecting anything, so
+    /// a tick with no click or key witness reads nothing and offers nothing (see
+    /// `PinUpdateWatch::selection_witness`). Nothing is asked where the pointer is not over
+    /// Explorer at all either: the selection of a listing the hand is not in is not a file anybody
+    /// just picked.
     fn follow_selection(
         &mut self,
         resolver: &mut ItemResolver,
         pointer: &PointerTick,
         showing: &Path,
-        over_explorer: bool,
         clicked: bool,
+        over_explorer: impl FnOnce() -> bool,
     ) {
-        if !over_explorer {
+        let Some(witness) = self.selection_witness(
+            clicked,
+            crate::app::seam::last_keyboard_action(),
+            crate::app::seam::wheel_ticks_seen(),
+        ) else {
+            return;
+        };
+        if !over_explorer() {
             return;
         }
-
-        let now = Instant::now();
-        let due = self
-            .sel_polled_at
-            .map(|at| {
-                now.saturating_duration_since(at) >= Duration::from_millis(PIN_SELECTION_POLL_MS)
-            })
-            .unwrap_or(true);
-        if !clicked && !due {
-            return;
-        }
-        self.sel_polled_at = Some(now);
 
         // The place is what a pick in this listing is told apart from a listing that replaced
         // it by, and it is read without the folder walk the hover's own place pays for: the
@@ -1131,6 +1180,7 @@ impl PinUpdateWatch {
         };
         let selected = selected_file_in_view(resolver, pointer);
 
+        let clicked = witness == SelectionWitness::Click;
         if let Some(path) = self.note_selection(place, selected, clicked) {
             // A folder the listing holds selected is not a file the pin can show, and a click
             // that selected one picked no file: the pin goes back behind the listing the click
@@ -1143,6 +1193,52 @@ impl PinUpdateWatch {
             }
             self.offer(&path, showing);
         }
+    }
+
+    /// Whether this tick reads the listing's selection, from the two witnesses the hooks count: a
+    /// click the mouse hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`) and a
+    /// keyboard walk the keyboard hook saw (see `app::seam::last_keyboard_action`).
+    ///
+    /// A wheel notch is no witness: it moves the list under a parked hand without picking
+    /// anything, so a tick with no click or key witness and a wheel that advanced reads nothing and
+    /// offers nothing, and marks the baseline for a fresh read on the next real witness. The first
+    /// tick of a watch is a baseline for both witnesses, so nothing that happened before the pin
+    /// went up is a pick while it is up.
+    pub(super) fn selection_witness(
+        &mut self,
+        clicked: bool,
+        keyboard_ticket: u64,
+        wheel_ticket: u64,
+    ) -> Option<SelectionWitness> {
+        let keyboard_advanced = self
+            .sel_keyboard_ticket
+            .is_some_and(|seen| keyboard_ticket != seen);
+        let wheel_advanced = self
+            .sel_wheel_ticket
+            .is_some_and(|seen| wheel_ticket != seen);
+
+        self.sel_keyboard_ticket = Some(keyboard_ticket);
+        self.sel_wheel_ticket = Some(wheel_ticket);
+
+        if !clicked && !keyboard_advanced {
+            if wheel_advanced {
+                self.sel_needs_rebaseline = true;
+            }
+            return None;
+        }
+
+        let rebaseline = self.sel_needs_rebaseline;
+        if rebaseline {
+            self.sel_place = None;
+            self.sel_selected = None;
+            self.sel_needs_rebaseline = false;
+        }
+
+        Some(if clicked {
+            SelectionWitness::Click
+        } else {
+            SelectionWitness::Keyboard
+        })
     }
 
     /// Note what the listing under the pointer has selected, and answer which file the pin is

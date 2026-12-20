@@ -1,90 +1,96 @@
-//! How long Explorer has been out of reach, which is what bounds an engine set to
+//! How long since the last hover, preview or pin activity, which is what bounds an engine set to
 //! `Until away` — the `Engine → Away Timer` setting — and, for a user who asked for it, every
 //! cache this app keeps in RAM.
 //!
-//! The count is kept here rather than by the engines because only the Explorer hook can
-//! answer it, and it answers it already: out of reach is every Explorer window minimized, or
-//! every one of them behind the region a maximized or fullscreen window in front covers, on
-//! any display — the same classification the hook makes for its own sleeps, which is where
-//! the multimonitor rule lives (`ExplorerState`). So the hook writes what it found once a
-//! pass and the engines read it on the look they already take, and nothing here polls, wakes
-//! anything or starts a thread of its own: this decides when an engine that is not being used
-//! is let go, and when what a sweep of a folder left behind is given back.
+//! The clock is the last real hover/preview/pin event the run saw, kept in the run's own facts so
+//! that the process that saw the event and the process that keeps an engine warm for it read one
+//! number (see `seam::LAST_ACTIVITY_UNIX_MS`). It is a wall clock rather than an `Instant` because
+//! the two ends may be two processes; it is written by `note_activity` where a preview is shown,
+//! changed or taken down — a preview that simply stands open stamps nothing, so the timer runs
+//! out over a window left alone and the engines still drawing it are spared by their own guards.
 //!
-//! What it is not is a measure of input. A user who is sitting still in Explorer is a user
-//! whose engines are being kept for hovers they may yet make, and a mouse that has not moved
-//! says nothing about the window in front of it; the window state above says all of it.
-//!
-//! Nothing is written to disk and nothing outlives the run. A run starts with the user
-//! present, and whatever is warm when it ends is ended by the run itself.
+//! Nothing is written to disk and nothing outlives the run. A run starts with no activity
+//! recorded, which answers as a user who is present rather than one who is away.
 
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-use once_cell::sync::Lazy;
 
 use crate::app::seam;
 use crate::config::config::DEFAULT_AFK_TIMER_SECS;
 use crate::CONFIG;
 
-/// When the last Explorer window stopped being reachable, or `None` while one is.
-///
-/// `None` is also how a run starts and how a machine whose hook has not looked yet reads:
-/// the app never lets an engine go on a clock it has not watched start.
-static AWAY_SINCE: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
-
-/// Whether the away time has run out, as the hook last read it for the run's other processes.
-///
-/// Record whether any Explorer window is reachable, as the hook found it.
-///
-/// The instant is kept across calls rather than restarted on every one, so what the clock
-/// measures is the whole time away and not the time since the last look.
-pub(crate) fn note_explorer_reachable(reachable: bool) {
-    if let Ok(mut away_since) = AWAY_SINCE.lock() {
-        if reachable {
-            *away_since = None;
-        } else if away_since.is_none() {
-            *away_since = Some(Instant::now());
-        }
-    }
-
-    // Published here rather than where the state is read, so that the two answers cannot disagree:
-    // the clock an engine is let go by and the clock a cache is flushed by are one clock read
-    // twice, and a viewer told the second one alone would be flushing on a time the tray is not
-    // letting engines go on.
-    seam::AWAY.store(expired(), Ordering::Release);
+/// Note that the user has just hovered, previewed or pinned a file: the clock the away timer
+/// counts from starts now.
+pub(crate) fn note_activity() {
+    seam::LAST_ACTIVITY_UNIX_MS.store(seam::unix_millis(), Ordering::Release);
 }
 
-/// Whether Explorer has been out of reach for longer than `afk_timer_seconds` names.
+/// Whether the run has gone longer than `afk_timer_seconds` without hover/preview/pin activity.
 ///
-/// The setting is read from the configuration each time rather than captured, so an edit
-/// applies to engines that are already warm — the same reason the idle times are read live.
-/// A run that has not been told anything yet, or a user who is present, has not been away:
-/// both answer `false`.
-pub(crate) fn expired() -> bool {
-    let since = AWAY_SINCE.lock().ok().and_then(|away_since| *away_since);
-
-    let Some(since) = since else {
+/// The setting is read from the configuration each time rather than captured, so an edit applies
+/// to engines that are already warm — the same reason the idle times are read live. A run that
+/// has recorded no activity yet has not been away: `last == 0` answers `false`.
+pub(crate) fn the_run_is_away() -> bool {
+    let last = seam::LAST_ACTIVITY_UNIX_MS.load(Ordering::Acquire);
+    if last == 0 {
         return false;
-    };
+    }
 
     let seconds = CONFIG
         .lock()
         .map(|config| config.afk_timer_seconds)
         .unwrap_or(DEFAULT_AFK_TIMER_SECS);
 
-    since.elapsed() >= Duration::from_secs(seconds)
+    seam::unix_millis().saturating_sub(last) >= seconds.saturating_mul(1000)
 }
 
-/// Whether the away timer has run out as the run last published it, which is the answer a process
-/// that holds no clock of its own can take.
-///
-/// **The clock above is only readable by the process that holds it.** The hook that watches Explorer
-/// is the tray's, and the caches the away timer flushes are the viewer's — a process that never sees
-/// an Explorer window and so can never answer this for itself. What crosses is the answer rather
-/// than the instant: `Instant` is this process's own and means nothing in another, so the hour the
-/// hook reads is published as the one bit a viewer acts on (see `seam::AWAY`).
-pub(crate) fn the_run_is_away() -> bool {
-    seam::AWAY.load(Ordering::Acquire)
+#[cfg(test)]
+/// Stand the activity clock at `ms` milliseconds since the epoch, for tests that need the away
+/// timer to have run out without sleeping.
+pub(crate) fn note_activity_at_unix_ms(ms: u64) {
+    seam::LAST_ACTIVITY_UNIX_MS.store(ms, Ordering::Release);
+}
+
+#[cfg(test)]
+/// Forget that any activity was recorded, the way a fresh run starts.
+pub(crate) fn reset_activity_for_test() {
+    seam::LAST_ACTIVITY_UNIX_MS.store(0, Ordering::Release);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh run has recorded nothing and is not away; activity stamps the wall clock and brings
+    /// it back; a backdated stamp makes it away.
+    #[test]
+    fn the_away_timer_counts_from_the_last_recorded_activity() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let timer = CONFIG
+            .lock()
+            .map(|config| config.afk_timer_seconds)
+            .unwrap_or(DEFAULT_AFK_TIMER_SECS);
+        if let Ok(mut config) = CONFIG.lock() {
+            config.afk_timer_seconds = 60;
+        }
+
+        reset_activity_for_test();
+        assert!(!the_run_is_away(), "a fresh run has not been away");
+
+        note_activity();
+        assert!(
+            !the_run_is_away(),
+            "activity just recorded is a user present"
+        );
+
+        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+        assert!(the_run_is_away(), "the timer has run out");
+
+        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(59_000));
+        assert!(!the_run_is_away(), "and just inside it has not");
+
+        if let Ok(mut config) = CONFIG.lock() {
+            config.afk_timer_seconds = timer;
+        }
+        reset_activity_for_test();
+    }
 }

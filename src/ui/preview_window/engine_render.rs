@@ -313,6 +313,18 @@ fn external_engine_for_kind(path: &Path, kind: Option<PreviewType>) -> Option<Of
     }
 }
 
+/// Whether LibreOffice is the renderer asked for this file's page: a document of its own lists,
+/// or an Office document whose engine is LibreOffice rather than one of the others.
+///
+/// The same routing `libre_render_is_due` and `request_libre_render` ask, so an engine kept warm
+/// is spared for exactly the documents it would be asked to draw.
+pub(crate) fn libreoffice_draws(path: &Path) -> bool {
+    matches!(
+        external_engine_for(path),
+        Some((OfficeEngine::LibreOffice, _))
+    )
+}
+
 /// Whether the renderer behind `engine` is installed to be asked.
 fn external_engine_available(engine: OfficeEngine) -> bool {
     match engine {

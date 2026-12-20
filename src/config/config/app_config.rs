@@ -39,7 +39,8 @@ use super::setting_types::{
     DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
     DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
-    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
+    DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
     DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
@@ -150,6 +151,11 @@ pub struct AppConfig {
     pub pin_enabled: bool,
     /// Whether a pinned window stays always on top of other windows.
     pub pin_always_on_top: bool,
+    /// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
+    /// window of its own keeps the answer it was detached with until the row beneath `Enable`
+    /// is ticked (see `DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW` and
+    /// `Pin Mode → Always on Top → Affect Detached Window`).
+    pub pin_always_on_top_affect_detached_window: bool,
     /// The key that pins the preview on screen, by name — the same spellings the
     /// trigger key accepts, since both are read by the same table.
     pub pin_key: String,
@@ -815,12 +821,11 @@ pub struct AppConfig {
     /// pin and close with it — so beginning another Full Mode pin skips the browser start
     /// while a kept environment is warm (see `pdf_viewer`).
     pub webview_pdf_idle: EngineIdle,
-    /// How long Explorer has to be out of reach before an engine set to `Away` is let go,
-    /// which is the tray's `Engine → AFK Timer` setting.
+    /// How long the run may go without hover, preview or pin activity before an engine set to
+    /// `Away` is let go, which is the tray's `Engine → AFK Timer` setting.
     ///
-    /// It is the whole of what bounds such an engine: one is kept while an Explorer window
-    /// is reachable and let go once none has been for this long, whatever its idle time
-    /// says (see `app::afk`).
+    /// It is the whole of what bounds such an engine: one is kept while activity is recent and
+    /// let go once the last activity is this old, whatever its idle time says (see `app::afk`).
     pub afk_timer_seconds: u64,
     /// How long an external converter is given before its give-up bound ends it, in seconds:
     /// the one bound every converter reads — LibreOffice, the Office command-line engines,
@@ -847,11 +852,12 @@ pub struct AppConfig {
     /// `Performance → Memory → Respect Away Timer`.
     ///
     /// **It is the row that turns `Engine → Away Timer` from a rule about processes into a rule
-    /// about memory.** An engine set to `Away` is a process let go once Explorer has been out of
-    /// reach for that long; with this on, the same moment is the one the decoded frames, the runs
-    /// a pinned picture was walked into, and the caches under `Others` are given back in — because
-    /// what they hold is memory for a hover nobody is there to make. Off, the timer bounds the
-    /// engines alone, which is what the app did before the row existed (see `app::away_flush`).
+    /// about memory.** An engine set to `Away` is a process let go once the run has gone that long
+    /// without hover, preview or pin activity; with this on, the same moment is the one the decoded
+    /// frames, the runs a pinned picture was walked into, and the caches under `Others` are given
+    /// back in — because what they hold is memory for a hover nobody is there to make. Off, the
+    /// timer bounds the engines alone, which is what the app did before the row existed (see
+    /// `app::away_flush`).
     ///
     /// Nothing on screen is ever taken by it: a window of this app's that is up — pinned,
     /// minimized, put away as a bubble, or detached into a process of its own — is a picture its
@@ -1032,6 +1038,8 @@ impl Default for AppConfig {
             trigger_key_affect_pin_mode: DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE,
             pin_enabled: true,
             pin_always_on_top: DEFAULT_PIN_ALWAYS_ON_TOP,
+            pin_always_on_top_affect_detached_window:
+                DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
             pin_key: "mouse3,space".to_string(),
             pin_minimize_to: DEFAULT_PIN_MINIMIZE_TO,
             pin_out_of_focus: DEFAULT_PIN_OUT_OF_FOCUS,

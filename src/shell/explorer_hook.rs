@@ -68,7 +68,7 @@ use crate::app::engine_processes;
 use crate::app::seam::{
     a_cold_pin_promotion_is_owed, a_pin_press_is_undrained, cursor_preview_hover, hide_preview,
     monitor_dpi_from_point, note_engine_page_drag, pin_button_covers, pin_press_was_not_a_pick,
-    pinned_path, pointer_item_box, pointer_item_holds, press_pinned_preview, preview_pointer_hold,
+    pointer_item_box, pointer_item_holds, press_pinned_preview, preview_pointer_hold,
     preview_screen_rect, preview_stall_ms, preview_window_rect, publish_pin_media_press,
     publish_pointer_item_box, request_pin_end, request_pin_menu_dismiss, send_preview,
     show_preview, show_preview_keyboard, take_pin_handed_off, take_pin_menu_pressed,
@@ -143,11 +143,20 @@ use main_loop::a_standing_pin_is_followed;
 #[cfg(test)]
 pub(crate) use main_loop::answer_what_the_preview_side_asked;
 #[cfg(test)]
+use main_loop::held_back_sleep_ms;
+#[cfg(test)]
 use main_loop::previews_are_held_back;
 pub use main_loop::run_explorer_hook;
+#[cfg(test)]
+use main_loop::{
+    cold_pin_choice, cold_pin_press_plan, pin_update_follows_hover, ColdPinChoice,
+    ColdPinPressPlan, ColdPinRead,
+};
 pub(crate) use probe_trace::window_class_of;
 pub use view_sort::note_explorer_restart;
-pub(crate) use view_sort::{view_sort_of, SortKey, ViewSort};
+pub(crate) use view_sort::{
+    view_sort_of, SortKey, ViewSort, KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS,
+};
 pub(crate) use window_state::{
     a_press_puts_us_behind, a_window_of_ours_stands, is_foreground_explorer,
     our_window_stands_over_everything, press_counts_elsewhere, press_is_inside_ours,

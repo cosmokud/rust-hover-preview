@@ -533,8 +533,8 @@ pub(super) fn spawn_load_worker(
                 };
 
                 while pending.is_none() && RUNNING.load(Ordering::Acquire) {
-                    pending = match cvar.wait_timeout(pending, Duration::from_millis(200)) {
-                        Ok((guard, _)) => guard,
+                    pending = match cvar.wait(pending) {
+                        Ok(guard) => guard,
                         Err(_) => return,
                     };
                 }

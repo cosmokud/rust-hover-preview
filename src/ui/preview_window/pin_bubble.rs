@@ -10,8 +10,9 @@
 
 use super::*;
 // The one call a window's own minimize is asked for with: a pin put away into the taskbar is the pin's
-// window minimized, rather than a window hidden (see `collapse_pin_to`).
-use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+// window minimized, rather than a window hidden (see `collapse_pin_to`). And the style word that lets
+// the Shell's Show Desktop minimize the bubble, so a collapsed pin is still found in the taskbar.
+use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WS_MINIMIZEBOX};
 
 /// The class the round bubble a collapsed pin leaves is created from.
 pub(super) const PIN_BUBBLE_CLASS: PCWSTR = w!("RustHoverPreviewPinBubble");
@@ -1979,6 +1980,14 @@ pub(super) fn destroy_pin_bubble() -> bool {
         *drag = None;
     }
     let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    let retired = RETIRED_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    if retired != 0 && unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
+        // The window the last pin's end retired, for a process about to exit: put it away with the
+        // bubble this exit found, or instead of one there is none of.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(retired as *mut _))
+        };
+    }
     if hwnd == 0 {
         return false;
     }
@@ -2110,7 +2119,7 @@ pub(super) fn bubble_box_on_screen() -> Option<ScreenRegion> {
     }
 
     let hwnd = HWND(hwnd as *mut _);
-    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
         return None;
     }
 
@@ -2141,10 +2150,67 @@ pub(super) fn showing_bubble_window() -> Option<HWND> {
     unsafe { IsWindowVisible(hwnd).as_bool().then_some(hwnd) }
 }
 
+/// Whether the round bubble a collapsed pin left is a window the Shell has minimized with the
+/// desktop — `Win`+`D`, or the taskbar's own minimize on its button. It is still visible and it is
+/// iconic, which is the one form of it that owes the taskbar a button (see
+/// `pin_taskbar::a_button_is_owed` and `keep_the_stand_in_up`).
+pub(super) fn bubble_is_minimized() -> bool {
+    let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return false;
+    }
+
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe { IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
+}
+
+/// The bubble window a pin's end hid after withdrawing the published handle (see
+/// `pin_window::end_pin`): kept for the next bubble to reuse while it is still a window, and
+/// destroyed with the rest when the preview loop exits.
+static RETIRED_BUBBLE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Withdraw the published bubble handle for a pin that has ended, keeping the window itself for
+/// reuse where it was hidden by the road that owns it.
+///
+/// A bubble the watchdog's own thread hides asynchronously is not kept: its hide may still be in
+/// flight when the next bubble shows, and a hide landing on a reused window would put the new bubble
+/// away. Only a handle that is still a window is kept — a test's stand-in or a dead handle is simply
+/// forgotten.
+pub(super) fn retire_the_bubble_window(hidden: bool) {
+    let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    if hidden && hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)) }.as_bool() {
+        RETIRED_BUBBLE_HWND.store(hwnd, Ordering::SeqCst);
+    }
+}
+
+/// Hide the bubble window a watchdog's end is leaving, without the published handle: the hide runs
+/// on a thread of its own after the handle was withdrawn (see `retire_the_bubble_window`).
+pub(super) fn hide_this_bubble_window(hwnd: isize) {
+    if let Ok(mut menu) = BUBBLE_MENU.lock() {
+        *menu = None;
+    }
+    if hwnd == 0 {
+        return;
+    }
+
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+    }
+}
+
 /// The bubble's window, created once for the run: a layered popup that never takes focus and is
-/// never in the taskbar, exactly as the preview window itself is.
+/// kept out of the taskbar while it is up, exactly as the preview window itself is. `WS_MINIMIZEBOX`
+/// is what lets the Shell's Show Desktop minimize it, so a pin put away into its bubble is still
+/// found in the taskbar (see `bubble_is_minimized`).
 pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
-    let existing = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    let mut existing = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    if existing == 0 {
+        let retired = RETIRED_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+        if retired != 0 && unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
+            PIN_BUBBLE_HWND.store(retired, Ordering::SeqCst);
+            existing = retired;
+        }
+    }
     if existing != 0 {
         let hwnd = HWND(existing as *mut _);
         // Asked again on the road that finds it already made, so that a bubble this app had before it
@@ -2158,7 +2224,7 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
         WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
         PIN_BUBBLE_CLASS,
         w!("Pinned preview"),
-        WS_POPUP,
+        WS_POPUP | WS_MINIMIZEBOX,
         0,
         0,
         1,

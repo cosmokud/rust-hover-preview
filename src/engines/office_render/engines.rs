@@ -90,6 +90,31 @@ pub(super) struct Engine {
     abandoned: bool,
 }
 
+/// Whether an engine of `app_kind` is let go: `idle` has expired and, where that is the away
+/// timer, the local preview is not showing a document of the family.
+///
+/// `Away` spares the family the hover or pin on this process's screen is drawn by; an unused
+/// sibling family is still let go. `Seconds` and `Indefinite` keep their own answers unchanged.
+pub(super) fn the_engine_is_idle(
+    idle: EngineIdle,
+    app_kind: OfficeApp,
+    idle_for: Duration,
+) -> bool {
+    idle.has_expired(idle_for)
+        && !(idle == EngineIdle::Away && a_local_preview_shows_family(app_kind))
+}
+
+/// Whether this process's own preview — the hover or the pin on its screen — is showing a
+/// document of `app_kind`'s family.
+///
+/// **This process's preview only**, so a detached window spares the engine its own pin is drawn
+/// by and never one another process is showing.
+fn a_local_preview_shows_family(app_kind: OfficeApp) -> bool {
+    crate::ui::preview_window::a_local_preview_shows(|path| {
+        crate::formats::office_formats::app_for(path) == Some(app_kind)
+    })
+}
+
 impl Engine {
     pub(super) fn create(app_kind: OfficeApp) -> Option<Self> {
         // What is running before the instance is created, so the process this app
@@ -233,16 +258,16 @@ impl Engine {
     /// Whether this engine has been kept as long as the settings say it may be.
     ///
     /// Two rules, one per value of the family's TTL setting. An engine set to `Away` is let go
-    /// once no Explorer window has been reachable for the AFK timer, with its idle time not
-    /// consulted at all — what an idle time is for is the memory an engine holds while the user
-    /// is elsewhere, and that is the question the AFK timer asks; any other value is the idle
-    /// time the engine is kept by, and `Indefinitely` one that never has.
+    /// once the run has gone the AFK timer without hover, preview or pin activity, with its idle
+    /// time not consulted at all — except for the family the local hover or pin preview is still
+    /// showing, which is spared while it stays on screen; any other value is the idle time the
+    /// engine is kept by, and `Indefinitely` one that never has.
     ///
     /// What is let go of is the engine rather than what it drew: a rendered page is held in
     /// `RENDERS` and not in the automation object, so a preview on screen stays on screen
     /// while the engine that produced it goes.
     fn is_idle(&self) -> bool {
-        engine_idle().has_expired(self.idle_since.elapsed())
+        the_engine_is_idle(engine_idle(), self.app_kind, self.idle_since.elapsed())
     }
 
     /// Let go of an engine that has just refused a page.

@@ -108,35 +108,111 @@ fn office_engine_idle_expires_on_its_own_clock() {
 }
 
 /// `Away` is the one value the engine's own clock does not answer: what bounds it is the away
-/// timer, so it is idle the moment Explorer has been out of reach for that long and not a
-/// moment before — however long the engine itself has been sitting there.
+/// timer, the time since the run's last hover, preview or pin activity, so it expires once that
+/// has run out and not before — however long the engine itself has been sitting there.
 #[test]
 fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
     use crate::app::afk;
+    use crate::app::seam;
     use crate::CONFIG;
 
+    // The activity clock and the published answer are one set for the whole process, as is the
+    // room the preview tests take while they read it.
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
     let year = Duration::from_secs(365 * 24 * 60 * 60);
-
-    // A user who is here is a user whose engines are kept for hovers they may yet make.
-    afk::note_explorer_reachable(true);
-    assert!(!EngineIdle::Away.has_expired(year));
 
     let timer = CONFIG
         .lock()
         .map(|config| config.afk_timer_seconds)
         .unwrap();
     if let Ok(mut config) = CONFIG.lock() {
-        config.afk_timer_seconds = 0;
+        config.afk_timer_seconds = 60;
     }
 
-    // Away, with the timer at nothing: out of reach is already long enough.
-    afk::note_explorer_reachable(false);
-    assert!(EngineIdle::Away.has_expired(Duration::ZERO));
+    // A fresh run has recorded no activity, which answers as a user who is present.
+    afk::reset_activity_for_test();
+    assert!(!EngineIdle::Away.has_expired(year));
+
+    // Activity just recorded is a user at the keyboard: the engine is kept however long it has stood.
+    afk::note_activity();
+    assert!(!EngineIdle::Away.has_expired(year));
+
+    // Just inside the timer is still a user present; at the boundary it has run out.
+    let now = seam::unix_millis();
+    afk::note_activity_at_unix_ms(now.saturating_sub(59_000));
+    assert!(
+        !EngineIdle::Away.has_expired(year),
+        "the timer has not run out a second before it"
+    );
+    afk::note_activity_at_unix_ms(now.saturating_sub(60_000));
+    assert!(
+        EngineIdle::Away.has_expired(Duration::ZERO),
+        "the away timer has run out at its own bound, whatever the engine's idle time"
+    );
+
+    // A timer of nothing is away the moment any activity has been recorded.
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 0;
+    }
+    afk::note_activity();
+    assert!(
+        EngineIdle::Away.has_expired(Duration::ZERO),
+        "a zero timer lets go as soon as the activity clock has a value"
+    );
 
     if let Ok(mut config) = CONFIG.lock() {
         config.afk_timer_seconds = timer;
     }
-    afk::note_explorer_reachable(true);
+    afk::reset_activity_for_test();
+}
+
+/// **The away clock is the run's own last-activity fact**, which is what lets a process that saw
+/// no hover agree with the one that did: a value another process wrote is the one `Away` follows,
+/// and a value of zero — nothing recorded yet — is not an away run.
+#[test]
+fn away_follows_the_runs_last_activity_fact() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use crate::CONFIG;
+    use std::sync::atomic::Ordering;
+
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
+    let year = Duration::from_secs(365 * 24 * 60 * 60);
+    let timer = CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    afk::reset_activity_for_test();
+    assert_eq!(seam::LAST_ACTIVITY_UNIX_MS.load(Ordering::Acquire), 0);
+    assert!(
+        !EngineIdle::Away.has_expired(year),
+        "nothing recorded yet is not an away run"
+    );
+
+    // The fact is the run's own: writing it where another process would is the answer this one reads.
+    seam::LAST_ACTIVITY_UNIX_MS.store(
+        seam::unix_millis().saturating_sub(60_000),
+        Ordering::Release,
+    );
+    assert!(
+        EngineIdle::Away.has_expired(Duration::ZERO),
+        "the activity fact the run holds is the one `Away` follows"
+    );
+
+    afk::note_activity();
+    assert!(
+        !EngineIdle::Away.has_expired(year),
+        "and recording activity brings the run back"
+    );
+
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
 }
 
 #[test]
@@ -1416,6 +1492,41 @@ fn affect_always_on_top_switches_default_and_round_trip_through_ini() {
     let read_back = read_file(&mut read_back);
     assert!(read_back.pin_out_of_focus_affect_always_on_top);
     assert!(read_back.pin_shortcuts_global_mode_affect_always_on_top);
+}
+
+/// `Affect Detached Window` starts off, so a detached window keeps the answer it was detached
+/// with, an older file without the key reads it off, and a true value round-trips under its own
+/// key.
+#[test]
+fn affect_detached_window_defaults_off_and_round_trips_through_ini() {
+    let defaults = AppConfig::default();
+    assert_eq!(
+        defaults.pin_always_on_top_affect_detached_window,
+        DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW
+    );
+    assert!(!defaults.pin_always_on_top_affect_detached_window);
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    let read = read_file(&mut older);
+    assert!(
+        !read.pin_always_on_top_affect_detached_window,
+        "a file written before the row existed reads it off"
+    );
+
+    let config = AppConfig {
+        pin_always_on_top_affect_detached_window: true,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&config.to_ini());
+    let mut read_back = Ini::new();
+    read_back.read(text).expect("valid ini");
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "pin_always_on_top_affect_detached_window"),
+        Some("true".to_string())
+    );
+    let read_back = read_file(&mut read_back);
+    assert!(read_back.pin_always_on_top_affect_detached_window);
 }
 
 /// `Pin Mode → Shortcuts` offers three radio answers and starts at `In-Focus Only`: the mode
