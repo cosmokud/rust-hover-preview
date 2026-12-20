@@ -3618,16 +3618,17 @@ pub fn run_preview_window() {
                         // A press that named no file was a click on the folder tree, the gap
                         // between the rows, or the toolbar above them: the user's own click put
                         // the listing in front and the pin belongs behind it. The grace a pick
-                        // began is ended with the raise it was holding up, so what the press
-                        // above came forward for is given back at once — behind the window the
-                        // press was made in, which is the one the user is looking at, and not the
-                        // foreground, which can still be the window they came from (see
-                        // `pin_press_was_not_a_pick`).
+                        // began — and the hold a take-up began — is ended with the raise it was
+                        // holding up, so what the press above came forward for is given back at
+                        // once — behind the window the press was made in, which is the one the
+                        // user is looking at, and not the foreground, which can still be the
+                        // window they came from (see `pin_press_was_not_a_pick`).
                         //
-                        // **A pin still arriving is not lowered by it.** The press that raised the
-                        // pin is the press the arrival hold answers for, and a press that names no
-                        // file inside that hold must not end it and put the pin behind the listing
-                        // for the whole of its load (see `a_no_pick_press_gives_the_front_back`).
+                        // **An arrival's hold is ended by it too.** That hold keeps the band
+                        // across the press that raised the pin, not across the user's next click
+                        // in the listing: a press that names no file inside the hold puts the pin
+                        // behind the listing at once (see `a_no_pick_press_ends_the_front_owed`
+                        // and `lower_pinned_preview`).
                         //
                         // The window lowered is the pin's own, which for a picture is not the handle
                         // this loop holds: a lowering that moved the loop's window moved a window
@@ -3636,13 +3637,8 @@ pub fn run_preview_window() {
                         // **`Out of Focus → Close` is not answered here** either, for the reason
                         // `PinPress` above gives: the mouse hook's press count is what closes the
                         // pin on the tick above.
-                        if a_no_pick_press_gives_the_front_back(
-                            pin_front_owed.as_ref(),
-                            Instant::now(),
-                        ) {
-                            pin_front_owed = None;
-                            lower_pinned_preview(pinned_window(), HWND(window as *mut _));
-                        }
+                        a_no_pick_press_ends_the_front_owed(&mut pin_front_owed);
+                        lower_pinned_preview(pinned_window(), HWND(window as *mut _));
                     }
                     PreviewMessage::OfficeRenderReady {
                         path,
@@ -6914,11 +6910,12 @@ fn the_picks_press_debt_at(
     }
 }
 
-/// Whether a press that names no file gives the front back: it does, unless the pin is still
-/// arriving — the hold a take-up began is not ended by a press inside it (see
-/// `a_pin_is_still_arriving` and `lower_pinned_preview`).
-fn a_no_pick_press_gives_the_front_back(owed: Option<&PinFrontOwed>, now: Instant) -> bool {
-    !a_pin_is_still_arriving(owed, now)
+/// A press that names no file gives the front back: the debt ends here whatever its clock,
+/// an arrival hold's included. That hold keeps the band across the press that raised the pin,
+/// not across the user's next click in the listing, so the press leaves no debt to chase and
+/// `lower_pinned_preview` puts the pin behind the window it was made in (see `PinFrontOwed`).
+fn a_no_pick_press_ends_the_front_owed(pin_front_owed: &mut Option<PinFrontOwed>) {
+    *pin_front_owed = None;
 }
 
 /// **A pin that has just arrived holds the band across the press that made it**, whichever road
@@ -7043,25 +7040,26 @@ mod pin_arrival_tests {
         );
     }
 
-    /// **A press that names no file does not end a live arrival hold.** A press inside the hold
-    /// must not put the pin behind the listing for the whole of its load; once the hold has run out,
-    /// or for a debt that is a pick's own, the press lowers the pin exactly as before.
+    /// **A press that names no file ends a live arrival hold.** The arrival hold keeps the band
+    /// across the press that raised the pin, not across the user's next click in the listing: a
+    /// press inside the hold ends the debt so the pin goes behind the window the press was made
+    /// in (see `a_no_pick_press_ends_the_front_owed` and `lower_pinned_preview`).
     #[test]
-    fn a_no_pick_press_does_not_end_an_arrivals_hold() {
+    fn a_no_pick_press_ends_an_arrivals_hold() {
         let pressed = Instant::now();
         let listing = HWND(ptr::null_mut());
         let arrival = the_arrival_debt_at(pressed, listing);
 
         assert!(
-            !a_no_pick_press_gives_the_front_back(Some(&arrival), pressed + PIN_RAISE_GRACE),
-            "a press that names no file leaves a live arrival hold standing"
+            a_pin_is_still_arriving(Some(&arrival), pressed + PIN_RAISE_GRACE),
+            "the arrival hold is live inside its long clock"
         );
+
+        let mut owed = Some(arrival);
+        a_no_pick_press_ends_the_front_owed(&mut owed);
         assert!(
-            a_no_pick_press_gives_the_front_back(
-                Some(&arrival),
-                arrival.until + Duration::from_millis(1)
-            ),
-            "and once the arrival hold has run out it gives the front back"
+            owed.is_none(),
+            "a press that names no file ends the arrival's debt, so the pin goes behind the listing"
         );
 
         let picks = PinFrontOwed {
@@ -7070,13 +7068,11 @@ mod pin_arrival_tests {
             listing,
             arriving: false,
         };
+        let mut owed = Some(picks);
+        a_no_pick_press_ends_the_front_owed(&mut owed);
         assert!(
-            a_no_pick_press_gives_the_front_back(Some(&picks), pressed),
-            "a pick's own grace is still ended by a press that names no file"
-        );
-        assert!(
-            a_no_pick_press_gives_the_front_back(None, pressed),
-            "and with no debt at all it always lowers the pin"
+            owed.is_none(),
+            "and a pick's own grace is ended the same way"
         );
     }
 }

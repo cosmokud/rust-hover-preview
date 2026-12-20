@@ -3611,9 +3611,10 @@ pub(super) struct PinFrontOwed {
     /// Whether this debt is the hold an arriving pin begins — the long clock of
     /// `A_PRESS_BAND_IS_HELD_FOR` — rather than a pick's own grace (see `the_arrival_debt_at`).
     ///
-    /// A pick's press and a press that names no file never shorten or end the arrival hold
-    /// while it runs: the press that raised the pin is the same hand the hold answers for
-    /// (see `the_picks_press_debt_at` and `a_no_pick_press_gives_the_front_back`).
+    /// A pick's press never shortens the arrival hold while it runs: the press that raised
+    /// the pin and the pick it follows can share one hand (see `the_picks_press_debt_at`).
+    /// A press that names no file ends it like any other debt, so the pin goes behind the
+    /// listing the press was made in (see `PreviewMessage::PinNoPick`).
     pub(super) arriving: bool,
 }
 
