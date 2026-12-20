@@ -395,9 +395,10 @@ pub(super) fn keep_the_stand_in_up() {
         // this app's in the Shell's list with nothing behind it: it goes down with the pin it was
         // for. Asked here rather than only on the close road, because the close is one road out of a
         // pin — the watchdog's end is another, and the Shell has gestures of its own — and this is the
-        // tick that runs after all of them (see `hide_pin_taskbar`).
+        // tick that runs after all of them (see `close_pin_taskbar`). The window is destroyed rather
+        // than kept hidden; the next pin that owes a button makes another one.
         if showing_taskbar_window().is_some() {
-            unsafe { hide_pin_taskbar() };
+            unsafe { close_pin_taskbar() };
         }
 
         return;

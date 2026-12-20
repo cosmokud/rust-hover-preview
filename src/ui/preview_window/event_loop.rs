@@ -15,6 +15,12 @@ use super::*;
 
 const PREVIEW_CLASS: PCWSTR = w!("RustHoverPreviewWindow");
 
+/// How long nothing of this app's must be on screen before the idle GDI surfaces are given back:
+/// long enough to outlast the gap between hovers, far short of the away timer's flush — which is
+/// the one that gives the warm hover caches back (see `release_idle_surfaces` and
+/// `app::away_flush`).
+const IDLE_SURFACES_AFTER: Duration = Duration::from_secs(5);
+
 pub fn run_preview_window() {
     // **The one question this app asks the installed player before any film is begun**: which
     // `--focus-on*` spelling it parses, asked once on a thread of its own so that no hover ever waits
@@ -398,6 +404,11 @@ pub fn run_preview_window() {
         // static preview republishes at most twice a second plus on transitions.
         let mut last_hold_publish = Instant::now() - Duration::from_secs(10);
         let mut last_hold_key = (false, false, false, 0u64);
+        // When the screen was last empty, and whether this empty spell's idle GDI surfaces were
+        // already given back: the short release that runs beside the away timer rather than
+        // waiting for it (see `IDLE_SURFACES_AFTER` and `release_idle_surfaces`).
+        let mut screen_empty_since: Option<Instant> = None;
+        let mut idle_surfaces_given_back = false;
         // **The tray app is waiting on this before it makes the rings the road** — the section is joined and
         // the loop is about to turn, which is the whole of what it asks before it publishes into the ring
         // this loop reads (see `app::viewer::begin_the_viewer`).
@@ -3244,6 +3255,20 @@ pub fn run_preview_window() {
                 // its own rather than in this one, so a hover that has just gone leaves it running
                 // for a moment — and what it is playing is on screen all the same.
                 && current_video_path.is_none();
+
+            if !nothing_is_on_screen || !nothing_is_on_screen_here() {
+                screen_empty_since = None;
+                idle_surfaces_given_back = false;
+            } else if !idle_surfaces_given_back {
+                let since = *screen_empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= IDLE_SURFACES_AFTER && release_idle_surfaces() {
+                    // And the hidden custom preview host, which the next hover makes again (see
+                    // `custom_preview::release_the_idle_host`).
+                    custom_preview::release_the_idle_host();
+                    idle_surfaces_given_back = true;
+                    note_pin_trace!("idle surfaces: given back after the screen was clear");
+                }
+            }
 
             if crate::app::away_flush::the_flush_is_owed(nothing_is_on_screen) {
                 crate::app::away_flush::flush_the_caches();

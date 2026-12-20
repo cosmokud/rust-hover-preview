@@ -105,11 +105,12 @@ thread_local! {
 /// picture, so it rides in a strip of its own exactly as the volume panel does (see
 /// `pin_chrome_strips` and `VOLUME_SURFACE`).
 pub(super) static FPS_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a caption's tooltip is written on. It is the size of the whole window rather
-    /// than of a strip, because a name is measured and drawn through GDI and needs a device
-    /// context of its own, and it is kept between paints for the reason the surfaces above are:
-    /// a pinned video repaints sixty times a second, and a name is up for as long as a pointer
-    /// rests on a button.
+    /// The membrane a caption's tooltip is written on. It is the size of the tooltip's panel
+    /// rather than of the window, because a name is measured and drawn through GDI and needs a
+    /// device context of its own, and a panel is a few hundred pixels where a window can be a
+    /// display's. It is kept between paints for the reason the surfaces above are: a pinned
+    /// video repaints sixty times a second, and a name is up for as long as a pointer rests on
+    /// a button.
     ///
     /// It is cleared before each use, because what is carried off it is decided by the alpha
     /// byte GDI leaves behind — a run's box is sealed opaque and the rest of the surface is
@@ -118,9 +119,9 @@ pub(super) static FPS_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::ne
     pub(super) static TOOLTIP_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
     /// The membrane a card's menu is written on, for the reason the tooltip's is: the
     /// rows' labels are measured and drawn through GDI, which needs a device context of
-    /// its own, and it is the size of the whole window for that reason rather than of a
-    /// strip. It is kept between paints for the reason the surfaces above are, and
-    /// cleared before each use for the reason the tooltip's is.
+    /// its own, and it is the size of the menu's panel for that reason rather than of the
+    /// window it floats in. It is kept between paints for the reason the surfaces above are,
+    /// and cleared before each use for the reason the tooltip's is.
     pub(super) static MENU_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
     /// The membrane the card's menu is written on in the window of its own over the screen, for
     /// the reason the tooltip's membrane is. It is the menu window's rather than the card's
@@ -267,6 +268,16 @@ pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> 
             Some(bits as *mut u8)
         }
     })
+}
+
+/// Forget the layered surface kept for one window: the window has been destroyed, and a surface
+/// keyed by a handle that no longer names a window is memory kept for a window nothing paints.
+pub(super) fn forget_layered_surface(window: isize) {
+    LAYERED_SURFACES.with(|cell| {
+        if let Ok(mut surfaces) = cell.try_borrow_mut() {
+            surfaces.retain(|(key, _)| *key != window);
+        }
+    });
 }
 
 /// The memory DC of the surface this thread last ensured for a window, which is what

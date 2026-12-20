@@ -52,7 +52,8 @@ pub(crate) use find_bar::{
 };
 pub(crate) use menu::{
     menu_flyout_from_menu, menu_flyout_gap_holds, menu_popup_from_point, menu_popup_shifted,
-    menu_row_at, paint_menu_popup, MenuArrow, MenuMark, MenuPopup, MenuRow, MENU_SHADOW_PIXELS,
+    menu_row_at, paint_menu_popup, paint_menu_popup_at, MenuArrow, MenuMark, MenuPopup, MenuRow,
+    MENU_SHADOW_PIXELS,
 };
 pub(crate) use page_marks::paint_text_caret;
 pub(crate) use playlist::{

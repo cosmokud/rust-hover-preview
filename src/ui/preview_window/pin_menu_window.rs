@@ -264,6 +264,23 @@ pub(super) unsafe fn hide_pin_menu_window() {
     let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
 }
 
+/// Destroy the card's menu window, if one was ever made: the pin it belonged to has ended, and
+/// a hidden window nothing will paint again is a handle the desktop keeps for nothing. The next
+/// menu stands one again (see `pin_menu_window`).
+pub(super) unsafe fn destroy_pin_menu_window() {
+    let hwnd = PIN_MENU_HWND.swap(0, Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    forget_layered_surface(hwnd);
+    let window = HWND(hwnd as *mut _);
+    if windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window).is_err() {
+        // The watchdog's end runs on a thread that does not own the windows, and
+        // `DestroyWindow` is refused there: hiding is the most that thread may do.
+        let _ = ShowWindow(window, SW_HIDE);
+    }
+}
+
 /// The menu window's own procedure, which answers nothing: the card's window holds the
 /// pointer while its menu is up, so a press anywhere on the desktop is delivered there
 /// and answered against the panel's own rows (see `pin_menu::pinned_menu_press`).

@@ -207,6 +207,7 @@ unsafe fn the_caption_popup_at(pin: HWND) -> Option<HWND> {
     if !standing {
         if unsafe { IsWindow(popup) }.as_bool() {
             let _ = unsafe { DestroyWindow(popup) };
+            forget_layered_surface(popup.0 as isize);
             note_pin_trace!("caption popup: destroyed {:#x}", popup.0 as isize);
         }
         CAPTION_POPUP.store(0, Ordering::SeqCst);
@@ -284,6 +285,7 @@ unsafe fn the_tooltip_popup_at(pin: HWND) -> Option<HWND> {
     if !standing {
         if unsafe { IsWindow(popup) }.as_bool() {
             let _ = unsafe { DestroyWindow(popup) };
+            forget_layered_surface(popup.0 as isize);
             note_pin_trace!("tooltip popup: destroyed {:#x}", popup.0 as isize);
         }
         TOOLTIP_POPUP.store(0, Ordering::SeqCst);
@@ -777,21 +779,27 @@ pub(super) unsafe fn take_the_strips_down() {
 
     if let Some(strip) = caption_strip() {
         let _ = DestroyWindow(strip);
+        forget_layered_surface(strip.0 as isize);
     }
     if let Some(strip) = transport_strip() {
         let _ = DestroyWindow(strip);
+        forget_layered_surface(strip.0 as isize);
     }
     if let Some(volume) = volume_strip() {
         let _ = DestroyWindow(volume);
+        forget_layered_surface(volume.0 as isize);
     }
     if let Some(fps) = fps_strip() {
         let _ = DestroyWindow(fps);
+        forget_layered_surface(fps.0 as isize);
     }
     if let Some(popup) = caption_popup() {
         let _ = DestroyWindow(popup);
+        forget_layered_surface(popup.0 as isize);
     }
     if let Some(popup) = tooltip_popup() {
         let _ = DestroyWindow(popup);
+        forget_layered_surface(popup.0 as isize);
     }
     CAPTION_STRIP.store(0, Ordering::SeqCst);
     TRANSPORT_STRIP.store(0, Ordering::SeqCst);
@@ -1282,6 +1290,12 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(popup) }.as_bool());
         unsafe {
             take_the_strips_down();
+        }
+        assert!(
+            layered_surface_pixels(popup.0 as isize).is_none(),
+            "the popup's surface is forgotten with the window it belonged to"
+        );
+        unsafe {
             put_away_a_window_of_the_suite(pin);
         }
     }

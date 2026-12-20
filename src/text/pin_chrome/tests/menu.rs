@@ -1891,3 +1891,59 @@ fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
         assert!(ink > 0, "row {index} is written in the ink");
     }
 }
+
+/// **A surface sized to the panel paints the same menu as a surface sized to the whole window.**
+///
+/// The caller that keeps a menu's surface between paints sizes it to the panel the menu is drawn
+/// in rather than to the window it floats over, and the paint moves its labels into the surface's
+/// own coordinates for it (see `paint_menu_popup_at`). The whole-window paint is the reference:
+/// the two buffers agree to the byte.
+#[test]
+fn a_panel_sized_surface_paints_the_same_menu_as_a_whole_window_one() {
+    let (width, height) = (320i32, 240i32);
+    let palette = ChromePalette {
+        background: [30, 34, 42],
+        foreground: [198, 202, 210],
+        accent: [86, 182, 194],
+        blue: [97, 175, 239],
+        number: [209, 154, 102],
+        dark: true,
+    };
+    let rows = three_rows();
+    let popup = menu_popup_from_point((60, 30), width, height, 96, &rows);
+    let panel = popup.panel;
+    let (panel_width, panel_height) = (panel.right - panel.left, panel.bottom - panel.top);
+
+    let full_surface = DibSurface::create(width as u32, height as u32).expect("a surface");
+    let mut full = vec![0u8; (width * height * 4) as usize];
+    paint_menu_popup(
+        &mut full,
+        width,
+        &palette,
+        &popup,
+        &rows,
+        Some(1),
+        &full_surface,
+        1.0,
+    );
+
+    let panel_surface =
+        DibSurface::create(panel_width as u32, panel_height as u32).expect("a surface");
+    let mut sized = vec![0u8; (width * height * 4) as usize];
+    paint_menu_popup_at(
+        &mut sized,
+        width,
+        &palette,
+        &popup,
+        &rows,
+        Some(1),
+        &panel_surface,
+        1.0,
+        (panel.left, panel.top),
+    );
+
+    assert_eq!(
+        sized, full,
+        "the panel-sized surface paints the same labels and marks as the whole window's"
+    );
+}

@@ -237,6 +237,9 @@ const WM_THE_PICTURE_IS_READY: u32 = WM_APP + 41;
 /// The host's own message: the program made no window to draw, or the hover is gone, so the host
 /// leaves the screen.
 const WM_THERE_IS_NOTHING_TO_SHOW: u32 = WM_APP + 42;
+/// The host's own message: nothing is on screen and will not be, so the hidden host destroys
+/// itself rather than holding a window the next hover makes again.
+const WM_THE_HOST_IS_NOT_NEEDED: u32 = WM_APP + 43;
 
 /// How long the program is given to make its window, and how often it is asked.
 ///
@@ -2498,6 +2501,27 @@ fn hide_the_host() {
     }
 }
 
+/// Destroy the hidden host once the preview has been off the screen long enough that the next
+/// hover will make its own: a host kept hidden between hovers is a window the desktop keeps for
+/// nothing, and `ensure_host` makes a new one lazily on the next show.
+///
+/// The handle comes out of `HOST` first, so a show that lands before the destroy message is
+/// dispatched makes a host of its own rather than sharing one that is being destroyed — and
+/// `host_proc`'s `WM_NCDESTROY` only clears the slot while it still names the window it is.
+pub(super) fn release_the_idle_host() {
+    if is_showing() || has_live_preview() || SHOWN.load(Ordering::SeqCst) {
+        return;
+    }
+    let host = HOST.swap(0, Ordering::SeqCst);
+    if host == 0 {
+        return;
+    }
+    let host = HWND(host as *mut _);
+    if unsafe { IsWindow(host) }.as_bool() {
+        let _ = unsafe { PostMessageW(host, WM_THE_HOST_IS_NOT_NEEDED, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Whether a custom preset claims `path` and can draw it: a cold press of such a file is
 /// answered by the cold road's `open_fully` rather than by a synthetic hover the preset's
 /// program claims before the hover can settle. A preset whose program does not resolve on this
@@ -2819,8 +2843,15 @@ unsafe extern "system" fn host_proc(
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             LRESULT(0)
         }
+        WM_THE_HOST_IS_NOT_NEEDED => {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
         WM_NCDESTROY => {
-            HOST.store(0, Ordering::SeqCst);
+            // Only clear the slot while it still names this window: a host destroyed after its
+            // successor was made must not clear the new host's handle.
+            let _ = HOST.compare_exchange(hwnd.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst);
+            super::surfaces::forget_layered_surface(hwnd.0 as isize);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

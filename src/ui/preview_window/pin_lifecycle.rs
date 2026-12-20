@@ -1965,9 +1965,10 @@ impl PinWindow for Win32PinWindow {
         // stand-in up for a pin that is not Always On Top, because the pin on the screen wears one
         // too and a restore must not take it away — but this road is a pin that *ends*, and a
         // button left behind it is a taskbar entry for a window with nothing in it, which is what
-        // a hover over it then finds (see `pin_taskbar`).
+        // a hover over it then finds (see `pin_taskbar`). The stand-in is destroyed rather than
+        // kept hidden: the next pin that needs one makes it again (see `close_pin_taskbar`).
         hide_minimized_pin();
-        unsafe { hide_pin_taskbar() };
+        unsafe { close_pin_taskbar() };
     }
 
     fn show_pin_bubble(&self, anchor: ScreenRegion) {
@@ -2088,9 +2089,10 @@ pub(super) fn end_pin_beside_the_state() {
 
     // And the window the card's menu was drawn in, if one is up: it is a window of this
     // app's own standing for a pin that has gone, exactly as the bubble is, and a panel
-    // nothing will ever paint again is a window the desktop keeps for nothing.
+    // nothing will ever paint again is a window the desktop keeps for nothing. The window is
+    // destroyed rather than kept hidden; the next menu makes one again (see `pin_menu_window`).
     unsafe {
-        hide_pin_menu_window();
+        destroy_pin_menu_window();
     }
 
     // And the relaunch that never landed: a pin taken down with one in flight behind its cover —

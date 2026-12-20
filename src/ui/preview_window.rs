@@ -420,7 +420,7 @@ pub(crate) fn flush_the_memory_caches() {
 /// The tick's own `nothing_is_on_screen` is the loop's fuller question; this is the same answer
 /// asked where the surfaces and caches are given back, so a `TrimCaches` from the tray cannot
 /// take a surface out from under a preview, a pin, a menu or a tooltip that is still showing.
-fn nothing_is_on_screen_here() -> bool {
+pub(super) fn nothing_is_on_screen_here() -> bool {
     !pinned()
         && !pin_window::pin_take_up_in_flight()
         && !pin_lifecycle::is_deferred_preview_hide_pending()
@@ -446,6 +446,10 @@ pub(crate) fn release_idle_surfaces() -> bool {
         return false;
     }
 
+    // A hidden preview window shrinks to a 1×1 layered box first, so the composition surface
+    // the display kept for its last size goes back with the DIBs (see
+    // `paint::shrink_the_hidden_preview_window`).
+    unsafe { paint::shrink_the_hidden_preview_window() };
     surfaces::release_layered_surfaces();
     paint::release_painted_surfaces();
     crate::text::pin_chrome::release_caption_surface();

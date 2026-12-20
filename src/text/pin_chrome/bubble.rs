@@ -101,10 +101,10 @@ pub(crate) fn tooltip_layout(
     })
 }
 
-/// A caption's tooltip as the painter is given it: the name, how wide it was measured at, and
-/// the surface it is to be written on.
+/// A caption's tooltip as the painter is given it: the name, how wide it was measured at, the
+/// surface it is to be written on, and where that surface stands in the window.
 ///
-/// The three are one thing rather than three arguments because they are one thing: a name is
+/// The pieces are one thing rather than arguments because they are one thing: a name is
 /// measured on a surface and drawn on the same one, and a pair that could be given apart is a
 /// pair that can be given wrong — a name measured in one font and drawn in another, or a name
 /// measured on a surface that is not the one it is drawn on.
@@ -115,6 +115,9 @@ pub(crate) struct TooltipText<'a> {
     pub(crate) width: i32,
     /// A surface with a device context to draw it on, which the window's own surface is not.
     pub(crate) surface: &'a DibSurface,
+    /// Where the surface's top-left stands in the window's own coordinates: the surface is sized to
+    /// the panel it carries, so what is written on it is moved by this before being carried across.
+    pub(crate) origin: (i32, i32),
 }
 
 /// Paint the name of a caption button as a panel of its own, floated over the media below the
@@ -137,6 +140,7 @@ pub(crate) fn paint_tooltip(
         text,
         width: text_width,
         surface,
+        origin,
     } = name;
     if text.is_empty() || panel.right <= panel.left || panel.bottom <= panel.top {
         return;
@@ -199,15 +203,15 @@ pub(crate) fn paint_tooltip(
     // what the panel already is.
     let top = panel.top + ((panel.bottom - panel.top - cell) / 2).max(0);
     let rect = RECT {
-        left: panel.left,
-        top,
-        right: (panel.left + padding + text_width.max(0)).min(panel.right),
-        bottom: (top + cell).min(panel.bottom),
+        left: panel.left - origin.0,
+        top: top - origin.1,
+        right: (panel.left + padding + text_width.max(0)).min(panel.right) - origin.0,
+        bottom: (top + cell).min(panel.bottom) - origin.1,
     };
     let mut painter = text_paint::RunPainter::new(surface, scale);
     painter.draw(
         text,
-        panel.left + padding,
+        panel.left + padding - origin.0,
         rect,
         &style,
         palette.foreground,
@@ -232,9 +236,9 @@ pub(crate) fn paint_tooltip(
     }
 
     // And the run is carried across onto the panel it was written over in the surface, which is
-    // the only place it is wanted: the surface is the size of the whole window and the rest of
-    // it is blank memory, which over the media would be a sheet of nothing.
-    composite_text_into(surface, buffer, width, panel);
+    // the only place it is wanted: the surface is the size of the panel and the rest is blank
+    // memory, which over the media would be a sheet of nothing.
+    composite_text_into(surface, buffer, width, panel, origin);
 }
 
 /// Put the text a surface was drawn on into the window's own pixels, over the panel it belongs
@@ -245,20 +249,31 @@ pub(crate) fn paint_tooltip(
 /// whole of its box, and its coverage is what separates the letters from the box
 /// around them. The menu's labels are carried across by the same road
 /// (`pin_chrome::menu`).
-pub(super) fn composite_text_into(surface: &DibSurface, out: &mut [u8], width: i32, panel: RECT) {
+pub(super) fn composite_text_into(
+    surface: &DibSurface,
+    out: &mut [u8],
+    width: i32,
+    panel: RECT,
+    origin: (i32, i32),
+) {
     let source = unsafe {
         std::slice::from_raw_parts(
             surface.bits(),
             surface.width as usize * surface.height as usize * 4,
         )
     };
-    let height = surface.height as i32;
+    let surface_height = surface.height as i32;
+    let surface_width = surface.width as i32;
+    let top = panel.top.max(origin.1);
+    let bottom = panel.bottom.min(origin.1.saturating_add(surface_height));
+    let left = panel.left.max(origin.0);
+    let right = panel.right.min(origin.0.saturating_add(surface_width));
 
-    for y in panel.top.max(0)..panel.bottom.min(height) {
-        let left = panel.left.max(0);
-        let from = (y as usize * surface.width as usize + left as usize) * 4;
+    for y in top..bottom {
+        let source_y = y - origin.1;
+        let from = (source_y as usize * surface.width as usize + (left - origin.0) as usize) * 4;
         let to = (y as usize * width as usize + left as usize) * 4;
-        let count = ((panel.right - left).max(0) as usize) * 4;
+        let count = ((right - left).max(0) as usize) * 4;
         if from + count > source.len() || to + count > out.len() {
             // A row that does not fit is a row of nothing: the rest of the panel is still
             // worth carrying, and a name that stopped halfway is worse than one that stopped

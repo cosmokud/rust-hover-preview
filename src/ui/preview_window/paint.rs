@@ -73,6 +73,70 @@ pub(super) unsafe fn render_layered_preview(hwnd: HWND) {
     }
 }
 
+/// Shrink the preview window, while it is hidden and no pin stands in it, to a 1×1 layered box:
+/// the composition surface the display kept for its last size goes with the size.
+///
+/// **Never while a pin stands**, because a collapsed pin's hidden window is the box
+/// `preview_window_rect` reads the pin's place from. Every paint that puts the hover window on
+/// screen gives it its place and size back with the frame (see `render_layered_preview_at`).
+///
+/// Answers whether the window was shrunk. Called only with nothing of this app's on screen (see
+/// `release_idle_surfaces`).
+pub(super) unsafe fn shrink_the_hidden_preview_window() -> bool {
+    if pinned() {
+        return false;
+    }
+    let raw = PREVIEW_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut _);
+    if !IsWindow(hwnd).as_bool() || IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return false;
+    }
+    if rect.right - rect.left <= 1 && rect.bottom - rect.top <= 1 {
+        return false;
+    }
+
+    // A 1×1 pixel surface is all `UpdateLayeredWindow` reads for a 1×1 box, and it is dropped
+    // with the rest of the idle surfaces right after this returns.
+    if ensure_layered_surface(raw, 1, 1).is_none() {
+        return false;
+    }
+    let Some(mem_dc) = layered_surface_dc(raw) else {
+        return false;
+    };
+    let dst_point = POINT {
+        x: rect.left,
+        y: rect.top,
+    };
+    let size = SIZE { cx: 1, cy: 1 };
+    let src_point = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+
+    UpdateLayeredWindow(
+        hwnd,
+        None,
+        Some(&dst_point),
+        Some(&size),
+        mem_dc,
+        Some(&src_point),
+        COLORREF(0),
+        Some(&blend),
+        ULW_ALPHA,
+    )
+    .is_ok()
+}
+
 /// Paint the frame the window is holding at a given place on screen, sizing the
 /// window to the frame.
 ///
@@ -1932,20 +1996,15 @@ pub(super) unsafe fn paint_pin_tooltip(
         return;
     };
 
-    // A surface of the window's own size, because the name is measured and drawn through GDI
-    // and GDI needs a device context — the layered surface has none of its own, and the
-    // caption's is only as tall as the bar. It is a DIB section, so the text lands in memory
-    // that is carried across rather than on a device, and it is kept between paints and rebuilt
-    // only when the window changes size (see `TOOLTIP_SURFACE`).
-    let wanted = (width.max(1) as u32, height.max(1) as u32);
+    // The name is measured through GDI, which needs a device context of its own: the layered
+    // surface has none of its own, and the caption's is only as tall as the bar. The DIB section is
+    // kept between paints and sized to the tooltip's panel once the panel is known (see
+    // `TOOLTIP_SURFACE`); measuring the name only needs some surface's DC, so an empty one starts
+    // as a pixel and is replaced below.
     let text_width = TOOLTIP_SURFACE.with(|cell| {
         let mut surface = cell.borrow_mut();
-        if surface
-            .as_ref()
-            .map(|surface| (surface.width, surface.height))
-            != Some(wanted)
-        {
-            *surface = DibSurface::create(wanted.0, wanted.1);
+        if surface.is_none() {
+            *surface = DibSurface::create(1, 1);
         }
         let surface = surface.as_ref()?;
         Some(pin_chrome::measure_caption_text(
@@ -1971,6 +2030,18 @@ pub(super) unsafe fn paint_pin_tooltip(
     }
     pin_chrome_strips::hide_the_tooltip_popup();
 
+    let Some(panel) =
+        pin_chrome::tooltip_layout(width, height, caption_height, anchor, text_width, paint.dpi)
+    else {
+        return;
+    };
+
+    // The surface is the panel's own size rather than the window's: a tooltip is a few hundred
+    // pixels of text, and a whole window's surface is thirty megabytes at the size of a display.
+    let wanted = (
+        (panel.right - panel.left).max(1) as u32,
+        (panel.bottom - panel.top).max(1) as u32,
+    );
     TOOLTIP_SURFACE.with(|cell| {
         let mut surface = cell.borrow_mut();
         if surface
@@ -1995,17 +2066,6 @@ pub(super) unsafe fn paint_pin_tooltip(
         };
         blanked.fill(0);
 
-        let Some(panel) = pin_chrome::tooltip_layout(
-            width,
-            height,
-            caption_height,
-            anchor,
-            text_width,
-            paint.dpi,
-        ) else {
-            return;
-        };
-
         pin_chrome::paint_tooltip(
             out,
             width,
@@ -2015,6 +2075,7 @@ pub(super) unsafe fn paint_pin_tooltip(
                 text: &tooltip.text,
                 width: text_width,
                 surface,
+                origin: (panel.left, panel.top),
             },
             paint.dpi as f32 / 96.0,
         );
@@ -2111,6 +2172,7 @@ unsafe fn paint_pin_tooltip_in_a_popup(
                     text: &tooltip.text,
                     width: text_width,
                     surface,
+                    origin: (0, 0),
                 },
                 scale,
             );

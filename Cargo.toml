@@ -86,15 +86,6 @@ windows = { version = "0.58", features = [
     # is the machine's — its certificate store, and the proxy the user
     # configured — and nothing is bundled for either. See `updates`.
     "Win32_Networking_WinHttp",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi_Common",
-    # `D3D11CreateDevice`'s driver type and `IDXGIDevice`/`IDXGIFactory2`/`IDXGISurface`, which
-    # are the three things a DXGI device manager is made out of. `Direct3D11` above already has
-    # the device, the context and every texture flag; it cannot name `D3D_DRIVER_TYPE` or reach
-    # a `DXGI` interface without these two, and they are two feature names rather than an ABI
-    # of this app's own against the SDK headers (see `video_player::video_surface`).
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Dxgi",
     # `DwmFlush`, which is what paces the frames of a wheel zoom's travel to the display rather
     # than to a timer: it is the one call that answers "when is the next frame", and there is no
     # other way to ask — the compositor is the only thing that knows (see

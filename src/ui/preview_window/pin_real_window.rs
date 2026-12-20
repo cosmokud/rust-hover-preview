@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
+use super::forget_layered_surface;
 use super::window_proc;
 use super::ScreenRegion;
 
@@ -335,6 +336,7 @@ pub(super) unsafe fn hide_real_pin_window() {
 /// again (`real_pin_window_at`), strips and all.
 pub(super) unsafe fn destroy_real_pin_window() {
     if let Some(hwnd) = real_pin_window() {
+        forget_layered_surface(hwnd.0 as isize);
         let _ = DestroyWindow(hwnd);
         REAL_PIN_HWND.store(0, Ordering::SeqCst);
     }

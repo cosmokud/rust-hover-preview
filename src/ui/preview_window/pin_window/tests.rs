@@ -101,6 +101,7 @@ fn the_pointer_goes_before_the_state_and_only_where_this_thread_holds_it() {
             PinWindowCall::ReleaseCapture,
             PinWindowCall::SetFocusable { focusable: false },
             PinWindowCall::HidePinBubble,
+            PinWindowCall::DestroyPinBubble,
         ],
         "the release is taken while this thread can still end the drag it belongs to"
     );
@@ -143,6 +144,7 @@ fn the_whole_of_what_each_road_owes_the_window() {
             PinWindowCall::SetFocusable { focusable: false },
             PinWindowCall::SetForeground,
             PinWindowCall::HidePinBubble,
+            PinWindowCall::DestroyPinBubble,
         ],
         "the loop releases the pointer, hands the keyboard back, and takes the bubble down \
          itself — the ordinary take-down that follows brings the pinned window with it"
@@ -192,6 +194,7 @@ fn a_road_with_no_window_asks_it_for_nothing() {
         let mut expected = Vec::new();
         if reason.exit() == PinExit::Loop {
             expected.push(PinWindowCall::HidePinBubble);
+            expected.push(PinWindowCall::DestroyPinBubble);
         }
 
         assert_eq!(
@@ -481,6 +484,7 @@ fn the_keyboard_goes_back_to_the_window_it_came_from() {
             PinWindowCall::SetFocusable { focusable: false },
             PinWindowCall::SetForeground,
             PinWindowCall::HidePinBubble,
+            PinWindowCall::DestroyPinBubble,
         ],
         "the window behind is put back in front, so a keyboard handed back lands where it \
          came from"
@@ -531,6 +535,7 @@ fn a_pin_with_nothing_on_the_keyboard_owes_nobody_a_handover() {
             PinWindowCall::ReleaseCapture,
             PinWindowCall::SetFocusable { focusable: false },
             PinWindowCall::HidePinBubble,
+            PinWindowCall::DestroyPinBubble,
         ],
         "the focus is not touched, because there was never a claim on it to give up — but the \
          style goes back, because a pin the hand never pressed never took it off and must not \
@@ -573,6 +578,7 @@ fn a_road_out_of_a_pin_holding_no_keyboard_still_puts_the_style_back() {
         expected.push(PinWindowCall::SetFocusable { focusable: false });
         if reason.exit() == PinExit::Loop {
             expected.push(PinWindowCall::HidePinBubble);
+            expected.push(PinWindowCall::DestroyPinBubble);
         } else {
             expected.push(PinWindowCall::Post(WM_PIN_RELEASE_POINTER));
         }
@@ -658,6 +664,7 @@ fn a_press_the_windows_refused_leaves_no_claim_to_hand_over() {
             PinWindowCall::ReleaseCapture,
             PinWindowCall::SetFocusable { focusable: false },
             PinWindowCall::HidePinBubble,
+            PinWindowCall::DestroyPinBubble,
         ],
         "and a pin with no claim asks the window the user left for nothing — not the \
          foreground, and not the focus — while still putting the style it took off back"
