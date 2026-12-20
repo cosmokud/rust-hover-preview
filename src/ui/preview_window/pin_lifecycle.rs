@@ -581,7 +581,7 @@ pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
 /// Whether the pin mode shortcut is in `Global Mode`, as `Pin Mode → Shortcuts → Global Mode`
 /// has it.
 ///
-/// Off where the app starts, because `In-Focus Only` is the default mode; on, pressing the pin
+/// Off where the app starts, because `Explorer Only` is the default mode; on, pressing the pin
 /// key again closes a standing pin — or brings a bubble back — from wherever the user is working,
 /// in `Pin Mode Only` and in `Both Mode` alike (see `pin_key_closes_the_pin` and
 /// `pin_key_restores_bubble`).
@@ -593,7 +593,7 @@ pub(super) fn pin_shortcuts_global_mode() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
 }
 
-/// Whether the pin mode shortcut is in `Explorer Only` (see
+/// Whether the pin mode shortcut is in `Explorer Only`, the default mode (see
 /// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY`): the pin key answers a focused pin as always and an
 /// unfocused pin only while Explorer or another supported file listing is in the foreground.
 #[allow(dead_code)]
@@ -604,7 +604,7 @@ pub(super) fn pin_shortcuts_explorer_only() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY)
 }
 
-/// Whether the pin mode shortcut is in `In-Focus Only`, the default mode (see
+/// Whether the pin mode shortcut is in `In-Focus Only` (see
 /// `DEFAULT_PIN_SHORTCUTS_MODE`): the pin key answers a standing pin only while the pin itself
 /// holds the keyboard, while the bubble holds it, or while a supported listing is in front and
 /// the pin follows an item focused in its file view (`Update Preview → Follow Selection`).

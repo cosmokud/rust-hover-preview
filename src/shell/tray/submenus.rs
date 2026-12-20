@@ -583,8 +583,8 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
 ///
 /// The three radio answers of the pin key's reach come first: `Global Mode`, in which pressing
 /// the pin key again closes a standing pin (or brings a bubble back) from wherever the user
-/// happens to be, `Explorer Only`, in which the same answer is given only while Explorer or
-/// another supported listing is in the foreground, and `In-Focus Only` (the default), in which
+/// happens to be, `Explorer Only` (the default), in which the same answer is given only while
+/// Explorer or another supported listing is in the foreground, and `In-Focus Only`, in which
 /// the pin that holds the keyboard (or a focused bubble) is answered and the pin that follows an
 /// item focused in a foreground listing's file view (`Update Preview → Follow Selection`) counts
 /// as in focus, while the listing's chrome and an empty folder do not — in `Pin Mode Only` and
