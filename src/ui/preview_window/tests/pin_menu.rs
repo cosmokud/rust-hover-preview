@@ -1628,6 +1628,51 @@ fn a_key_puts_the_menu_away_and_escape_leaves_the_pin_standing() {
     );
 }
 
+/// A held modifier key does not put the card's menu away: `Ctrl` is the chord the menu is asked
+/// with where `Plain Right Click Navigates` is on, and while it is held Windows repeats its
+/// key-down. Those repeats are the chord's own key rather than a hand that has gone back to the
+/// keyboard, so the panel stands with the hand still on it (see `window_proc`).
+#[test]
+fn holding_ctrl_does_not_put_the_menu_away() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
+
+    let hwnd = HWND(0x1000 as *mut _);
+    with_pin(|pin| {
+        pin.menu.open = true;
+        pin.menu.point = on_screen((20, 20));
+    });
+    take_pin_command();
+
+    // The first press of a modifier and its auto-repeats alike: either is the key that opened the
+    // menu being held, and neither is a key that has come to answer the menu.
+    for key in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] {
+        for lparam in [LPARAM(0), LPARAM(KEY_REPEAT)] {
+            unsafe { window_proc(hwnd, WM_KEYDOWN, WPARAM(key.0 as usize), lparam) };
+            assert!(
+                pin_menu_is_open(),
+                "holding Ctrl leaves the menu up (key {:#x}, lparam {:#x})",
+                key.0,
+                lparam.0
+            );
+            assert!(
+                pinned_menu_geometry().is_some(),
+                "and the panel is still painted (key {:#x}, lparam {:#x})",
+                key.0,
+                lparam.0
+            );
+        }
+    }
+    assert_eq!(
+        take_pin_command(),
+        None,
+        "and a held modifier asks the pin for nothing"
+    );
+}
+
 /// A press on a row a pinned window's menu shares with the bubble's leaves the ask that row
 /// leaves there: the two walks and the close the same; `To Bubble`, which only a pin still
 /// standing has, putting this pin away into a bubble centred where the row was pressed; and

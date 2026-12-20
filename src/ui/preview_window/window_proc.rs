@@ -481,8 +481,28 @@ pub(super) unsafe extern "system" fn window_proc(
             // it. Escape — a close everywhere else — is the menu's while it is up, as it is the
             // bubble's own, so it puts the panel away rather than the pin under it (see
             // `close_pin_menu` and `pin_bubble`).
-            let menu_was_up = close_pin_menu(hwnd);
-            if menu_was_up && wparam.0 as i32 == VK_ESCAPE.0 as i32 {
+            //
+            // **A held modifier is not that hand.** `Ctrl`+right-click is the chord the menu is
+            // asked with where `Plain Right Click Navigates` is on, and a modifier held down
+            // repeats its key-down while it is held: those repeats put the panel away almost as
+            // soon as it appeared. A modifier is the chord's own key rather than a key that came
+            // to answer the menu, so it leaves the panel standing.
+            let key = wparam.0 as i32;
+            let held_modifier = key == VK_CONTROL.0 as i32
+                || key == VK_LCONTROL.0 as i32
+                || key == VK_RCONTROL.0 as i32
+                || key == VK_SHIFT.0 as i32
+                || key == VK_LSHIFT.0 as i32
+                || key == VK_RSHIFT.0 as i32
+                || key == VK_MENU.0 as i32
+                || key == VK_LMENU.0 as i32
+                || key == VK_RMENU.0 as i32;
+            let menu_was_up = if held_modifier {
+                false
+            } else {
+                close_pin_menu(hwnd)
+            };
+            if menu_was_up && key == VK_ESCAPE.0 as i32 {
                 return LRESULT(0);
             }
 
