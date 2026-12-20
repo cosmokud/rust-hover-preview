@@ -445,6 +445,21 @@ pub(crate) fn hide() {
     wake_engine_thread();
 }
 
+/// Wake the engine's thread so it looks at the kept browser's TTL clock again: what a
+/// configuration change asks for when a setting that moved — an engine TTL, the away timer — was
+/// waiting on a deadline rather than on a poll.
+///
+/// Nothing is written down for it: the thread reads the configuration itself when it looks.
+pub(crate) fn wake() {
+    let Ok(engine) = ENGINE.lock() else {
+        return;
+    };
+
+    if let Some(engine) = engine.as_ref() {
+        let _ = engine.sender.send(Command::Wake);
+    }
+}
+
 /// Take the engine's window down when the file it is drawing is a page of HTML: the switch
 /// that asks for the page has just been turned off, and a page left standing would be a
 /// window nothing takes down again until the pointer leaves (see `renders_html`).

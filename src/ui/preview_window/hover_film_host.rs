@@ -329,10 +329,11 @@ fn the_ttl() -> EngineIdle {
 }
 
 /// Whether a model kept `idle_for` is to be let go, which is the same question every other engine's
-/// TTL answers: `Away` is the away timer's, `Never (0 seconds)` lets it go the moment the hover ends,
-/// `Indefinitely` never does, and a number of seconds keeps it that long (see `EngineIdle`).
+/// TTL answers through the shared [`crate::app::afk::engine_is_idle`]: `Away` is the away timer's
+/// run clock or the model's own off-screen time reaching that timer, `Never (0 seconds)` lets it go
+/// the moment the hover ends, `Indefinitely` never does, and a number of seconds keeps it that long.
 pub(super) fn the_warm_model_may_be_let_go(idle: EngineIdle, idle_for: Duration) -> bool {
-    idle.has_expired(idle_for)
+    crate::app::afk::engine_is_idle(idle, idle_for)
 }
 
 /// Whether a model is held warm at all: the one question the hover's take-down asks before it

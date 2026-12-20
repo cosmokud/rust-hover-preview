@@ -866,13 +866,15 @@ fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
     unsafe { put_away_a_window_of_the_suite(source) };
 }
 
-/// **The `Engine → F3D TTL` setting is read on the terms every other kept engine is**: `Away` is the
-/// away timer's, `Never (0 seconds)` lets it go the moment the hover ends, `Indefinitely` never does,
-/// and a number of seconds keeps it that long (see `EngineIdle`).
+/// **The `Engine → F3D TTL` setting is read on the terms every other kept engine is**: `Away` is
+/// the away timer's run clock or the model's own off-screen time reaching that timer, `Never
+/// (0 seconds)` lets it go the moment the hover ends, `Indefinitely` never does, and a number of
+/// seconds keeps it that long (see `EngineIdle`).
 #[test]
 fn the_f3d_ttl_lets_a_kept_model_go_on_the_terms_every_other_engine_is_kept_by() {
     use crate::config::config::EngineIdle;
 
+    let _room = the_room_to_itself();
     assert!(
         hover_film_host::the_warm_model_may_be_let_go(EngineIdle::Seconds(0), Duration::ZERO),
         "`Never (0 seconds)` is no kept engine at all"
@@ -898,6 +900,37 @@ fn the_f3d_ttl_lets_a_kept_model_go_on_the_terms_every_other_engine_is_kept_by()
         ),
         "and no longer"
     );
+
+    let timer = CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap_or(crate::config::config::DEFAULT_AFK_TIMER_SECS);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+    crate::app::afk::note_activity();
+    assert!(
+        !hover_film_host::the_warm_model_may_be_let_go(
+            EngineIdle::Away,
+            Duration::from_secs(59)
+        ),
+        "while the user is present and the model has been off screen less than the timer, `Away` keeps it"
+    );
+    assert!(
+        hover_film_host::the_warm_model_may_be_let_go(EngineIdle::Away, Duration::from_secs(60)),
+        "and the model's own off-screen time reaching the away timer ends it"
+    );
+    crate::app::afk::note_activity_at_unix_ms(
+        crate::app::seam::unix_millis().saturating_sub(60_000),
+    );
+    assert!(
+        hover_film_host::the_warm_model_may_be_let_go(EngineIdle::Away, Duration::ZERO),
+        "and the run going away ends it at once"
+    );
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    crate::app::afk::reset_activity_for_test();
 }
 
 /// **A kept model whose TTL has run out is let go with its host on the tick that notices** — the

@@ -28,10 +28,11 @@ pub(super) const WEBVIEW_CLASS: PCWSTR = w!("RustHoverPreviewWebView");
 /// The browser arguments this app passes. The first answers for no host at all, so
 /// nothing a document links to is fetched from anywhere (see `create_environment`); the
 /// second keeps a scrollbar out of a preview if a document is ever a pixel larger than
-/// the window it was given. Both are quoted because the browser's command line is a
-/// command line: unquoted, an argument with a space in it arrives as several.
+/// the window it was given; the third bounds the browser's disk cache at 32 MiB so a
+/// long-lived warm engine does not grow its profile folder without limit. Each is quoted
+/// where it holds a space because the browser's command line is a command line.
 pub(super) const BROWSER_ARGUMENTS: &str =
-    "--host-resolver-rules=\"MAP * ~NOTFOUND\" --hide-scrollbars";
+    "--host-resolver-rules=\"MAP * ~NOTFOUND\" --hide-scrollbars --disk-cache-size=33554432";
 
 /// What one engine cost to begin and to point at a document, in milliseconds. It is
 /// kept for the same reason the other probes exist: "the preview is slow" is answered

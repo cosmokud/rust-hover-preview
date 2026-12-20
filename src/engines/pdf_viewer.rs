@@ -104,9 +104,11 @@ const VIEWER_CLASS: PCWSTR = w!("RhpPdfViewer");
 
 /// What the browser is given: the hover engine's promise that nothing a document names is ever
 /// fetched — a PDF may name a remote resource as readily as a page may, and this app reads the file
-/// under the pointer and nothing else — and **not** its `--hide-scrollbars`, which would take the
-/// scrollbar out of a document the user is meant to scroll.
-const BROWSER_ARGUMENTS: &str = "--host-resolver-rules=\"MAP * ~NOTFOUND\"";
+/// under the pointer and nothing else — **not** its `--hide-scrollbars`, which would take the
+/// scrollbar out of a document the user is meant to scroll, and a 32 MiB disk cache so a kept
+/// viewer's profile folder stays bounded.
+const BROWSER_ARGUMENTS: &str =
+    "--host-resolver-rules=\"MAP * ~NOTFOUND\" --disk-cache-size=33554432";
 
 /// Whether the placement road writes itself down, which `RHP_PDF_TRACE` asks for.
 ///
@@ -147,12 +149,14 @@ fn note(message: &str) {
 /// navigation that is not coming (see `Host::settle`).
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often a kept browser environment looks at the clock that says whether it is still kept
-/// (`webview_pdf_idle`): a viewer arriving or standing is polled every few milliseconds for its
-/// messages, while an environment with nothing on screen needs only to notice the setting's
-/// clock — `Away` is the run's last hover/preview/pin activity and a time is counted from the
-/// last viewer closing (see `warm_expired`).
-const WARM_POLL: Duration = Duration::from_millis(250);
+/// How often a viewer that is on the screen is polled for its messages: a browser needs the thread
+/// that made it to keep retrieving messages, and a document that is being scrolled or drawn is polled
+/// at the frame cadence.
+const VIEWER_POLL: Duration = Duration::from_millis(5);
+
+/// How often a viewer that is hidden or suspended is polled: it is drawing nothing and its pin is
+/// off the screen, so the thread only has to notice the pin coming back.
+const HIDDEN_VIEWER_POLL: Duration = Duration::from_millis(20);
 
 /// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
 /// it — as the pin windows that own them.
@@ -192,11 +196,12 @@ static STANDING_BOXES: Lazy<Mutex<Vec<(isize, Area)>>> = Lazy::new(|| Mutex::new
 /// `webview_pdf_idle` (see `viewer_thread`).
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 
-/// The channel into the viewer thread. The handle to the thread is deliberately not kept: a thread
-/// whose channel is dropped ends on its own — it closes what it still holds and returns — so a pin
-/// closing never waits on a browser on the thread that draws the previews.
+/// The channel into the viewer thread and the thread's own handle: the browser environment the
+/// thread holds is bound by `webview_pdf_idle`, and `shutdown` joins the thread at exit so the
+/// browser this app started is closed with the app.
 struct Engine {
     sender: Sender<Command>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// The newest box each pin has published for its viewer, and whether a command saying one is owed is
@@ -254,6 +259,12 @@ enum Command {
     /// teardown ask for, so the browser a Full Mode pin started stays warm under
     /// `webview_pdf_idle` (see `close_all`).
     CloseAll,
+    /// Look at the kept environment's TTL clock again after a configuration change: the wait is
+    /// a deadline rather than a poll, so a setting that moved has to wake the thread to re-arm it.
+    Wake,
+    /// End the viewer thread and the browser it holds: what the app's exit asks for (see
+    /// `shutdown`).
+    Shutdown,
 }
 
 /// Whether a viewer stands in **this pin's** band, which is what stops that pin painting the raster
@@ -437,9 +448,9 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
 
     if engine.is_none() {
         let (sender, receiver) = mpsc::channel();
-        std::thread::spawn(move || viewer_thread(receiver));
+        let thread = std::thread::spawn(move || viewer_thread(receiver));
 
-        *engine = Some(Engine { sender });
+        *engine = Some(Engine { sender, thread });
     }
 
     let taken = engine.as_ref().is_some_and(|engine| {
@@ -781,6 +792,35 @@ pub(crate) fn close_all() {
     }
 }
 
+/// Wake the viewer thread so it looks at the kept environment's TTL clock again: what a
+/// configuration change asks for when a setting that moved — an engine TTL, the away timer — was
+/// waiting on a deadline rather than on a poll.
+pub(crate) fn wake() {
+    let Ok(engine) = ENGINE.lock() else {
+        return;
+    };
+
+    if let Some(engine) = engine.as_ref() {
+        let _ = engine.sender.send(Command::Wake);
+    }
+}
+
+/// Let the viewer thread go, window, browser and thread together. Called when the app ends, so
+/// nothing of the browser outlives the app (see `webview_preview::shutdown`).
+pub(crate) fn shutdown() {
+    let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
+
+    if let Some(engine) = engine {
+        let _ = engine.sender.send(Command::Shutdown);
+        let _ = engine.thread.join();
+    }
+
+    // The browser the environment started is the runtime's process rather than one this thread
+    // gets to assume about, so any of this process's browsers left behind are ended here as they
+    // are by the hover engine's own shutdown.
+    crate::app::engine_processes::end_our_browsers();
+}
+
 /// What a viewer is apart from its window: the file it shows, the pin it stands in, the box that pin
 /// has published for it, and how far the document has got.
 struct Seat {
@@ -1036,6 +1076,7 @@ impl Host {
     }
 
     fn reveal(&mut self) {
+        self.surface.restore_memory_target();
         self.put_the_window();
         self.surface.set_visible(true);
         self.surface.show_window(true);
@@ -1157,6 +1198,10 @@ impl Host {
             }
         }
 
+        // The hidden browser is asked to lower its memory target as well as to stop rendering:
+        // a suspended viewer still holds its working set at the normal target while its pin is off
+        // the screen.
+        self.surface.lower_memory_target();
         self.surface.show_window(false);
         the_band_owes_a_repaint();
 
@@ -1169,6 +1214,10 @@ impl Host {
     }
 
     fn wake(&mut self) {
+        // The viewer is about to be put back to work, so its memory target goes back to normal
+        // before its window is shown.
+        self.surface.restore_memory_target();
+
         if !self.suspended {
             return;
         }
@@ -1496,26 +1545,40 @@ fn register_class() {
 /// Whether an environment kept after its last viewer has been warm as long as `Engine → WebView2
 /// PDF TTL` says.
 ///
-/// The clock is the setting's own answer, read from the configuration each time so a changed time
-/// applies to the environment already kept: `Away` is the run's last hover/preview/pin activity
-/// (`app::afk`), which every process reads from the run's own facts; a time counts from the last
-/// viewer closing; `Indefinite` keeps the environment for the life of the run (see `EngineIdle`).
-fn warm_expired_for(idle: EngineIdle, away: bool, idle_for: Duration) -> bool {
-    match idle {
-        EngineIdle::Away => away,
-        EngineIdle::Seconds(seconds) => idle_for >= Duration::from_secs(seconds),
-        EngineIdle::Indefinite => false,
-    }
+/// The clock is the setting's own answer through the shared [`crate::app::afk::engine_is_idle`],
+/// read from the configuration each time so a changed time applies to the environment already
+/// kept: `Away` is the run's last hover/preview/pin activity (`app::afk`) or the environment's
+/// own idle time reaching that timer, a time counts from the last viewer closing, and `Indefinite`
+/// keeps the environment for the life of the run.
+fn warm_expired_for(idle: EngineIdle, idle_for: Duration) -> bool {
+    crate::app::afk::engine_is_idle(idle, idle_for)
 }
 
-/// [`warm_expired_for`] of the setting in force and the AFK answer published for this run.
+/// [`warm_expired_for`] of the setting in force.
 fn warm_expired(idle_for: Duration) -> bool {
     let idle = crate::CONFIG
         .lock()
         .map(|config| config.webview_pdf_idle)
         .unwrap_or(EngineIdle::Away);
 
-    warm_expired_for(idle, crate::app::afk::the_run_is_away(), idle_for)
+    warm_expired_for(idle, idle_for)
+}
+
+/// How long until the kept environment is due to be let go, or `None` when its setting keeps it
+/// until a command comes for it: `Indefinite` never expires, while `Seconds` counts from the last
+/// viewer closing and `Away` is whichever comes first of the run going away and the environment
+/// itself having stayed warm for the away timer (see `warm_expired_for`).
+fn warm_time_left(idle: EngineIdle, since: Instant, now: Instant) -> Option<Duration> {
+    let deadline = match idle {
+        EngineIdle::Indefinite => None,
+        EngineIdle::Seconds(seconds) => Some(since + Duration::from_secs(seconds)),
+        EngineIdle::Away => {
+            let cap = since + crate::app::afk::timer_duration();
+            let away = crate::app::afk::until_away().map(|left| now + left);
+            Some(away.map_or(cap, |away| away.min(cap)))
+        }
+    };
+    deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
 /// Let go of the browsers the kept environment brought up: dropping the environment usually takes
@@ -1575,32 +1638,52 @@ fn viewer_thread(commands: Receiver<Command>) {
         // closed with its pin — and once the setting's clock runs out it is dropped so the browser
         // behind it ends (see `warm_expired`).
         if hosts.is_empty() {
-            if let Some(since) = warm_since {
-                if environment.is_some() && warm_expired(since.elapsed()) {
+            if environment.is_some() {
+                let since = *warm_since.get_or_insert_with(Instant::now);
+                if warm_expired(since.elapsed()) {
                     trace("pdf: warm environment let go");
                     environment = None;
                     let_go_of_the_browsers(&mut browser_pids);
                     warm_since = None;
                 }
+            } else {
+                warm_since = None;
             }
         } else {
             warm_since = None;
         }
 
         // While a document is up the thread polls, because a browser needs the thread that made it
-        // to keep retrieving messages; while only an environment is kept the poll is the setting's
-        // own clock (see `warm_expired`), and with nothing open there is nothing to watch for.
+        // to keep retrieving messages — at the frame cadence while a viewer is on screen, and at a
+        // relaxed one while every host is hidden or suspended. While only an environment is kept
+        // the wait runs to its own TTL deadline, and with no deadline (an indefinite setting) or
+        // nothing open the thread sleeps on its channel until a command wakes it.
         let wait = if !hosts.is_empty() {
-            Duration::from_millis(5)
+            if hosts.iter().any(|host| !host.suspended) {
+                Some(VIEWER_POLL)
+            } else {
+                Some(HIDDEN_VIEWER_POLL)
+            }
         } else if environment.is_some() {
-            WARM_POLL
+            let idle = crate::CONFIG
+                .lock()
+                .map(|config| config.webview_pdf_idle)
+                .unwrap_or(EngineIdle::Away);
+            warm_since.and_then(|since| warm_time_left(idle, since, Instant::now()))
         } else {
-            Duration::from_secs(60 * 60)
+            None
         };
 
         let pass_began = Instant::now();
 
-        match commands.recv_timeout(wait) {
+        let received = match wait {
+            Some(wait) => commands.recv_timeout(wait),
+            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+
+        match received {
+            Ok(Command::Shutdown) => break,
+            Ok(Command::Wake) => {}
             Ok(Command::CloseAll) => {
                 for host in hosts.iter_mut() {
                     host.close();
@@ -1873,36 +1956,57 @@ mod tests {
     }
 
     /// The kept browser environment is let go of by `Engine → WebView2 PDF TTL`: `Away` follows
-    /// the published AFK answer, a time counts from the last viewer closing, `Never (0 seconds)`
-    /// drops it straight away, and `Indefinite` never lets go.
+    /// the run's activity or the environment's own idle time reaching the away timer, a time
+    /// counts from the last viewer closing, `Never (0 seconds)` drops it straight away, and
+    /// `Indefinite` never lets go.
     #[test]
     fn a_warm_environment_is_let_go_by_the_ttl_setting_or_the_away_timer() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let timer = crate::CONFIG
+            .lock()
+            .map(|config| config.afk_timer_seconds)
+            .unwrap_or(crate::config::config::DEFAULT_AFK_TIMER_SECS);
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            config.afk_timer_seconds = 60;
+        }
+
+        crate::app::afk::note_activity();
         assert!(
-            !warm_expired_for(EngineIdle::Away, false, Duration::from_secs(60 * 60)),
-            "while Explorer is reachable the default keeps the environment"
+            !warm_expired_for(EngineIdle::Away, Duration::from_secs(59)),
+            "while the user is present and the environment has stood by less than the timer, the default keeps it"
         );
         assert!(
-            warm_expired_for(EngineIdle::Away, true, Duration::ZERO),
+            warm_expired_for(EngineIdle::Away, Duration::from_secs(60)),
+            "and the environment's own idle time reaching the away timer ends it"
+        );
+        crate::app::afk::note_activity_at_unix_ms(
+            crate::app::seam::unix_millis().saturating_sub(60_000),
+        );
+        assert!(
+            warm_expired_for(EngineIdle::Away, Duration::ZERO),
             "and the away timer ends it at once"
         );
         assert!(!warm_expired_for(
             EngineIdle::Seconds(30),
-            true,
             Duration::from_secs(29)
         ));
         assert!(warm_expired_for(
             EngineIdle::Seconds(30),
-            true,
             Duration::from_secs(30)
         ));
         assert!(
-            warm_expired_for(EngineIdle::Seconds(0), false, Duration::ZERO),
+            warm_expired_for(EngineIdle::Seconds(0), Duration::ZERO),
             "Never (0 seconds) drops it as soon as the last viewer closes"
         );
         assert!(
-            !warm_expired_for(EngineIdle::Indefinite, true, Duration::from_secs(86_400)),
+            !warm_expired_for(EngineIdle::Indefinite, Duration::from_secs(86_400)),
             "an indefinite setting keeps it for the life of the run"
         );
+
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            config.afk_timer_seconds = timer;
+        }
+        crate::app::afk::reset_activity_for_test();
     }
 
     /// The road a pin's PDF is on may not become a white window: a viewer that never arrived is

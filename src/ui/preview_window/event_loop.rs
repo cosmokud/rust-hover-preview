@@ -6637,9 +6637,12 @@ unsafe fn apply_config_reload_diff(
     latest_preview_msg: &mut Option<PreviewMessage>,
     session: &mut HoverSession,
 ) {
-    // The Office worker waits on its kept engines' next idle deadline rather than polling, so
-    // a setting that moved — an engine TTL, the away timer — has to wake it to look again.
+    // The Office worker, the hover browser engine and the PDF viewer wait on their kept engines'
+    // next idle deadline rather than polling, so a setting that moved — an engine TTL, the away
+    // timer — has to wake them to look again.
     crate::engines::office_render::wake();
+    webview_preview::wake();
+    crate::engines::pdf_viewer::wake();
 
     if diff.video_volume_changed {
         tray_volume_moved(false);

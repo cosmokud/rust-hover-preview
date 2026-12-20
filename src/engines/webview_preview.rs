@@ -54,7 +54,7 @@ pub(crate) use api::{
 };
 pub(crate) use engine::trace;
 pub(crate) use environment::{a_pins_profile_folder, clear_stale_profiles, stale_profile_pids};
-pub(crate) use pages::{hide, hide_html_preview, place, raise, show, shutdown, wanted_here};
+pub(crate) use pages::{hide, hide_html_preview, place, raise, show, shutdown, wake, wanted_here};
 
 // What the tests below and the pinned-preview tests elsewhere reach for, out of the five
 // submodules this is split across.

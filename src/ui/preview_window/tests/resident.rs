@@ -463,8 +463,9 @@ fn the_ttl_item_says_when_a_standby_resident_expires() {
         "one kept for the life of the app never expires"
     );
 
-    // `Away` is the away timer's answer rather than the resident's own clock, which is what makes it
-    // the one shape a duration cannot answer (see `EngineIdle::has_expired`).
+    // `Away` honours both clocks the shared helper carries: the run going away, and the resident
+    // itself standing by for the away timer while the user stays at the keyboard (see
+    // `afk::engine_is_idle`).
     let timer = CONFIG
         .lock()
         .map(|config| config.afk_timer_seconds)
@@ -474,8 +475,17 @@ fn the_ttl_item_says_when_a_standby_resident_expires() {
     }
     crate::app::afk::note_activity();
     assert!(
-        !mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, year),
-        "a user at the keyboard keeps the resident however long it has stood by"
+        !mpv_resident::the_resident_may_be_reaped(
+            false,
+            false,
+            EngineIdle::Away,
+            Duration::from_secs(59)
+        ),
+        "a user at the keyboard keeps the resident while it has stood by less than the timer"
+    );
+    assert!(
+        mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, minute),
+        "and one that has stood by the whole timer is let go even while the user is present"
     );
     crate::app::afk::note_activity_at_unix_ms(
         crate::app::seam::unix_millis().saturating_sub(60_000),

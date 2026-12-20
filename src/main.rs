@@ -303,6 +303,9 @@ fn main() {
     // the app.
     engines::webview_preview::shutdown();
 
+    // A pin's PDF viewer holds the same kind of browser tree, and ends with the run too.
+    engines::pdf_viewer::shutdown();
+
     // The mpv a hover's film was loaded into is kept between hovers and is this app's own
     // process: a run that ends leaves nothing of it behind (see `mpv_resident`).
     ui::preview_window::shut_down_the_resident();
@@ -445,6 +448,7 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     // nothing of this app's should outlive the window it was begun for.
     engines::office_render::shutdown();
     engines::webview_preview::shutdown();
+    engines::pdf_viewer::shutdown();
     ui::preview_window::shut_down_the_resident();
 
     let _ = preview_handle.join();
