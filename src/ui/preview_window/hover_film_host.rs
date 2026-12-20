@@ -313,7 +313,9 @@ struct WarmModel {
     path: PathBuf,
     pid: u32,
     player: video_playback::PlayerProcess,
-    since: Instant,
+    /// When it last went off the screen, which is when its TTL runs, or `None` while it is the
+    /// hover's picture on screen: an active model is never let go by the clock.
+    idle_since: Option<Instant>,
 }
 
 static WARM_MODEL: Mutex<Option<WarmModel>> = Mutex::new(None);
@@ -424,7 +426,7 @@ pub(super) fn keep_a_model_warm(
             path,
             pid,
             player: kept,
-            since: Instant::now(),
+            idle_since: Some(Instant::now()),
         });
     }
     note_pin_trace!(
@@ -439,6 +441,15 @@ pub(super) fn keep_a_model_warm(
 /// `hide_preview`), and a synchronous `ShowWindow` there is the hook waiting on the loop that owns the
 /// window.
 pub(super) fn hide_the_hover_film_host() {
+    // **A model that was the hover's picture starts its TTL again here**, where it goes off the
+    // screen: a parked model keeps the clock it already had and is not kept alive by a hide.
+    if let Ok(mut held) = WARM_MODEL.lock() {
+        if let Some(warm) = held.as_mut() {
+            if warm.idle_since.is_none() {
+                warm.idle_since = Some(Instant::now());
+            }
+        }
+    }
     let Some(host) = hover_film_host() else {
         return;
     };
@@ -465,6 +476,17 @@ pub(super) unsafe fn the_warm_model_is_back(path: &Path, rect: ScreenRegion) -> 
     }
     unsafe { place_the_hover_film_host(rect) };
     unsafe { set_the_hover_film_host_visible(true) };
+    // **On screen is not idle**: the TTL counts the time the model is off the screen, so the model
+    // shown again is the hover's picture until it is hidden again (see `hide_the_hover_film_host`
+    // and `tick_the_warm_model`).
+    if let Ok(mut held) = WARM_MODEL.lock() {
+        if let Some(warm) = held
+            .as_mut()
+            .filter(|warm| warm.pid == pid && warm.path == path)
+        {
+            warm.idle_since = None;
+        }
+    }
     note_pin_trace!(
         "warm model shown pid {pid} at {}x{}+{}+{}",
         rect.2 - rect.0,
@@ -492,9 +514,12 @@ pub(super) fn tick_the_warm_model() {
         };
         // A player that came apart is not a picture the next hover can be served by, and one whose
         // TTL has run out is the setting's to end — the two answers the resident's own TTL is read
-        // with, asked of the same `EngineIdle`.
+        // with, asked of the same `EngineIdle`. A model that is the hover's picture on screen has
+        // no idle time to expire, whatever the setting says.
         if !matches!(warm.player.try_wait(), Ok(Some(_)))
-            && !the_warm_model_may_be_let_go(ttl, warm.since.elapsed())
+            && !warm
+                .idle_since
+                .is_some_and(|since| the_warm_model_may_be_let_go(ttl, since.elapsed()))
         {
             return;
         }

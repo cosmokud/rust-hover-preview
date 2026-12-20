@@ -2015,6 +2015,12 @@ pub(super) fn end_pin_beside_the_state() {
     pin_scrub::forget();
     pin_index::forget();
 
+    // **The decode a collapsed bubble was reading beside its player goes with the pin.** It is
+    // settled inside the bubble repaint while a bubble stands, and a pin closed straight from the
+    // bubble never reaches that tick: left running, the decode outlives the pin it was begun for.
+    // Settling with no bubble standing is the answer for one that is already gone, and cheap.
+    bubble_stream::settle(false, None);
+
     // Flush any deferred hover-preview hide immediately so unpin never leaves PREVIEW_HWND up.
     flush_deferred_preview_hide();
 

@@ -498,11 +498,12 @@ impl EngineIdle {
     /// idle long enough to be let go.
     ///
     /// `Away` is the one value an idle time does not answer: what bounds that engine is the
-    /// away timer, which is a clock of its own and is asked here so that every engine's test is
-    /// the same test (see `app::afk`). An engine that is kept for the life of the app never has.
+    /// away timer, which is a clock of its own and is asked here as the run last published it so
+    /// that every engine's test is the same test, including a viewer that keeps no clock of its
+    /// own (see `app::afk`). An engine that is kept for the life of the app never has.
     pub fn has_expired(self, idle_for: Duration) -> bool {
         match self {
-            Self::Away => crate::app::afk::expired(),
+            Self::Away => crate::app::afk::the_run_is_away(),
             Self::Seconds(seconds) => idle_for >= Duration::from_secs(seconds),
             Self::Indefinite => false,
         }

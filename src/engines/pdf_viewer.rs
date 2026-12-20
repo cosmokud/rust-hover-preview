@@ -1522,6 +1522,19 @@ fn warm_expired(idle_for: Duration) -> bool {
     warm_expired_for(idle, crate::app::afk::the_run_is_away(), idle_for)
 }
 
+/// Let go of the browsers the kept environment brought up: dropping the environment usually takes
+/// the browser with it, and one that does not is still a process this app started and recorded, so
+/// it is ended here and its record dropped (see `webview_preview::host`'s own drop).
+fn let_go_of_the_browsers(browser_pids: &mut Vec<u32>) {
+    for pid in browser_pids.drain(..) {
+        if crate::app::engine_processes::is_running(pid) {
+            crate::app::engine_processes::terminate_owned(pid);
+        } else {
+            crate::app::engine_processes::forget(pid);
+        }
+    }
+}
+
 /// A viewer window answers nothing of its own: the pin that owns it is the window with the buttons,
 /// and every click, key and drag inside the document is Chromium's (see the module docs).
 extern "system" fn window_proc(
@@ -1556,6 +1569,9 @@ fn viewer_thread(commands: Receiver<Command>) {
     let mut environment: Option<ICoreWebView2Environment> = None;
     let mut hosts: Vec<Host> = Vec::new();
     let mut warm_since: Option<Instant> = None;
+    // The browser processes this thread's environment started, and only those: the hover engine's
+    // browser is a different one and is not this thread's to end (see `new_browser_pids`).
+    let mut browser_pids: Vec<u32> = Vec::new();
 
     loop {
         // **A kept environment is let go of by its own clock.** With no viewer standing the browser
@@ -1567,6 +1583,7 @@ fn viewer_thread(commands: Receiver<Command>) {
                 if environment.is_some() && warm_expired(since.elapsed()) {
                     trace("pdf: warm environment let go");
                     environment = None;
+                    let_go_of_the_browsers(&mut browser_pids);
                     warm_since = None;
                 }
             }
@@ -1641,6 +1658,7 @@ fn viewer_thread(commands: Receiver<Command>) {
                         for pid in new_browser_pids(&before) {
                             trace(&format!("pdf: browser {pid}"));
                             engine_processes::record(engine_processes::BROWSER_IMAGE, pid);
+                            browser_pids.push(pid);
                         }
                     }
 
@@ -1747,6 +1765,7 @@ fn viewer_thread(commands: Receiver<Command>) {
     }
 
     drop(environment);
+    let_go_of_the_browsers(&mut browser_pids);
 
     publish_the_live_owners(Vec::new());
     publish_the_arriving_owners(Vec::new());

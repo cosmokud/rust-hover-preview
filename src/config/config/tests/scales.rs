@@ -115,6 +115,9 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
     use crate::app::afk;
     use crate::CONFIG;
 
+    // The away clock and the published answer are one set for the whole process, as is the room
+    // the preview tests take while they read it.
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
     let year = Duration::from_secs(365 * 24 * 60 * 60);
 
     // A user who is here is a user whose engines are kept for hovers they may yet make.
@@ -137,6 +140,37 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
         config.afk_timer_seconds = timer;
     }
     afk::note_explorer_reachable(true);
+}
+
+/// **A viewer process holds no away clock of its own**: `AWAY_SINCE` is the tray's and stays
+/// `None` forever in a viewer, so what `Away` follows is the answer the tray published
+/// (`seam::AWAY`) and not a clock this process never saw start.
+#[test]
+fn away_follows_the_published_answer_without_a_local_clock() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use std::sync::atomic::Ordering;
+
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
+    afk::note_explorer_reachable(true);
+    assert!(
+        !seam::AWAY.load(Ordering::Acquire),
+        "a user at the keyboard is not an away answer"
+    );
+
+    // The local clock is `None` here, as it is in every process that is not the tray: the
+    // published answer alone has to be what bounds a resident engine.
+    seam::AWAY.store(true, Ordering::Release);
+    assert!(
+        EngineIdle::Away.has_expired(Duration::ZERO),
+        "the away answer the run published is the one `Away` follows"
+    );
+
+    afk::note_explorer_reachable(true);
+    assert!(
+        !EngineIdle::Away.has_expired(Duration::from_secs(365 * 24 * 60 * 60)),
+        "and a reachable Explorer keeps it whatever time the engine itself has stood"
+    );
 }
 
 #[test]

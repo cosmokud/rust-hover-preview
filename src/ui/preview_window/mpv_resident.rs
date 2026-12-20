@@ -35,8 +35,8 @@
 //!
 //! **A pin that takes a hover's player takes the resident with it, and it is not this app's from
 //! there.** The player a pin adopts *is* the resident (same process), so its record here is cleared
-//! at the take-over and a fresh resident is begun once that pin has closed (see
-//! `a_pin_took_it_over` and `tick`).
+//! at the take-over and the next hover film begins a fresh resident lazily when no pin stands (see
+//! `a_pin_took_it_over` and `serve`).
 
 use super::pin_trace::note_pin_trace;
 use super::*;
@@ -118,10 +118,6 @@ struct Resident {
 /// The one resident, or nothing while there is none.
 static RESIDENT: Mutex<Option<Resident>> = Mutex::new(None);
 
-/// Whether the tick owes a fresh resident after a pin took the last one over (see
-/// `a_pin_took_it_over`).
-static RE_WARM: AtomicBool = AtomicBool::new(false);
-
 /// **A prototype's knob, and not a setting: `RHP_NO_RESIDENT`.**
 ///
 /// The hover road keeps one mpv warm and hands it file after file (see the module note). This takes
@@ -199,16 +195,6 @@ pub(super) fn the_resident_may_be_reaped(
     idle_for: Duration,
 ) -> bool {
     !serving && !pin_owned && idle.has_expired(idle_for)
-}
-
-/// Whether the tick begins a fresh resident: one is owed by a pin that took the last over, no pin
-/// stands, and none is held.
-pub(super) fn the_resident_is_owed_a_re_warm(
-    owed: bool,
-    a_pin_stands: bool,
-    a_resident_is_held: bool,
-) -> bool {
-    owed && !a_pin_stands && !a_resident_is_held
 }
 
 /// How long the file a hover asks for is waited on: some of `PIPE_UP_WAIT` for a resident this
@@ -331,6 +317,11 @@ fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Res
     ffplay_window::note_a_player_about_to_show(pid, true);
     ffplay_window::note_a_window_to_unlist(pid);
     mpv_ipc::remember_pipe(pid, &ipc, audio_off);
+    // **The resident is a player like any other to the record as well as to the job**: it is
+    // written down as the player it is, so a run that never got to end it is answered for by the
+    // next one, and the hover that serves from it books the same record in again without a second
+    // write (see `video_playback::note_player_started` and `engine_processes::record_as`).
+    engine_processes::record_player(MPV_IMAGE_NAME, pid);
     note_pin_trace!("mpv resident begun pid {pid}");
 
     Some(Resident {
@@ -338,16 +329,20 @@ fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Res
         pipe: ipc,
         signature,
         serving: false,
-        idle_since: None,
+        // **A resident that is not serving has started its TTL from the moment it exists**, so a
+        // resident created idle is one `tick` can always reap rather than one whose clock never ran.
+        idle_since: Some(Instant::now()),
     })
 }
 
-/// End a resident: the process goes, and the pipe a command would reach it on goes with it.
+/// End a resident: the process goes, and the pipe a command would reach it on and the record of it
+/// go with it.
 fn end(resident: Resident) {
     let pid = resident.player.id();
     let mut player = resident.player;
     mpv_ipc::forget_pipe(pid);
     let _ = player.kill();
+    engine_processes::forget(pid);
 }
 
 /// Begin a resident for a test, with nothing loaded on it: the pid a test answers a read for before
@@ -398,7 +393,9 @@ pub(super) fn serve(
             .is_some_and(|resident| the_player_has_ended(&mut resident.player))
         {
             if let Some(resident) = slot.take() {
-                mpv_ipc::forget_pipe(resident.player.id());
+                let ended = resident.player.id();
+                mpv_ipc::forget_pipe(ended);
+                engine_processes::forget(ended);
                 note_pin_trace!("mpv resident let go (exit)");
             }
         }
@@ -556,7 +553,7 @@ pub(super) fn finish(pid: u32) -> bool {
 ///
 /// The record goes and the process is not touched — the pin is drawing it — so nothing loads a
 /// hover's file on it, nothing reaps it, and nothing but the pin ends it. A fresh resident is begun
-/// once that pin has closed (see `tick`).
+/// lazily by the next hover film that needs one once no pin stands (see `serve`).
 pub(super) fn a_pin_took_it_over() {
     let Ok(mut slot) = RESIDENT.lock() else {
         return;
@@ -573,11 +570,14 @@ pub(super) fn a_pin_took_it_over() {
             resident.player.id()
         );
     }
-    RE_WARM.store(true, Ordering::Release);
 }
 
-/// One pass of the preview tick's own work on the resident: a fresh one that a pin's take-over owes,
-/// and one standing by whose TTL has run out.
+/// One pass of the preview tick's own work on the resident: one standing by whose TTL has run out.
+///
+/// **No resident is begun here.** One is begun where it is wanted — by the hover film that is served
+/// on it (see `serve`) — rather than eagerly while nothing is hovered: an idle player standing by
+/// after a pin has closed, or in a mode where no hover film is ever served, is the process this app
+/// would be holding for nothing.
 pub(super) fn tick() {
     if !keeping_a_resident() {
         return;
@@ -587,28 +587,17 @@ pub(super) fn tick() {
     };
 
     // A resident that has ended — a pin's relaunch ended it, or it came apart — is no resident, and
-    // the next one is begun when it is wanted rather than left as a record of a process that is
-    // gone.
+    // the next one is begun lazily when a hover needs it rather than left as a record of a process
+    // that is gone (see `serve`).
     if slot
         .as_mut()
         .is_some_and(|resident| the_player_has_ended(&mut resident.player))
     {
         if let Some(resident) = slot.take() {
-            mpv_ipc::forget_pipe(resident.player.id());
+            let ended = resident.player.id();
+            mpv_ipc::forget_pipe(ended);
+            engine_processes::forget(ended);
             note_pin_trace!("mpv resident let go (exit)");
-        }
-        RE_WARM.store(true, Ordering::Release);
-    }
-
-    if the_resident_is_owed_a_re_warm(RE_WARM.load(Ordering::Acquire), pinned(), slot.is_some()) {
-        RE_WARM.store(false, Ordering::Release);
-        let ttl_volume = current_video_volume();
-        if let Some(signature) = LaunchSignature::of_the_machine(false) {
-            *slot = begun(
-                signature,
-                ttl_volume,
-                video_launch::mpv_launched_without_audio(ttl_volume),
-            );
         }
     }
 

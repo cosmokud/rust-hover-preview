@@ -601,10 +601,11 @@ fn the_stray_sweep_spares_the_resident() {
     );
 }
 
-/// **A pin that took the resident over re-warms one after it closes.** The player is the pin's from
-/// the take-over, so the record goes then; the fresh one is begun by the tick, once no pin stands.
+/// **A pin that took the resident over leaves the next hover film to begin a fresh one lazily.**
+/// The player is the pin's from the take-over, so the record goes then; no resident is begun back
+/// eagerly once the pin closes while nothing is hovered, and the hover that wants one begins it.
 #[test]
-fn a_pin_that_took_the_resident_over_re_warms_one_after_it_closes() {
+fn a_pin_that_took_the_resident_over_leaves_the_next_hover_to_begin_one() {
     let _room = the_room_to_itself();
     let _stand = ResidentStand::new(true);
 
@@ -617,23 +618,44 @@ fn a_pin_that_took_the_resident_over_re_warms_one_after_it_closes() {
         None,
         "the resident is the pin's now, and no longer this app's to serve with"
     );
-    assert!(
-        !mpv_resident::the_resident_is_owed_a_re_warm(true, true, false),
-        "nothing is begun while the pin that took it stands"
-    );
 
     scene_the_pin_closed();
+    pin_trace::clear_noted();
     mpv_resident::tick();
 
-    let warmed =
-        mpv_resident::the_resident_pid().expect("a fresh resident once the pin has closed");
-    assert_ne!(warmed, pid, "one begun anew, not the pin's");
+    assert_eq!(
+        mpv_resident::the_resident_pid(),
+        None,
+        "no resident is begun while nothing is hovered"
+    );
     assert!(
-        pin_trace::noted_lines()
+        !pin_trace::noted_lines()
             .iter()
             .any(|line| line.contains("mpv resident begun pid")),
-        "and the run says one was begun: {:?}",
+        "and the run says none was begun: {:?}",
         pin_trace::noted_lines()
+    );
+
+    let warmed = a_resident(true);
+    assert_ne!(
+        warmed, pid,
+        "a fresh one is begun when a hover asks for one, not the pin's"
+    );
+}
+
+/// **An idle tick begins no resident.** Nothing hovered is no resident to keep warm: one is begun
+/// lazily by the hover film that is served on it, never by the tick.
+#[test]
+fn an_idle_tick_begins_no_resident() {
+    let _room = the_room_to_itself();
+    let _stand = ResidentStand::new(true);
+
+    mpv_resident::tick();
+
+    assert_eq!(
+        mpv_resident::the_resident_pid(),
+        None,
+        "nothing hovered leaves no idle resident standing"
     );
 }
 
