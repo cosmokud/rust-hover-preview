@@ -47,6 +47,9 @@ pub fn run_explorer_hook() {
     // a pin is up (see `drain_focus_move_press_bits`).
     let mut pin_update_was_enabled = false;
     let mut was_in_pin_tick = false;
+    // The click ticket the last pinned tick answered: a click counted before the pin opened is
+    // baselined on the first pinned tick and is no pick of this pin (see `app::seam::click_ticket`).
+    let mut seen_click_ticket: u64 = 0;
     // The file the pin is showing, decoded on the seam and reused while its write generation is
     // unchanged (see `seam::PinnedPathReader`).
     let mut pinned_path_reader = crate::app::seam::PinnedPathReader::default();
@@ -297,18 +300,44 @@ pub fn run_explorer_hook() {
         if press_seq != crate::app::seam::pin_press_answered_seq() {
             let pin_is_up = crate::app::seam::the_pin_is_up();
             if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
-                // **A press names the row that is under the hand now.** The item memo is keyed by
-                // the view's screen box rather than the row's place in the list, so a vertical
-                // scroll — a wheel, a scrollbar drag or the keyboard — leaves the same box under a
-                // different file: drop it so the resolution below is read afresh.
-                resolver.forget_item();
+                // **A press names the row that was under the hand when it was pressed**, from the
+                // snapshot the hook wrote before numbering it (see `note_a_pin_press_at`): a fast
+                // scroll or mouse move between the press and this tick can neither flip the
+                // keyboard/mouse choice nor swap the resolved row. A wheel that moved the list
+                // after the press leaves the item memo as the only answer that still names the
+                // pre-scroll row; with no scroll after the press the memo may hold a row from a
+                // scroll *before* it, so it is dropped and the pressed point read afresh (see
+                // `cold_pin_press_plan`).
+                let snapshot = crate::app::seam::pin_press_snapshot();
+                let (keyboard_last, explorer_fg, press_point, press_wheel_tick) =
+                    if snapshot.has_snapshot {
+                        (
+                            snapshot.keyboard_last,
+                            snapshot.explorer_fg,
+                            snapshot.point,
+                            snapshot.wheel_tick,
+                        )
+                    } else {
+                        let pointer = read_pointer();
+                        (
+                            crate::app::seam::keyboard_was_the_last_action(),
+                            is_foreground_explorer(),
+                            pointer.map_or((0, 0), |tick| (tick.point.x, tick.point.y)),
+                            crate::app::seam::wheel_ticks_seen(),
+                        )
+                    };
+                let plan = cold_pin_press_plan(
+                    keyboard_last,
+                    explorer_fg,
+                    press_wheel_tick,
+                    crate::app::seam::wheel_ticks_seen(),
+                    prioritize_keyboard,
+                );
+                if plan.forget_item {
+                    resolver.forget_item();
+                }
                 let press_file = if pin_may_stand {
-                    let choice = cold_pin_choice(
-                        crate::app::seam::keyboard_was_the_last_action(),
-                        is_foreground_explorer(),
-                        prioritize_keyboard,
-                    );
-                    resolve_cold_pin_file(&mut resolver, choice)
+                    resolve_cold_pin_file(&mut resolver, plan.read, press_point)
                 } else {
                     None
                 };
@@ -527,9 +556,34 @@ pub fn run_explorer_hook() {
             // The mouse buttons are the one part of a pinned tick's input read every tick, whatever
             // `Update Preview` says: the press bits they carry are spent by this pass, and the left
             // button's state is published for the pin's own press handling (see
-            // `pinned_mouse_buttons`). `clicked` comes from the same pass.
+            // `pinned_mouse_buttons`). `clicked` comes from the mouse hook's click event, not from
+            // the polled press bits: an old press bit from before the pin opened is never a click
+            // of this pin, and a click followed by a fast scroll still resolves the row it clicked.
             let mouse = pinned_mouse_buttons();
-            let clicked = mouse.picked;
+            let clicked = if was_in_pin_tick {
+                let ticket = crate::app::seam::click_ticket();
+                if ticket != seen_click_ticket {
+                    seen_click_ticket = ticket;
+                    crate::app::seam::click_outside_ours()
+                } else {
+                    false
+                }
+            } else {
+                // The first pinned tick discards every click from before the pin opened: baseline
+                // the event ticket and drop the polled press bit `mouse_buttons` has just drained
+                // (`mouse.picked`), which may be a click from long before.
+                let _ = mouse.picked;
+                seen_click_ticket = crate::app::seam::click_ticket();
+                false
+            };
+            // A click tick resolves at the click event's own point, not wherever the pointer has
+            // travelled since: a fast scroll or hand move after the click cannot swap the row
+            // that was clicked (see `app::seam::click_point`).
+            let click_pointer = clicked.then(|| {
+                let (x, y) = crate::app::seam::click_point();
+                PointerTick::of(POINT { x, y })
+            });
+            let pointer = click_pointer.as_ref().or(pointer.as_ref()).copied();
             let mut focus_move = FocusMoveInput {
                 clicked,
                 ..Default::default()
@@ -2152,27 +2206,107 @@ pub(super) fn cold_pin_choice(
     }
 }
 
-/// The file a cold pin press names, from the choice `cold_pin_choice` made: the focused item of
-/// the listing in front where the keyboard drove, and the item under the pointer where the mouse
-/// did (or as the fallback without `Prioritize Keyboard`).
-fn resolve_cold_pin_file(resolver: &mut ItemResolver, choice: ColdPinChoice) -> Option<PathBuf> {
+/// What a counted cold pin press reads its file from, from the press-time snapshot and whether
+/// the wheel moved the listing after the press was counted (see `cold_pin_press_plan`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ColdPinRead {
+    /// Resolve the focused item only; never the pointer.
+    KeyboardOnly,
+    /// Resolve the focused item, falling back to the pointer at the pressed point.
+    KeyboardThenPointer,
+    /// Resolve the pointer at the pressed point afresh.
+    Pointer,
+    /// Resolve only a memo answer at the pressed point that predates the post-press scroll, and
+    /// nothing where there is none: a fresh read would name the row that scrolled under the hand.
+    PreScrollMemoOnly,
+}
+
+/// What a counted cold pin press does with the item memo and what its resolution may read (see
+/// `resolve_cold_pin_file`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct ColdPinPressPlan {
+    /// Whether the item memo is dropped before resolving: a press the wheel did not follow forgets
+    /// any memo a scroll before the press may have left stale, while a press the wheel moved after
+    /// keeps the memo it has because it is the only pre-scroll answer left.
+    pub(super) forget_item: bool,
+    pub(super) read: ColdPinRead,
+}
+
+/// What a counted cold pin press reads, from the press-time snapshot's keyboard/foreground answers,
+/// the wheel count when the press was counted and the wheel count now, and `Prioritize Keyboard`.
+///
+/// **A wheel that moved the listing after the press leaves the pressed row behind.** On the pointer
+/// path only a memo answer that predates the scroll can name the row that was under the pressed
+/// point, and a keyboard-last press still reads the focused item but never falls back to the scrolled
+/// pointer (see `ColdPinRead`). A press no wheel followed forgets any memo a scroll before the press
+/// may have left and resolves the pressed point afresh.
+pub(super) fn cold_pin_press_plan(
+    keyboard_last: bool,
+    explorer_fg: bool,
+    press_wheel_tick: u64,
+    wheel_ticks_now: u64,
+    prioritize_keyboard: bool,
+) -> ColdPinPressPlan {
+    let wheel_after_press = wheel_ticks_now != press_wheel_tick;
+    let read = if wheel_after_press {
+        if keyboard_last && explorer_fg {
+            ColdPinRead::KeyboardOnly
+        } else {
+            ColdPinRead::PreScrollMemoOnly
+        }
+    } else {
+        match cold_pin_choice(keyboard_last, explorer_fg, prioritize_keyboard) {
+            ColdPinChoice::KeyboardOnly => ColdPinRead::KeyboardOnly,
+            ColdPinChoice::KeyboardThenPointer => ColdPinRead::KeyboardThenPointer,
+            ColdPinChoice::Pointer => ColdPinRead::Pointer,
+        }
+    };
+
+    ColdPinPressPlan {
+        forget_item: !wheel_after_press,
+        read,
+    }
+}
+
+/// The file a cold pin press names, from the plan `cold_pin_press_plan` made: the focused item of
+/// the listing in front where the keyboard drove, and the item under the pressed point where the
+/// mouse did (or as the fallback without `Prioritize Keyboard`), or only a pre-scroll memo answer
+/// at that point where the wheel moved the list after the press.
+fn resolve_cold_pin_file(
+    resolver: &mut ItemResolver,
+    read: ColdPinRead,
+    press_point: (i32, i32),
+) -> Option<PathBuf> {
     if matches!(
-        choice,
-        ColdPinChoice::KeyboardOnly | ColdPinChoice::KeyboardThenPointer
+        read,
+        ColdPinRead::KeyboardOnly | ColdPinRead::KeyboardThenPointer
     ) {
         if let Some(path) = get_focused_explorer_item(resolver)
             .and_then(|focused| resolve_focused_item_to_path(resolver, &focused))
         {
             return Some(path);
         }
-        if choice == ColdPinChoice::KeyboardOnly {
+        if read == ColdPinRead::KeyboardOnly {
             return None;
         }
     }
 
-    read_pointer()
-        .filter(|pointer| is_cursor_over_explorer_full(pointer.window))
-        .and_then(|pointer| get_file_under_cursor(resolver, &pointer))
+    let pointer = PointerTick::of(POINT {
+        x: press_point.0,
+        y: press_point.1,
+    });
+    if !is_cursor_over_explorer_full(pointer.window) {
+        return None;
+    }
+    if read == ColdPinRead::PreScrollMemoOnly {
+        let window = item_window_of(pointer.window);
+        let drawn_in = window
+            .as_ref()
+            .map(|window| window.drawn_in)
+            .unwrap_or_default();
+        return resolver.item_under(pointer.point, drawn_in).flatten();
+    }
+    get_file_under_cursor(resolver, &pointer)
 }
 
 /// Whether a pin's `Update Preview → On Hover` follows the pointer: only while hover previews are

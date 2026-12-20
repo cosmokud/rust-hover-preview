@@ -1681,3 +1681,167 @@ fn a_press_on_no_item_hides_the_listings_focus_until_an_item_is_focused() {
         "and a swap keeps the focused item the probe saw"
     );
 }
+
+/// **A scroll with no click or key witness reads no selection and offers nothing.** The selection
+/// read is gated on the two input witnesses, and a wheel notch is no witness: the first tick of a
+/// watch baselines both tickets, and a wheel that advances after it marks the selection baseline
+/// for a fresh read on the next real witness (see `PinUpdateWatch::selection_witness`).
+#[test]
+fn a_scroll_with_no_click_or_key_witness_reads_no_selection() {
+    let mut watch = PinUpdateWatch::default();
+
+    assert_eq!(
+        watch.selection_witness(false, 5, 20),
+        None,
+        "the first tick of a watch is a baseline for both witnesses"
+    );
+    assert!(
+        !watch.sel_needs_rebaseline,
+        "and reads nothing to re-baseline yet"
+    );
+    assert_eq!(
+        watch.selection_witness(false, 5, 21),
+        None,
+        "a wheel that advanced with no click or key is no witness to read the selection"
+    );
+    assert!(
+        watch.sel_needs_rebaseline,
+        "and marks the baseline so the next real click or key re-baselines it"
+    );
+}
+
+/// **A scroll-only tick re-baselines the next witness instead of offering a stale selection.**
+/// The baseline `sel_place`/`sel_selected` is dropped when a real witness arrives after a wheel
+/// moved the list, so the next keyboard read establishes a baseline rather than offering the
+/// change against a listing read before the scroll (see `PinUpdateWatch::selection_witness`).
+#[test]
+fn a_wheel_advanced_rebaseline_prevents_a_stale_offer() {
+    let watched = HoverLocation {
+        folder: None,
+        search_root: None,
+        location_url: Some("file:///D:/Pictures".to_string()),
+        view_hwnd: Some(0x1234),
+    };
+    let one = std::path::PathBuf::from("D:/Pictures/one.png");
+    let two = std::path::PathBuf::from("D:/Pictures/two.png");
+    let mut watch = PinUpdateWatch {
+        sel_place: Some(watched.clone()),
+        sel_selected: Some(one.clone()),
+        ..PinUpdateWatch::default()
+    };
+
+    assert_eq!(watch.selection_witness(false, 1, 1), None);
+    assert_eq!(watch.selection_witness(false, 1, 2), None);
+    assert!(watch.sel_needs_rebaseline);
+
+    assert_eq!(
+        watch.selection_witness(false, 2, 2),
+        Some(SelectionWitness::Keyboard),
+        "a key that walked the listing is a real witness after the scroll"
+    );
+    assert!(
+        watch.sel_place.is_none() && watch.sel_selected.is_none(),
+        "and the stale baseline is dropped so the read starts clean"
+    );
+    assert!(
+        !watch.sel_needs_rebaseline,
+        "and the flag is spent by the witness"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(two.clone()), false),
+        None,
+        "the re-baselining read takes the new selection as its baseline rather than offering it"
+    );
+    assert_eq!(watch.sel_selected.as_deref(), Some(two.as_path()));
+}
+
+/// **A key that walks the listing is a witness on its own**, with no scroll between: the selection
+/// change it made is offered on the tick it is read (see `PinUpdateWatch::selection_witness` and
+/// `note_selection`).
+#[test]
+fn a_keyboard_witness_without_a_wheel_offers_the_selection_change() {
+    let watched = HoverLocation {
+        folder: None,
+        search_root: None,
+        location_url: Some("file:///D:/Pictures".to_string()),
+        view_hwnd: Some(0x1234),
+    };
+    let one = std::path::PathBuf::from("D:/Pictures/one.png");
+    let two = std::path::PathBuf::from("D:/Pictures/two.png");
+    let mut watch = PinUpdateWatch::default();
+
+    assert_eq!(watch.selection_witness(false, 7, 30), None);
+    assert_eq!(
+        watch.selection_witness(false, 8, 30),
+        Some(SelectionWitness::Keyboard),
+        "the keyboard ticket advanced with no wheel in between"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(one.clone()), false),
+        None,
+        "the first sighting baselines"
+    );
+    assert_eq!(
+        watch.selection_witness(false, 9, 30),
+        Some(SelectionWitness::Keyboard),
+        "the next key that walked the listing is another witness"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(two.clone()), false),
+        Some(two.clone()),
+        "and the selection change it made is offered"
+    );
+}
+
+/// **A click event is a witness that offers the clicked selection**, even with no keyboard walk:
+/// a click selects the file it lands on before the shell reports it, so the selection read on that
+/// tick is the click's pick (see `PinUpdateWatch::selection_witness` and `note_selection`).
+#[test]
+fn a_click_event_witness_offers_the_clicked_selection() {
+    let watched = HoverLocation {
+        folder: None,
+        search_root: None,
+        location_url: Some("file:///D:/Pictures".to_string()),
+        view_hwnd: Some(0x1234),
+    };
+    let one = std::path::PathBuf::from("D:/Pictures/one.png");
+    let two = std::path::PathBuf::from("D:/Pictures/two.png");
+    let three = std::path::PathBuf::from("D:/Pictures/three.png");
+    let mut watch = PinUpdateWatch::default();
+
+    assert_eq!(watch.selection_witness(false, 3, 9), None);
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(one.clone()), false),
+        None,
+        "the baseline read before any click is not a pick"
+    );
+    assert_eq!(
+        watch.selection_witness(true, 3, 9),
+        Some(SelectionWitness::Click),
+        "a click is a witness even when no key walked and no wheel turned"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(two.clone()), true),
+        Some(two.clone()),
+        "and the clicked selection is offered"
+    );
+
+    // A click after a scroll still offers the clicked selection: the re-baseline drops the
+    // stale place/selection, and a click's selection is offered whatever the baseline was.
+    assert_eq!(watch.selection_witness(false, 3, 10), None);
+    assert!(watch.sel_needs_rebaseline);
+    assert_eq!(
+        watch.selection_witness(true, 3, 10),
+        Some(SelectionWitness::Click),
+        "the click is a witness after the scroll"
+    );
+    assert!(
+        watch.sel_place.is_none() && watch.sel_selected.is_none(),
+        "and the stale baseline was dropped before the click's read"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(three.clone()), true),
+        Some(three.clone()),
+        "and its selection is offered even though the baseline was just dropped"
+    );
+}

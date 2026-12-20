@@ -221,3 +221,50 @@ fn a_pin_only_follows_a_hover_where_hovers_are_enabled() {
     );
     assert!(!pin_update_follows_hover(false, false));
 }
+
+/// **A cold press answers from the snapshot taken when the key was pressed.** A wheel that moved
+/// the list after the press must not turn a keyboard-last press into the scrolled pointer row, nor
+/// let a pointer-last press resolve a fresh row that scrolled under the hand; a wheel that had
+/// already moved the list before the press is forgotten and the pressed point read afresh (see
+/// `cold_pin_press_plan`).
+#[test]
+fn a_cold_press_plan_reads_the_press_time_snapshot() {
+    use ColdPinRead::*;
+
+    let plan: ColdPinPressPlan = cold_pin_press_plan(false, true, 10, 10, false);
+    assert!(
+        plan.forget_item,
+        "a press no wheel followed forgets a memo a scroll before the press may have left stale"
+    );
+    assert_eq!(plan.read, Pointer, "and reads the pressed point afresh");
+
+    let plan = cold_pin_press_plan(true, true, 10, 11, false);
+    assert!(
+        !plan.forget_item,
+        "a wheel that moved after the press keeps the pre-scroll memo"
+    );
+    assert_eq!(
+        plan.read, KeyboardOnly,
+        "a keyboard-last press still reads the focused item and never falls back to the scrolled pointer"
+    );
+
+    let plan = cold_pin_press_plan(true, true, 10, 11, true);
+    assert_eq!(
+        plan.read, KeyboardOnly,
+        "Prioritize Keyboard reaches the same keyboard-only answer after a post-press scroll"
+    );
+
+    let plan = cold_pin_press_plan(false, true, 10, 11, false);
+    assert!(!plan.forget_item);
+    assert_eq!(
+        plan.read, PreScrollMemoOnly,
+        "a pointer-last press reads only a memo that predates the post-press scroll, never a fresh row"
+    );
+
+    let plan = cold_pin_press_plan(true, true, 10, 10, false);
+    assert!(plan.forget_item);
+    assert_eq!(
+        plan.read, KeyboardThenPointer,
+        "with no wheel after the press a keyboard-last press keeps its pointer fallback at the pressed point"
+    );
+}

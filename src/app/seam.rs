@@ -409,6 +409,20 @@ pub(crate) struct SeamFacts {
     last_mouse_action: AtomicU64,
     /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
     pin_press_seq: AtomicU64,
+    /// The press-time snapshot of the last counted pin-key press (see `note_a_pin_press_at`):
+    /// whether the keyboard moved last, whether a supported listing was in front, the point the
+    /// press was made at, the wheel count when it was counted, and whether any snapshot has been
+    /// written yet.
+    pin_press_keyboard_last: AtomicBool,
+    pin_press_explorer_fg: AtomicBool,
+    pin_press_point: AtomicU64,
+    pin_press_wheel_tick: AtomicU64,
+    pin_press_has_snapshot: AtomicBool,
+    /// The ticket of the last pick click the mouse hook counted, the point it landed at, and
+    /// whether it landed outside this app's own windows (see `note_a_click`).
+    click_ticket: AtomicU64,
+    click_point: AtomicU64,
+    click_outside_ours: AtomicBool,
     /// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
     /// `PIN_PRESS_ANSWERED_SEQ`).
     pin_press_answered_seq: AtomicU64,
@@ -462,6 +476,14 @@ impl SeamFacts {
             last_keyboard_action: AtomicU64::new(0),
             last_mouse_action: AtomicU64::new(0),
             pin_press_seq: AtomicU64::new(0),
+            pin_press_keyboard_last: AtomicBool::new(false),
+            pin_press_explorer_fg: AtomicBool::new(false),
+            pin_press_point: AtomicU64::new(0),
+            pin_press_wheel_tick: AtomicU64::new(0),
+            pin_press_has_snapshot: AtomicBool::new(false),
+            click_ticket: AtomicU64::new(0),
+            click_point: AtomicU64::new(0),
+            click_outside_ours: AtomicBool::new(false),
             pin_press_answered_seq: AtomicU64::new(0),
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
@@ -817,10 +839,101 @@ pub(crate) fn a_block_can_be_had() -> bool {
 /// waits for that answer before taking the name (see `PIN_PRESS_SEQ` and `PIN_PRESS_ANSWERED_SEQ`):
 /// the number going up first is what makes a drained press one the answer can be compared with, and
 /// the wake is what lets a held-back hook sleep between presses rather than poll for one.
+///
+/// A caller that has the press's own point and foreground answer in hand counts it with
+/// `note_a_pin_press_at`; this one reads the pointer and the foreground here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_a_pin_press() {
-    PIN_PRESS_SEQ.fetch_add(1, Ordering::AcqRel);
+    let mut point = windows::Win32::Foundation::POINT::default();
+    let point =
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_ok() {
+            (point.x, point.y)
+        } else {
+            (0, 0)
+        };
+    note_a_pin_press_at(point, crate::shell::explorer_hook::is_foreground_explorer());
+}
+
+/// Count one press of the pin key with the snapshot of the moment it was pressed (see
+/// `PIN_PRESS_SEQ` and `PinPressSnapshot`): the keyboard/mouse choice, whether a supported listing
+/// was in front, the point it was pressed at, and the wheel count when it was counted.
+///
+/// **The snapshot is written before the press is numbered, and the number goes up last.** A cold
+/// press is answered a tick later, and a fast scroll or mouse move between the press and that tick
+/// must not flip the choice or swap the row the press named: the reader that sees the new number
+/// sees the snapshot of the press that number belongs to (see `pin_press_snapshot`). The press is
+/// then counted in every standing block and the hook's wait is woken, as `note_a_pin_press` does.
+pub(crate) fn note_a_pin_press_at(point: (i32, i32), explorer_fg: bool) {
+    PIN_PRESS_KEYBOARD_LAST.store(keyboard_was_the_last_action(), Ordering::Release);
+    PIN_PRESS_EXPLORER_FG.store(explorer_fg, Ordering::Release);
+    PIN_PRESS_POINT.store(pack_point(point), Ordering::Release);
+    PIN_PRESS_WHEEL_TICK.store(wheel_ticks_seen(), Ordering::Release);
+    PIN_PRESS_HAS_SNAPSHOT.store(true, Ordering::Release);
+    PIN_PRESS_SEQ.fetch_add(1, Ordering::Release);
     count_a_pin_press_in(asked_blocks());
     wake_tray();
+}
+
+/// The press-time facts one counted pin-key press carries (see `note_a_pin_press_at`).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct PinPressSnapshot {
+    pub(crate) keyboard_last: bool,
+    pub(crate) explorer_fg: bool,
+    pub(crate) point: (i32, i32),
+    pub(crate) wheel_tick: u64,
+    pub(crate) has_snapshot: bool,
+}
+
+/// The snapshot of the last counted pin-key press (see `note_a_pin_press_at`).
+///
+/// The reader has already loaded `PIN_PRESS_SEQ` with `Acquire` (see `pin_press_seq`), so the
+/// snapshot fields, written before the number went up with `Release`, are the press that number
+/// names.
+pub(crate) fn pin_press_snapshot() -> PinPressSnapshot {
+    PinPressSnapshot {
+        keyboard_last: PIN_PRESS_KEYBOARD_LAST.load(Ordering::Acquire),
+        explorer_fg: PIN_PRESS_EXPLORER_FG.load(Ordering::Acquire),
+        point: unpack_point(PIN_PRESS_POINT.load(Ordering::Acquire)),
+        wheel_tick: PIN_PRESS_WHEEL_TICK.load(Ordering::Acquire),
+        has_snapshot: PIN_PRESS_HAS_SNAPSHOT.load(Ordering::Acquire),
+    }
+}
+
+/// Note a pick click the mouse hook saw: the point it landed at and whether it landed outside this
+/// app's own windows (see `wheel_input::wheel_hook_proc`).
+///
+/// The point and the side are written before the ticket is bumped, so a reader that sees the new
+/// ticket sees the click they belong to (see `click_ticket`, `click_point` and
+/// `click_outside_ours`).
+pub(crate) fn note_a_click(point: (i32, i32), outside_ours: bool) {
+    CLICK_POINT.store(pack_point(point), Ordering::Release);
+    CLICK_OUTSIDE_OURS.store(outside_ours, Ordering::Release);
+    CLICK_TICKET.fetch_add(1, Ordering::Release);
+}
+
+/// The ticket of the last pick click the mouse hook counted (see `note_a_click`).
+pub(crate) fn click_ticket() -> u64 {
+    CLICK_TICKET.load(Ordering::Acquire)
+}
+
+/// The point the last pick click landed at (see `note_a_click`).
+pub(crate) fn click_point() -> (i32, i32) {
+    unpack_point(CLICK_POINT.load(Ordering::Acquire))
+}
+
+/// Whether the last pick click landed outside this app's own windows (see `note_a_click`).
+pub(crate) fn click_outside_ours() -> bool {
+    CLICK_OUTSIDE_OURS.load(Ordering::Acquire)
+}
+
+/// Pack a screen point into one word: the x coordinate in the low half, the y in the high half.
+fn pack_point(point: (i32, i32)) -> u64 {
+    (point.0 as u32 as u64) | ((point.1 as u32 as u64) << 32)
+}
+
+/// The point `packed` holds (see `pack_point`).
+fn unpack_point(packed: u64) -> (i32, i32) {
+    ((packed as u32) as i32, ((packed >> 32) as u32) as i32)
 }
 
 /// Count one press of the pin key in `blocks` (see `note_a_pin_press`).
@@ -3626,6 +3739,21 @@ pub(crate) static PIN_PRESS_SEQ: RunFact<AtomicU64> = RunFact::of(|facts| &facts
 pub(crate) static PIN_PRESS_ANSWERED_SEQ: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.pin_press_answered_seq);
 
+/// The press-time snapshot fields of the last counted pin-key press (see `note_a_pin_press_at`).
+static PIN_PRESS_KEYBOARD_LAST: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_keyboard_last);
+static PIN_PRESS_EXPLORER_FG: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_explorer_fg);
+static PIN_PRESS_POINT: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_point);
+static PIN_PRESS_WHEEL_TICK: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_wheel_tick);
+static PIN_PRESS_HAS_SNAPSHOT: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.pin_press_has_snapshot);
+
+/// The click-event fields of the last pick click the mouse hook counted (see `note_a_click`).
+static CLICK_TICKET: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_ticket);
+static CLICK_POINT: RunFact<AtomicU64> = RunFact::of(|facts| &facts.click_point);
+static CLICK_OUTSIDE_OURS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.click_outside_ours);
+
 /// Pin-key presses seen since this was last drained, one per press of the key or of the mouse button it
 /// is bound to.
 ///
@@ -4225,6 +4353,16 @@ mod tests {
 
     fn the_one_section() -> std::sync::MutexGuard<'static, ()> {
         THE_ONE_SECTION
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The press and click facts of the run are one process-wide copy in a test binary, so the
+    /// tests that write them take turns rather than reading each other's writes.
+    static THE_INPUT_FACTS: Mutex<()> = Mutex::new(());
+
+    fn the_input_facts() -> std::sync::MutexGuard<'static, ()> {
+        THE_INPUT_FACTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -5473,6 +5611,7 @@ mod tests {
     /// against what it was before the call: another test in this binary may count a press beside it.
     #[test]
     fn a_pin_press_is_numbered_and_its_answer_covers_the_press_it_answers() {
+        let _facts = the_input_facts();
         let seq_before = pin_press_seq();
         let answered_before = pin_press_answered_seq();
         assert!(
@@ -5502,5 +5641,63 @@ mod tests {
             "the drained press is back on the count it was taken from"
         );
         let _ = take_presses();
+    }
+
+    /// **A counted press carries the moment it was pressed before its number goes up.** The snapshot
+    /// fields are written and marked present before `PIN_PRESS_SEQ` is bumped, so a reader that sees
+    /// the new number reads the press that number names; an unwritten snapshot is the zero value and
+    /// is marked absent (see `note_a_pin_press_at` and `pin_press_snapshot`).
+    #[test]
+    fn a_pin_press_snapshot_round_trips_through_the_run_facts() {
+        let _facts = the_input_facts();
+        let fresh = SeamFacts::new();
+        assert!(
+            !fresh.pin_press_has_snapshot.load(Ordering::Acquire),
+            "a run that has counted no press has no snapshot"
+        );
+        assert_eq!(fresh.pin_press_point.load(Ordering::Acquire), 0);
+        assert_eq!(fresh.pin_press_wheel_tick.load(Ordering::Acquire), 0);
+        assert!(!fresh.pin_press_keyboard_last.load(Ordering::Acquire));
+        assert!(!fresh.pin_press_explorer_fg.load(Ordering::Acquire));
+
+        assert_eq!(unpack_point(pack_point((-1234, 5678))), (-1234, 5678));
+        assert_eq!(unpack_point(pack_point((0, 0))), (0, 0));
+
+        let seq_before = pin_press_seq();
+        let wheel_before = wheel_ticks_seen();
+        note_a_pin_press_at((-42, 77), true);
+        let snapshot = pin_press_snapshot();
+        assert!(
+            snapshot.has_snapshot,
+            "the snapshot is marked present before the press is numbered"
+        );
+        assert_eq!(snapshot.point, (-42, 77));
+        assert!(snapshot.explorer_fg);
+        assert_eq!(snapshot.keyboard_last, keyboard_was_the_last_action());
+        assert_eq!(snapshot.wheel_tick, wheel_before);
+        assert!(pin_press_seq() > seq_before);
+    }
+
+    /// **A click's point and side are published before its ticket is bumped.** A reader that sees the
+    /// new ticket sees the click they belong to, and a run that has counted no click holds zeros (see
+    /// `note_a_click`).
+    #[test]
+    fn a_click_is_numbered_after_its_point_and_side_are_published() {
+        let _facts = the_input_facts();
+        let fresh = SeamFacts::new();
+        assert_eq!(fresh.click_ticket.load(Ordering::Acquire), 0);
+        assert_eq!(fresh.click_point.load(Ordering::Acquire), 0);
+        assert!(!fresh.click_outside_ours.load(Ordering::Acquire));
+
+        let before = click_ticket();
+        note_a_click((-12, 345), true);
+        assert_eq!(click_ticket(), before + 1);
+        assert_eq!(click_point(), (-12, 345));
+        assert!(click_outside_ours());
+
+        note_a_click((67, -8), false);
+        assert_eq!(click_ticket(), before + 2);
+        assert_eq!(click_point(), (67, -8));
+        assert!(!click_outside_ours());
     }
 }

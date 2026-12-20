@@ -148,7 +148,10 @@ use main_loop::held_back_sleep_ms;
 use main_loop::previews_are_held_back;
 pub use main_loop::run_explorer_hook;
 #[cfg(test)]
-use main_loop::{cold_pin_choice, pin_update_follows_hover, ColdPinChoice};
+use main_loop::{
+    cold_pin_choice, cold_pin_press_plan, pin_update_follows_hover, ColdPinChoice,
+    ColdPinPressPlan, ColdPinRead,
+};
 pub(crate) use probe_trace::window_class_of;
 pub use view_sort::note_explorer_restart;
 pub(crate) use view_sort::{

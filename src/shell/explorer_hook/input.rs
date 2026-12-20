@@ -30,6 +30,10 @@ pub(super) struct MouseButtons {
     pub(super) pressed: bool,
     /// Whether a press button that picks in a listing — not one the pin key is bound to — was
     /// pressed since the previous pass (see `a_press_is_a_pick_button`).
+    ///
+    /// This is the polled press bit, which is never drained while previews are held back: a
+    /// pinned tick's click witness comes from the mouse hook's event instead (see
+    /// `app::seam::click_ticket`), and the first pinned tick discards this bit.
     pub(super) picked: bool,
     /// Whether the left button is down on its own.
     left_down: bool,
@@ -51,8 +55,8 @@ pub(super) fn mouse_buttons() -> MouseButtons {
     let mut state = MouseButtons::default();
     // **The pin key's own mouse button is the pin key and not a pick click.** The press bit of
     // a mouse button is read only on a pinned tick, so the middle press that took a pin up is
-    // still standing on the first pinned tick — and read as a click it would send the pick/no-pick
-    // road after the very press that raised the pin (see `a_press_is_a_pick_button`).
+    // still standing on the first pinned tick; the click event itself already excludes a button
+    // the pin key is bound to (see `a_press_is_a_pick_button`).
     let pin_mouse_buttons = mouse_press_buttons().map(|key| {
         let vk = key.0 as i32;
         if crate::shell::key_input::a_mouse_button_is_the_pin_key(vk) {
@@ -462,16 +466,19 @@ pub(super) struct FocusMoveInput {
     pub(super) walked_by_key: bool,
     /// Something that moves the focus without a key having walked it did so.
     pub(super) moved_otherwise: bool,
-    /// The pointer acted on the view, which is a click. It is read here because the press bit a
-    /// click is known by can only be read once a tick. A mouse button the pin key is bound to is
-    /// not a click here (see `a_press_is_a_pick_button`).
+    /// The pointer acted on the view, which is a click. It is read from the mouse hook's click
+    /// event rather than from the polled press bits, so a click made before the pin opened is not
+    /// one of this pin's and a click followed by a fast scroll keeps its own point (see
+    /// `app::seam::click_ticket` and `app::seam::click_point`). A mouse button the pin key is
+    /// bound to is not a click here.
     pub(super) clicked: bool,
 }
 
 /// The always-run mouse half of a pinned tick's input: the three mouse buttons read fresh every
 /// tick, the left button kept apart within the pass and published for the pin's own press handling
-/// (see `MouseButtons` and `publish_pin_media_press`). `MouseButtons::picked` is what
-/// `FocusMoveInput.clicked` of the tick comes from.
+/// (see `MouseButtons` and `publish_pin_media_press`). `MouseButtons::picked` is discarded: a
+/// pinned tick's `FocusMoveInput.clicked` comes from the mouse hook's click event (see
+/// `app::seam::click_ticket`).
 pub(super) fn pinned_mouse_buttons() -> MouseButtons {
     let mouse = mouse_buttons();
 

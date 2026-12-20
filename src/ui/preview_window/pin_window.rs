@@ -342,9 +342,18 @@ pub(super) fn pin_presses_at_take_up() -> u64 {
 /// every such press dropped for the rest of the run. Writing `false` to a window of its own,
 /// whose tray copy a detach already cleared, changes nothing it publishes.
 fn publish_pin_up(up: bool) {
-    PIN_UP_HERE.store(up, Ordering::Release);
+    let was_up = PIN_UP_HERE.swap(up, Ordering::AcqRel);
     if !up || !crate::app::detach::is_detached() {
         PIN_UP.store(up, Ordering::Release);
+    }
+    // **A pin installing wakes the Explorer hook where it sleeps.** A held-back hook (`Pin Mode
+    // Only`, `Enable Preview` off) waits out 500 ms or 1000 ms between presses, and a pin that
+    // came up would otherwise leave it blind to the new `PIN_UP` for up to that long — its first
+    // pinned tick, and the click-ticket baseline that comes with it, delayed by the sleep (see
+    // `app::seam::wake_tray` and `wait_for_the_tray`). The transition is the wake, not every
+    // swap, so a file swapped into a standing pin costs no wake of its own.
+    if up && !was_up {
+        crate::app::seam::wake_tray();
     }
 }
 

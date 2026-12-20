@@ -50,9 +50,9 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, WindowFromPoint, HC_ACTION, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, GetForegroundWindow, WindowFromPoint, HC_ACTION, MSLLHOOKSTRUCT, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 /// The keyboard ticket the mouse-move anchor below was last seeded for (see `note_a_pointer_move`).
@@ -260,6 +260,24 @@ fn note_a_press(point: POINT) -> bool {
     ours
 }
 
+/// Whether a press at `point` lands on one of this app's own windows (or inside the standing pin's
+/// box), asked without a lock: the mouse hook's half of the click event's `outside_ours` (see
+/// `app::seam::note_a_click`).
+fn a_press_lands_on_ours(point: POINT) -> bool {
+    if !a_window_of_ours_stands() {
+        return false;
+    }
+    let window = crate::shell::window_classes::the_window_under_the_point(point);
+    press_is_inside_ours(window, point)
+}
+
+/// Whether the window in front is a supported listing, asked without a lock: the mouse hook's half
+/// of a pin press's foreground snapshot (see `key_input::note_mouse_button`).
+fn the_foreground_is_a_listing() -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    !foreground.is_invalid() && crate::app::seam::a_listing_is_previewed(foreground)
+}
+
 /// Wakes the hook thread's message pump so `main` can join it.
 pub fn request_stop() {
     WHEEL_THREAD.request_stop()
@@ -298,7 +316,9 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                 // A press on one of our own preview/pin windows is the pin being used, not the
                 // pointer taking the listing; any other press is the mouse driving the screen.
-                if !note_a_press(info.pt) {
+                let ours = note_a_press(info.pt);
+                crate::app::seam::note_a_click((info.pt.x, info.pt.y), !ours);
+                if !ours {
                     crate::app::seam::note_a_mouse_action();
                 }
             }
@@ -307,11 +327,15 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // `HC_ACTION` call, and it outlives this callback.
                 let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
                 let down = wparam.0 == WM_MBUTTONDOWN as usize;
+                let point = (info.pt.x, info.pt.y);
+                let pin_key = down && crate::shell::key_input::a_mouse_button_is_the_pin_key(0x04);
                 // **The pin key's own mouse button does not hand the screen to the mouse.**
                 // Pressing mouse3 to pin a keyboard-selected file is still the keyboard taking
                 // the screen, so only a middle press no pin chord binds counts as a mouse action.
-                if down && !crate::shell::key_input::a_mouse_button_is_the_pin_key(0x04) {
+                // It is also a pick click for the selection watch (see `note_a_click`).
+                if down && !pin_key {
                     crate::app::seam::note_a_mouse_action();
+                    crate::app::seam::note_a_click(point, !a_press_lands_on_ours(info.pt));
                 }
                 // VK_MBUTTON. The preview shortcut is global: a button bound to it is counted
                 // here even in a document's window, and the toggle never swallows the button
@@ -324,7 +348,13 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // One atomic read when no document viewer is up: a middle click on an ordinary
                 // desktop takes no window lookup at all.
                 if !any_viewer_is_up() || !a_documents_window(unsafe { WindowFromPoint(info.pt) }) {
-                    crate::shell::key_input::note_mouse_button(0x04, down);
+                    let foreground_is_listing = down && pin_key && the_foreground_is_a_listing();
+                    crate::shell::key_input::note_mouse_button(
+                        0x04,
+                        down,
+                        point,
+                        foreground_is_listing,
+                    );
                 }
             }
             WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -338,9 +368,11 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 };
                 if vk != 0 {
                     let down = wparam.0 == WM_XBUTTONDOWN as usize;
+                    let pin_key =
+                        down && crate::shell::key_input::a_mouse_button_is_the_pin_key(vk);
                     // The same pin-key exception as the middle button: a button bound as the pin
                     // key raises or lowers the pin rather than handing the screen to the mouse.
-                    if down && !crate::shell::key_input::a_mouse_button_is_the_pin_key(vk) {
+                    if down && !pin_key {
                         crate::app::seam::note_a_mouse_action();
                     }
                     // Counted for the preview shortcut whatever window the pointer is in: the
@@ -350,7 +382,14 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                     if !any_viewer_is_up()
                         || !a_documents_window(unsafe { WindowFromPoint(info.pt) })
                     {
-                        crate::shell::key_input::note_mouse_button(vk, down);
+                        let foreground_is_listing =
+                            down && pin_key && the_foreground_is_a_listing();
+                        crate::shell::key_input::note_mouse_button(
+                            vk,
+                            down,
+                            (info.pt.x, info.pt.y),
+                            foreground_is_listing,
+                        );
                     }
                 }
             }

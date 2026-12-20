@@ -40,11 +40,11 @@ use crate::CONFIG;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// The chords the pin key is bound to, packed as `key_binding` packs them, or zero
@@ -183,7 +183,10 @@ fn let_the_document_have_the_key(vk: i32, message: u32) {
     let _ = note_key_edge(
         &PIN_CHORDS,
         &PIN_MAIN_DOWN,
-        Presses::InEveryViewer,
+        Presses::InEveryViewer {
+            point: (0, 0),
+            explorer_fg: false,
+        },
         vk,
         false,
         nothing,
@@ -664,7 +667,12 @@ fn install_chords(
 #[derive(Clone, Copy)]
 enum Presses<'a> {
     Once(&'a AtomicU32),
-    InEveryViewer,
+    /// A pin-key press counted in every standing block, with the hook's press-time snapshot
+    /// (see `app::seam::note_a_pin_press_at`).
+    InEveryViewer {
+        point: (i32, i32),
+        explorer_fg: bool,
+    },
 }
 
 impl Presses<'_> {
@@ -673,7 +681,9 @@ impl Presses<'_> {
             Self::Once(cell) => {
                 cell.fetch_add(1, Ordering::AcqRel);
             }
-            Self::InEveryViewer => crate::app::seam::note_a_pin_press(),
+            Self::InEveryViewer { point, explorer_fg } => {
+                crate::app::seam::note_a_pin_press_at(point, explorer_fg)
+            }
         }
     }
 }
@@ -690,12 +700,22 @@ pub(crate) fn pin_key_is_bound() -> bool {
 
 /// Count a mouse pin button's edge the way the keyboard hook counts a key's.
 ///
-/// Called from the mouse hook, so it touches atomics only: no lock, no desktop call.
-pub(crate) fn note_mouse_button(vk: i32, down: bool) {
+/// Called from the mouse hook, so it touches atomics only: no lock, no desktop call. `point` is the
+/// press the mouse hook saw and `foreground_is_listing` whether a supported listing was in front at
+/// that moment, both carried into the press snapshot (see `app::seam::note_a_pin_press_at`).
+pub(crate) fn note_mouse_button(
+    vk: i32,
+    down: bool,
+    point: (i32, i32),
+    foreground_is_listing: bool,
+) {
     if note_key_edge(
         &PIN_CHORDS,
         &PIN_MAIN_DOWN,
-        Presses::InEveryViewer,
+        Presses::InEveryViewer {
+            point,
+            explorer_fg: foreground_is_listing,
+        },
         vk,
         down,
         || true,
@@ -1091,6 +1111,22 @@ pub(crate) fn request_stop() {
     KEY_THREAD.request_stop()
 }
 
+/// The cursor point a pin-key press is counted at (see `app::seam::note_a_pin_press_at`).
+fn current_cursor_point() -> (i32, i32) {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_ok() {
+        (point.x, point.y)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Whether `foreground` is a supported listing, asked without a lock: the hook's half of the press
+/// snapshot's foreground answer (see `app::seam::note_a_pin_press_at`).
+fn foreground_is_a_listing(foreground: HWND) -> bool {
+    !foreground.is_invalid() && crate::app::seam::a_listing_is_previewed(foreground)
+}
+
 pub(crate) unsafe extern "system" fn key_hook_proc(
     code: i32,
     wparam: WPARAM,
@@ -1146,7 +1182,10 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
                 note_pin_edge();
                 if pin_chord_matches(vk, main_slots) {
                     if pin_first_press(main_slots) {
-                        crate::app::seam::note_a_pin_press();
+                        crate::app::seam::note_a_pin_press_at(
+                            current_cursor_point(),
+                            foreground_is_a_listing(foreground),
+                        );
                         crate::app::seam::wake_preview_loop();
                     }
                     return LRESULT(1);
@@ -1215,7 +1254,10 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
                 if should_count_pin_press(caret.is_some(), command.is_some())
                     && pin_chord_matches(vk, main_slots)
                 {
-                    crate::app::seam::note_a_pin_press();
+                    crate::app::seam::note_a_pin_press_at(
+                        current_cursor_point(),
+                        foreground_is_a_listing(foreground),
+                    );
                     crate::app::seam::wake_preview_loop();
                 }
             }
