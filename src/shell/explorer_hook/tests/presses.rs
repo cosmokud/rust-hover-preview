@@ -45,6 +45,7 @@ fn a_press_outside_our_windows_puts_us_behind_them() {
 /// the published fact rather than the configuration, which a hook callback may not lock.
 #[test]
 fn a_press_the_pick_road_answers_does_not_put_us_behind() {
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
     let follows_before = crate::app::seam::the_pin_follows_the_listing();
 
     crate::app::seam::publish_the_pin_follows_the_listing(true);
@@ -63,6 +64,94 @@ fn a_press_the_pick_road_answers_does_not_put_us_behind() {
     );
 
     crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
+}
+
+/// **A detached window is no pin following the listing, so a press in File Explorer puts it behind.**
+///
+/// A window of its own has left the pin's business — `PIN_UP` is cleared with the detach — and from then
+/// on a press in a listing names no file for it to follow. While the published fact still said it did
+/// (`Update Preview` on and a window standing, which was the old formula), the press road read the press
+/// as a pick: `the_pick_road_answers` answered the Explorer window, `the_listing_answers` suppressed the
+/// lowering, and the detached window stayed over the listing its arrival hold had just left it in front
+/// of (see `a_press_puts_us_behind` and `app::seam::PIN_FOLLOWS_THE_LISTING`).
+#[test]
+fn a_press_in_explorer_puts_a_detached_window_behind_it() {
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
+
+    let (owner_before, video_before) =
+        crate::app::seam::the_windows_of_the_pin(crate::app::seam::the_facts());
+    let topmost_before = crate::app::seam::PIN_KEYS_TOPMOST.load(Ordering::Acquire);
+    let follows_before = crate::app::seam::the_pin_follows_the_listing();
+
+    // A hidden window of File Explorer's class. `THE_VIEWER` names another process while the press is
+    // read, because a window of this process's own is a viewer's while nobody is noted (see
+    // `app::seam::window_is_a_viewers`), and the press road asks whether the press landed in one of ours.
+    // Safety: the window is this test's own, made hidden where no display is, and put away below.
+    let explorer = unsafe { a_window(w!("CabinetWClass"), None) };
+    crate::app::seam::note_the_viewer_process(std::process::id().wrapping_add(1));
+    assert!(
+        !press_is_inside_ours(explorer, POINT { x: 4, y: 4 }),
+        "the press lands in File Explorer, not in a window of ours"
+    );
+
+    // **The process is a window of its own, as the detach leaves it**, and `Update Preview` is on. The
+    // press road reads the published fact, never the configuration; `PIN_UP` is cleared with the detach,
+    // so the standing window is published through the key owner alone.
+    crate::app::detach::this_window_is_its_own();
+    struct AWindowOfItsOwnNoLonger;
+    impl Drop for AWindowOfItsOwnNoLonger {
+        fn drop(&mut self) {
+            crate::app::detach::forget_this_window_is_its_own();
+        }
+    }
+    let _detached = AWindowOfItsOwnNoLonger;
+    crate::app::seam::publish_pin_key_owner(0xCD00, 0);
+    crate::app::seam::publish_pin_always_on_top(false);
+
+    // The old publication — a window standing while `Update Preview` is on — read a press in Explorer as
+    // a pick and suppressed the lowering.
+    crate::app::seam::publish_the_pin_follows_the_listing(true);
+    assert!(
+        the_pick_road_answers(explorer),
+        "a press in Explorer is a pick while the fact says a pin follows the listing"
+    );
+    assert!(
+        !a_press_puts_us_behind(true, false, true, false, true),
+        "and the listing's answer is what kept the window from going behind"
+    );
+    let _ = crate::shell::wheel_input::note_a_press_on(explorer, POINT { x: 4, y: 4 });
+    assert_eq!(
+        crate::app::seam::take_the_pin_behind_ask(),
+        None,
+        "so the old fact asks nothing for a press in Explorer"
+    );
+
+    // **The detached publication — the fact down, as the detach writes it and every tick keeps it** —
+    // leaves the press to the lowering road.
+    crate::app::seam::publish_the_pin_follows_the_listing(false);
+    assert!(
+        !the_pick_road_answers(explorer),
+        "a detached window follows no listing, with `Update Preview` on"
+    );
+    let ours = crate::shell::wheel_input::note_a_press_on(explorer, POINT { x: 4, y: 4 });
+    assert!(
+        !ours,
+        "the press in Explorer is not a press on a window of ours"
+    );
+    assert_eq!(
+        crate::app::seam::take_the_pin_behind_ask(),
+        Some(explorer.0 as isize),
+        "the detached window is asked to go behind the Explorer window the press landed in"
+    );
+
+    // Safety: the window is this test's own and is never shown.
+    unsafe {
+        let _ = DestroyWindow(explorer);
+    }
+    crate::app::seam::publish_pin_key_owner(owner_before, video_before);
+    crate::app::seam::publish_pin_always_on_top(topmost_before);
+    crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
+    crate::app::seam::note_the_viewer_process(0);
 }
 
 /// **The pin key's own mouse button is the pin key, not a click on the listing.** The press bit
@@ -157,6 +246,7 @@ fn a_press_inside_our_own_windows_asks_for_nothing() {
 /// One test for the three published facts, so that none of them is written while another is read.
 #[test]
 fn the_press_road_reads_what_the_preview_loop_publishes() {
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
     let film = HWND(0xAB01 as *mut _);
     let (owner_before, video_before) =
         crate::app::seam::the_windows_of_the_pin(crate::app::seam::the_facts());

@@ -58,6 +58,9 @@ pub(super) fn detach_the_pinned_window() {
     // keeps (see `pin_window::PIN_UP_HERE`).
     crate::app::seam::publish_the_pinned_path(None);
     PIN_UP.store(false, Ordering::Release);
+    // And no press in the listing is a pick this window follows: the fact goes down with the pin, before
+    // the flip below gives a press a tick to read the old one (see `app::seam::PIN_FOLLOWS_THE_LISTING`).
+    crate::app::seam::publish_the_pin_follows_the_listing(false);
 
     // And the window's own, last: nothing is taken up, nothing is read, no box is rebuilt, and every press
     // the chrome draws from here on reads the window as one of its own (see
@@ -225,6 +228,32 @@ mod tests {
             setting,
             "and the pin's document mode is the setting's again, where no pin stands"
         );
+    }
+
+    /// **A window of its own follows no listing, and the press road is told so from the detach itself.**
+    /// The preview loop publishes the fact down on every tick a detached window draws (see `event_loop`),
+    /// and the detach writes it down here too, so there is no tick between the detach and a press in
+    /// File Explorer in which the press road reads the old fact and suppresses the lowering.
+    #[test]
+    fn detaching_clears_the_pin_follows_the_listing_fact() {
+        let _room = the_room_to_itself();
+        let follows_before = crate::app::seam::the_pin_follows_the_listing();
+
+        let mut pin = PinnedPreview::for_test();
+        pin.path = PathBuf::from("sound.flac");
+        install(pin);
+        crate::app::seam::publish_the_pin_follows_the_listing(true);
+
+        let _flipped = AWindowOfItsOwnNoLonger;
+        detach_the_pinned_window();
+
+        assert!(
+            !crate::app::seam::the_pin_follows_the_listing(),
+            "a detached window follows no listing, from the detach itself"
+        );
+
+        end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
+        crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
     }
 
     fn row_at(rows: &[crate::text::pin_chrome::MenuRow], label: &str) -> usize {

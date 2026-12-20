@@ -47,7 +47,7 @@ use crate::shell::explorer_hook::{
     KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS,
 };
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
-use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, WindowFromPoint, HC_ACTION, MSLLHOOKSTRUCT, WH_MOUSE_LL,
@@ -225,6 +225,13 @@ fn note_a_press(point: POINT) -> bool {
     // listing flashing over the pin for the length of one click, which a press on the row's empty space
     // never showed because no tooltip stands there (see `the_window_under_the_point`).
     let window = crate::shell::window_classes::the_window_under_the_point(point);
+    note_a_press_on(window, point)
+}
+
+/// The press road with the window the press landed in handed in: what [`note_a_press`] answers once
+/// the desktop has named that window, so the rule can be tested with a window a test made rather than
+/// one under the pointer on the desktop.
+pub(crate) fn note_a_press_on(window: HWND, point: POINT) -> bool {
     let ours = press_is_inside_ours(window, point);
     // **A press that is not ours is the one thing a pin's search field is told about.** This callback
     // stands on every press on the desktop, and a pin takes no activation: a click on another window is

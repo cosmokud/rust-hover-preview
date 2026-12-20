@@ -4709,6 +4709,7 @@ mod tests {
 
     #[test]
     fn a_viewer_that_is_named_is_the_process_a_window_is_judged_by() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         note_the_viewer_process(4242);
         assert_eq!(the_viewer_process(), 4242);
         assert!(!window_is_a_viewers(0), "no window belongs to anybody");

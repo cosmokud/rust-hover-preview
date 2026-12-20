@@ -670,8 +670,12 @@ pub fn run_preview_window() {
             // tells a press in the listing from a press anywhere else on the press road: a pick is the
             // listing naming the file the pin is about to be shown, and the pin goes behind the listing
             // for it only where it is following nothing (see `crate::app::seam::PIN_FOLLOWS_THE_LISTING`).
+            // **A detached window follows no listing**: it is a window of its own, so a press in File
+            // Explorer is the user working elsewhere and is the lowering's, not a pick's.
             crate::app::seam::publish_the_pin_follows_the_listing(
-                pin_keys_owner != 0 && super::pin_lifecycle::pin_update_enabled(),
+                pin_keys_owner != 0
+                    && super::pin_lifecycle::pin_update_enabled()
+                    && !crate::app::detach::is_detached(),
             );
             // And whether the preview is the surface the pointer is standing on, which is what the
             // wheel asks instead of the keyboard's question once a pin is raised over the listing
