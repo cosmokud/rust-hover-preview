@@ -5381,6 +5381,29 @@ fn a_pin_whose_chrome_is_the_pairs_button_is_put_away_by_the_shells_minimize() {
         "the size a minimize reports is the same ask"
     );
 
+    // **`Always On Top` does not take the pair's button away**, so the chrome's minimize is still
+    // answered as the pin's own with the setting on (see `the_chrome_wears_the_pins_button`).
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = true;
+    }
+    assert!(
+        pin_film_host::the_chrome_wears_the_pins_button(),
+        "a pair that is Always On Top still wears the button the chrome's minimize is answered by"
+    );
+    unsafe {
+        SendMessageW(
+            film.pin_hwnd,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MINIMIZE as usize),
+            LPARAM(0),
+        )
+    };
+    assert_eq!(
+        take_pin_command(),
+        Some(PinCommand::MinimizeTo(PinMinimizeTo::Taskbar)),
+        "and the Shell's minimize of the chrome is the pin's road into the taskbar under that setting too"
+    );
+
     // **A pin with no film host is no pair**, so the same command is the window's own again: the
     // default procedure minimizes it, and the pin's state is not asked for anything.
     unsafe { pin_film_host::take_down_the_pin_film_host() };

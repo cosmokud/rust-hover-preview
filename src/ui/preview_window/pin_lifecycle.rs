@@ -2953,9 +2953,7 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         cancel_deferred_preview_hide();
     }
 
-    if !pin_always_on_top() {
-        show_pin_taskbar();
-    }
+    show_pin_taskbar();
 
     // What the hand's blink would be measured as, where the trace is asked for: the whole road from the
     // box being read to the pin being on the screen, and whether this take-up is the one that made the

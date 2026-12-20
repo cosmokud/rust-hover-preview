@@ -1777,6 +1777,17 @@ pub fn run_preview_window() {
             // here: the window is this app's own, and both reads are of it.
             keep_the_stand_in_up();
 
+            // **A window of this app's the Shell has minimized is a window in the taskbar**, and the
+            // hover's preview window is a tool window that asks for none of its own: while it is
+            // iconic it is given the app-window bit back and its tab added, and the two are taken
+            // away again when it comes up (see
+            // `pin_real_window::sync_hidden_window_taskbar_when_minimized`). A window standing as
+            // itself is read and asked for nothing, so this costs the tick no COM or `SetWindowPos`.
+            let preview = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
+            if !preview.is_invalid() {
+                pin_real_window::sync_hidden_window_taskbar_when_minimized(preview);
+            }
+
             // A player that has been started and has not put its window up yet is being
             // waited for: what is on screen is the spinner standing in for the video, at
             // the pointer it is shown at for every other kind of wait, and the wait ends
@@ -6630,13 +6641,9 @@ unsafe fn apply_pin_topmost_change(hwnd: HWND) {
     }
     place_the_pin_where_the_setting_names();
     pin_film_host::the_button_follows_the_setting();
-    if pin_always_on_top() {
-        if !pin_is_collapsed() {
-            hide_pin_taskbar();
-        }
-    } else {
-        show_pin_taskbar();
-    }
+    // **The setting never takes the taskbar button away**: both settings wear one, so the row shows
+    // it rather than hiding it when `Always On Top` turns on (see `the_button_follows_the_setting`).
+    show_pin_taskbar();
     place_pinned_siblings();
     settle_pinned_mpv_ontop();
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
