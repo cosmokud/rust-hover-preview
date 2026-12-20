@@ -113,8 +113,8 @@ use super::ids::{
     MAX_TRAY_CUSTOM_THEMES, MAX_TRAY_LANGUAGES, MPV_COMMANDS, OFFICE_FALLBACK_CHOICES,
     OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, OTHERS_CACHE_SIZE_CHOICES_MB, PIN_END_OF_FILE_CHOICES,
     TASKBAR_CREATED, TICK_CHOICES_MS, TIMER_CHECK, TIMER_DUE, TIMING_DELAY_CHOICES_MS, TRAY_CLASS,
-    TRAY_HWND, VIDEO_ENGINE_CHOICES, WM_TRAYICON, WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE,
-    WM_TRAY_UPDATE_INSTALLED, ZOOM_BACKGROUND_CHOICES,
+    TRAY_HWND, VIDEO_ENGINE_CHOICES, WM_TRAYICON, WM_TRAY_INSTALL_AWAITING,
+    WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE, WM_TRAY_UPDATE_INSTALLED, ZOOM_BACKGROUND_CHOICES,
 };
 use super::menus::show_context_menu;
 use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
@@ -213,6 +213,12 @@ unsafe extern "system" fn tray_window_proc(
                 winget::settle();
                 LRESULT(0)
             }
+            WM_TRAY_INSTALL_AWAITING => {
+                if updates::awaiting_install() {
+                    let _ = SetTimer(hwnd, TIMER_DUE, DUE_TICK_MS, None);
+                }
+                LRESULT(0)
+            }
             // An update a check found has been put on without asking: the installer is running and
             // this app has to be gone before it can replace it, so what is left is the same ending
             // `Exit` and the `Auto` answer are. It is not a start-only thing: any check installs what
@@ -237,6 +243,9 @@ unsafe extern "system" fn tray_window_proc(
                     }
                     TIMER_DUE => {
                         updates::settle_the_owed_install();
+                        if !updates::awaiting_install() {
+                            let _ = KillTimer(hwnd, TIMER_DUE);
+                        }
                     }
                     _ => {}
                 }
@@ -1037,6 +1046,16 @@ pub(crate) fn note_install_finished() {
     }
 }
 
+/// Tell the tray window that an update is owed an install the moment the screen is idle, so the
+/// one-second due timer is armed for exactly as long as an install is outstanding.
+pub(crate) fn note_install_awaited() {
+    let hwnd = HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
+
+    if !hwnd.is_invalid() {
+        let _ = unsafe { PostMessageW(hwnd, WM_TRAY_INSTALL_AWAITING, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// Tell the tray window that an update has been put on without asking, from the thread that
 /// started its installer — which is the ending the app owes an install: this thread is the one
 /// that owns the quit, and `PostQuitMessage` reaches only the calling thread's own queue.
@@ -1146,18 +1165,20 @@ pub fn run_tray(trace: &mut StartupTrace) {
         // anything the user can see: what the retries above cost shows in this step's own time.
         trace.step("tray icon");
 
-        // Two timers, because the tray's own thread is the only one that can be on time twice over.
         // The hours timer is what makes a run check without a menu ever being opened — the checks
-        // used to be the start's and the menu's alone — and the short tick is the only road an
-        // install the checks are owed has once the user has finished what they were doing. `SetTimer`
-        // with no `TIMERPROC` posts `WM_TIMER` to this window, so the loop wakes as it does for any
-        // other message and nothing polls.
-        let _ = SetTimer(hwnd, TIMER_DUE, DUE_TICK_MS, None);
+        // used to be the start's and the menu's alone. The short tick is the only road an install
+        // the checks are owed has once the user has finished what they were doing, and it is armed
+        // only while an install is actually owed (`AWAITING_INSTALL`): an idle tray keeps no
+        // one-second timer at all. `SetTimer` with no `TIMERPROC` posts `WM_TIMER` to this window,
+        // so the loop wakes as it does for any other message and nothing polls.
         let _ = SetTimer(hwnd, TIMER_CHECK, updates::check_interval_ms(), None);
 
         // And what the start's own check may have found over something already on screen is taken
         // here rather than a second later: the install is owed the moment the check lands.
         updates::settle_the_owed_install();
+        if updates::awaiting_install() {
+            let _ = SetTimer(hwnd, TIMER_DUE, DUE_TICK_MS, None);
+        }
 
         // Message loop.
         //

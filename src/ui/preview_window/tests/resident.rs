@@ -487,8 +487,8 @@ fn the_ttl_item_says_when_a_standby_resident_expires() {
         mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, minute),
         "and one that has stood by the whole timer is let go even while the user is present"
     );
-    crate::app::afk::note_activity_at_unix_ms(
-        crate::app::seam::unix_millis().saturating_sub(60_000),
+    crate::app::afk::note_activity_at_tick_ms(
+        crate::app::seam::tick_millis().saturating_sub(60_000),
     );
     assert!(
         mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, Duration::ZERO),

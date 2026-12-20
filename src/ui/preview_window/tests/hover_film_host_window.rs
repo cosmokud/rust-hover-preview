@@ -920,8 +920,8 @@ fn the_f3d_ttl_lets_a_kept_model_go_on_the_terms_every_other_engine_is_kept_by()
         hover_film_host::the_warm_model_may_be_let_go(EngineIdle::Away, Duration::from_secs(60)),
         "and the model's own off-screen time reaching the away timer ends it"
     );
-    crate::app::afk::note_activity_at_unix_ms(
-        crate::app::seam::unix_millis().saturating_sub(60_000),
+    crate::app::afk::note_activity_at_tick_ms(
+        crate::app::seam::tick_millis().saturating_sub(60_000),
     );
     assert!(
         hover_film_host::the_warm_model_may_be_let_go(EngineIdle::Away, Duration::ZERO),

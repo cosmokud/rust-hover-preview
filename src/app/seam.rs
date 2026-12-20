@@ -58,6 +58,7 @@ use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
 };
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
@@ -194,10 +195,10 @@ pub(crate) struct ViewerFacts {
     /// app that reads the buttons (see `PIN_MEDIA_LEFT_DOWN`).
     pin_media_left_down: AtomicBool,
     pin_media_left_presses: AtomicU64,
-    /// The wall clock of the preview loop's last tick, in milliseconds since the epoch: a number both
-    /// processes can read, which is the whole of why it is a wall clock rather than an `Instant` (see
+    /// The monotonic tick count of the preview loop's last tick, in milliseconds since the machine
+    /// started: a clock both processes can read and no wall-clock adjustment moves (see
     /// `preview_stall_ms`).
-    preview_alive_unix_ms: AtomicU64,
+    preview_alive_tick_ms: AtomicU64,
     /// Whether a cold pin press is owed a promotion through the synthetic hover it raised (see
     /// `event_loop`'s `cold_promote_owed`). Published so the hook drops its held-back one-shot hide
     /// before it runs rather than tearing the hover down before it can promote.
@@ -272,7 +273,7 @@ impl ViewerFacts {
             pointer_item_box: AtomicU64::new(NO_REGION),
             pin_media_left_down: AtomicBool::new(false),
             pin_media_left_presses: AtomicU64::new(0),
-            preview_alive_unix_ms: AtomicU64::new(0),
+            preview_alive_tick_ms: AtomicU64::new(0),
             cold_pin_promotion_owed: AtomicBool::new(false),
             pin_buttons: [const { AtomicU64::new(NO_REGION) }; PIN_BUTTONS],
         }
@@ -346,7 +347,7 @@ impl ViewerFacts {
         self.pointer_item_box.store(NO_REGION, Ordering::Relaxed);
         self.pin_media_left_down.store(false, Ordering::Relaxed);
         self.pin_media_left_presses.store(0, Ordering::Relaxed);
-        self.preview_alive_unix_ms.store(0, Ordering::Relaxed);
+        self.preview_alive_tick_ms.store(0, Ordering::Relaxed);
         self.cold_pin_promotion_owed.store(false, Ordering::Relaxed);
         for btn in &self.pin_buttons {
             btn.store(NO_REGION, Ordering::Relaxed);
@@ -436,15 +437,16 @@ pub(crate) struct SeamFacts {
     /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
     /// reason.
     q_dir_previews: AtomicBool,
-    /// When the run last saw a hover, preview or pin event, in milliseconds since the epoch: the
-    /// clock `Engine → Away Timer` counts from (see `app::afk`).
+    /// When the run last saw a hover, preview or pin event, in milliseconds on the machine's
+    /// monotonic tick count: the clock `Engine → Away Timer` counts from (see `app::afk`).
     ///
     /// **It is the run's own rather than a window's because the two things it bounds live in
     /// different processes.** The event that stamps it may be seen in either process, and what
     /// the clock decides — an engine let go, a cache flushed — is read in either. An `Instant` is
-    /// a process's own and means nothing across that boundary, so what crosses is the wall-clock
-    /// instant in milliseconds; `0` means no activity has been recorded yet.
-    last_activity_unix_ms: AtomicU64,
+    /// a process's own and means nothing across that boundary, and the wall clock can be stepped
+    /// by NTP or by hand, so what crosses is `GetTickCount64`'s milliseconds since the machine
+    /// started; `0` means no activity has been recorded yet.
+    last_activity_tick_ms: AtomicU64,
     /// Whether a document's own viewer window is on the screen in any viewer of the run (see
     /// `A_DOCUMENT_VIEWER_IS_UP`).
     document_viewer_up: AtomicBool,
@@ -488,7 +490,7 @@ impl SeamFacts {
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
-            last_activity_unix_ms: AtomicU64::new(0),
+            last_activity_tick_ms: AtomicU64::new(0),
             document_viewer_up: AtomicBool::new(false),
             player_may_be_running: AtomicBool::new(false),
             config_generation: AtomicU64::new(0),
@@ -1120,6 +1122,7 @@ pub(crate) fn open_the_seam_section() -> bool {
     // asks for it first (see `preview_ready_event`).
     let _ = preview_channel_event();
     let _ = tray_channel_event();
+    let _ = config_changed_event();
 
     let Some(facts) = a_section_of_this_run() else {
         return false;
@@ -1147,6 +1150,7 @@ pub(crate) fn join_the_seam_section(tray: u32) -> bool {
     // made where it is set (see `preview_ready_event` and `note_the_preview_loop_is_up`).
     let _ = preview_channel_event();
     let _ = tray_channel_event();
+    let _ = config_changed_event();
 
     let name = the_seam_name("");
     let size = size_of::<SeamFacts>();
@@ -1416,7 +1420,7 @@ pub(crate) enum PreviewMessage {
     /// The tray's `Text → Font Size` row was picked, and the size it names. A pin already showing a
     /// page is put to that size on the thread the page is drawn on — the reader's own size on it
     /// given up, the way closing the pin gives it up — while a hover of a page is rebuilt from its
-    /// own load at the new size and is owed nothing here (see `publish_text_font_size` and
+    /// own load at the new size and is owed nothing here (see `set_text_font_scale` and
     /// `redraw_pinned_page`).
     TrayTextSize {
         percent: u32,
@@ -1426,12 +1430,12 @@ pub(crate) enum PreviewMessage {
     /// look.
     ///
     /// Every setting a hover reads is read from this process's `CONFIG`, and in a run with a viewer
-    /// that is the viewer's copy of a file the tray has just written — kept current by a watch that
-    /// looks once a second (see `watch_the_configuration`). A hover arriving inside that second is
-    /// laid out by the value the row replaced: the first preview after a `Scaling` row was clicked was
-    /// drawn at the old share and the second at the new one, which is what this message is for.
-    /// Nothing on screen is rebuilt — a preview already up keeps the placement it was opened with, as
-    /// the rows' own docs say.
+    /// that is the viewer's copy of a file the tray has just written — kept current by the tray's
+    /// config watcher and published as a generation bump (see `watch_the_configuration`). A hover
+    /// arriving before the viewer loop's next turn is laid out by the value the row replaced: the
+    /// first preview after a `Scaling` row was clicked was drawn at the old share and the second at
+    /// the new one, which is what this message is for. Nothing on screen is rebuilt — a preview
+    /// already up keeps the placement it was opened with, as the rows' own docs say.
     ConfigChanged,
     /// Every probed geometry is given up: the engine choice moved, and a geometry read by FFprobe is
     /// not the geometry a media-engine preview wants, so the next hover probes again. Given up on the
@@ -2535,43 +2539,47 @@ pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     })
 }
 
-/// The wall clock of the preview loop's last tick, in milliseconds since the epoch: a number both
-/// processes can read, which is the whole of why it is a wall clock rather than an `Instant` (see
-/// `preview_stall_ms`).
-static PREVIEW_ALIVE_UNIX_MS: Fact<AtomicU64> = Fact::of(|facts| &facts.preview_alive_unix_ms);
+/// The monotonic tick count of the preview loop's last tick, in milliseconds since the machine
+/// started: a clock both processes can read and no wall-clock step moves (see `preview_stall_ms`).
+static PREVIEW_ALIVE_TICK_MS: Fact<AtomicU64> = Fact::of(|facts| &facts.preview_alive_tick_ms);
 
 /// How long the preview loop has been quiet, in milliseconds: the age of its last tick, growing for as
 /// long as the loop is inside work that has not come back.
 ///
-/// **A wall clock, because the two ends are two processes.** An `Instant` is this process's own and
-/// cannot be read in another, so what crosses is the milliseconds since the epoch of the loop's last
-/// tick, and the age is the difference between that number and the one the reader's own clock gives.
-/// A loop that has never ticked answers with no quiet at all: a preview that has not been begun is not
-/// a preview that has stopped. Nothing here waits on the loop or looks for it — it is only ever a
-/// number read.
+/// **A monotonic clock, because the two ends are two processes and the wall clock can move.** An
+/// `Instant` is this process's own and cannot be read in another, so what crosses is
+/// `GetTickCount64`'s milliseconds since the machine started, and the age is the difference between
+/// that number and the one the reader's own call gives. A loop that has never ticked answers with no
+/// quiet at all: a preview that has not been begun is not a preview that has stopped. Nothing here
+/// waits on the loop or looks for it — it is only ever a number read.
 ///
 /// It is the block of the viewer the hovers are served from, and no other's: a detached window whose
 /// loop has stopped is a pin of the user's standing still, not a preview the sweep owes an answer for.
-///
-/// shortcut: a wall clock stepped backwards reads as no quiet, upgrade if a run must survive the clock
-/// being set back under it.
 pub(crate) fn preview_stall_ms() -> u64 {
-    let alive = PREVIEW_ALIVE_UNIX_MS.load(Ordering::Relaxed);
+    let alive = PREVIEW_ALIVE_TICK_MS.load(Ordering::Relaxed);
     if alive == 0 {
         return 0;
     }
 
-    let now = unix_millis();
+    let now = tick_millis();
     now.saturating_sub(alive)
 }
 
 /// Note that the preview loop has run a tick, whether the tick did anything or not: a loop waiting on
 /// the channel for a hover is a loop that is working (see `preview_stall_ms`).
 pub(crate) fn note_the_preview_ticked() {
-    PREVIEW_ALIVE_UNIX_MS.store(unix_millis(), Ordering::Relaxed);
+    PREVIEW_ALIVE_TICK_MS.store(tick_millis(), Ordering::Relaxed);
 }
 
-/// Milliseconds since the epoch, which is the only clock two processes can both read.
+/// Milliseconds since the machine started, from the one clock two processes can both read without a
+/// wall-clock step moving it under them (see `app::afk` and `preview_stall_ms`).
+pub(crate) fn tick_millis() -> u64 {
+    // Safety: asks the kernel for a counter; nothing is dereferenced.
+    unsafe { GetTickCount64() }
+}
+
+/// Milliseconds since the epoch, for genuine wall-clock callers.
+#[allow(dead_code)]
 pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3094,6 +3102,32 @@ pub(crate) fn wake_tray() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(tray_channel_event());
+    }
+}
+
+/// The event every configuration watcher waits on: signalled when a setting has been published
+/// or the run is ending, so the watcher sleeps rather than polling.
+///
+/// Named for the run like the other seam events, so the tray's publication reaches every viewer's
+/// watcher across the process boundary; manual-reset so a wake cannot be lost between two waiters.
+pub(crate) fn config_changed_event() -> HANDLE {
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        let name = the_seam_name("-config");
+        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
+        // which is what a wait that may be woken by more than one process wants.
+        unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// Wake every configuration watcher: a setting was published, or the run is ending.
+pub(crate) fn wake_config_watcher() {
+    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(config_changed_event());
     }
 }
 
@@ -4145,11 +4179,11 @@ pub(crate) fn an_everything_is_previewed(hwnd: HWND) -> bool {
     everything_previews() && crate::shell::window_classes::everything_class_matches(hwnd)
 }
 
-/// When the run last saw a hover, preview or pin event, in milliseconds since the epoch — the
-/// clock `Engine → Away Timer` counts from, kept in the run's own facts because the event and the
-/// engine kept warm for it may be in two processes (see `app::afk`).
-pub(crate) static LAST_ACTIVITY_UNIX_MS: RunFact<AtomicU64> =
-    RunFact::of(|facts| &facts.last_activity_unix_ms);
+/// When the run last saw a hover, preview or pin event, in milliseconds on the machine's monotonic
+/// tick count — the clock `Engine → Away Timer` counts from, kept in the run's own facts because the
+/// event and the engine kept warm for it may be in two processes (see `app::afk`).
+pub(crate) static LAST_ACTIVITY_TICK_MS: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_activity_tick_ms);
 
 /// Whether a document's own viewer window (`RhpPdfViewer`) is up anywhere in the run.
 ///
@@ -4406,6 +4440,7 @@ pub(crate) fn request_shutdown() {
         .shutdown_requested
         .store(true, Ordering::Release);
     wake_preview_loop();
+    wake_config_watcher();
     // Safety: an event of this run's own, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(preview_shutdown_event());

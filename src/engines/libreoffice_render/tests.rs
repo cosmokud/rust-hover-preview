@@ -559,7 +559,7 @@ fn the_away_timer_spares_the_kept_engine_while_a_local_hover_shows_its_document(
 
     preview_window::tests::stand_the_local_pin_showing(None);
     preview_window::note_the_shown_hover(Some(Path::new("letter.odt")));
-    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+    afk::note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
 
     assert!(
         !the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),
@@ -617,7 +617,7 @@ fn the_away_timer_spares_the_kept_engine_while_a_local_pin_shows_its_document() 
 
     preview_window::note_the_shown_hover(None);
     preview_window::tests::stand_the_local_pin_showing(Some(Path::new("letter.odt")));
-    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+    afk::note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
 
     assert!(
         !the_kept_engine_is_let_go(EngineIdle::Away, Duration::ZERO),

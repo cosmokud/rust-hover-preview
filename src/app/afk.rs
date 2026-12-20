@@ -4,10 +4,12 @@
 //!
 //! The clock is the last real hover/preview/pin event the run saw, kept in the run's own facts so
 //! that the process that saw the event and the process that keeps an engine warm for it read one
-//! number (see `seam::LAST_ACTIVITY_UNIX_MS`). It is a wall clock rather than an `Instant` because
-//! the two ends may be two processes; it is written by `note_activity` where a preview is shown,
-//! changed or taken down — a preview that simply stands open stamps nothing, so the timer runs
-//! out over a window left alone and the engines still drawing it are spared by their own guards.
+//! number (see `seam::LAST_ACTIVITY_TICK_MS`). It is `GetTickCount64`'s milliseconds since the
+//! machine started rather than an `Instant` because the two ends may be two processes, and rather
+//! than the wall clock because an NTP or manual clock step must not make the run jump away or sit
+//! present for hours; it is written by `note_activity` where a preview is shown, changed or taken
+//! down — a preview that simply stands open stamps nothing, so the timer runs out over a window
+//! left alone and the engines still drawing it are spared by their own guards.
 //!
 //! Nothing is written to disk and nothing outlives the run. A run starts with no activity
 //! recorded, which answers as a user who is present rather than one who is away.
@@ -22,7 +24,7 @@ use crate::CONFIG;
 /// Note that the user has just hovered, previewed or pinned a file: the clock the away timer
 /// counts from starts now.
 pub(crate) fn note_activity() {
-    seam::LAST_ACTIVITY_UNIX_MS.store(seam::unix_millis(), Ordering::Release);
+    seam::LAST_ACTIVITY_TICK_MS.store(seam::tick_millis(), Ordering::Release);
 }
 
 /// Whether the run has gone longer than `afk_timer_seconds` without hover/preview/pin activity.
@@ -40,12 +42,12 @@ pub(crate) fn the_run_is_away() -> bool {
 ///
 /// The setting is read from the configuration each time, so an edit applies at once.
 pub(crate) fn until_away() -> Option<Duration> {
-    let last = seam::LAST_ACTIVITY_UNIX_MS.load(Ordering::Acquire);
+    let last = seam::LAST_ACTIVITY_TICK_MS.load(Ordering::Acquire);
     if last == 0 {
         return None;
     }
 
-    let elapsed_ms = seam::unix_millis().saturating_sub(last);
+    let elapsed_ms = seam::tick_millis().saturating_sub(last);
     let timer_ms = timer_seconds().saturating_mul(1000);
 
     Some(Duration::from_millis(timer_ms.saturating_sub(elapsed_ms)))
@@ -79,16 +81,16 @@ pub(crate) fn engine_is_idle(idle: EngineIdle, idle_for: Duration) -> bool {
 }
 
 #[cfg(test)]
-/// Stand the activity clock at `ms` milliseconds since the epoch, for tests that need the away
-/// timer to have run out without sleeping.
-pub(crate) fn note_activity_at_unix_ms(ms: u64) {
-    seam::LAST_ACTIVITY_UNIX_MS.store(ms, Ordering::Release);
+/// Stand the activity clock at `ms` milliseconds on the machine's monotonic tick count, for tests
+/// that need the away timer to have run out without sleeping.
+pub(crate) fn note_activity_at_tick_ms(ms: u64) {
+    seam::LAST_ACTIVITY_TICK_MS.store(ms, Ordering::Release);
 }
 
 #[cfg(test)]
 /// Forget that any activity was recorded, the way a fresh run starts.
 pub(crate) fn reset_activity_for_test() {
-    seam::LAST_ACTIVITY_UNIX_MS.store(0, Ordering::Release);
+    seam::LAST_ACTIVITY_TICK_MS.store(0, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -117,10 +119,10 @@ mod tests {
             "activity just recorded is a user present"
         );
 
-        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+        note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
         assert!(the_run_is_away(), "the timer has run out");
 
-        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(59_000));
+        note_activity_at_tick_ms(seam::tick_millis().saturating_sub(59_000));
         assert!(!the_run_is_away(), "and just inside it has not");
 
         if let Ok(mut config) = CONFIG.lock() {
@@ -146,7 +148,7 @@ mod tests {
         assert!(!engine_is_idle(EngineIdle::Away, Duration::from_secs(59)));
         assert!(engine_is_idle(EngineIdle::Away, Duration::from_secs(60)));
 
-        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+        note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
         assert!(engine_is_idle(EngineIdle::Away, Duration::ZERO));
 
         assert!(engine_is_idle(

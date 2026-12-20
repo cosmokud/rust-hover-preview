@@ -1147,7 +1147,7 @@ fn the_away_timer_spares_the_office_family_a_local_hover_is_showing() {
 
     preview_window::tests::stand_the_local_pin_showing(None);
     preview_window::note_the_shown_hover(Some(Path::new("report.docx")));
-    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+    afk::note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
 
     assert!(
         !the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::ZERO),
@@ -1205,7 +1205,7 @@ fn the_away_timer_spares_the_office_family_a_local_pin_is_showing() {
 
     preview_window::note_the_shown_hover(None);
     preview_window::tests::stand_the_local_pin_showing(Some(Path::new("book.xlsx")));
-    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+    afk::note_activity_at_tick_ms(seam::tick_millis().saturating_sub(60_000));
 
     assert!(
         !the_engine_is_idle(EngineIdle::Away, OfficeApp::Excel, Duration::ZERO),

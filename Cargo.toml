@@ -33,6 +33,9 @@ windows = { version = "0.58", features = [
     "Win32_Security_Authorization",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    # `GetTickCount64`, the cross-process monotonic clock the away timer and the preview
+    # stall check read so a wall-clock step cannot move them (see `app::seam::tick_millis`).
+    "Win32_System_SystemInformation",
     # `CreatePipe`, which is the one way a child of this app's is handed a stream: a model's viewer
     # is begun by hand so that its window is hidden from its first instruction, and `Command` has no
     # `STARTUPINFO` to carry that (see `ui::preview_window::never_shown`).

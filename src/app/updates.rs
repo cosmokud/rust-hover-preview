@@ -319,6 +319,20 @@ fn start_the_install(version: &str) {
     });
 }
 
+/// Whether an install is owed for the screen to empty, read by the tray's due timer to know whether
+/// it is still needed.
+pub(crate) fn awaiting_install() -> bool {
+    AWAITING_INSTALL.load(Ordering::Acquire)
+}
+
+/// Keep an install owed for the tray's short tick (see `AWAITING_INSTALL`), and tell the tray so its
+/// one-second timer is armed while the install is outstanding.
+fn note_install_awaited() {
+    if !AWAITING_INSTALL.swap(true, Ordering::AcqRel) {
+        crate::shell::tray::note_install_awaited();
+    }
+}
+
 /// Take an install the checks are owed, where the screen has emptied enough for one: what the
 /// tray's short tick (`TIMER_DUE`) calls every second, so a check that found an update over a pin
 /// installs it the moment the pin is gone.
@@ -366,7 +380,7 @@ pub(crate) fn install_silently_in_background() {
     if the_app_is_idle() {
         start_the_install(&version);
     } else {
-        AWAITING_INSTALL.store(true, Ordering::Release);
+        note_install_awaited();
     }
 }
 
@@ -519,7 +533,7 @@ fn check() {
             if the_app_is_idle() {
                 start_the_install(&version);
             } else {
-                AWAITING_INSTALL.store(true, Ordering::Release);
+                note_install_awaited();
             }
         }
     }

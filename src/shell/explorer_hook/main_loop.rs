@@ -65,8 +65,8 @@ pub fn run_explorer_hook() {
     const VIDEO_PROCESS_SWEEP_MS: u64 = 1000;
     const CUSTOM_GUARD_RECHECK_MS: u64 = 50;
     const ORPHAN_CUSTOM_HIDE_THROTTLE_MS: u64 = 100;
-    // `preview_stall_ms` reads a second process's wall clock through `SystemTime::now`, and
-    // its answer is only ever compared against the three-second `PREVIEW_STALL_MS` bound, so
+    // `preview_stall_ms` reads a second process's monotonic tick clock through `GetTickCount64`,
+    // and its answer is only ever compared against the three-second `PREVIEW_STALL_MS` bound, so
     // sampling it every 250 ms is as good as every tick and costs a fraction of the clock reads.
     const PREVIEW_STALL_CHECK_MS: u64 = 250;
 

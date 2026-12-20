@@ -893,6 +893,11 @@ fn note_trigger_edge(chords: &[AtomicU64], main_down: &AtomicU32, vk: i32, down:
     // Stamped whether the edge was a press or a release, because the stamp is what tells the read
     // whether this hook is still being given those edges at all.
     TRIGGER_LAST_EDGE_MS.store(this_runs_ms(), Ordering::Release);
+    // **The hook's held-back wait wakes on the trigger edge rather than on its own sleep.**
+    // Releasing the trigger key has to reach the Explorer hook's next tick at once, or a
+    // held-back preview stays held for up to the half-second to one-second wait after the hand
+    // is off it.
+    crate::app::seam::wake_tray();
 }
 
 /// This run's milliseconds, for the edge stamp: `refresh` starts the clock, and the callback only

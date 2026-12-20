@@ -1979,8 +1979,8 @@ mod tests {
             warm_expired_for(EngineIdle::Away, Duration::from_secs(60)),
             "and the environment's own idle time reaching the away timer ends it"
         );
-        crate::app::afk::note_activity_at_unix_ms(
-            crate::app::seam::unix_millis().saturating_sub(60_000),
+        crate::app::afk::note_activity_at_tick_ms(
+            crate::app::seam::tick_millis().saturating_sub(60_000),
         );
         assert!(
             warm_expired_for(EngineIdle::Away, Duration::ZERO),

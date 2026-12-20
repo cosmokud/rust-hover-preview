@@ -23,11 +23,14 @@ pub(crate) fn commit_config<R>(mutate: impl FnOnce(&mut config::AppConfig) -> R)
         let mut cfg = crate::CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let out = mutate(&mut cfg);
         cfg.save();
+        // Bumped under the configuration lock so a watcher woken by the file write cannot
+        // mistake our own save for a hand edit before the new generation is visible.
+        seam::bump_config_generation();
         out
     };
-    seam::bump_config_generation();
     seam::send_preview(PreviewMessage::ConfigChanged);
     seam::wake_tray();
+    seam::wake_config_watcher();
     result
 }
 

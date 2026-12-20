@@ -751,6 +751,7 @@ pub fn run_preview_window() {
             if current_config_gen != seen_config_gen {
                 seen_config_gen = current_config_gen;
                 let diff = reload_config_for_event_loop();
+                crate::shell::key_input::refresh();
                 apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
             }
 
@@ -3256,7 +3257,9 @@ pub fn run_preview_window() {
                 // for a moment — and what it is playing is on screen all the same.
                 && current_video_path.is_none();
 
-            if !nothing_is_on_screen || !nothing_is_on_screen_here() {
+            let nothing_of_ours_is_on_screen = nothing_is_on_screen && nothing_is_on_screen_here();
+
+            if !nothing_of_ours_is_on_screen {
                 screen_empty_since = None;
                 idle_surfaces_given_back = false;
             } else if !idle_surfaces_given_back {
@@ -3462,6 +3465,7 @@ pub fn run_preview_window() {
                     PreviewMessage::ConfigChanged => {
                         seen_config_gen = crate::app::seam::config_generation();
                         let diff = reload_config_for_event_loop();
+                        crate::shell::key_input::refresh();
                         apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
                     }
                     // A budget made smaller is trimmed here for the same reason: what a trim may
@@ -3519,7 +3523,7 @@ pub fn run_preview_window() {
                     // The tray's `Text → Font Size` row was picked, and a pin already showing a
                     // page is that page put to the size the row names: a page is laid out on this
                     // thread, so the size is given here rather than where the row was clicked (see
-                    // `publish_text_font_size`).
+                    // `set_text_font_scale`).
                     PreviewMessage::TrayTextSize { percent } => {
                         redraw_pinned_page(hwnd, Some(percent))
                     }
@@ -6427,8 +6431,13 @@ pub fn run_preview_window() {
                 pinned(),
                 current_generation,
             );
+            let heartbeat_due =
+                last_hold_publish.elapsed() >= Duration::from_millis(POINTER_HOLD_HEARTBEAT_MS);
+            // A hold already cleared on an empty screen is not asked about again: the heartbeat
+            // is for a preview that is up, and waking to call `IsWindowVisible` + clear every
+            // half second is work with nothing to find.
             if hold_key != last_hold_key
-                || last_hold_publish.elapsed() >= Duration::from_millis(POINTER_HOLD_HEARTBEAT_MS)
+                || (heartbeat_due && !(nothing_of_ours_is_on_screen && pointer_hold_is_clear()))
             {
                 publish_pointer_hold(hwnd);
                 last_hold_publish = Instant::now();
@@ -6456,6 +6465,13 @@ pub fn run_preview_window() {
                 if let Some(rem) = pin_lifecycle::deferred_preview_hide_remaining_ms(Instant::now())
                 {
                     wait_ms = wait_ms.min(rem);
+                }
+                // And the five-second idle surface release owes its own deadline: when it is
+                // still pending, look again when it is due rather than when the idle wait
+                // happens to end, so an idle screen gives its GDI surfaces back promptly.
+                if let Some(since) = screen_empty_since.filter(|_| !idle_surfaces_given_back) {
+                    let remaining = IDLE_SURFACES_AFTER.saturating_sub(since.elapsed());
+                    wait_ms = wait_ms.min(remaining.as_millis().max(1) as u64);
                 }
                 carried_preview_msg = wait_preview_channel(&rx, wait_ms);
             } else {
@@ -6537,6 +6553,8 @@ pub fn run_preview_window() {
         // asked for shutdown), so the workers waiting on `RUNNING` are told rather than left
         // to time out — or, with blocking waits, to wait for ever.
         RUNNING.store(false, Ordering::SeqCst);
+        super::tick::wake_pin_watchdog();
+        super::ffplay_window::wake_noactivate_monitor();
         super::pin_walk::stop_the_pin_planner();
 
         // Signal the dedicated loader worker to stop and wait for shutdown.

@@ -352,6 +352,14 @@ fn publish_pin_up(up: bool) {
     // pinned tick, and the click-ticket baseline that comes with it, delayed by the sleep (see
     // `app::seam::wake_tray` and `wait_for_the_tray`). The transition is the wake, not every
     // swap, so a file swapped into a standing pin costs no wake of its own.
+    if up != was_up {
+        super::tick::wake_pin_watchdog();
+        if up {
+            // A new pin starts with a full bound rather than inheriting the age of the last
+            // one's last tick.
+            super::tick::note_pin_alive();
+        }
+    }
     if up && !was_up {
         crate::app::seam::wake_tray();
     }

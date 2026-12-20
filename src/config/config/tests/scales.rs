@@ -138,13 +138,13 @@ fn away_expires_on_the_away_timer_and_not_on_the_engines_clock() {
     assert!(!EngineIdle::Away.has_expired(year));
 
     // Just inside the timer is still a user present; at the boundary it has run out.
-    let now = seam::unix_millis();
-    afk::note_activity_at_unix_ms(now.saturating_sub(59_000));
+    let now = seam::tick_millis();
+    afk::note_activity_at_tick_ms(now.saturating_sub(59_000));
     assert!(
         !EngineIdle::Away.has_expired(year),
         "the timer has not run out a second before it"
     );
-    afk::note_activity_at_unix_ms(now.saturating_sub(60_000));
+    afk::note_activity_at_tick_ms(now.saturating_sub(60_000));
     assert!(
         EngineIdle::Away.has_expired(Duration::ZERO),
         "the away timer has run out at its own bound, whatever the engine's idle time"
@@ -187,15 +187,15 @@ fn away_follows_the_runs_last_activity_fact() {
     }
 
     afk::reset_activity_for_test();
-    assert_eq!(seam::LAST_ACTIVITY_UNIX_MS.load(Ordering::Acquire), 0);
+    assert_eq!(seam::LAST_ACTIVITY_TICK_MS.load(Ordering::Acquire), 0);
     assert!(
         !EngineIdle::Away.has_expired(year),
         "nothing recorded yet is not an away run"
     );
 
     // The fact is the run's own: writing it where another process would is the answer this one reads.
-    seam::LAST_ACTIVITY_UNIX_MS.store(
-        seam::unix_millis().saturating_sub(60_000),
+    seam::LAST_ACTIVITY_TICK_MS.store(
+        seam::tick_millis().saturating_sub(60_000),
         Ordering::Release,
     );
     assert!(
