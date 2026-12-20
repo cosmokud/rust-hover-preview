@@ -177,6 +177,19 @@ thread_local! {
         RefCell::new(crate::cache::BoundedCache::new(CHARACTER_ADVANCES_MAX_ENTRIES));
 }
 
+/// Give back the character advances measured on this thread, which is what the away flush asks
+/// for once nobody is at the keyboard to show a page (see `app::away_flush`).
+///
+/// It is thread-local like the cache itself: the preview thread's own map is the one a flush on
+/// that thread empties, and a caller on another thread clears only its own.
+pub(crate) fn clear_character_advances() {
+    CHARACTER_ADVANCES.with(|held| {
+        if let Ok(mut cache) = held.try_borrow_mut() {
+            cache.clear();
+        }
+    });
+}
+
 /// The advance of each character of `text`, in the face and at the size `style` is drawn in.
 ///
 /// **A fixed-pitch face is one number a character — for the characters it carries.** Consolas

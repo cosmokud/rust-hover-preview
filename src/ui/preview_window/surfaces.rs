@@ -3,6 +3,45 @@
 
 use super::*;
 
+/// Give back every layered-window and scratch surface this thread keeps between paints.
+///
+/// Called only once nothing of this app's is on screen: every paint builds the surface it wants
+/// lazily (see `ensure_layered_surface`, and the `DibSurface` the strips paint into), so an
+/// empty set is rebuilt by the next preview that lands. Nothing is taken from a window that is
+/// still showing, because the surfaces are the pixels it is drawn from.
+pub(super) fn release_layered_surfaces() {
+    LAYERED_SURFACES.with(|cell| {
+        if let Ok(mut surfaces) = cell.try_borrow_mut() {
+            surfaces.clear();
+            surfaces.shrink_to_fit();
+        }
+    });
+    OVERLAY_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
+    });
+
+    macro_rules! release_surface {
+        ($surface:ident) => {
+            $surface.with(|cell| {
+                if let Ok(mut held) = cell.try_borrow_mut() {
+                    *held = None;
+                }
+            });
+        };
+    }
+    release_surface!(CHROME_SURFACE);
+    release_surface!(TRANSPORT_SURFACE);
+    release_surface!(VOLUME_SURFACE);
+    release_surface!(FPS_SURFACE);
+    release_surface!(TOOLTIP_SURFACE);
+    release_surface!(MENU_SURFACE);
+    release_surface!(MENU_WINDOW_SURFACE);
+    release_surface!(FIND_SURFACE);
+}
+
 /// Reusable layered-window surface: one memory DC with one DIB section selected
 /// into it, replaced only when the preview dimensions change.
 ///

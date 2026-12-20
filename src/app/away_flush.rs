@@ -82,7 +82,9 @@ pub(crate) fn the_flush_is_owed(something_is_on_screen: bool) -> bool {
 ///
 /// What is given back is everything under `Performance → Memory` that is *held* rather than being
 /// drawn: the decoded stills, the run a pinned picture was walked into and the one a drag is
-/// kept in, the timings of a picture that plays, and the three caches under `Others`. The metadata
+/// kept in, the timings of a picture that plays, the preview thread's idle surfaces and unbudgeted
+/// caches, and the three caches under `Others`. The process's working set is trimmed once they
+/// are gone. The metadata
 /// memos beside them — a film's probed geometry, a file's content type, a sound's track, an
 /// engine's refusal — are left where they are: they are tens of kilobytes rather than tens of
 /// megabytes, and the refusal markers are the one thing here whose loss costs a process launch
@@ -91,6 +93,11 @@ pub(crate) fn flush_the_caches() {
     crate::ui::preview_window::flush_the_memory_caches();
     crate::others_cache::flush();
     crate::formats::animation_frames::clear_timelines();
+
+    // Everything held has been given back, and the preview thread's own surfaces and unbudgeted
+    // caches are gone with it; asking the system to trim the working set hands the pages they
+    // were using back now rather than leaving them resident until the next hover touches them.
+    crate::ui::preview_window::trim_the_working_set();
 
     FLUSHED_THIS_AWAY.store(true, Ordering::Release);
 }

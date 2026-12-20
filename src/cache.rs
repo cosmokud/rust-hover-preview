@@ -154,8 +154,11 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.index.clear();
+        self.index.shrink_to_fit();
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.free.clear();
+        self.free.shrink_to_fit();
         self.head = None;
         self.tail = None;
     }
@@ -444,6 +447,25 @@ mod tests {
         zero.insert("x", 1);
         assert!(zero.is_empty());
         assert_eq!(zero.get(&"x"), None);
+    }
+
+    /// **Clearing a cache gives back the buffers it grew as well as its entries**, so an away
+    /// flush or a budget trim does not leave a capacity behind for the next fill to reuse.
+    #[test]
+    fn clear_gives_back_the_buffers_the_cache_grew() {
+        let mut cache = BoundedCache::new(8);
+        for i in 0..8 {
+            cache.insert(format!("key-{i}"), i);
+        }
+        assert!(cache.entries.capacity() > 0);
+        assert!(cache.index.capacity() > 0);
+
+        cache.clear();
+
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.index.capacity(), 0);
+        assert_eq!(cache.free.capacity(), 0);
     }
 
     #[test]

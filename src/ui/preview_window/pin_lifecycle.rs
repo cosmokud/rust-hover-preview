@@ -2015,6 +2015,10 @@ pub(super) fn end_pin_beside_the_state() {
     pin_scrub::forget();
     pin_index::forget();
 
+    // And the rows a sound's playlist band held: they are the pin's own list, and a pin that has
+    // gone has no band to show them in (see `pin_playlist`).
+    pin_playlist::clear_playlist();
+
     // **The decode a collapsed bubble was reading beside its player goes with the pin.** It is
     // settled inside the bubble repaint while a bubble stands, and a pin closed straight from the
     // bubble never reaches that tick: left running, the decode outlives the pin it was begun for.

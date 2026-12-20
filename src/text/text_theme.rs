@@ -20,8 +20,10 @@ use crate::config::theme_files;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::SystemTime;
 use syntect::highlighting::{Color, Highlighter, Style, Theme, ThemeSet};
 use syntect::parsing::Scope;
 
@@ -108,6 +110,21 @@ static CUSTOM: Lazy<Mutex<HashMap<String, Option<&'static LoadedTheme>>>> =
 /// handed out for it.
 static CUSTOM_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// A user's theme that has been parsed, and the version of its file the parse was of.
+///
+/// `LoadedTheme` is leaked to a `&'static` value because a `Highlighter` borrows the
+/// theme it was built from, so the value cannot be rebuilt and replaced in place. A refresh
+/// clears the names the menu lists, not this map: a theme whose file is unchanged is the same
+/// theme, and reusing the value keeps every refresh from leaking a fresh copy of it.
+struct LoadedFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    theme: &'static LoadedTheme,
+}
+
+static LOADED_FILES: Lazy<Mutex<HashMap<PathBuf, LoadedFile>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
 /// The theme for `kind`: its own file for a theme that came from the `theme`
 /// folder, the bundled file for the two that ship, and, when a file cannot be
 /// read or is not a theme, the default — a broken file is not allowed to take the
@@ -137,19 +154,56 @@ pub fn custom(name: &str) -> Option<&'static LoadedTheme> {
         return *loaded;
     }
 
-    let loaded = theme_files::path_of(name)
-        .and_then(|path| read_within_budget(&path))
-        .and_then(|source| parse(&source))
-        .map(|theme| &*Box::leak(Box::new(theme)));
+    let loaded = theme_files::path_of(name).and_then(|path| load_file(&path));
 
     themes.insert(name.to_string(), loaded);
     loaded
 }
 
-/// Forgets the user's themes and counts a new reading, so that the folder as it
+/// Read and parse the theme at `path`, or answer the `&'static` one already parsed for the same
+/// version of the file.
+///
+/// The file's length and modification time are what say it is the same file: a theme edited in
+/// place is parsed afresh, while a refresh that only cleared the menu's names costs a metadata
+/// call for every theme that has not changed rather than a parse and a leak of hundreds of KB.
+fn load_file(path: &Path) -> Option<&'static LoadedTheme> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let len = metadata.len();
+    let modified = metadata.modified().ok();
+
+    if let Ok(files) = LOADED_FILES.lock() {
+        if let Some(held) = files.get(path) {
+            if held.len == len && held.modified == modified {
+                return Some(held.theme);
+            }
+        }
+    }
+
+    let loaded = read_within_budget(path).and_then(|source| parse(&source))?;
+    let theme: &'static LoadedTheme = Box::leak(Box::new(loaded));
+
+    if let Ok(mut files) = LOADED_FILES.lock() {
+        files.insert(
+            path.to_path_buf(),
+            LoadedFile {
+                len,
+                modified,
+                theme,
+            },
+        );
+    }
+
+    Some(theme)
+}
+
+/// Forgets which name is which theme and counts a new reading, so that the folder as it
 /// is now is what the next menu lists and the next preview paints. Built with the
 /// tray menu, which is the one moment a user is looking at the files that back
 /// these names.
+///
+/// A file that has not changed since it was last read is answered from `LOADED_FILES`
+/// rather than parsed and leaked again; a file added, removed or edited is noticed by its
+/// own name and version the next time a preview asks for it.
 pub fn refresh_custom() {
     if let Ok(mut themes) = CUSTOM.lock() {
         themes.clear();
@@ -192,5 +246,32 @@ mod tests {
     #[test]
     fn parse_rejects_garbage_bytes() {
         assert!(parse(b"not a plist").is_none());
+    }
+
+    #[test]
+    fn an_unchanged_theme_file_is_reused_rather_than_parsed_and_leaked_again() {
+        let folder = std::env::temp_dir().join(format!(
+            "rust-hover-preview-theme-cache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("temp folder");
+        let path = folder.join("reused.tmTheme");
+        std::fs::write(&path, ATOM_ONE_LIGHT).expect("write theme");
+
+        let first = load_file(&path).expect("the theme parses");
+        let again = load_file(&path).expect("the theme parses");
+        assert!(
+            std::ptr::eq(first, again),
+            "an unchanged theme file is the one already parsed"
+        );
+
+        std::fs::write(&path, format!("{ATOM_ONE_LIGHT}\n")).expect("rewrite theme");
+        let updated = load_file(&path).expect("the edited theme parses");
+        assert!(
+            !std::ptr::eq(first, updated),
+            "a theme file whose bytes changed is parsed afresh"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

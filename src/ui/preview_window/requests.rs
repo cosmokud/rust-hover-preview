@@ -407,6 +407,13 @@ pub(crate) fn trim_caches() {
     document_cache::trim_image_now();
     trim_image_cache();
     crate::others_cache::trim();
+
+    // And what no budget bounds: once nothing is on screen, the surfaces and unbudgeted caches
+    // the preview thread keeps between paints are given back too, and the working set trimmed.
+    release_idle_surfaces();
+    if clear_idle_caches() {
+        trim_the_working_set();
+    }
 }
 
 /// The mode or the toggle key's pin gate was turned, or the configuration that decides whether
