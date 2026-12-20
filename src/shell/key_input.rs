@@ -827,19 +827,18 @@ pub(crate) fn a_mouse_button_is_the_pin_key(vk: i32) -> bool {
     chords_bind_main(&PIN_CHORDS, vk)
 }
 
-/// Whether `vk` is a key that walks a listing's selection or starts a type-ahead pick in it: the
-/// arrows, Home/End/PageUp/PageDown, the number-row and numpad digits, and the letters. Held with
-/// `Ctrl` or `Alt` it is a chord rather than navigation, so it is not one.
-fn is_navigation_or_typeahead_key(vk: i32, ctrl_down: bool, alt_down: bool) -> bool {
-    if ctrl_down || alt_down {
-        return false;
-    }
-
+/// Whether `vk` is a virtual key that walks a listing's selection or starts a
+/// type-ahead pick in it: the arrows, Home/End/PageUp/PageDown, the number-row and
+/// numpad digits, and the letters.
+fn is_navigation_or_typeahead_virtual_key(vk: i32) -> bool {
     // 0x21..=0x28 are VK_PRIOR, VK_NEXT, VK_END, VK_HOME and the four arrows.
-    matches!(
-        vk,
-        0x21..=0x28 | 0x30..=0x39 | 0x60..=0x69 | 0x41..=0x5A
-    )
+    matches!(vk, 0x21..=0x28 | 0x30..=0x39 | 0x60..=0x69 | 0x41..=0x5A)
+}
+
+/// Whether `vk` is a key that walks a listing's selection or starts a type-ahead pick in it, with
+/// `Ctrl` or `Alt` making it a chord rather than navigation.
+fn is_navigation_or_typeahead_key(vk: i32, ctrl_down: bool, alt_down: bool) -> bool {
+    is_navigation_or_typeahead_virtual_key(vk) && !ctrl_down && !alt_down
 }
 
 /// Pure check of whether any latched trigger slot also has all companion modifiers held.
@@ -1154,6 +1153,7 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     // `keyboard_edge_seq`).
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         KEYBOARD_EDGE_SEQ.fetch_add(1, Ordering::Release);
+        crate::app::seam::wake_the_hook_if_idle_backed_off();
     }
 
     // **A document's window is the document's.** While a pinned PDF's viewer — or Chromium's own
@@ -1221,6 +1221,7 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
         // main key is excluded: pressing it is a request for the pin, not a walk of the listing.
         if down
             && main_slots == 0
+            && is_navigation_or_typeahead_virtual_key(vk)
             && is_navigation_or_typeahead_key(
                 vk,
                 crate::shell::key_binding::key_is_down(VK_CONTROL.0 as i32),

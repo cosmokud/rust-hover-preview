@@ -352,6 +352,22 @@ impl ViewerFacts {
         for btn in &self.pin_buttons {
             btn.store(NO_REGION, Ordering::Relaxed);
         }
+        sync_wheel_region_bit_for(self);
+    }
+
+    /// Whether any of the wheel regions this block publishes holds a box.
+    fn a_wheel_region_is_published(&self) -> bool {
+        [
+            &self.pin_volume_region,
+            &self.pin_fps_region,
+            &self.text_scroll_region,
+            &self.text_size_region,
+            &self.pin_zoom_region,
+            &self.models_band,
+            &self.pin_playlist_band,
+        ]
+        .iter()
+        .any(|cell| cell.load(Ordering::Acquire) != NO_REGION)
     }
 }
 
@@ -400,6 +416,14 @@ pub(crate) struct SeamFacts {
     toggle_presses: AtomicU32,
     /// Wheel notches the run's one wheel hook has seen (see `WHEEL_TICKS`).
     wheel_ticks: AtomicU64,
+    /// Whether the Explorer hook loop is in its idle backoff wait (see
+    /// `HOOK_IDLE_BACKED_OFF`): the mouse and keyboard hooks clear it and wake the loop
+    /// when an edge arrives while it is set.
+    hook_idle_backed_off: AtomicBool,
+    /// One bit per block that has a wheel region published (see
+    /// `a_wheel_region_is_published`): a block is cleared on every publish that empties
+    /// its wheel regions and when the block is reset on release or reclaim.
+    wheel_region_blocks: AtomicU32,
     /// The ticket the next keyboard or mouse action is numbered with (see
     /// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
     input_action_ticket: AtomicU64,
@@ -474,6 +498,8 @@ impl SeamFacts {
             pin_main_down: AtomicU32::new(0),
             toggle_presses: AtomicU32::new(0),
             wheel_ticks: AtomicU64::new(0),
+            hook_idle_backed_off: AtomicBool::new(false),
+            wheel_region_blocks: AtomicU32::new(0),
             input_action_ticket: AtomicU64::new(0),
             last_keyboard_action: AtomicU64::new(0),
             last_mouse_action: AtomicU64::new(0),
@@ -3703,7 +3729,12 @@ fn fingerprint_of(path: &Path) -> u64 {
 ///
 /// It is a handle over that word rather than the word itself, for the reason a `Fact` is (see
 /// `ViewerFacts`): the packing below is this type's, and where the packed word lives is a block's.
-pub(crate) struct PublishedRegion(fn(&'static ViewerFacts) -> &'static AtomicU64);
+pub(crate) struct PublishedRegion {
+    home: fn(&'static ViewerFacts) -> &'static AtomicU64,
+    /// Whether the wheel hook scans this region: the seven boxes a notch can be claimed
+    /// in (see `a_wheel_region_is_published`).
+    wheel: bool,
+}
 
 /// What a `PublishedRegion` holds where it names no box. It decodes to `(-1, -1, -1, -1)`, an empty box
 /// no point is inside, so even a box of its own that happened to pack to this answers the same way.
@@ -3711,17 +3742,25 @@ const NO_REGION: u64 = u64::MAX;
 
 impl PublishedRegion {
     const fn of(home: fn(&'static ViewerFacts) -> &'static AtomicU64) -> Self {
-        Self(home)
+        Self { home, wheel: false }
+    }
+
+    const fn of_wheel_region(home: fn(&'static ViewerFacts) -> &'static AtomicU64) -> Self {
+        Self { home, wheel: true }
     }
 
     /// This box's word, in the block the hovers are served from (see `the_serving_facts`).
     fn cell(&self) -> &'static AtomicU64 {
-        (self.0)(the_serving_facts())
+        (self.home)(the_serving_facts())
     }
 
     /// Publish `region` whole, or withdraw the box where there is none.
     pub(crate) fn publish(&self, region: Option<(i32, i32, i32, i32)>) {
-        self.cell().store(pack_a_box(region), Ordering::Release);
+        let packed = pack_a_box(region);
+        let previous = self.cell().swap(packed, Ordering::AcqRel);
+        if self.wheel && previous != packed {
+            sync_wheel_region_bit_for(the_serving_facts());
+        }
     }
 
     /// The box as it was last published, or `None` where there is none.
@@ -3731,7 +3770,7 @@ impl PublishedRegion {
 
     /// This box's word, in the block `block` is (see `Fact::in_block`).
     pub(crate) fn in_block(&self, block: &'static ViewerFacts) -> &'static AtomicU64 {
-        (self.0)(block)
+        (self.home)(block)
     }
 
     /// The viewer of this run whose copy of this box stands over `point`, if one does: the window a notch
@@ -3744,11 +3783,36 @@ impl PublishedRegion {
         let (x, y) = point;
 
         asked_blocks().iter().flatten().copied().find(|block| {
-            unpack_a_box((self.0)(block).load(Ordering::Acquire)).is_some_and(
+            unpack_a_box((self.home)(block).load(Ordering::Acquire)).is_some_and(
                 |(left, top, right, bottom)| x >= left && x < right && y >= top && y < bottom,
             )
         })
     }
+}
+
+/// Update the run's wheel-region bit for `block` after one of its wheel boxes was
+/// published, withdrawn, or reset with the block.
+fn sync_wheel_region_bit_for(block: &ViewerFacts) {
+    let run = the_run_facts();
+    let Some(index) = run
+        .viewers
+        .iter()
+        .position(|slot| std::ptr::eq(slot, block))
+    else {
+        return;
+    };
+    let bit = 1u32 << index;
+    if block.a_wheel_region_is_published() {
+        run.wheel_region_blocks.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        run.wheel_region_blocks.fetch_and(!bit, Ordering::AcqRel);
+    }
+}
+
+/// Whether any viewer block has a wheel region published: the wheel hook's one-load
+/// gate before it scans blocks × regions for a notch (see `wheel_input`).
+pub(crate) fn a_wheel_region_is_published() -> bool {
+    the_run_facts().wheel_region_blocks.load(Ordering::Acquire) != 0
 }
 
 /// `region` as the one word `PublishedRegion` keeps it in, or `NO_REGION` where there is none to pack:
@@ -3775,7 +3839,7 @@ fn unpack_a_box(packed: u64) -> Option<(i32, i32, i32, i32)> {
 /// The box a wheel notch over a pin's volume control belongs to: the open popup's panel and the button
 /// it hangs from, or just the button while it is closed.
 pub(crate) static PIN_VOLUME_REGION: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.pin_volume_region);
+    PublishedRegion::of_wheel_region(|facts| &facts.pin_volume_region);
 
 /// The box a wheel notch over a pin's pace control belongs to: the open popup's panel and the button
 /// it hangs from, or just the button while it is closed (see `PIN_VOLUME_REGION`).
@@ -3784,29 +3848,30 @@ pub(crate) static PIN_VOLUME_REGION: PublishedRegion =
 /// the box published there is the whole pin, so a notch over a panel floating on the picture is the
 /// pace's and never the zoom's (see `wheel_input::pin_takes_the_wheel`).
 pub(crate) static PIN_FPS_REGION: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.pin_fps_region);
+    PublishedRegion::of_wheel_region(|facts| &facts.pin_fps_region);
 
 /// The box a wheel notch over a scrollable text preview belongs to: the journey from where the hover was
 /// opened to the preview itself, or the pinned window's box where what is pinned is a page.
 pub(crate) static TEXT_SCROLL_REGION: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.text_scroll_region);
+    PublishedRegion::of_wheel_region(|facts| &facts.text_scroll_region);
 
 /// The same box for a page that fits the one it is drawn in: there is no scroll there for Explorer to
 /// lose, so a `Ctrl` and a wheel over one is the page's own size rather than its place (see
 /// `text_size_after_notches`).
 pub(crate) static TEXT_SIZE_REGION: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.text_size_region);
+    PublishedRegion::of_wheel_region(|facts| &facts.text_size_region);
 
 /// The box of a pinned picture, which a notch zooms.
 pub(crate) static PIN_ZOOM_REGION: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.pin_zoom_region);
+    PublishedRegion::of_wheel_region(|facts| &facts.pin_zoom_region);
 
 /// The band a pinned model is drawn in, which a notch is handed to the model's own camera for.
-pub(crate) static MODELS_BAND: PublishedRegion = PublishedRegion::of(|facts| &facts.models_band);
+pub(crate) static MODELS_BAND: PublishedRegion =
+    PublishedRegion::of_wheel_region(|facts| &facts.models_band);
 
 /// The band a pinned sound's card grows under it, which a notch steps its rows by.
 pub(crate) static PIN_PLAYLIST_BAND: PublishedRegion =
-    PublishedRegion::of(|facts| &facts.pin_playlist_band);
+    PublishedRegion::of_wheel_region(|facts| &facts.pin_playlist_band);
 
 /// The box the pin's window stands in, published once a tick and read by the hook's own press reads: a
 /// press inside it is the pin's own whatever is under the point, and a pin dragged under a hand that did
@@ -3940,6 +4005,42 @@ pub(crate) static TOGGLE_PRESSES: RunFact<AtomicU32> = RunFact::of(|facts| &fact
 /// can see, which is a scroll that refreshes nothing. So it is the run's own count, written by whichever
 /// process holds the hook.
 pub(crate) static WHEEL_TICKS: RunFact<AtomicU64> = RunFact::of(|facts| &facts.wheel_ticks);
+
+/// Whether the Explorer hook loop is in its idle backoff wait (see `main_loop`).
+///
+/// The run's own rather than a block's: the mouse hook lives in the viewer process while
+/// the loop that backs off is the tray's, so the hook reads and clears this fact and wakes
+/// the loop through the tray event. Only an edge that arrives while it is set signals the
+/// event; the swap that clears it is what keeps every mouse pixel from calling `SetEvent`.
+pub(crate) static HOOK_IDLE_BACKED_OFF: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.hook_idle_backed_off);
+
+/// Publish that the Explorer hook is entering or leaving its idle backoff wait.
+pub(crate) fn set_hook_idle_backed_off(backed_off: bool) {
+    HOOK_IDLE_BACKED_OFF.store(backed_off, Ordering::Release);
+}
+
+/// Clear the idle-backoff flag and answer whether it had been set (see `main_loop`).
+pub(crate) fn clear_hook_idle_backed_off() -> bool {
+    HOOK_IDLE_BACKED_OFF.swap(false, Ordering::AcqRel)
+}
+
+/// Whether the Explorer hook is currently backed off (see `HOOK_IDLE_BACKED_OFF`).
+pub(crate) fn the_hook_is_idle_backed_off() -> bool {
+    HOOK_IDLE_BACKED_OFF.load(Ordering::Acquire)
+}
+
+/// Wake the Explorer hook if it is in its idle backoff wait, clearing the flag so only
+/// the edge that found it set signals the tray event. Called from the mouse and keyboard
+/// hooks, which live in either process, so one load is the whole cost on an active hook.
+pub(crate) fn wake_the_hook_if_idle_backed_off() {
+    if !the_hook_is_idle_backed_off() {
+        return;
+    }
+    if clear_hook_idle_backed_off() {
+        wake_tray();
+    }
+}
 
 /// Count one wheel notch for the run (see `WHEEL_TICKS`).
 pub(crate) fn count_a_wheel_notch() {
@@ -4790,6 +4891,67 @@ mod tests {
         assert!(!block.pin_follows_the_listing.load(Ordering::Acquire));
         assert_eq!(block.pin_bubble_hwnd.load(Ordering::Acquire), 0);
         assert_eq!(block.pin_menu_hwnd.load(Ordering::Acquire), 0);
+
+        block.reset();
+        THE_OWN_BLOCK.store(previous_own, Ordering::Release);
+    }
+
+    /// **The wheel hook's gate tracks published wheel regions, and a released block clears
+    /// its bit.** Publishing any wheel region sets the run's one-bit-per-block mask, withdrawing
+    /// it clears the bit, and a viewer that exits through `release_this_block` cannot leave
+    /// the gate stuck on.
+    #[test]
+    fn the_wheel_gate_follows_published_regions_and_clears_on_release() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _input = THE_INPUT_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _the_section_is_mine = the_one_section();
+        let facts = the_run_facts();
+        let previous_own = THE_OWN_BLOCK.swap(0, Ordering::AcqRel);
+        let block = &facts.viewers[0];
+        block.reset();
+        block.owner.store(std::process::id(), Ordering::Release);
+
+        // Other frames may still be published from a prior test, so clear the wheel
+        // regions first and establish the off state explicitly.
+        for region in [
+            &PIN_VOLUME_REGION,
+            &PIN_FPS_REGION,
+            &TEXT_SCROLL_REGION,
+            &TEXT_SIZE_REGION,
+            &PIN_ZOOM_REGION,
+            &MODELS_BAND,
+            &PIN_PLAYLIST_BAND,
+        ] {
+            region.publish(None);
+        }
+        assert!(
+            !a_wheel_region_is_published(),
+            "no published wheel region leaves the gate off"
+        );
+
+        PIN_ZOOM_REGION.publish(Some((10, 20, 300, 400)));
+        assert!(
+            a_wheel_region_is_published(),
+            "a pinned picture's zoom box turns the gate on"
+        );
+        PIN_ZOOM_REGION.publish(None);
+        assert!(
+            !a_wheel_region_is_published(),
+            "withdrawing the last wheel box turns it off"
+        );
+
+        TEXT_SCROLL_REGION.publish(Some((10, 20, 300, 400)));
+        assert!(
+            a_wheel_region_is_published(),
+            "a text scroll box turns it on as well"
+        );
+        release_this_block();
+        assert!(
+            !a_wheel_region_is_published(),
+            "a released viewer block clears its bit and cannot stick the gate on"
+        );
 
         block.reset();
         THE_OWN_BLOCK.store(previous_own, Ordering::Release);

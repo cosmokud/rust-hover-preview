@@ -16,6 +16,103 @@ use super::hook_session::{CachedHookConfig, ComGuard, HookSession};
 use super::*;
 use crate::engines::pdf_viewer::a_documents_window;
 
+/// What the last completed hover tick saw, for deciding whether the hook may back
+/// off to the idle cadence (see `hook_is_idle_for_backoff`).
+#[derive(Clone, Copy, Default)]
+pub(super) struct HookIdleBaseline {
+    keyboard_edge_seq: u64,
+    click_ticket: u64,
+    mouse_action: u64,
+    wheel_ticks: u64,
+    pin_press_seq: u64,
+    cursor: POINT,
+    pointer_buttons_down: bool,
+    armed: bool,
+}
+
+impl HookIdleBaseline {
+    /// Record the inputs a completed tick has seen and the cursor point it read.
+    pub(super) fn arm(&mut self, cursor: POINT) {
+        self.keyboard_edge_seq = crate::shell::key_input::keyboard_edge_seq();
+        self.click_ticket = crate::app::seam::click_ticket();
+        self.mouse_action = crate::app::seam::last_mouse_action();
+        self.wheel_ticks = wheel_input::wheel_tick_count();
+        self.pin_press_seq = crate::app::seam::pin_press_seq();
+        self.cursor = cursor;
+        self.pointer_buttons_down = false;
+        self.armed = true;
+    }
+
+    pub(super) fn note_pointer_buttons(&mut self, down: bool) {
+        self.pointer_buttons_down = down;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn matches_cursor(&self, cursor: POINT) -> bool {
+        self.cursor.x == cursor.x && self.cursor.y == cursor.y
+    }
+
+    /// Whether a pointer, button, wheel or keyboard edge arrived since this baseline.
+    fn inputs_changed(&self) -> bool {
+        self.keyboard_edge_seq != crate::shell::key_input::keyboard_edge_seq()
+            || self.click_ticket != crate::app::seam::click_ticket()
+            || self.mouse_action != crate::app::seam::last_mouse_action()
+            || self.wheel_ticks != wheel_input::wheel_tick_count()
+            || self.pin_press_seq != crate::app::seam::pin_press_seq()
+    }
+}
+
+/// Whether the hover tick has nothing to do and may back off to the idle cadence:
+/// Explorer is in front, nothing is shown, no hover is pending or settling, no pin
+/// stands, and the recent-input grace windows that keep folder/focus probes alive
+/// have passed. The caller also requires the cursor point and seam input tickets to be
+/// unchanged since the last completed tick.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hook_is_idle_for_backoff(
+    session: &HookSession,
+    pin_up: bool,
+    hover_delay: Duration,
+    settling_delay: Duration,
+    preview_hover: PreviewCursorHover,
+    preview_rect: Option<(i32, i32, i32, i32)>,
+) -> bool {
+    if pin_up
+        || session.has_active_preview()
+        || session.suspend_preview_until_user_input
+        || session.stationary_search_miss_started_at.is_some()
+        || !session.stationary_hover_probe_done
+        || session.pointer_pause.freezes_pointer()
+        || session.engine_page_drag
+        || session.suppress_preview_until_cursor_leaves_preview
+        || session.was_custom_preview_active
+        || preview_rect.is_some()
+        || preview_hover.any()
+        || preview_hover.custom_active
+        || preview_hover.custom_settling
+    {
+        return false;
+    }
+
+    let Some(start) = session.hover_start else {
+        return false;
+    };
+    if start.elapsed() < hover_delay || start.elapsed() < settling_delay {
+        return false;
+    }
+
+    !should_probe_keyboard_focus(
+        session
+            .last_keyboard_navigation_input_at
+            .map(|at| at.elapsed()),
+    ) && !recent_elapsed_within(
+        session.last_user_input_at.map(|at| at.elapsed()),
+        HOVER_RESOLVER_INPUT_GRACE_MS,
+    )
+}
+
 /// Main loop for explorer hook
 pub fn run_explorer_hook() {
     // Declared before `resolver` so COM interfaces drop before `CoUninitialize`.
@@ -65,14 +162,21 @@ pub fn run_explorer_hook() {
     const VIDEO_PROCESS_SWEEP_MS: u64 = 1000;
     const CUSTOM_GUARD_RECHECK_MS: u64 = 50;
     const ORPHAN_CUSTOM_HIDE_THROTTLE_MS: u64 = 100;
+    /// How long an idle `ActiveFocus` tick waits before checking the pointer and
+    /// input again (see `HookIdleBaseline` and `hook_is_idle_for_backoff`).
+    const HOOK_IDLE_BACKOFF_MS: u64 = 120;
     // `preview_stall_ms` reads a second process's monotonic tick clock through `GetTickCount64`,
     // and its answer is only ever compared against the three-second `PREVIEW_STALL_MS` bound, so
     // sampling it every 250 ms is as good as every tick and costs a fraction of the clock reads.
     const PREVIEW_STALL_CHECK_MS: u64 = 250;
 
     let mut cached_config = CachedHookConfig::capture_initial();
-    let mut last_display_signature = current_display_signature();
-    let mut last_display_check = Instant::now();
+    let mut last_display_signature: Option<DisplaySignature> = None;
+    // What the previous completed hover tick saw, for the idle backoff: armed when a
+    // full tick reads the pointer and disarmed when another Explorer state or a pin
+    // takes the loop. Its cursor point and seam input tickets are what tell an idle
+    // loop apart from one with a move, click, wheel or key edge still to process.
+    let mut idle_baseline = HookIdleBaseline::default();
     // What the Shell objects in hand were built against, and when they were last
     // built: a restart is what invalidates them, and a build that came out missing
     // is tried again rather than left missing for the rest of the run.
@@ -193,12 +297,10 @@ pub fn run_explorer_hook() {
             send_preview(PreviewMessage::KillStrayPlayer);
         }
 
-        // Walking every display is not something to do on every tick for a change that
-        // is noticed within this of happening anyway, and rebuilding what it
-        // invalidates already waits out `DISPLAY_CHANGE_BACKOFF_MS`.
-        if last_display_check.elapsed() >= Duration::from_millis(DISPLAY_CHECK_MS) {
-            last_display_check = Instant::now();
-
+        // Re-enumerate displays only when the tray window's `WM_DISPLAYCHANGE` /
+        // `WM_SETTINGCHANGE` handler (or the startup default) marked the layout dirty:
+        // rebuilding what it invalidates already waits out `DISPLAY_CHANGE_BACKOFF_MS`.
+        if take_display_change() {
             if let Some(display_signature) = current_display_signature() {
                 if display_signature_changed(last_display_signature.as_ref(), &display_signature) {
                     last_display_signature = Some(display_signature);
@@ -349,6 +451,7 @@ pub fn run_explorer_hook() {
 
         if let Some(until) = session.explorer_probe_backoff_until {
             if Instant::now() < until {
+                idle_baseline.disarm();
                 // The one thing still watched for is the cursor leaving the file
                 // the preview is of: that would leave a preview describing a file
                 // the pointer is no longer on, which is worse than no preview. A
@@ -388,6 +491,7 @@ pub fn run_explorer_hook() {
         }
 
         if previews_held_back {
+            idle_baseline.disarm();
             // The reset always runs, so its one-shot is spent even where the hide itself is
             // dropped for an owed cold pin press below: a hide not sent here is not replayed later
             // over the pin the press becomes.
@@ -503,6 +607,7 @@ pub fn run_explorer_hook() {
         }
 
         if pin_up {
+            idle_baseline.disarm();
             // While a pin is up the hover machinery is quiet, so a wheel scroll behind it is not
             // replayed as a stale `wheel_scroll` on the first hover tick after the pin closes: keep
             // the consumed tick level with the run's count while pinned.
@@ -750,6 +855,10 @@ pub fn run_explorer_hook() {
             }
         }
 
+        if session.current_state != ExplorerState::ActiveFocus {
+            idle_baseline.disarm();
+        }
+
         // If Explorer is not accessible, hide preview and sleep
         match session.current_state {
             ExplorerState::NoExplorerWindows | ExplorerState::AllMinimized => {
@@ -842,8 +951,57 @@ pub fn run_explorer_hook() {
             }
         }
 
-        // Explorer is active - use the configured tick
-        crate::app::seam::wait_for_the_tray(tick_ms);
+        // Explorer is active — use the configured tick, or back off to the idle cadence
+        // when nothing is shown and no input edge is waiting. The idle path skips
+        // `PointerTick::of` (a DPI lookup and a desktop hit test) and the hover tick,
+        // sleeping `HOOK_IDLE_BACKOFF_MS` instead of `tick_ms`; a mouse or keyboard hook
+        // clears `HOOK_IDLE_BACKED_OFF` and wakes the tray event on the first edge.
+        let mut woke_from_idle = false;
+        if session.current_state == ExplorerState::ActiveFocus
+            && idle_baseline.armed
+            && hook_is_idle_for_backoff(
+                &session,
+                pin_up,
+                hover_delay,
+                settling_delay,
+                cursor_preview_hover(),
+                preview_screen_rect(),
+            )
+            && !idle_baseline.pointer_buttons_down
+            && !idle_baseline.inputs_changed()
+        {
+            let mut cursor_pos = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor_pos) }.is_ok()
+                && idle_baseline.matches_cursor(cursor_pos)
+            {
+                crate::app::seam::set_hook_idle_backed_off(true);
+                // Re-check after publishing the flag: an edge the hook handled just
+                // before this store could not clear a flag that was not set yet.
+                let mut armed_pos = POINT::default();
+                let edge_after_arming = idle_baseline.inputs_changed()
+                    || unsafe { GetCursorPos(&mut armed_pos) }.is_err()
+                    || !idle_baseline.matches_cursor(armed_pos)
+                    || !crate::app::seam::the_hook_is_idle_backed_off();
+                if !edge_after_arming {
+                    crate::app::seam::wait_for_the_tray(HOOK_IDLE_BACKOFF_MS);
+                }
+                let still_backed_off = crate::app::seam::clear_hook_idle_backed_off();
+                let mut after_pos = POINT::default();
+                let cursor_still = unsafe { GetCursorPos(&mut after_pos) }.is_ok()
+                    && idle_baseline.matches_cursor(after_pos);
+                if !edge_after_arming
+                    && still_backed_off
+                    && !idle_baseline.inputs_changed()
+                    && cursor_still
+                {
+                    continue;
+                }
+                woke_from_idle = true;
+            }
+        }
+        if !woke_from_idle {
+            crate::app::seam::wait_for_the_tray(tick_ms);
+        }
 
         unsafe {
             // Get cursor position, as the tick's one reading of the pointer: everything
@@ -854,6 +1012,7 @@ pub fn run_explorer_hook() {
             if GetCursorPos(&mut cursor_pos).is_err() {
                 continue;
             }
+            idle_baseline.arm(cursor_pos);
             let pointer = PointerTick::of(cursor_pos);
 
             // Whether the pointer is on a preview that holds it: a text preview the
@@ -882,6 +1041,7 @@ pub fn run_explorer_hook() {
                 pressed: mouse_button_press,
                 ..
             } = mouse_buttons();
+            idle_baseline.note_pointer_buttons(mouse_button_input);
 
             // A drag that began on a page the engine is drawing, which is the page's own and
             // has to be held through the hand leaving it: an orbit carries the pointer well
@@ -949,6 +1109,7 @@ pub fn run_explorer_hook() {
             let keyboard_navigation_input =
                 explorer_navigation_shortcut_input || keyboard_navigation_active;
             let mouse_navigation_input = is_mouse_navigation_button_detected();
+            idle_baseline.note_pointer_buttons(mouse_button_input || mouse_navigation_input);
             let activation_key_input = poll.activation_active;
             let activation_key_press = poll.activation_pressed;
 

@@ -12,14 +12,11 @@ pub(super) const EXPLORER_REAL_FOLDER_CACHE_MAX_ENTRIES: usize = 256;
 pub(super) const FOLDER_PROBE_MS: u64 = 200;
 pub(super) const IDLE_FOLDER_PROBE_MS: u64 = 750;
 pub(super) const FOLDER_PROBE_TRIGGER_MS: u64 = 400;
+/// How long the desktop is given to settle after a change before the hook resets
+/// itself: the displays a machine has, each one's scale, and which of them is the primary
+/// one (see `current_display_signature`). The tray window procedure marks the layout dirty on
+/// `WM_DISPLAYCHANGE` and work-area changes, so the normal path never polls for it.
 pub(super) const DISPLAY_CHANGE_BACKOFF_MS: u64 = 1500;
-/// How often the desktop is walked and compared with what it was: the displays a
-/// machine has, each one's scale, and which of them is the primary one (see
-/// `current_display_signature`). A display change is acted on within this of it
-/// happening, which is a fifth of a second against the backoff the rebuild waits out
-/// anyway — and walking every display on every tick would be the most expensive thing
-/// in a loop that runs two or three dozen times a second.
-pub(super) const DISPLAY_CHECK_MS: u64 = 200;
 pub(super) const KEYBOARD_FOCUS_INPUT_GRACE_MS: u64 = 500;
 pub(super) const HOVER_RESOLVER_INPUT_GRACE_MS: u64 = 1500;
 /// How long a click a pinned preview never got to look at is held for before it is let go.

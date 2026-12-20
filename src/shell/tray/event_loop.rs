@@ -138,9 +138,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SPI_SETWORKAREA,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 /// The one function every message the tray window gets arrives in. It is `extern "system"`,
@@ -971,6 +971,16 @@ unsafe extern "system" fn tray_window_proc(
                 remove_tray_icon(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                explorer_hook::note_display_change();
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                    explorer_hook::note_display_change();
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_POWERBROADCAST => {
                 let power_event = wparam.0 as u32;
