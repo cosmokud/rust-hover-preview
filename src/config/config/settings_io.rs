@@ -95,6 +95,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "silent_auto_update",
             "update_check_hours",
             "pin_always_on_top",
+            "pin_always_on_top_affect_detached_window",
             "pin_ctrl_right_click_menu",
             "pin_double_click_center",
             "pin_double_click_reset_size",

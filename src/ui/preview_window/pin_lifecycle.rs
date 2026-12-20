@@ -767,12 +767,53 @@ pub(super) fn pin_shortcuts_prioritize() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_PRIORITIZE)
 }
 
+/// Whether a pinned window stays always on top of other windows, as the configuration has it
+/// for this window: a detached window with `Affect Detached Window` off keeps the answer it was
+/// detached with, and every other window follows the setting.
+pub(crate) fn pin_always_on_top_for(config: &crate::config::config::AppConfig) -> bool {
+    if crate::app::detach::is_detached() && !config.pin_always_on_top_affect_detached_window {
+        if let Some(local) = crate::app::detach::detached_always_on_top() {
+            return local;
+        }
+    }
+    config.pin_always_on_top
+}
+
 /// Whether a pinned window stays always on top of other windows, as the configuration has it.
 pub fn pin_always_on_top() -> bool {
     CONFIG
         .lock()
-        .map(|config| config.pin_always_on_top)
-        .unwrap_or(DEFAULT_PIN_ALWAYS_ON_TOP)
+        .map(|config| pin_always_on_top_for(&config))
+        .unwrap_or_else(|_| {
+            if crate::app::detach::is_detached() {
+                crate::app::detach::detached_always_on_top().unwrap_or(DEFAULT_PIN_ALWAYS_ON_TOP)
+            } else {
+                DEFAULT_PIN_ALWAYS_ON_TOP
+            }
+        })
+}
+
+/// Whether `Always on Top` reaches a detached window as well as a normal pin, from
+/// `Pin Mode → Always on Top → Affect Detached Window`.
+pub(crate) fn pin_always_on_top_affects_detached() -> bool {
+    CONFIG
+        .lock()
+        .map(|config| config.pin_always_on_top_affect_detached_window)
+        .unwrap_or(DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW)
+}
+
+/// Toggle `Always on Top` from the pin's own caption button or a sound card's button.
+///
+/// A detached window with `Affect Detached Window` off moves only its own answer and asks its
+/// own loop for a repaint: the setting is the tray's, and a window of its own is not one the
+/// tray's pin rows reach. Everywhere else the toggle travels to the tray as it always has.
+pub(super) fn toggle_pin_always_on_top_from_the_pin() {
+    if crate::app::detach::is_detached() && !pin_always_on_top_affects_detached() {
+        crate::app::detach::remember_the_detached_windows_always_on_top(!pin_always_on_top());
+        refresh_pin();
+        return;
+    }
+    crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePinAlwaysOnTop);
 }
 
 /// Whether a plain right-click navigates a pin and `Ctrl`+right-click asks for its menu, as
@@ -978,7 +1019,10 @@ pub(super) unsafe fn settle_the_following_band(debt: Option<PinFrontOwed>, now: 
 
     // **A press still being answered is what holds the band, and nothing else is.** The listing in front
     // is what makes the hold worth taking; the debt is what bounds it.
-    if pin_holds_the_band_to_follow() && !the_band_is_nobodys(debt, now) {
+    if !crate::app::detach::is_detached()
+        && pin_holds_the_band_to_follow()
+        && !the_band_is_nobodys(debt, now)
+    {
         PIN_FOLLOWING_BAND.store(true, Ordering::SeqCst);
         return;
     }

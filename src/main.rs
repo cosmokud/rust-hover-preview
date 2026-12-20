@@ -518,7 +518,10 @@ fn watch_the_configuration() {
 
         let before = {
             let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            (config.text_font_scale_percent, config.pin_always_on_top)
+            (
+                config.text_font_scale_percent,
+                ui::preview_window::pin_always_on_top_for(&config),
+            )
         };
 
         let changed = {
@@ -544,7 +547,10 @@ fn watch_the_configuration() {
         if crate::app::detach::is_detached() {
             let after = {
                 let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-                (config.text_font_scale_percent, config.pin_always_on_top)
+                (
+                    config.text_font_scale_percent,
+                    ui::preview_window::pin_always_on_top_for(&config),
+                )
             };
             if after.0 != before.0 {
                 ui::preview_window::publish_text_font_size(after.0);

@@ -189,8 +189,8 @@ use crate::config::config::{
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
     DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB, DEFAULT_MODEL_SCALE,
     DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_PIN_ALWAYS_ON_TOP,
-    DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU, DEFAULT_PIN_DOUBLE_CLICK_CENTER,
-    DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
+    DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_OUT_OF_FOCUS,
@@ -361,6 +361,7 @@ pub(crate) use mpv_resident::shut_down_the_resident;
 pub(crate) use pin_drag::publish_pin_media_press;
 pub(crate) use pin_lifecycle::band_place;
 pub(crate) use pin_lifecycle::pin_always_on_top;
+pub(crate) use pin_lifecycle::pin_always_on_top_for;
 /// Whether a pin may be taken up at all: the mode allows one and the toggle key's pin gate is on.
 ///
 /// Asked by a detached window's own configuration watch, which must not hand itself the message the

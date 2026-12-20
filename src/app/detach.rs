@@ -9,7 +9,7 @@
 //! `pin_detach::detach_the_pinned_window`).
 
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, BOOL};
 
@@ -35,6 +35,10 @@ pub(crate) enum Startup {
 
 /// Whether this process is a detached window, published so the loop's tick may ask lock-free.
 static DETACHED_HERE: AtomicBool = AtomicBool::new(false);
+
+/// The answer this detached window keeps for itself while `Always on Top` does not reach it:
+/// `0` where nothing has been remembered yet, `1` for off and `2` for on.
+static DETACHED_ALWAYS_ON_TOP: AtomicU8 = AtomicU8::new(0);
 
 /// How this process was started, read from its own command line.
 pub(crate) fn startup_mode() -> Startup {
@@ -87,9 +91,26 @@ pub(crate) fn this_window_is_its_own() {
     DETACHED_HERE.store(true, Ordering::Release);
 }
 
+/// Whether this detached window was last told to stay always on top, or `None` where nothing
+/// has been remembered for it yet.
+pub(crate) fn detached_always_on_top() -> Option<bool> {
+    match DETACHED_ALWAYS_ON_TOP.load(Ordering::Acquire) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// Remember the answer this detached window keeps for itself while `Always on Top` does not
+/// reach it (see `pin_always_on_top_for`).
+pub(crate) fn remember_the_detached_windows_always_on_top(always_on_top: bool) {
+    DETACHED_ALWAYS_ON_TOP.store(if always_on_top { 2 } else { 1 }, Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) fn forget_this_window_is_its_own() {
     DETACHED_HERE.store(false, Ordering::Release);
+    DETACHED_ALWAYS_ON_TOP.store(0, Ordering::Release);
 }
 
 /// End this process once its detached window closes.
@@ -155,6 +176,28 @@ mod tests {
         // And every other launch is what it always was.
         assert_eq!(parse(arguments(&[])), Startup::Tray);
         assert_eq!(parse(arguments(&["--viewer", "7"])), Startup::Viewer(7));
+    }
+
+    #[test]
+    fn the_detached_windows_always_on_top_is_remembered_and_forgotten_with_the_flag() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+
+        assert_eq!(
+            detached_always_on_top(),
+            None,
+            "nothing has been remembered for a fresh window"
+        );
+        remember_the_detached_windows_always_on_top(false);
+        assert_eq!(detached_always_on_top(), Some(false));
+        remember_the_detached_windows_always_on_top(true);
+        assert_eq!(detached_always_on_top(), Some(true));
+
+        forget_this_window_is_its_own();
+        assert_eq!(
+            detached_always_on_top(),
+            None,
+            "a window that is no longer its own forgets the answer as well"
+        );
     }
 
     #[test]

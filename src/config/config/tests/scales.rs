@@ -1494,6 +1494,41 @@ fn affect_always_on_top_switches_default_and_round_trip_through_ini() {
     assert!(read_back.pin_shortcuts_global_mode_affect_always_on_top);
 }
 
+/// `Affect Detached Window` starts off, so a detached window keeps the answer it was detached
+/// with, an older file without the key reads it off, and a true value round-trips under its own
+/// key.
+#[test]
+fn affect_detached_window_defaults_off_and_round_trips_through_ini() {
+    let defaults = AppConfig::default();
+    assert_eq!(
+        defaults.pin_always_on_top_affect_detached_window,
+        DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW
+    );
+    assert!(!defaults.pin_always_on_top_affect_detached_window);
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    let read = read_file(&mut older);
+    assert!(
+        !read.pin_always_on_top_affect_detached_window,
+        "a file written before the row existed reads it off"
+    );
+
+    let config = AppConfig {
+        pin_always_on_top_affect_detached_window: true,
+        ..AppConfig::default()
+    };
+    let text = ordered_text(&config.to_ini());
+    let mut read_back = Ini::new();
+    read_back.read(text).expect("valid ini");
+    assert_eq!(
+        read_back.get(CONFIG_SECTION, "pin_always_on_top_affect_detached_window"),
+        Some("true".to_string())
+    );
+    let read_back = read_file(&mut read_back);
+    assert!(read_back.pin_always_on_top_affect_detached_window);
+}
+
 /// `Pin Mode → Shortcuts` offers three radio answers and starts at `In-Focus Only`: the mode
 /// key and both older booleans default consistently, a file written before the mode key existed
 /// reads its `pin_shortcuts_global_mode` switch into the mode (and one naming no shortcut key at

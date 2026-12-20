@@ -39,7 +39,8 @@ use super::setting_types::{
     DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
     DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
-    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
+    DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
     DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
@@ -150,6 +151,11 @@ pub struct AppConfig {
     pub pin_enabled: bool,
     /// Whether a pinned window stays always on top of other windows.
     pub pin_always_on_top: bool,
+    /// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
+    /// window of its own keeps the answer it was detached with until the row beneath `Enable`
+    /// is ticked (see `DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW` and
+    /// `Pin Mode → Always on Top → Affect Detached Window`).
+    pub pin_always_on_top_affect_detached_window: bool,
     /// The key that pins the preview on screen, by name — the same spellings the
     /// trigger key accepts, since both are read by the same table.
     pub pin_key: String,
@@ -1032,6 +1038,8 @@ impl Default for AppConfig {
             trigger_key_affect_pin_mode: DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE,
             pin_enabled: true,
             pin_always_on_top: DEFAULT_PIN_ALWAYS_ON_TOP,
+            pin_always_on_top_affect_detached_window:
+                DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
             pin_key: "mouse3,space".to_string(),
             pin_minimize_to: DEFAULT_PIN_MINIMIZE_TO,
             pin_out_of_focus: DEFAULT_PIN_OUT_OF_FOCUS,

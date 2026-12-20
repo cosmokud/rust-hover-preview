@@ -1226,13 +1226,10 @@ fn a_reveal_must_raise_its_owner(
     autofocus && !always_on_top && !owner_is_the_foreground
 }
 
-/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top`, on where the
-/// app starts (see `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
+/// Whether a pin stands in the topmost band — `Pin Mode → Always On Top` (see
+/// `DEFAULT_PIN_ALWAYS_ON_TOP`), read the way `pdf_autofocus` is read.
 fn pin_always_on_top() -> bool {
-    crate::CONFIG
-        .lock()
-        .map(|config| config.pin_always_on_top)
-        .unwrap_or(true)
+    crate::ui::preview_window::pin_always_on_top()
 }
 
 /// Whether a pinned document's viewer takes the caret as it is revealed — `Preview Settings → Document →

@@ -1813,7 +1813,7 @@ pub(super) unsafe fn pinned_audio_control_release(hwnd: HWND, x: i32, y: i32) ->
             // the pin's window for it is harmless rather than necessary (see `toggle_pin_volume`).
             CardControl::Volume => toggle_pin_volume(hwnd),
             CardControl::AlwaysOnTop => {
-                crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePinAlwaysOnTop);
+                super::pin_lifecycle::toggle_pin_always_on_top_from_the_pin();
             }
             // The two window buttons in the top margin act on the pin rather than on the sound,
             // and are the one way out of a pinned sound that does not ask for the keyboard: the
@@ -1927,9 +1927,7 @@ pub(super) unsafe fn pinned_release(hwnd: HWND, x: i32, y: i32, window: &dyn Pin
         if still_on_it {
             match button {
                 pin_chrome::CaptionButton::AlwaysOnTop => {
-                    crate::app::seam::send_tray(
-                        crate::app::seam::TrayMessage::TogglePinAlwaysOnTop,
-                    );
+                    super::pin_lifecycle::toggle_pin_always_on_top_from_the_pin();
                 }
                 pin_chrome::CaptionButton::Minimize => ask_pin(PinCommand::Minimize),
                 pin_chrome::CaptionButton::Maximize => ask_pin(PinCommand::Maximize),

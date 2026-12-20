@@ -35,14 +35,15 @@ use super::commands::{
     toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
     toggle_everything_previews, toggle_loop, toggle_metadata, toggle_normalize_video_volume,
     toggle_normalize_volume, toggle_pdf_autofocus, toggle_pdf_full_mode, toggle_pin_always_on_top,
-    toggle_pin_camera_follows, toggle_pin_ctrl_right_click_menu,
-    toggle_pin_out_of_focus_affect_always_on_top, toggle_pin_pause_audio, toggle_pin_pause_video,
-    toggle_pin_playlist_always_open, toggle_pin_shortcuts_global_mode_affect_always_on_top,
-    toggle_pin_shortcuts_prioritize, toggle_pin_shuffle, toggle_pin_update_enabled,
-    toggle_pin_update_move_to_top, toggle_pin_update_on_hover, toggle_preview_type,
-    toggle_prioritize_keyboard, toggle_q_dir_previews, toggle_remember_audio_volume,
-    toggle_remember_video_volume, toggle_render_html, toggle_respect_away_timer,
-    toggle_run_as_administrator, toggle_silent_auto_update, toggle_solo_pin_mode, toggle_startup,
+    toggle_pin_always_on_top_affect_detached_window, toggle_pin_camera_follows,
+    toggle_pin_ctrl_right_click_menu, toggle_pin_out_of_focus_affect_always_on_top,
+    toggle_pin_pause_audio, toggle_pin_pause_video, toggle_pin_playlist_always_open,
+    toggle_pin_shortcuts_global_mode_affect_always_on_top, toggle_pin_shortcuts_prioritize,
+    toggle_pin_shuffle, toggle_pin_update_enabled, toggle_pin_update_move_to_top,
+    toggle_pin_update_on_hover, toggle_preview_type, toggle_prioritize_keyboard,
+    toggle_q_dir_previews, toggle_remember_audio_volume, toggle_remember_video_volume,
+    toggle_render_html, toggle_respect_away_timer, toggle_run_as_administrator,
+    toggle_silent_auto_update, toggle_solo_pin_mode, toggle_startup,
     toggle_text_dont_preview_secrets, toggle_text_show_extensionless,
     toggle_trigger_key_affect_pin_mode, toggle_trigger_key_enabled, toggle_video_engine_fallback,
     toggle_video_hw_accel, toggle_video_subtitles, use_builtin_language, MetadataFamily,
@@ -77,7 +78,8 @@ use super::ids::{
     ID_TRAY_NORMALIZE_VIDEO_VOLUME, ID_TRAY_NORMALIZE_VOLUME, ID_TRAY_OFFICE_FALLBACK_BASE,
     ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE,
     ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN_ALWAYS_ON_TOP,
-    ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU, ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
+    ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+    ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
     ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL,
@@ -343,6 +345,9 @@ unsafe extern "system" fn tray_window_proc(
                     }
                     ID_TRAY_PIN_ALWAYS_ON_TOP => {
                         toggle_pin_always_on_top();
+                    }
+                    ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW => {
+                        toggle_pin_always_on_top_affect_detached_window();
                     }
                     ID_TRAY_PIN_UPDATE => {
                         toggle_pin_update_enabled();

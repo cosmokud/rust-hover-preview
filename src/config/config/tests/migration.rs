@@ -111,6 +111,33 @@ fn an_older_file_is_brought_up_and_stamped() {
     );
 }
 
+/// A file written before `Affect Detached Window` existed reads the row off: an older file is
+/// brought up without the key being given a value of its own, and a detached window keeps the
+/// answer it was detached with.
+#[test]
+fn a_file_without_affect_detached_window_reads_it_off() {
+    let mut older = Ini::new();
+    for (section, keys) in file_before_this_build().get_map_ref() {
+        for (key, value) in keys {
+            if key != "pin_always_on_top_affect_detached_window" {
+                if let Some(value) = value {
+                    older.set(section, key, Some(value.clone()));
+                }
+            }
+        }
+    }
+
+    let stated = migrate::Stated::of(&older);
+    let applied = migrate::apply_pending(&mut older, stated).expect("an older file");
+    assert!(
+        !applied
+            .keys
+            .contains(&"pin_always_on_top_affect_detached_window"),
+        "no step gives the new row a value of its own"
+    );
+    assert!(!read_file(&mut older).pin_always_on_top_affect_detached_window);
+}
+
 /// A `pin_key` that this app wrote when it shipped one key gains the middle button beside it.
 ///
 /// The whole reason the step exists: a person whose file says `space` because the build they

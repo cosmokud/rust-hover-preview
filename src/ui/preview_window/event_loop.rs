@@ -6581,7 +6581,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
     let mut config = config.lock().unwrap_or_else(|e| e.into_inner());
     let before_language = config.language.clone();
     let before_text_font = config.text_font_scale_percent;
-    let before_topmost = config.pin_always_on_top;
+    let before_topmost = pin_always_on_top_for(&config);
     let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let before_scales = (
         HoverScales::of(&config),
@@ -6593,7 +6593,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
         config.reload_from_disk_keeping_our_own_levels();
 
     let after_text_font = config.text_font_scale_percent;
-    let after_topmost = config.pin_always_on_top;
+    let after_topmost = pin_always_on_top_for(&config);
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
@@ -6616,6 +6616,11 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
 }
 
 unsafe fn apply_pin_topmost_change(hwnd: HWND) {
+    // A detached window with `Affect Detached Window` off keeps the answer it had: remember it
+    // here so switching the row off does not snap the window back to its detach-time state.
+    if crate::app::detach::is_detached() {
+        crate::app::detach::remember_the_detached_windows_always_on_top(pin_always_on_top());
+    }
     place_the_pin_where_the_setting_names();
     pin_film_host::the_button_follows_the_setting();
     if pin_always_on_top() {
@@ -7268,6 +7273,80 @@ mod config_reload_tests {
         assert!(!reloaded.pin_always_on_top);
         assert!(!reloaded.pdf_full_mode);
         assert_eq!(reloaded.preview_scale, PreviewScale::Percent(50));
+    }
+
+    /// **A detached window follows the setting only when `Affect Detached Window` is on.** With
+    /// the row off its own remembered answer stands against a global flip; with the row on a
+    /// global flip reaches it; and switching the row either way changes the effective value
+    /// whenever the global setting and the window's own answer differ.
+    #[test]
+    fn a_detached_window_follows_the_setting_only_when_affect_detached_window_is_on() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _folder = ConfigFolderOfItsOwn::take();
+
+        struct AWindowOfItsOwnNoLonger;
+        impl Drop for AWindowOfItsOwnNoLonger {
+            fn drop(&mut self) {
+                crate::app::detach::forget_this_window_is_its_own();
+            }
+        }
+        crate::app::detach::this_window_is_its_own();
+        let _flipped = AWindowOfItsOwnNoLonger;
+
+        let settings = |affect: bool, global: bool| crate::config::config::AppConfig {
+            pin_always_on_top: global,
+            pin_always_on_top_affect_detached_window: affect,
+            ..crate::config::config::AppConfig::default()
+        };
+        let reload = |local: bool,
+                      in_memory: crate::config::config::AppConfig,
+                      on_disk: crate::config::config::AppConfig| {
+            crate::app::detach::remember_the_detached_windows_always_on_top(local);
+            on_disk.save();
+            let config = std::sync::Arc::new(Mutex::new(in_memory));
+            let diff = reload_config_under(&config);
+            let reloaded = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            (diff, reloaded)
+        };
+
+        // Detached with the row off: a global flip leaves the effective answer where it was.
+        let (diff, reloaded) = reload(false, settings(false, true), settings(false, false));
+        assert!(
+            !diff.pin_always_on_top_changed,
+            "a detached window with Affect Detached Window off ignores a global flip"
+        );
+        assert!(
+            !reloaded.pin_always_on_top,
+            "while its copy of the setting moved"
+        );
+        assert!(!pin_always_on_top_for(&reloaded));
+
+        // With the row on, the same flip reaches the detached window.
+        let (diff, reloaded) = reload(false, settings(true, true), settings(true, false));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "with Affect Detached Window on the global flip reaches the detached window"
+        );
+        assert!(!reloaded.pin_always_on_top);
+        assert!(!pin_always_on_top_for(&reloaded));
+
+        // The row itself moves the effective value when the global setting and the window's
+        // own stored answer differ.
+        let (diff, reloaded) = reload(false, settings(false, true), settings(true, true));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "switching Affect Detached Window on brings the global answer to a window that differs"
+        );
+        assert!(reloaded.pin_always_on_top_affect_detached_window);
+        assert!(pin_always_on_top_for(&reloaded));
+
+        let (diff, reloaded) = reload(false, settings(true, true), settings(false, true));
+        assert!(
+            diff.pin_always_on_top_changed,
+            "and switching it off returns the window to its own stored answer"
+        );
+        assert!(!reloaded.pin_always_on_top_affect_detached_window);
+        assert!(!pin_always_on_top_for(&reloaded));
     }
 
     /// **`pdf_full_mode` is where a pin's mode starts, not a turn thrown under one that stands.**
