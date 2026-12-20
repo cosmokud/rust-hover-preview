@@ -622,6 +622,24 @@ fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows(
     );
 }
 
+/// `Copy Path` writes the path the way Explorer's own `Copy as path` does: the Shell's verbatim
+/// prefix off and the path in double quotes, so a pasted name holding spaces stays one name.
+#[test]
+fn copy_path_quotes_the_plain_path() {
+    assert_eq!(
+        caption_copy_path(Path::new(r"\\?\F:\Sample Folder\sample file.jpg")),
+        r#""F:\Sample Folder\sample file.jpg""#
+    );
+    assert_eq!(
+        caption_copy_path(Path::new(r"\\?\UNC\server\share\sample file.jpg")),
+        r#""\\server\share\sample file.jpg""#
+    );
+    assert_eq!(
+        caption_copy_path(Path::new(r"F:\Sample Folder\sample file.jpg")),
+        r#""F:\Sample Folder\sample file.jpg""#
+    );
+}
+
 /// A point on the facts after the name is the caption's detail run, and the copy rows it opens
 /// keep `Copy Details` offered because there is a run to copy (see `pin_chrome::CaptionTextLayout`).
 #[test]

@@ -352,6 +352,12 @@ fn caption_copy_menu_rows(pin: &PinnedPreview) -> Vec<pin_chrome::MenuRow> {
         .collect()
 }
 
+/// The file's path as Explorer's own `Copy as path` writes it: the Shell's verbatim prefix off
+/// and the path in double quotes, so a pasted name holding spaces stays one name.
+pub(super) fn caption_copy_path(path: &Path) -> String {
+    format!("\"{}\"", plain_path(path))
+}
+
 /// What a press on one of the caption's copy rows does, answering whether the panel stays up:
 /// a copy answers and closes the menu the way a command row does, a rule stays, and a faded
 /// `Copy Details` is a press on nothing and leaves the panel standing.
@@ -360,7 +366,7 @@ unsafe fn caption_copy_row_press(hwnd: HWND, row: CaptionCopyRow) -> bool {
         CaptionCopyRow::Separator => return true,
         CaptionCopyRow::CopyPath => {
             if let Some(path) = open_pinned_row() {
-                let text = path.to_string_lossy().into_owned();
+                let text = caption_copy_path(&path);
                 let _ = unsafe { write_clipboard_text(hwnd, &text) };
             }
         }
