@@ -1114,21 +1114,6 @@ pub(super) fn current_media_kind() -> Option<PreviewType> {
 /// file is left alone.
 pub(super) const OFFICE_RENDER_WAIT_SECS: u64 = 25;
 
-/// How long the pointer has to have been on a file before an engine is asked to come up for it.
-///
-/// An engine's launch is a second or more, and an engine that is up is what the first hover of a
-/// session on a document of its kind is otherwise paying for: the ask is made while the hover
-/// waits, so that the start overlaps what it is waiting for rather than following it (see
-/// `warm_engines_for`).
-///
-/// What the wait is for is the pointer rather than the engine. A hand crossing a folder is on a
-/// new file every few dozen milliseconds, and what a hover is about is the file it comes to rest
-/// on: an engine asked for on every file a sweep touches would be a machine full of
-/// applications for a folder nobody looked at. A sixth of a second is long enough for a hand
-/// that was going somewhere else to be somewhere else, and short enough that a hand that stopped
-/// has the engine starting before it has finished looking at the file.
-pub(super) const WARM_SETTLE_MS: Duration = Duration::from_millis(150);
-
 /// An SVG document as `MediaData`: a kind, and no frame at all, because the engine draws
 /// it in a window of its own.
 ///

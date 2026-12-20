@@ -525,6 +525,10 @@ pub(super) fn install(pin: PinnedPreview) {
             }
         }
     }
+
+    // The pin is what this process's screen now shows, and the Office worker spares the family
+    // a local preview shows under `Until away`: wake it once the state names the new file.
+    crate::engines::office_render::wake();
 }
 
 /// What a reader of the pin is owed while it is up: a window and its own state, and nothing

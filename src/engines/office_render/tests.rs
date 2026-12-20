@@ -1227,3 +1227,68 @@ fn the_away_timer_spares_the_office_family_a_local_pin_is_showing() {
     }
     afk::reset_activity_for_test();
 }
+
+/// Under `Away`, an Office engine is capped by its own idle time even while the user is present:
+/// hovering unrelated files does not keep it warm forever. The local preview of its family still
+/// spares it, and `Seconds` and `Indefinite` keep their own answers.
+#[test]
+fn the_away_timer_caps_an_office_engine_while_the_user_is_present() {
+    use crate::app::afk;
+    use crate::config::config::EngineIdle;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = crate::CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    preview_window::note_the_shown_hover(None);
+    afk::note_activity();
+
+    assert!(
+        !the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::from_secs(59)),
+        "an engine inside the cap is kept while the user is present"
+    );
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::from_secs(60)),
+        "an engine idle for the away timer is let go while the user is present"
+    );
+
+    preview_window::note_the_shown_hover(Some(Path::new("report.docx")));
+    assert!(
+        !the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::from_secs(60)),
+        "and the local preview of its family still spares it"
+    );
+    preview_window::note_the_shown_hover(None);
+    assert!(the_engine_is_idle(
+        EngineIdle::Away,
+        OfficeApp::Word,
+        Duration::from_secs(60)
+    ));
+
+    assert!(the_engine_is_idle(
+        EngineIdle::Seconds(30),
+        OfficeApp::Word,
+        Duration::from_secs(30)
+    ));
+    assert!(!the_engine_is_idle(
+        EngineIdle::Seconds(30),
+        OfficeApp::Word,
+        Duration::from_secs(29)
+    ));
+    assert!(!the_engine_is_idle(
+        EngineIdle::Indefinite,
+        OfficeApp::Word,
+        Duration::from_secs(365 * 24 * 60 * 60)
+    ));
+
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}

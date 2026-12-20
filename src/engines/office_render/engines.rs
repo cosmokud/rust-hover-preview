@@ -27,9 +27,8 @@ use super::worker::{pump_messages, wait_for_message};
 /// here beside LibreOffice's engine thread (see `libreoffice_render`).
 ///
 /// Read rather than captured, so a change applies to engines that are already
-/// warm: the worker wakes twice a second and asks this of every engine it holds,
-/// so a setting lowered from an hour to nothing drops them within a tick of it
-/// being made.
+/// warm: the worker asks this of every engine it holds whenever it looks, and a
+/// configuration change wakes it to look.
 fn engine_idle() -> EngineIdle {
     CONFIG
         .lock()
@@ -100,8 +99,48 @@ pub(super) fn the_engine_is_idle(
     app_kind: OfficeApp,
     idle_for: Duration,
 ) -> bool {
-    idle.has_expired(idle_for)
+    crate::app::afk::engine_is_idle(idle, idle_for)
         && !(idle == EngineIdle::Away && a_local_preview_shows_family(app_kind))
+}
+
+/// The processes of `image_name` that were not running before an automation object was
+/// created, looked for over a brief window after it returns.
+///
+/// COM activation can return once the object is registered while the application's
+/// process is still appearing in a process snapshot, so the process is not looked for
+/// only once. The worker is apartment-threaded and pumps messages while it looks, so the
+/// server is not held up by the wait.
+const OWNED_PID_HARVEST_WINDOW: Duration = Duration::from_millis(500);
+const OWNED_PID_HARVEST_POLL_MS: u32 = 25;
+
+fn harvest_new_pids(image_name: &str, before: &[u32]) -> Vec<u32> {
+    let deadline = Instant::now() + OWNED_PID_HARVEST_WINDOW;
+
+    loop {
+        let new_pids: Vec<u32> = engine_processes::processes_named(image_name)
+            .into_iter()
+            .filter(|pid| !before.contains(pid))
+            .collect();
+        if !new_pids.is_empty() || Instant::now() >= deadline {
+            return new_pids;
+        }
+
+        pump_messages();
+        wait_for_message(OWNED_PID_HARVEST_POLL_MS);
+    }
+}
+
+/// End every Office automation process this app started and recorded, waiting for each to
+/// go.
+///
+/// Scoped to the three Office images rather than `terminate_all_owned`: a worker given up
+/// on, an Office tier switched off, or the app shutting down while the worker is stuck is
+/// about Office, and must never end the LibreOffice engine, a WebView2 browser, a converter
+/// or a player the rest of the app is holding.
+pub(super) fn end_owned_office() {
+    for app in [OfficeApp::Word, OfficeApp::Excel, OfficeApp::PowerPoint] {
+        engine_processes::end_recorded(app.image_name());
+    }
 }
 
 /// Whether this process's own preview — the hover or the pin on its screen — is showing a
@@ -117,34 +156,30 @@ fn a_local_preview_shows_family(app_kind: OfficeApp) -> bool {
 
 impl Engine {
     pub(super) fn create(app_kind: OfficeApp) -> Option<Self> {
-        // What is running before the instance is created, so the process this app
-        // starts can be told from one the user already had open.
+        // What is running before the instance is created, so the processes this app
+        // starts can be told from the ones the user already had open.
         let before = engine_processes::processes_named(app_kind.image_name());
 
         let app = Object::create(app_kind.prog_id())?;
 
-        // An instance this app created is hidden already; the user's is visible,
-        // and hiding it would take their windows away.
-        let attached = app
-            .value("Visible")
-            .and_then(|value| bool::try_from(&value).ok())
-            .unwrap_or(false);
-
-        let owned_pid = if attached {
-            0
-        } else {
-            engine_processes::processes_named(app_kind.image_name())
-                .into_iter()
-                .find(|pid| !before.contains(pid))
-                .unwrap_or(0)
-        };
-        if owned_pid != 0 {
-            // From here on the process is this app's: it is put in the job, so that
-            // whatever ends this app ends it, and written down, so that a run which
-            // never gets to end it can be answered for by the next one.
-            engine_processes::record(app_kind.image_name(), owned_pid);
+        // An instance this app started is a process that was not there before the
+        // object was created; one the user already had open is one no process appeared
+        // for. The process is looked for over a brief window because COM activation can
+        // return before the application shows in a process snapshot, and it is recorded
+        // before anything else is asked of the instance — so a render that is given up
+        // on, or a run that dies, still answers for it. `Visible` does not decide this:
+        // a newly started instance may answer it true or fail to answer it at all, and
+        // it is this app's process either way.
+        let new_pids = harvest_new_pids(app_kind.image_name(), &before);
+        for pid in &new_pids {
+            engine_processes::record(app_kind.image_name(), *pid);
         }
 
+        let attached = new_pids.is_empty();
+        let owned_pid = new_pids.first().copied().unwrap_or(0);
+
+        // An instance the user already had open is never hidden: hiding it would take
+        // their windows away. One this app started is hidden here, before it can show.
         if !attached {
             let _ = app.set("Visible", VARIANT::from(false));
         }
@@ -382,6 +417,40 @@ impl Engines {
     /// Whether any engine has gone long enough without a page to be let go.
     pub(super) fn has_idle(&self) -> bool {
         self.iter().any(Engine::is_idle)
+    }
+
+    /// How long until the next held engine may be let go, or `None` when nothing is owed:
+    /// no engine is held, every one is kept indefinitely, or the only deadlines belong to
+    /// families a local preview is still showing (whose going wakes the worker).
+    pub(super) fn next_idle_in(&self) -> Option<Duration> {
+        let idle = engine_idle();
+        let now = Instant::now();
+        let mut next: Option<Instant> = None;
+
+        for engine in self.iter() {
+            let deadline = match idle {
+                EngineIdle::Indefinite => None,
+                EngineIdle::Seconds(seconds) => {
+                    Some(engine.idle_since + Duration::from_secs(seconds))
+                }
+                EngineIdle::Away => {
+                    if a_local_preview_shows_family(engine.app_kind) {
+                        None
+                    } else {
+                        let timer = crate::app::afk::timer_duration();
+                        let cap = engine.idle_since + timer;
+                        let away = crate::app::afk::until_away().map(|left| now + left);
+                        Some(away.map_or(cap, |away| away.min(cap)))
+                    }
+                }
+            };
+
+            if let Some(deadline) = deadline {
+                next = Some(next.map_or(deadline, |next| next.min(deadline)));
+            }
+        }
+
+        next.map(|deadline| deadline.saturating_duration_since(now))
     }
 
     /// Let go of every engine that has been idle long enough. Each drop is a COM

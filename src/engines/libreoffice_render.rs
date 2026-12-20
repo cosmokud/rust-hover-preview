@@ -74,9 +74,9 @@
 //! names how long past its last conversion the engine is kept, and `0 seconds` is the
 //! setting switched off, which is an engine per document, exactly as it was.
 //!
-//! An engine can also be asked for *ahead* of a document — see [`warm`] — which is the same
-//! launch taken without a conversion: what the first hover of a session pays is the start, and
-//! what a warm does is begin it while the pointer is still settling on the file.
+//! The engine is started only by the conversion that needs a page: nothing is launched ahead of
+//! a document, so a hover that is answered from the page cache or asks about a kind the engine
+//! does not draw costs no engine start.
 
 use crate::config::config::{engine_give_up, AppConfig, EngineIdle, OfficeEngine};
 use crate::engines::document_cache::{self, Page, PageKind};
@@ -86,12 +86,16 @@ use directories::BaseDirs;
 use once_cell::sync::Lazy;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// How often the give-up wait looks.
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
+
+/// How long the engine thread waits between two looks while a kept engine is alive and its
+/// setting can expire: the TTL and the away timer are read live, so a kept engine's clocks are
+/// looked at this often rather than only when a document arrives.
+const KEPT_IDLE_TICK: Duration = Duration::from_secs(1);
 
 /// The engine's own program, by the name a record carries: what a conversion that is given
 /// up on is ended by, and what the next run's reaper looks for.
@@ -438,26 +442,29 @@ fn schedule(path: &Path, work: impl FnOnce(&Path) + Send + 'static) {
 
 /// The thread conversions run on, and the one document waiting behind whatever is being drawn
 /// now. It is the one adapter of the four with anything to do between runs — a kept engine has
-/// to be let go of, and an engine asked for ahead of a document has to be started — so the
-/// tick is its own rather than the wait the other three have (see `on_idle`).
+/// to be let go of — so the tick is its own rather than the wait the other three have (see
+/// `on_idle`).
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(Some(on_idle)));
 
 /// What the engine thread does when nothing is being asked of it, which is the only thread
 /// there is to do it: an engine that is kept is let go of by the thread that would otherwise
 /// be holding it, and nobody else ever looks at the idle setting at all.
 ///
-/// A warm is taken up here and not beside a request, which is the order the flag was read in
-/// when the loop that read it was this module's own. The idle time is looked at when the slot
-/// is found empty rather than when a wait has run out, so a request arriving at the same moment
-/// a kept engine's idle time runs out can find the engine already let go — which is where it
-/// would be within a second either way, and a request arriving means a hover is asking for it.
-fn on_idle() {
-    if WARM_REQUESTED.swap(false, Ordering::AcqRel) {
-        warm_kept_engine();
-        return;
-    }
-
+/// The idle time is looked at when the slot is found empty rather than when a wait has run
+/// out, so a request arriving at the same moment a kept engine's idle time runs out can find
+/// the engine already let go — which is where it would be within a second either way, and a
+/// request arriving means a hover is asking for it.
+///
+/// The thread is woken on a clock only while a kept engine is alive and its setting can expire;
+/// with none kept, or one kept indefinitely, it waits on its slot until a document is asked for.
+fn on_idle() -> Option<Duration> {
     let_go_if_expired();
+
+    kept_pid()?;
+    match kept_idle()? {
+        EngineIdle::Indefinite => None,
+        EngineIdle::Away | EngineIdle::Seconds(_) => Some(KEPT_IDLE_TICK),
+    }
 }
 
 /// End a conversion that has outrun the engine's give-up.
@@ -598,49 +605,6 @@ fn keep_engine(program: &Path) -> Option<u32> {
     }
 
     start_kept_engine(program)
-}
-
-/// Ask the engine to be up, without a document, before one is wanted.
-///
-/// What a kept engine saves is the launch, and the first hover of a session on a document of
-/// this engine's is a launch it is about to pay for: the ask is made while the pointer is still
-/// settling on the file, so that the start overlaps what the hover waits for anyway rather than
-/// following it (see `WARM_SETTLE_MS` in `preview_window`, which is what decides whether the
-/// pointer has settled enough to ask).
-///
-/// Nothing is waited on here and nothing is converted: the ask is a flag for the engine thread,
-/// which starts the engine the way a conversion would and leaves it holding its own document
-/// (see `warm_kept_engine`). It is asked once per run — from then on an engine that is up is
-/// what the setting keeps, and one that is let go of is started again by the conversion that
-/// wants it — and a setting that keeps no engine answers it with nothing at all, which is what
-/// `0 seconds` means (see `kept_idle`).
-pub fn warm() {
-    if !available() || WARMED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-
-    WARM_REQUESTED.store(true, Ordering::Release);
-
-    // The ask is a flag and not a piece of work, so the thread is woken rather than given
-    // something to do: a request that was already waiting behind a conversion is not
-    // replaced by a launch that only gets the engine ready.
-    WORKER.wake();
-}
-
-/// Start the engine the setting keeps, where a warm asked for it and none is up: the work a
-/// conversion begins with, without the conversion (see `keep_engine` and `wait_until_ready`).
-///
-/// It runs on the engine thread, the way every other launch of this engine does, so nothing here
-/// is on a thread a hover is waiting on. An engine that is already kept, a setting that keeps
-/// none, and a machine with no engine installed are one answer: nothing is started.
-fn warm_kept_engine() {
-    let Some(program) = program() else {
-        return;
-    };
-
-    if let Some(pid) = keep_engine(&program) {
-        wait_until_ready(pid);
-    }
 }
 
 /// Start the engine the setting keeps, holding this app's own stub document.
@@ -800,7 +764,8 @@ fn track_engine_child(launcher: u32) -> Option<u32> {
 /// documents; once that is hidden, closed or switched to another file the engine is let go.
 /// `Seconds` and `Indefinite` keep their own answers unchanged.
 fn the_kept_engine_is_let_go(idle: EngineIdle, idle_for: Duration) -> bool {
-    idle.has_expired(idle_for) && !(idle == EngineIdle::Away && local_preview_uses_libreoffice())
+    crate::app::afk::engine_is_idle(idle, idle_for)
+        && !(idle == EngineIdle::Away && local_preview_uses_libreoffice())
 }
 
 /// Whether this process's own hover or pin preview is showing a document LibreOffice draws.
@@ -817,12 +782,13 @@ fn local_preview_uses_libreoffice() -> bool {
 /// else runs between hovers, and an engine that is never let go of is a process left on the
 /// machine for a setting that said otherwise.
 ///
-/// Which question is asked is the TTL setting. `Away` — the way this starts — is the AFK
-/// timer, and the idle time is not consulted at all: what is being bounded is the few hundred
-/// megabytes an engine holds while the user is somewhere else — except for the document a
-/// local hover or pin is still showing, which is spared until it goes. A time is how long the
-/// engine is kept after its last page, and `Never (0 seconds)` — the bottom of the list — lets
-/// go of an engine that is already running the moment it is looked at.
+/// Which question is asked is the TTL setting. `Away` — the way this starts — honours the AFK
+/// timer on both clocks: the user may be somewhere else, or the engine may have gone the
+/// timer itself without drawing a page — a per-engine cap, so hovering unrelated files does
+/// not keep it warm forever. The document a local hover or pin is still showing is spared
+/// until it goes. A time is how long the engine is kept after its last page, and
+/// `Never (0 seconds)` — the bottom of the list — lets go of an engine that is already running
+/// the moment it is looked at.
 fn let_go_if_expired() {
     let Some(idle) = kept_idle() else {
         let_go();
@@ -1168,15 +1134,6 @@ fn wait_for_a_conversion(
 
 /// The one conversion running at a time, for the reason the engine has one profile.
 static CONVERTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
-/// Whether an engine has been asked for ahead of a document, which is once per run: what the ask
-/// is for is the first document of a session, and from then on the engine is kept by the setting
-/// or let go of by it (see `warm`).
-static WARMED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the engine thread has a warm waiting for it: the ask `warm` leaves behind, taken up
-/// between documents.
-static WARM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests;

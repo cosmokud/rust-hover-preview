@@ -222,10 +222,6 @@ pub fn run_preview_window() {
         // document is one of its own, the render engine where it is one of `[libre]`'s —
         // and whether one has been asked for and is being waited on.
         let mut page_render_pending: Option<(PathBuf, u64)> = None;
-        // The hover an engine has already been asked to come up for, so that the ask is made
-        // once for a file the pointer has settled on rather than on every tick (see
-        // `warm_engines_for`).
-        let mut warmed_generation: Option<u64> = None;
         // The video whose probe a hover is waiting on, and the generation of the hover
         // that is waiting: the geometry is measured on a thread of its own and the hover
         // is replayed when the answer lands (see `VideoProbed`).
@@ -6354,22 +6350,6 @@ pub fn run_preview_window() {
                 })
                 .unwrap_or((false, false));
 
-            // An engine that draws the hover's page is asked to come up once the pointer has
-            // settled on the file: what the ask overlaps is the rest of the wait — a launch is
-            // a second or more — and a file the pointer is merely crossing costs nothing, since
-            // the ask is not made until the hover has outlasted the settle (see `WARM_SETTLE_MS`
-            // and `warm_engines_for`). Once per hover: an engine is asked for the file under the
-            // hand, and nothing is gained by asking again on every tick.
-            if warmed_generation != Some(current_generation) {
-                if let Some(pl) = pending_load
-                    .as_ref()
-                    .filter(|pl| !pl.upgrade && pl.started.elapsed() >= WARM_SETTLE_MS)
-                {
-                    warmed_generation = Some(current_generation);
-                    warm_engines_for(&pl.path);
-                }
-            }
-
             let render_wait = page_render_pending.as_ref().map(|(path, generation)| {
                 *generation == current_generation && shown_path.as_deref() == Some(path.as_path())
             });
@@ -6657,6 +6637,10 @@ unsafe fn apply_config_reload_diff(
     latest_preview_msg: &mut Option<PreviewMessage>,
     session: &mut HoverSession,
 ) {
+    // The Office worker waits on its kept engines' next idle deadline rather than polling, so
+    // a setting that moved — an engine TTL, the away timer — has to wake it to look again.
+    crate::engines::office_render::wake();
+
     if diff.video_volume_changed {
         tray_volume_moved(false);
     }

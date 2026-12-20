@@ -635,3 +635,63 @@ fn the_away_timer_spares_the_kept_engine_while_a_local_pin_shows_its_document() 
     }
     afk::reset_activity_for_test();
 }
+
+/// Under `Away`, the kept engine is capped by its own idle time even while the user is present,
+/// so hovering unrelated files does not keep it alive forever. A local preview of its document
+/// still spares it, and `Seconds` and `Indefinite` keep their own answers.
+#[test]
+fn the_away_timer_caps_the_kept_engine_while_the_user_is_present() {
+    use crate::app::afk;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    preview_window::note_the_shown_hover(None);
+    afk::note_activity();
+
+    assert!(
+        !the_kept_engine_is_let_go(EngineIdle::Away, Duration::from_secs(59)),
+        "an engine inside the cap is kept while the user is present"
+    );
+    assert!(
+        the_kept_engine_is_let_go(EngineIdle::Away, Duration::from_secs(60)),
+        "an engine idle for the away timer is let go while the user is present"
+    );
+
+    preview_window::note_the_shown_hover(Some(Path::new("letter.odt")));
+    assert!(
+        !the_kept_engine_is_let_go(EngineIdle::Away, Duration::from_secs(60)),
+        "and the local preview of its document still spares it"
+    );
+    preview_window::note_the_shown_hover(None);
+    assert!(the_kept_engine_is_let_go(
+        EngineIdle::Away,
+        Duration::from_secs(60)
+    ));
+
+    assert!(the_kept_engine_is_let_go(
+        EngineIdle::Seconds(30),
+        Duration::from_secs(30)
+    ));
+    assert!(!the_kept_engine_is_let_go(
+        EngineIdle::Seconds(30),
+        Duration::from_secs(29)
+    ));
+    assert!(!the_kept_engine_is_let_go(
+        EngineIdle::Indefinite,
+        Duration::from_secs(365 * 24 * 60 * 60)
+    ));
+
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}

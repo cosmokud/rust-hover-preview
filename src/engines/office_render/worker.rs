@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WM_APP,
 };
 
-use super::engines::{wait_for_exit, Engine, Engines};
+use super::engines::{end_owned_office, wait_for_exit, Engine, Engines};
 use super::renderers::{render_target, slide_export_width, take_render, PreparedSource};
 
 /// The message a request is announced with on the worker's own thread queue.
@@ -361,8 +361,10 @@ pub(crate) fn remember_failure(source: &Path) {
 /// nobody else's: an instance the user is working in is not one this app created,
 /// and is never one of these.
 pub(crate) fn shutdown() {
+    wake();
+
     if work_in_flight() {
-        engine_processes::terminate_all_owned();
+        end_owned_office();
         return;
     }
 
@@ -387,8 +389,16 @@ pub(crate) fn shutdown() {
 pub(crate) fn stop_engines() {
     refuse_the_whole_in_flight();
     refuse_queued_whole_requests();
-    engine_processes::terminate_all_owned();
+    end_owned_office();
+    wake();
+}
 
+/// Wake the worker so it looks at its slots and its kept engines' clocks again: what a new
+/// request, a changed setting, a local preview going and a shutdown all ask for.
+///
+/// Nothing is put down for it — what changed is read by the worker itself when it looks —
+/// and a worker that is not running has nothing to wake.
+pub(crate) fn wake() {
     let thread = WORKER_THREAD.load(Ordering::Acquire);
     if thread != 0 {
         unsafe {
@@ -428,7 +438,7 @@ fn work_is_stuck() -> bool {
 /// current worker, which it no longer is.
 fn abandon_worker() {
     refuse_the_whole_in_flight();
-    engine_processes::terminate_all_owned();
+    end_owned_office();
     WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
     WORKER_THREAD.store(0, Ordering::Release);
     if let Ok(mut busy) = WORKER_BUSY.lock() {
@@ -617,7 +627,7 @@ fn worker_main() {
             break;
         }
 
-        wait_for_message(500);
+        wait_for_the_next_idle_expiry(engines.next_idle_in());
     }
 
     // Whatever engines are left are let go the same way, inside the marker.
@@ -695,9 +705,28 @@ pub(super) fn pump_messages() {
 }
 
 pub(super) fn wait_for_message(milliseconds: u32) {
+    wait_for_message_for(Some(milliseconds));
+}
+
+/// Wait until a message arrives or until `milliseconds` have passed; `None` waits for a
+/// message alone.
+pub(super) fn wait_for_message_for(milliseconds: Option<u32>) {
     unsafe {
-        let _ = MsgWaitForMultipleObjectsEx(None, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let _ = MsgWaitForMultipleObjectsEx(
+            None,
+            milliseconds.unwrap_or(u32::MAX),
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        );
     }
+}
+
+/// Wait until the next kept engine may be let go, or untimed when nothing is owed — a new
+/// request, a changed setting, a local preview going and a shutdown all wake this thread
+/// through its message queue.
+fn wait_for_the_next_idle_expiry(next: Option<Duration>) {
+    let wait = next.map(|left| left.as_millis().min((u32::MAX - 1) as u128) as u32);
+    wait_for_message_for(wait);
 }
 
 pub(super) fn render_request(

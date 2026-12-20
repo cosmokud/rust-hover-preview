@@ -113,6 +113,11 @@ pub(crate) fn note_the_shown_hover(path: Option<&Path>) {
     if let Ok(mut shown) = SHOWN_HOVER_PATH.lock() {
         *shown = path.map(Path::to_path_buf);
     }
+
+    // The Office worker waits on its kept engines' next idle deadline, and under `Until away`
+    // the family a local preview is showing is spared until it goes: a hover moving or hiding
+    // can be the moment that engine is due to be let go.
+    crate::engines::office_render::wake();
 }
 
 /// Whether this process's own preview — the hover or the pin on its screen — is showing a file

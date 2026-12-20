@@ -13,9 +13,10 @@
 //! recorded, which answers as a user who is present rather than one who is away.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::app::seam;
-use crate::config::config::DEFAULT_AFK_TIMER_SECS;
+use crate::config::config::{EngineIdle, DEFAULT_AFK_TIMER_SECS};
 use crate::CONFIG;
 
 /// Note that the user has just hovered, previewed or pinned a file: the clock the away timer
@@ -30,17 +31,51 @@ pub(crate) fn note_activity() {
 /// to engines that are already warm — the same reason the idle times are read live. A run that
 /// has recorded no activity yet has not been away: `last == 0` answers `false`.
 pub(crate) fn the_run_is_away() -> bool {
+    until_away().is_some_and(|left| left.is_zero())
+}
+
+/// How long until the run has gone `afk_timer_seconds` without hover, preview or pin activity, or
+/// `None` while no activity has been recorded yet: a fresh run is not away, and nothing starts the
+/// clock until the first event does.
+///
+/// The setting is read from the configuration each time, so an edit applies at once.
+pub(crate) fn until_away() -> Option<Duration> {
     let last = seam::LAST_ACTIVITY_UNIX_MS.load(Ordering::Acquire);
     if last == 0 {
-        return false;
+        return None;
     }
 
-    let seconds = CONFIG
+    let elapsed_ms = seam::unix_millis().saturating_sub(last);
+    let timer_ms = timer_seconds().saturating_mul(1000);
+
+    Some(Duration::from_millis(timer_ms.saturating_sub(elapsed_ms)))
+}
+
+/// The away timer's length as configured right now.
+fn timer_seconds() -> u64 {
+    CONFIG
         .lock()
         .map(|config| config.afk_timer_seconds)
-        .unwrap_or(DEFAULT_AFK_TIMER_SECS);
+        .unwrap_or(DEFAULT_AFK_TIMER_SECS)
+}
 
-    seam::unix_millis().saturating_sub(last) >= seconds.saturating_mul(1000)
+/// How long the away timer is, as a duration.
+pub(crate) fn timer_duration() -> Duration {
+    Duration::from_secs(timer_seconds())
+}
+
+/// Whether an engine kept under `idle` has been kept as long as that setting allows.
+///
+/// `Away` honours the away timer on both clocks: the run has gone the timer without hover,
+/// preview or pin activity (`the_run_is_away`), or the engine itself has gone the timer without
+/// drawing a page — a per-engine cap, so hovering unrelated files does not keep an engine warm
+/// forever. `Seconds` and `Indefinite` keep their own answers (see `EngineIdle::has_expired`).
+pub(crate) fn engine_is_idle(idle: EngineIdle, idle_for: Duration) -> bool {
+    match idle {
+        EngineIdle::Away => the_run_is_away() || idle_for >= timer_duration(),
+        EngineIdle::Seconds(seconds) => idle_for >= Duration::from_secs(seconds),
+        EngineIdle::Indefinite => false,
+    }
 }
 
 #[cfg(test)]
@@ -87,6 +122,45 @@ mod tests {
 
         note_activity_at_unix_ms(seam::unix_millis().saturating_sub(59_000));
         assert!(!the_run_is_away(), "and just inside it has not");
+
+        if let Ok(mut config) = CONFIG.lock() {
+            config.afk_timer_seconds = timer;
+        }
+        reset_activity_for_test();
+    }
+
+    /// Under `Away`, an engine is let go once it has itself gone the away timer without a page
+    /// even while the user is present, while `Seconds` and `Indefinite` keep their own answers.
+    #[test]
+    fn away_caps_the_engines_own_idle_time_while_the_user_is_present() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let timer = CONFIG
+            .lock()
+            .map(|config| config.afk_timer_seconds)
+            .unwrap_or(DEFAULT_AFK_TIMER_SECS);
+        if let Ok(mut config) = CONFIG.lock() {
+            config.afk_timer_seconds = 60;
+        }
+
+        note_activity();
+        assert!(!engine_is_idle(EngineIdle::Away, Duration::from_secs(59)));
+        assert!(engine_is_idle(EngineIdle::Away, Duration::from_secs(60)));
+
+        note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+        assert!(engine_is_idle(EngineIdle::Away, Duration::ZERO));
+
+        assert!(engine_is_idle(
+            EngineIdle::Seconds(30),
+            Duration::from_secs(30)
+        ));
+        assert!(!engine_is_idle(
+            EngineIdle::Seconds(30),
+            Duration::from_secs(29)
+        ));
+        assert!(!engine_is_idle(
+            EngineIdle::Indefinite,
+            Duration::from_secs(365 * 24 * 60 * 60)
+        ));
 
         if let Ok(mut config) = CONFIG.lock() {
             config.afk_timer_seconds = timer;
