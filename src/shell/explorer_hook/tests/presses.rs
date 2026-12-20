@@ -219,6 +219,46 @@ fn a_press_in_the_pins_box_counts_as_ours_only_while_the_pin_stands_over_it() {
     );
 }
 
+/// **A click inside a dead block's old pin box is still a pick.** The box a press is measured
+/// against is the standing pin's (`the_pin_block`), not a block that published a box and no pin:
+/// the stale rectangle a detached window left behind used to classify every click inside it as
+/// `on_the_pin`, refusing the pick for the rest of the run.
+#[test]
+fn a_click_inside_a_stale_blocks_pin_box_is_still_a_pick() {
+    let stale = (100, 100, 300, 200);
+    let live = (500, 500, 700, 600);
+    let point = POINT { x: 150, y: 150 };
+    assert!(
+        point_in_box(point, stale),
+        "the point is inside the stale box"
+    );
+    assert!(!point_in_box(point, live), "and outside the live pin's box");
+
+    crate::app::seam::with_a_stale_block_and_a_live_pin(stale, live, || {
+        let pin_box = preview_window_rect();
+        assert_eq!(
+            pin_box,
+            Some(live),
+            "the press is measured against the standing pin's box"
+        );
+        let on_the_pin = press_is_on_the_pin(true, point, pin_box);
+        assert!(
+            !on_the_pin,
+            "a press inside the dead block's old box is not a press on the pin"
+        );
+        let on_a_pin_button = pin_button_covers((point.x, point.y));
+        assert!(
+            !on_a_pin_button,
+            "and the dead block's stale buttons do not make it the pin's chrome"
+        );
+        let pick = !press_is_the_pins_chrome(true, on_a_pin_button)
+            && !on_the_pin
+            && press_is_a_listing(true, false, false, false, false)
+            && !press_is_the_pins_own_gesture(true, false);
+        assert!(pick, "so the click is read as a pick of the listing");
+    });
+}
+
 /// **A press on a window of ours is the pin being used**, not the listing behind it being worked in: the
 /// pin's own chrome, its bubble, its menu, its film's host, its page, its stand-in. Nothing is asked.
 #[test]

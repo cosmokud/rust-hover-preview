@@ -1979,6 +1979,14 @@ pub(super) fn destroy_pin_bubble() -> bool {
         *drag = None;
     }
     let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    let retired = RETIRED_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    if retired != 0 && unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
+        // The window the last pin's end retired, for a process about to exit: put it away with the
+        // bubble this exit found, or instead of one there is none of.
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(retired as *mut _))
+        };
+    }
     if hwnd == 0 {
         return false;
     }
@@ -2141,10 +2149,51 @@ pub(super) fn showing_bubble_window() -> Option<HWND> {
     unsafe { IsWindowVisible(hwnd).as_bool().then_some(hwnd) }
 }
 
+/// The bubble window a pin's end hid after withdrawing the published handle (see
+/// `pin_window::end_pin`): kept for the next bubble to reuse while it is still a window, and
+/// destroyed with the rest when the preview loop exits.
+static RETIRED_BUBBLE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Withdraw the published bubble handle for a pin that has ended, keeping the window itself for
+/// reuse where it was hidden by the road that owns it.
+///
+/// A bubble the watchdog's own thread hides asynchronously is not kept: its hide may still be in
+/// flight when the next bubble shows, and a hide landing on a reused window would put the new bubble
+/// away. Only a handle that is still a window is kept — a test's stand-in or a dead handle is simply
+/// forgotten.
+pub(super) fn retire_the_bubble_window(hidden: bool) {
+    let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+    if hidden && hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)) }.as_bool() {
+        RETIRED_BUBBLE_HWND.store(hwnd, Ordering::SeqCst);
+    }
+}
+
+/// Hide the bubble window a watchdog's end is leaving, without the published handle: the hide runs
+/// on a thread of its own after the handle was withdrawn (see `retire_the_bubble_window`).
+pub(super) fn hide_this_bubble_window(hwnd: isize) {
+    if let Ok(mut menu) = BUBBLE_MENU.lock() {
+        *menu = None;
+    }
+    if hwnd == 0 {
+        return;
+    }
+
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+    }
+}
+
 /// The bubble's window, created once for the run: a layered popup that never takes focus and is
 /// never in the taskbar, exactly as the preview window itself is.
 pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
-    let existing = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    let mut existing = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
+    if existing == 0 {
+        let retired = RETIRED_BUBBLE_HWND.swap(0, Ordering::SeqCst);
+        if retired != 0 && unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
+            PIN_BUBBLE_HWND.store(retired, Ordering::SeqCst);
+            existing = retired;
+        }
+    }
     if existing != 0 {
         let hwnd = HWND(existing as *mut _);
         // Asked again on the road that finds it already made, so that a bubble this app had before it

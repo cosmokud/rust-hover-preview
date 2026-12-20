@@ -715,7 +715,14 @@ pub fn run_preview_window() {
             // against: a press inside it is the pin's own whatever is under the point, and a pin dragged
             // under a hand that did not move is noticed by the box moving rather than by asking the
             // desktop for a window handle this side does not own (see `crate::app::seam::PIN_WINDOW_BOX`).
-            crate::app::seam::PIN_WINDOW_BOX.publish(preview_window_rect());
+            // **Only while a pin stands**: a pin that ended withdrew its box with the rest of its facts
+            // (see `pin_window::end_pin`), and a hidden preview window's last rectangle published here
+            // after it would put a stale box straight back.
+            crate::app::seam::PIN_WINDOW_BOX.publish(if pinned() {
+                preview_window_rect()
+            } else {
+                None
+            });
             // And a notch the hook turned over that band, which it cannot hand to the engine itself: the
             // window to post it to is this thread's to ask, and the point is where the hand turned it
             // rather than where the engine's client starts (see `crate::app::seam::MODELS_NOTCHES`).

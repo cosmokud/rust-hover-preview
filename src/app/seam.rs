@@ -825,9 +825,112 @@ fn claim_a_block() -> Option<&'static ViewerFacts> {
     Some(&the_run_facts().viewers[at])
 }
 
+/// Give this process's block of the run's facts back at rest: a viewer that is ending resets what it
+/// published and clears its owner, so the next viewer claims this block again and no dead block keeps
+/// a stale pin box, key owner or handle standing in `asked_blocks()`.
+///
+/// **The block index is left in `THE_OWN_BLOCK`**: a thread that still touched the facts while the
+/// process ends writes into this at-rest block and not into the run's first block, which is the
+/// fallback for a process with no block of its own.
+pub(crate) fn release_this_block() {
+    let at = THE_OWN_BLOCK.load(Ordering::Acquire);
+    let Some(block) = the_run_facts().viewers.get(at) else {
+        return;
+    };
+    if block.owner.load(Ordering::Acquire) != std::process::id() {
+        return;
+    }
+
+    // Reset before releasing, so no viewer claims the slot while its old facts are still in it.
+    block.reset();
+    block.owner.store(0, Ordering::Release);
+}
+
 /// Whether a viewer begun now could stand in the run's facts (see `SeamFacts::a_block_can_be_had`).
 pub(crate) fn a_block_can_be_had() -> bool {
     the_run_facts().a_block_can_be_had()
+}
+
+/// What a test's two temporary blocks held before it stood them up, put back when the guard goes.
+#[cfg(test)]
+struct TwoBlocksPutBack {
+    saved: [(usize, u32, bool, u64, u64, isize, isize); 2],
+}
+
+#[cfg(test)]
+impl Drop for TwoBlocksPutBack {
+    fn drop(&mut self) {
+        let facts = the_run_facts();
+        for (at, owner, pin_up, pin_window_box, pin_button, bubble, menu) in self.saved {
+            let block = &facts.viewers[at];
+            block.owner.store(owner, Ordering::Release);
+            block.pin_up.store(pin_up, Ordering::Release);
+            block
+                .pin_window_box
+                .store(pin_window_box, Ordering::Release);
+            block.pin_buttons[0].store(pin_button, Ordering::Release);
+            block.pin_bubble_hwnd.store(bubble, Ordering::Release);
+            block.pin_menu_hwnd.store(menu, Ordering::Release);
+        }
+    }
+}
+
+/// Stand two blocks for a test: block 0 is a dead viewer's block with a stale pin box, stale button
+/// and stale bubble/menu handles and no `PIN_UP`; block 1 is the live pin's block with `PIN_UP` set,
+/// its box in `live_box` and nothing else pretending to be a standing window. Both are put back as
+/// they were when the guard goes.
+#[cfg(test)]
+pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
+    stale_box: (i32, i32, i32, i32),
+    live_box: (i32, i32, i32, i32),
+    body: impl FnOnce() -> R,
+) -> R {
+    let _room = crate::ui::preview_window::tests::the_room_to_itself();
+    let _the_section_is_mine = THE_ONE_SECTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let facts = the_run_facts();
+    let saved = std::array::from_fn(|at| {
+        let block = &facts.viewers[at];
+        (
+            at,
+            block.owner.load(Ordering::Acquire),
+            block.pin_up.load(Ordering::Acquire),
+            block.pin_window_box.load(Ordering::Acquire),
+            block.pin_buttons[0].load(Ordering::Acquire),
+            block.pin_bubble_hwnd.load(Ordering::Acquire),
+            block.pin_menu_hwnd.load(Ordering::Acquire),
+        )
+    });
+    let _put_back = TwoBlocksPutBack { saved };
+
+    facts.viewers[0].owner.store(0x00DE_AD01, Ordering::Release);
+    facts.viewers[0].pin_up.store(false, Ordering::Release);
+    facts.viewers[0]
+        .pin_window_box
+        .store(pack_a_box(Some(stale_box)), Ordering::Release);
+    facts.viewers[0].pin_buttons[0].store(pack_a_box(Some(stale_box)), Ordering::Release);
+    facts.viewers[0]
+        .pin_bubble_hwnd
+        .store(0x1B0B, Ordering::Release);
+    facts.viewers[0]
+        .pin_menu_hwnd
+        .store(0x1A0A, Ordering::Release);
+
+    facts.viewers[1].owner.store(0x00DE_AD02, Ordering::Release);
+    facts.viewers[1].pin_up.store(true, Ordering::Release);
+    facts.viewers[1]
+        .pin_window_box
+        .store(pack_a_box(Some(live_box)), Ordering::Release);
+    facts.viewers[1].pin_buttons[0].store(NO_REGION, Ordering::Release);
+    facts.viewers[1]
+        .pin_bubble_hwnd
+        .store(0x2B0B, Ordering::Release);
+    facts.viewers[1]
+        .pin_menu_hwnd
+        .store(0x2A0A, Ordering::Release);
+
+    body()
 }
 
 /// Count one press of the pin key, in every block the run has standing: what a press means is each
@@ -2415,17 +2518,19 @@ pub(crate) fn publish_pin_buttons(boxes: [Option<(i32, i32, i32, i32)>; PIN_BUTT
 /// Half-open on every edge, which is how a window hit-test reads a rectangle and how the button's own
 /// press is read: a point on a box's right or bottom edge is outside it.
 ///
-/// **Every block is asked**, because the pin whose button it is is one window of the run's wherever it
-/// stands: a press on a detached window's caption button is answered for the same way. Half-open on
-/// every edge, which is how a window hit-test reads a rectangle and how the button's own press is read.
+/// **The block whose pin is up is asked and no other**: buttons published by a block with no pin up
+/// — a viewer that left the ring with its detached window, or one that has already ended its pin —
+/// are no standing pin's buttons. A window of its own publishes no pin of the tray's at all, and a
+/// press on it is read off its box (`preview_window_rect`).
 pub(crate) fn pin_button_covers(point: (i32, i32)) -> bool {
     let (x, y) = point;
+    let Some(block) = the_pin_block() else {
+        return false;
+    };
 
-    asked_blocks().iter().flatten().any(|block| {
-        block.pin_buttons.iter().any(|cell| {
-            unpack_a_box(cell.load(Ordering::Acquire)).is_some_and(|(left, top, right, bottom)| {
-                x >= left && x < right && y >= top && y < bottom
-            })
+    block.pin_buttons.iter().any(|cell| {
+        unpack_a_box(cell.load(Ordering::Acquire)).is_some_and(|(left, top, right, bottom)| {
+            x >= left && x < right && y >= top && y < bottom
         })
     })
 }
@@ -3165,7 +3270,20 @@ pub(crate) fn take_a_pin_flag(flag: &Fact<AtomicBool>) -> bool {
 }
 
 /// The window of `window` that a block published, where one did (see `PIN_BUBBLE_HWND`).
+///
+/// **The block whose pin is up is asked first**: a stale handle left by a block with no pin up
+/// must not stand in for the standing pin's own window. Where that pin has no such window — a
+/// bubble or a menu is only up when one is — the other blocks are asked too, because a detached
+/// window of the run is a window of the pin's own that publishes its bubble and menu while no
+/// `PIN_UP` of the tray's is up.
 fn a_window_of_the_pin(window: &Fact<AtomicIsize>) -> isize {
+    if let Some(block) = the_pin_block() {
+        let handle = window.in_block(block).load(Ordering::Acquire);
+        if handle != 0 {
+            return handle;
+        }
+    }
+
     asked_blocks()
         .iter()
         .flatten()
@@ -3667,8 +3785,15 @@ pub(crate) static PIN_WINDOW_BOX: PublishedRegion =
 ///
 /// It is published rather than read off the desktop because the window is not this process's: a handle
 /// belongs to the process that made it, and what the hook needs is where that window is, not its handle.
-/// **Every block is asked**, because a pin dragged under a hand is a box of whichever window holds it.
+/// **The block whose pin is up answers and no other**: a box published by a block with no pin up —
+/// a viewer that has left the ring with its detached window, or one whose pin has ended — must not
+/// shadow the standing pin. Only where no `PIN_UP` block exists (a detached viewer's own hook, or a
+/// single-process hover) is every block asked.
 pub(crate) fn preview_window_rect() -> Option<(i32, i32, i32, i32)> {
+    if let Some(block) = the_pin_block() {
+        return unpack_a_box(PIN_WINDOW_BOX.in_block(block).load(Ordering::Acquire));
+    }
+
     asked_blocks()
         .iter()
         .flatten()
@@ -4340,16 +4465,22 @@ pub(crate) use crate::ui::preview_window::{
     take_pin_resumed, trim_subtitle_cache, update_pinned_preview,
 };
 
+/// The press, click and run-input facts of a test binary are one process-wide copy, so the tests
+/// that write them take turns rather than reading each other's writes (see `the_input_facts`).
+#[cfg(test)]
+pub(crate) static THE_INPUT_FACTS: Mutex<()> = Mutex::new(());
+
+/// **The one section a test binary can make is named for this process** (see `a_section_of_this_run`),
+/// so the two tests that make one take turns rather than resetting the other's facts under it.
+#[cfg(test)]
+pub(crate) static THE_ONE_SECTION: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::WAIT_OBJECT_0;
-
-    /// **The one section a test binary can make is named for this process** (see `a_section_of_this_run`),
-    /// so the two tests that make one take turns rather than resetting the other's facts under it.
-    static THE_ONE_SECTION: Mutex<()> = Mutex::new(());
 
     fn the_one_section() -> std::sync::MutexGuard<'static, ()> {
         THE_ONE_SECTION
@@ -4359,8 +4490,6 @@ mod tests {
 
     /// The press and click facts of the run are one process-wide copy in a test binary, so the
     /// tests that write them take turns rather than reading each other's writes.
-    static THE_INPUT_FACTS: Mutex<()> = Mutex::new(());
-
     fn the_input_facts() -> std::sync::MutexGuard<'static, ()> {
         THE_INPUT_FACTS
             .lock()
@@ -4532,6 +4661,105 @@ mod tests {
         assert!(SeamMessage::of_preview(&PreviewMessage::PinUpdate(long)).is_none());
     }
 
+    /// **A block with no pin up never shadows the standing pin's box or buttons.** Only the block
+    /// whose `PIN_UP` is set answers the pin's geometry (see `the_pin_block`): a dead viewer's block
+    /// still holding its last box and button boxes — the stale rectangle that refused every click
+    /// inside it after a detached window closed — is asked for nothing while a live pin stands.
+    #[test]
+    fn a_stale_block_never_shadows_the_live_pins_box_or_buttons() {
+        let stale = (100, 100, 300, 200);
+        let live = (500, 500, 700, 600);
+
+        with_a_stale_block_and_a_live_pin(stale, live, || {
+            assert_eq!(
+                preview_window_rect(),
+                Some(live),
+                "the standing pin's block is the box, not the dead block ahead of it"
+            );
+            assert!(
+                !pin_button_covers((stale.0 + 1, stale.1 + 1)),
+                "and the dead block's stale button boxes are no standing pin's buttons"
+            );
+            assert_eq!(
+                the_bubble_window(),
+                0x2B0B,
+                "the live pin's bubble window is preferred to the dead block's"
+            );
+            assert_eq!(the_menu_window(), 0x2A0A, "and so is its menu window");
+
+            // The live block's own button still answers for the live pin.
+            the_run_facts().viewers[1].pin_buttons[0].store(
+                pack_a_box(Some((live.0, live.1, live.0 + 20, live.1 + 20))),
+                Ordering::Release,
+            );
+            assert!(pin_button_covers((live.0 + 1, live.1 + 1)));
+            assert!(!pin_button_covers((stale.0 + 1, stale.1 + 1)));
+        });
+    }
+
+    /// **Releasing a viewer's block leaves nothing of the viewer's pin behind.** The block goes
+    /// back to the pool with `owner = 0` and every published fact at rest, so a viewer begun after
+    /// it claims the block again and nothing reads the stale box, key owner or windows.
+    #[test]
+    fn releasing_a_viewers_block_clears_its_owner_and_pin_facts() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _input = THE_INPUT_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _the_section_is_mine = the_one_section();
+        let facts = the_run_facts();
+        let previous_own = THE_OWN_BLOCK.swap(0, Ordering::AcqRel);
+        let block = &facts.viewers[0];
+        block.reset();
+        block.owner.store(std::process::id(), Ordering::Release);
+        block.pin_up.store(true, Ordering::Release);
+        block
+            .pin_window_box
+            .store(pack_a_box(Some((1, 2, 3, 4))), Ordering::Release);
+        block
+            .pin_zoom_region
+            .store(pack_a_box(Some((5, 6, 7, 8))), Ordering::Release);
+        block
+            .models_band
+            .store(pack_a_box(Some((9, 10, 11, 12))), Ordering::Release);
+        block
+            .pin_playlist_band
+            .store(pack_a_box(Some((13, 14, 15, 16))), Ordering::Release);
+        block.pin_buttons[0].store(pack_a_box(Some((17, 18, 19, 20))), Ordering::Release);
+        block.pin_buttons[1].store(pack_a_box(Some((21, 22, 23, 24))), Ordering::Release);
+        block.pin_keys_owner.store(0xABC0, Ordering::Release);
+        block.pin_keys_topmost.store(true, Ordering::Release);
+        block.pin_follows_the_listing.store(true, Ordering::Release);
+        block.pin_bubble_hwnd.store(0xB0B, Ordering::Release);
+        block.pin_menu_hwnd.store(0xE0E, Ordering::Release);
+
+        release_this_block();
+
+        assert_eq!(
+            block.owner.load(Ordering::Acquire),
+            0,
+            "the slot is free again"
+        );
+        assert!(
+            !block.pin_up.load(Ordering::Acquire),
+            "and no pin of the released block is up"
+        );
+        assert_eq!(block.pin_window_box.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_zoom_region.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.models_band.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_playlist_band.load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_buttons[0].load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_buttons[1].load(Ordering::Acquire), NO_REGION);
+        assert_eq!(block.pin_keys_owner.load(Ordering::Acquire), 0);
+        assert!(!block.pin_keys_topmost.load(Ordering::Acquire));
+        assert!(!block.pin_follows_the_listing.load(Ordering::Acquire));
+        assert_eq!(block.pin_bubble_hwnd.load(Ordering::Acquire), 0);
+        assert_eq!(block.pin_menu_hwnd.load(Ordering::Acquire), 0);
+
+        block.reset();
+        THE_OWN_BLOCK.store(previous_own, Ordering::Release);
+    }
+
     /// **The facts of a pin are its own block's, and a name is published whole or not at all.**
     ///
     /// A name published by a block with no pin up is no pin's file, and a file in flight there is no
@@ -4542,6 +4770,8 @@ mod tests {
     /// whole binary.
     #[test]
     fn the_facts_of_a_pin_are_its_own_blocks_and_a_name_is_whole_or_nothing() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
         let facts = the_run_facts();
         let path = Path::new("listing/a note.txt");
         let other = Path::new("listing/on its way.png");
@@ -4683,6 +4913,8 @@ mod tests {
 
     #[test]
     fn the_ask_to_go_behind_reaches_every_viewer_and_is_taken_once() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
         let facts = the_run_facts();
         let stood_in = facts.blocks(&facts.viewers[0], false);
 

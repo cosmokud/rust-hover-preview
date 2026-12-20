@@ -451,6 +451,11 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     let _ = wheel_handle.join();
     let _ = config_watch_handle.join();
 
+    // Every thread that published into this viewer's block has stopped, so the block goes back to the
+    // run at rest: the next viewer claims it again, and no stale pin box or key owner is left in a
+    // block whose process has gone (see `app::seam::release_this_block`).
+    app::seam::release_this_block();
+
     unsafe {
         CoUninitialize();
     }

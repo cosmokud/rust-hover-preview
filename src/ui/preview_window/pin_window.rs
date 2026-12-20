@@ -868,6 +868,25 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
     // there is still one place a road out of a pin is written down.
     super::end_pin_beside_the_state();
 
+    // **A pin's published facts go with it, whichever end brought it down.** The hooks read them
+    // without a lock, so a fact left in this block after the pin ended is a standing pin another
+    // window's pin is shadowed by — a detached viewer's stale box refusing clicks for the rest of
+    // the run (see `crate::app::seam::PIN_WINDOW_BOX` and `the_pin_block`).
+    crate::app::seam::PIN_WINDOW_BOX.publish(None);
+    crate::app::seam::PIN_ZOOM_REGION.publish(None);
+    crate::app::seam::MODELS_BAND.publish(None);
+    crate::app::seam::PIN_PLAYLIST_BAND.publish(None);
+    crate::app::seam::publish_pin_buttons([None; crate::app::seam::PIN_BUTTONS]);
+    crate::app::seam::publish_pin_key_owner(0, 0);
+    crate::app::seam::publish_pin_always_on_top(false);
+    crate::app::seam::publish_the_pin_follows_the_listing(false);
+    crate::app::seam::PIN_MENU_HWND.store(0, Ordering::Release);
+
+    // The bubble's handle stays for the hide its own road owes (see the arms below): the loop's
+    // own tick hides the bubble before withdrawing it, and the watchdog's hide runs on a thread of
+    // its own that must not wait on this one.
+    let bubble = crate::app::seam::PIN_BUBBLE_HWND.load(Ordering::Acquire);
+
     match exit {
         PinExit::Loop => {
             // The loop's own take-down is the ordinary one a hover's dismissal goes through, so
@@ -876,15 +895,25 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
             // whose state has been cleared but whose bubble is still on screen is a window
             // nothing will ever take away again.
             window.hide_pin_bubble();
+            super::pin_bubble::retire_the_bubble_window(true);
             PinHide::WithTheTakeDown
         }
         PinExit::Watchdog => {
+            // Hide the bubble the pin leaves from a thread of the watchdog's own, by the handle
+            // taken before it was withdrawn: the pin's loop is the thread that has given up on
+            // answering, so nothing here calls its window directly.
+            if bubble != 0 {
+                std::thread::spawn(move || {
+                    super::pin_bubble::hide_this_bubble_window(bubble);
+                });
+            }
             // Asked by message rather than taken: the loop being given up on is the thing that
             // must not be waited on, and a loop that was slow rather than gone does come back
             // to a window that is still holding the pointer.
             if hwnd != 0 {
                 window.post(hwnd, WM_PIN_RELEASE_POINTER);
             }
+            super::pin_bubble::retire_the_bubble_window(false);
             PinHide::OnItsOwnThread
         }
     }

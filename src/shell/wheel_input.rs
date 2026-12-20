@@ -301,6 +301,13 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
     // Keep this callback cheap: every mouse message on the desktop waits for it
     // to return, so it reads one rectangle without blocking and otherwise touches
     // a single atomic.
+    //
+    // **A window of its own publishes no run-level input event**: the serving viewer holds a
+    // mouse hook of its own, and both hooks see every button and notch on the desktop — counting
+    // them here as well would double the wheel ticks, the mouse-action tickets and the preview
+    // toggle, and the two would race over the click point and its outside-ours answer. What a
+    // window of its own still does is answer its own presses (see `note_a_press`).
+    let detached = crate::app::detach::is_detached();
     // The pin key may be a mouse button, and a button never reaches the keyboard hook: its edge is
     // counted here instead, so a click shorter than the preview loop's wait is still a press. The
     // message is passed on like every other — the button is another window's as much as this app's.
@@ -313,7 +320,9 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // Safety: the desktop passes the event's own `MSLLHOOKSTRUCT` in `lParam` of an
                 // `HC_ACTION` call, and it outlives this callback.
                 let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-                note_a_pointer_move(info.pt);
+                if !detached {
+                    note_a_pointer_move(info.pt);
+                }
             }
             // A press, and not the pin key's button: the button a pin key names is a press that raises or
             // lowers the pin, and a demotion on it would be the key answering twice (see `note_a_press`).
@@ -324,9 +333,11 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // A press on one of our own preview/pin windows is the pin being used, not the
                 // pointer taking the listing; any other press is the mouse driving the screen.
                 let ours = note_a_press(info.pt);
-                crate::app::seam::note_a_click((info.pt.x, info.pt.y), !ours);
-                if !ours {
-                    crate::app::seam::note_a_mouse_action();
+                if !detached {
+                    crate::app::seam::note_a_click((info.pt.x, info.pt.y), !ours);
+                    if !ours {
+                        crate::app::seam::note_a_mouse_action();
+                    }
                 }
             }
             WM_MBUTTONDOWN | WM_MBUTTONUP => {
@@ -340,7 +351,7 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // Pressing mouse3 to pin a keyboard-selected file is still the keyboard taking
                 // the screen, so only a middle press no pin chord binds counts as a mouse action.
                 // It is also a pick click for the selection watch (see `note_a_click`).
-                if down && !pin_key {
+                if down && !pin_key && !detached {
                     crate::app::seam::note_a_mouse_action();
                     crate::app::seam::note_a_click(point, !a_press_lands_on_ours(info.pt));
                 }
@@ -348,7 +359,9 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // here even in a document's window, and the toggle never swallows the button
                 // (see `key_input::note_toggle_mouse_button`). A button no toggle chord names
                 // costs the chord table one read.
-                crate::shell::key_input::note_toggle_mouse_button(0x04, down);
+                if !detached {
+                    crate::shell::key_input::note_toggle_mouse_button(0x04, down);
+                }
                 // **A button pressed in a document is the document's.** Our chrome claims input only
                 // on its own strips, so a middle click in Chromium's page turns nothing of ours —
                 // nothing counted and no pin raised or lowered (see `a_documents_window`).
@@ -379,13 +392,15 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                         down && crate::shell::key_input::a_mouse_button_is_the_pin_key(vk);
                     // The same pin-key exception as the middle button: a button bound as the pin
                     // key raises or lowers the pin rather than handing the screen to the mouse.
-                    if down && !pin_key {
+                    if down && !pin_key && !detached {
                         crate::app::seam::note_a_mouse_action();
                     }
                     // Counted for the preview shortcut whatever window the pointer is in: the
                     // toggle is global and never swallowed, while the pin gate below is the one
                     // a document's window stands down.
-                    crate::shell::key_input::note_toggle_mouse_button(vk, down);
+                    if !detached {
+                        crate::shell::key_input::note_toggle_mouse_button(vk, down);
+                    }
                     if !any_viewer_is_up()
                         || !a_documents_window(unsafe { WindowFromPoint(info.pt) })
                     {
@@ -570,11 +585,13 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
             }
         }
 
-        crate::app::seam::count_a_wheel_notch();
-        // A notch Explorer took is the mouse driving the screen: it follows an arrow the list was
-        // scrolled with, and the cold-pin road must read the row under the parked pointer, not the
-        // focused item the keyboard left.
-        crate::app::seam::note_a_mouse_action();
+        if !detached {
+            crate::app::seam::count_a_wheel_notch();
+            // A notch Explorer took is the mouse driving the screen: it follows an arrow the list was
+            // scrolled with, and the cold-pin road must read the row under the parked pointer, not the
+            // focused item the keyboard left.
+            crate::app::seam::note_a_mouse_action();
+        }
     }
 
     CallNextHookEx(None, code, wparam, lparam)
@@ -627,6 +644,98 @@ mod tests {
         apply_text_size_notch(&delta, 120, || woke += 1);
         assert_eq!(woke, 1, "non-zero text-size notch must wake preview loop");
         assert_eq!(delta.load(Ordering::Acquire), 120);
+    }
+
+    /// **A detached window's mouse hook publishes no run-level input event.** Every viewer holds a
+    /// mouse hook of its own, so a detached window counting a click, a mouse action or a notch
+    /// beside the serving viewer would double the run's tickets and race the click's fields (see
+    /// `app::seam::note_a_click`). Its own press road still runs (see `note_a_press`).
+    #[test]
+    fn a_detached_windows_hook_publishes_no_run_level_input_events() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _input = crate::app::seam::THE_INPUT_FACTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use std::sync::atomic::Ordering;
+        use windows::Win32::UI::WindowsAndMessaging::{HC_ACTION, WM_LBUTTONDOWN, WM_MOUSEWHEEL};
+
+        struct NotDetached;
+        impl Drop for NotDetached {
+            fn drop(&mut self) {
+                crate::app::detach::forget_this_window_is_its_own();
+            }
+        }
+        let _cleanup = NotDetached;
+
+        let owner_before = crate::app::seam::PIN_KEYS_OWNER.load(Ordering::Acquire);
+        crate::app::seam::PIN_KEYS_OWNER.store(0, Ordering::Release);
+
+        let press = MSLLHOOKSTRUCT {
+            pt: POINT { x: 40, y: 60 },
+            mouseData: 0,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        let wheel = MSLLHOOKSTRUCT {
+            pt: POINT { x: 40, y: 60 },
+            mouseData: 120u32 << 16,
+            flags: 0,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+
+        crate::app::detach::this_window_is_its_own();
+        let clicks = crate::app::seam::click_ticket();
+        let actions = crate::app::seam::last_mouse_action();
+        let ticks = crate::app::seam::wheel_ticks_seen();
+
+        unsafe {
+            wheel_hook_proc(
+                HC_ACTION as i32,
+                WPARAM(WM_LBUTTONDOWN as usize),
+                LPARAM(&press as *const MSLLHOOKSTRUCT as isize),
+            );
+            wheel_hook_proc(
+                HC_ACTION as i32,
+                WPARAM(WM_MOUSEWHEEL as usize),
+                LPARAM(&wheel as *const MSLLHOOKSTRUCT as isize),
+            );
+        }
+
+        assert_eq!(
+            crate::app::seam::click_ticket(),
+            clicks,
+            "a detached window's hook counts no run-level click"
+        );
+        assert_eq!(
+            crate::app::seam::last_mouse_action(),
+            actions,
+            "nor a run-level mouse action"
+        );
+        assert_eq!(
+            crate::app::seam::wheel_ticks_seen(),
+            ticks,
+            "nor a run-level wheel tick"
+        );
+
+        crate::app::detach::forget_this_window_is_its_own();
+
+        let clicks = crate::app::seam::click_ticket();
+        unsafe {
+            wheel_hook_proc(
+                HC_ACTION as i32,
+                WPARAM(WM_LBUTTONDOWN as usize),
+                LPARAM(&press as *const MSLLHOOKSTRUCT as isize),
+            );
+        }
+        assert_eq!(
+            crate::app::seam::click_ticket(),
+            clicks + 1,
+            "the run's own hook counts the press once"
+        );
+
+        crate::app::seam::PIN_KEYS_OWNER.store(owner_before, Ordering::Release);
     }
 
     /// **A pointer move counts as the mouse's only past the keyboard tolerance.** The boundary is
