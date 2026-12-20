@@ -236,6 +236,15 @@ impl PinnedPreview {
 /// same way whichever window it happened to reach.
 pub(super) fn pin_resize_edge(size: (i32, i32), dpi: u32, x: i32, y: i32) -> Option<PinResize> {
     let (width, height) = size;
+    // A point outside the window is on none of its edges: it is off the window altogether. The
+    // edges are bands *inside* the box, and a point beyond one is a point a resize band would
+    // otherwise claim — every outside point is past the left or right and top or bottom test by
+    // arithmetic alone, so a press aimed at another window, or at a menu panel this window does
+    // not contain, would begin a resize here instead of reaching what it was aimed at (see
+    // `pinned_press_on`).
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return None;
+    }
     let border = logical_px(dpi, PIN_RESIZE_BORDER_PIXELS).max(2);
     let corner = border + logical_px(dpi, PIN_RESIZE_CORNER_EXTRA_PIXELS).max(1);
 

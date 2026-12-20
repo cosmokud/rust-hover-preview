@@ -724,6 +724,25 @@ fn a_pinned_window_says_which_of_its_edges_a_point_is_on() {
     assert_eq!(pin.resize_edge(40, 40), None);
     assert_eq!(pin.resize_edge(40, height / 2), None);
     assert_eq!(pin.resize_edge(width / 2, 40), None);
+
+    // And a point outside the window is on none of them, however far past an edge it sits: every
+    // outside point is past at least one side's band by arithmetic alone, so answering one as an
+    // edge is how a press on a menu panel outside the card came to resize it instead (see
+    // `pin_resize_edge`).
+    for (x, y) in [
+        (-1, height / 2),
+        (width, height / 2),
+        (width / 2, -1),
+        (width / 2, height),
+        (-50, -50),
+        (width + 50, height + 50),
+    ] {
+        assert_eq!(
+            pin.resize_edge(x, y),
+            None,
+            "({x}, {y}) is outside the window and on no edge"
+        );
+    }
 }
 
 /// A press that lands on the window the engine draws a document in begins what a press on the
@@ -755,20 +774,25 @@ fn a_press_on_the_engines_window_begins_the_drag_its_place_means() {
         "the left edge"
     );
     assert_eq!(
-        edge_of(action_at(700, 300)),
+        edge_of(action_at(699, 300)),
         Some(edge(false, false, true, false)),
         "the right edge"
     );
     assert_eq!(
-        edge_of(action_at(400, 500)),
+        edge_of(action_at(400, 499)),
         Some(edge(false, false, false, true)),
         "the bottom edge"
     );
     assert_eq!(
-        edge_of(action_at(100, 500)),
+        edge_of(action_at(100, 499)),
         Some(edge(true, false, false, true)),
         "and a corner of two of them"
     );
+
+    // And a point off the window is the media's handle rather than an edge's band: the edges are
+    // inside the box, so a press past one carries the window rather than resizing it.
+    assert!(matches!(action_at(700, 300), PinDragAction::Move));
+    assert!(matches!(action_at(400, 500), PinDragAction::Move));
 
     // A hand just inside the edge is the media, which is the same border a press on the
     // opaque parts of the pin is measured by — eight pixels at this scale.

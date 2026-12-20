@@ -1814,6 +1814,47 @@ fn a_press_on_a_row_over_the_title_bar_is_the_rows_own() {
     );
 }
 
+/// A row of the panel that lies outside the pin's own window is the row's: the panel floats in a
+/// window of its own over the screen, and a press on it arrives at the pin's window from a place
+/// beyond the pin's box — which is not an edge of the pin to resize from, but a row of the menu
+/// to answer (see `pinned_press` and `pin_resize_edge`).
+#[test]
+fn a_press_on_a_row_outside_the_window_is_the_rows_own() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    let mut pin = PinnedPreview::for_test();
+    pin.content = (0, 0, 120, 120);
+    stand_pin(Some(pin));
+
+    with_pin(|pin| {
+        pin.menu.open = true;
+        pin.menu.point = (20, 20);
+    });
+    take_pin_command();
+    let paint = pinned_menu_geometry().expect("the menu is up");
+    let (x, y) = menu_row_point(&paint, row_at(&paint.rows, "Close"));
+    assert!(
+        x >= 120 || y >= 120,
+        "the row this test presses lies outside the window's own box"
+    );
+
+    assert!(
+        unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
+        "a press on a row of the panel is the menu's"
+    );
+    assert_eq!(
+        take_pin_command(),
+        Some(PinCommand::Close),
+        "the row the hand was on is the row that answered, outside the window and all"
+    );
+    assert!(
+        pinned_menu_geometry().is_none(),
+        "and the menu went away with its answer"
+    );
+}
+
 /// The painted menu carries the Seek row's arrow with the flyout
 /// down — the arrow is a property of the main menu's panel, the
 /// one placement answering it whether the flyout is up or not —
