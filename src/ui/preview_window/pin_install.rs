@@ -738,12 +738,20 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     // it rather than from the file the pin was taken up on, and everything the pin reads its
     // own file for — the caption, the hand-off buttons, the player behind it — reads this one
     // (see `step_pinned_file`).
+    // The facts the caption says after the file's name, gathered for the file just installed from
+    // the directory entry and the probes the load already answered: the swap road never passes a
+    // take-up, so the pin's facts are written here beside its path.
+    let media_type = media.media_type;
+    let hover = HoverFacts::read(&path);
+    let info = capture_pin_info(&path, Some(&hover), Some(media_type), verbose_mode_wanted());
+
     if let Some(mut state) = pin_state() {
         if let Some(held) = state.walk_mut() {
             *held = install_walk(held.take(), walk, &path);
         }
         if let Some(pin) = state.pin_mut() {
             pin.path = path.clone();
+            pin.info = info;
             // The file the window is showing is the one the side that asks what is pinned reads, and it
             // is written here rather than at the install's end because a swap never passes through one
             // (see `seam::publish_the_pinned_path`).
@@ -1465,9 +1473,15 @@ pub(super) fn take_up_pinned_window_with_facts(
         pin_trace::a_bound(bound)
     );
 
+    // The facts the caption says after the name, gathered once here from what the hover and the
+    // layout already read: a take-up runs for every file a walk lands on, so nothing here may open
+    // the file again for the standard set (see `PinInfo`).
+    let info = capture_pin_info(path, Some(hover.as_ref()), kind, verbose_mode_wanted());
+
     PinnedPreview {
         path: path.to_path_buf(),
         hover_facts: Some(hover),
+        info,
         content,
         // A pin taken up over another one keeps the bound the window has:
         // what a swap is measured against is the size the window was given

@@ -18,6 +18,7 @@ fn wide_banded_video_pin(content: ScreenRegion, from: f64) -> PinnedPreview {
     PinnedPreview {
         path: PathBuf::from("ws-l-take-up.mkv"),
         hover_facts: None,
+        info: PinInfo::default(),
         content,
         bound: Some(400),
         zoom: None,

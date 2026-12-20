@@ -13,9 +13,11 @@ use std::time::Duration;
 use windows::core::implement;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFVideoFormat_RGB32,
+    MFCreateMediaType, MFCreateSourceReaderFromByteStream, MFMediaType_Video, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_MP4V, MFVideoFormat_MPEG2,
+    MFVideoFormat_RGB32, MFVideoFormat_Theora, MFVideoFormat_VP90, MFVideoFormat_WMV3,
     MFVideoNormalizedRect, MFARGB, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR,
-    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM,
 };
@@ -209,7 +211,8 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// What a film's own header says about it, read by the media stack rather than by an external
-/// program: the size of the frame, the shape of one of its pixels, and how long the file plays.
+/// program: the size of the frame, the shape of one of its pixels, how long the file plays, the
+/// codec the picture is in and the pace it plays at.
 ///
 /// **It is the shape and the length a film needs before any player is begun, and neither needs
 /// FFprobe to answer.** The reader is opened over the file, reports the first video stream's own
@@ -230,6 +233,39 @@ pub struct Header {
     pub aspect: (u32, u32),
     /// How long the file plays, where the container says.
     pub duration: Option<f64>,
+    /// The codec's own name, where the media type names one this side knows — `H.264`, `H.265`,
+    /// `VP9`, `AV1` and the rest of the table below — so a caption's verbose facts can say what a
+    /// film is in without a second probe.
+    pub codec: Option<&'static str>,
+    /// Frames a second, where the media type states a rate that is not zero — the same pace a
+    /// caption's verbose facts name, read off the same media type the size comes from.
+    pub fps: Option<f64>,
+}
+
+/// The codec's own name for a media type's subtype GUID, where this side knows one.
+///
+/// The table is the media stack's own video formats, which is the same list the codec check above
+/// asks about; a subtype no line names is a codec with no name here rather than a guess at one.
+fn codec_name(subtype: windows::core::GUID) -> Option<&'static str> {
+    if subtype == MFVideoFormat_H264 {
+        Some("H.264")
+    } else if subtype == MFVideoFormat_HEVC {
+        Some("H.265")
+    } else if subtype == MFVideoFormat_VP90 {
+        Some("VP9")
+    } else if subtype == MFVideoFormat_AV1 {
+        Some("AV1")
+    } else if subtype == MFVideoFormat_MPEG2 {
+        Some("MPEG-2")
+    } else if subtype == MFVideoFormat_MP4V {
+        Some("MPEG-4")
+    } else if subtype == MFVideoFormat_WMV3 {
+        Some("WMV3")
+    } else if subtype == MFVideoFormat_Theora {
+        Some("Theora")
+    } else {
+        None
+    }
 }
 
 /// The header of `path`, read by the media stack Windows has (see [`Header`]).
@@ -262,11 +298,25 @@ pub fn header(path: &Path) -> Option<Header> {
         .filter(|(n, d)| *n > 0 && *d > 0)
         .unwrap_or((1, 1));
 
+    // The pace the media type states, as a packed pair of numbers a second: a rate with no
+    // numerator or no denominator is no answer rather than a zero pace.
+    let fps = unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE) }
+        .ok()
+        .map(unpack_pair)
+        .filter(|(numerator, denominator)| *numerator > 0 && *denominator > 0)
+        .map(|(numerator, denominator)| numerator as f64 / denominator as f64);
+
+    let codec = unsafe { media_type.GetGUID(&MF_MT_SUBTYPE) }
+        .ok()
+        .and_then(codec_name);
+
     Some(Header {
         frame_width,
         frame_height,
         aspect,
         duration: presentation_duration(&reader),
+        codec,
+        fps,
     })
 }
 

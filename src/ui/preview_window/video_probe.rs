@@ -89,6 +89,12 @@ pub(super) struct VideoHeader {
     /// dumped, and a cover image is not, so the index has to be the container's own rather than
     /// one this app renumbered.
     pub(super) attachment_codecs: Vec<String>,
+    /// The codec the first picture stream is in, where ffprobe named one — the name every caption's
+    /// verbose facts say, read out of the same pass that answered the shape
+    /// (`parse_video_stream_facts`).
+    pub(super) codec: Option<String>,
+    /// Frames a second the first picture stream plays at, where ffprobe stated a pace for it.
+    pub(super) fps: Option<f64>,
 }
 
 /// Whether a film's subtitle tracks are wanted at all, which is the `Preview Settings → Video
@@ -147,9 +153,9 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
             // `codec_type=subtitle` is still asked of every stream and so still prints).
             "-show_entries",
             if subtitles_wanted() {
-                "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio:stream_disposition=default:format=duration"
+                "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate:stream_disposition=default:format=duration"
             } else {
-                "stream=index,codec_type,width,height,sample_aspect_ratio:format=duration"
+                "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,r_frame_rate,avg_frame_rate:format=duration"
             },
             "-of",
             "default=noprint_wrappers=1",
@@ -167,6 +173,7 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
 
     let (width, height, duration) = parse_video_picture(&output_str)?;
     let (subtitle_codecs, attachment_codecs) = parse_stream_codecs(&output_str);
+    let (codec, fps) = parse_video_stream_facts(&output_str);
 
     Some(VideoHeader {
         width,
@@ -178,6 +185,8 @@ pub(super) fn probe_video_header(path: &PathBuf) -> Option<VideoHeader> {
         subtitles: parse_subtitle_streams(&output_str),
         subtitle_codecs,
         attachment_codecs,
+        codec,
+        fps,
     })
 }
 
@@ -376,6 +385,90 @@ pub(super) fn parse_stream_codecs(probe: &str) -> (Vec<String>, Vec<String>) {
     }
 
     (subtitles, attachments)
+}
+
+/// The codec and pace of a probe's flat answer's **first picture stream**: the codec's own name
+/// (`H.264`, `H.265`, `VP9`, `AV1` and the rest of `video_codec_label`'s table) and the frames a
+/// second it plays at, where the stream states one.
+///
+/// It is read off the same first-video-stream rule the shape is: `codec_name` is printed ahead of
+/// the `codec_type` line that says which stream it belongs to, and the two pace lines after it —
+/// `avg_frame_rate` first as the average a person means by "fps", `r_frame_rate` where the file
+/// states no average. A stream printing `0/0` states nothing, which is no pace rather than a zero.
+pub(super) fn parse_video_stream_facts(probe: &str) -> (Option<String>, Option<f64>) {
+    let mut held_codec = None;
+    let mut codec = None;
+    let mut r_rate = None;
+    let mut avg_rate = None;
+    let mut wants_video = false;
+    let mut seen_video = false;
+
+    for line in probe.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+
+        match key.trim() {
+            "codec_name" => held_codec = Some(value.to_string()),
+            "codec_type" => {
+                wants_video = value == "video" && !seen_video;
+                seen_video |= value == "video";
+                if wants_video {
+                    codec = held_codec
+                        .take()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| video_codec_label(&name));
+                }
+                held_codec = None;
+            }
+            "avg_frame_rate" if wants_video => avg_rate = parse_frame_rate(value),
+            "r_frame_rate" if wants_video => r_rate = parse_frame_rate(value),
+            _ => {}
+        }
+    }
+
+    (codec, avg_rate.or(r_rate))
+}
+
+/// A frame rate as FFprobe writes one — `24000/1001` — turned into the pace it names, or `None`
+/// for a ratio that names none (`0/0` and `N/A` are both that).
+pub(super) fn parse_frame_rate(value: &str) -> Option<f64> {
+    let (numerator, denominator) = match value.split_once('/') {
+        Some((numerator, denominator)) => (
+            numerator.trim().parse::<f64>().ok()?,
+            denominator.trim().parse::<f64>().ok()?,
+        ),
+        None => (value.parse::<f64>().ok()?, 1.0),
+    };
+    if numerator <= 0.0 || denominator <= 0.0 {
+        return None;
+    }
+    let rate = numerator / denominator;
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+/// What a video codec is called, by the name FFmpeg writes it under: the words a person reads on a
+/// caption, and the name in capitals where the table has no friendly spelling for it.
+pub(super) fn video_codec_label(name: &str) -> String {
+    match name {
+        "h264" => "H.264".to_string(),
+        "hevc" | "h265" => "H.265".to_string(),
+        "vp8" => "VP8".to_string(),
+        "vp9" => "VP9".to_string(),
+        "av1" => "AV1".to_string(),
+        "mpeg2video" => "MPEG-2".to_string(),
+        "mpeg4" => "MPEG-4".to_string(),
+        "prores" => "ProRes".to_string(),
+        "wmv3" => "WMV3".to_string(),
+        "vc1" => "VC-1".to_string(),
+        "theora" => "Theora".to_string(),
+        "mjpeg" => "MJPEG".to_string(),
+        "dnxhd" => "DNxHD".to_string(),
+        "flv1" => "FLV1".to_string(),
+        "h263" => "H.263".to_string(),
+        other => other.to_ascii_uppercase(),
+    }
 }
 
 pub(super) fn parse_cropdetect_line(line: &str) -> Option<VideoCrop> {
@@ -589,6 +682,9 @@ pub(super) fn cached_video_source_pixels(path: &Path) -> Option<u64> {
 /// re-export cannot be wider than what it names.
 pub fn forget_video_geometry() {
     video_geometry_cache().clear();
+    if let Ok(mut facts) = VIDEO_STREAM_FACTS.lock() {
+        facts.clear();
+    }
 }
 
 /// Whether the geometry probe runs FFmpeg's passes for a film.
@@ -750,6 +846,8 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
                 // answer the extraction takes as "no track to copy" (see `extraction_due`).
                 subtitle_codecs: Vec::new(),
                 attachment_codecs: Vec::new(),
+                codec: header.codec.map(str::to_string),
+                fps: header.fps,
             }
         })
     };
@@ -772,6 +870,8 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
                     subtitles: SubtitleStreams::default(),
                     subtitle_codecs: Vec::new(),
                     attachment_codecs: Vec::new(),
+                    codec: header.codec.map(str::to_string),
+                    fps: header.fps,
                 })
                 .or_else(|| probe_video_header(path)),
             Default::default(),
@@ -842,7 +942,24 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
         subtitles,
         subtitle_codecs,
         attachment_codecs,
+        codec,
+        fps,
     } = header;
+
+    // The codec and pace are kept beside the geometry, for the facts a caption's verbose mode
+    // says: written before the geometry is inserted, so a lookup that finds the geometry finds
+    // the pair that came with it.
+    if codec.is_some() || fps.is_some() {
+        if let Ok(mut facts) = VIDEO_STREAM_FACTS.lock() {
+            facts.insert(
+                key.clone(),
+                VideoStreamFacts {
+                    codec: codec.clone(),
+                    fps,
+                },
+            );
+        }
+    }
 
     // The gate is answered here rather than left to the parsers: the header pass names
     // no subtitle stream where the switch is off (see `probe_video_header`), but it
@@ -978,4 +1095,84 @@ fn probe_the_geometry(path: &PathBuf) -> ProbedGeometry {
     cache.insert(key, ProbedGeometry::Measured(geometry.clone()));
 
     ProbedGeometry::Measured(geometry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stream_facts_are_the_first_picture_stream_s_codec_and_pace() {
+        let report = "\
+index=0
+codec_name=subrip
+codec_type=subtitle
+index=1
+codec_name=h264
+codec_type=video
+width=1920
+height=1080
+r_frame_rate=24000/1001
+avg_frame_rate=24000/1001
+index=2
+codec_name=aac
+codec_type=audio
+index=3
+codec_name=hevc
+codec_type=video
+width=1280
+height=720
+r_frame_rate=50/1
+avg_frame_rate=50/1
+index=4
+codec_name=mov_text
+codec_type=subtitle
+duration=6127.0
+";
+        let (codec, fps) = parse_video_stream_facts(report);
+        assert_eq!(codec.as_deref(), Some("H.264"));
+        assert!((fps.unwrap() - 23.976024).abs() < 0.0001);
+    }
+
+    #[test]
+    fn a_pace_comes_from_the_average_first_and_the_nominal_rate_where_there_is_none() {
+        assert_eq!(
+            parse_frame_rate("24000/1001").map(|rate| rate.round()),
+            Some(24.0)
+        );
+        assert_eq!(parse_frame_rate("30"), Some(30.0));
+        assert_eq!(parse_frame_rate("0/0"), None);
+        assert_eq!(parse_frame_rate("N/A"), None);
+        assert_eq!(parse_frame_rate("0"), None);
+
+        let report = "\
+codec_name=vp9
+codec_type=video
+r_frame_rate=90000/3001
+avg_frame_rate=0/0
+";
+        let (codec, fps) = parse_video_stream_facts(report);
+        assert_eq!(codec.as_deref(), Some("VP9"));
+        assert!((fps.unwrap() - 29.99).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_file_with_no_picture_stream_answers_no_codec_and_no_pace() {
+        let report = "\
+codec_name=aac
+codec_type=audio
+sample_rate=44100
+duration=120.0
+";
+        assert_eq!(parse_video_stream_facts(report), (None, None));
+    }
+
+    #[test]
+    fn a_video_codec_is_named_the_way_a_person_reads_it_and_in_capitals_otherwise() {
+        assert_eq!(video_codec_label("h264"), "H.264");
+        assert_eq!(video_codec_label("hevc"), "H.265");
+        assert_eq!(video_codec_label("av1"), "AV1");
+        assert_eq!(video_codec_label("mpeg4"), "MPEG-4");
+        assert_eq!(video_codec_label("weird_codec"), "WEIRD_CODEC");
+    }
 }

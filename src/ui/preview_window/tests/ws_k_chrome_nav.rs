@@ -27,6 +27,7 @@ fn banded_video_pin(content: ScreenRegion, from: f64) -> PinnedPreview {
     PinnedPreview {
         path: PathBuf::from("ws-k-chrome-nav.mkv"),
         hover_facts: None,
+        info: PinInfo::default(),
         content,
         bound: Some(400),
         zoom: None,

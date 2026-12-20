@@ -22,6 +22,7 @@ use super::ids::{
     ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+    ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
     ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
@@ -35,15 +36,16 @@ use super::ids::{
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
-    AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinMinimizeTo,
-    PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale,
-    ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS,
+    AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinInfoMode,
+    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode,
+    PreviewScale, ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS,
     DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
-    DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_MINIMIZE_TO,
-    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
-    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE,
-    DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OUT_OF_FOCUS,
-    DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
+    DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE,
+    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
+    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
+    DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
+    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE,
+    DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -548,6 +550,55 @@ pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
         &pin_ctrl_right_click_menu_label(),
     );
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, &crate::lang::tr!("tray.qol"));
+}
+
+/// What one `Info` mode row is called, with the answer the app starts at marked as the default
+/// (see `default_label` and `PinInfoMode`).
+pub(super) fn pin_info_mode_label(mode: PinInfoMode) -> String {
+    let label = match mode {
+        PinInfoMode::FilenameOnly => crate::lang::tr!("tray.info.filename_only"),
+        PinInfoMode::Standard => crate::lang::tr!("tray.info.standard"),
+        PinInfoMode::Verbose => crate::lang::tr!("tray.info.verbose"),
+    };
+
+    default_label(&label, mode == DEFAULT_PIN_INFO_MODE)
+}
+
+/// The `Info` submenu: how much a pinned window's caption says after the file's name, hung
+/// under `Pin Mode` below `QoL`. Its three rows are one radio group: `Filename Only`, the caption
+/// as it has always been; `Standard` (the default), the file's kind, size and own shape; and
+/// `Verbose`, those and the more the file states about itself (see `PinInfoMode`).
+pub(super) fn append_pin_info_menu(parent: HMENU, mode: PinInfoMode) {
+    let Some(menu_guard) = MenuGuard::new() else {
+        return;
+    };
+    let menu = menu_guard.handle();
+    for (choice, id) in [
+        (PinInfoMode::FilenameOnly, ID_TRAY_PIN_INFO_FILENAME_ONLY),
+        (PinInfoMode::Standard, ID_TRAY_PIN_INFO_STANDARD),
+        (PinInfoMode::Verbose, ID_TRAY_PIN_INFO_VERBOSE),
+    ] {
+        append_labeled_item(menu, MF_STRING, id, &pin_info_mode_label(choice));
+    }
+    let _ = unsafe {
+        CheckMenuRadioItem(
+            menu,
+            ID_TRAY_PIN_INFO_FILENAME_ONLY as u32,
+            ID_TRAY_PIN_INFO_VERBOSE as u32,
+            match mode {
+                PinInfoMode::FilenameOnly => ID_TRAY_PIN_INFO_FILENAME_ONLY as u32,
+                PinInfoMode::Standard => ID_TRAY_PIN_INFO_STANDARD as u32,
+                PinInfoMode::Verbose => ID_TRAY_PIN_INFO_VERBOSE as u32,
+            },
+            MF_BYCOMMAND.0,
+        )
+    };
+    let _ = append_translated_submenu(
+        parent,
+        MF_STRING,
+        menu_guard,
+        &crate::lang::tr!("tray.info"),
+    );
 }
 
 /// What a `Shortcuts` mode row is called, with the answer the app starts at marked as the

@@ -43,6 +43,39 @@ pub(super) static VIDEO_GEOMETRY_CACHE: Lazy<
     ))
 });
 
+/// What the probe read of a film's first picture stream beyond its shape: the codec's own name
+/// and the pace it plays at, for the facts a caption's verbose mode says.
+///
+/// Held beside the geometry rather than inside it so a geometry a test builds by hand stays a
+/// geometry — the two are the same answer's halves, keyed the same way, and a file probed again
+/// replaces both.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct VideoStreamFacts {
+    pub(super) codec: Option<String>,
+    pub(super) fps: Option<f64>,
+}
+
+pub(super) static VIDEO_STREAM_FACTS: Lazy<
+    Mutex<crate::cache::BoundedCache<VideoGeometryKey, VideoStreamFacts>>,
+> = Lazy::new(|| {
+    Mutex::new(crate::cache::BoundedCache::new(
+        VIDEO_GEOMETRY_CACHE_MAX_ENTRIES,
+    ))
+});
+
+/// What the probe already read of a film's picture stream, from the cache and nothing else: the
+/// answer a caption's facts are taken from at a pin's take-up, and `None` where the file has not
+/// been probed or has no answer of its own.
+pub(super) fn cached_video_stream_facts(path: &Path) -> Option<VideoStreamFacts> {
+    let key = VideoGeometryKey {
+        path: path.to_path_buf(),
+        version: file_version(path),
+    };
+
+    let mut cache = VIDEO_STREAM_FACTS.lock().ok()?;
+    cache.get(&key).cloned()
+}
+
 /// The geometry cache's own guard, a poisoned lock included.
 ///
 /// What is behind it is a map of facts — a shape, a crop, the answer that there is neither —

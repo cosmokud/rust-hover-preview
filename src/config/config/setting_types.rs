@@ -1352,6 +1352,49 @@ pub const DEFAULT_PIN_OPEN_KEY: &str = "enter";
 /// What a pinned window's minimize button puts it away as, unless the configuration says
 /// otherwise.
 ///
+/// How much a pinned window's caption says after the file's name: nothing but the name, the
+/// facts a file list would show, or those and the facts read out of the file itself (see
+/// `Pin Mode -> Info`).
+///
+/// It is the caption's own business rather than the file's: the same file pinned says its name
+/// and its size, or its name alone, at the user's taste — and the mode is read on every paint of
+/// the strip, so a pin already up answers the row the moment it moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PinInfoMode {
+    /// The file's name and nothing else, which is what every caption said before this setting.
+    FilenameOnly,
+    /// The kind, the size, and the picture or film's own size and length where the file has them.
+    Standard,
+    /// The same, and what more the file states: an aspect ratio, a film's codec and pace, a
+    /// picture's bit depth and pixel format, an EXIF summary, and the file's modified date.
+    Verbose,
+}
+
+impl PinInfoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FilenameOnly => "filename_only",
+            Self::Standard => "standard",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no mode.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "filename_only" | "filename only" | "name" | "off" | "none" => Some(Self::FilenameOnly),
+            "standard" | "default" | "normal" => Some(Self::Standard),
+            "verbose" | "full" | "detailed" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+}
+
+/// What a pinned window's caption says after the file's name unless the configuration says
+/// otherwise: the standard set of facts, so a caption says what the file is and how large it is
+/// without being asked.
+pub const DEFAULT_PIN_INFO_MODE: PinInfoMode = PinInfoMode::Standard;
+
 /// A pin is a window the user put there, and a caption's minimize is how it is put away for a
 /// while. There are two places it can go, and they are two different things to want: `Bubble`
 /// leaves a small round mark on the desktop where the window stood — a preview put down for a

@@ -61,14 +61,15 @@ use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
     append_background_menu, append_bitmap_scale_menu, append_codecs_menu,
     append_document_scale_menu, append_engine_idle_menu, append_labeled_item, append_loop_item,
-    append_metadata_menu, append_office_engine_menu, append_pin_mode_menu, append_pin_nav_menu,
-    append_pin_qol_menu, append_pin_seek_menu_renamed, append_pin_shortcuts_menu,
-    append_playlist_menu, append_seek_menu_renamed, append_shuffle_item, append_tick_menu,
-    append_translated_submenu, append_video_engine_menu, cache_size_label, decode_budget_label,
-    default_label, enable_preview_label, pin_minimize_label, pin_only_mode_label,
-    pin_out_of_focus_label, pin_scaling_label, pin_update_label, preview_mode_label,
-    remember_volume_label, system_menu_label, timing_delay_menu, toggle_key_menu_label,
-    toggle_key_target_label, update_available_label, MenuGuard, MF_RADIOCHECK,
+    append_metadata_menu, append_office_engine_menu, append_pin_info_menu, append_pin_mode_menu,
+    append_pin_nav_menu, append_pin_qol_menu, append_pin_seek_menu_renamed,
+    append_pin_shortcuts_menu, append_playlist_menu, append_seek_menu_renamed, append_shuffle_item,
+    append_tick_menu, append_translated_submenu, append_video_engine_menu, cache_size_label,
+    decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
+    pin_only_mode_label, pin_out_of_focus_label, pin_scaling_label, pin_update_label,
+    preview_mode_label, remember_volume_label, system_menu_label, timing_delay_menu,
+    toggle_key_menu_label, toggle_key_target_label, update_available_label, MenuGuard,
+    MF_RADIOCHECK,
 };
 
 use crate::app::seam::{send_preview, PreviewMessage};
@@ -661,6 +662,11 @@ pub(super) unsafe fn populate_context_menu(
     // asked for with `Ctrl`+right-click and a plain right-click navigates instead (see
     // `append_pin_qol_menu`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
+
+    // The `Info` submenu below `QoL`: how much a pinned window's caption says after the file's
+    // name — nothing but the name, the standard set of facts, or the verbose set (see
+    // `append_pin_info_menu` and `PinInfoMode`).
+    append_pin_info_menu(pin_menu, snap.pin_info_mode);
 
     // The row names no key: the pin key is named on **Preview Mode → Pin Mode Only** instead
     // (see `pin_only_mode_label`).

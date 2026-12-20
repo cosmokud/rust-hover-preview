@@ -2,6 +2,10 @@
 
 ## [0.6.14] - Unreleased
 
+### Added
+
+- **`Pin Mode → Info` — how much a pinned window's caption says after the file's name.** **Filename Only** keeps the caption as it was; **Standard** (the default) follows the name with the file's `Preview Types` category and what it is, how large it is, its own pixel shape where the layout already measured one, and a film's length — `photo.jpg · Image · 12.4 MB · 4032 × 3024`, `clip.mp4 · Video · 1.4 GB · 1920 × 1080 · 1:42:07`; **Verbose** adds the aspect ratio, a film's codec, pace and average bit rate (from the probe the preview already runs, FFprobe or the media stack's own header), a picture's bit depth and pixel format and its EXIF line (camera, lens, focal length, aperture, shutter, ISO — read from the compact facts the metadata reader already parses for the file), and the modified date, always last. Only facts that apply to the file are said, and the facts are gathered once when the file is taken up or swapped in and formatted on the paint of the caption — no extra read of the file belongs to the standard set, the verbose extras are read off the paint when the mode first asks for them, and the details are given up whole before the name is ever cut shorter, drawn in the strip's numbers' ink after the whole name. Written `pin_info_mode` (`filename_only`/`standard`/`verbose`, default `standard`) in `config.ini`. The labels are translated in every bundled language.
+
 ## [0.6.13] - 2026-12-20
 
 ### Added

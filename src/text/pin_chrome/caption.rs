@@ -224,6 +224,12 @@ pub(crate) enum CaptionButton {
 /// text that cannot be written to.
 pub(crate) struct Caption<'a> {
     pub(crate) title: &'a str,
+    /// What the caption says after the file's name — its kind, its size, its shape and the rest
+    /// the `Pin Mode → Info` mode names — or nothing where the mode is `Filename Only` or the
+    /// file has nothing more to say. Drawn in the strip's numbers' ink after the whole name, and
+    /// given up whole where the room beside the name will not take it: the name is the one part
+    /// of a caption that is never cut for a fact about the file.
+    pub(crate) detail: &'a str,
     pub(crate) maximized: bool,
     /// Whether this pin is a page of text, which is the one kind whose caption says **Read only**.
     ///
@@ -682,6 +688,7 @@ pub(crate) fn paint_caption(
         surface,
         palette,
         title,
+        caption.detail,
         name_right,
         scale,
         spinner_inset(caption.loading, scale),
@@ -712,6 +719,7 @@ pub(crate) fn paint_caption(
             height: surface.height,
             dpi,
             title: caption.title.to_string(),
+            detail: caption.detail.to_string(),
             maximized: caption.maximized,
             read_only: caption.read_only,
             maximizable: caption.maximizable,
@@ -756,6 +764,7 @@ struct CaptionStrip {
     height: u32,
     dpi: u32,
     title: String,
+    detail: String,
     maximized: bool,
     read_only: bool,
     maximizable: bool,
@@ -796,6 +805,7 @@ impl CaptionStrip {
             && self.height == surface.height
             && self.dpi == dpi
             && self.title == caption.title
+            && self.detail == caption.detail
             && self.maximized == caption.maximized
             && self.read_only == caption.read_only
             && self.maximizable == caption.maximizable
@@ -1034,10 +1044,17 @@ pub(super) fn paint_glyph(
     }
 }
 
+/// How much room the caption's details keep from the name they follow, in logical pixels:
+/// two spaces' worth at the caption's own face, so a name that ends where the first fact begins
+/// is two runs rather than one word.
+const TITLE_DETAIL_GAP_PIXELS: f32 = 10.0;
+
+#[allow(clippy::too_many_arguments)] // The name, its facts, the strip's palette and the room are one drawing.
 fn paint_title(
     surface: &DibSurface,
     palette: &ChromePalette,
     title: &str,
+    detail: &str,
     available_right: i32,
     scale: f32,
     inset: i32,
@@ -1051,11 +1068,7 @@ fn paint_title(
     }
 
     let style = caption_style(palette.foreground);
-
-    let fitted = fit_title(surface, &style, title, right - left, scale);
-    if fitted.is_empty() {
-        return;
-    }
+    let available = right - left;
 
     // ExtTextOut draws from the top of a text cell, so the title is centered by giving the
     // run a box the height of the cell rather than the whole caption.
@@ -1070,6 +1083,49 @@ fn paint_title(
         right,
         bottom: (top + cell).min(surface.height as i32),
     };
+
+    // **The facts follow the name, and are dropped before the name is cut.** They are only
+    // drawn where the whole name and the whole run of facts fit beside it: a caption narrow
+    // enough to cut either is one that says what the file is called and nothing more, which is
+    // what every caption said before the setting existed. The same is true of a name that is
+    // already longer than its room — the facts are not cut into a half fact about the file.
+    let gap = text_paint::scaled(TITLE_DETAIL_GAP_PIXELS as i32, scale).max(1);
+    if !detail.is_empty() {
+        let title_width = measure_text(surface, &style, title, scale);
+        let detail_style = caption_style(palette.number);
+        let detail_width = measure_text(surface, &detail_style, detail, scale);
+
+        if title_width > 0 && title_width + gap + detail_width <= available {
+            let mut painter = text_paint::RunPainter::new(surface, scale);
+            painter.draw(
+                title,
+                left + 1,
+                rect,
+                &style,
+                palette.foreground,
+                palette.background,
+            );
+            let detail_left = left + title_width + gap;
+            painter.draw(
+                detail,
+                detail_left + 1,
+                RECT {
+                    left: detail_left,
+                    right,
+                    ..rect
+                },
+                &detail_style,
+                palette.number,
+                palette.background,
+            );
+            return;
+        }
+    }
+
+    let fitted = fit_title(surface, &style, title, available, scale);
+    if fitted.is_empty() {
+        return;
+    }
 
     let mut painter = text_paint::RunPainter::new(surface, scale);
     painter.draw(

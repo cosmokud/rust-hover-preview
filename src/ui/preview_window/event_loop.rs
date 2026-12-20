@@ -3358,6 +3358,10 @@ pub fn run_preview_window() {
                                 // again, at the size the reader put it to (see
                                 // `redraw_pinned_page`).
                                 (true, ..) => {
+                                    // A mode moved under a pin already up: the verbose facts
+                                    // its caption now asks for are read here, off the paint
+                                    // (see `refresh_pin_info`).
+                                    refresh_pin_info();
                                     redraw_pinned_page(hwnd, None);
                                     refresh_requested = true
                                 }

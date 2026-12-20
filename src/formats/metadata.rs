@@ -25,10 +25,12 @@
 //! already baked into the rendered picture (a JPEG) or are the raw developer's recipe for
 //! one (a raw), and applying them twice is a wrong picture rather than a more faithful one.
 
+use once_cell::sync::Lazy;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
 
 /// How much of the front of a file is read for metadata.
 pub(crate) const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
@@ -189,7 +191,7 @@ impl<'a> Window<'a> {
 /// with nothing rather than an error: metadata is a bonus, never a reason to refuse a
 /// preview.
 pub(crate) fn read(path: &Path) -> Metadata {
-    let Some(data) = front(path) else {
+    let Some((data, key)) = front(path) else {
         return Metadata::default();
     };
 
@@ -215,17 +217,120 @@ pub(crate) fn read(path: &Path) -> Metadata {
     // PSD's IRB, a file whose container this reader does not know at all.
     scan_for_embedded(&data, &mut metadata);
 
+    // The compact form a caption's verbose facts read is kept beside the parse that was already
+    // made — one pass over the front, so asking for it later is a lookup rather than a second
+    // read of the file.
+    if let Ok(mut memo) = COMPACT_FACTS.lock() {
+        memo.insert(key, compact_facts_of(&metadata, &data));
+    }
+
     metadata
 }
 
-/// The front of the file, bounded by [`MAX_METADATA_BYTES`].
-fn front(path: &Path) -> Option<Vec<u8>> {
+/// The front of the file, bounded by [`MAX_METADATA_BYTES`], with the version it was read at
+/// beside it — the key the compact facts are held under.
+fn front(path: &Path) -> Option<(Vec<u8>, crate::formats::head::Key)> {
     let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
-    let take = usize::try_from(length.min(MAX_METADATA_BYTES as u64)).ok()?;
+    let metadata = file.metadata().ok()?;
+    let key = crate::formats::head::Key::of_metadata(path, &metadata);
+    let take = usize::try_from(metadata.len().min(MAX_METADATA_BYTES as u64)).ok()?;
     let mut data = vec![0u8; take];
     file.read_exact(&mut data).ok()?;
-    Some(data)
+    Some((data, key))
+}
+
+/// What a caption's verbose facts need about a file, in the compact form they are shown in: a
+/// one-line EXIF summary and a picture's bit depth and pixel format.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompactFacts {
+    pub(crate) exif: Option<String>,
+    pub(crate) pixel_format: Option<String>,
+}
+
+/// Entries the compact facts hold before the cache is emptied: what a folder of pins is walked
+/// through, and small enough that every entry is a few short strings.
+const COMPACT_FACTS_MAX_ENTRIES: usize = 256;
+
+static COMPACT_FACTS: Lazy<
+    Mutex<crate::cache::BoundedCache<crate::formats::head::Key, CompactFacts>>,
+> = Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(COMPACT_FACTS_MAX_ENTRIES)));
+
+/// The compact facts about the file at `path`, read once per version of it: the parse
+/// [`read`] makes fills the memo, and a miss does that parse here.
+///
+/// It is asked at a pin's take-up for the caption's verbose mode, off the paint of the strip: a
+/// hit is a lock and a lookup, and a miss is the same bounded read the preview's own load makes.
+pub(crate) fn compact_facts(path: &Path) -> CompactFacts {
+    let key = crate::formats::head::key(path);
+    if let Some(held) = COMPACT_FACTS
+        .lock()
+        .ok()
+        .and_then(|mut memo| memo.get(&key).cloned())
+    {
+        return held;
+    }
+
+    let _ = read(path);
+
+    COMPACT_FACTS
+        .lock()
+        .ok()
+        .and_then(|mut memo| memo.get(&key).cloned())
+        .unwrap_or_default()
+}
+
+fn compact_facts_of(metadata: &Metadata, front: &[u8]) -> CompactFacts {
+    CompactFacts {
+        exif: metadata.exif.as_ref().and_then(exif_summary),
+        pixel_format: crate::formats::image_format::pixel_format(front),
+    }
+}
+
+/// A camera's own facts as one short line: what a person reads to tell one photograph from
+/// another, in the order a person says them — the camera, the lens, the focal length, the
+/// aperture, the shutter and the ISO. Whatever the file does not carry is left out.
+fn exif_summary(exif: &Exif) -> Option<String> {
+    let row = |name: &str| {
+        exif.rows
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let make = row("Make");
+    let model = row("Model");
+    match (make, model) {
+        (Some(make), Some(model))
+            if model
+                .to_ascii_lowercase()
+                .starts_with(&make.to_ascii_lowercase()) =>
+        {
+            parts.push(model.to_string())
+        }
+        (Some(make), Some(model)) => parts.push(format!("{make} {model}")),
+        (None, Some(model)) => parts.push(model.to_string()),
+        (Some(make), None) => parts.push(make.to_string()),
+        _ => {}
+    }
+    if let Some(lens) = row("Lens") {
+        parts.push(lens.to_string());
+    }
+    if let Some(focal) = row("Focal Length") {
+        parts.push(focal.to_string());
+    }
+    if let Some(aperture) = row("Aperture") {
+        parts.push(aperture.to_string());
+    }
+    if let Some(exposure) = row("Exposure") {
+        parts.push(exposure.to_string());
+    }
+    if let Some(iso) = row("ISO") {
+        parts.push(format!("ISO {iso}"));
+    }
+
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,7 +1566,7 @@ impl FileFacts {
     }
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub(crate) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -1474,6 +1579,17 @@ fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
+}
+
+/// The calendar date a file's own clock names, in the one spelling the details card's clock
+/// uses (`YYYY-MM-DD`, UTC) without the time of day a caption's strip has no room for.
+pub(crate) fn human_date(time: std::time::SystemTime) -> String {
+    let Ok(since) = time.duration_since(std::time::UNIX_EPOCH) else {
+        return String::new();
+    };
+    let days = (since.as_secs() as i64).div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}")
 }
 
 fn human_time(time: std::time::SystemTime) -> String {

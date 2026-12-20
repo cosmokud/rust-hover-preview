@@ -668,6 +668,7 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
         if let Some(palette) = palette.as_ref() {
             let caption = pin_chrome::Caption {
                 title: &paint.title,
+                detail: &paint.detail,
                 maximized: paint.maximized,
                 read_only: paint.read_only,
                 maximizable: paint.maximizable,
@@ -1109,6 +1110,9 @@ pub(super) struct PinnedPaint {
     pub(super) bar: bool,
     pub(super) dpi: u32,
     pub(super) title: String,
+    /// What the caption says after the file's name, as the `Pin Mode → Info` mode asks for it (see
+    /// `pin_info`): nothing for `Filename Only` and for a file with nothing more to say.
+    pub(super) detail: String,
     /// Whether this pin is a page of text, which is the one kind whose caption says **Read only**.
     /// It is read out of the media here rather than asked at the paint, so that the strip is drawn
     /// from the same answer the press road is given (see `pin_chrome::Caption::read_only`).
@@ -1209,6 +1213,9 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
     let full_mode = full_mode_button_offered().then(the_pinned_document_is_full);
     let document_viewer =
         current_media_type() == Some(MediaType::Pdf) && the_pinned_document_is_full();
+    // The mode the caption's facts are formatted against, read before the pin's lock is taken: a
+    // setting read under that lock is a lock order no other reader keeps.
+    let info_mode = current_pin_info_mode();
     let mut paint = {
         let pinned = pin_state()?;
         let pin = pinned.pin()?;
@@ -1249,6 +1256,9 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_default(),
+            // Formatted from the facts captured when the pin took its file up, against the mode
+            // the setting names now, so no read of the file happens on a paint (see `PinInfo`).
+            detail: pin.info.detail_in(info_mode),
             // A page of text and nothing else: a picture, a film, a sound's card and a bubble are
             // not read-only, and a pill on one of them would be a caption telling the reader
             // something that is not true of the file in it.

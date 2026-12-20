@@ -290,6 +290,11 @@ define_tray_ids! {
     ID_TRAY_PIN_NAV_OTHERS_ALL : 1,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY : 1,
     ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU : 1,
+    // The `Pin Mode → Info` submenu: how much a pin's caption says after the file's name. The
+    // three answers share one radio group, so they stay adjacent for `CheckMenuRadioItem`.
+    ID_TRAY_PIN_INFO_FILENAME_ONLY : 1,
+    ID_TRAY_PIN_INFO_STANDARD : 1,
+    ID_TRAY_PIN_INFO_VERBOSE : 1,
     ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE : 1,
     ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY : 1,
     ID_TRAY_PIN_SHORTCUTS_IN_FOCUS_ONLY : 1,
