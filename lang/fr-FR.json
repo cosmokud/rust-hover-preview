@@ -217,7 +217,7 @@
   "tip.window_mode.0": "Le cadre propre du programme est conservé et toute la fenêtre est dessinée, cadre compris.",
   "tip.window_mode.1": "Le cadre est retiré et seule la zone cliente est dessinée, de sorte que l'image est le document et rien d'autre.",
   "tray.affect_always_on_top": "Affecter Toujours au premier plan",
-  "tray.affect_detached_window": "Affecter la fenêtre détachée",
+  "tray.affect_detached_window": "Partagé entre les fenêtres",
   "tray.animated_image_memory": "Image animée",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Activé",

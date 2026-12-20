@@ -1151,7 +1151,7 @@ pub const DEFAULT_PIN_ALWAYS_ON_TOP: bool = true;
 
 /// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
 /// window of its own keeps the answer it was detached with until `Pin Mode → Always on Top →
-/// Affect Detached Window` says otherwise (see `pin_always_on_top_for`).
+/// Shared Across Windows` says otherwise (see `pin_always_on_top_for`).
 pub const DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW: bool = false;
 
 /// Whether a pin is shown another file while it is up unless the configuration says otherwise:

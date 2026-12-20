@@ -111,7 +111,7 @@ fn an_older_file_is_brought_up_and_stamped() {
     );
 }
 
-/// A file written before `Affect Detached Window` existed reads the row off: an older file is
+/// A file written before `Shared Across Windows` existed reads the row off: an older file is
 /// brought up without the key being given a value of its own, and a detached window keeps the
 /// answer it was detached with.
 #[test]

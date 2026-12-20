@@ -3530,7 +3530,7 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
     let (x, y) = a_sound_window_button_point(&sound_pin(), CardControl::AlwaysOnTop);
     let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
 
-    // Detached, Affect Detached Window off: only the window's own answer moves.
+    // Detached, Shared Across Windows off: only the window's own answer moves.
     {
         let _detached = DetachedWindowForTheTest::detached_with(true);
         crate::app::seam::take_tray_messages();
@@ -3582,7 +3582,7 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
         assert_eq!(the_pressed_control(), None, "and the button is let go of");
     }
 
-    // Detached, Affect Detached Window on: the button asks the tray and the global setting
+    // Detached, Shared Across Windows on: the button asks the tray and the global setting
     // flips for the detached window to follow.
     {
         let _detached = DetachedWindowForTheTest::detached_with(true);
@@ -3600,7 +3600,7 @@ fn a_detached_sounds_always_on_top_button_moves_only_its_own_answer_unless_affec
                 message,
                 crate::app::seam::TrayMessage::TogglePinAlwaysOnTop
             )),
-            "with Affect Detached Window on the button asks the tray to flip the setting"
+            "with Shared Across Windows on the button asks the tray to flip the setting"
         );
         crate::shell::tray::toggle_pin_always_on_top();
         assert!(

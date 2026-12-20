@@ -768,7 +768,7 @@ pub(super) fn pin_shortcuts_prioritize() -> bool {
 }
 
 /// Whether a pinned window stays always on top of other windows, as the configuration has it
-/// for this window: a detached window with `Affect Detached Window` off keeps the answer it was
+/// for this window: a detached window with `Shared Across Windows` off keeps the answer it was
 /// detached with, and every other window follows the setting.
 pub(crate) fn pin_always_on_top_for(config: &crate::config::config::AppConfig) -> bool {
     if crate::app::detach::is_detached() && !config.pin_always_on_top_affect_detached_window {
@@ -794,7 +794,7 @@ pub fn pin_always_on_top() -> bool {
 }
 
 /// Whether `Always on Top` reaches a detached window as well as a normal pin, from
-/// `Pin Mode → Always on Top → Affect Detached Window`.
+/// `Pin Mode → Always on Top → Shared Across Windows`.
 pub(crate) fn pin_always_on_top_affects_detached() -> bool {
     CONFIG
         .lock()
@@ -804,7 +804,7 @@ pub(crate) fn pin_always_on_top_affects_detached() -> bool {
 
 /// Toggle `Always on Top` from the pin's own caption button or a sound card's button.
 ///
-/// A detached window with `Affect Detached Window` off moves only its own answer and asks its
+/// A detached window with `Shared Across Windows` off moves only its own answer and asks its
 /// own loop for a repaint: the setting is the tray's, and a window of its own is not one the
 /// tray's pin rows reach. Everywhere else the toggle travels to the tray as it always has.
 pub(super) fn toggle_pin_always_on_top_from_the_pin() {

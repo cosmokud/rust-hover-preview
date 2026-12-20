@@ -217,7 +217,7 @@
   "tip.window_mode.0": "Собственная рамка программы сохраняется, и рисуется всё окно вместе с рамкой.",
   "tip.window_mode.1": "Рамка снимается, и рисуется только клиентская область, так что на изображении только документ и ничего больше.",
   "tray.affect_always_on_top": "Затрагивать «Поверх всех окон»",
-  "tray.affect_detached_window": "Затрагивать откреплённое окно",
+  "tray.affect_detached_window": "Общий для всех окон",
   "tray.animated_image_memory": "Анимированные изображения",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Включено",

@@ -217,7 +217,7 @@
   "tip.window_mode.0": "Khung riêng của chương trình được giữ và toàn bộ cửa sổ được vẽ, kể cả khung.",
   "tip.window_mode.1": "Khung bị bỏ và chỉ vùng khách được vẽ, nên hình ảnh là tài liệu và không gì khác.",
   "tray.affect_always_on_top": "Áp dụng cho Luôn ở trên cùng",
-  "tray.affect_detached_window": "Áp dụng cho Cửa sổ đã tách",
+  "tray.affect_detached_window": "Dùng chung giữa các cửa sổ",
   "tray.animated_image_memory": "Ảnh động",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Đang bật",

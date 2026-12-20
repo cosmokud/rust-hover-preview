@@ -411,7 +411,7 @@ pub(super) unsafe fn populate_context_menu(
     let pin_menu = pin_menu_guard.handle();
     // The `Always on Top` submenu: whether a pin stays over other windows, and the switch
     // under it that says whether that also reaches a detached window — a window of its own
-    // keeps the answer it was detached with unless `Affect Detached Window` says otherwise
+    // keeps the answer it was detached with unless `Shared Across Windows` says otherwise
     // (see `pin_always_on_top_for`).
     let always_on_top_guard = MenuGuard::new()?;
     let always_on_top_menu = always_on_top_guard.handle();

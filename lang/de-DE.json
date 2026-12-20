@@ -217,7 +217,7 @@
   "tip.window_mode.0": "Der eigene Rahmen des Programms bleibt erhalten und das ganze Fenster wird gezeichnet, Rahmen inklusive.",
   "tip.window_mode.1": "Der Rahmen wird entfernt und nur der Clientbereich wird gezeichnet, sodass das Bild das Dokument ist und nichts anderes.",
   "tray.affect_always_on_top": "Immer im Vordergrund einbeziehen",
-  "tray.affect_detached_window": "Gelöstes Fenster einbeziehen",
+  "tray.affect_detached_window": "Fensterübergreifend geteilt",
   "tray.animated_image_memory": "Animiertes Bild",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Aktiviert",

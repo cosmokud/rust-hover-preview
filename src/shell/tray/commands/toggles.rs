@@ -485,7 +485,7 @@ pub fn toggle_pin_always_on_top() {
 }
 
 /// Whether `Always on Top` also reaches a detached window, from
-/// `Pin Mode → Always on Top → Affect Detached Window`.
+/// `Pin Mode → Always on Top → Shared Across Windows`.
 ///
 /// A detached window reads the row off its own configuration reload, and a normal pin is
 /// untouched by it, so nothing on screen is rebuilt here.

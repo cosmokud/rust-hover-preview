@@ -217,7 +217,7 @@
   "tip.window_mode.0": "保留程式自身的邊框，繪製整個視窗，包含邊框。",
   "tip.window_mode.1": "去除邊框，只繪製工作區，因此畫面就是文件本身。",
   "tray.affect_always_on_top": "同時影響一律最上層",
-  "tray.affect_detached_window": "同時影響分離視窗",
+  "tray.affect_detached_window": "跨視窗共用",
   "tray.animated_image_memory": "動畫圖片",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "啟用",

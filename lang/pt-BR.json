@@ -217,7 +217,7 @@
   "tip.window_mode.0": "A própria moldura do programa é mantida e toda a janela é desenhada, incluindo a moldura.",
   "tip.window_mode.1": "A moldura é removida e apenas a área de cliente é desenhada, então a imagem é o documento e nada mais.",
   "tray.affect_always_on_top": "Afetar Sempre no Topo",
-  "tray.affect_detached_window": "Afetar Janela Desanexada",
+  "tray.affect_detached_window": "Compartilhado entre janelas",
   "tray.animated_image_memory": "Imagem Animada",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Ativado",

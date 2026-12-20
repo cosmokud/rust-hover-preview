@@ -217,7 +217,7 @@
   "tip.window_mode.0": "プログラム自身のフレームを保持し、フレームを含めたウィンドウ全体を描画します。",
   "tip.window_mode.1": "フレームを取り除き、クライアント領域のみを描画します。そのため画像はドキュメントだけになります。",
   "tray.affect_always_on_top": "常に最前面にも適用",
-  "tray.affect_detached_window": "切り離したウィンドウにも適用",
+  "tray.affect_detached_window": "ウィンドウ間で共有",
   "tray.animated_image_memory": "アニメーション画像",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "有効",

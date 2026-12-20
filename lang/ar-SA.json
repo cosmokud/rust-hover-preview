@@ -217,7 +217,7 @@
   "tip.window_mode.0": "يُحتفظ بإطار البرنامج نفسه وتُرسم النافذة كاملة، بما فيها الإطار.",
   "tip.window_mode.1": "يُجرّد الإطار وتُرسم منطقة العميل فقط، لذا الصورة هي المستند ولا شيء غير ذلك.",
   "tray.affect_always_on_top": "التأثير على دائمًا في الأعلى",
-  "tray.affect_detached_window": "التأثير على النافذة المفصولة",
+  "tray.affect_detached_window": "مشترك عبر النوافذ",
   "tray.animated_image_memory": "صورة متحركة",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "مفعّل",

@@ -154,7 +154,7 @@ pub struct AppConfig {
     /// Whether `Always on Top` also reaches a detached window: off where the app starts, so a
     /// window of its own keeps the answer it was detached with until the row beneath `Enable`
     /// is ticked (see `DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW` and
-    /// `Pin Mode → Always on Top → Affect Detached Window`).
+    /// `Pin Mode → Always on Top → Shared Across Windows`).
     pub pin_always_on_top_affect_detached_window: bool,
     /// The key that pins the preview on screen, by name — the same spellings the
     /// trigger key accepts, since both are read by the same table.

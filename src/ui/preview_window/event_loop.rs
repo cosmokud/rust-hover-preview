@@ -6634,7 +6634,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
 }
 
 unsafe fn apply_pin_topmost_change(hwnd: HWND) {
-    // A detached window with `Affect Detached Window` off keeps the answer it had: remember it
+    // A detached window with `Shared Across Windows` off keeps the answer it had: remember it
     // here so switching the row off does not snap the window back to its detach-time state.
     if crate::app::detach::is_detached() {
         crate::app::detach::remember_the_detached_windows_always_on_top(pin_always_on_top());
@@ -7289,7 +7289,7 @@ mod config_reload_tests {
         assert_eq!(reloaded.preview_scale, PreviewScale::Percent(50));
     }
 
-    /// **A detached window follows the setting only when `Affect Detached Window` is on.** With
+    /// **A detached window follows the setting only when `Shared Across Windows` is on.** With
     /// the row off its own remembered answer stands against a global flip; with the row on a
     /// global flip reaches it; and switching the row either way changes the effective value
     /// whenever the global setting and the window's own answer differ.
@@ -7327,7 +7327,7 @@ mod config_reload_tests {
         let (diff, reloaded) = reload(false, settings(false, true), settings(false, false));
         assert!(
             !diff.pin_always_on_top_changed,
-            "a detached window with Affect Detached Window off ignores a global flip"
+            "a detached window with Shared Across Windows off ignores a global flip"
         );
         assert!(
             !reloaded.pin_always_on_top,
@@ -7339,7 +7339,7 @@ mod config_reload_tests {
         let (diff, reloaded) = reload(false, settings(true, true), settings(true, false));
         assert!(
             diff.pin_always_on_top_changed,
-            "with Affect Detached Window on the global flip reaches the detached window"
+            "with Shared Across Windows on the global flip reaches the detached window"
         );
         assert!(!reloaded.pin_always_on_top);
         assert!(!pin_always_on_top_for(&reloaded));
@@ -7349,7 +7349,7 @@ mod config_reload_tests {
         let (diff, reloaded) = reload(false, settings(false, true), settings(true, true));
         assert!(
             diff.pin_always_on_top_changed,
-            "switching Affect Detached Window on brings the global answer to a window that differs"
+            "switching Shared Across Windows on brings the global answer to a window that differs"
         );
         assert!(reloaded.pin_always_on_top_affect_detached_window);
         assert!(pin_always_on_top_for(&reloaded));

@@ -261,7 +261,7 @@ mod tests {
 
     /// **A detached window keeps the `Always on Top` answer it inherited.** Detaching snapshots
     /// the setting before the flip, so the first tick and every reload after keep the window in
-    /// the band it had until `Affect Detached Window` reaches it or its own button moves it.
+    /// the band it had until `Shared Across Windows` reaches it or its own button moves it.
     #[test]
     fn detaching_remembers_the_always_on_top_answer_it_inherited() {
         let _room = the_room_to_itself();

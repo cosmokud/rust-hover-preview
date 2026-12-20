@@ -217,7 +217,7 @@
   "tip.window_mode.0": "Bingkai program sendiri dipertahankan dan seluruh jendela digambar, termasuk bingkai.",
   "tip.window_mode.1": "Bingkai dilepas dan hanya area klien yang digambar, sehingga gambarnya adalah dokumen dan tidak ada yang lain.",
   "tray.affect_always_on_top": "Pengaruhi Selalu di Atas",
-  "tray.affect_detached_window": "Pengaruhi Jendela Terlepas",
+  "tray.affect_detached_window": "Dibagikan Lintas Jendela",
   "tray.animated_image_memory": "Gambar Animasi",
   "tray.artcraft": "ArtCraft",
   "tray.artcraft_enabled": "Aktif",

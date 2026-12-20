@@ -573,7 +573,7 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     assert_eq!(
         defaults.pin_always_on_top_affect_detached_window,
         crate::config::config::DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW,
-        "`Affect Detached Window` starts where its own default says"
+        "`Shared Across Windows` starts where its own default says"
     );
     assert!(
         !defaults.pin_always_on_top_affect_detached_window,
@@ -2639,7 +2639,7 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
     assert_ne!(
         affect_state & MFS_CHECKED.0,
         0,
-        "Affect Detached Window reflects the snapshot too rather than global CONFIG"
+        "Shared Across Windows reflects the snapshot too rather than global CONFIG"
     );
     let _ = unsafe { DestroyMenu(menu) };
 }
@@ -2856,7 +2856,7 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// `Pin Mode → Always on Top` holds its `Enable` switch, a rule, then `Affect Detached Window`,
+/// `Pin Mode → Always on Top` holds its `Enable` switch, a rule, then `Shared Across Windows`,
 /// each drawing its own setting and carrying an id of its own.
 #[test]
 fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() {
@@ -2909,9 +2909,9 @@ fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() 
             vec![
                 Some("Enable".to_string()),
                 None,
-                Some("Affect Detached Window".to_string()),
+                Some("Shared Across Windows".to_string()),
             ],
-            "the Enable switch, a rule, and Affect Detached Window"
+            "the Enable switch, a rule, and Shared Across Windows"
         );
         assert_eq!(
             unsafe { GetMenuItemID(always_on_top, 0) },
@@ -2921,7 +2921,7 @@ fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() 
         assert_eq!(
             unsafe { GetMenuItemID(always_on_top, 2) },
             ids::ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW as u32,
-            "and Affect Detached Window an id of its own"
+            "and Shared Across Windows an id of its own"
         );
         let separator = unsafe { GetMenuState(always_on_top, 1, MF_BYPOSITION) };
         assert_ne!(
@@ -2937,7 +2937,7 @@ fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() 
         assert_eq!(
             unsafe { GetMenuState(always_on_top, 2, MF_BYPOSITION) } & MF_CHECKED.0,
             if affect { MF_CHECKED.0 } else { MF_UNCHECKED.0 },
-            "and Affect Detached Window draws its own ({affect})"
+            "and Shared Across Windows draws its own ({affect})"
         );
         let _ = unsafe { DestroyMenu(menu) };
     }
