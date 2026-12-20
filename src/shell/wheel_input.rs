@@ -211,16 +211,19 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // Safety: the desktop passes the event's own `MSLLHOOKSTRUCT` in `lParam` of an
                 // `HC_ACTION` call, and it outlives this callback.
                 let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+                let down = wparam.0 == WM_MBUTTONDOWN as usize;
+                // VK_MBUTTON. The preview shortcut is global: a button bound to it is counted
+                // here even in a document's window, and the toggle never swallows the button
+                // (see `key_input::note_toggle_mouse_button`). A button no toggle chord names
+                // costs the chord table one read.
+                crate::shell::key_input::note_toggle_mouse_button(0x04, down);
                 // **A button pressed in a document is the document's.** Our chrome claims input only
                 // on its own strips, so a middle click in Chromium's page turns nothing of ours —
                 // nothing counted and no pin raised or lowered (see `a_documents_window`).
                 // One atomic read when no document viewer is up: a middle click on an ordinary
                 // desktop takes no window lookup at all.
                 if !any_viewer_is_up() || !a_documents_window(unsafe { WindowFromPoint(info.pt) }) {
-                    crate::shell::key_input::note_mouse_button(
-                        0x04, // VK_MBUTTON
-                        wparam.0 == WM_MBUTTONDOWN as usize,
-                    );
+                    crate::shell::key_input::note_mouse_button(0x04, down);
                 }
             }
             WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -232,14 +235,17 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                     2 => 0x06, // VK_XBUTTON2
                     _ => 0,
                 };
-                if vk != 0
-                    && (!any_viewer_is_up()
-                        || !a_documents_window(unsafe { WindowFromPoint(info.pt) }))
-                {
-                    crate::shell::key_input::note_mouse_button(
-                        vk,
-                        wparam.0 == WM_XBUTTONDOWN as usize,
-                    );
+                if vk != 0 {
+                    let down = wparam.0 == WM_XBUTTONDOWN as usize;
+                    // Counted for the preview shortcut whatever window the pointer is in: the
+                    // toggle is global and never swallowed, while the pin gate below is the one
+                    // a document's window stands down.
+                    crate::shell::key_input::note_toggle_mouse_button(vk, down);
+                    if !any_viewer_is_up()
+                        || !a_documents_window(unsafe { WindowFromPoint(info.pt) })
+                    {
+                        crate::shell::key_input::note_mouse_button(vk, down);
+                    }
                 }
             }
             _ => {}

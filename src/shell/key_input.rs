@@ -39,7 +39,7 @@ use crate::shell::explorer_hook::{a_win_key_is_down, the_shift_key_is_down};
 use crate::CONFIG;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
@@ -60,9 +60,9 @@ static PIN_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
 static PIN_SHORTCUTS_PRIORITIZE: AtomicBool = AtomicBool::new(false);
 
 /// The chord the preview shortcut is bound to, packed the same way and read by the hook
-/// for the same reason — and by the toggle poll beside it (see `spawn_toggle_poll`), which
-/// samples each main key here through the same latch so a press the hook is never shown, or a
-/// release it is never shown, is answered by the poll instead.
+/// for the same reason. A mouse button bound here is counted from the mouse hook beside the
+/// keyboard one (see `note_toggle_mouse_button`), because a button never reaches the keyboard
+/// hook.
 static TOGGLE_CHORDS: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
     [const { AtomicU64::new(0) }; crate::shell::key_binding::MAX_ALTERNATIVES];
 
@@ -92,6 +92,11 @@ static TRIGGER_CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
 /// quiet about the pin key long enough for a missed release to be a release.
 static PIN_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The toggle chords' own edge stamp, beside the pin's: the tick's resync of a toggle main
+/// key left marked down (see `resync_toggle_main_down`) is asked only once the hook has
+/// been quiet about the toggle key long enough for a missed release to be a release.
+static TOGGLE_LAST_EDGE_MS: AtomicU64 = AtomicU64::new(0);
+
 /// **A latch nobody lets go of is a preview nobody gets.** A key released while another program had
 /// the foreground, or a hook the OS removed without saying so, leaves a bit standing with nothing
 /// holding it, and the trigger key would hold every preview back for the rest of the run. So a bit
@@ -118,7 +123,17 @@ static TOGGLE_MAIN_DOWN: AtomicU32 = AtomicU32::new(0);
 /// only counted in Explorer read as broken with a pin focused, on the desktop, or in any other
 /// program. It is still never swallowed — the program in front gets its own key beside the
 /// count — and a held key is one press, by the edge rule `note_key_edge` keeps.
+///
+/// A key nothing in the table names is answered on the table's own fast path, before any
+/// companion is read: this runs on every keystroke and every middle or extra button edge of
+/// the desktop. Every edge of a named main key is stamped, which is what tells
+/// `resync_toggle_main_down` whether the hook has been quiet about the shortcut long enough
+/// for a missed release to be a release.
 fn note_toggle_edge(vk: i32, down: bool) -> bool {
+    if main_slots_of(&TOGGLE_CHORDS, vk) == 0 {
+        return false;
+    }
+    TOGGLE_LAST_EDGE_MS.store(this_runs_ms(), Ordering::Release);
     note_key_edge(
         &TOGGLE_CHORDS,
         &TOGGLE_MAIN_DOWN,
@@ -667,6 +682,19 @@ pub(crate) fn note_mouse_button(vk: i32, down: bool) {
     }
 }
 
+/// Count a mouse toggle button's edge the way the keyboard hook counts a key's.
+///
+/// Called from the mouse hook for each middle and extra button edge, outside the gate the
+/// pin key's own mouse half is counted behind: the preview shortcut is global, counted
+/// wherever it is pressed — a document's window included — and it is never swallowed.
+/// Called for a button no toggle chord names, this costs the chord table one read and
+/// nothing else: no companion is asked and no desktop call is made.
+pub(crate) fn note_toggle_mouse_button(vk: i32, down: bool) {
+    if note_toggle_edge(vk, down) {
+        crate::app::seam::wake_preview_loop();
+    }
+}
+
 /// Whether a key of the pin's own is down right now — a mouse button it is bound to included.
 ///
 /// **The press a pin is taken up by is a hand and not a clock.** Explorer answers a middle press on a
@@ -828,6 +856,11 @@ fn the_pin_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
     edge_ago(&PIN_LAST_EDGE_MS, now_ms)
 }
 
+/// How long ago the hook last saw a toggle chord's edge, or `None` in a run that has seen none.
+fn the_toggle_hook_saw_an_edge_ago(now_ms: u64) -> Option<u64> {
+    edge_ago(&TOGGLE_LAST_EDGE_MS, now_ms)
+}
+
 /// How long ago an edge stamp was last written, or `None` where it never was.
 fn edge_ago(stamp: &AtomicU64, now_ms: u64) -> Option<u64> {
     match stamp.load(Ordering::Acquire) {
@@ -891,6 +924,28 @@ pub(crate) fn resync_pin_main_down() {
     );
     if clear != 0 {
         PIN_MAIN_DOWN.fetch_and(!clear, Ordering::AcqRel);
+    }
+}
+
+/// Let go of any toggle main key the poll says is up and the hook has been quiet about.
+///
+/// The pin key's own resync (see `resync_pin_main_down`) asked of the preview shortcut's
+/// latch: a release neither hook was given leaves its bit standing, and every later press
+/// of that key would read as a repeat and count nothing. A latch that is not standing is
+/// answered without asking the keyboard state at all: nothing is read until a bit is set.
+pub(crate) fn resync_toggle_main_down() {
+    let down = TOGGLE_MAIN_DOWN.load(Ordering::Acquire);
+    if down == 0 {
+        return;
+    }
+    let clear = pin_main_down_bits_to_resync(
+        down,
+        &TOGGLE_CHORDS,
+        the_toggle_hook_saw_an_edge_ago(this_runs_ms()),
+        crate::shell::key_binding::key_is_down,
+    );
+    if clear != 0 {
+        TOGGLE_MAIN_DOWN.fetch_and(!clear, Ordering::AcqRel);
     }
 }
 
@@ -959,94 +1014,6 @@ fn should_count_pin_press(pin_owns_caret: bool, is_pin_command: bool) -> bool {
 /// Starts the hook thread; `main` joins the returned handle after `request_stop`.
 pub(crate) fn spawn_key_watcher() -> std::thread::JoinHandle<()> {
     KEY_THREAD.spawn(WH_KEYBOARD_LL, Some(key_hook_proc), "keyboard")
-}
-
-/// How often the toggle poll samples the keyboard, in milliseconds. Short enough that a human
-/// tap is still down at the next sample, long enough that the thread is a sleep with a read in
-/// it rather than a spin.
-const TOGGLE_POLL_INTERVAL_MS: u64 = 25;
-
-/// Whether the toggle poll thread has been begun: begun exactly once, by the tray run beside
-/// `spawn_key_watcher`, so a second ask cannot put a second hand between the hook and the latch.
-static TOGGLE_POLL_STARTED: AtomicBool = AtomicBool::new(false);
-
-/// The distinct main keys of a chord table, in slot order: the keys a poll of that table has to
-/// sample, each once however many alternatives name it.
-fn main_keys_of(chords: &[AtomicU64]) -> Vec<i32> {
-    let mut mains: Vec<i32> = Vec::new();
-    for slot in chords {
-        let packed = slot.load(Ordering::Acquire);
-        if packed == 0 {
-            continue;
-        }
-        let main = crate::shell::key_binding::packed_main(packed);
-        if main != 0 && !mains.contains(&main) {
-            mains.push(main);
-        }
-    }
-    mains
-}
-
-/// One poll of a chord table against `is_down`, fed through the same edge rule the hook feeds:
-/// a key the poll finds down that the latch does not yet hold is a press, a key it finds up lets
-/// its latch go, and companions are still asked inside `note_key_edge` — so a combo is counted
-/// only with its companions held, exactly as the hook counts it.
-///
-/// **This is the second hand the trigger key has, given to the toggle key as well.** The trigger
-/// key is held if either the hook's latch or `GetAsyncKeyState` says so, because a program
-/// between the keyboard and the desktop can deny either one the key. The toggle key used to have
-/// only the hook: a press an upstream low-level hook or remapper swallowed, a hook Windows
-/// removed for a slow callback, a hook that never installed, and a key-up nobody was given —
-/// leaving `TOGGLE_MAIN_DOWN` set so every later press read as a repeat — each took the key away
-/// for the rest of the run. Polling into the same latch answers all four: the latch is what
-/// dedupes the two hands (a press either hand counts, the other reads as its repeat), and a
-/// physical key-up the poll sees clears a latch a missed release left standing.
-fn poll_chords_with(
-    chords: &[AtomicU64],
-    main_down: &AtomicU32,
-    presses: Presses<'_>,
-    is_down: impl Fn(i32) -> bool,
-) -> bool {
-    let mut counted = false;
-    for vk in main_keys_of(chords) {
-        if note_key_edge(chords, main_down, presses, vk, is_down(vk), || true) {
-            counted = true;
-        }
-    }
-    counted
-}
-
-/// One poll of the toggle chords against the keyboard state Windows keeps.
-fn poll_toggle_once() -> bool {
-    poll_chords_with(
-        &TOGGLE_CHORDS,
-        &TOGGLE_MAIN_DOWN,
-        Presses::Once(&TOGGLE_PRESSES),
-        crate::shell::key_binding::key_is_down,
-    )
-}
-
-/// Starts the toggle poll thread — the tray process only, beside the keyboard hook it backs up;
-/// `main` joins the returned handle at shutdown, where `RUNNING` going false ends the loop
-/// within one interval. `None` where the poll is already standing: it is begun exactly once.
-///
-/// The binding is re-read from `TOGGLE_CHORDS` on every sample, so a `toggle_key` change through
-/// `refresh` moves the poll with it and needs no restart and no second thread.
-pub(crate) fn spawn_toggle_poll() -> Option<std::thread::JoinHandle<()>> {
-    if TOGGLE_POLL_STARTED.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    Some(std::thread::spawn(|| {
-        while crate::RUNNING.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(TOGGLE_POLL_INTERVAL_MS));
-            if !crate::RUNNING.load(Ordering::Acquire) {
-                break;
-            }
-            if poll_toggle_once() {
-                crate::app::seam::wake_preview_loop();
-            }
-        }
-    }))
 }
 
 /// Wakes the hook thread's message pump so `main` can join it.
@@ -1938,56 +1905,156 @@ mod tests {
         assert_eq!(presses.load(Ordering::Acquire), 2);
     }
 
-    /// **The toggle poll is the hook's second hand, through the same latch.** A press the hook
-    /// was never shown is counted by the poll; a press the hook did show is not counted twice,
-    /// because the latch already holds the key; and a key-up the hook missed is let go by the
-    /// poll seeing the key physically up, so the next press is a press again rather than a
-    /// repeat of one nobody is holding.
+    /// **The preview shortcut has one hand on the keyboard hook and another on the mouse
+    /// hook, and the tick's resync lets go of a release neither was given.** A custom
+    /// binding of `f7,mouse4`: the keyboard hook counts `f7` once per press and not its
+    /// repeat, the mouse hook's own call counts the extra button through the same latch,
+    /// and a bit left standing by a missed release is cleared by `resync_toggle_main_down`
+    /// once the hook has been quiet about the key and the poll says it is up — so the next
+    /// press counts as a press again.
     #[test]
-    fn the_toggle_poll_counts_a_press_the_hook_missed_and_lets_go_of_a_missed_release() {
-        let binding = crate::shell::key_binding::parse_binding("f7,f8").expect("two keys");
-        let packed = crate::shell::key_binding::packed_binding(&binding);
-        let chords: [AtomicU64; crate::shell::key_binding::MAX_ALTERNATIVES] =
-            std::array::from_fn(|index| AtomicU64::new(packed[index]));
-        let down = AtomicU32::new(0);
-        let presses = AtomicU32::new(0);
-        let poll = |is_down: fn(i32) -> bool| {
-            poll_chords_with(&chords, &down, Presses::Once(&presses), is_down)
+    fn the_toggle_counts_the_hook_and_a_mouse_button_and_resyncs_a_missed_release() {
+        struct RestoreToggle {
+            chords: [u64; crate::shell::key_binding::MAX_ALTERNATIVES],
+            main_down: u32,
+            presses: u32,
+            last_edge_ms: u64,
+        }
+        impl Drop for RestoreToggle {
+            fn drop(&mut self) {
+                for (slot, value) in TOGGLE_CHORDS.iter().zip(self.chords) {
+                    slot.store(value, Ordering::Release);
+                }
+                TOGGLE_MAIN_DOWN.store(self.main_down, Ordering::Release);
+                TOGGLE_PRESSES.store(self.presses, Ordering::Release);
+                TOGGLE_LAST_EDGE_MS.store(self.last_edge_ms, Ordering::Release);
+            }
+        }
+
+        let _restore = RestoreToggle {
+            chords: std::array::from_fn(|index| TOGGLE_CHORDS[index].load(Ordering::Acquire)),
+            main_down: TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            presses: TOGGLE_PRESSES.load(Ordering::Acquire),
+            last_edge_ms: TOGGLE_LAST_EDGE_MS.load(Ordering::Acquire),
         };
 
-        assert_eq!(
-            main_keys_of(&chords),
-            vec![0x76, 0x77],
-            "each alternative's main key is sampled once"
-        );
+        let binding = crate::shell::key_binding::parse_binding("f7,mouse4").expect("two keys");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        for (slot, value) in TOGGLE_CHORDS.iter().zip(packed) {
+            slot.store(value, Ordering::Release);
+        }
+        TOGGLE_MAIN_DOWN.store(0, Ordering::Release);
+        TOGGLE_PRESSES.store(0, Ordering::Release);
+        TRIGGER_CLOCK_ORIGIN.get_or_init(Instant::now);
+        // A stamp of zero is the run having seen no edge: wait out the first millisecond so
+        // the edge below can be stamped and the resync can tell how long ago it was.
+        while this_runs_ms() == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
-        // A press the hook never saw (swallowed upstream, or no hook at all): the poll counts it.
-        assert!(poll(|vk| vk == 0x76), "f7 down at the poll is a press");
-        assert_eq!(presses.load(Ordering::Acquire), 1);
-        // Still held at the next sample: a repeat, not another toggle — and a hook edge arriving
-        // in between (the same latch) is likewise not a second press.
-        assert!(!poll(|vk| vk == 0x76), "and holding it is one press");
-        assert!(!note_key_edge(
-            &chords,
-            &down,
-            Presses::Once(&presses),
-            0x76,
-            true,
-            || true
-        ));
-        assert_eq!(presses.load(Ordering::Acquire), 1);
-
-        // The release nobody gave the hook: the poll sees f7 physically up and lets the latch go.
-        assert!(!poll(|_| false), "a release counts nothing of its own");
-        assert_eq!(
-            down.load(Ordering::Acquire),
+        // The keyboard hook's edge rule: F7 counts once per press, a repeat counts nothing,
+        // and the release lets the latch go.
+        assert!(note_toggle_edge(0x76, true), "f7 down is a toggle");
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 1);
+        assert_ne!(
+            TOGGLE_LAST_EDGE_MS.load(Ordering::Acquire),
             0,
-            "the latch a missed release left standing is cleared"
+            "the hook's edge is stamped so the resync knows when it was last seen"
+        );
+        assert!(
+            !note_toggle_edge(0x76, true),
+            "holding the key is one toggle, not another press"
+        );
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 1);
+        assert!(!note_toggle_edge(0x76, false), "a release counts nothing");
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "and lets the latch go"
         );
 
-        // So the next press — by either hand — toggles again.
-        assert!(poll(|vk| vk == 0x77), "the other alternative presses too");
-        assert_eq!(presses.load(Ordering::Acquire), 2);
+        // The mouse button never reaches the keyboard hook: the mouse hook's own call counts
+        // it through the same latch, once per press.
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(
+            TOGGLE_PRESSES.load(Ordering::Acquire),
+            2,
+            "mouse4 down counts a toggle through the mouse hook"
+        );
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(
+            TOGGLE_PRESSES.load(Ordering::Acquire),
+            2,
+            "holding the button is one toggle"
+        );
+        note_toggle_mouse_button(0x05, false);
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "releasing the button lets its latch go"
+        );
+
+        // A press whose release neither hook was given: the bit stands, and a resync the hook
+        // has just had an edge for leaves it standing rather than disagreeing with a hand it
+        // watched arrive.
+        note_toggle_mouse_button(0x05, true);
+        assert_eq!(TOGGLE_MAIN_DOWN.load(Ordering::Acquire), 0b10);
+        resync_toggle_main_down();
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0b10,
+            "an edge the hook has just seen stands whatever the poll says"
+        );
+
+        // Once the hook has been quiet about the key and the poll says it is up, the resync
+        // lets the standing bit go: the next press is a first press again, not a repeat.
+        TOGGLE_LAST_EDGE_MS.store(0, Ordering::Release);
+        resync_toggle_main_down();
+        assert_eq!(
+            TOGGLE_MAIN_DOWN.load(Ordering::Acquire),
+            0,
+            "a release the hook was never given is let go by the resync"
+        );
+        assert!(
+            note_toggle_edge(0x76, true),
+            "the next press after the resync counts as a press again"
+        );
+        assert_eq!(TOGGLE_PRESSES.load(Ordering::Acquire), 4);
+
+        // And the quiet the resync waits for is `A_LATCH_RESYNCS_AFTER_MS`: a hand still on
+        // the key polls down and keeps its bit, while the same latch with the hook quiet
+        // long enough is let go.
+        let standing = 0b1;
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS - 1),
+                |_| false,
+            ),
+            0,
+            "an edge the hook saw inside the quiet period stands"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS),
+                |_| false,
+            ),
+            standing,
+            "quiet hook, poll up: the bit is let go"
+        );
+        assert_eq!(
+            pin_main_down_bits_to_resync(
+                standing,
+                &TOGGLE_CHORDS,
+                Some(A_LATCH_RESYNCS_AFTER_MS),
+                |_| true,
+            ),
+            0,
+            "a hand still on the key polls down and keeps its bit"
+        );
     }
 
     #[test]

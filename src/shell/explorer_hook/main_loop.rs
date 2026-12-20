@@ -236,6 +236,11 @@ pub fn run_explorer_hook() {
         // press of the pin key would read as a repeat and count nothing (see
         // `key_input::resync_pin_main_down`).
         crate::shell::key_input::resync_pin_main_down();
+        // The preview shortcut's own latch, resynced beside the pin key's above: a release the
+        // hook was never given would otherwise leave `TOGGLE_MAIN_DOWN` standing and every
+        // later press of the shortcut read as a repeat that counts nothing (see
+        // `key_input::resync_toggle_main_down`).
+        crate::shell::key_input::resync_toggle_main_down();
         let previews_allowed =
             !trigger_key_enabled || trigger_key_mode.allows_previews(trigger_key_down);
 

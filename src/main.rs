@@ -260,11 +260,6 @@ fn main() {
     // before the thread is started, so the first press is already the configured one.
     shell::key_input::refresh();
     let key_handle = shell::key_input::spawn_key_watcher();
-    // The toggle key's second hand, begun here in the tray process beside the hook it backs up:
-    // a poll of the same chords through the same latch, so the key still works where the hook
-    // cannot — swallowed upstream, removed by Windows, never installed, or missing its release
-    // (see `shell::key_input::spawn_toggle_poll`).
-    let toggle_poll_handle = shell::key_input::spawn_toggle_poll();
     trace.step("threads");
 
     // The check for a newer release is asked for here, as the run starts: the row
@@ -324,9 +319,6 @@ fn main() {
         let _ = wheel_handle.join();
     }
     let _ = key_handle.join();
-    if let Some(toggle_poll_handle) = toggle_poll_handle {
-        let _ = toggle_poll_handle.join();
-    }
     let _ = config_watch_handle.join();
 
     // Cleanup COM
