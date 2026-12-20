@@ -59,6 +59,12 @@ pub(super) fn video_geometry_cache(
     }
 }
 
+/// Give the probed geometries back, which is what the away timer asks for (see `app::away_flush`):
+/// the next film is probed again when it is hovered.
+pub(crate) fn clear_video_geometry_cache() {
+    video_geometry_cache().clear();
+}
+
 /// Media data that can be either static or animated
 pub(super) struct MediaData {
     /// Frames behind an `Arc` so a frame handed over by the image cache is the same
@@ -396,15 +402,19 @@ impl MediaData {
 
     /// How much of this media's frames may be held at once.
     ///
-    /// **A pinned picture is held whole up to the budget the tray's `Performance → Memory → Animated
-    /// WEBP` row names**, which is what leaves the run it decoded the single source of truth a drag,
-    /// a click and a release all read: a run that fits is decoded once and every frame of it stays,
+    /// **A pinned picture's frames and the index built beside them share one budget**, the tray's
+    /// `Performance → Memory → Animated WEBP` row: what the index holds is left out of the room
+    /// this run has (see `pin_index::held_bytes`), and what this run holds is left out of the room
+    /// the index starts with (see `pin_index::index_room`). A pinned picture is held whole up to
+    /// that room, which is what leaves the run it decoded the single source of truth a drag, a
+    /// click and a release all read: a run that fits is decoded once and every frame of it stays,
     /// so a frame a hand names is a playhead put down on it rather than a decode begun again (see
     /// `show_the_frame_of` and `retained_room`'s counterpart in `pin_index`, which reads a run this
     /// one cannot hold). A hover keeps the constant, since a hover is never dragged.
     pub(super) fn retained_room(&self) -> usize {
         if self.media_type.is_animation() && super::pinned() {
             crate::config::config::animated_webp_budget_bytes()
+                .saturating_sub(pin_index::held_bytes())
         } else {
             ANIMATION_RETAINED_BYTES
         }

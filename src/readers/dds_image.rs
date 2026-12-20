@@ -185,7 +185,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         )
     };
 
-    Some(crate::ui::preview_window::rgba_to_bgra(scaled.as_raw()))
+    let mut pixels = scaled.into_raw();
+    crate::ui::preview_window::rgba_to_bgra_in_place(&mut pixels);
+    Some(pixels)
 }
 
 /// What a file holds: blocks, or samples.

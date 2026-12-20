@@ -2059,6 +2059,11 @@ pub(super) fn end_pin_beside_the_state() {
     pin_scrub::forget();
     pin_index::forget();
 
+    // And the folder scans the walk has read: they belong to the pin's folder session rather than
+    // to the process, so a pin that has gone does not keep a listing of a folder it was stepping
+    // through (see `pin_navigation`).
+    pin_navigation::clear_folders();
+
     // And the rows a sound's playlist band held: they are the pin's own list, and a pin that has
     // gone has no band to show them in (see `pin_playlist`).
     pin_playlist::clear_playlist();

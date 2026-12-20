@@ -122,9 +122,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         plate
     };
 
-    Some(crate::ui::preview_window::rgba_to_bgra(
-        plate.to_rgba8().as_raw(),
-    ))
+    let mut rgba = plate.into_rgba8().into_raw();
+    crate::ui::preview_window::rgba_to_bgra_in_place(&mut rgba);
+    Some(rgba)
 }
 
 /// The name of the plate a comic is previewed from, out of the archive's own table of contents.

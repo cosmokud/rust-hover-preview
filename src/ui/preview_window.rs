@@ -261,7 +261,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -352,10 +354,12 @@ use pin_window::{
 pub(crate) use dimensions::monitor_dpi_from_point;
 pub(crate) use event_loop::run_preview_window;
 pub(crate) use ffplay_window::kill_stray_video_process;
+pub(crate) use hover_facts::clear_measured_boxes;
 pub(crate) use hover_facts::cursor_preview_hover;
 pub(crate) use hover_facts::PreviewCursorHover;
 pub(crate) use image_cache::clear_image_cache;
 pub(crate) use image_cache::trim_image_cache;
+pub(crate) use media_data::clear_video_geometry_cache;
 pub(crate) use media_types::PreviewMessage;
 pub(crate) use mpv_resident::shut_down_the_resident;
 pub(crate) use pin_drag::publish_pin_media_press;
@@ -374,7 +378,9 @@ pub(crate) use pin_lifecycle::PinSide;
 pub(crate) use pin_model::pin_is_focused;
 pub(crate) use pin_walk::PinPlanned;
 pub(crate) use pin_walk::PinStep;
+#[cfg(test)]
 pub(crate) use pixels::rgba_to_bgra;
+pub(crate) use pixels::rgba_to_bgra_in_place;
 pub(crate) use pointer::note_engine_page_drag;
 pub(crate) use pointer::pointer_item_box;
 pub(crate) use pointer::pointer_item_holds;

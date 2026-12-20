@@ -257,6 +257,14 @@ fn held(key: &Key) -> Option<Arc<Head>> {
     HEADS.lock().ok()?.get(key).map(Arc::clone)
 }
 
+/// Give the held heads back, which is what the away timer asks for (see `app::away_flush`): a head
+/// is read off the file again on its next hover.
+pub(crate) fn clear_heads() {
+    if let Ok(mut heads) = HEADS.lock() {
+        heads.clear();
+    }
+}
+
 fn keep(key: Key, head: Arc<Head>) -> Arc<Head> {
     if let Ok(mut heads) = HEADS.lock() {
         heads.insert(key, Arc::clone(&head));

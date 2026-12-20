@@ -375,6 +375,14 @@ static LAST: Lazy<Mutex<Option<Held>>> = Lazy::new(|| Mutex::new(None));
 static DEVELOPED_SIZE: Lazy<Mutex<crate::cache::BoundedCache<Key, (u32, u32)>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
 
+/// Give the remembered developed sizes back, which is what the away timer asks for (see
+/// `app::away_flush`). The refused marks stay: giving one up starts the engine again.
+pub(crate) fn clear_developed_sizes() {
+    if let Ok(mut sizes) = DEVELOPED_SIZE.lock() {
+        sizes.clear();
+    }
+}
+
 /// The files the engine would not draw, by file and version.
 ///
 /// It is what keeps a name the list was wrong about — one whose format the engine reads

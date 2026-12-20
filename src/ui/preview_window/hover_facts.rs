@@ -133,6 +133,14 @@ pub(super) fn forget_box(path: &Path) {
     boxes.retain(|held| held.path != path);
 }
 
+/// Give every measured box back, which is what the away timer asks for (see `app::away_flush`).
+pub(crate) fn clear_measured_boxes() {
+    if let Ok(mut boxes) = MEASURED_BOXES.lock() {
+        boxes.clear();
+        boxes.shrink_to_fit();
+    }
+}
+
 /// Say that this file is being measured, answering whether one already was.
 pub(super) fn begin_measure(path: &Path) -> bool {
     let Ok(mut measuring) = MEASURING.lock() else {

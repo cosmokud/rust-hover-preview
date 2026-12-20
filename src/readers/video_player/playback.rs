@@ -1072,6 +1072,14 @@ pub fn plays(path: &Path) -> bool {
 /// What the engine has been asked about, one answer per file and version.
 static PLAYABLE: Lazy<Mutex<crate::cache::BoundedCache<head::Key, bool>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(PLAYABLE_MAX_ENTRIES)));
+
+/// Give the asked playability answers back, which is what the away timer asks for (see
+/// `app::away_flush`): the next film asks the engine again.
+pub(crate) fn clear_playable() {
+    if let Ok(mut held) = PLAYABLE.lock() {
+        held.clear();
+    }
+}
 const PLAYABLE_MAX_ENTRIES: usize = 512;
 
 /// Take the frame the engine has ready into `pixels`, answering with the size it was

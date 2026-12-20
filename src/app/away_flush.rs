@@ -85,15 +85,30 @@ pub(crate) fn the_flush_is_owed(something_is_on_screen: bool) -> bool {
 /// drawn: the decoded stills, the run a pinned picture was walked into and the one a drag is
 /// kept in, the timings of a picture that plays, the preview thread's idle surfaces and unbudgeted
 /// caches, and the three caches under `Others`. The process's working set is trimmed once they
-/// are gone. The metadata
-/// memos beside them — a film's probed geometry, a file's content type, a sound's track, an
-/// engine's refusal — are left where they are: they are tens of kilobytes rather than tens of
-/// megabytes, and the refusal markers are the one thing here whose loss costs a process launch
-/// rather than a read.
+/// are gone.
+///
+/// **The safe metadata memos are given back too**, since no window is on screen and the next hover
+/// reads them again lazily: a film's probed geometry, measured boxes, a file's head and content-type
+/// answer, the audio-only marks, playability answers, the audio seek memory (its disk file stays),
+/// the document folder index, and the image converter's developed sizes. The refusal, failure and
+/// codec-probe tables are deliberately kept: they are the one thing here whose loss costs an engine
+/// launch or a probe rather than a read.
 pub(crate) fn flush_the_caches() {
     crate::ui::preview_window::flush_the_memory_caches();
     crate::others_cache::flush();
     crate::formats::animation_frames::clear_timelines();
+
+    // The safe metadata memos are caches of answers read from the file again on the next hover;
+    // none is a refusal or a failed-probe mark (see the note above).
+    crate::ui::preview_window::clear_video_geometry_cache();
+    crate::ui::preview_window::clear_measured_boxes();
+    crate::formats::head::clear_heads();
+    crate::formats::content_type::clear_answers();
+    crate::formats::audio_formats::clear_audio_only();
+    crate::readers::video_player::clear_playable();
+    crate::readers::audio_seek::clear_memory();
+    crate::engines::document_cache::clear_index();
+    crate::engines::imagemagick_render::clear_developed_sizes();
 
     // Everything held has been given back, and the preview thread's own surfaces and unbudgeted
     // caches are gone with it; asking the system to trim the working set hands the pages they

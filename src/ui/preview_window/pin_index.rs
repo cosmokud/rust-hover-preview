@@ -93,6 +93,29 @@ static INDEX: Lazy<Mutex<Option<Index>>> = Lazy::new(|| Mutex::new(None));
 /// for (see `start` and `forget`).
 static INDEX_WALK: AtomicU64 = AtomicU64::new(0);
 
+/// How many bytes the run the index holds is costing, so the player's own run can be held to what
+/// is left of the one `animated_webp_budget_mb` figure the two share (see
+/// `MediaData::retained_room`).
+static INDEX_HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The bytes the index's held run is costing, which the player's own run leaves out of the one
+/// budget the two share (see `MediaData::retained_room`).
+pub(super) fn held_bytes() -> usize {
+    INDEX_HELD_BYTES.load(Ordering::Acquire)
+}
+
+/// The room a new index walk may hold: the budget less what the player's own run is holding,
+/// while the player is held to at most half the budget whenever it is the index's turn to fill.
+///
+/// The player gives frames back down to `budget - index held` as the index fills (see
+/// `MediaData::retained_room`), so the two together stay inside the one figure. Clamping the
+/// player's share at half keeps a run already near the roof from leaving a drag no room for an
+/// index at all. A run the player is not holding leaves the whole budget to the index, and an
+/// index that stops early leaves the rest to the player.
+fn index_room(budget: usize, media_bytes: usize) -> usize {
+    budget.saturating_sub(media_bytes.min(budget / 2))
+}
+
 /// Read the picture at `path` once, in the background, and hold every frame of it.
 ///
 /// `display` is the size the pin draws the picture at, which is the size the run is held at where
@@ -119,11 +142,20 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
     // **A picture the media already holds whole is a picture with nothing to index** (see the
     // module documentation): its frames are in hand, and a second run of them would be the same
     // picture held twice.
-    let held_whole = CURRENT_MEDIA.lock().ok().is_some_and(|media| {
-        media.as_ref().is_some_and(|media| {
-            media.media_type == kind && media.is_fully_loaded() && media.frames.len() >= total
-        })
-    });
+    let (held_whole, media_bytes) = match CURRENT_MEDIA.lock() {
+        Ok(media) => match media.as_ref() {
+            Some(media) => (
+                media.media_type == kind && media.is_fully_loaded() && media.frames.len() >= total,
+                if media.media_type.is_animation() {
+                    media.frames.iter().map(|frame| frame.pixels.len()).sum()
+                } else {
+                    0
+                },
+            ),
+            None => (false, 0),
+        },
+        Err(_) => (false, 0),
+    };
     if held_whole {
         return;
     }
@@ -132,16 +164,17 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
     // plays: this file's own walk would be the same frames kept a second time (see `retained_bytes`).
     // A frame a hand names is a playhead put down on the run the player has by the time it has
     // reached that place, which is the answer a hand on the track wants anyway.
-    if total as u64 * display.0 as u64 * display.1 as u64 * 4 <= retained_bytes() as u64 {
+    let budget = retained_bytes();
+    if total as u64 * display.0 as u64 * display.1 as u64 * 4 <= budget as u64 {
         return;
     }
 
     let version = file_version(path);
-    let (width, height) = proxy_size(total, display);
+    let room = index_room(budget, media_bytes);
+    let (width, height) = proxy_size_in(total, display, room);
     if width == 0 || height == 0 {
         return;
     }
-    let room = retained_bytes();
 
     // What is already being read is what was going to be read: a second ask for the same file at
     // the same size and the same room is a walk already on its way, and one for a run already in
@@ -174,6 +207,7 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
             max_frames,
             frames: Vec::new(),
         });
+        INDEX_HELD_BYTES.store(0, Ordering::Release);
     }
 
     let path = path.to_path_buf();
@@ -213,7 +247,20 @@ pub(super) fn start(path: &Path, kind: MediaType, total: usize, display: (u32, u
             if held.frames.len() <= index_in_file {
                 held.frames.resize(index_in_file + 1, None);
             }
-            held.frames[index_in_file] = Some(Arc::new(frame));
+            let frame = Arc::new(frame);
+            let bytes = frame.pixels.len();
+            let previous = held
+                .frames
+                .get(index_in_file)
+                .and_then(Option::as_ref)
+                .map(|frame| frame.pixels.len())
+                .unwrap_or(0);
+            held.frames[index_in_file] = Some(frame);
+            if bytes >= previous {
+                INDEX_HELD_BYTES.fetch_add(bytes - previous, Ordering::AcqRel);
+            } else {
+                INDEX_HELD_BYTES.fetch_sub(previous - bytes, Ordering::AcqRel);
+            }
             true
         };
 
@@ -236,17 +283,16 @@ fn max_frames(width: u32, height: u32, room: usize) -> usize {
     (room as u64 / frame_bytes).max(1) as usize
 }
 
-/// The size a run of `total` frames is held at: the pin's own where that fits the budget, and the
-/// largest that does where it does not.
-fn proxy_size(total: usize, display: (u32, u32)) -> (u32, u32) {
+/// The size a run of `total` frames is held at in `retained` bytes: the pin's own where that
+/// fits, and the largest that does where it does not.
+fn proxy_size_in(total: usize, display: (u32, u32), retained: usize) -> (u32, u32) {
     let frame_bytes = display.0 as u64 * display.1 as u64 * 4;
-    let retained = retained_bytes() as u64;
     let wanted = frame_bytes.saturating_mul(total as u64);
-    if wanted <= retained {
+    if wanted <= retained as u64 {
         return display;
     }
 
-    let room = retained / total.max(1) as u64;
+    let room = retained as u64 / total.max(1) as u64;
     // The scale that keeps the frame's own shape inside the room, taken from its area.
     let scale = (room as f64 / frame_bytes as f64).sqrt();
     let width = ((display.0 as f64 * scale).floor() as u32).max(INDEX_PROXY_MIN_WIDTH);
@@ -303,6 +349,7 @@ pub(super) fn forget() {
     if let Ok(mut index) = INDEX.lock() {
         *index = None;
     }
+    INDEX_HELD_BYTES.store(0, Ordering::Release);
 }
 
 /// Read a GIF whole, compositing its frames the way the player does, and hand each one over at
@@ -472,6 +519,11 @@ mod tests {
             }
             frames_held[*at] = Some(Arc::new(a_frame(*at, *side)));
         }
+        let held_bytes: usize = frames_held
+            .iter()
+            .flatten()
+            .map(|frame| frame.pixels.len())
+            .sum();
         *index = Some(Index {
             path: path.to_path_buf(),
             version: file_version(path),
@@ -482,6 +534,7 @@ mod tests {
             max_frames: max_frames(width, height, room),
             frames: frames_held,
         });
+        INDEX_HELD_BYTES.store(held_bytes, Ordering::Release);
     }
 
     fn a_file() -> PathBuf {
@@ -493,12 +546,89 @@ mod tests {
         path
     }
 
+    /// **The shared budget is split between the player's run and the index**: what the player holds
+    /// is taken off the index's room, while a player holding more than half the budget is brought
+    /// down to half as the index fills, so a drag always has room.
+    #[test]
+    fn the_shared_budget_is_split_between_the_player_and_the_index() {
+        let budget = 512 * 1024 * 1024;
+
+        assert_eq!(index_room(budget, 0), budget);
+        assert_eq!(
+            index_room(budget, budget / 8),
+            budget - budget / 8,
+            "what the player holds is left out of the index's room"
+        );
+        assert_eq!(
+            index_room(budget, budget),
+            budget / 2,
+            "and a player run near the roof leaves the index half the budget"
+        );
+        assert_eq!(index_room(budget, budget * 2), budget / 2);
+        assert_eq!(
+            index_room(budget, budget / 2) + budget / 2,
+            budget,
+            "what both hold together stays inside the one figure"
+        );
+    }
+
+    /// **The player's room leaves out what the index is holding**, so one budget covers both runs
+    /// and an index given back returns the room to the player.
+    #[test]
+    fn the_players_room_leaves_out_what_the_index_holds() {
+        let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let previous_pin = take_pin_for_a_test();
+        let path = a_file();
+        let mut pin = PinnedPreview::for_test();
+        pin.path = path.clone();
+        stand_pin(Some(pin));
+
+        let budget = retained_bytes();
+        let media = static_image_media(Arc::new(a_frame(0, 2)), MediaType::AnimatedWebP);
+        forget();
+        assert_eq!(
+            media.retained_room(),
+            budget,
+            "with no index the player's run has the whole budget"
+        );
+
+        let held = budget / 4;
+        INDEX_HELD_BYTES.store(held, Ordering::Release);
+        assert_eq!(
+            media.retained_room(),
+            budget - held,
+            "and what the index holds is left out of it"
+        );
+
+        forget();
+        assert_eq!(media.retained_room(), budget);
+        assert_eq!(held_bytes(), 0, "and giving the index back frees its share");
+        stand_pin(previous_pin);
+    }
+
+    /// **The bytes a held index run costs are counted and given back**: a run's frames are its
+    /// share of the shared budget, and forgetting it releases the share.
+    #[test]
+    fn the_bytes_of_a_held_run_are_counted_and_given_back() {
+        let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        forget();
+        let path = a_file();
+        hold(&path, retained_bytes(), &[(0, 4), (1, 4)]);
+        assert_eq!(held_bytes(), 2 * 4 * 4 * 4);
+
+        forget();
+        assert_eq!(held_bytes(), 0);
+    }
+
     /// **Every frame of the run is a frame a hand can be shown at once**, which is the whole of
     /// what the index is for: a frame that has been read is answered for by its place in the file,
     /// and one that has not is answered by the nearest that has rather than by a walk.
     #[test]
     fn a_frame_of_the_run_is_answered_at_once_and_a_frame_it_does_not_hold_is_answered_nearest() {
         let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         forget();
         let path = a_file();
         hold(&path, retained_bytes(), &[(3, 320), (4, 320), (5, 320)]);
@@ -523,6 +653,7 @@ mod tests {
     #[test]
     fn a_run_is_read_off_the_file_with_a_frame_for_every_place_in_it() {
         let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         let folder = std::env::temp_dir().join("pin-index-walk-tests");
         std::fs::create_dir_all(&folder).expect("a fixture folder");
         let path = folder.join("run.webp");
@@ -580,23 +711,25 @@ mod tests {
     /// so that a hand is still shown where in the file it is.
     #[test]
     fn a_run_is_held_at_the_pin_own_size_while_it_fits_and_scaled_down_when_it_does_not() {
+        let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         let display = (320, 240);
         let frame_bytes = 320u64 * 240 * 4;
-        let retained = retained_bytes() as u64;
-        let fits = (retained / frame_bytes) as usize;
+        let retained = retained_bytes();
+        let fits = (retained as u64 / frame_bytes) as usize;
 
         assert_eq!(
-            proxy_size(fits, display),
+            proxy_size_in(fits, display, retained),
             display,
             "a run that fits the budget is held exactly"
         );
         assert_eq!(
-            proxy_size(1, display),
+            proxy_size_in(1, display, retained),
             display,
             "and so is a file of one frame"
         );
 
-        let (width, height) = proxy_size(fits + 1, display);
+        let (width, height) = proxy_size_in(fits + 1, display, retained);
         assert!(
             width < display.0 && height < display.1,
             "and one that does not is scaled down"
@@ -607,12 +740,12 @@ mod tests {
             "a proxy keeps the frame's own shape"
         );
         assert!(
-            width as u64 * height as u64 * 4 <= retained / (fits as u64 + 1),
+            width as u64 * height as u64 * 4 <= retained as u64 / (fits as u64 + 1),
             "and one frame of it is inside its own room in the budget"
         );
 
         // The narrowest a proxy is drawn at is the floor under it, whatever the file holds.
-        let (width, _) = proxy_size(usize::MAX, display);
+        let (width, _) = proxy_size_in(usize::MAX, display, retained);
         assert_eq!(width, INDEX_PROXY_MIN_WIDTH);
     }
 
@@ -676,6 +809,7 @@ mod tests {
     #[test]
     fn a_walk_of_a_gif_hands_over_the_canvas_the_file_itself_leaves() {
         let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         forget();
         let folder = std::env::temp_dir().join("pin-index-gif-tests");
         std::fs::create_dir_all(&folder).expect("a fixture folder");
@@ -831,6 +965,7 @@ mod tests {
     #[test]
     fn an_apng_is_held_frame_by_frame_and_served_by_its_place_in_the_file() {
         let _one = one_test_at_a_time();
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         forget();
         let folder = std::env::temp_dir().join("pin-index-apng-tests");
         std::fs::create_dir_all(&folder).expect("a fixture folder");

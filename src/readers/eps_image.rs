@@ -273,7 +273,9 @@ fn frame_from(picture: image::RgbaImage, width: u32, height: u32) -> Option<Vec<
         picture
     };
 
-    Some(crate::ui::preview_window::rgba_to_bgra(picture.as_raw()))
+    let mut pixels = picture.into_raw();
+    crate::ui::preview_window::rgba_to_bgra_in_place(&mut pixels);
+    Some(pixels)
 }
 
 /// The size a picture's own header declares.
