@@ -4298,3 +4298,107 @@ fn only_the_engine_in_force_carries_a_bullet() {
 
     let _ = std::fs::remove_file(&picked);
 }
+
+/// `Pin Mode → Info` says how much a pinned window's caption says after the file's name: three
+/// answers in one radio group, with `Standard` marked as the one the app starts at, and the
+/// submenu hung under `Pin Mode` below `QoL`.
+#[test]
+fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
+        GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED, MF_BYPOSITION,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    fn position_of(menu: HMENU, label: &str) -> Option<u32> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(position);
+            }
+        }
+        None
+    }
+
+    fn rows_of(menu: HMENU) -> Vec<Option<String>> {
+        let mut rows = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            rows.push((written != 0).then(|| String::from_utf16_lossy(&text[..written as usize])));
+        }
+        rows
+    }
+
+    let defaults = crate::config::config::AppConfig::default();
+    assert_eq!(defaults.pin_info_mode, DEFAULT_PIN_INFO_MODE);
+    assert_eq!(defaults.pin_info_mode, PinInfoMode::Standard);
+    assert_eq!(
+        pin_info_mode_label(PinInfoMode::FilenameOnly),
+        "Filename Only"
+    );
+    assert_eq!(
+        pin_info_mode_label(PinInfoMode::Standard),
+        "Standard (Default)"
+    );
+    assert_eq!(pin_info_mode_label(PinInfoMode::Verbose), "Verbose");
+    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD);
+    assert_ne!(ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE);
+    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_VERBOSE);
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &defaults).is_some() });
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    let info = submenu_named(pin_menu, "Info").expect("Pin Mode has an Info submenu");
+    let qol = position_of(pin_menu, "QoL").expect("Pin Mode has a QoL row");
+    let info_row = position_of(pin_menu, "Info").expect("Pin Mode has an Info row");
+    assert!(
+        info_row > qol,
+        "Info sits below QoL in Pin Mode (QoL at {qol}, Info at {info_row})"
+    );
+
+    assert_eq!(
+        rows_of(info),
+        vec![
+            Some("Filename Only".to_string()),
+            Some("Standard (Default)".to_string()),
+            Some("Verbose".to_string()),
+        ]
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 0) },
+        ID_TRAY_PIN_INFO_FILENAME_ONLY as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 1) },
+        ID_TRAY_PIN_INFO_STANDARD as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 2) },
+        ID_TRAY_PIN_INFO_VERBOSE as u32
+    );
+    for position in 0..3u32 {
+        let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
+        assert_eq!(
+            state & MFS_CHECKED.0 != 0,
+            position == 1,
+            "only Standard is radio-marked at position {position}"
+        );
+    }
+
+    let _ = unsafe { DestroyMenu(info) };
+    let _ = unsafe { DestroyMenu(pin_menu) };
+    let _ = unsafe { DestroyMenu(menu) };
+}

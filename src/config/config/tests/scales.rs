@@ -2044,3 +2044,61 @@ fn a_pages_backdrop_is_read_from_its_own_key() {
     config.apply_ini(&ini);
     assert_eq!(config.html_background, DEFAULT_HTML_BACKGROUND);
 }
+
+/// How much a pin's caption says after the file's name is a setting of its own, read from its own
+/// key: `filename_only`, `standard` or `verbose`. A value that names none of them — or a file
+/// written before the setting existed — is read as the standard set, which is where the app starts.
+#[test]
+fn reads_how_much_a_pin_caption_says_from_its_own_key() {
+    let mut ini = Ini::new();
+    ini.set(CONFIG_SECTION, "pin_info_mode", Some("verbose".to_string()));
+    assert_eq!(read_file(&mut ini).pin_info_mode, PinInfoMode::Verbose);
+
+    ini.set(
+        CONFIG_SECTION,
+        "pin_info_mode",
+        Some("filename_only".to_string()),
+    );
+    assert_eq!(read_file(&mut ini).pin_info_mode, PinInfoMode::FilenameOnly);
+
+    let mut unknown = Ini::new();
+    unknown.set(CONFIG_SECTION, "pin_info_mode", Some("loud".to_string()));
+    assert_eq!(
+        read_file(&mut unknown).pin_info_mode,
+        DEFAULT_PIN_INFO_MODE,
+        "a value the app cannot read is answered with the standard set rather than guessed at"
+    );
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    assert_eq!(
+        read_file(&mut older).pin_info_mode,
+        DEFAULT_PIN_INFO_MODE,
+        "a file written before the setting existed says the standard set"
+    );
+    assert_eq!(DEFAULT_PIN_INFO_MODE, PinInfoMode::Standard);
+}
+
+#[test]
+fn the_pin_info_setting_survives_a_write_and_a_read() {
+    let config = AppConfig {
+        pin_info_mode: PinInfoMode::Verbose,
+        ..AppConfig::default()
+    };
+
+    let mut written = Ini::new();
+    let _ = written.read(ordered_text(&config.to_ini()));
+    assert_eq!(
+        written.get(CONFIG_SECTION, "pin_info_mode"),
+        Some("verbose".to_string())
+    );
+
+    let mut read_back = Ini::new();
+    read_back
+        .read(ordered_text(&config.to_ini()))
+        .expect("a file this app wrote is one it can read");
+    assert_eq!(
+        read_file(&mut read_back).pin_info_mode,
+        PinInfoMode::Verbose
+    );
+}

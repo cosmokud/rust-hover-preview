@@ -338,6 +338,7 @@ fn full_mode_is_highlighted_like_always_on_top() {
                  hovered: Option<CaptionButton>,
                  pressed: Option<CaptionButton>| {
         let caption = Caption {
+            detail: "",
             title: "report.docx",
             read_only: false,
             maximized: false,
@@ -511,6 +512,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
     let surface = DibSurface::create(width, height).expect("a surface");
     let caption = Caption {
         detachable: true,
+        detail: "",
         title: "notes.txt",
         read_only: false,
         maximized: false,
@@ -566,6 +568,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
         let surface = DibSurface::create(width, 30).expect("a surface");
         let caption = Caption {
             detachable: true,
+            detail: "",
             title,
             read_only: false,
             maximized: false,
@@ -630,6 +633,7 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
         let surface = DibSurface::create(width, height).expect("a surface");
         let caption = Caption {
             detachable: true,
+            detail: "",
             title: "notes.txt",
             read_only: false,
             maximized: false,
@@ -766,6 +770,7 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
     for title in ["picture.png", ""] {
         let caption = Caption {
             detachable: true,
+            detail: "",
             title,
             read_only: false,
             maximized: false,
@@ -826,6 +831,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
     // tell a stale strip from a changed one.
     let caption = Caption {
         detachable: true,
+        detail: "4:3",
         title: "Readme.md",
         read_only: false,
         maximized: false,
@@ -836,7 +842,9 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         pressed: None,
         loading: None,
     };
-    let surface = DibSurface::create(600, 30).expect("a surface");
+    // Wide enough for the name and its short run of facts to stand whole beside the buttons,
+    // so the facts are drawn and a change to them is a change to the strip.
+    let surface = DibSurface::create(760, 30).expect("a surface");
 
     let strip = |palette: &ChromePalette, caption: &Caption, dpi: u32| {
         paint_caption(&surface, palette, caption, dpi);
@@ -860,7 +868,26 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
             "another file",
             &palette,
             &Caption {
+                detail: "4:3",
                 title: "Cargo.toml",
+                ..caption
+            },
+            96,
+        ),
+        (
+            "another run of facts",
+            &palette,
+            &Caption {
+                detail: "1:1",
+                ..caption
+            },
+            96,
+        ),
+        (
+            "the facts given up",
+            &palette,
+            &Caption {
+                detail: "",
                 ..caption
             },
             96,
@@ -960,7 +987,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
     // And a wider window is not a narrow one's strip with room at the end of it: the buttons
     // are against the right edge and the name is cut against the left one, so both of them
     // move with the window.
-    let wide = DibSurface::create(900, 30).expect("a surface");
+    let wide = DibSurface::create(1200, 30).expect("a surface");
     paint_caption(&wide, &palette, &caption, 96);
     assert_ne!(
         wide.pixels(),
@@ -1568,6 +1595,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
                  pressed: Option<CaptionButton>| {
         let caption = Caption {
             title: "picture.png",
+            detail: "",
             read_only: false,
             maximized: false,
             maximizable: true,
@@ -1778,6 +1806,7 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
             let caption = Caption {
                 detachable: true,
                 title: "notes.txt",
+                detail: "",
                 read_only,
                 maximized: false,
                 maximizable: true,
@@ -1847,6 +1876,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
         let caption = Caption {
             detachable: true,
             title,
+            detail: "",
             read_only,
             maximized: false,
             maximizable: true,
@@ -1974,4 +2004,189 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
              background leaves: it was {edge:?}"
         );
     }
+}
+
+/// The facts a caption says after the file's name stand after a separator in the strip's
+/// numbers' ink, cut with an ellipsis where the room beside the whole name will not take them
+/// whole; a strip with no room even for the separator and a cut fact draws its name alone.
+#[test]
+fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellipsis() {
+    let palette = ChromePalette {
+        background: [250, 250, 250],
+        foreground: [30, 30, 30],
+        accent: [10, 90, 200],
+        blue: [97, 175, 239],
+        number: [209, 154, 102],
+        dark: false,
+    };
+    let green_ink = ChromePalette {
+        background: [250, 250, 250],
+        foreground: [30, 30, 30],
+        accent: [10, 90, 200],
+        blue: [97, 175, 239],
+        number: [40, 160, 90],
+        dark: false,
+    };
+    let caption_with = |width: u32, title: &'static str, detail: &'static str| {
+        let surface = DibSurface::create(width, 30).expect("a surface");
+        let caption = Caption {
+            title,
+            detail,
+            maximized: false,
+            read_only: false,
+            maximizable: true,
+            detachable: true,
+            always_on_top: true,
+            full_mode: None,
+            hovered: None,
+            pressed: None,
+            loading: None,
+        };
+        (surface, caption)
+    };
+
+    let detail = "Video · 1.4 GB · 1:42:07 · 1920 × 1080";
+    let width = 760u32;
+    let (surface, plain) = caption_with(width, "clip.mp4", "");
+    paint_caption(&surface, &palette, &plain, 96);
+    let title_only = surface.pixels().to_vec();
+
+    let (surface, rich) = caption_with(width, "clip.mp4", detail);
+    paint_caption(&surface, &palette, &rich, 96);
+    let with_detail = surface.pixels().to_vec();
+    assert_ne!(
+        with_detail, title_only,
+        "a caption with details painted the strip that had none"
+    );
+
+    // The name is drawn whole and at its own place, the separator stands after it, and the facts
+    // begin after the separator.
+    let layout = caption_text_layout(
+        width as i32,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "clip.mp4",
+        detail,
+    );
+    let title = layout
+        .title
+        .as_ref()
+        .expect("the name fits beside the facts");
+    let separator = layout
+        .separator
+        .as_ref()
+        .expect("a separator follows the name");
+    let detail_run = layout
+        .detail
+        .as_ref()
+        .expect("the facts follow the separator");
+    assert!(layout.detail_complete);
+    assert!(separator.left >= title.left + title.width);
+    assert!(detail_run.left >= separator.left + separator.width);
+    assert_eq!(detail_run.text, detail);
+
+    let name_end = title.left + title.width;
+    for y in 0..30usize {
+        for x in 0..(name_end as usize) {
+            let index = (y * width as usize + x) * 4;
+            assert_eq!(
+                with_detail[index..index + 4],
+                title_only[index..index + 4],
+                "the name's own pixels moved at ({x}, {y}) once facts followed it"
+            );
+        }
+    }
+
+    // And the separator and facts are drawn in the numbers' ink rather than the name's: another
+    // numbers colour is another strip, and the change is past the name.
+    let (surface, green) = caption_with(width, "clip.mp4", detail);
+    paint_caption(&surface, &green_ink, &green, 96);
+    let green_detail = surface.pixels().to_vec();
+    assert_ne!(
+        green_detail, with_detail,
+        "the facts ignored the palette's numbers colour"
+    );
+    for y in 0..30usize {
+        for x in 0..(name_end as usize) {
+            let index = (y * width as usize + x) * 4;
+            assert_eq!(
+                green_detail[index..index + 4],
+                with_detail[index..index + 4],
+                "the numbers colour reached the name at ({x}, {y})"
+            );
+        }
+    }
+
+    // A strip too narrow for the whole run of facts cuts the facts with an ellipsis after the
+    // separator rather than dropping them; the name is still drawn whole.
+    let narrow = 530u32;
+    let (surface, plain) = caption_with(narrow, "clip.mp4", "");
+    paint_caption(&surface, &palette, &plain, 96);
+    let narrow_plain = surface.pixels().to_vec();
+    let (surface, rich) = caption_with(narrow, "clip.mp4", detail);
+    paint_caption(&surface, &palette, &rich, 96);
+    assert_ne!(
+        surface.pixels(),
+        narrow_plain.as_slice(),
+        "a narrow caption with details painted nothing after the name"
+    );
+    let narrow_layout = caption_text_layout(
+        narrow as i32,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "clip.mp4",
+        detail,
+    );
+    assert!(narrow_layout.separator.is_some());
+    let cut = narrow_layout
+        .detail
+        .as_ref()
+        .expect("a cut run of facts is still drawn");
+    assert!(
+        cut.text.ends_with('\u{2026}'),
+        "the cut run ends in an ellipsis: {}",
+        cut.text
+    );
+    assert!(!narrow_layout.detail_complete);
+}
+
+/// The separator is only drawn with facts after it: a caption with no facts — `Filename Only` and
+/// a file with nothing to say — stays the name alone, and a name too long for the strip leaves the
+/// facts off for the name's tooltip rather than cutting the name for them.
+#[test]
+fn a_caption_without_facts_has_no_separator_and_a_long_name_leaves_the_facts_for_its_tooltip() {
+    let plain = caption_text_layout(760, 30, 96, true, false, false, false, "photo.png", "");
+    assert!(plain.separator.is_none());
+    assert!(plain.detail.is_none());
+    assert!(plain.detail_complete);
+
+    let long = caption_text_layout(
+        540,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "a rather long file name that has to be cut short.txt",
+        "Image · 12.4 MB · 4032 × 3024",
+    );
+    assert!(long.separator.is_none());
+    assert!(long.detail.is_none());
+    assert!(!long.detail_complete);
+    let title = long.title.as_ref().expect("the cut name is still drawn");
+    assert!(title.text.ends_with('\u{2026}'));
+    assert_eq!(
+        long.part_at(title.left + 1, 15),
+        Some(CaptionTextPart::Filename),
+        "the pointer is on the file's name, which is what carries the facts tooltip"
+    );
 }

@@ -1012,6 +1012,16 @@ pub(super) unsafe extern "system" fn window_proc(
                     pin_ctrl_right_click_menu(),
                 ) {
                     Some(PinRightClickAnswer::Menu(page)) => {
+                        // A right-click on the caption's written line — its name or the facts
+                        // after it — holds the three copy commands above the window's rows;
+                        // the rest of the caption and the media keep the page they asked for.
+                        let page = if page == PinMenuPage::Chrome
+                            && pinned_caption_text_at(x, y).is_some()
+                        {
+                            PinMenuPage::CaptionText
+                        } else {
+                            page
+                        };
                         open_pin_menu(hwnd, menu_x, menu_y, page)
                     }
                     Some(PinRightClickAnswer::Command(command)) => ask_pin(command),

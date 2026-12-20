@@ -23,9 +23,9 @@ use super::commands::{
     set_image_background, set_image_cache_mb, set_image_disk_cache_mb, set_language_from_menu,
     set_language_system, set_markdown_mode, set_model_scale, set_mpv_engine_idle, set_mpv_path,
     set_office_engine, set_office_engine_idle, set_office_engine_path, set_office_fallback,
-    set_others_cache_mb, set_pin_end_of_file, set_pin_minimize_to, set_pin_mode_audio_seek,
-    set_pin_nav_audio, set_pin_nav_image, set_pin_nav_others, set_pin_nav_video,
-    set_pin_out_of_focus, set_pin_scaling_mode, set_pin_shortcuts_explorer_only,
+    set_others_cache_mb, set_pin_end_of_file, set_pin_info_mode, set_pin_minimize_to,
+    set_pin_mode_audio_seek, set_pin_nav_audio, set_pin_nav_image, set_pin_nav_others,
+    set_pin_nav_video, set_pin_out_of_focus, set_pin_scaling_mode, set_pin_shortcuts_explorer_only,
     set_pin_shortcuts_global_mode, set_pin_shortcuts_in_focus_only, set_preview_mode,
     set_preview_scale, set_same_file_rehover_delay, set_settling_delay, set_text_font_scale,
     set_text_scale, set_theme, set_theme_from_menu, set_tick_ms, set_toggle_key_target,
@@ -79,6 +79,7 @@ use super::ids::{
     ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_OPEN_CONFIG, ID_TRAY_OTHERS_CACHE_BASE,
     ID_TRAY_PDF_AUTOFOCUS, ID_TRAY_PDF_FULL_MODE, ID_TRAY_PIN_ALWAYS_ON_TOP,
     ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
+    ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
     ID_TRAY_PIN_MINIMIZE_BUBBLE, ID_TRAY_PIN_MINIMIZE_TASKBAR,
     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS, ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE,
     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE,
@@ -121,8 +122,9 @@ use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
 
 use crate::app::{dialogs, updates, winget};
 use crate::config::config::{
-    MarkdownMode, OfficeEngine, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
-    PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
+    MarkdownMode, OfficeEngine, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
+    PinScalingMode, PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode,
+    VOLUME_CHOICES,
 };
 use crate::shell::explorer_hook;
 use crate::{StartupTrace, RUNNING};
@@ -367,6 +369,9 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU => {
                         toggle_pin_ctrl_right_click_menu();
                     }
+                    ID_TRAY_PIN_INFO_FILENAME_ONLY => set_pin_info_mode(PinInfoMode::FilenameOnly),
+                    ID_TRAY_PIN_INFO_STANDARD => set_pin_info_mode(PinInfoMode::Standard),
+                    ID_TRAY_PIN_INFO_VERBOSE => set_pin_info_mode(PinInfoMode::Verbose),
                     ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE => {
                         set_pin_shortcuts_global_mode();
                     }

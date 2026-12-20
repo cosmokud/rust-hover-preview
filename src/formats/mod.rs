@@ -8,6 +8,7 @@ pub(crate) mod ebook_formats;
 pub(crate) mod f3d_render;
 pub(crate) mod font_formats;
 pub(crate) mod head;
+pub(crate) mod image_format;
 pub(crate) mod libre_formats;
 pub(crate) mod lists;
 pub(crate) mod magick_formats;

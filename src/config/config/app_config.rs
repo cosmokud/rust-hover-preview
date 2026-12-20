@@ -33,18 +33,18 @@ use super::defaults::{
 };
 use super::setting_types::{
     AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine, OfficeFallback,
-    PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
-    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
-    VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
-    DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
-    DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
-    DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
-    DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
+    PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
+    PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground,
+    TriggerKeyMode, VideoEngine, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK,
+    DEFAULT_AVOID_MODE, DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND,
+    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
+    DEFAULT_FOLLOW_CURSOR, DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HTML_BACKGROUND,
+    DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
     DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
-    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
-    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
-    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
-    DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
+    DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_INFO_MODE,
+    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
+    DEFAULT_PIN_MODE_AUDIO_END_OF_FILE, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_MODE_AUDIO_SHUFFLE, DEFAULT_PIN_MODE_IMAGE_SHUFFLE,
     DEFAULT_PIN_MODE_VIDEO_END_OF_FILE, DEFAULT_PIN_MODE_VIDEO_SHUFFLE, DEFAULT_PIN_NAV_AUDIO,
     DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OPEN_KEY,
     DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP,
@@ -220,6 +220,10 @@ pub struct AppConfig {
     /// right-click, which then navigates: off where the app starts, so a right-click is the menu
     /// (see `DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU` and `Pin Mode -> QoL`).
     pub pin_ctrl_right_click_menu: bool,
+    /// How much a pinned window's caption says after the file's name: nothing but the name, the
+    /// standard set of facts, or the standard set and what more can be read of the file (see
+    /// `DEFAULT_PIN_INFO_MODE` and `Pin Mode -> Info`).
+    pub pin_info_mode: PinInfoMode,
     /// What a pinned window does when it loses the focus it held: nothing by default, which
     /// leaves it standing where the user put it, or closing it as soon as focus moves elsewhere —
     /// Explorer's next item included (see `DEFAULT_PIN_OUT_OF_FOCUS` and
@@ -1056,6 +1060,7 @@ impl Default for AppConfig {
             pin_nav_audio: DEFAULT_PIN_NAV_AUDIO,
             pin_nav_others: DEFAULT_PIN_NAV_OTHERS,
             pin_ctrl_right_click_menu: DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
+            pin_info_mode: DEFAULT_PIN_INFO_MODE,
             pin_shortcuts_mode: DEFAULT_PIN_SHORTCUTS_MODE,
             pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,
             pin_shortcuts_explorer_only: DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY,

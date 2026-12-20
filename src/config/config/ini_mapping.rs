@@ -24,9 +24,9 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
     sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    OfficeFallback, PinEndOfFile, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
-    PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground,
-    TriggerKeyMode, VideoEngine,
+    OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
+    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget,
+    TransparentBackground, TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -167,6 +167,11 @@ impl AppConfig {
             CONFIG_SECTION,
             "pin_minimize_to",
             Some(self.pin_minimize_to.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "pin_info_mode",
+            Some(self.pin_info_mode.as_str().to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -954,6 +959,14 @@ impl AppConfig {
         if let Some(value) = ini.get(CONFIG_SECTION, "pin_minimize_to") {
             if let Some(target) = PinMinimizeTo::from_str(&value) {
                 self.pin_minimize_to = target;
+            }
+        }
+        // What a pin's caption says after the file's name — the name alone, the standard set of
+        // facts, or the verbose set. A value that names none of them leaves the file at the
+        // answer a fresh one has, which is the standard set.
+        if let Some(value) = ini.get(CONFIG_SECTION, "pin_info_mode") {
+            if let Some(mode) = PinInfoMode::from_str(&value) {
+                self.pin_info_mode = mode;
             }
         }
         // What a pin does when it loses focus: nothing where the app starts, so a file written

@@ -43,8 +43,9 @@ pub(crate) use bubble::{
     BUBBLE_BARS,
 };
 pub(crate) use caption::{
-    button_at, button_boxes, button_strip, caption_fits, measure_caption_text, paint_caption,
-    release_caption_surface, Caption, CaptionButton,
+    button_at, button_boxes, button_strip, caption_fits, caption_text_layout, measure_caption_text,
+    paint_caption, release_caption_surface, Caption, CaptionButton, CaptionTextLayout,
+    CaptionTextPart,
 };
 pub(crate) use find_bar::{
     count_text as find_bar_count_text, find_bar_layout, find_bar_surface_size, paint_find_bar,

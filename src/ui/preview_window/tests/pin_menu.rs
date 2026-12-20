@@ -557,6 +557,139 @@ fn a_right_click_on_a_pin_that_is_not_a_sound_opens_the_window_menu() {
     );
 }
 
+/// A right-click on the caption's written line — its name or the facts after it — holds the
+/// three copy commands above the window's rows, with a rule between them and the rows the
+/// window itself offers (see `PinMenuPage::CaptionText`).
+#[test]
+fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows() {
+    let _room = the_room_to_itself();
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    let mut wide = a_picture_whose_menu_fits_the_screen();
+    wide.content = (100, 100, 700, 420);
+    stand_pin(Some(wide));
+    let Some(layout) = pinned_caption_text_layout() else {
+        panic!("a standing pin's caption is laid out");
+    };
+    let Some(title) = layout.title.as_ref() else {
+        panic!("its name is drawn on the strip");
+    };
+    assert_eq!(
+        pinned_caption_text_at(title.left + 1, 5),
+        Some(pin_chrome::CaptionTextPart::Filename),
+        "a point on the name is on the caption's written line"
+    );
+
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::CaptionText) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("the caption text's menu is up")
+    };
+    let labels: Vec<&str> = paint.rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Copy Path",
+            "Copy Filename",
+            "Copy Details",
+            "",
+            "Next File",
+            "Previous File",
+            "",
+            "Maximize",
+            "",
+            "Minimize to Bubble",
+            "Minimize to Taskbar",
+            "",
+            "Detach Window",
+            "To Bubble",
+            "To Taskbar",
+            "Close",
+        ],
+        "the three copy commands stand at the top of the caption text's menu, above a rule"
+    );
+    assert!(
+        matches!(paint.rows[3].mark, pin_chrome::MenuMark::Separator),
+        "the rule stands between the copy commands and the window's rows"
+    );
+    assert!(
+        paint.rows[2].disabled,
+        "a pin with no facts to say lists Copy Details faded"
+    );
+    assert!(
+        paint.flyout.is_none(),
+        "no row of it opens a panel beside it"
+    );
+}
+
+/// `Copy Path` writes the path the way Explorer's own `Copy as path` does: the Shell's verbatim
+/// prefix off and the path in double quotes, so a pasted name holding spaces stays one name.
+#[test]
+fn copy_path_quotes_the_plain_path() {
+    assert_eq!(
+        caption_copy_path(Path::new(r"\\?\F:\Sample Folder\sample file.jpg")),
+        r#""F:\Sample Folder\sample file.jpg""#
+    );
+    assert_eq!(
+        caption_copy_path(Path::new(r"\\?\UNC\server\share\sample file.jpg")),
+        r#""\\server\share\sample file.jpg""#
+    );
+    assert_eq!(
+        caption_copy_path(Path::new(r"F:\Sample Folder\sample file.jpg")),
+        r#""F:\Sample Folder\sample file.jpg""#
+    );
+}
+
+/// A point on the facts after the name is the caption's detail run, and the copy rows it opens
+/// keep `Copy Details` offered because there is a run to copy (see `pin_chrome::CaptionTextLayout`).
+#[test]
+fn a_right_click_on_the_caption_facts_is_the_detail_run_and_offers_copy_details() {
+    let _room = the_room_to_itself();
+
+    let folder = std::env::temp_dir().join("rhp-pin-menu-caption-detail");
+    let _ = std::fs::create_dir_all(&folder);
+    let path = folder.join("sample.png");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&[0, 0, 0, 13]);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    png.resize(2048, 0);
+    std::fs::write(&path, &png).expect("a written fixture");
+    let info = capture_pin_info(&path, None, Some(MediaType::StaticImage), false);
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    let mut wide = a_picture_whose_menu_fits_the_screen();
+    wide.content = (100, 100, 900, 420);
+    wide.path = path.clone();
+    wide.info = info;
+    stand_pin(Some(wide));
+
+    let Some(layout) = pinned_caption_text_layout() else {
+        panic!("a standing pin's caption is laid out");
+    };
+    let Some(detail) = layout.detail.as_ref() else {
+        panic!("its facts fit beside the name at this width");
+    };
+    assert_eq!(
+        pinned_caption_text_at(detail.left + 1, 5),
+        Some(pin_chrome::CaptionTextPart::Detail),
+        "a point on the facts is the caption's detail run"
+    );
+
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::CaptionText) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("the caption text's menu is up")
+    };
+    assert!(
+        !paint.rows[2].disabled,
+        "a caption with facts keeps Copy Details offered"
+    );
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&folder);
+}
+
 /// And a right-click out on the media opens the same panel without the rows that write a setting:
 /// the actions on the file and the ways out, which is the menu a picture's own body is answered
 /// with (see `PinMenuPage::Body`).

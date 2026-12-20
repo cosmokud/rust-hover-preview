@@ -58,6 +58,7 @@
 //! - `pin_chrome_layout` - the pin's chrome, and the level it is at.
 //! - `pin_chrome_strips` - the windows a hosted film's chrome is carried over it in.
 //! - `pin_geometry` - the box of a pinned window.
+//! - `pin_info` - the facts a pin's caption says after the file's name, and how they are read.
 //! - `pin_lifecycle` - a pin's own lifetime, and the window it stands in.
 //! - `pin_resize_probe` - the temporary diagnostics a resize step's film and timings are read by.
 //! - `pin_film_thumbnail` - the prototype road a pinned film is drawn on by the Shell's own thumbnail
@@ -135,6 +136,7 @@ mod pin_film_host;
 mod pin_film_thumbnail;
 mod pin_geometry;
 mod pin_index;
+mod pin_info;
 mod pin_input;
 mod pin_install;
 mod pin_lifecycle;
@@ -627,6 +629,7 @@ use pin_bubble::*;
 use pin_chrome_layout::*;
 use pin_drag::*;
 use pin_geometry::*;
+use pin_info::*;
 use pin_input::*;
 use pin_install::*;
 use pin_lifecycle::*;

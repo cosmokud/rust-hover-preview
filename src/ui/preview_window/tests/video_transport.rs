@@ -74,6 +74,7 @@ fn a_seek_made_while_a_pinned_video_is_paused_moves_the_second_it_is_drawn_at() 
         stand_pin(Some(PinnedPreview {
             path: path.clone(),
             hover_facts: None,
+            info: PinInfo::default(),
             bound: Some(320),
             content: (0, 0, 320, 240),
             zoom: None,
