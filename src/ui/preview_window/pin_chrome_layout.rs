@@ -621,7 +621,8 @@ pub(super) fn refresh_pin_chrome(
             *x >= window.0 && *x < window.2 && *y >= window.1 && *y < window.1 + band
         })
         .and(pin.hovered);
-    let spoken = pin.tooltip.refresh(spoken, now);
+    let text_spoken = caption_text_tooltip_target(pin, cursor);
+    let spoken = pin.tooltip.refresh_with_text(spoken, text_spoken, now);
 
     // And the find bar's card over a pinned page, which is a card over a media band the same way a
     // sound's is: the pointer that has left the pin sends it no more moves, and a control left lit
@@ -635,6 +636,48 @@ pub(super) fn refresh_pin_chrome(
         .unwrap_or_else(|| text_find::hover_over(pin, -1, -1));
 
     spoken || shown || closed || card || playlist || menu || find
+}
+
+/// Which part of the caption's written line owes a tooltip for the pointer at `cursor`, or nothing
+/// where the pointer is not on a run with something to say.
+///
+/// The name owes the facts as a tooltip where the facts did not fit whole beside it — either cut
+/// short or left off altogether for want of room. The facts owe their whole wording as a tooltip
+/// wherever they are drawn, even where every fact is already said: the strip's run is the whole
+/// line only when the window is wide enough for it, and the tooltip is where the rest is read.
+fn caption_text_tooltip_target(
+    pin: &PinnedPreview,
+    cursor: Option<(i32, i32)>,
+) -> Option<pin_chrome::CaptionTextPart> {
+    let (x, y) = cursor?;
+    if pin.collapsed || pin.caption <= 0 || !pin.chrome.caption {
+        return None;
+    }
+    let window = pin.window_box();
+    if !(x >= window.0 && x < window.2 && y >= window.1 && y < window.1 + pin.caption) {
+        return None;
+    }
+    let (width, _) = pin.window_size();
+    if !pin_chrome::caption_fits(width, pin.dpi, pin.frame != PinFrame::None) {
+        return None;
+    }
+
+    let info_mode = current_pin_info_mode();
+    let layout = caption_text_layout_for(
+        pin,
+        info_mode,
+        pinned_read_only(),
+        full_mode_button_offered(),
+    );
+    match layout.part_at(x - window.0, y - window.1)? {
+        pin_chrome::CaptionTextPart::Detail if layout.detail.is_some() => {
+            Some(pin_chrome::CaptionTextPart::Detail)
+        }
+        pin_chrome::CaptionTextPart::Filename if !layout.detail_complete => {
+            Some(pin_chrome::CaptionTextPart::Filename)
+        }
+        _ => None,
+    }
 }
 
 /// The card's own control the pointer is on, asked of the cursor's place on the screen rather than

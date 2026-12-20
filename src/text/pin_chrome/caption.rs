@@ -23,8 +23,8 @@ use super::lucide::{self, LucideIcon};
 use super::page_marks::READ_ONLY_PILL_GAP_PIXELS;
 use super::primitives::{
     caption_style, draw_chevron, draw_cross, draw_detached_window, draw_open_with_list,
-    draw_pin_top, fill_box, measure_text, stroke_box, surface_pixels, ChromePalette, GLYPH_PIXELS,
-    GLYPH_STROKE_PIXELS,
+    draw_pin_top, fill_box, measure_text, stroke_box, surface_pixels, ChromePalette, DpiScale,
+    GdiTextMeasurer, TextMeasurer, GLYPH_PIXELS, GLYPH_STROKE_PIXELS,
 };
 use crate::text::text_paint::{self, DibSurface};
 use std::cell::RefCell;
@@ -224,11 +224,11 @@ pub(crate) enum CaptionButton {
 /// text that cannot be written to.
 pub(crate) struct Caption<'a> {
     pub(crate) title: &'a str,
-    /// What the caption says after the file's name — its kind, its size, its shape and the rest
-    /// the `Pin Mode → Info` mode names — or nothing where the mode is `Filename Only` or the
-    /// file has nothing more to say. Drawn in the strip's numbers' ink after the whole name, and
-    /// given up whole where the room beside the name will not take it: the name is the one part
-    /// of a caption that is never cut for a fact about the file.
+    /// What the caption says after the file's name — its kind, its size, its length and shape and
+    /// the rest the `Pin Mode → Info` mode names — or nothing where the mode is `Filename Only`
+    /// or the file has nothing more to say. Drawn in the strip's numbers' ink after a `·`
+    /// separator, cut with an ellipsis where it will not fit whole; a name too long for the strip
+    /// keeps the name and leaves the facts for the name's tooltip (see `caption_text_layout`).
     pub(crate) detail: &'a str,
     pub(crate) maximized: bool,
     /// Whether this pin is a page of text, which is the one kind whose caption says **Read only**.
@@ -563,6 +563,373 @@ pub(super) fn title_fits_beside_pill(
         && title_room_beside_pill(width, dpi, maximizable, full_mode_offered) >= least
 }
 
+/// The mark between the file's name and the facts that follow it, in the strip's numbers' ink.
+///
+/// It is its own run rather than the first characters of the facts: the name and the facts are two
+/// things a hand reads and, on a strip narrow enough to cut either, they are fitted separately so
+/// that the mark is shown only where there is a run of facts after it to mark off.
+const TITLE_DETAIL_SEPARATOR: &str = " · ";
+
+/// One run of caption text after fitting: what is drawn, where its first column stands and how
+/// wide the fitted run measured. The box a pointer is answered against is this run's own columns
+/// rather than the room to the caption's edge, so the empty strip beside a short name is not a
+/// name and the bare strip beside a cut one is not a fact.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptionTextRun {
+    pub(crate) text: String,
+    pub(crate) left: i32,
+    pub(crate) width: i32,
+}
+
+/// Which part of a caption's written line a point is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CaptionTextPart {
+    /// The file's name.
+    Filename,
+    /// The separator or the facts after the name — the whole run that follows the name, so that
+    /// the mark and the facts it introduces are one handle to the pointer.
+    Detail,
+}
+
+/// Where each piece of a caption's written line was laid out, and what it was drawn as: the
+/// read-only pill, the name, the separator after it, the facts and whether the whole run of facts
+/// fitted.
+///
+/// It is one answer rather than the painter's own arithmetic read again by the pointer, because
+/// the two have to agree: a hover that named one pixel of the strip while the glyphs stood at
+/// another is a tooltip on nothing, and a right-click that opened the copy rows beside the name is
+/// a menu about a file the hand was not aimed at (see `caption_text_layout`, `pinned_caption_text_layout`
+/// and `pin_chrome::paint_caption`).
+#[derive(Clone, Debug)]
+pub(crate) struct CaptionTextLayout {
+    pub(crate) pill: Option<RECT>,
+    pub(crate) left: i32,
+    pub(crate) right: i32,
+    pub(crate) top: i32,
+    pub(crate) cell: i32,
+    pub(crate) height: i32,
+    pub(crate) title: Option<CaptionTextRun>,
+    pub(crate) separator: Option<CaptionTextRun>,
+    pub(crate) detail: Option<CaptionTextRun>,
+    /// Whether the whole run of facts is drawn: true where the file has no facts at all as well, so
+    /// that the caller reads it beside the detail string rather than instead of it.
+    pub(crate) detail_complete: bool,
+}
+
+impl Default for CaptionTextLayout {
+    fn default() -> Self {
+        Self {
+            pill: None,
+            left: 0,
+            right: 0,
+            top: 0,
+            cell: 0,
+            height: 0,
+            title: None,
+            separator: None,
+            detail: None,
+            detail_complete: true,
+        }
+    }
+}
+
+impl CaptionTextLayout {
+    /// Which part of the written line a point in the caption's own coordinates is on.
+    ///
+    /// The vertical answer is the whole of the strip's row: the letters are centred in it and a
+    /// hand aiming at a word does not have to land in the few rows between its ascenders and
+    /// descenders. The columns are the fitted run's own, so a hand past the end of the name is on
+    /// nothing rather than on a word the strip did not write.
+    pub(crate) fn part_at(&self, x: i32, y: i32) -> Option<CaptionTextPart> {
+        if y < 0 || y >= self.height.max(1) {
+            return None;
+        }
+        if let Some(title) = &self.title {
+            if x >= title.left && x < title.left + title.width.max(0) {
+                return Some(CaptionTextPart::Filename);
+            }
+        }
+        if let Some(detail) = &self.detail {
+            if x >= detail.left && x < detail.left + detail.width.max(0) {
+                return Some(CaptionTextPart::Detail);
+            }
+        }
+        if let Some(separator) = &self.separator {
+            if x >= separator.left && x < separator.left + separator.width.max(0) {
+                return Some(CaptionTextPart::Detail);
+            }
+        }
+        None
+    }
+
+    /// The box the named run occupies, for a tooltip's anchor: the whole caption row at the run's
+    /// own columns, so the panel hangs off the strip rather than off the few pixel rows of a text
+    /// cell.
+    pub(crate) fn run_anchor(&self, part: CaptionTextPart) -> Option<RECT> {
+        let run = match part {
+            CaptionTextPart::Filename => self.title.as_ref(),
+            CaptionTextPart::Detail => self.detail.as_ref().or(self.separator.as_ref()),
+        }?;
+        Some(RECT {
+            left: run.left,
+            top: 0,
+            right: run.left + run.width.max(1),
+            bottom: self.height.max(1),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct CaptionTextLayoutKey {
+    width: i32,
+    height: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+    read_only: bool,
+    pill_width: i32,
+    loading: bool,
+    title: String,
+    detail: String,
+}
+
+thread_local! {
+    /// The last caption text layout asked for, by every input its arithmetic reads: the pointer's
+    /// own moves across the strip ask the same question as the paint, and measuring a font per move
+    /// is the one cost a caption should not pay. One entry is kept because one pin is in hand on a
+    /// thread at a time, and a repaint that changes nothing copies it rather than guessing. It is
+    /// released with the strip cache (`release_caption_surface`).
+    static CAPTION_TEXT_LAYOUT: RefCell<Option<(CaptionTextLayoutKey, CaptionTextLayout)>> =
+        const { RefCell::new(None) };
+}
+
+/// Lay out a caption's written line: the name first, and the facts after it with the separator
+/// between them, each fitted to its own room.
+///
+/// **The name has the strip first.** A name that fits is drawn whole; the facts take whatever room
+/// is left after the separator and are cut with an ellipsis where they do not fit whole; and a name
+/// longer than the room is cut with an ellipsis and the facts are left for the tooltip, because a
+/// caption that cut the name further to say a fact about the file would be a title bar that stopped
+/// saying which file it was. Where there is no room even for an ellipsis of facts after the
+/// separator, neither the separator nor the facts are drawn — the caption reads as its name alone,
+/// and the facts are the name's tooltip (see `pin_chrome_layout` and `paint_pin_tooltip`).
+///
+/// A caption with no facts — `Filename Only` and a file with nothing to say — draws the name alone
+/// and no separator at all; the separator is not a fixed part of the strip but the mark of a run
+/// that is there.
+#[allow(clippy::too_many_arguments)] // The strip's box, scale, buttons, pill and two runs are one question.
+pub(crate) fn caption_text_layout(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+    read_only: bool,
+    loading: bool,
+    title: &str,
+    detail: &str,
+) -> CaptionTextLayout {
+    let key = CaptionTextLayoutKey {
+        width,
+        height,
+        dpi,
+        maximizable,
+        full_mode_offered,
+        read_only,
+        pill_width: if read_only {
+            super::page_marks::read_only_pill_width_cached(DpiScale::from_dpi(dpi))
+        } else {
+            0
+        },
+        loading,
+        title: title.to_string(),
+        detail: detail.to_string(),
+    };
+    let cached = CAPTION_TEXT_LAYOUT.with(|cell| {
+        let cell = cell.borrow();
+        cell.as_ref()
+            .filter(|(held, _)| *held == key)
+            .map(|(_, layout)| layout.clone())
+    });
+    if let Some(layout) = cached {
+        return layout;
+    }
+
+    let layout = caption_text_layout_with(
+        &GdiTextMeasurer,
+        width,
+        height,
+        dpi,
+        maximizable,
+        full_mode_offered,
+        read_only,
+        loading,
+        title,
+        detail,
+    );
+    CAPTION_TEXT_LAYOUT.with(|cell| {
+        *cell.borrow_mut() = Some((key, layout.clone()));
+    });
+    layout
+}
+
+#[allow(clippy::too_many_arguments)] // The strip's box, scale, buttons, pill and two runs are one question.
+fn caption_text_layout_with(
+    measurer: &impl TextMeasurer,
+    width: i32,
+    height: i32,
+    dpi: u32,
+    maximizable: bool,
+    full_mode_offered: bool,
+    read_only: bool,
+    loading: bool,
+    title: &str,
+    detail: &str,
+) -> CaptionTextLayout {
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let mut layout = CaptionTextLayout {
+        height,
+        ..CaptionTextLayout::default()
+    };
+
+    let buttons = button_boxes(width, height, dpi, maximizable, full_mode_offered);
+    let title_right = buttons
+        .iter()
+        .map(|button| button.rect.left)
+        .min()
+        .unwrap_or(width);
+
+    let pill = if read_only && title_fits_beside_pill(width, dpi, maximizable, full_mode_offered) {
+        let pill_height =
+            text_paint::scaled(super::page_marks::READ_ONLY_PILL_PIXELS as i32, scale);
+        let gap = text_paint::scaled(super::page_marks::READ_ONLY_PILL_GAP_PIXELS as i32, scale);
+        let right = title_right - gap;
+        let left = right - super::page_marks::read_only_pill_width_cached(dpi_scale);
+        let top = ((height - pill_height) / 2).max(0);
+        let box_ = RECT {
+            left: left.max(0),
+            top,
+            right: right.min(width),
+            bottom: (top + pill_height).min(height),
+        };
+        (box_.right - box_.left > 0).then_some(box_)
+    } else {
+        None
+    };
+    layout.pill = pill;
+
+    let name_right = pill.map(|box_| box_.left).unwrap_or(title_right);
+    let name_fits = if pill.is_some() {
+        title_fits_beside_pill(width, dpi, maximizable, full_mode_offered)
+    } else {
+        title_fits(width, dpi, maximizable, full_mode_offered)
+    };
+
+    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
+    let left = padding + spinner_inset(loading.then_some(0.0), scale);
+    let right = name_right - padding;
+    layout.left = left;
+    layout.right = right;
+
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+    layout.cell = cell;
+    layout.top = ((height - cell) / 2).max(0);
+
+    if !name_fits || right <= left || title.is_empty() {
+        layout.detail_complete = detail.is_empty();
+        return layout;
+    }
+
+    let style = caption_style([0, 0, 0]);
+    let available = right - left;
+    let full_title_width = measurer.measure_width(&style, title, dpi_scale);
+    if full_title_width > available {
+        let fitted = fit_text_with(measurer, dpi_scale, &style, title, available);
+        if fitted.is_empty() {
+            layout.detail_complete = detail.is_empty();
+            return layout;
+        }
+        let fitted_width = measurer.measure_width(&style, &fitted, dpi_scale);
+        layout.title = Some(CaptionTextRun {
+            text: fitted,
+            left,
+            width: fitted_width,
+        });
+        layout.detail_complete = detail.is_empty();
+        return layout;
+    }
+
+    layout.title = Some(CaptionTextRun {
+        text: title.to_string(),
+        left,
+        width: full_title_width,
+    });
+    if detail.is_empty() {
+        layout.detail_complete = true;
+        return layout;
+    }
+
+    let separator_width = measurer.measure_width(&style, TITLE_DETAIL_SEPARATOR, dpi_scale);
+    let separator_left = left + full_title_width;
+    let detail_left = separator_left + separator_width;
+    let remaining = right - detail_left;
+    if remaining <= 0 {
+        layout.detail_complete = false;
+        return layout;
+    }
+
+    let full_detail_width = measurer.measure_width(&style, detail, dpi_scale);
+    let (fitted_detail, fitted_width, whole) = if full_detail_width <= remaining {
+        (detail.to_string(), full_detail_width, true)
+    } else {
+        let fitted = fit_text_with(measurer, dpi_scale, &style, detail, remaining);
+        if fitted.is_empty() {
+            layout.detail_complete = false;
+            return layout;
+        }
+        let fitted_width = measurer.measure_width(&style, &fitted, dpi_scale);
+        (fitted, fitted_width, false)
+    };
+
+    layout.separator = Some(CaptionTextRun {
+        text: TITLE_DETAIL_SEPARATOR.to_string(),
+        left: separator_left,
+        width: separator_width,
+    });
+    layout.detail = Some(CaptionTextRun {
+        text: fitted_detail,
+        left: detail_left,
+        width: fitted_width,
+    });
+    layout.detail_complete = whole;
+    layout
+}
+
+fn fit_text_with(
+    measurer: &impl TextMeasurer,
+    dpi: DpiScale,
+    style: &text_paint::TextStyle,
+    text: &str,
+    available: i32,
+) -> String {
+    if available <= 0 {
+        return String::new();
+    }
+    let full = measurer.measure_width(style, text, dpi);
+    if full <= available {
+        return text.to_string();
+    }
+    let ellipsis = measurer.measure_width(style, "…", dpi);
+    let budget = (available - ellipsis).max(0);
+    longest_prefix_that_fits(text, budget, &mut |prefix| {
+        measurer.measure_width(style, prefix, dpi)
+    })
+}
+
 /// Paint a caption into a surface the size of the strip: the bar, the three buttons with
 /// whatever state the pointer has put them in, and the name of what is pinned.
 pub(crate) fn paint_caption(
@@ -637,46 +1004,25 @@ pub(crate) fn paint_caption(
         paint_button(surface, palette, caption, *button, scale);
     }
 
-    let title_right = buttons
-        .iter()
-        .map(|button| button.rect.left)
-        .min()
-        .unwrap_or(width);
-
-    // The **Read only** pill stands at the right end of the title area, immediately left of the
-    // buttons: it is the last thing the strip says before the buttons begin, and it is drawn before
-    // the name so that the name's own room can stop short of it (see `paint_title`).
-    //
-    // A caption too narrow for both keeps the name and gives the pill up: the pill is something the
-    // strip is saying about the file, and a strip with no room to say what the file is has nothing
-    // for the pill to be about.
-    let pill = caption
-        .read_only
-        .then(|| super::page_marks::read_only_pill_box(surface, width, height, title_right, dpi))
-        .filter(|box_| {
-            box_.right - box_.left > 0
-                && title_fits_beside_pill(width, dpi, caption.maximizable, full_mode_offered)
-        });
-    if let Some(box_) = pill {
+    // The **Read only** pill, the name and the facts after it are all laid out from the one
+    // strip's own answer (see `caption_text_layout`): the pill is drawn first so that the name's
+    // own room stops short of it, then the strip's loading arc, then the written line. A caption
+    // too narrow for the pill and the name together keeps the name and gives the pill up, which
+    // the layout itself has already answered.
+    let layout = caption_text_layout(
+        width,
+        height,
+        dpi,
+        caption.maximizable,
+        full_mode_offered,
+        caption.read_only,
+        caption.loading.is_some(),
+        caption.title,
+        caption.detail,
+    );
+    if let Some(box_) = layout.pill {
         super::page_marks::paint_read_only_pill(surface, palette, box_, dpi);
     }
-
-    // A name is only said where there is room to say one: a caption cut down to an ellipsis and a
-    // character is a strip saying that a file has a name rather than saying what it is, and what the
-    // room it would take up is for at that width is the buttons beside it (see `title_fits`).
-    //
-    // **The room asked for is the room the name actually has**, which is the pill's smaller one only
-    // where a pill was drawn: a name given up against a pill that is not there is a caption that
-    // stopped saying what the file is for a mark nothing is making (see `title_fits_beside_pill`).
-    let name_right = match pill {
-        Some(box_) => box_.left,
-        None => title_right,
-    };
-    let name_fits = match pill {
-        Some(_) => title_fits_beside_pill(width, dpi, caption.maximizable, full_mode_offered),
-        None => title_fits(width, dpi, caption.maximizable, full_mode_offered),
-    };
-    let title = if name_fits { caption.title } else { "" };
     // The loading arc stands at the left of the name, in the strip's own rows: drawn before
     // the name so the name's room stops short of its box (see `paint_loading_arc`). It is
     // the wait a band arc cannot be seen through — a viewer standing in the band covers
@@ -684,15 +1030,7 @@ pub(crate) fn paint_caption(
     if let Some(angle) = caption.loading {
         paint_loading_arc(surface, palette, angle, scale);
     }
-    paint_title(
-        surface,
-        palette,
-        title,
-        caption.detail,
-        name_right,
-        scale,
-        spinner_inset(caption.loading, scale),
-    );
+    paint_title(surface, palette, &layout, scale);
 
     // The tooltip is not drawn here: it is a panel of its own hanging below the strip, over
     // the media, and is the window's own business to place (see `tooltip_layout`). All this
@@ -754,6 +1092,11 @@ pub(crate) fn release_caption_surface() {
     CAPTION_STRIP.with(|cell| {
         if let Ok(mut strip) = cell.try_borrow_mut() {
             *strip = None;
+        }
+    });
+    CAPTION_TEXT_LAYOUT.with(|cell| {
+        if let Ok(mut layout) = cell.try_borrow_mut() {
+            *layout = None;
         }
     });
 }
@@ -1044,98 +1387,64 @@ pub(super) fn paint_glyph(
     }
 }
 
-/// How much room the caption's details keep from the name they follow, in logical pixels:
-/// two spaces' worth at the caption's own face, so a name that ends where the first fact begins
-/// is two runs rather than one word.
-const TITLE_DETAIL_GAP_PIXELS: f32 = 10.0;
-
-#[allow(clippy::too_many_arguments)] // The name, its facts, the strip's palette and the room are one drawing.
 fn paint_title(
     surface: &DibSurface,
     palette: &ChromePalette,
-    title: &str,
-    detail: &str,
-    available_right: i32,
+    layout: &CaptionTextLayout,
     scale: f32,
-    inset: i32,
 ) {
-    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
-    // The name starts clear of the loading arc where one is up (see `spinner_inset`).
-    let left = padding + inset;
-    let right = available_right - padding;
-    if right <= left || title.is_empty() {
+    if layout.right <= layout.left || (layout.title.is_none() && layout.detail.is_none()) {
         return;
     }
 
     let style = caption_style(palette.foreground);
-    let available = right - left;
-
-    // ExtTextOut draws from the top of a text cell, so the title is centered by giving the
-    // run a box the height of the cell rather than the whole caption.
-    let cell = text_paint::scaled(
-        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
-        scale,
-    );
-    let top = ((surface.height as i32 - cell) / 2).max(0);
+    let detail_style = caption_style(palette.number);
     let rect = RECT {
-        left,
-        top,
-        right,
-        bottom: (top + cell).min(surface.height as i32),
+        left: layout.left,
+        top: layout.top,
+        right: layout.right,
+        bottom: (layout.top + layout.cell).min(surface.height as i32),
     };
-
-    // **The facts follow the name, and are dropped before the name is cut.** They are only
-    // drawn where the whole name and the whole run of facts fit beside it: a caption narrow
-    // enough to cut either is one that says what the file is called and nothing more, which is
-    // what every caption said before the setting existed. The same is true of a name that is
-    // already longer than its room — the facts are not cut into a half fact about the file.
-    let gap = text_paint::scaled(TITLE_DETAIL_GAP_PIXELS as i32, scale).max(1);
-    if !detail.is_empty() {
-        let title_width = measure_text(surface, &style, title, scale);
-        let detail_style = caption_style(palette.number);
-        let detail_width = measure_text(surface, &detail_style, detail, scale);
-
-        if title_width > 0 && title_width + gap + detail_width <= available {
-            let mut painter = text_paint::RunPainter::new(surface, scale);
-            painter.draw(
-                title,
-                left + 1,
-                rect,
-                &style,
-                palette.foreground,
-                palette.background,
-            );
-            let detail_left = left + title_width + gap;
-            painter.draw(
-                detail,
-                detail_left + 1,
-                RECT {
-                    left: detail_left,
-                    right,
-                    ..rect
-                },
-                &detail_style,
-                palette.number,
-                palette.background,
-            );
-            return;
-        }
-    }
-
-    let fitted = fit_title(surface, &style, title, available, scale);
-    if fitted.is_empty() {
-        return;
-    }
-
     let mut painter = text_paint::RunPainter::new(surface, scale);
-    painter.draw(
-        &fitted,
-        left + 1,
-        rect,
-        &style,
-        palette.foreground,
-        palette.background,
-    );
+
+    if let Some(title) = &layout.title {
+        painter.draw(
+            &title.text,
+            title.left + 1,
+            rect,
+            &style,
+            palette.foreground,
+            palette.background,
+        );
+    }
+    if let Some(separator) = &layout.separator {
+        painter.draw(
+            &separator.text,
+            separator.left + 1,
+            RECT {
+                left: separator.left,
+                right: layout.right,
+                ..rect
+            },
+            &detail_style,
+            palette.number,
+            palette.background,
+        );
+    }
+    if let Some(detail) = &layout.detail {
+        painter.draw(
+            &detail.text,
+            detail.left + 1,
+            RECT {
+                left: detail.left,
+                right: layout.right,
+                ..rect
+            },
+            &detail_style,
+            palette.number,
+            palette.background,
+        );
+    }
 }
 
 /// The longest beginning of `title` that fits `budget` pixels, with an ellipsis after it.

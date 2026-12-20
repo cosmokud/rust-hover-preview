@@ -117,6 +117,9 @@ pub(super) enum PinMenuPage {
     /// for.
     #[default]
     Chrome,
+    /// A right-click on the caption's written line — its name or the facts after it — which holds
+    /// the three copy commands above the window's own rows (see `caption_copy_menu_rows`).
+    CaptionText,
     /// The window's own rows out on the media, where the file is what the hand is on rather than
     /// the window the settings belong to: the playback, the walk and the ways out, with nothing
     /// in the panel that writes a setting.
@@ -137,6 +140,7 @@ impl PinMenuPage {
             (PinMenuPage::Text, Some(MediaType::Text | MediaType::Archive | MediaType::Peazip)) => {
                 PinMenuPage::Text
             }
+            (PinMenuPage::CaptionText, _) => PinMenuPage::CaptionText,
             (PinMenuPage::Chrome, _) => PinMenuPage::Chrome,
             _ => PinMenuPage::Body,
         }
@@ -145,7 +149,7 @@ impl PinMenuPage {
     /// Whether the page holds the rows that write a setting, which only the panel opened from the
     /// window's chrome does (see `bubble_menu_rows`).
     fn settings(self) -> bool {
-        self == PinMenuPage::Chrome
+        matches!(self, PinMenuPage::Chrome | PinMenuPage::CaptionText)
     }
 
     /// How many of the panel's rows are the page's own, above the rows the pin shares with the
@@ -153,6 +157,7 @@ impl PinMenuPage {
     fn own_rows(self) -> usize {
         match self {
             PinMenuPage::Chrome | PinMenuPage::Body => 0,
+            PinMenuPage::CaptionText => CAPTION_COPY_ROWS.len(),
             PinMenuPage::Text => TEXT_MENU_ROWS.len(),
         }
     }
@@ -288,6 +293,96 @@ unsafe fn text_menu_row_press(hwnd: HWND, row: TextMenuRow) -> bool {
         TextMenuRow::Separator => return true,
     }
 
+    false
+}
+
+/// The rows a pinned window's caption offers above its own rows when the right-click landed on the
+/// written line — the file's name or the facts after it. The first three put a piece of that line
+/// on the clipboard, and the rule marks them off from the window's own rows (see
+/// `PinMenuPage::CaptionText`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptionCopyRow {
+    CopyPath,
+    CopyFilename,
+    CopyDetails,
+    Separator,
+}
+
+const CAPTION_COPY_ROWS: [CaptionCopyRow; 4] = [
+    CaptionCopyRow::CopyPath,
+    CaptionCopyRow::CopyFilename,
+    CaptionCopyRow::CopyDetails,
+    CaptionCopyRow::Separator,
+];
+
+impl CaptionCopyRow {
+    fn label(self) -> String {
+        match self {
+            CaptionCopyRow::CopyPath => crate::lang::tr!("pin.menu.copy_path"),
+            CaptionCopyRow::CopyFilename => crate::lang::tr!("pin.menu.copy_filename"),
+            CaptionCopyRow::CopyDetails => crate::lang::tr!("pin.menu.copy_details"),
+            CaptionCopyRow::Separator => String::new(),
+        }
+    }
+
+    fn mark(self) -> pin_chrome::MenuMark {
+        match self {
+            CaptionCopyRow::Separator => pin_chrome::MenuMark::Separator,
+            CaptionCopyRow::CopyPath
+            | CaptionCopyRow::CopyFilename
+            | CaptionCopyRow::CopyDetails => pin_chrome::MenuMark::None,
+        }
+    }
+}
+
+/// The rows a right-click on the caption's written line puts above the window's own rows: what
+/// the file is called, where it lives and what its caption says about it, with the rule before the
+/// window's rows. `Copy Details` is faded where the caption has no facts to copy — `Filename Only`
+/// and a file with nothing to say — and a press on a faded row answers nothing, the way every
+/// other disabled row does (see `pin_chrome::MenuRow::disabled`).
+fn caption_copy_menu_rows(pin: &PinnedPreview) -> Vec<pin_chrome::MenuRow> {
+    let detail = pin.info.detail_in(current_pin_info_mode());
+    CAPTION_COPY_ROWS
+        .iter()
+        .map(|row| pin_chrome::MenuRow {
+            label: row.label(),
+            mark: row.mark(),
+            disabled: matches!(row, CaptionCopyRow::CopyDetails) && detail.is_empty(),
+        })
+        .collect()
+}
+
+/// What a press on one of the caption's copy rows does, answering whether the panel stays up:
+/// a copy answers and closes the menu the way a command row does, a rule stays, and a faded
+/// `Copy Details` is a press on nothing and leaves the panel standing.
+unsafe fn caption_copy_row_press(hwnd: HWND, row: CaptionCopyRow) -> bool {
+    match row {
+        CaptionCopyRow::Separator => return true,
+        CaptionCopyRow::CopyPath => {
+            if let Some(path) = open_pinned_row() {
+                let text = path.to_string_lossy().into_owned();
+                let _ = unsafe { write_clipboard_text(hwnd, &text) };
+            }
+        }
+        CaptionCopyRow::CopyFilename => {
+            if let Some(path) = open_pinned_row() {
+                if let Some(name) = path.file_name() {
+                    let text = name.to_string_lossy().into_owned();
+                    let _ = unsafe { write_clipboard_text(hwnd, &text) };
+                }
+            }
+        }
+        CaptionCopyRow::CopyDetails => {
+            let info_mode = current_pin_info_mode();
+            let detail = pin_state()
+                .and_then(|pinned| pinned.pin().map(|pin| pin.info.detail_in(info_mode)))
+                .unwrap_or_default();
+            if detail.is_empty() {
+                return true;
+            }
+            let _ = unsafe { write_clipboard_text(hwnd, &detail) };
+        }
+    }
     false
 }
 
@@ -741,6 +836,7 @@ fn pinned_menu_paint(pin: &PinnedPreview) -> PinMenuPaint {
             let page = pin.menu.page.over(kind);
             let mut rows = match page {
                 PinMenuPage::Text => text_menu_rows(),
+                PinMenuPage::CaptionText => caption_copy_menu_rows(pin),
                 PinMenuPage::Chrome | PinMenuPage::Body => Vec::new(),
             };
             rows.extend(bubble_menu_chrome_rows(
@@ -1356,8 +1452,13 @@ unsafe fn shared_menu_press(hwnd: HWND, paint: &PinMenuPaint, x: i32, y: i32) ->
     // of them is the page's own and is answered before the shared rows are counted from the top
     // of the panel (see `PinMenuPage::own_rows`).
     let pressed_row = pin_chrome::menu_row_at(&paint.popup, x, y);
-    if let Some(row) = pressed_row.and_then(|index| TEXT_MENU_ROWS.get(index)) {
-        if page == PinMenuPage::Text {
+    if page == PinMenuPage::CaptionText {
+        if let Some(row) = pressed_row.and_then(|index| CAPTION_COPY_ROWS.get(index)) {
+            return unsafe { caption_copy_row_press(hwnd, *row) };
+        }
+    }
+    if page == PinMenuPage::Text {
+        if let Some(row) = pressed_row.and_then(|index| TEXT_MENU_ROWS.get(index)) {
             return text_menu_row_press(hwnd, *row);
         }
     }

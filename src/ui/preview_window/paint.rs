@@ -680,7 +680,7 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
                 // The wait's arc beside the name, where a wait is published: the band's own
                 // arc is covered by a viewer standing in the band, and this strip is the
                 // one place a wait can be seen while a document is up (see `pin_arc_angle`).
-                loading: pin_arc_angle(),
+                loading: paint.loading,
             };
 
             CHROME_SURFACE.with(|cell| {
@@ -1113,6 +1113,8 @@ pub(super) struct PinnedPaint {
     /// What the caption says after the file's name, as the `Pin Mode → Info` mode asks for it (see
     /// `pin_info`): nothing for `Filename Only` and for a file with nothing more to say.
     pub(super) detail: String,
+    /// The angle the caption's loading arc has turned to, where a pin is waiting for a file.
+    pub(super) loading: Option<f32>,
     /// Whether this pin is a page of text, which is the one kind whose caption says **Read only**.
     /// It is read out of the media here rather than asked at the paint, so that the strip is drawn
     /// from the same answer the press road is given (see `pin_chrome::Caption::read_only`).
@@ -1185,7 +1187,7 @@ pub(super) struct PinnedPaint {
 /// and a pinned archive's listing is such a page now, worked in as text — and a picture, a film, a
 /// sound's card and a bubble all carry no such mark (see `pin_chrome::Caption::read_only`). The media is the same answer the page's own keys are read
 /// against, so a caption cannot say a page is read-only while the keys are walking the folder.
-fn pinned_read_only() -> bool {
+pub(super) fn pinned_read_only() -> bool {
     CURRENT_MEDIA
         .lock()
         .ok()
@@ -1193,13 +1195,23 @@ fn pinned_read_only() -> bool {
         .unwrap_or(false)
 }
 
-/// A repaint's one tooltip, taken out of the pin as a value: which button is saying it and what
-/// it is saying. Owned rather than borrowed because the pin's lock is let go of before anything
-/// is drawn, and a caption drawn from a name that lived under a lock would be a caption holding
+/// A repaint's one tooltip, taken out of the pin as a value: what it is anchored to and what it
+/// is saying. Owned rather than borrowed because the pin's lock is let go of before anything is
+/// drawn, and a caption drawn from a name that lived under a lock would be a caption holding
 /// that lock for the length of a paint.
 pub(super) struct PinTooltipPaint {
-    pub(super) kind: pin_chrome::CaptionButton,
+    pub(super) anchor: PinTooltipAnchor,
     pub(super) text: String,
+}
+
+/// What a caption tooltip belongs to: one of the caption's buttons, the file's name, or the facts
+/// after it. A name and a fact are text runs rather than buttons, so the tooltip hangs off their
+/// own columns in the strip (see `CaptionTextLayout::run_anchor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PinTooltipAnchor {
+    Button(pin_chrome::CaptionButton),
+    Filename,
+    Detail,
 }
 
 /// What a repaint of a pinned window is composed of, read out of the pin in one look: the pin's
@@ -1220,6 +1232,28 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
         let pinned = pin_state()?;
         let pin = pinned.pin()?;
         let (width, height) = pin.window_size();
+        let detail = pin.info.detail_in(info_mode);
+        let tooltip = pin
+            .tooltip
+            .shown
+            .and_then(|button| {
+                pin.tooltip.text_for(button).map(|text| PinTooltipPaint {
+                    anchor: PinTooltipAnchor::Button(button),
+                    text,
+                })
+            })
+            .or_else(|| {
+                pin.tooltip
+                    .text_shown
+                    .filter(|_| !detail.is_empty())
+                    .map(|part| PinTooltipPaint {
+                        anchor: match part {
+                            pin_chrome::CaptionTextPart::Filename => PinTooltipAnchor::Filename,
+                            pin_chrome::CaptionTextPart::Detail => PinTooltipAnchor::Detail,
+                        },
+                        text: detail.clone(),
+                    })
+            });
 
         PinnedPaint {
             width,
@@ -1249,6 +1283,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
                 && pin_chrome::caption_fits(width, pin.dpi, pin.frame != PinFrame::None),
             bar: pin.chrome.bar,
             dpi: pin.dpi,
+            loading: pin_arc_angle(),
             // The file, kept for the walk a picture that plays places its playhead against: the
             // timeline is held under the file's own version, so this is a cache read per paint.
             title: pin
@@ -1258,7 +1293,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
                 .unwrap_or_default(),
             // Formatted from the facts captured when the pin took its file up, against the mode
             // the setting names now, so no read of the file happens on a paint (see `PinInfo`).
-            detail: pin.info.detail_in(info_mode),
+            detail,
             // A page of text and nothing else: a picture, a film, a sound's card and a bubble are
             // not read-only, and a pill on one of them would be a caption telling the reader
             // something that is not true of the file in it.
@@ -1274,11 +1309,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
             document_viewer,
             hovered: pin.hovered,
             pressed: pin.pressed,
-            tooltip: pin.tooltip.shown.and_then(|button| {
-                pin.tooltip
-                    .text_for(button)
-                    .map(|text| PinTooltipPaint { kind: button, text })
-            }),
+            tooltip,
             position: None,
             duration: None,
             playing: false,
@@ -1926,18 +1957,42 @@ pub(super) unsafe fn paint_pin_tooltip(
         return;
     };
 
-    // The buttons the caption was drawn with, so the name hangs off the button it belongs to
-    // rather than off a box worked out a second time and a half a step out of step with it.
-    let Some(anchor) = pin_chrome::button_boxes(
-        width,
-        caption_height,
-        paint.dpi,
-        paint.maximizable,
-        paint.full_mode.is_some(),
-    )
-    .into_iter()
-    .find(|button| button.kind == tooltip.kind)
-    .map(|button| button.rect) else {
+    // The anchor is what the tooltip hangs off: the button's own box where a button is saying
+    // itself, and the run's own columns in the caption's strip where the name or the facts are.
+    // Both are read from the one layout the strip is drawn from, so the panel hangs off the words
+    // that are on screen rather than a box worked out a second time.
+    let anchor = match tooltip.anchor {
+        PinTooltipAnchor::Button(kind) => pin_chrome::button_boxes(
+            width,
+            caption_height,
+            paint.dpi,
+            paint.maximizable,
+            paint.full_mode.is_some(),
+        )
+        .into_iter()
+        .find(|button| button.kind == kind)
+        .map(|button| button.rect),
+        PinTooltipAnchor::Filename | PinTooltipAnchor::Detail => {
+            let layout = pin_chrome::caption_text_layout(
+                width,
+                caption_height,
+                paint.dpi,
+                paint.maximizable,
+                paint.full_mode.is_some(),
+                paint.read_only,
+                paint.loading.is_some(),
+                &paint.title,
+                &paint.detail,
+            );
+            let part = match tooltip.anchor {
+                PinTooltipAnchor::Filename => pin_chrome::CaptionTextPart::Filename,
+                PinTooltipAnchor::Detail => pin_chrome::CaptionTextPart::Detail,
+                PinTooltipAnchor::Button(_) => unreachable!(),
+            };
+            layout.run_anchor(part)
+        }
+    };
+    let Some(anchor) = anchor else {
         pin_chrome_strips::hide_the_tooltip_popup();
         return;
     };
@@ -1969,13 +2024,25 @@ pub(super) unsafe fn paint_pin_tooltip(
         return;
     };
 
-    // **A tooltip over a document viewer is carried in its own popup.** In Full Mode the
-    // document's Chromium window stands over the pin's band below the caption, so a panel drawn
-    // in the pin's own surface there is behind the viewer and unreadable. Its popup is placed
-    // above the caption button, or horizontally beside it where the work area has no room
-    // above, without changing the pin and viewer's z-order.
-    if paint.document_viewer
-        && paint_pin_tooltip_in_a_popup(hwnd, &palette, tooltip, paint, anchor, text_width)
+    // **A text tooltip is carried in its own popup**, because the whole wording can be wider than
+    // the pin window and a panel clamped to the window would cut the facts a hand hovered to
+    // read; it goes below the caption strip, like any other tooltip under the thing it describes.
+    // **And a tooltip over a document viewer is carried there too**: in Full Mode the document's
+    // Chromium window stands over the pin's band below the caption, so a panel drawn in the pin's
+    // own surface there is behind the viewer and unreadable. Its popup is placed above the caption
+    // button, or horizontally beside it where the work area has no room above, without changing
+    // the pin and viewer's z-order.
+    let text_tooltip = !matches!(tooltip.anchor, PinTooltipAnchor::Button(_));
+    if (text_tooltip || paint.document_viewer)
+        && paint_pin_tooltip_in_a_popup(
+            hwnd,
+            &palette,
+            &tooltip.text,
+            paint,
+            anchor,
+            text_width,
+            text_tooltip,
+        )
     {
         return;
     }
@@ -2038,10 +2105,11 @@ pub(super) unsafe fn paint_pin_tooltip(
 unsafe fn paint_pin_tooltip_in_a_popup(
     hwnd: HWND,
     palette: &pin_chrome::ChromePalette,
-    tooltip: &PinTooltipPaint,
+    text: &str,
     paint: &PinnedPaint,
     anchor: RECT,
     text_width: i32,
+    below: bool,
 ) -> bool {
     let (natural_width, panel_height) = pin_chrome::tooltip_panel_size(text_width, paint.dpi);
     if natural_width <= 0 || panel_height <= 0 {
@@ -2069,13 +2137,23 @@ unsafe fn paint_pin_tooltip_in_a_popup(
     let shadow = pin_chrome::tooltip_shadow(paint.dpi);
     let window_height = panel_height + shadow;
     let cursor = cursor_screen_point();
-    let (x, y) = pin_chrome_strips::place_the_tooltip(
-        anchor_screen,
-        (panel_width, window_height),
-        work,
-        cursor,
-        paint.dpi,
-    );
+    let (x, y) = if below && !paint.document_viewer {
+        pin_chrome_strips::place_the_text_tooltip(
+            anchor_screen,
+            (panel_width, window_height),
+            work,
+            cursor,
+            paint.dpi,
+        )
+    } else {
+        pin_chrome_strips::place_the_tooltip(
+            anchor_screen,
+            (panel_width, window_height),
+            work,
+            cursor,
+            paint.dpi,
+        )
+    };
     let panel = RECT {
         left: 0,
         top: 0,
@@ -2118,7 +2196,7 @@ unsafe fn paint_pin_tooltip_in_a_popup(
                 palette,
                 panel,
                 pin_chrome::TooltipText {
-                    text: &tooltip.text,
+                    text,
                     width: text_width,
                     surface,
                 },

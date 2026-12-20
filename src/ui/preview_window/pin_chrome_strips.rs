@@ -426,6 +426,46 @@ pub(super) fn place_the_tooltip(
     clear_of_cursor((x, y), (width, height), cursor, limits)
 }
 
+/// Where a caption's text tooltip goes on screen: below the caption strip, centred on the run the
+/// pointer is on — the name or the facts — and kept inside the monitor's work area, clear of the
+/// cursor where there is room. With no room below the strip it goes above it, and a narrow work
+/// area clamps it to the display rather than cutting it off.
+///
+/// It is the size of the whole wording that is placed, not the pin's box: a fact line longer than
+/// the window is still one tooltip, the way a menu panel is held to the display rather than to the
+/// window it came out of (see `place_the_tooltip`).
+pub(super) fn place_the_text_tooltip(
+    anchor: RECT,
+    size: (i32, i32),
+    work: ScreenBounds,
+    cursor: Option<(i32, i32)>,
+    dpi: u32,
+) -> (i32, i32) {
+    const EDGE_LOGICAL: f32 = 4.0;
+    let gap = pin_chrome::tooltip_gap(dpi);
+    let edge = logical_px(dpi, EDGE_LOGICAL);
+    let width = size.0.max(1);
+    let height = size.1.max(1);
+    let min_x = work.left + edge;
+    let min_y = work.top + edge;
+    let max_x = (work.right - edge - width).max(min_x);
+    let max_y = (work.bottom - edge - height).max(min_y);
+    let limits = (min_x, min_y, max_x, max_y);
+
+    let below = anchor.bottom + gap;
+    let above = anchor.top - gap - height;
+    let y = if below <= max_y {
+        below
+    } else if above >= min_y {
+        above
+    } else {
+        below.clamp(min_y, max_y)
+    };
+    let centred = (anchor.left + anchor.right - width) / 2;
+    let x = centred.clamp(min_x, max_x);
+    clear_of_cursor((x, y), (width, height), cursor, limits)
+}
+
 /// Carry a tooltip panel's pixels into its own layered popup and show it at `at` in the pin's own
 /// band. Answers whether the pixels were carried into a live popup, so a failed popup can leave
 /// the caller's ordinary in-surface tooltip as the fallback.
@@ -1227,6 +1267,62 @@ mod tests {
         assert!(
             !(100 >= x && 100 < x + 180 && 15 >= y && 15 < y + 23),
             "the clamped panel at ({x}, {y}) still does not cover the cursor"
+        );
+    }
+
+    /// A text tooltip hangs below its caption row, centred on the run it describes, may be wider
+    /// than the pin window, moves above the strip where the work area has no room below it, and
+    /// stays inside the display's work area.
+    #[test]
+    fn a_text_tooltip_hangs_below_the_caption_and_may_be_wider_than_the_pin() {
+        let work = ScreenBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let panel = (600, 23);
+        let anchor = RECT {
+            left: 800,
+            top: 100,
+            right: 900,
+            bottom: 130,
+        };
+        let (x, y) = place_the_text_tooltip(anchor, panel, work, Some((850, 115)), 96);
+        assert_eq!(y, 130 + 6, "the panel hangs below the caption row");
+        assert_eq!(
+            x,
+            (800 + 900 - 600) / 2,
+            "and is centred on the run it describes"
+        );
+        assert!(
+            x < 0 || x + panel.0 > 400,
+            "a wide panel is not held to a pin box"
+        );
+
+        let near_bottom = RECT {
+            left: 800,
+            top: 1040,
+            right: 900,
+            bottom: 1070,
+        };
+        let (_, y) = place_the_text_tooltip(near_bottom, panel, work, Some((850, 1055)), 96);
+        assert_eq!(
+            y,
+            1040 - 6 - 23,
+            "with no room below it moves above the strip"
+        );
+
+        let edge = RECT {
+            left: 0,
+            top: 100,
+            right: 40,
+            bottom: 130,
+        };
+        let (x, _) = place_the_text_tooltip(edge, panel, work, Some((20, 115)), 96);
+        assert_eq!(
+            x, 4,
+            "a panel wider than the room left is held inside the work area"
         );
     }
 

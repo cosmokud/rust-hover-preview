@@ -208,7 +208,7 @@ impl PinInfo {
     }
 
     /// What the caption says after the file's name under `mode`, in the order a person reads it:
-    /// what the file is, how large it is, its own shape, a film's length, and — in verbose mode
+    /// what the file is, how large it is, a film's length, its own shape, and — in verbose mode
     /// only — its aspect ratio, what its stream is in, a picture's samples, the camera's EXIF line
     /// and the date the file was written, always last.
     pub(super) fn detail_in(&self, mode: PinInfoMode) -> String {
@@ -223,11 +223,11 @@ impl PinInfo {
         if let Some(size) = self.size {
             parts.push(metadata::human_bytes(size));
         }
-        if let Some((width, height)) = self.resolution {
-            parts.push(format!("{width} × {height}"));
-        }
         if let Some(seconds) = self.duration {
             parts.push(clock_label(seconds));
+        }
+        if let Some((width, height)) = self.resolution {
+            parts.push(format!("{width} × {height}"));
         }
 
         if mode == PinInfoMode::Verbose {
@@ -397,11 +397,11 @@ mod tests {
         };
         assert_eq!(
             film.detail_in(PinInfoMode::Standard),
-            "Video · 1.4 GB · 1920 × 1080 · 1:42:07"
+            "Video · 1.4 GB · 1:42:07 · 1920 × 1080"
         );
         assert_eq!(
             film.detail_in(PinInfoMode::Verbose),
-            "Video · 1.4 GB · 1920 × 1080 · 1:42:07 · 16:9 · H.264 · 23.98 fps · 2.0 Mbps"
+            "Video · 1.4 GB · 1:42:07 · 1920 × 1080 · 16:9 · H.264 · 23.98 fps · 2.0 Mbps"
         );
     }
 

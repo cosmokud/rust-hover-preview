@@ -2006,11 +2006,11 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
     }
 }
 
-/// The facts a caption says after the file's name stand after the **whole** name and in the
-/// strip's numbers' ink, and are given up whole — before the name is cut a pixel further —
-/// wherever the room beside the name will not take them.
+/// The facts a caption says after the file's name stand after a separator in the strip's
+/// numbers' ink, cut with an ellipsis where the room beside the whole name will not take them
+/// whole; a strip with no room even for the separator and a cut fact draws its name alone.
 #[test]
-fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() {
+fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellipsis() {
     let palette = ChromePalette {
         background: [250, 250, 250],
         foreground: [30, 30, 30],
@@ -2045,7 +2045,7 @@ fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() 
         (surface, caption)
     };
 
-    let detail = "Video · 1.4 GB · 1920 × 1080 · 1:42:07";
+    let detail = "Video · 1.4 GB · 1:42:07 · 1920 × 1080";
     let width = 760u32;
     let (surface, plain) = caption_with(width, "clip.mp4", "");
     paint_caption(&surface, &palette, &plain, 96);
@@ -2059,12 +2059,39 @@ fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() 
         "a caption with details painted the strip that had none"
     );
 
-    // Everything up to where the name ends is the same picture whichever facts follow it: the
-    // name is drawn whole and at its own place, and the facts begin after it.
-    let title_width = measure_caption_text(&surface, "clip.mp4", 96);
-    let name_end = 12 + title_width;
+    // The name is drawn whole and at its own place, the separator stands after it, and the facts
+    // begin after the separator.
+    let layout = caption_text_layout(
+        width as i32,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "clip.mp4",
+        detail,
+    );
+    let title = layout
+        .title
+        .as_ref()
+        .expect("the name fits beside the facts");
+    let separator = layout
+        .separator
+        .as_ref()
+        .expect("a separator follows the name");
+    let detail_run = layout
+        .detail
+        .as_ref()
+        .expect("the facts follow the separator");
+    assert!(layout.detail_complete);
+    assert!(separator.left >= title.left + title.width);
+    assert!(detail_run.left >= separator.left + separator.width);
+    assert_eq!(detail_run.text, detail);
+
+    let name_end = title.left + title.width;
     for y in 0..30usize {
-        for x in 0..=(name_end as usize) {
+        for x in 0..(name_end as usize) {
             let index = (y * width as usize + x) * 4;
             assert_eq!(
                 with_detail[index..index + 4],
@@ -2074,8 +2101,8 @@ fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() 
         }
     }
 
-    // And the facts are drawn in the numbers' ink rather than the name's: another numbers colour
-    // is another strip, and the change is past the name.
+    // And the separator and facts are drawn in the numbers' ink rather than the name's: another
+    // numbers colour is another strip, and the change is past the name.
     let (surface, green) = caption_with(width, "clip.mp4", detail);
     paint_caption(&surface, &green_ink, &green, 96);
     let green_detail = surface.pixels().to_vec();
@@ -2084,7 +2111,7 @@ fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() 
         "the facts ignored the palette's numbers colour"
     );
     for y in 0..30usize {
-        for x in 0..=(name_end as usize + 1) {
+        for x in 0..(name_end as usize) {
             let index = (y * width as usize + x) * 4;
             assert_eq!(
                 green_detail[index..index + 4],
@@ -2094,17 +2121,72 @@ fn the_details_follow_the_whole_name_in_the_numbers_ink_and_are_dropped_whole() 
         }
     }
 
-    // A strip too narrow for the whole run of facts shows the name as it would with none: the
-    // facts are dropped whole, never cut into, and the name is not cut shorter for them.
+    // A strip too narrow for the whole run of facts cuts the facts with an ellipsis after the
+    // separator rather than dropping them; the name is still drawn whole.
     let narrow = 530u32;
     let (surface, plain) = caption_with(narrow, "clip.mp4", "");
     paint_caption(&surface, &palette, &plain, 96);
     let narrow_plain = surface.pixels().to_vec();
     let (surface, rich) = caption_with(narrow, "clip.mp4", detail);
     paint_caption(&surface, &palette, &rich, 96);
-    assert_eq!(
+    assert_ne!(
         surface.pixels(),
         narrow_plain.as_slice(),
-        "a narrow caption with details painted something other than its name alone"
+        "a narrow caption with details painted nothing after the name"
+    );
+    let narrow_layout = caption_text_layout(
+        narrow as i32,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "clip.mp4",
+        detail,
+    );
+    assert!(narrow_layout.separator.is_some());
+    let cut = narrow_layout
+        .detail
+        .as_ref()
+        .expect("a cut run of facts is still drawn");
+    assert!(
+        cut.text.ends_with('\u{2026}'),
+        "the cut run ends in an ellipsis: {}",
+        cut.text
+    );
+    assert!(!narrow_layout.detail_complete);
+}
+
+/// The separator is only drawn with facts after it: a caption with no facts — `Filename Only` and
+/// a file with nothing to say — stays the name alone, and a name too long for the strip leaves the
+/// facts off for the name's tooltip rather than cutting the name for them.
+#[test]
+fn a_caption_without_facts_has_no_separator_and_a_long_name_leaves_the_facts_for_its_tooltip() {
+    let plain = caption_text_layout(760, 30, 96, true, false, false, false, "photo.png", "");
+    assert!(plain.separator.is_none());
+    assert!(plain.detail.is_none());
+    assert!(plain.detail_complete);
+
+    let long = caption_text_layout(
+        540,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "a rather long file name that has to be cut short.txt",
+        "Image · 12.4 MB · 4032 × 3024",
+    );
+    assert!(long.separator.is_none());
+    assert!(long.detail.is_none());
+    assert!(!long.detail_complete);
+    let title = long.title.as_ref().expect("the cut name is still drawn");
+    assert!(title.text.ends_with('\u{2026}'));
+    assert_eq!(
+        long.part_at(title.left + 1, 15),
+        Some(CaptionTextPart::Filename),
+        "the pointer is on the file's name, which is what carries the facts tooltip"
     );
 }

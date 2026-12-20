@@ -1090,6 +1090,13 @@ pub(super) struct PinTooltip {
     /// nothing before it. Kept so that asking again can tell a change worth a repaint from the
     /// same answer twice.
     pub(super) shown: Option<pin_chrome::CaptionButton>,
+    /// The part of the caption's written line the pointer is resting on, and when it got there:
+    /// the file's name or the facts after it. They are the same wait as a button's, because a
+    /// name and a fact are both tooltips that a pointer crossing the strip should not trail.
+    pub(super) text: Option<pin_chrome::CaptionTextPart>,
+    pub(super) text_since: Option<Instant>,
+    /// The part whose whole wording is on screen right now, once the wait is over (see `text`).
+    pub(super) text_shown: Option<pin_chrome::CaptionTextPart>,
 }
 
 /// How long a pointer has to rest on a caption button before the button says what it is. Long
@@ -1111,30 +1118,64 @@ impl PinTooltip {
         button: Option<pin_chrome::CaptionButton>,
         now: Instant,
     ) -> bool {
+        self.refresh_with_text(button, None, now)
+    }
+
+    /// The same question with the caption's written line beside the buttons: the pointer is on at
+    /// most one of them, and whichever it is is the one tooltip the caption owes.
+    pub(super) fn refresh_with_text(
+        &mut self,
+        button: Option<pin_chrome::CaptionButton>,
+        text: Option<pin_chrome::CaptionTextPart>,
+        now: Instant,
+    ) -> bool {
+        // A pointer is on at most one target; if a move has not yet cleared the button while the
+        // cursor is on the written line, the written line is the answer the caption is asked for.
+        let (button, text) = if text.is_some() {
+            (None, text)
+        } else {
+            (button, None)
+        };
         if self.button != button {
             self.button = button;
             self.since = button.map(|_| now);
         }
+        if self.text != text {
+            self.text = text;
+            self.text_since = text.map(|_| now);
+        }
 
-        // What should be said now: the button the pointer is on, once it has been still long
-        // enough, and only if that button has anything to say.
-        let showing = self
-            .button
-            .filter(|button| self.text_for(*button).is_some())
-            .filter(|_| {
-                self.since
+        // What should be said now: the target the pointer is on, once it has been still long
+        // enough, and only if that target has something to say.
+        let showing = if text.is_none() {
+            self.button
+                .filter(|button| self.text_for(*button).is_some())
+                .filter(|_| {
+                    self.since
+                        .is_some_and(|since| now.duration_since(since) >= PIN_TOOLTIP_DELAY)
+                })
+        } else {
+            None
+        };
+        let text_showing = if button.is_none() {
+            self.text.filter(|_| {
+                self.text_since
                     .is_some_and(|since| now.duration_since(since) >= PIN_TOOLTIP_DELAY)
-            });
+            })
+        } else {
+            None
+        };
 
-        // Compared before it is written, because a pointer leaving a button that was naming
-        // itself is as much a change as one arriving at one that was not: the name that was on
+        // Compared before it is written, because a pointer leaving a target that was naming
+        // itself is as much a change as one arriving at one that was not: the wording that was on
         // the caption has to come off it, and a tick that saw both answers as "nothing" would
         // leave it there for ever.
-        if showing == self.shown {
+        if showing == self.shown && text_showing == self.text_shown {
             return false;
         }
 
         self.shown = showing;
+        self.text_shown = text_showing;
         true
     }
 

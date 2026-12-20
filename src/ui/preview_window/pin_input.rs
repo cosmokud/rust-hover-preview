@@ -303,6 +303,64 @@ pub(super) fn pinned_caption_geometry() -> Option<PinnedCaption> {
     })
 }
 
+/// Where the written line of a standing pin's caption was laid out, asked of the pin already in
+/// hand: the facts are formatted against `info_mode`, which is read before the pin's lock is taken
+/// (see `pinned_caption_text_layout`).
+pub(super) fn caption_text_layout_for(
+    pin: &PinnedPreview,
+    info_mode: crate::config::config::PinInfoMode,
+    read_only: bool,
+    full_mode_offered: bool,
+) -> pin_chrome::CaptionTextLayout {
+    let (width, _) = pin.window_size();
+    let title = pin
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let detail = pin.info.detail_in(info_mode);
+    pin_chrome::caption_text_layout(
+        width,
+        pin.caption,
+        pin.dpi,
+        pin.frame != PinFrame::None,
+        full_mode_offered,
+        read_only,
+        pin_arc_angle().is_some(),
+        &title,
+        &detail,
+    )
+}
+
+/// The caption's written line for the pin on screen, or nothing for a pin whose caption is not
+/// drawn — the cache that paints it and the pointer that hovers or right-clicks it read one answer
+/// (see `caption_text_layout`).
+pub(super) fn pinned_caption_text_layout() -> Option<pin_chrome::CaptionTextLayout> {
+    let info_mode = current_pin_info_mode();
+    let read_only = pinned_read_only();
+    let full_mode_offered = full_mode_button_offered();
+    let pinned = pin_state()?;
+    let pin = pinned.pin()?;
+    if pin.collapsed || pin.caption <= 0 || !pin.chrome.caption {
+        return None;
+    }
+    let (width, _) = pin.window_size();
+    if !pin_chrome::caption_fits(width, pin.dpi, pin.frame != PinFrame::None) {
+        return None;
+    }
+    Some(caption_text_layout_for(
+        pin,
+        info_mode,
+        read_only,
+        full_mode_offered,
+    ))
+}
+
+/// Which part of the pinned caption's written line a point in the window's own coordinates is on.
+pub(super) fn pinned_caption_text_at(x: i32, y: i32) -> Option<pin_chrome::CaptionTextPart> {
+    pinned_caption_text_layout()?.part_at(x, y)
+}
+
 /// Where a pinned window's transport bar is, as the pointer's questions about it need it: the
 /// window's own width, the row the bar begins at, how tall it is, the scale it is drawn at, and
 /// the transport's own state for the parts a press acts on.

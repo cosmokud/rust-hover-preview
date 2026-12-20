@@ -119,8 +119,7 @@ pub(super) fn read_only_pill_width_cached(dpi: DpiScale) -> i32 {
     width
 }
 
-/// How wide the pill is at a display's scale: the padlock, the gap after it, the words, and the
-/// padding at either end — measured through the caption's own face, because the words are drawn in it.
+#[cfg(test)]
 pub(super) fn read_only_pill_width(surface: &DibSurface, dpi: u32) -> i32 {
     read_only_pill_width_with(surface, DpiScale::from_dpi(dpi))
 }
@@ -131,6 +130,7 @@ pub(super) fn read_only_pill_width(surface: &DibSurface, dpi: u32) -> i32 {
 /// It is `title_right`'s own answer rather than an arithmetic of its own, because the two have to be
 /// one answer: a pill placed beside a group of buttons the caption was not drawn with is a pill
 /// either under the buttons or a gap away from them.
+#[cfg(test)]
 pub(super) fn read_only_pill_box(
     surface: &DibSurface,
     width: i32,

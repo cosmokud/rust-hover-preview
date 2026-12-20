@@ -3274,6 +3274,56 @@ fn a_caption_says_its_name_whatever_kind_of_pin_it_is_on() {
     }
 }
 
+/// The text runs of a caption say their whole wording as a tooltip after the same wait a button's
+/// name waits, and only one of them is ever on screen: moving from one target to another puts the
+/// first away at once, the way a button's name does.
+#[test]
+fn a_caption_text_tooltip_waits_a_moment_and_hands_over() {
+    let now = Instant::now();
+    let mut tooltip = PinTooltip::default();
+    let detail = pin_chrome::CaptionTextPart::Detail;
+    let filename = pin_chrome::CaptionTextPart::Filename;
+
+    // Arriving is not saying; the pointer has to rest before the wording is written.
+    assert!(!tooltip.refresh_with_text(None, Some(detail), now));
+    assert!(!tooltip.refresh_with_text(None, Some(detail), now + PIN_TOOLTIP_DELAY / 2));
+    assert_eq!(tooltip.text_shown, None);
+
+    let said = now + PIN_TOOLTIP_DELAY;
+    assert!(tooltip.refresh_with_text(None, Some(detail), said));
+    assert_eq!(tooltip.text_shown, Some(detail));
+    assert!(!tooltip.refresh_with_text(None, Some(detail), said + Duration::from_secs(1)));
+
+    // Moving on puts it away at once, and the new target starts its own wait from scratch.
+    assert!(tooltip.refresh_with_text(None, Some(filename), said + Duration::from_secs(1)));
+    assert_eq!(tooltip.text_shown, None);
+    assert!(!tooltip.refresh_with_text(
+        None,
+        Some(filename),
+        said + Duration::from_secs(1) + Duration::from_millis(1)
+    ));
+    assert!(tooltip.refresh_with_text(
+        None,
+        Some(filename),
+        said + Duration::from_secs(1) + PIN_TOOLTIP_DELAY
+    ));
+    assert_eq!(tooltip.text_shown, Some(filename));
+
+    // A button takes the one tooltip slot from the text, and leaving the caption clears it all.
+    let button = pin_chrome::CaptionButton::OpenWithList;
+    assert!(tooltip.refresh_with_text(Some(button), None, said + Duration::from_secs(2)));
+    assert_eq!(tooltip.text_shown, None);
+    assert!(tooltip.refresh_with_text(
+        Some(button),
+        None,
+        said + Duration::from_secs(2) + PIN_TOOLTIP_DELAY
+    ));
+    assert_eq!(tooltip.shown, Some(button));
+    assert!(tooltip.refresh(None, said + Duration::from_secs(4)));
+    assert_eq!(tooltip.shown, None);
+    assert_eq!(tooltip.text_shown, None);
+}
+
 /// The middle of one of the two window buttons a pinned sound's card
 /// carries in its top margin, in the window's own coordinates: the box
 /// is asked of the card's own arithmetic rather than reproduced here,
