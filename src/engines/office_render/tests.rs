@@ -1125,3 +1125,105 @@ fn read_saved(path: &Path, address: &str, manual: bool) -> Option<String> {
     let _ = app.call("Quit", &[]);
     value
 }
+
+/// Under `Away`, the Office family a local hover is still showing is spared from being let go,
+/// while every unused sibling family is dropped — and the family goes once the hover has gone.
+/// `Seconds` and `Indefinite` keep their own answers unchanged.
+#[test]
+fn the_away_timer_spares_the_office_family_a_local_hover_is_showing() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use crate::config::config::EngineIdle;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = crate::CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    preview_window::note_the_shown_hover(Some(Path::new("report.docx")));
+    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+
+    assert!(
+        !the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::ZERO),
+        "the family the hover is showing is spared under Away"
+    );
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::Excel, Duration::ZERO),
+        "an unused sibling family is still let go"
+    );
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::PowerPoint, Duration::ZERO),
+        "and so is every other sibling"
+    );
+
+    preview_window::note_the_shown_hover(None);
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::ZERO),
+        "and the family goes once the hover has gone"
+    );
+
+    assert!(the_engine_is_idle(
+        EngineIdle::Seconds(0),
+        OfficeApp::Word,
+        Duration::ZERO
+    ));
+    assert!(!the_engine_is_idle(
+        EngineIdle::Indefinite,
+        OfficeApp::Word,
+        Duration::from_secs(365 * 24 * 60 * 60)
+    ));
+
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}
+
+/// And a local pin spares the family it is showing the same way, dropping its unused siblings and
+/// letting its own family go once the pin has closed.
+#[test]
+fn the_away_timer_spares_the_office_family_a_local_pin_is_showing() {
+    use crate::app::afk;
+    use crate::app::seam;
+    use crate::config::config::EngineIdle;
+    use crate::ui::preview_window;
+
+    let _room = preview_window::tests::the_room_to_itself();
+    let timer = crate::CONFIG
+        .lock()
+        .map(|config| config.afk_timer_seconds)
+        .unwrap();
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+
+    preview_window::note_the_shown_hover(None);
+    preview_window::tests::stand_the_local_pin_showing(Some(Path::new("book.xlsx")));
+    afk::note_activity_at_unix_ms(seam::unix_millis().saturating_sub(60_000));
+
+    assert!(
+        !the_engine_is_idle(EngineIdle::Away, OfficeApp::Excel, Duration::ZERO),
+        "the family the pin is showing is spared under Away"
+    );
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::Word, Duration::ZERO),
+        "an unused sibling family is still let go"
+    );
+
+    preview_window::tests::stand_the_local_pin_showing(None);
+    assert!(
+        the_engine_is_idle(EngineIdle::Away, OfficeApp::Excel, Duration::ZERO),
+        "and the family goes once the pin has closed"
+    );
+
+    if let Ok(mut config) = crate::CONFIG.lock() {
+        config.afk_timer_seconds = timer;
+    }
+    afk::reset_activity_for_test();
+}

@@ -150,8 +150,8 @@ const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often a kept browser environment looks at the clock that says whether it is still kept
 /// (`webview_pdf_idle`): a viewer arriving or standing is polled every few milliseconds for its
 /// messages, while an environment with nothing on screen needs only to notice the setting's
-/// clock — `Away` is published by the tray's Explorer hook and a time is counted from the last
-/// viewer closing (see `warm_expired`).
+/// clock — `Away` is the run's last hover/preview/pin activity and a time is counted from the
+/// last viewer closing (see `warm_expired`).
 const WARM_POLL: Duration = Duration::from_millis(250);
 
 /// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
@@ -1500,10 +1500,9 @@ fn register_class() {
 /// PDF TTL` says.
 ///
 /// The clock is the setting's own answer, read from the configuration each time so a changed time
-/// applies to the environment already kept: `Away` is the AFK answer the tray publishes
-/// (`seam::AWAY`), because this thread runs in the viewer process which cannot see Explorer itself
-/// (see `app::afk`); a time counts from the last viewer closing; `Indefinite` keeps the environment
-/// for the life of the run (see `EngineIdle`).
+/// applies to the environment already kept: `Away` is the run's last hover/preview/pin activity
+/// (`app::afk`), which every process reads from the run's own facts; a time counts from the last
+/// viewer closing; `Indefinite` keeps the environment for the life of the run (see `EngineIdle`).
 fn warm_expired_for(idle: EngineIdle, away: bool, idle_for: Duration) -> bool {
     match idle {
         EngineIdle::Away => away,

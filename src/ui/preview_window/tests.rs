@@ -18,6 +18,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
+/// Stand a local pin showing `path` in for a test outside this module that asks what this
+/// process's preview is showing (see `a_local_preview_shows`). `None` takes the pin down.
+pub(crate) fn stand_the_local_pin_showing(path: Option<&Path>) {
+    match path {
+        Some(path) => stand_pin(Some(PinnedPreview {
+            path: path.to_path_buf(),
+            ..PinnedPreview::for_test()
+        })),
+        None => stand_pin(None),
+    }
+}
+
 /// A display to place on: 1000 by 800 at its top-left corner.
 fn bounds() -> ScreenBounds {
     ScreenBounds {

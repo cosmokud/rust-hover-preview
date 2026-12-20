@@ -2543,6 +2543,7 @@ pub fn run_preview_window() {
                         if let Some(path) = session.on_hide() {
                             office_render::hover_ended(&path);
                         }
+                        note_the_shown_hover(None);
 
                         page_render_pending = None;
                     } else {
@@ -3208,9 +3209,9 @@ pub fn run_preview_window() {
             }
 
             // **What a sweep of a folder left in memory, given back once the user has been away long
-            // enough** — the `Performance → Memory → Respect Away Timer` row. The clock is the
-            // Explorer hook's and is read here as the one bit it publishes (see `app::afk`), so this
-            // costs one atomic load per tick and nothing at all while a user is present.
+            // enough** — the `Performance → Memory → Respect Away Timer` row. The clock is the run's
+            // last hover/preview/pin activity (see `app::afk`), so this costs one atomic load per
+            // tick and nothing at all while a user is present.
             //
             // A tick with anything on screen answers nothing and owes the same flush it did before:
             // a window of this app's that is up — pinned, minimized, a bubble, a detached window of
@@ -4955,6 +4956,8 @@ pub fn run_preview_window() {
 
                 match preview_msg {
                     PreviewMessage::Show(path, x, y, avoid) => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(Some(&path));
                         show_requested = true;
                         // A file a custom preset claims is drawn by that preset's program rather
                         // than by this app: its window is the picture, composed into a host of
@@ -5082,6 +5085,8 @@ pub fn run_preview_window() {
                         }
                     }
                     PreviewMessage::ShowKeyboard(path, il, it, ir, ib, avoid, columns) => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(Some(&path));
                         show_requested = true;
                         // The focused item lives inside the Explorer window, so
                         // its center resolves to that window's monitor.
@@ -5174,6 +5179,8 @@ pub fn run_preview_window() {
                         }
                     }
                     PreviewMessage::Hide => {
+                        crate::app::afk::note_activity();
+                        note_the_shown_hover(None);
                         // A custom preview is a window of this hover's as much as this one is,
                         // and it goes with it (see `custom_preview`).
                         custom_preview::hide();
@@ -6291,6 +6298,7 @@ pub fn run_preview_window() {
                     current_video_path = None;
                     video_pos = (0, 0, 0, 0);
                     let _ = session.on_hide();
+                    note_the_shown_hover(None);
                     page_render_pending = None;
                 }
             } else if refresh_requested {

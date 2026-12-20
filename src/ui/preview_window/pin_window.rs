@@ -464,6 +464,9 @@ pub(crate) fn take_pin_handed_off() -> bool {
 /// press of a session — a playlist drawn afresh, which is a **Previous** that lands on a file
 /// nobody was shown. A file in another folder starts fresh (see `install_walk`).
 pub(super) fn install(pin: PinnedPreview) {
+    crate::app::afk::note_activity();
+    // A pin is now what this process's window shows, not the hover it was taken up from.
+    super::requests::note_the_shown_hover(None);
     if let Some(mut state) = pin_state() {
         let was_up = matches!(&*state, PinState::Up(_));
         let (commands, standing) = match &mut *state {
@@ -773,6 +776,7 @@ pub(super) enum PinHide {
 pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
     let hwnd = window.hwnd();
     let exit = reason.exit();
+    crate::app::afk::note_activity();
     note_pin_trace!(
         "pin end {:?} own {} path {}",
         reason,
@@ -799,6 +803,7 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
         .end(reason);
 
     if ended.was_up {
+        super::requests::note_the_shown_hover(None);
         match ended.keyboard {
             // The keyboard goes back to the window it came from, outside the lock: `SetFocus` and
             // `SetForegroundWindow` are messages to this app's own window and to the one behind

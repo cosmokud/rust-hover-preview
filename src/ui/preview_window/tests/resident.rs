@@ -469,15 +469,17 @@ fn the_ttl_item_says_when_a_standby_resident_expires() {
         .lock()
         .map(|config| config.afk_timer_seconds)
         .unwrap();
-    crate::app::afk::note_explorer_reachable(true);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.afk_timer_seconds = 60;
+    }
+    crate::app::afk::note_activity();
     assert!(
         !mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, year),
         "a user at the keyboard keeps the resident however long it has stood by"
     );
-    if let Ok(mut config) = CONFIG.lock() {
-        config.afk_timer_seconds = 0;
-    }
-    crate::app::afk::note_explorer_reachable(false);
+    crate::app::afk::note_activity_at_unix_ms(
+        crate::app::seam::unix_millis().saturating_sub(60_000),
+    );
     assert!(
         mpv_resident::the_resident_may_be_reaped(false, false, EngineIdle::Away, Duration::ZERO),
         "and one who is away lets it go"
@@ -485,7 +487,7 @@ fn the_ttl_item_says_when_a_standby_resident_expires() {
     if let Ok(mut config) = CONFIG.lock() {
         config.afk_timer_seconds = timer;
     }
-    crate::app::afk::note_explorer_reachable(true);
+    crate::app::afk::reset_activity_for_test();
 }
 
 /// **A resident that is serving a hover, or that a pin has taken over, is never reaped** — whatever

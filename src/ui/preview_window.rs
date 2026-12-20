@@ -567,8 +567,11 @@ pub(crate) fn note_a_playback_trace_line(line: &str) {
     #[cfg(test)]
     playback_trace::note_a_line_for_a_test(line.to_string());
 }
+pub(crate) use engine_render::libreoffice_draws;
 pub(crate) use pin_window::take_pin_handed_off;
+pub(crate) use requests::a_local_preview_shows;
 pub(crate) use requests::is_preview_window;
+pub(crate) use requests::note_the_shown_hover;
 pub(crate) use requests::notify_magick_ready;
 pub(crate) use requests::notify_office_render;
 pub(crate) use requests::notify_peazip_ready;

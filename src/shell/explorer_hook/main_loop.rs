@@ -372,9 +372,9 @@ pub fn run_explorer_hook() {
                 request_pin_end();
             }
             // **Explorer's state is re-read on the ladder's own clock here too.** This is what keeps
-            // the away clock (`app::afk`) advancing and the sleep below paced by the window the user
-            // is actually in while previews are held back: without it `AWAY` stopped while `Pin Mode
-            // Only` or `Enable Preview` off sat in this branch.
+            // the sleep below paced by the window the user is actually in while previews are held
+            // back: without it the state stopped moving while `Pin Mode Only` or `Enable Preview`
+            // off sat in this branch.
             let (_, state_recheck_ms) = explorer_pace(session.current_state, tick_ms);
             if session.last_state_check.elapsed() > Duration::from_millis(state_recheck_ms) {
                 let was = session.current_state;
@@ -2088,9 +2088,9 @@ pub(super) fn a_standing_pin_is_followed(pin_may_stand: bool, pin_is_up: bool) -
 /// The sleep a held-back tick takes when no standing pin is followed: the Explorer state's own
 /// pace, floored at `LONG_SLEEP_MS`. A held-back run has no hover to raise or pointer item to
 /// resolve on a clock — a pin press wakes the wait on the press itself (see `wake_tray`) — so the
-/// only things left on the clock are the trigger key's release and the away timer, and the state
-/// ladder paces both: 500 ms while an Explorer window is reachable, minimized or hidden behind the
-/// window in front, and `DEEP_SLEEP_MS` with no Explorer window open at all.
+/// only thing left on the clock is the trigger key's release, and the state ladder paces it:
+/// 500 ms while an Explorer window is reachable, minimized or hidden behind the window in front,
+/// and `DEEP_SLEEP_MS` with no Explorer window open at all.
 pub(super) fn held_back_sleep_ms(state: ExplorerState, tick_ms: u64) -> u64 {
     explorer_pace(state, tick_ms).0.max(LONG_SLEEP_MS)
 }

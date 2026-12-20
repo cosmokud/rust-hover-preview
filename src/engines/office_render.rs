@@ -55,7 +55,7 @@ pub(crate) use worker::remember_failure;
 #[cfg(test)]
 use com::{last_failure, path_variant, Object};
 #[cfg(test)]
-use engines::{Engine, Engines};
+use engines::{the_engine_is_idle, Engine, Engines};
 #[cfg(test)]
 use renderers::{alerts_off, has_zone_identifier, with_a_workbook, MAX_SLIDE_EXPORT_WIDTH};
 #[cfg(test)]

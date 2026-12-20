@@ -888,19 +888,8 @@ pub(super) fn explorer_pace(state: ExplorerState, tick_ms: u64) -> (u64, u64) {
     }
 }
 
-/// Read the state of Explorer, and record it for the engines' away timer.
-///
-/// Whether an Explorer window is left reachable is the whole of what an engine set to
-/// `Until away` is let go by (see `app::afk`), and the answer is one this loop already
-/// works out for its own sleeps — so the recording is done here, on the read, rather than
-/// anywhere the state is used: a state this function did not answer is a state the clock has
-/// not been told about, and the engines keep reading the last thing it was told.
+/// Read the state of Explorer, which is the loop's own pacing question and no longer the engines'
+/// away clock: that is the run's last hover, preview or pin activity (see `app::afk`).
 pub(super) fn read_explorer_state() -> ExplorerState {
-    let state = get_explorer_state();
-    crate::app::afk::note_explorer_reachable(matches!(
-        state,
-        ExplorerState::VisibleNotFocused | ExplorerState::ActiveFocus
-    ));
-
-    state
+    get_explorer_state()
 }

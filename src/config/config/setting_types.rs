@@ -454,9 +454,10 @@ impl VideoEngine {
 /// in `config.ini`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineIdle {
-    /// Kept while the user is at the keyboard, and let go once Explorer has been out of reach
-    /// for `afk_timer_seconds`: what an older build said with its `Persistent` toggle off and
-    /// its TTL ignored, said in one list rather than two controls (see `app::afk`).
+    /// Kept while the user is at the keyboard, and let go once the run has gone
+    /// `afk_timer_seconds` without hover, preview or pin activity: what an older build said with
+    /// its `Persistent` toggle off and its TTL ignored, said in one list rather than two controls
+    /// (see `app::afk`).
     Away,
     /// Kept for this many seconds after the family's last page, `0` included: an
     /// engine let go as soon as it has drawn one.
@@ -498,9 +499,9 @@ impl EngineIdle {
     /// idle long enough to be let go.
     ///
     /// `Away` is the one value an idle time does not answer: what bounds that engine is the
-    /// away timer, which is a clock of its own and is asked here as the run last published it so
-    /// that every engine's test is the same test, including a viewer that keeps no clock of its
-    /// own (see `app::afk`). An engine that is kept for the life of the app never has.
+    /// away timer, the time since the run's last hover, preview or pin activity, which every
+    /// process reads from the run's own facts (see `app::afk`). An engine that is kept for the
+    /// life of the app never has.
     pub fn has_expired(self, idle_for: Duration) -> bool {
         match self {
             Self::Away => crate::app::afk::the_run_is_away(),
@@ -516,8 +517,8 @@ fn sanitize_engine_idle_secs(seconds: u64) -> u64 {
 
 /// The away time a hand-edited `afk_timer_seconds` is read through, so that a number past
 /// what the menu offers is brought to the ceiling rather than taken as it is. `0` is left
-/// alone: the menu does not offer it either, and an engine let go the moment Explorer goes
-/// out of reach is a setting someone may mean.
+/// alone: the menu does not offer it either, and an engine let go the moment the activity
+/// clock starts is a setting someone may mean.
 pub(super) fn sanitize_afk_timer_secs(seconds: u64) -> u64 {
     seconds.min(MAX_AFK_TIMER_SECS)
 }

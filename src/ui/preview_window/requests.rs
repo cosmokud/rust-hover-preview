@@ -5,6 +5,8 @@
 use super::pin_trace::note_pin_trace;
 use super::*;
 use crate::engines::document_cache;
+use once_cell::sync::Lazy;
+use std::sync::Mutex;
 
 /// Whether a preview is pinned — a window of its own with a caption, which stays until it
 /// is closed. The Explorer hook asks this every tick: while it is true nothing is spawned
@@ -96,6 +98,31 @@ pub fn take_pin_menu_pressed() -> bool {
 /// the file a *new* pin is told apart from an old one by (see `PinState`).
 pub fn pinned_path() -> Option<PathBuf> {
     pin_state().and_then(|state| state.pin().map(|pin| pin.path.clone()))
+}
+
+/// The file the hover on this process's screen is showing, or `None` while no hover is up.
+///
+/// **This process's answer, not the run's**: a pin that has become a window of its own runs a
+/// loop of its own, and what is on that screen is not what is on this one's. The engines kept
+/// warm in a process ask this to spare the family of the document still on screen (see
+/// `a_local_preview_shows`).
+static SHOWN_HOVER_PATH: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+
+/// Note the file the hover on this process's screen is showing, or `None` when it has gone.
+pub(crate) fn note_the_shown_hover(path: Option<&Path>) {
+    if let Ok(mut shown) = SHOWN_HOVER_PATH.lock() {
+        *shown = path.map(Path::to_path_buf);
+    }
+}
+
+/// Whether this process's own preview — the hover or the pin on its screen — is showing a file
+/// `holds` claims.
+///
+/// **This process's preview only.** A pin that has become a window of its own draws in a process
+/// of its own and keeps its own engines; this answer is about what this window is showing.
+pub(crate) fn a_local_preview_shows(holds: impl Fn(&Path) -> bool) -> bool {
+    let hover = SHOWN_HOVER_PATH.lock().ok().and_then(|shown| shown.clone());
+    hover.as_deref().is_some_and(&holds) || pinned_path().as_deref().is_some_and(holds)
 }
 
 /// Whether there is a pin for a message from this side to be about, asked of the copy this process draws
@@ -234,6 +261,7 @@ pub fn show_preview(path: &Path, x: i32, y: i32, avoid: Option<((i32, i32, i32, 
         return;
     }
     pin_lifecycle::cancel_deferred_preview_hide();
+    crate::app::afk::note_activity();
 
     // The window this hover puts up is the film its subtitle copy belongs to, so the copy of
     // any *other* film is dropped: the pass reads the whole film, and only the film being shown
@@ -268,6 +296,7 @@ pub fn show_preview_keyboard(
         return;
     }
     pin_lifecycle::cancel_deferred_preview_hide();
+    crate::app::afk::note_activity();
 
     // And it is a hover like any other for the subtitle copy too: the film being shown is the
     // one whose copy is kept, and any other's is dropped (see `show_preview`).
@@ -306,6 +335,7 @@ pub fn hide_preview() {
         return;
     }
     pin_lifecycle::cancel_deferred_preview_hide();
+    crate::app::afk::note_activity();
 
     // A hover that is going away takes the copy of its film's subtitles with it: the pass reads
     // the whole film, and a read outliving the window that asked for it is a read nobody is

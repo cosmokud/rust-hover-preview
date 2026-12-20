@@ -793,6 +793,24 @@ fn track_engine_child(launcher: u32) -> Option<u32> {
     Some(pid)
 }
 
+/// Whether the kept engine is let go: `idle` has expired and, where that is the away timer, the
+/// local preview is not showing a document LibreOffice draws.
+///
+/// `Away` spares the engine while the hover or pin on this process's screen is showing one of its
+/// documents; once that is hidden, closed or switched to another file the engine is let go.
+/// `Seconds` and `Indefinite` keep their own answers unchanged.
+fn the_kept_engine_is_let_go(idle: EngineIdle, idle_for: Duration) -> bool {
+    idle.has_expired(idle_for) && !(idle == EngineIdle::Away && local_preview_uses_libreoffice())
+}
+
+/// Whether this process's own hover or pin preview is showing a document LibreOffice draws.
+///
+/// **This process's preview only**, so a detached window spares the engine its own pin is drawn
+/// by and never one another process is showing.
+fn local_preview_uses_libreoffice() -> bool {
+    crate::ui::preview_window::a_local_preview_shows(crate::ui::preview_window::libreoffice_draws)
+}
+
 /// Let the engine go once it is time, which is one of two questions rather than one.
 ///
 /// It is the engine thread that looks, once a second while it waits for documents: nothing
@@ -801,25 +819,25 @@ fn track_engine_child(launcher: u32) -> Option<u32> {
 ///
 /// Which question is asked is the TTL setting. `Away` — the way this starts — is the AFK
 /// timer, and the idle time is not consulted at all: what is being bounded is the few hundred
-/// megabytes an engine holds while the user is somewhere else. A time is how long the engine
-/// is kept after its last page, and `Never (0 seconds)` — the bottom of the list — lets go of
-/// an engine that is already running the moment it is looked at.
+/// megabytes an engine holds while the user is somewhere else — except for the document a
+/// local hover or pin is still showing, which is spared until it goes. A time is how long the
+/// engine is kept after its last page, and `Never (0 seconds)` — the bottom of the list — lets
+/// go of an engine that is already running the moment it is looked at.
 fn let_go_if_expired() {
     let Some(idle) = kept_idle() else {
         let_go();
         return;
     };
 
-    let expired = KEPT
+    let idle_for = KEPT
         .lock()
         .ok()
-        .and_then(|kept| {
-            kept.as_ref()
-                .map(|kept| idle.has_expired(kept.idle_since.elapsed()))
-        })
-        .unwrap_or(false);
+        .and_then(|kept| kept.as_ref().map(|kept| kept.idle_since.elapsed()));
+    let Some(idle_for) = idle_for else {
+        return;
+    };
 
-    if expired {
+    if the_kept_engine_is_let_go(idle, idle_for) {
         let_go();
     }
 }

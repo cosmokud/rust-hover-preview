@@ -414,14 +414,15 @@ pub(crate) struct SeamFacts {
     /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
     /// reason.
     q_dir_previews: AtomicBool,
-    /// Whether Explorer has been out of reach for longer than `Engine → Away Timer` names, as the
-    /// hook last read it (see `app::afk`).
+    /// When the run last saw a hover, preview or pin event, in milliseconds since the epoch: the
+    /// clock `Engine → Away Timer` counts from (see `app::afk`).
     ///
     /// **It is the run's own rather than a window's because the two things it bounds live in
-    /// different processes.** The clock is the hook's, which is the tray's, and what the clock
-    /// decides — an engine let go, a cache flushed — is the viewer's. An `Instant` is a process's
-    /// own and means nothing across that boundary, so what crosses is the answer.
-    away: AtomicBool,
+    /// different processes.** The event that stamps it may be seen in either process, and what
+    /// the clock decides — an engine let go, a cache flushed — is read in either. An `Instant` is
+    /// a process's own and means nothing across that boundary, so what crosses is the wall-clock
+    /// instant in milliseconds; `0` means no activity has been recorded yet.
+    last_activity_unix_ms: AtomicU64,
     /// Whether a document's own viewer window is on the screen in any viewer of the run (see
     /// `A_DOCUMENT_VIEWER_IS_UP`).
     document_viewer_up: AtomicBool,
@@ -454,7 +455,7 @@ impl SeamFacts {
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
-            away: AtomicBool::new(false),
+            last_activity_unix_ms: AtomicU64::new(0),
             document_viewer_up: AtomicBool::new(false),
             player_may_be_running: AtomicBool::new(false),
             config_generation: AtomicU64::new(0),
@@ -2342,7 +2343,7 @@ pub(crate) fn note_the_preview_ticked() {
 }
 
 /// Milliseconds since the epoch, which is the only clock two processes can both read.
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|age| age.as_millis() as u64)
@@ -3828,10 +3829,11 @@ pub(crate) fn an_everything_is_previewed(hwnd: HWND) -> bool {
     everything_previews() && crate::shell::window_classes::everything_class_matches(hwnd)
 }
 
-/// Whether Explorer has been out of reach for longer than `Engine → Away Timer` names, as the hook
-/// last read it — the run's own answer rather than a window's, because the clock is the tray's and
-/// what it bounds is the viewer's (see `app::afk`).
-pub(crate) static AWAY: RunFact<AtomicBool> = RunFact::of(|facts| &facts.away);
+/// When the run last saw a hover, preview or pin event, in milliseconds since the epoch — the
+/// clock `Engine → Away Timer` counts from, kept in the run's own facts because the event and the
+/// engine kept warm for it may be in two processes (see `app::afk`).
+pub(crate) static LAST_ACTIVITY_UNIX_MS: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_activity_unix_ms);
 
 /// Whether a document's own viewer window (`RhpPdfViewer`) is up anywhere in the run.
 ///

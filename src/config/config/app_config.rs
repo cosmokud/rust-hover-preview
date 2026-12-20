@@ -815,12 +815,11 @@ pub struct AppConfig {
     /// pin and close with it — so beginning another Full Mode pin skips the browser start
     /// while a kept environment is warm (see `pdf_viewer`).
     pub webview_pdf_idle: EngineIdle,
-    /// How long Explorer has to be out of reach before an engine set to `Away` is let go,
-    /// which is the tray's `Engine → AFK Timer` setting.
+    /// How long the run may go without hover, preview or pin activity before an engine set to
+    /// `Away` is let go, which is the tray's `Engine → AFK Timer` setting.
     ///
-    /// It is the whole of what bounds such an engine: one is kept while an Explorer window
-    /// is reachable and let go once none has been for this long, whatever its idle time
-    /// says (see `app::afk`).
+    /// It is the whole of what bounds such an engine: one is kept while activity is recent and
+    /// let go once the last activity is this old, whatever its idle time says (see `app::afk`).
     pub afk_timer_seconds: u64,
     /// How long an external converter is given before its give-up bound ends it, in seconds:
     /// the one bound every converter reads — LibreOffice, the Office command-line engines,
@@ -847,11 +846,12 @@ pub struct AppConfig {
     /// `Performance → Memory → Respect Away Timer`.
     ///
     /// **It is the row that turns `Engine → Away Timer` from a rule about processes into a rule
-    /// about memory.** An engine set to `Away` is a process let go once Explorer has been out of
-    /// reach for that long; with this on, the same moment is the one the decoded frames, the runs
-    /// a pinned picture was walked into, and the caches under `Others` are given back in — because
-    /// what they hold is memory for a hover nobody is there to make. Off, the timer bounds the
-    /// engines alone, which is what the app did before the row existed (see `app::away_flush`).
+    /// about memory.** An engine set to `Away` is a process let go once the run has gone that long
+    /// without hover, preview or pin activity; with this on, the same moment is the one the decoded
+    /// frames, the runs a pinned picture was walked into, and the caches under `Others` are given
+    /// back in — because what they hold is memory for a hover nobody is there to make. Off, the
+    /// timer bounds the engines alone, which is what the app did before the row existed (see
+    /// `app::away_flush`).
     ///
     /// Nothing on screen is ever taken by it: a window of this app's that is up — pinned,
     /// minimized, put away as a bubble, or detached into a process of its own — is a picture its

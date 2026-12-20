@@ -611,15 +611,15 @@ pub const VIDEO_FFMPEG_ABOVE_PIXELS: u64 = 3_200_000;
 /// The ceiling a hand-edited number of seconds is reduced to. Past a day there is
 /// nothing a number says that `indefinitely` does not say better.
 pub const MAX_OFFICE_ENGINE_IDLE_SECS: u64 = 86_400;
-/// How long Explorer has to be out of reach before an engine set to `Away` is let go, by
-/// default: one minute. What an engine costs is a process left
+/// How long the run may go without hover, preview or pin activity before an engine set to `Away`
+/// is let go, by default: one minute. What an engine costs is a process left
 /// running, and a minute is long enough that stepping into another application and
 /// straight back out of it is not a start paid for the visit.
 pub const DEFAULT_AFK_TIMER_SECS: u64 = 60;
 /// The ceiling a hand-edited `afk_timer_seconds` is reduced to, the same day the engine
 /// idle times are bounded by — a number past it says nothing the top of the menu does not
-/// say better. `0` is left as it is: it is the way to ask for an engine to go the moment
-/// Explorer goes out of reach.
+/// say better. `0` is left as it is: it is the way to ask for an engine to go the moment the
+/// activity clock starts.
 pub const MAX_AFK_TIMER_SECS: u64 = 86_400;
 /// How long an external converter is given before its give-up bound ends it, by default:
 /// sixty seconds. What the bound is for is the engine that never returns — a document, picture,
