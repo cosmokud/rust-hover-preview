@@ -1593,6 +1593,22 @@ pub(super) fn pin_update_move_to_top() -> bool {
         .unwrap_or(DEFAULT_PIN_UPDATE_MOVE_TO_TOP)
 }
 
+/// Whether the standing pin is shown the file the listing picks, as the press road is told it
+/// (see `app::seam::PIN_FOLLOWS_THE_LISTING`): a pin whose window is up, whose `Pin Mode → Update
+/// Preview` is on, and that is not a window of its own.
+///
+/// **`Move To Top` is not asked here, and asking it was the fault.** That row is about the raise an
+/// update owes the pin, not about whether the pin follows the listing's picks: a pin with the row
+/// off is still shown the file the listing picks where it stands, so a press in that listing is a
+/// pick and not the press that puts the pin behind it (see `the_pick_road_answers`).
+pub(super) fn a_pin_follows_the_listings_picks(
+    pin_up: bool,
+    updates: bool,
+    detached: bool,
+) -> bool {
+    pin_up && updates && !detached
+}
+
 /// Whether a pin collapsed into its bubble holds the video it is playing where it is, as the
 /// configuration has it (see `Pin Mode → Pause on Minimize`). It is read by the tick that
 /// keeps a collapsed pin's playback in step with the bubble, so a switch thrown while the pin
@@ -3417,9 +3433,11 @@ fn note_the_place(hwnd: HWND, what: &str) {
 /// front of the ordinary band, which is over the very window it is to go behind.
 ///
 /// A pin that is Always On Top has no ordinary band to go back to and keeps the one it is in, and
-/// one whose `Move To Top` row is off was never raised by an update: both are left alone. So is a
-/// pin that already stands behind the window, and one whose window is the pin itself — a press on
-/// the pin is not a press in the listing.
+/// a collapsed pin is in no band at all: both are left alone. **`Move To Top` has no say here**:
+/// that row only asks whether an update raises the pin, and a pin with it off is an ordinary window
+/// that still goes behind the window a press landed in (see `a_pin_follows_the_listings_picks` for
+/// the press road's half of the same setting). So is a pin that already stands behind the window,
+/// and one whose window is the pin itself — a press on the pin is not a press in the listing.
 ///
 /// What stands in the pin's band is somebody else's window — a film, or a page the engine draws
 /// in — and it goes under the pin rather than staying where it was: a window left over the listing
@@ -3446,11 +3464,12 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
     // the user is working in is the one thing the setting must never mean, and this press is the road
     // that says so. What is kept here is the setting's band alone (see `pin_holds_the_band_to_follow` and
     // `settle_the_following_band`, which is the same band given back on the press's own clock).
-    if pin_is_collapsed() || pin_always_on_top() || !pin_update_move_to_top() {
-        note_the_place(
-            hwnd,
-            "lower: kept where it is, by the settings and its own box",
-        );
+    // **`Move To Top` is not asked here**: the press road already keeps a file press in a followed
+    // listing from asking for a lowering (`PIN_FOLLOWS_THE_LISTING` is about `Update Preview`), and a
+    // press that named no file or landed outside that listing lowers an ordinary pin whatever the row
+    // says (see `a_pin_follows_the_listings_picks`).
+    if pin_is_collapsed() || pin_always_on_top() {
+        note_the_place(hwnd, "lower: kept where it is by the settings and its box");
         return;
     }
 

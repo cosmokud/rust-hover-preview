@@ -1392,6 +1392,126 @@ fn a_press_that_picks_no_file_puts_the_pin_back_behind_the_listing() {
     stand_pin(previous_pin);
 }
 
+/// **An ordinary pin with `Move to Top` off still goes behind the window a press landed in.** With
+/// `Always On Top` off and `Update Preview` on, `Move to Top` decides only whether an update raises
+/// the pin: the row off means an update swaps the file where the pin stands, and the pin is an
+/// ordinary window that a press naming no file (or landing outside the listing) still puts behind
+/// the window it was made in.
+///
+/// This was stuck: the press road read the published `PIN_FOLLOWS_THE_LISTING` (on with `Update
+/// Preview`) and left a press in Explorer to the pick road, while `lower_pinned_preview` asked
+/// `Move To Top` and refused the no-pick press the hook sent behind it — so the pin stayed over
+/// Explorer with `Always On Top` off (see `lower_pinned_preview` and
+/// `a_pin_follows_the_listings_picks`).
+#[test]
+fn a_press_puts_an_ordinary_pin_behind_with_update_preview_on_and_move_to_top_off() {
+    let _room = the_room_to_itself();
+
+    let previous_pin = take_pin_for_a_test();
+    let previous_preview = PREVIEW_HWND.load(Ordering::SeqCst);
+    let previous_front = PIN_FRONT_OWED.load(Ordering::SeqCst);
+    let previous_band = PIN_FOLLOWING_BAND.swap(false, Ordering::SeqCst);
+    let always_on_top = pin_always_on_top();
+    let updates = pin_update_enabled();
+    let move_to_top = pin_update_move_to_top();
+
+    // Safety: both windows are this test's own, opened where no display is. The listing is made
+    // first and the pin after it, which is what puts the pin over the window it stands on.
+    let (listing, pin_hwnd) = unsafe {
+        let listing = a_window_of_the_tests_own();
+        let pin_hwnd = a_window_of_the_tests_own();
+        PREVIEW_HWND.store(pin_hwnd.0 as isize, Ordering::SeqCst);
+        let _ = ShowWindow(listing, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(pin_hwnd, SW_SHOWNOACTIVATE);
+        (listing, pin_hwnd)
+    };
+    stand_pin(Some(overlay_pin(
+        (NOWHERE, NOWHERE, NOWHERE + 320, NOWHERE + 240),
+        PinChrome::always(),
+    )));
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = false;
+        config.pin_update_enabled = true;
+        config.pin_update_move_to_top = false;
+    }
+    assert!(
+        pin_update_enabled() && !pin_update_move_to_top(),
+        "the setting this test is about: Update Preview on and Move to Top off"
+    );
+    unsafe { settle_z_order() };
+    assert!(
+        unsafe { stands_over(pin_hwnd, listing) },
+        "the pin stands over the listing the press is made in"
+    );
+
+    // With `Move to Top` off an update is the file swapped into the pin where it stands, and the
+    // pin never leaves the place the user's own clicks put it.
+    unsafe { raise_pinned_preview(pin_hwnd, false) };
+    unsafe { settle_z_order() };
+    assert!(
+        unsafe { stands_over(pin_hwnd, listing) },
+        "with the row off an update does not raise the pin"
+    );
+
+    // The press that names no file is the lowering road's — a click in Explorer's tree, toolbar or
+    // gap — and it puts an ordinary pin behind the window it landed in.
+    unsafe { lower_pinned_preview(pin_hwnd, listing) };
+    unsafe { settle_z_order() };
+    assert!(
+        unsafe { stands_over(listing, pin_hwnd) },
+        "a press that names no file puts the pin behind the listing, with Move To Top off as with it on"
+    );
+    assert!(
+        !unsafe { window_holds_the_topmost_band(pin_hwnd) },
+        "and the pin is an ordinary window: Always On Top is off"
+    );
+    assert!(
+        !pin_holds_the_front(),
+        "and it holds no band for the listing it follows, because Move To Top is off"
+    );
+
+    // Safety: both windows are this test's own, and the handles the app holds are put back as they
+    // were.
+    unsafe {
+        let _ = DestroyWindow(pin_hwnd);
+        let _ = DestroyWindow(listing);
+    }
+    PREVIEW_HWND.store(previous_preview, Ordering::SeqCst);
+    PIN_FRONT_OWED.store(previous_front, Ordering::SeqCst);
+    PIN_FOLLOWING_BAND.store(previous_band, Ordering::SeqCst);
+    if let Ok(mut config) = CONFIG.lock() {
+        config.pin_always_on_top = always_on_top;
+        config.pin_update_enabled = updates;
+        config.pin_update_move_to_top = move_to_top;
+    }
+    stand_pin(previous_pin);
+}
+
+/// **The press road is told a pin follows the listing's picks by `Update Preview` alone**, never by
+/// `Move To Top`: that row is about the raise an update owes the pin, and a press in a followed
+/// listing is a pick the pin is shown where it stands either way — lowering it first is the flash
+/// this fact exists to prevent, and with `Move To Top` off the pick no longer raises it back (see
+/// `a_pin_follows_the_listings_picks` and `the_pick_road_answers`).
+#[test]
+fn a_pin_follows_the_listings_picks_with_move_to_top_off() {
+    assert!(
+        a_pin_follows_the_listings_picks(true, true, false),
+        "a pin that is up, with Update Preview on, is shown the listing's picks whatever Move To Top says"
+    );
+    assert!(
+        !a_pin_follows_the_listings_picks(false, true, false),
+        "a pin that is not up follows nothing"
+    );
+    assert!(
+        !a_pin_follows_the_listings_picks(true, false, false),
+        "and neither does one whose Update Preview is off"
+    );
+    assert!(
+        !a_pin_follows_the_listings_picks(true, true, true),
+        "nor a window of its own: a detached window follows no listing"
+    );
+}
+
 /// **A press inside a listing is a press on a child of it**, and a pin put behind that child is a
 /// pin the desktop never moves: the window a top-level pin can be put behind is the frame, and a
 /// child of it is no place in the z-order at all. So the lowering resolves the window it is handed

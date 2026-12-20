@@ -680,9 +680,11 @@ pub fn run_preview_window() {
             // **A detached window follows no listing**: it is a window of its own, so a press in File
             // Explorer is the user working elsewhere and is the lowering's, not a pick's.
             crate::app::seam::publish_the_pin_follows_the_listing(
-                pin_keys_owner != 0
-                    && super::pin_lifecycle::pin_update_enabled()
-                    && !crate::app::detach::is_detached(),
+                super::pin_lifecycle::a_pin_follows_the_listings_picks(
+                    pin_keys_owner != 0,
+                    super::pin_lifecycle::pin_update_enabled(),
+                    crate::app::detach::is_detached(),
+                ),
             );
             // And whether the preview is the surface the pointer is standing on, which is what the
             // wheel asks instead of the keyboard's question once a pin is raised over the listing
@@ -1187,9 +1189,12 @@ pub fn run_preview_window() {
             // `window_state::a_press_puts_us_behind`). The ask crosses because the window is the viewer's and
             // the hook is the process that holds it — the same process for a pin and for a window of its own,
             // which is why a detached window answers this beside a pin. `lower_pinned_preview` keeps every
-            // rule of pin mode: a collapsed pin, one that is Always On Top and one whose `Move to Top` row is
-            // off are left exactly where they are, so an ask made while the setting holds the front is spent
-            // and nothing moves. A viewer holding no window spends it and puts nothing anywhere.
+            // rule of pin mode: a collapsed pin and one that is Always On Top are left exactly where they
+            // are, so an ask made while the setting holds the front is spent and nothing moves. `Move to Top`
+            // is not one of those rules: it says only whether an update raises the pin, and a press outside
+            // the followed listing (or one that named no file, which the hook answers behind) still puts an
+            // ordinary pin behind the window it landed in. A viewer holding no window spends it and puts
+            // nothing anywhere.
             if let Some(window) = crate::app::seam::take_the_pin_behind_ask() {
                 if pinned() {
                     let window = HWND(window as *mut _);
