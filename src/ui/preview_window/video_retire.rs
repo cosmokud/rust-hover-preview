@@ -66,6 +66,16 @@ pub(super) struct VideoRetirement {
 pub(super) static VIDEO_RETIREMENT: Lazy<Mutex<Option<VideoRetirement>>> =
     Lazy::new(|| Mutex::new(None));
 
+/// Whether a replaced player is parked awaiting its replacement, for the run's player flag.
+pub(super) fn a_player_is_parked() -> bool {
+    match VIDEO_RETIREMENT.try_lock() {
+        Ok(held) => held.is_some(),
+        // A lock held elsewhere is a retirement in flight, and a poisoned lock is not one to read
+        // a player gone from: keeping the flag up is the safe answer either way.
+        Err(_) => true,
+    }
+}
+
 /// Park a player that a relaunch has taken the place of, so that it is ended once its
 /// replacement has arrived rather than before it was begun.
 ///
@@ -105,6 +115,8 @@ pub(super) fn retire_replaced_player(retiring: u32, replacement: u32) {
         note_the_retirement(end_retired_player(ending), ending);
     }
     *held = parked;
+    drop(held);
+    refresh_a_player_may_be_running();
 }
 
 /// A player a cover ended at once is not parked any more: the wait that record stands for was a
@@ -116,6 +128,7 @@ pub(super) fn forget_the_retirement_of(pid: u32) {
             *held = None;
         }
     }
+    refresh_a_player_may_be_running();
 }
 
 /// One line when a retired player is confirmed gone: **the last step of a relaunch**, written only
@@ -387,6 +400,7 @@ pub(super) fn settle_the_retirement_for_a_pin_that_is_going() {
     if let Some(parked) = parked {
         retire_orphaned_player(parked.retiring);
     }
+    refresh_a_player_may_be_running();
 }
 
 /// Retry every orphaned kill, keeping only the ones still dying.
@@ -490,6 +504,7 @@ pub(super) fn settle_video_retirement() {
     // any more is one whose arrival will never be answered by a window of this pin's, so waiting
     // the full `VIDEO_START_WAIT_SECS` for it would leave a stray window on the desktop for ten
     // seconds after the pin it belonged to had closed.
+    let mut settled = false;
     if !pinned() || ended {
         // A player whose end was not confirmed keeps its place in the record and is asked again on
         // the next tick, because nothing else here would ask it: the wait is over either way, and
@@ -497,7 +512,12 @@ pub(super) fn settle_video_retirement() {
         if end_retired_player(pending.retiring) == RetireEnd::Gone {
             note_the_retirement(RetireEnd::Gone, pending.retiring);
             *held = None;
+            settled = true;
         }
+    }
+    drop(held);
+    if settled {
+        refresh_a_player_may_be_running();
     }
 }
 

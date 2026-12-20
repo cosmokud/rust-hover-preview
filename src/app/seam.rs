@@ -59,7 +59,8 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE,
@@ -424,6 +425,9 @@ pub(crate) struct SeamFacts {
     /// Whether a document's own viewer window is on the screen in any viewer of the run (see
     /// `A_DOCUMENT_VIEWER_IS_UP`).
     document_viewer_up: AtomicBool,
+    /// Whether any viewer of the run may have a player process standing (see
+    /// `A_PLAYER_MAY_BE_RUNNING`).
+    player_may_be_running: AtomicBool,
     /// Monotonic config revision counter bumped on live config publication.
     config_generation: AtomicU64,
     /// Set by tray on graceful exit so serving and detached viewers tear down cleanly before job close.
@@ -452,6 +456,7 @@ impl SeamFacts {
             q_dir_previews: AtomicBool::new(true),
             away: AtomicBool::new(false),
             document_viewer_up: AtomicBool::new(false),
+            player_may_be_running: AtomicBool::new(false),
             config_generation: AtomicU64::new(0),
             shutdown_requested: AtomicBool::new(false),
         }
@@ -1374,6 +1379,68 @@ pub(crate) fn wake_preview_loop() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(preview_channel_event());
+    }
+}
+
+/// The event a viewer's main thread waits on for the tray app's graceful shutdown (see
+/// `request_shutdown` and `run_a_viewer`).
+///
+/// Named for the run like the channel events, so the tray process's signal reaches the viewer
+/// across the process boundary without a polling loop.
+fn preview_shutdown_event() -> HANDLE {
+    // Kept as the number a handle is rather than as the handle, for the reason `NOACTIVATE_WAKE`
+    // is: a handle is a raw pointer, and this is shared across threads.
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        let name = the_seam_name("-shutdown");
+        // Safety: an event with a name of this run's own and no security descriptor, manual-reset,
+        // which is what a signal set before the wait is armed wants.
+        unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// The event a viewer's own process sets when it alone is ending (see `wake_the_viewer_exit`).
+///
+/// Process-local rather than named for the run: a detached window ending itself must not signal
+/// the tray's shutdown event, which the fresh viewer begun for the hovers after it waits on too.
+fn viewer_exit_event() -> HANDLE {
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        // Safety: an unnamed event of this process's own, manual-reset.
+        unsafe { CreateEventW(None, true, false, None) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// Wake this process's viewer main thread because the process is ending (see
+/// `app::detach::the_process_may_go`).
+pub(crate) fn wake_the_viewer_exit() {
+    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(viewer_exit_event());
+    }
+}
+
+/// Block a viewer's main thread until the tray asks the run to shut down or this process ends
+/// itself, answering when either event is signalled.
+pub(crate) fn wait_for_the_viewer_exit() {
+    let handles = [viewer_exit_event(), preview_shutdown_event()];
+    if handles.iter().any(|handle| handle.0.is_null()) {
+        // An event that could not be created is not one to wait on: a failed wait returns at
+        // once, and the loop rechecking its condition would spin. Fall back to the bounded poll
+        // this replaces rather than turning the thread.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        return;
+    }
+
+    // Safety: two events of this run's own, waited on for the stop alone; nothing is dereferenced.
+    unsafe {
+        let _ = WaitForMultipleObjects(&handles, false, u32::MAX);
     }
 }
 
@@ -3719,6 +3786,23 @@ pub(crate) fn a_document_viewer_is_up() -> bool {
     A_DOCUMENT_VIEWER_IS_UP.load(Ordering::Acquire)
 }
 
+/// Whether any viewer of the run may have a player process standing — one `VIDEO_PID` names or
+/// one a relaunch has parked. The Explorer hook's stray-player sweep is sent only while this is
+/// true, so a desktop that never played anything pays one atomic load a tick rather than a
+/// message to the viewer every second (see `explorer_hook::main_loop`).
+pub(crate) static A_PLAYER_MAY_BE_RUNNING: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.player_may_be_running);
+
+/// Publish whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+pub(crate) fn publish_a_player_may_be_running(may: bool) {
+    A_PLAYER_MAY_BE_RUNNING.store(may, Ordering::Release);
+}
+
+/// Whether any viewer may have a player process standing (see `A_PLAYER_MAY_BE_RUNNING`).
+pub(crate) fn a_player_may_be_running() -> bool {
+    A_PLAYER_MAY_BE_RUNNING.load(Ordering::Acquire)
+}
+
 /// Whether a preview is made where **Q-Dir** is showing its panes (`Preview Settings → General → Enable
 /// in Q-Dir`), published for every road that may take no lock.
 ///
@@ -3934,6 +4018,10 @@ pub(crate) fn request_shutdown() {
         .shutdown_requested
         .store(true, Ordering::Release);
     wake_preview_loop();
+    // Safety: an event of this run's own, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(preview_shutdown_event());
+    }
 }
 
 /// Whether the tray has requested graceful shutdown.

@@ -442,7 +442,7 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     app::detach::watch_the_process(tray);
 
     while RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested() {
-        std::thread::sleep(Duration::from_millis(25));
+        app::seam::wait_for_the_viewer_exit();
     }
     RUNNING.store(false, Ordering::SeqCst);
     app::seam::wake_preview_loop();
@@ -488,8 +488,10 @@ fn watch_the_configuration() {
     let mut mtime_ticks: u32 = 0;
 
     while RUNNING.load(Ordering::Acquire) {
-        // Fast 50ms check of atomic config_generation; fall back to 1s mtime poll for manual edits.
-        std::thread::sleep(Duration::from_millis(50));
+        // Half-second check of atomic config_generation; manual edits are looked for every
+        // second (two iterations), which is what keeps a hand-edited config.ini landing within
+        // about a second without waking thirty times a second across the two processes.
+        std::thread::sleep(Duration::from_millis(500));
         if !RUNNING.load(Ordering::Acquire) {
             break;
         }
@@ -508,7 +510,7 @@ fn watch_the_configuration() {
         }
 
         mtime_ticks = mtime_ticks.wrapping_add(1);
-        if !mtime_ticks.is_multiple_of(20) {
+        if !mtime_ticks.is_multiple_of(2) {
             continue;
         }
 

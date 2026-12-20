@@ -685,6 +685,16 @@ pub(super) fn queue_pin_job(job: PinJob) -> bool {
     false
 }
 
+/// Tell the planner thread that the loop is ending, so its blocking wait returns (see
+/// `spawn_pin_planner`).
+pub(super) fn stop_the_pin_planner() {
+    let (lock, cvar) = &*PIN_JOBS;
+    if let Ok(mut pending) = lock.lock() {
+        *pending = None;
+        cvar.notify_all();
+    }
+}
+
 /// Run the planner: one thread, one job at a time, newest first.
 ///
 /// This is the reason a pinned window's caption keeps answering its buttons while the file
@@ -716,8 +726,8 @@ pub(super) fn spawn_pin_planner() {
                 };
 
                 while pending.is_none() && RUNNING.load(Ordering::Acquire) {
-                    pending = match cvar.wait_timeout(pending, Duration::from_millis(200)) {
-                        Ok((guard, _)) => guard,
+                    pending = match cvar.wait(pending) {
+                        Ok(guard) => guard,
                         Err(_) => return,
                     };
                 }

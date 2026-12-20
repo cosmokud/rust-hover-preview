@@ -354,7 +354,14 @@ pub(super) fn spawn_player(command: &mut std::process::Command) -> Option<Player
     // player's window is created activated and only styled afterwards, so it takes the keyboard from
     // whatever had it and nothing would give it back (see `pin_lifecycle::note_the_foreground_before_a_player`).
     pin_lifecycle::note_the_foreground_before_a_player();
-    command.spawn().ok().map(PlayerProcess::Started)
+    // A sweep is owed the moment a player may exist: set before the process is begun so the
+    // Explorer hook cannot read the run as having no player while a spawn is in flight.
+    crate::app::seam::publish_a_player_may_be_running(true);
+    let spawned = command.spawn().ok().map(PlayerProcess::Started);
+    if spawned.is_none() {
+        refresh_a_player_may_be_running();
+    }
+    spawned
 }
 
 /// Whether the test build spawns a real player where a test asks it to, the way the mpv pipe
@@ -396,7 +403,12 @@ pub(super) fn spawn_a_player_never_shown(
 ) -> Option<PlayerProcess> {
     // Nothing of the foreground is noted here: a window that is never shown cannot take it, and
     // what that note is for is giving back a keyboard a player's own window took (see `spawn_player`).
-    never_shown::spawn(command).map(PlayerProcess::NeverShown)
+    crate::app::seam::publish_a_player_may_be_running(true);
+    let spawned = never_shown::spawn(command).map(PlayerProcess::NeverShown);
+    if spawned.is_none() {
+        refresh_a_player_may_be_running();
+    }
+    spawned
 }
 
 /// The test build's hand-launch: note the command and begin nothing (see `spawn_a_player_never_shown`).

@@ -67,6 +67,17 @@ pub(super) fn note_player_process(pid: u32, image: &'static str) {
     if let Ok(mut state) = PLAYER_MONITOR.lock() {
         state.process_image = image;
     }
+
+    refresh_a_player_may_be_running();
+}
+
+/// Publish whether this process may still have a player standing: one `VIDEO_PID` names, or one a
+/// relaunch has parked in `VIDEO_RETIREMENT` awaiting its replacement. The Explorer hook sends its
+/// stray-player sweep only while some viewer of the run answers yes (see
+/// `app::seam::A_PLAYER_MAY_BE_RUNNING`).
+pub(super) fn refresh_a_player_may_be_running() {
+    let pid = VIDEO_PID.load(Ordering::SeqCst);
+    crate::app::seam::publish_a_player_may_be_running(pid != 0 || a_player_is_parked());
 }
 
 /// The image name the id in `VIDEO_PID` may be verified as, which is the player this app last
@@ -1252,6 +1263,17 @@ pub(super) fn video_key_pause_for(pid: u32) -> bool {
 /// Check if the current ffplay process is still running
 /// Clears stored state if the process has exited
 pub(super) fn is_video_process_running() -> bool {
+    let mut confirmed_gone = false;
+    let running = is_video_process_running_inner(&mut confirmed_gone);
+    if confirmed_gone {
+        refresh_a_player_may_be_running();
+    }
+    running
+}
+
+/// The body of `is_video_process_running`, reporting through `confirmed_gone` whether the player
+/// was this call's to clear so the run's player flag is refreshed outside the media lock.
+fn is_video_process_running_inner(confirmed_gone: &mut bool) -> bool {
     if let Ok(mut media_guard) = CURRENT_MEDIA.lock() {
         if let Some(ref mut media) = *media_guard {
             if let Some(ref mut process) = media.video_process {
@@ -1264,6 +1286,7 @@ pub(super) fn is_video_process_running() -> bool {
                         // The player is confirmed gone, so the record of it goes with
                         // it rather than being left for the next run to look for.
                         engine_processes::forget(pid);
+                        *confirmed_gone = true;
                         return false;
                     }
                     Ok(None) => return true,
@@ -1551,6 +1574,7 @@ pub(super) fn clear_video_process_state(pid: u32) {
         // being left for the next run to look for.
         engine_processes::forget(pid);
     }
+    refresh_a_player_may_be_running();
 }
 
 /// Kill the last spawned player process when it is still alive, whichever engine it is.
@@ -1565,6 +1589,7 @@ pub(super) fn clear_video_process_state(pid: u32) {
 pub fn kill_stray_video_process() {
     let pid = VIDEO_PID.load(Ordering::SeqCst);
     if pid == 0 {
+        refresh_a_player_may_be_running();
         return;
     }
 

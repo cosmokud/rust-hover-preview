@@ -6492,6 +6492,12 @@ pub fn run_preview_window() {
         pin_lifecycle::flush_deferred_preview_hide();
         let _ = destroy_pin_bubble();
 
+        // The loop leaves only when the process is ending (the flag went false or the tray
+        // asked for shutdown), so the workers waiting on `RUNNING` are told rather than left
+        // to time out — or, with blocking waits, to wait for ever.
+        RUNNING.store(false, Ordering::SeqCst);
+        super::pin_walk::stop_the_pin_planner();
+
         // Signal the dedicated loader worker to stop and wait for shutdown.
         if let Some(cancel) = pending_load_cancel.take() {
             cancel.store(true, Ordering::Release);

@@ -157,6 +157,7 @@ pub fn run_explorer_hook() {
             && session.keyboard_file.is_none()
             && !session.is_keyboard_hover
             && !crate::app::seam::the_pin_is_up()
+            && crate::app::seam::a_player_may_be_running()
             && last_video_process_sweep.elapsed() >= Duration::from_millis(VIDEO_PROCESS_SWEEP_MS)
         {
             last_video_process_sweep = Instant::now();

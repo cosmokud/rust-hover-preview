@@ -1294,6 +1294,7 @@ pub(super) fn wrap_audio_player(
     VIDEO_HWND.store(0, Ordering::SeqCst);
     VIDEO_PID.store(0, Ordering::SeqCst);
     engine_processes::forget(pid);
+    refresh_a_player_may_be_running();
 
     if !reached_the_end(played, length, *offset) {
         *started = None;

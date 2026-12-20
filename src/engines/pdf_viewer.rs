@@ -1808,6 +1808,12 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
     name == VIEWER_CLASS.as_wide()
 }
 
+/// Whether any document viewer is standing, in this process or in another viewer of the run: one
+/// atomic read before the window calls a hook would otherwise make for every desktop event.
+pub(crate) fn any_viewer_is_up() -> bool {
+    ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up()
+}
+
 /// Whether `window` is a document's: a viewer's own window, or Chromium's child of one.
 ///
 /// **The root above the window is what answers it.** Chromium's furniture — the find box, the page,
@@ -1820,9 +1826,7 @@ unsafe fn class_is_the_viewers(window: HWND) -> bool {
 /// One atomic read before the two calls, because it is asked for every key typed on the desktop, and
 /// the calls are what a desktop with no live viewer never pays for.
 pub(crate) fn a_documents_window(window: HWND) -> bool {
-    if window.is_invalid()
-        || !(ANY_VIEWER_UP.load(Ordering::Acquire) || crate::app::seam::a_document_viewer_is_up())
-    {
+    if window.is_invalid() || !any_viewer_is_up() {
         return false;
     }
 

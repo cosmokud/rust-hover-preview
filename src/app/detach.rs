@@ -95,6 +95,7 @@ pub(crate) fn forget_this_window_is_its_own() {
 /// End this process once its detached window closes.
 pub(crate) fn the_process_may_go() {
     crate::RUNNING.store(false, Ordering::SeqCst);
+    crate::app::seam::wake_the_viewer_exit();
 }
 
 /// End this process when `parent` (the tray app) exits, fallback when job adoption fails.

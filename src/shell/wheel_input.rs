@@ -40,7 +40,7 @@ use crate::app::seam::{
     PIN_ZOOM_REGION, TEXT_SCROLL_DELTA, TEXT_SCROLL_REGION, TEXT_SIZE_REGION,
 };
 use crate::app::seam::{post_a_notch_to_the_model, wake_preview_loop};
-use crate::engines::pdf_viewer::a_documents_window;
+use crate::engines::pdf_viewer::{a_documents_window, any_viewer_is_up};
 use crate::shell::explorer_hook::{
     a_press_puts_us_behind, a_window_of_ours_stands, our_window_stands_over_everything,
     press_counts_elsewhere, press_is_inside_ours, the_pick_road_answers,
@@ -214,7 +214,9 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 // **A button pressed in a document is the document's.** Our chrome claims input only
                 // on its own strips, so a middle click in Chromium's page turns nothing of ours —
                 // nothing counted and no pin raised or lowered (see `a_documents_window`).
-                if !a_documents_window(unsafe { WindowFromPoint(info.pt) }) {
+                // One atomic read when no document viewer is up: a middle click on an ordinary
+                // desktop takes no window lookup at all.
+                if !any_viewer_is_up() || !a_documents_window(unsafe { WindowFromPoint(info.pt) }) {
                     crate::shell::key_input::note_mouse_button(
                         0x04, // VK_MBUTTON
                         wparam.0 == WM_MBUTTONDOWN as usize,
@@ -230,7 +232,10 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                     2 => 0x06, // VK_XBUTTON2
                     _ => 0,
                 };
-                if vk != 0 && !a_documents_window(unsafe { WindowFromPoint(info.pt) }) {
+                if vk != 0
+                    && (!any_viewer_is_up()
+                        || !a_documents_window(unsafe { WindowFromPoint(info.pt) }))
+                {
                     crate::shell::key_input::note_mouse_button(
                         vk,
                         wparam.0 == WM_XBUTTONDOWN as usize,
@@ -399,6 +404,7 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
         // because this callback may take no lock).
         if (wparam.0 == WM_MOUSEWHEEL as usize || wparam.0 == WM_MOUSEHWHEEL as usize)
             && notches != 0
+            && any_viewer_is_up()
         {
             if let Some(window) = crate::engines::pdf_viewer::the_window_under(info.pt) {
                 crate::engines::pdf_viewer::post_a_notch(window, wparam.0 as u32, notches, info.pt);
