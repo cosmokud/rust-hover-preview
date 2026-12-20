@@ -238,10 +238,9 @@ pub struct AppConfig {
     /// in the foreground: off where the app starts (see `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` and
     /// `Pin Mode → Shortcuts → Global Mode`).
     pub pin_shortcuts_global_mode: bool,
-    /// Whether `Explorer Only` is the pin shortcut's mode: off where the app starts, now that
-    /// `In-Focus Only` is the default, so the pin key answers an unfocused pin only while
-    /// Explorer or another supported listing is in front (see
-    /// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
+    /// Whether `Explorer Only` is the pin shortcut's mode: on where the app starts, so the pin
+    /// key answers an unfocused pin only while Explorer or another supported listing is in front
+    /// (see `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY` and `Pin Mode → Shortcuts → Explorer Only`).
     pub pin_shortcuts_explorer_only: bool,
     /// Whether the pin shortcut's mode (`Global Mode`, `Explorer Only` or `In-Focus Only`)
     /// also answers an `Always on Top` pin that does not hold the keyboard: on where the app

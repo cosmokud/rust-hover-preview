@@ -2,6 +2,10 @@
 
 ## [0.6.14] - Unreleased
 
+### Changed
+
+- **`Pin Mode → Shortcuts` now starts at Explorer Only rather than In-Focus Only.** A fresh `config.ini` writes `pin_shortcuts_mode=explorer_only` and `pin_shortcuts_explorer_only=true`, and the menu marks Explorer Only as the default; an existing file keeps the mode it names.
+
 ## [0.6.13] - 2026-12-20
 
 ### Added
