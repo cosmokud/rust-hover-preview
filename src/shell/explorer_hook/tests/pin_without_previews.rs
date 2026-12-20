@@ -135,3 +135,89 @@ fn a_held_back_tick_sleeps_at_the_long_sleep_floor_or_the_deep_row() {
         "and a tick longer than the floor is still the tick"
     );
 }
+
+/// **The keyboard is the last action only when its ticket is newer than the mouse's.** Both zero is
+/// a run that has seen neither action, and it is the mouse's screen by default.
+#[test]
+fn the_last_action_is_the_keyboard_compares_the_two_tickets() {
+    use crate::app::seam::the_last_action_is_the_keyboard;
+
+    assert!(
+        !the_last_action_is_the_keyboard(0, 0),
+        "a run that has seen neither action is not the keyboard's"
+    );
+    assert!(
+        the_last_action_is_the_keyboard(1, 0),
+        "a keyboard ticket without a mouse ticket after it is the keyboard's"
+    );
+    assert!(
+        !the_last_action_is_the_keyboard(0, 1),
+        "and a mouse ticket with no keyboard ticket after it is the mouse's"
+    );
+    assert!(the_last_action_is_the_keyboard(2, 1));
+    assert!(
+        !the_last_action_is_the_keyboard(2, 2),
+        "a tie is not the keyboard's"
+    );
+    assert!(!the_last_action_is_the_keyboard(1, 2));
+}
+
+/// **A cold pin press reads the focused item while the keyboard is driving a listing in front**,
+/// even when the pointer is on empty space; `Prioritize Keyboard` refuses the pointer fallback,
+/// while a mouse-last press or a foreground that is not a listing reads the pointer.
+#[test]
+fn a_cold_pin_press_reads_the_keyboard_or_the_pointer_by_the_last_action() {
+    use ColdPinChoice::*;
+
+    assert_eq!(
+        cold_pin_choice(true, true, true),
+        KeyboardOnly,
+        "keyboard-last over a listing with Prioritize Keyboard reads only the focused item"
+    );
+    assert_eq!(
+        cold_pin_choice(true, true, false),
+        KeyboardThenPointer,
+        "keyboard-last over a listing without Prioritize Keyboard falls back to the pointer"
+    );
+    assert_eq!(
+        cold_pin_choice(false, true, true),
+        Pointer,
+        "a mouse-last press is the pointer even with Prioritize Keyboard on"
+    );
+    assert_eq!(
+        cold_pin_choice(false, true, false),
+        Pointer,
+        "a mouse-last press is the pointer"
+    );
+    assert_eq!(
+        cold_pin_choice(true, false, true),
+        Pointer,
+        "a keyboard-last press in another program is still no listing's"
+    );
+    assert_eq!(
+        cold_pin_choice(true, false, false),
+        Pointer,
+        "and Prioritize Keyboard does not make a listing of another program"
+    );
+    assert_eq!(cold_pin_choice(false, false, false), Pointer);
+}
+
+/// **A pin only follows the pointer's hover where hovers themselves are enabled.** With previews
+/// switched off (`Pin Mode Only`, or `Both` with `Enable Preview` off) a pin still updates on a
+/// click or key through `follow_selection`, but scrolling under a parked pointer never follows.
+#[test]
+fn a_pin_only_follows_a_hover_where_hovers_are_enabled() {
+    assert!(
+        pin_update_follows_hover(true, true),
+        "hover-update on with previews enabled is the hover-following pin"
+    );
+    assert!(
+        !pin_update_follows_hover(true, false),
+        "hover-update on is no follow where previews are disabled"
+    );
+    assert!(
+        !pin_update_follows_hover(false, true),
+        "hover-update off is no follow even with previews enabled"
+    );
+    assert!(!pin_update_follows_hover(false, false));
+}

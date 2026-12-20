@@ -399,6 +399,14 @@ pub(crate) struct SeamFacts {
     toggle_presses: AtomicU32,
     /// Wheel notches the run's one wheel hook has seen (see `WHEEL_TICKS`).
     wheel_ticks: AtomicU64,
+    /// The ticket the next keyboard or mouse action is numbered with (see
+    /// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+    input_action_ticket: AtomicU64,
+    /// The ticket of the last keyboard navigation action over a listing (see
+    /// `note_a_keyboard_navigation_action`).
+    last_keyboard_action: AtomicU64,
+    /// The ticket of the last mouse action (see `note_a_mouse_action`).
+    last_mouse_action: AtomicU64,
     /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
     pin_press_seq: AtomicU64,
     /// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
@@ -450,6 +458,9 @@ impl SeamFacts {
             pin_main_down: AtomicU32::new(0),
             toggle_presses: AtomicU32::new(0),
             wheel_ticks: AtomicU64::new(0),
+            input_action_ticket: AtomicU64::new(0),
+            last_keyboard_action: AtomicU64::new(0),
+            last_mouse_action: AtomicU64::new(0),
             pin_press_seq: AtomicU64::new(0),
             pin_press_answered_seq: AtomicU64::new(0),
             browse_dialog_previews: AtomicBool::new(true),
@@ -3651,6 +3662,58 @@ pub(crate) fn count_a_wheel_notch() {
 /// Wheel notches the run's hook has seen so far (see `WHEEL_TICKS`).
 pub(crate) fn wheel_ticks_seen() -> u64 {
     WHEEL_TICKS.load(Ordering::Relaxed)
+}
+
+/// The ticket the next keyboard or mouse action is numbered with (see
+/// `note_a_keyboard_navigation_action` and `note_a_mouse_action`).
+pub(crate) static INPUT_ACTION_TICKET: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.input_action_ticket);
+
+/// The ticket of the last keyboard navigation action over a listing (see
+/// `note_a_keyboard_navigation_action`).
+pub(crate) static LAST_KEYBOARD_ACTION: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_keyboard_action);
+
+/// The ticket of the last mouse action (see `note_a_mouse_action`).
+pub(crate) static LAST_MOUSE_ACTION: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.last_mouse_action);
+
+/// Note a keyboard navigation action over a listing: an arrow, Home/End/PageUp/PageDown or a
+/// type-ahead character typed into a supported listing (see `key_input::key_hook_proc`).
+///
+/// The run's own rather than a window's: it is one hand, and the cold-pin road asks which hand moved
+/// last whichever process holds the keyboard hook (see `the_last_action_is_the_keyboard`).
+pub(crate) fn note_a_keyboard_navigation_action() {
+    let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+    LAST_KEYBOARD_ACTION.store(n, Ordering::Release);
+}
+
+/// Note a mouse action: an unclaimed wheel notch, a press on a window that is not ours, or a
+/// pointer move past the keyboard tolerance (see `wheel_input::wheel_hook_proc`).
+pub(crate) fn note_a_mouse_action() {
+    let n = INPUT_ACTION_TICKET.fetch_add(1, Ordering::Relaxed) + 1;
+    LAST_MOUSE_ACTION.store(n, Ordering::Release);
+}
+
+/// The ticket of the last keyboard navigation action (see `note_a_keyboard_navigation_action`).
+pub(crate) fn last_keyboard_action() -> u64 {
+    LAST_KEYBOARD_ACTION.load(Ordering::Acquire)
+}
+
+/// The ticket of the last mouse action (see `note_a_mouse_action`).
+pub(crate) fn last_mouse_action() -> u64 {
+    LAST_MOUSE_ACTION.load(Ordering::Acquire)
+}
+
+/// Whether the keyboard moved after the mouse, from the two tickets: `kb > mouse`. Both `0` is a
+/// run that has seen neither action, and it is the mouse's screen by default.
+pub(crate) fn the_last_action_is_the_keyboard(kb: u64, mouse: u64) -> bool {
+    kb > mouse
+}
+
+/// Whether the last action the run saw was the keyboard's (see `the_last_action_is_the_keyboard`).
+pub(crate) fn keyboard_was_the_last_action() -> bool {
+    the_last_action_is_the_keyboard(last_keyboard_action(), last_mouse_action())
 }
 
 /// Pin-key presses since this was last called (see `PIN_PRESSES`).

@@ -297,12 +297,22 @@ pub fn run_explorer_hook() {
         if press_seq != crate::app::seam::pin_press_answered_seq() {
             let pin_is_up = crate::app::seam::the_pin_is_up();
             if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
-                let under_the_pointer = pin_may_stand
-                    .then(read_pointer)
-                    .flatten()
-                    .filter(|pointer| is_cursor_over_explorer_full(pointer.window))
-                    .and_then(|pointer| get_file_under_cursor(&mut resolver, &pointer));
-                crate::app::seam::publish_the_pointer_file(under_the_pointer.as_deref());
+                // **A press names the row that is under the hand now.** The item memo is keyed by
+                // the view's screen box rather than the row's place in the list, so a vertical
+                // scroll — a wheel, a scrollbar drag or the keyboard — leaves the same box under a
+                // different file: drop it so the resolution below is read afresh.
+                resolver.forget_item();
+                let press_file = if pin_may_stand {
+                    let choice = cold_pin_choice(
+                        crate::app::seam::keyboard_was_the_last_action(),
+                        is_foreground_explorer(),
+                        prioritize_keyboard,
+                    );
+                    resolve_cold_pin_file(&mut resolver, choice)
+                } else {
+                    None
+                };
+                crate::app::seam::publish_the_pointer_file(press_file.as_deref());
             }
             crate::app::seam::note_pin_press_answered(press_seq);
             crate::app::seam::wake_preview_loop();
@@ -396,6 +406,19 @@ pub fn run_explorer_hook() {
             // is followed nowhere; a pin that is not up has no tick to fall through to (see
             // `a_standing_pin_is_followed`).
             if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
+                // **A pin that went down while previews are held back also starts the next pin
+                // fresh.** This early continue skips the reset below the pin branch, so without it
+                // a new pin would inherit `arrived` and the listing's baseline from the pin before
+                // it (see `PinUpdateWatch::note_shown`).
+                if was_in_pin_tick {
+                    was_in_pin_tick = false;
+                    pin_update_was_enabled = false;
+                    pin_watch = PinUpdateWatch::default();
+                    drain_focus_move_press_bits();
+                    focus_move_poll.invalidate();
+                    keyboard_poll.invalidate();
+                    pinned_path_reader.invalidate();
+                }
                 // **A pin closed under held-back previews is drained here rather than left latched.**
                 // The hover machinery is reset on every held-back tick already (see
                 // `reset_for_hold_back`), so there is nothing for `reset_for_pin_resume` to clear; a
@@ -451,6 +474,10 @@ pub fn run_explorer_hook() {
         }
 
         if pin_up {
+            // While a pin is up the hover machinery is quiet, so a wheel scroll behind it is not
+            // replayed as a stale `wheel_scroll` on the first hover tick after the pin closes: keep
+            // the consumed tick level with the run's count while pinned.
+            session.consumed_wheel_ticks = wheel_input::wheel_tick_count();
             session.clear_engine_page_drag();
             note_engine_page_drag(session.engine_page_drag);
 
@@ -496,7 +523,7 @@ pub fn run_explorer_hook() {
             }
 
             let update = config.pin_update_enabled;
-            let on_hover = config.pin_update_on_hover;
+            let on_hover = pin_update_follows_hover(config.pin_update_on_hover, preview_enabled);
             // The mouse buttons are the one part of a pinned tick's input read every tick, whatever
             // `Update Preview` says: the press bits they carry are spent by this pass, and the left
             // button's state is published for the pin's own press handling (see
@@ -609,6 +636,9 @@ pub fn run_explorer_hook() {
             // fresh press on this tick (see `drain_focus_move_press_bits`).
             was_in_pin_tick = false;
             pin_update_was_enabled = false;
+            // A new pin begins its watch from nothing rather than inheriting `arrived` and the
+            // listing's baseline from the pin that just went down (see `PinUpdateWatch::note_shown`).
+            pin_watch = PinUpdateWatch::default();
             drain_focus_move_press_bits();
             focus_move_poll.invalidate();
             keyboard_poll.invalidate();
@@ -2083,6 +2113,74 @@ pub(super) fn a_pin_may_stand(pin_enabled: bool) -> bool {
 /// held-back tick is the whole tick, as it was (see `previews_are_held_back`).
 pub(super) fn a_standing_pin_is_followed(pin_may_stand: bool, pin_is_up: bool) -> bool {
     pin_may_stand && pin_is_up
+}
+
+/// What a cold pin press reads its file from, from whether the keyboard or the mouse moved last,
+/// whether a supported listing is in front, and whether `Prioritize Keyboard` is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ColdPinChoice {
+    /// The focused item first, falling back to the item under the pointer when it names no file.
+    KeyboardThenPointer,
+    /// The focused item only: `Prioritize Keyboard` refuses the pointer fallback even when nothing
+    /// is focused.
+    KeyboardOnly,
+    /// The item under the pointer.
+    Pointer,
+}
+
+/// Which item a cold pin press reads (see `ColdPinChoice`).
+///
+/// **The keyboard owns the screen while it was the last action over a listing in front** — even
+/// when the pointer is over empty space, the desktop, or outside Explorer — because the file the
+/// user is choosing is the one the arrows or type-ahead put the focus on. `Prioritize Keyboard`
+/// keeps the keyboard's answer even when it names no file, rather than letting a parked pointer
+/// silently choose another row. A mouse-last press, or a foreground that is not a listing, is
+/// always the pointer's.
+pub(super) fn cold_pin_choice(
+    keyboard_last: bool,
+    explorer_fg: bool,
+    prioritize_keyboard: bool,
+) -> ColdPinChoice {
+    if keyboard_last && explorer_fg {
+        if prioritize_keyboard {
+            ColdPinChoice::KeyboardOnly
+        } else {
+            ColdPinChoice::KeyboardThenPointer
+        }
+    } else {
+        ColdPinChoice::Pointer
+    }
+}
+
+/// The file a cold pin press names, from the choice `cold_pin_choice` made: the focused item of
+/// the listing in front where the keyboard drove, and the item under the pointer where the mouse
+/// did (or as the fallback without `Prioritize Keyboard`).
+fn resolve_cold_pin_file(resolver: &mut ItemResolver, choice: ColdPinChoice) -> Option<PathBuf> {
+    if matches!(
+        choice,
+        ColdPinChoice::KeyboardOnly | ColdPinChoice::KeyboardThenPointer
+    ) {
+        if let Some(path) = get_focused_explorer_item(resolver)
+            .and_then(|focused| resolve_focused_item_to_path(resolver, &focused))
+        {
+            return Some(path);
+        }
+        if choice == ColdPinChoice::KeyboardOnly {
+            return None;
+        }
+    }
+
+    read_pointer()
+        .filter(|pointer| is_cursor_over_explorer_full(pointer.window))
+        .and_then(|pointer| get_file_under_cursor(resolver, &pointer))
+}
+
+/// Whether a pin's `Update Preview → On Hover` follows the pointer: only while hover previews are
+/// themselves enabled. With `Enable Preview` off (`Pin Mode Only`, or `Both Mode` with the hover
+/// gate off) there is no hover to follow, and a scroll under a parked pointer must not look like
+/// one; manual picks still update through `follow_selection` when `pin_update_enabled` is on.
+pub(super) fn pin_update_follows_hover(pin_update_on_hover: bool, preview_enabled: bool) -> bool {
+    pin_update_on_hover && preview_enabled
 }
 
 /// The sleep a held-back tick takes when no standing pin is followed: the Explorer state's own

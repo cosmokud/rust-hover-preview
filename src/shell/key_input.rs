@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
     WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -806,6 +807,21 @@ pub(crate) fn a_mouse_button_is_the_pin_key(vk: i32) -> bool {
     chords_bind_main(&PIN_CHORDS, vk)
 }
 
+/// Whether `vk` is a key that walks a listing's selection or starts a type-ahead pick in it: the
+/// arrows, Home/End/PageUp/PageDown, the number-row and numpad digits, and the letters. Held with
+/// `Ctrl` or `Alt` it is a chord rather than navigation, so it is not one.
+fn is_navigation_or_typeahead_key(vk: i32, ctrl_down: bool, alt_down: bool) -> bool {
+    if ctrl_down || alt_down {
+        return false;
+    }
+
+    // 0x21..=0x28 are VK_PRIOR, VK_NEXT, VK_END, VK_HOME and the four arrows.
+    matches!(
+        vk,
+        0x21..=0x28 | 0x30..=0x39 | 0x60..=0x69 | 0x41..=0x5A
+    )
+}
+
 /// Pure check of whether any latched trigger slot also has all companion modifiers held.
 fn latch_holds_a_trigger_chord_with(
     chords: &[AtomicU64],
@@ -1105,7 +1121,8 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     // nothing counted. Our chrome claims input only on its own strips, and a document's window
     // is none of it (see `a_documents_window`). The preview shortcut is the one exception: it is
     // global, counted wherever it is pressed, here included (see `note_toggle_edge`).
-    if a_documents_window(GetForegroundWindow()) {
+    let foreground = GetForegroundWindow();
+    if a_documents_window(foreground) {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
             let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
             if note_toggle_edge(vk, down) {
@@ -1146,10 +1163,29 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
     // The preview shortcut, counted wherever it is pressed (see `note_toggle_edge`). The key is
     // still passed on whatever happens: another program's F7 is that program's, and a press in
     // Explorer goes on to Explorer as well. A repeat is not a press.
+    let main_slots = pin_main_slots(vk);
     if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
         let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
         if note_toggle_edge(vk, down) {
             crate::app::seam::wake_preview_loop();
+        }
+
+        // **A navigation key or a type-ahead character typed into a supported listing is the
+        // keyboard driving the screen.** It is noted for the cold-pin road's keyboard-vs-mouse
+        // question, and only while a listing is in front: typing in Notepad or Edge is nobody's
+        // listing and must never steal Explorer's ownership of the screen. The pin key's own
+        // main key is excluded: pressing it is a request for the pin, not a walk of the listing.
+        if down
+            && main_slots == 0
+            && is_navigation_or_typeahead_key(
+                vk,
+                crate::shell::key_binding::key_is_down(VK_CONTROL.0 as i32),
+                crate::shell::key_binding::key_is_down(VK_MENU.0 as i32),
+            )
+            && !foreground.is_invalid()
+            && crate::app::seam::a_listing_is_previewed(foreground)
+        {
+            crate::app::seam::note_a_keyboard_navigation_action();
         }
 
         // The trigger key's latch, which is a state rather than a press: nothing is counted and
@@ -1165,7 +1201,6 @@ pub(crate) unsafe extern "system" fn key_hook_proc(
         None
     };
 
-    let main_slots = pin_main_slots(vk);
     if main_slots != 0 {
         if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
             note_pin_edge();
@@ -1386,6 +1421,79 @@ mod tests {
             !chords_bind_main(&table, 0x04),
             "a press button nothing binds is no mouse pin key"
         );
+    }
+
+    /// **The middle and extra buttons are the pin key only while a chord binds them**, asked of
+    /// the run's own table by the wheel hook before it counts a button as a mouse action (see
+    /// `a_mouse_button_is_the_pin_key`).
+    #[test]
+    fn a_mouse_button_is_the_pin_key_reads_the_bound_pin_chords() {
+        struct RestorePinChords([u64; crate::shell::key_binding::MAX_ALTERNATIVES]);
+        impl Drop for RestorePinChords {
+            fn drop(&mut self) {
+                for (slot, value) in PIN_CHORDS.iter().zip(self.0) {
+                    slot.store(value, Ordering::Release);
+                }
+            }
+        }
+        let _restore = RestorePinChords(std::array::from_fn(|index| {
+            PIN_CHORDS[index].load(Ordering::Acquire)
+        }));
+
+        let binding =
+            crate::shell::key_binding::parse_binding("mouse3,space").expect("the built-in pin key");
+        let packed = crate::shell::key_binding::packed_binding(&binding);
+        for (slot, value) in PIN_CHORDS.iter().zip(packed) {
+            slot.store(value, Ordering::Release);
+        }
+
+        assert!(
+            a_mouse_button_is_the_pin_key(0x04),
+            "mouse3 is the main key of its own chord"
+        );
+        assert!(
+            !a_mouse_button_is_the_pin_key(0x05) && !a_mouse_button_is_the_pin_key(0x06),
+            "extra buttons no chord binds are no pin key"
+        );
+        assert!(
+            !a_mouse_button_is_the_pin_key(0x01) && !a_mouse_button_is_the_pin_key(0x02),
+            "the left and right buttons are press buttons, never the pin key"
+        );
+    }
+
+    /// **Navigation and type-ahead keys are the keyboard walking a listing, and a chord with
+    /// Ctrl or Alt is not**: only the plain arrows, Home/End/PageUp/PageDown, digits and letters
+    /// count, so shortcuts and other keys never claim the keyboard moved last.
+    #[test]
+    fn navigation_and_typeahead_keys_are_read_without_ctrl_or_alt() {
+        for vk in [0x25, 0x26, 0x27, 0x28, 0x24, 0x23, 0x21, 0x22] {
+            assert!(
+                is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is a navigation key"
+            );
+            assert!(
+                !is_navigation_or_typeahead_key(vk, true, false)
+                    && !is_navigation_or_typeahead_key(vk, false, true),
+                "0x{vk:x} with Ctrl or Alt is a chord, not navigation"
+            );
+        }
+        for vk in [0x30, 0x39, 0x60, 0x69, 0x41, 0x5A] {
+            assert!(
+                is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is a type-ahead key"
+            );
+            assert!(
+                !is_navigation_or_typeahead_key(vk, true, false)
+                    && !is_navigation_or_typeahead_key(vk, false, true),
+                "0x{vk:x} with Ctrl or Alt is a shortcut, not type-ahead"
+            );
+        }
+        for vk in [0x20, 0x0D, 0x09, 0x1B, 0x08, 0x2D, 0x2E, 0x71, 0x72] {
+            assert!(
+                !is_navigation_or_typeahead_key(vk, false, false),
+                "0x{vk:x} is neither navigation nor type-ahead"
+            );
+        }
     }
 
     /// The latch is a bit per slot against the packed table, main key only: the companions are the

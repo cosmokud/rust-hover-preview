@@ -147,9 +147,13 @@ use main_loop::held_back_sleep_ms;
 #[cfg(test)]
 use main_loop::previews_are_held_back;
 pub use main_loop::run_explorer_hook;
+#[cfg(test)]
+use main_loop::{cold_pin_choice, pin_update_follows_hover, ColdPinChoice};
 pub(crate) use probe_trace::window_class_of;
 pub use view_sort::note_explorer_restart;
-pub(crate) use view_sort::{view_sort_of, SortKey, ViewSort};
+pub(crate) use view_sort::{
+    view_sort_of, SortKey, ViewSort, KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS,
+};
 pub(crate) use window_state::{
     a_press_puts_us_behind, a_window_of_ours_stands, is_foreground_explorer,
     our_window_stands_over_everything, press_counts_elsewhere, press_is_inside_ours,

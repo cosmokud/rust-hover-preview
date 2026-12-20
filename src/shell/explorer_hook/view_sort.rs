@@ -78,7 +78,7 @@ pub(super) const PREVIEW_STALL_MS: u64 = 3000;
 /// scaled by the display the pointer is on: a hand moves the same distance whatever
 /// the display it is over is scaled to.
 pub(super) const MOUSE_MOVE_PIXELS: f32 = 5.0;
-pub(super) const KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS: f32 = 20.0;
+pub(crate) const KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS: f32 = 20.0;
 pub(super) const KEYBOARD_PREVIEW_BOX_WATCH_MS: u64 = 2500;
 pub(super) const VK_BACK_CODE: i32 = 0x08;
 pub(super) const VK_CONTROL_CODE: i32 = 0x11;

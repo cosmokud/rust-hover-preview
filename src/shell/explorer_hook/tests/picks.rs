@@ -46,6 +46,38 @@ fn a_negative_item_answer_outlives_the_tick_that_read_it() {
         resolver.item_under(point, 0).is_none(),
         "so the retry reads the shell instead of the answer it is replacing"
     );
+
+    // The same memo holds a positive answer, and a wheel scroll under a parked pointer is what
+    // makes it stale: the view's screen box does not move, so the row read at the point before
+    // the scroll would still answer as inside that box after it.
+    resolver.remember_item(&PointerLook {
+        path: Some(std::path::PathBuf::from("one.png")),
+        item_bounds: Some(bounds),
+        drawn_in: 0,
+    });
+    assert_eq!(
+        resolver.item_under(point, 0),
+        Some(Some(std::path::PathBuf::from("one.png"))),
+        "the pre-scroll row is what the memo answers while it stands"
+    );
+
+    // A scroll moves another row under the pointer: dropping the item makes the answer a fresh
+    // question rather than one replayed for the row that was there before it.
+    resolver.forget_item();
+    assert!(
+        resolver.item_under(point, 0).is_none(),
+        "forgetting the item drops the stale pre-scroll row"
+    );
+    resolver.remember_item(&PointerLook {
+        path: Some(std::path::PathBuf::from("two.png")),
+        item_bounds: Some(bounds),
+        drawn_in: 0,
+    });
+    assert_eq!(
+        resolver.item_under(point, 0),
+        Some(Some(std::path::PathBuf::from("two.png"))),
+        "and the fresh post-scroll row is what a new look resolves"
+    );
 }
 
 /// A click on a pinned window is a click on the listing the window is standing over: the
