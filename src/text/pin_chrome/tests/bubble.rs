@@ -698,3 +698,69 @@ fn a_mark_goes_over_a_picture_only_where_the_picture_can_be_playing() {
         assert_ne!(pixel(&painted(mark), middle.0, middle.1), colour);
     }
 }
+
+/// **A surface sized to the tooltip's panel paints the same tooltip as a whole window's surface.**
+///
+/// The caption's tooltip surface is sized to the panel the name is written in rather than to the
+/// window, and the paint moves the name into the surface's own coordinates for it (see
+/// `TooltipText::origin`). The whole-window paint is the reference: the two buffers agree to the
+/// byte.
+#[test]
+fn a_panel_sized_surface_paints_the_same_tooltip_as_a_whole_window_one() {
+    let (width, height) = (320i32, 160i32);
+    let palette = palette();
+    let text = "Open With Photoshop";
+    let dpi = 96;
+    let measure_surface = DibSurface::create(1, 1).expect("a surface");
+    let text_width = measure_caption_text(&measure_surface, text, dpi);
+    assert!(text_width > 0, "the name has a width");
+
+    let anchor = RECT {
+        left: 180,
+        top: 4,
+        right: 204,
+        bottom: 28,
+    };
+    let panel = tooltip_layout(width, height, 28, anchor, text_width, dpi).expect("a panel");
+
+    let full_surface = DibSurface::create(width as u32, height as u32).expect("a surface");
+    let mut full = vec![0u8; (width * height * 4) as usize];
+    paint_tooltip(
+        &mut full,
+        width,
+        &palette,
+        panel,
+        TooltipText {
+            text,
+            width: text_width,
+            surface: &full_surface,
+            origin: (0, 0),
+        },
+        1.0,
+    );
+
+    let panel_surface = DibSurface::create(
+        (panel.right - panel.left) as u32,
+        (panel.bottom - panel.top) as u32,
+    )
+    .expect("a surface");
+    let mut sized = vec![0u8; (width * height * 4) as usize];
+    paint_tooltip(
+        &mut sized,
+        width,
+        &palette,
+        panel,
+        TooltipText {
+            text,
+            width: text_width,
+            surface: &panel_surface,
+            origin: (panel.left, panel.top),
+        },
+        1.0,
+    );
+
+    assert_eq!(
+        sized, full,
+        "the panel-sized surface paints the same name as the whole window's"
+    );
+}

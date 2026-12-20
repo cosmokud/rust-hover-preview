@@ -163,6 +163,7 @@ fn bake_languages() {
     let mut english: BTreeMap<String, String> = BTreeMap::new();
     let mut has_english = false;
     let mut baked: Vec<String> = Vec::new();
+    let mut baked_names: Vec<(String, String)> = Vec::new();
 
     for (locale, path) in &files {
         let name = path
@@ -173,7 +174,7 @@ fn bake_languages() {
         let text = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("`lang/{name}` could not be read: {e}"));
         let parsed = parse_language(&text, &name);
-        let display = parsed.get("_name").map(String::as_str).unwrap_or("");
+        let display = parsed.get("_name").cloned().unwrap_or_default();
         if display.trim().is_empty() {
             panic!(
                 "`lang/{name}` carries no `_name`: the name is what the language is listed \
@@ -187,6 +188,7 @@ fn bake_languages() {
         fs::write(baked_dir.join(format!("{locale}.json")), &text)
             .unwrap_or_else(|e| panic!("`lang/{name}` could not be copied into the build: {e}"));
         baked.push(locale.clone());
+        baked_names.push((locale.clone(), display));
     }
 
     if !has_english {
@@ -208,6 +210,11 @@ fn bake_languages() {
         generated.push_str(&format!(
             "    ({locale:?}, include_str!(concat!(env!(\"OUT_DIR\"), \"/lang/{locale}.json\"))),\n"
         ));
+    }
+    generated.push_str("];\n");
+    generated.push_str("static BAKED_NAMES: &[(&str, &str)] = &[\n");
+    for (locale, name) in &baked_names {
+        generated.push_str(&format!("    ({locale:?}, {name:?}),\n"));
     }
     generated.push_str("];\n");
     generated.push_str("const KEYS: &[&str] = &[\n");

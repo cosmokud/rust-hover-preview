@@ -312,6 +312,9 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
     // counted here instead, so a click shorter than the preview loop's wait is still a press. The
     // message is passed on like every other — the button is another window's as much as this app's.
     if code == HC_ACTION as i32 {
+        // An edge of any kind wakes a backed-off Explorer hook (see `HOOK_IDLE_BACKED_OFF`),
+        // clearing the flag here so only the first edge signals the event.
+        crate::app::seam::wake_the_hook_if_idle_backed_off();
         match wparam.0 as u32 {
             // A pointer whose hand has moved past the keyboard tolerance is the mouse driving the
             // screen again, asked before any press so the cold-pin road sees the move even when no
@@ -429,141 +432,145 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
         let notches = (info.mouseData >> 16) as u16 as i16 as i32;
 
-        // A notch over the volume popup or the button that opens it is the level's, and it is
-        // asked before the two regions below: the button sits inside the pin's own box, which
-        // the zoom road claims whole, and the popup can float over a page that scrolls.
-        if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
-            if let Some(block) = PIN_VOLUME_REGION.the_block_over((info.pt.x, info.pt.y)) {
-                if preview_takes_the_wheel(block) {
-                    PIN_VOLUME_DELTA
-                        .in_block(block)
-                        .fetch_add(notches, Ordering::AcqRel);
-                    wake_preview_loop();
-                    return LRESULT(1);
-                }
-            }
-        }
-
-        // **A notch over a picture's pace control is the pace's**, and the picture's own zoom is what
-        // it would otherwise be: `PIN_ZOOM_REGION` is published over the whole pin, panel and all,
-        // so the two regions overlap and the order asked here is the whole of the lockout (see
-        // `PIN_FPS_REGION`).
-        if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
-            if let Some(block) = PIN_FPS_REGION.the_block_over((info.pt.x, info.pt.y)) {
-                if preview_takes_the_wheel(block) {
-                    PIN_FPS_DELTA
-                        .in_block(block)
-                        .fetch_add(notches, Ordering::AcqRel);
-                    wake_preview_loop();
-                    return LRESULT(1);
-                }
-            }
-        }
-
-        if let Some(block) = TEXT_SCROLL_REGION.the_block_over((info.pt.x, info.pt.y)) {
-            // The box the preview published is asked first, and what owns the wheel second: in that
-            // order, so that the second — a few calls into Windows — is a cost neither every wheel
-            // message on the desktop nor a notch that is outside every preview pays (see
-            // `preview_takes_the_wheel`).
-            if preview_takes_the_wheel(block) {
-                // The wheel is the preview's, not Explorer's: count it for the
-                // preview thread and swallow the message so the list behind the
-                // preview does not move as well. `Ctrl` held makes it the page's own size rather
-                // than its place, which is the one grip a reader has on how large a pinned page is
-                // drawn (see `PIN_TEXT_SIZE_DELTA`).
-                //
-                // The loop that reads the count is woken for it, because the count is an atomic and
-                // nothing else: a notch turned while that loop is in its own wait for a pin would be
-                // read at the end of it — 62 ms, measured, which is four frames of a 144 Hz display
-                // and the whole of what makes a scroll start unevenly (see `wake_preview_loop`). Both
-                // counts are owed the same wake: a `Ctrl` notch is the page resized rather than moved,
-                // which waits on the same tick.
-                if wparam.0 == WM_MOUSEWHEEL as usize {
-                    if control_is_down() {
-                        PIN_TEXT_SIZE_DELTA
+        // A notch over any box this app published is claimed below. One atomic load gates
+        // every block × region scan when no preview or pin has a wheel region up.
+        if crate::app::seam::a_wheel_region_is_published() {
+            // A notch over the volume popup or the button that opens it is the level's, and it is
+            // asked before the two regions below: the button sits inside the pin's own box, which
+            // the zoom road claims whole, and the popup can float over a page that scrolls.
+            if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
+                if let Some(block) = PIN_VOLUME_REGION.the_block_over((info.pt.x, info.pt.y)) {
+                    if preview_takes_the_wheel(block) {
+                        PIN_VOLUME_DELTA
                             .in_block(block)
                             .fetch_add(notches, Ordering::AcqRel);
-                    } else {
-                        TEXT_SCROLL_DELTA
-                            .in_block(block)
-                            .fetch_add(notches, Ordering::AcqRel);
+                        wake_preview_loop();
+                        return LRESULT(1);
                     }
-                    if notches != 0 {
+                }
+            }
+
+            // **A notch over a picture's pace control is the pace's**, and the picture's own zoom is what
+            // it would otherwise be: `PIN_ZOOM_REGION` is published over the whole pin, panel and all,
+            // so the two regions overlap and the order asked here is the whole of the lockout (see
+            // `PIN_FPS_REGION`).
+            if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
+                if let Some(block) = PIN_FPS_REGION.the_block_over((info.pt.x, info.pt.y)) {
+                    if preview_takes_the_wheel(block) {
+                        PIN_FPS_DELTA
+                            .in_block(block)
+                            .fetch_add(notches, Ordering::AcqRel);
+                        wake_preview_loop();
+                        return LRESULT(1);
+                    }
+                }
+            }
+
+            if let Some(block) = TEXT_SCROLL_REGION.the_block_over((info.pt.x, info.pt.y)) {
+                // The box the preview published is asked first, and what owns the wheel second: in that
+                // order, so that the second — a few calls into Windows — is a cost neither every wheel
+                // message on the desktop nor a notch that is outside every preview pays (see
+                // `preview_takes_the_wheel`).
+                if preview_takes_the_wheel(block) {
+                    // The wheel is the preview's, not Explorer's: count it for the
+                    // preview thread and swallow the message so the list behind the
+                    // preview does not move as well. `Ctrl` held makes it the page's own size rather
+                    // than its place, which is the one grip a reader has on how large a pinned page is
+                    // drawn (see `PIN_TEXT_SIZE_DELTA`).
+                    //
+                    // The loop that reads the count is woken for it, because the count is an atomic and
+                    // nothing else: a notch turned while that loop is in its own wait for a pin would be
+                    // read at the end of it — 62 ms, measured, which is four frames of a 144 Hz display
+                    // and the whole of what makes a scroll start unevenly (see `wake_preview_loop`). Both
+                    // counts are owed the same wake: a `Ctrl` notch is the page resized rather than moved,
+                    // which waits on the same tick.
+                    if wparam.0 == WM_MOUSEWHEEL as usize {
+                        if control_is_down() {
+                            PIN_TEXT_SIZE_DELTA
+                                .in_block(block)
+                                .fetch_add(notches, Ordering::AcqRel);
+                        } else {
+                            TEXT_SCROLL_DELTA
+                                .in_block(block)
+                                .fetch_add(notches, Ordering::AcqRel);
+                        }
+                        if notches != 0 {
+                            wake_preview_loop();
+                        }
+                    }
+                    return LRESULT(1);
+                }
+            }
+
+            // And the page's size for a page with no scroll to give: one that fits its box is a page
+            // the branch above never reaches, because there is no scroll there for Explorer to lose —
+            // so a `Ctrl` and a wheel over one is asked for here instead (see
+            // `TEXT_SIZE_REGION`).
+            if wparam.0 == WM_MOUSEWHEEL as usize && control_is_down() {
+                if let Some(block) = TEXT_SIZE_REGION.the_block_over((info.pt.x, info.pt.y)) {
+                    if preview_takes_the_wheel(block) {
+                        apply_text_size_notch(
+                            PIN_TEXT_SIZE_DELTA.in_block(block),
+                            notches,
+                            wake_preview_loop,
+                        );
+                        return LRESULT(1);
+                    }
+                }
+            }
+
+            // **A pinned model's notch is its own scene's**, and it is asked before the pictures' zoom below:
+            // f3d's wheel is its camera's and not a picture of this app's, so the notch is posted to the
+            // engine's window and swallowed here — the kinds a notch zooms are refused there rather than here
+            // (see `pin_zoom_view`), and no notch falls through to the listing under the pin.
+            if wparam.0 == WM_MOUSEWHEEL as usize {
+                if let Some(block) = MODELS_BAND.the_block_over((info.pt.x, info.pt.y)) {
+                    if preview_takes_the_wheel(block) {
+                        if notches != 0 {
+                            post_a_notch_to_the_model(block, info.pt.x, info.pt.y, notches);
+                        }
+                        return LRESULT(1);
+                    }
+                }
+            }
+
+            // The playlist band under a pinned sound's card: a notch over it is the list being stepped
+            // rather than the card being zoomed, and it is asked before the pictures' own notch because
+            // a band stands inside the box that road claims whole (see `PIN_PLAYLIST_BAND`).
+            if let Some(block) = PIN_PLAYLIST_BAND.the_block_over((info.pt.x, info.pt.y)) {
+                if preview_takes_the_wheel(block) {
+                    if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
+                        PIN_PLAYLIST_DELTA
+                            .in_block(block)
+                            .fetch_add(notches, Ordering::AcqRel);
                         wake_preview_loop();
                     }
-                }
-                return LRESULT(1);
-            }
-        }
-
-        // And the page's size for a page with no scroll to give: one that fits its box is a page
-        // the branch above never reaches, because there is no scroll there for Explorer to lose —
-        // so a `Ctrl` and a wheel over one is asked for here instead (see
-        // `TEXT_SIZE_REGION`).
-        if wparam.0 == WM_MOUSEWHEEL as usize && control_is_down() {
-            if let Some(block) = TEXT_SIZE_REGION.the_block_over((info.pt.x, info.pt.y)) {
-                if preview_takes_the_wheel(block) {
-                    apply_text_size_notch(
-                        PIN_TEXT_SIZE_DELTA.in_block(block),
-                        notches,
-                        wake_preview_loop,
-                    );
                     return LRESULT(1);
                 }
             }
-        }
 
-        // **A pinned model's notch is its own scene's**, and it is asked before the pictures' zoom below:
-        // f3d's wheel is its camera's and not a picture of this app's, so the notch is posted to the
-        // engine's window and swallowed here — the kinds a notch zooms are refused there rather than here
-        // (see `pin_zoom_view`), and no notch falls through to the listing under the pin.
-        if wparam.0 == WM_MOUSEWHEEL as usize {
-            if let Some(block) = MODELS_BAND.the_block_over((info.pt.x, info.pt.y)) {
+            // And the same answer for a pinned picture, which is a window the keyboard is not in for
+            // the same reason: a hover the user pinned is a window nobody has pressed, so Explorer
+            // would take the notch and scroll the list under it — and the whole of what a pin does not
+            // get for free is the other half of that: a pin raised over the listing is still a window
+            // the keyboard is not in, and it is the surface the pointer is on all the same (see
+            // `preview_takes_the_wheel`). One that is behind another program is that program's.
+            //
+            // The loop that reads the count is woken here as well, because the count is an
+            // atomic and nothing else: a notch turned while that loop is in its own wait for a
+            // pin would be read at the end of it — 62 ms, measured, which is four frames of a
+            // 144 Hz display and the whole of what makes a zoom start unevenly (see
+            // `wake_preview_loop`).
+            if let Some(block) = PIN_ZOOM_REGION.the_block_over((info.pt.x, info.pt.y)) {
                 if preview_takes_the_wheel(block) {
-                    if notches != 0 {
-                        post_a_notch_to_the_model(block, info.pt.x, info.pt.y, notches);
+                    if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
+                        PIN_ZOOM_DELTA
+                            .in_block(block)
+                            .fetch_add(notches, Ordering::AcqRel);
+                        wake_preview_loop();
                     }
                     return LRESULT(1);
                 }
-            }
-        }
-
-        // The playlist band under a pinned sound's card: a notch over it is the list being stepped
-        // rather than the card being zoomed, and it is asked before the pictures' own notch because
-        // a band stands inside the box that road claims whole (see `PIN_PLAYLIST_BAND`).
-        if let Some(block) = PIN_PLAYLIST_BAND.the_block_over((info.pt.x, info.pt.y)) {
-            if preview_takes_the_wheel(block) {
-                if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
-                    PIN_PLAYLIST_DELTA
-                        .in_block(block)
-                        .fetch_add(notches, Ordering::AcqRel);
-                    wake_preview_loop();
-                }
-                return LRESULT(1);
-            }
-        }
-
-        // And the same answer for a pinned picture, which is a window the keyboard is not in for
-        // the same reason: a hover the user pinned is a window nobody has pressed, so Explorer
-        // would take the notch and scroll the list under it — and the whole of what a pin does not
-        // get for free is the other half of that: a pin raised over the listing is still a window
-        // the keyboard is not in, and it is the surface the pointer is on all the same (see
-        // `preview_takes_the_wheel`). One that is behind another program is that program's.
-        //
-        // The loop that reads the count is woken here as well, because the count is an
-        // atomic and nothing else: a notch turned while that loop is in its own wait for a
-        // pin would be read at the end of it — 62 ms, measured, which is four frames of a
-        // 144 Hz display and the whole of what makes a zoom start unevenly (see
-        // `wake_preview_loop`).
-        if let Some(block) = PIN_ZOOM_REGION.the_block_over((info.pt.x, info.pt.y)) {
-            if preview_takes_the_wheel(block) {
-                if wparam.0 == WM_MOUSEWHEEL as usize && notches != 0 {
-                    PIN_ZOOM_DELTA
-                        .in_block(block)
-                        .fetch_add(notches, Ordering::AcqRel);
-                    wake_preview_loop();
-                }
-                return LRESULT(1);
             }
         }
 

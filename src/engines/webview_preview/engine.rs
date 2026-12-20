@@ -32,6 +32,9 @@ pub(super) enum Command {
     /// to where the hand ended up rather than by a backlog of where it was (see `PLACED`).
     Place,
     Hide,
+    /// Look at the kept browser's TTL clock again after a configuration change: the wait is a
+    /// deadline rather than a poll, so a setting that moved has to wake the thread to re-arm it.
+    Wake,
     Shutdown,
 }
 
@@ -54,8 +57,9 @@ impl Engine {
 /// Whether the browser has been kept for as long as its TTL setting says.
 ///
 /// It is read from the configuration each time rather than captured, so an edit applies to
-/// the engine that is already warm. Which clock decides is the setting's own answer: `Away`
-/// is the AFK timer, and a time is the browser's own idle time (see `EngineIdle`).
+/// the engine that is already warm. Which clock decides is the setting's own answer through the
+/// shared [`crate::app::afk::engine_is_idle`]: `Away` is the AFK timer or the browser's own idle
+/// time reaching it, a time is the browser's own idle time, and `Indefinite` never expires.
 fn idle_expired(idle_since: Instant) -> bool {
     // Read before the question is asked: `Away` reads the configuration itself, and holding this
     // lock across that read is a thread waiting on a lock it owns.
@@ -63,7 +67,25 @@ fn idle_expired(idle_since: Instant) -> bool {
         .lock()
         .map(|config| config.webview_idle)
         .unwrap_or(EngineIdle::Away);
-    idle.has_expired(idle_since.elapsed())
+    crate::app::afk::engine_is_idle(idle, idle_since.elapsed())
+}
+
+/// How long until the kept browser is due to be let go, or `None` when its setting keeps it until
+/// a command comes for it: `Indefinite` never expires, while `Seconds` counts from its last
+/// document and `Away` is whichever comes first of the run going away and the browser itself
+/// having stood by for the away timer (see `idle_expired`).
+fn idle_time_left(idle: EngineIdle, idle_since: Instant) -> Option<Duration> {
+    let now = Instant::now();
+    let deadline = match idle {
+        EngineIdle::Indefinite => None,
+        EngineIdle::Seconds(seconds) => Some(idle_since + Duration::from_secs(seconds)),
+        EngineIdle::Away => {
+            let cap = idle_since + crate::app::afk::timer_duration();
+            let away = crate::app::afk::until_away().map(|left| now + left);
+            Some(away.map_or(cap, |away| away.min(cap)))
+        }
+    };
+    deadline.map(|deadline| deadline.saturating_duration_since(now))
 }
 
 /// Write one line to the trace file when `RHP_WEBVIEW_TRACE` is set, for the same
@@ -98,21 +120,27 @@ fn engine_thread(commands: Receiver<Command>) {
     let mut idle_since = Instant::now();
 
     loop {
-        // While there is nothing on screen the wait is a poll of the idle clock; while
-        // a document is up it is a poll of the message queue, because a browser needs
-        // the thread that made it to keep retrieving messages. With no engine at all
-        // there is nothing to watch for, so the wait is long enough that only a document
-        // wakes the thread, and an app left alone is one thread asleep on a channel.
+        // While a document is up the wait is a poll of the message queue, because a browser
+        // needs the thread that made it to keep retrieving messages. A kept browser off screen
+        // waits until its TTL deadline, which is the setting's own clock; with no deadline — an
+        // indefinite setting, or no browser at all — the thread sleeps on its channel until a
+        // command wakes it: a document, a hide, a placement, a configuration change or the
+        // shutdown.
         let wait = if SHOWING.load(Ordering::Acquire) {
-            Duration::from_millis(5)
+            Some(Duration::from_millis(5))
         } else if host.is_some() {
-            Duration::from_millis(250)
+            let idle = CONFIG
+                .lock()
+                .map(|config| config.webview_idle)
+                .unwrap_or(EngineIdle::Away);
+            idle_time_left(idle, idle_since)
         } else {
-            Duration::from_secs(60 * 60)
+            None
         };
 
-        match commands.recv_timeout(wait) {
+        match receive(&commands, wait) {
             Ok(Command::Shutdown) => break,
+            Ok(Command::Wake) => {}
             Ok(Command::Hide) => {
                 if let Some(host) = host.as_mut() {
                     host.hide();
@@ -206,11 +234,11 @@ fn engine_thread(commands: Receiver<Command>) {
         // A document that has been off screen for as long as the engine is kept for is one
         // the engine is let go of, browser process and all.
         //
-        // Which question is asked is the TTL setting. A time is how long the browser is kept
-        // after its last document, exactly as it was before there was a list of them; `Away`
-        // — the way this starts — is the AFK timer, and the idle time is not consulted at all.
-        // What an idle time is for is the memory an engine holds while the user is elsewhere,
-        // which is the question the AFK timer asks directly.
+        // Which question is asked is the TTL setting through the shared
+        // `afk::engine_is_idle` helper. A time is how long the browser is kept after its last
+        // document, exactly as it was before there was a list of them; `Away` — the way this
+        // starts — is either the run having gone the away timer without activity or the browser
+        // itself having stood by that long while the user stays at the keyboard.
         //
         // The thread is not let go of with it, and that is the whole of it: the channel
         // it holds is the one a hover sends into, and a thread that ended here would
@@ -241,6 +269,18 @@ fn engine_thread(commands: Receiver<Command>) {
     // The thread is going away, so nothing is posted to it any more: a want published after
     // this is one the next engine's thread takes up (see `ENGINE_THREAD`).
     ENGINE_THREAD.store(0, Ordering::Release);
+}
+
+/// Receive the next command, waiting up to `wait` or, where there is no deadline, until one
+/// arrives.
+fn receive(
+    commands: &Receiver<Command>,
+    wait: Option<Duration>,
+) -> Result<Command, RecvTimeoutError> {
+    match wait {
+        Some(wait) => commands.recv_timeout(wait),
+        None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+    }
 }
 
 /// Carry out the placement the engine's thread has been asked for, if it still belongs to a

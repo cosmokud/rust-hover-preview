@@ -57,13 +57,6 @@ pub enum Adapter {
     Calibre,
 }
 
-/// How long a worker waits on its own slot before looking again.
-///
-/// The wait is on the slot itself, so a request is taken up the moment it is made and this is only
-/// a ceiling on how long anything else goes unnoticed: a run asked to be given up on, a kept
-/// engine whose idle time has run out, a run that is ending.
-const IDLE_TICK: Duration = Duration::from_secs(1);
-
 /// One piece of work for a worker: whatever the adapter's own `request` put down, and nothing more,
 /// because the shape of a request is that adapter's own (see the module docs).
 type Work = Box<dyn FnOnce() + Send + 'static>;
@@ -76,19 +69,22 @@ pub struct Worker {
     slot: Mutex<Option<Work>>,
     ready: Condvar,
     started: AtomicBool,
-    /// What the thread does when its slot is empty and there is nothing to wait for. `None` for
-    /// the three that have nothing between runs; the engine that is kept between documents has its
-    /// kept engine let go of here rather than by anybody else, so a thread that is inside a
-    /// conversion is a thread that is not looking at the idle time.
+    /// What the thread does when its slot is empty and there is nothing to wait for, and how long
+    /// until it should look again. `None` for the three that have nothing between runs; the engine
+    /// that is kept between documents has its kept engine let go of here rather than by anybody
+    /// else, so a thread that is inside a conversion is a thread that is not looking at the idle
+    /// time.
     ///
-    /// It runs where the slot is found empty and not where a wait runs out, which is what keeps it
-    /// off a thread a hover is waiting on: a work in hand is a hover waiting on it.
-    on_idle: Option<fn()>,
+    /// The hook answers `None` when it has nothing to wait for either — no kept engine, or one the
+    /// setting keeps for good — and the thread then waits on its slot alone until a request is put
+    /// down. It runs where the slot is found empty and not where a wait runs out, which is what
+    /// keeps it off a thread a hover is waiting on: a work in hand is a hover waiting on it.
+    on_idle: Option<fn() -> Option<Duration>>,
 }
 
 impl Worker {
     /// A worker for one adapter, with what that adapter has to do between its runs.
-    pub fn new(on_idle: Option<fn()>) -> Self {
+    pub fn new(on_idle: Option<fn() -> Option<Duration>>) -> Self {
         Self {
             slot: Mutex::new(None),
             ready: Condvar::new(),
@@ -122,11 +118,9 @@ impl Worker {
     /// by it, and one that is not yet waiting looks at its own slot and its adapter's flag before
     /// it ever waits, so nothing is lost either way.
     ///
-    /// It is reachable from outside the module for the one adapter whose ask is a flag rather than
-    /// a piece of work (see `libreoffice_render::warm`); the other three reach it only through
-    /// [`Worker::request`], which is a request that puts something down. What is reachable is a
-    /// thread this app owns and nothing outside `engines`, the module itself being crate-private.
-    pub(crate) fn wake(&'static self) {
+    /// Every adapter reaches it through [`Worker::request`], which is a request that puts
+    /// something down.
+    fn wake(&'static self) {
         self.ready.notify_all();
 
         if self.started.swap(true, Ordering::AcqRel) {
@@ -160,11 +154,9 @@ impl Worker {
                 return Some(work);
             }
 
-            if let Some(on_idle) = self.on_idle {
-                on_idle();
-            }
+            let wait = self.on_idle.and_then(|on_idle| on_idle());
 
-            self.wait();
+            self.wait(wait);
         }
     }
 
@@ -177,24 +169,31 @@ impl Worker {
         }
     }
 
-    /// The bound on the wait above, and what waits on it. Nothing is done with the answer: what a
-    /// bound that runs out is for is a request that may have been made in the meantime, and the
-    /// adapter's own work between two runs.
+    /// Wait on the slot until a request is put down, and for at most `wait_for` where the idle
+    /// hook asked to be looked at again; `None` waits for a request alone. Nothing is done with
+    /// the answer: what a bound that runs out is for is the adapter's own work between two runs.
     ///
-    /// It waits on the slot rather than for the tick: a request put down between this thread's last
-    /// look at its slot and this wait — which is where the idle hook above runs — signalled a
+    /// It waits on the slot rather than for the bound: a request put down between this thread's
+    /// last look at its slot and this wait — which is where the idle hook above runs — signalled a
     /// thread that was not yet waiting, so nothing was woken and a request a hover was already
-    /// waiting on sat in the slot for the whole of the tick. The condition is checked under the
-    /// lock, so a slot that is not empty is answered on the spot rather than after a second.
-    fn wait(&self) {
+    /// waiting on sat in the slot. The condition is checked under the lock, so a slot that is not
+    /// empty is answered on the spot rather than after the wait.
+    fn wait(&self, wait_for: Option<Duration>) {
         let slot = self
             .slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let _ = self
-            .ready
-            .wait_timeout_while(slot, IDLE_TICK, |slot| slot.is_none());
+        match wait_for {
+            Some(limit) => {
+                let _ = self
+                    .ready
+                    .wait_timeout_while(slot, limit, |slot| slot.is_none());
+            }
+            None => {
+                drop(self.ready.wait_while(slot, |slot| slot.is_none()));
+            }
+        }
     }
 
     /// Take whatever is waiting and answer whether there was any: what a test asks when it has to
@@ -383,6 +382,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::{mpsc, OnceLock};
 
+    /// How long a worker with an idle hook waits between looks in these tests.
+    const IDLE_TICK: Duration = Duration::from_secs(1);
+
     /// A worker of a test's own, rather than a static the tests would share: the newest-wins rule
     /// is about a slot, and a slot two tests are putting into is a slot that answers for neither.
     fn worker() -> &'static Worker {
@@ -497,8 +499,9 @@ mod tests {
     /// only thing that could be counting into it.
     static TICKS: AtomicUsize = AtomicUsize::new(0);
 
-    fn tick() {
+    fn tick() -> Option<Duration> {
         TICKS.fetch_add(1, Ordering::AcqRel);
+        Some(IDLE_TICK)
     }
 
     /// How long a worker may take to take up a request that is already waiting for it, well
@@ -523,14 +526,16 @@ mod tests {
     /// never again. That first call is inside the gap on purpose: the thread runs it between
     /// letting its slot go and taking it again, so the request it puts down signalled a thread
     /// that was not yet waiting.
-    fn put_down_the_first_time() {
+    fn put_down_the_first_time() -> Option<Duration> {
         if IDLES.fetch_add(1, Ordering::AcqRel) != 0 {
-            return;
+            return Some(IDLE_TICK);
         }
 
         if let Some(worker) = IDLED_FOR.get() {
             worker.request(|| report("in the gap"));
         }
+
+        Some(IDLE_TICK)
     }
 
     /// A request put down where the thread cannot hear it was taken up without waiting out the

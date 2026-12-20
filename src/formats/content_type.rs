@@ -101,6 +101,7 @@ mod matchers;
 mod probe;
 mod signatures;
 
+pub(crate) use probe::clear_answers;
 pub(crate) use probe::of_reaching_config;
 pub use probe::{answer, of_with_facts, Content, Probe};
 

@@ -126,17 +126,20 @@ pub(super) fn tone_mapped_alpha(alpha: f32) -> u8 {
 /// Shared with the readers that hand back their own pixels rather than going through the
 /// `image` crate — a texture this app decodes itself, a codec's own frame — because a
 /// frame is composed in one order whatever produced it (see `dds_image`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for chunk in rgba.chunks(4) {
-        if chunk.len() == 4 {
-            bgra.push(chunk[2]); // B
-            bgra.push(chunk[1]); // G
-            bgra.push(chunk[0]); // R
-            bgra.push(chunk[3]); // A
-        }
-    }
+    let mut bgra = rgba.to_vec();
+    rgba_to_bgra_in_place(&mut bgra);
     bgra
+}
+
+/// Swap the red and blue channels of an RGBA buffer in place, for a caller that owns the bytes
+/// and has no use for the RGBA copy after it: a 4K frame is one full allocation smaller at its
+/// peak than converting into a second buffer beside it.
+pub(crate) fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
 }
 
 pub(super) fn checkerboard_color(x: u32, y: u32) -> (u8, u8, u8) {
@@ -444,7 +447,7 @@ pub(super) fn decode_gif_frame_to_image(
     target_height: u32,
     delay_ms: u32,
 ) -> Option<ImageFrame> {
-    let scaled = if target_width != gif_width || target_height != gif_height {
+    let mut scaled = if target_width != gif_width || target_height != gif_height {
         let img = image::RgbaImage::from_raw(gif_width, gif_height, canvas.to_vec())?;
         let resized = image::imageops::resize(
             &img,
@@ -457,9 +460,14 @@ pub(super) fn decode_gif_frame_to_image(
         canvas.to_vec()
     };
 
-    let bgra = rgba_to_bgra(&scaled);
+    rgba_to_bgra_in_place(&mut scaled);
 
-    Some(ImageFrame::new(bgra, target_width, target_height, delay_ms))
+    Some(ImageFrame::new(
+        scaled,
+        target_width,
+        target_height,
+        delay_ms,
+    ))
 }
 
 /// The rectangle of the canvas one frame covers, in the canvas's own pixels and clamped to it: a

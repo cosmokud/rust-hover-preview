@@ -400,6 +400,15 @@ pub(super) fn mpv_args(
     // off this app's clock either way, so nothing here wants the player paused (see `pass_ended`).
     args.push("--keep-open-pause=no".to_string());
 
+    // **The playback cache and the decoder's thread pool are bounded.** mpv's demuxer cache
+    // defaults are larger than a preview needs and grow with what is read ahead, and lavc
+    // otherwise picks a decode thread count from the machine's cores: a preview is one small
+    // box, so the forward cache is held to 64 MiB, the back cache seeking may return to is
+    // held to 16 MiB, and software decoding to four threads.
+    args.push("--demuxer-max-bytes=64MiB".to_string());
+    args.push("--demuxer-max-back-bytes=16MiB".to_string());
+    args.push("--vd-lavc-threads=4".to_string());
+
     // A player begun at the beginning is given no `--start` rather than `--start=0`, so that
     // nothing is asked for that would be answered with the position it is already at.
     if start > 0.0 {
@@ -1694,6 +1703,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=80",
                 IPC_ARG,
             ],
@@ -1944,6 +1956,9 @@ mod tests {
                 "--sub-auto=no",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=100",
                 IPC_ARG,
             ],
@@ -1991,6 +2006,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=50",
                 IPC_ARG,
             ],
@@ -2038,6 +2056,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--aid=no",
                 IPC_ARG,
             ],
@@ -2094,6 +2115,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=100",
                 "--af=lavfi=[volume=2.5000]",
                 IPC_ARG,
@@ -2140,6 +2164,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--start=12.500",
                 "--volume=100",
                 IPC_ARG,
@@ -2264,6 +2291,9 @@ mod tests {
                     "--sub-auto=fuzzy",
                     "--keep-open=yes",
                     "--keep-open-pause=no",
+                    "--demuxer-max-bytes=64MiB",
+                    "--demuxer-max-back-bytes=16MiB",
+                    "--vd-lavc-threads=4",
                     "--volume=100",
                     IPC_ARG,
                 ],
@@ -2358,6 +2388,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=100",
                 IPC_ARG,
             ],
@@ -2427,6 +2460,9 @@ mod tests {
                 "--sub-auto=fuzzy",
                 "--keep-open=yes",
                 "--keep-open-pause=no",
+                "--demuxer-max-bytes=64MiB",
+                "--demuxer-max-back-bytes=16MiB",
+                "--vd-lavc-threads=4",
                 "--volume=100",
                 IPC_ARG,
             ],

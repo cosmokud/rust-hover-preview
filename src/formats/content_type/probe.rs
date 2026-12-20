@@ -639,3 +639,11 @@ fn kind_claiming(names: &[&str], config: &AppConfig) -> Option<PreviewType> {
 /// when it was last written and what it weighed (see `head::key`).
 static ANSWERS: Lazy<Mutex<crate::cache::BoundedCache<crate::formats::head::Key, Content>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
+
+/// Give the answered contents back, which is what the away timer asks for (see `app::away_flush`):
+/// a file is asked about again on its next hover.
+pub(crate) fn clear_answers() {
+    if let Ok(mut answers) = ANSWERS.lock() {
+        answers.clear();
+    }
+}

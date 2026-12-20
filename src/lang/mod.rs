@@ -46,6 +46,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 #[cfg(not(test))]
 use std::sync::RwLock;
 
@@ -159,8 +160,95 @@ pub(crate) use trf;
 /// the user's file from the folder where there is one.
 struct Locale {
     code: String,
-    baked: Option<BTreeMap<String, String>>,
+    /// The language's own `_name`, baked beside its code by `build.rs` so the language menu can
+    /// list every language without parsing every translation up front.
+    baked_name: Option<String>,
+    /// The baked file's JSON text, parsed into `baked` only when a table or a count needs it.
+    baked_json: Option<&'static str>,
+    /// The parsed baked table, built on first use (or pre-set by a test that builds one directly).
+    baked: OnceLock<Option<BTreeMap<String, String>>>,
     user: Option<UserCopy>,
+}
+
+impl Locale {
+    fn from_baked(code: &str, json: &'static str) -> Self {
+        Self {
+            code: code.to_string(),
+            baked_name: baked_name_of(code).map(str::to_string),
+            baked_json: Some(json),
+            baked: OnceLock::new(),
+            user: None,
+        }
+    }
+
+    fn folder_only(code: String, user: Option<UserCopy>) -> Self {
+        Self {
+            code,
+            baked_name: None,
+            baked_json: None,
+            baked: OnceLock::new(),
+            user,
+        }
+    }
+
+    /// The baked table of this locale, parsed the first time a lookup or a count asks for it.
+    fn baked_map(&self) -> Option<&BTreeMap<String, String>> {
+        self.baked
+            .get_or_init(|| match self.baked_json {
+                Some(json) => {
+                    #[cfg(test)]
+                    note_baked_table_parsed(&self.code);
+                    parse_lenient(json).ok()
+                }
+                None => None,
+            })
+            .as_ref()
+    }
+
+    #[cfg(test)]
+    fn with_baked_map(
+        code: &str,
+        baked: Option<BTreeMap<String, String>>,
+        user: Option<UserCopy>,
+    ) -> Self {
+        let baked_name = baked.as_ref().and_then(|map| map.get(NAME_KEY)).cloned();
+        let table = OnceLock::new();
+        let _ = table.set(baked);
+        Self {
+            code: code.to_string(),
+            baked_name,
+            baked_json: None,
+            baked: table,
+            user,
+        }
+    }
+}
+
+/// The name `build.rs` baked beside a locale's code, or nothing where the build carries no file
+/// for it.
+fn baked_name_of(code: &str) -> Option<&'static str> {
+    BAKED_NAMES
+        .iter()
+        .find(|(locale, _)| *locale == code)
+        .map(|(_, name)| *name)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The baked tables this test thread has parsed, so a test can say that listing the languages
+    /// or switching to one parses only what it needs.
+    static PARSED_BAKED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn note_baked_table_parsed(code: &str) {
+    PARSED_BAKED.with(|parsed| parsed.borrow_mut().push(code.to_string()));
+}
+
+#[cfg(test)]
+fn parsed_baked_codes() -> Vec<String> {
+    PARSED_BAKED.with(|parsed| parsed.borrow().clone())
 }
 
 /// What the folder's file for one locale came to: the text it answers with (empty where it could
@@ -206,11 +294,7 @@ impl Default for Store {
     fn default() -> Self {
         let locales: Vec<Locale> = BAKED
             .iter()
-            .map(|(code, json)| Locale {
-                code: (*code).to_string(),
-                baked: parse_lenient(json).ok(),
-                user: None,
-            })
+            .map(|(code, json)| Locale::from_baked(code, json))
             .collect();
         let resolved = ENGLISH.to_string();
         let table = table_for(&resolved, &locales);
@@ -599,7 +683,7 @@ pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
             .unwrap_or_else(|| wanted.to_string());
         let mut map: BTreeMap<String, String> = BTreeMap::new();
         let mut name = code.clone();
-        if let Some(baked) = existing.and_then(|entry| entry.baked.as_ref()) {
+        if let Some(baked) = existing.and_then(|entry| entry.baked_map()) {
             for (key, value) in baked {
                 if !key.starts_with('_') {
                     map.insert(key.clone(), value.clone());
@@ -648,14 +732,13 @@ pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
                     });
                 }
             }
-            None => store.locales.push(Locale {
-                code: code.clone(),
-                baked: None,
-                user: Some(UserCopy {
+            None => store.locales.push(Locale::folder_only(
+                code.clone(),
+                Some(UserCopy {
                     strings: map,
                     error: None,
                 }),
-            }),
+            )),
         }
         sort_locales(&mut store.locales);
         let resolved = resolve(&store.setting, &store.locales, &store.system_locale);
@@ -705,14 +788,12 @@ pub(crate) fn merge_missing(locale: &str) -> Result<usize, String> {
                 .expect("the code was read out of the same list");
             // The best text this build has: the baked file of the language over the English one.
             let mut fill = english_of(&store.locales).unwrap_or_default();
-            if let Some(baked) = &entry.baked {
+            let baked_name = if let Some(baked) = entry.baked_map() {
                 fill.extend(baked.clone());
-            }
-            let baked_name = entry
-                .baked
-                .as_ref()
-                .and_then(|map| map.get(NAME_KEY))
-                .cloned();
+                baked.get(NAME_KEY).cloned()
+            } else {
+                None
+            };
             (baked_name, fill)
         })
     };
@@ -800,11 +881,7 @@ pub(crate) fn use_built_in(locale: &str) -> Result<(), String> {
 fn load_all() -> Vec<Locale> {
     let mut locales: Vec<Locale> = BAKED
         .iter()
-        .map(|(code, json)| Locale {
-            code: (*code).to_string(),
-            baked: parse_lenient(json).ok(),
-            user: None,
-        })
+        .map(|(code, json)| Locale::from_baked(code, json))
         .collect();
 
     for (code, path) in folder_files() {
@@ -813,11 +890,7 @@ fn load_all() -> Vec<Locale> {
             .find(|locale| locale.code.eq_ignore_ascii_case(&code))
         {
             Some(existing) => existing.user = Some(read_user_file(&path)),
-            None => locales.push(Locale {
-                code,
-                baked: None,
-                user: Some(read_user_file(&path)),
-            }),
+            None => locales.push(Locale::folder_only(code, Some(read_user_file(&path)))),
         }
     }
 
@@ -990,7 +1063,7 @@ fn english_of(locales: &[Locale]) -> Option<BTreeMap<String, String>> {
     locales
         .iter()
         .find(|locale| locale.code.eq_ignore_ascii_case(ENGLISH))
-        .and_then(|locale| locale.baked.clone())
+        .and_then(|locale| locale.baked_map().cloned())
 }
 
 /// The table a locale is answered from: baked English, baked locale, user file — laid one over the
@@ -1004,7 +1077,7 @@ fn table_for(requested_code: &str, locales: &[Locale]) -> BTreeMap<String, Strin
         return table;
     };
     if !locale.code.eq_ignore_ascii_case(ENGLISH) {
-        if let Some(baked) = &locale.baked {
+        if let Some(baked) = locale.baked_map() {
             table.extend(baked.clone());
         }
     }
@@ -1020,9 +1093,9 @@ fn display_name(locale: &Locale) -> String {
     locale
         .user
         .as_ref()
-        .and_then(|user| user.strings.get(NAME_KEY))
-        .or_else(|| locale.baked.as_ref().and_then(|baked| baked.get(NAME_KEY)))
-        .map(|name| name.trim())
+        .and_then(|user| user.strings.get(NAME_KEY).map(String::as_str))
+        .or(locale.baked_name.as_deref())
+        .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| locale.code.clone())

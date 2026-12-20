@@ -582,32 +582,6 @@ pub(super) fn request_engine_render(
     None
 }
 
-/// Ask the engine that draws this file's page to be up, where the pointer has settled on it.
-///
-/// It is the question `request_libre_render` asks a moment later, asked a moment early: a page
-/// this file is owed, by an engine that is installed, whose kind is switched on and has not
-/// turned the file down. Nothing else is warmed — an engine started for a preview the user has
-/// switched off is a process on the machine for nothing, and one started for a file that has its
-/// page already is a launch nobody was waiting for. The ask itself is the tier's, and it is a
-/// no-op for an engine that is up (see `libreoffice_render::warm`).
-///
-/// Office is not warmed, and that is not an omission: its worker is asked for a *document* to
-/// render — the slot it takes is a `RenderRequest`, and the application is created inside the
-/// render it makes — so "start the application and hold it with nothing open" is not a request
-/// that tier can be handed without taking it apart, which is not what this is for.
-///
-/// The ebook engine is not warmed either, and there is nothing of it to warm: every book is a
-/// conversion of its own and no instance is kept between them (see `calibre_render`).
-pub(super) fn warm_engines_for(path: &Path) {
-    if matches!(
-        external_engine_for(path),
-        Some((OfficeEngine::LibreOffice, _))
-    ) && libre_render_is_due(path)
-    {
-        libreoffice_render::warm();
-    }
-}
-
 /// What an engine that answers by writing a page into the app's own folder has said about this
 /// file: `Some(true)` where the page has landed, `Some(false)` where the engine has answered that
 /// it will not draw the file at all, and `None` where neither engine is the one being waited on or

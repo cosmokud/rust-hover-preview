@@ -15,11 +15,19 @@ mod ui;
 
 use once_cell::sync::Lazy;
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
@@ -280,6 +288,7 @@ fn main() {
 
     // Signal other threads to stop
     RUNNING.store(false, Ordering::SeqCst);
+    app::seam::wake_config_watcher();
     shell::wheel_input::request_stop();
     shell::key_input::request_stop();
 
@@ -302,6 +311,9 @@ fn main() {
     // user may also be working in, so it is ended here: nothing of it should outlive
     // the app.
     engines::webview_preview::shutdown();
+
+    // A pin's PDF viewer holds the same kind of browser tree, and ends with the run too.
+    engines::pdf_viewer::shutdown();
 
     // The mpv a hover's film was loaded into is kept between hovers and is this app's own
     // process: a run that ends leaves nothing of it behind (see `mpv_resident`).
@@ -401,10 +413,10 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
         ui::preview_window::run_preview_window();
     });
 
-    // The configuration is watched here as well, and the two rows that are *spoken* to a window already
-    // up are said by the tray's own process rather than by this one — so which of them this watcher says
-    // to itself is asked of the detach flag on every reload, because this window can become one of its
-    // own while it stands (see `watch_the_configuration` and `pin_detach::detach_the_pinned_window`).
+    // The configuration is watched here too, though only the tray process owns manual-edit
+    // detection and publication: this watcher wakes on the tray's generation bumps and wakes the
+    // preview loop, which reloads this process's own copy and applies the diff (see
+    // `watch_the_configuration` and `pin_detach::detach_the_pinned_window`).
     let config_watch_handle = std::thread::spawn(watch_the_configuration);
 
     // **The one watch a viewer keeps.** The wheel over a pinned picture, a pinned page, a model's band and
@@ -438,6 +450,7 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     }
     RUNNING.store(false, Ordering::SeqCst);
     app::seam::wake_preview_loop();
+    app::seam::wake_config_watcher();
 
     shell::wheel_input::request_stop();
 
@@ -445,6 +458,7 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     // nothing of this app's should outlive the window it was begun for.
     engines::office_render::shutdown();
     engines::webview_preview::shutdown();
+    engines::pdf_viewer::shutdown();
     ui::preview_window::shut_down_the_resident();
 
     let _ = preview_handle.join();
@@ -463,83 +477,127 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
 
 /// Watch `config.ini` for changes, off both runs' hot paths.
 ///
-/// **Whether this process is a window of its own is asked of the flag on every reload rather than taken
-/// once from the launch**, because a pin can now become one inside a viewer that was begun as the run's
-/// own preview thread: that window keeps this watcher for the life of the process, and an answer copied
-/// from the launch is the wrong one from the moment it flips (see `app::detach::is_detached` and
-/// `pin_detach::detach_the_pinned_window`).
+/// **Only the tray process watches the file for hand edits and publishes them.** Both processes used
+/// to poll the file's timestamp and reload their own copy, so a viewer that noticed an edit first
+/// bumped the generation before the tray had read the file — and the tray's next turn saw the new
+/// generation, refreshed its timestamp and never reloaded, leaving its own copy behind the file for
+/// the rest of the run. Now the tray owns that road, and a viewer only answers the generation bump:
+/// the preview loop reloads its own copy and applies the diff, while this watcher refreshes the
+/// bindings that read the configuration.
 ///
-/// A detached window is a process the tray's own rows are not spoken to. What the tray writes down reaches
-/// it through this watch the way it reaches a pin; the two rows that are *said* to a window already up —
-/// the text size and the band — are said to the tray's own preview thread and to no other, so this window
-/// says them to itself here, off the same reload. A row that is a window's own question at its take-up —
-/// the engine a film is played by, the scale its box was measured at — is not one of them and reaches a
-/// detached window at its next start, which is what a pin does.
+/// The tray's wait is the folder's own change notification beside the config-changed event, so a
+/// hand edit is answered as soon as Windows reports the folder changing and no thread polls a
+/// `fs::metadata` a second apart. A folder watch that cannot be created falls back to a one-second
+/// timeout on the event; shutdown wakes the event immediately, and the notification handle is closed
+/// when the watcher ends (see `FolderChangeWatch`).
 fn watch_the_configuration() {
+    const FALLBACK_POLL_MS: u64 = 1000;
     let config_path = config::config::AppConfig::config_path();
-    let mut last_modified = config_path
-        .as_ref()
-        .and_then(|path| fs::metadata(path).ok())
-        .and_then(|meta| meta.modified().ok());
+    let mut last_modified = config_modified(&config_path);
     let mut last_gen = app::seam::config_generation();
-    let mut mtime_ticks: u32 = 0;
+    let owns_manual_edits = matches!(app::detach::startup_mode(), app::detach::Startup::Tray);
+    let mut folder_watch = if owns_manual_edits {
+        watch_config_folder(config_path.as_deref())
+    } else {
+        None
+    };
+    let event = app::seam::config_changed_event();
+    let event_available = !event.0.is_null();
 
-    while RUNNING.load(Ordering::Acquire) {
-        // Half-second check of atomic config_generation; manual edits are looked for every
-        // second (two iterations), which is what keeps a hand-edited config.ini landing within
-        // about a second without waking thirty times a second across the two processes.
-        std::thread::sleep(Duration::from_millis(500));
-        if !RUNNING.load(Ordering::Acquire) {
+    loop {
+        if !RUNNING.load(Ordering::Acquire) || app::seam::shutdown_requested() {
             break;
         }
 
+        // A generation bump that landed while this thread was busy is settled before it sleeps
+        // again; a viewer's loop reloads the configuration from it and a tray's read is current.
         let current_gen = app::seam::config_generation();
         if current_gen != last_gen {
             last_gen = current_gen;
-            last_modified = config_path
-                .as_ref()
-                .and_then(|path| fs::metadata(path).ok())
-                .and_then(|meta| meta.modified().ok());
-            // Wake viewer loop (especially detached viewers that left preview_ring) and refresh hook bindings.
+            last_modified = config_modified(&config_path);
             app::seam::wake_preview_loop();
-            shell::key_input::refresh();
+            if owns_manual_edits {
+                shell::key_input::refresh();
+            }
             continue;
         }
 
-        mtime_ticks = mtime_ticks.wrapping_add(1);
-        if !mtime_ticks.is_multiple_of(2) {
+        let folder = folder_watch.as_ref().map(|watch| watch.0);
+        let fallback_poll = owns_manual_edits && folder.is_none();
+        let waited = match (event_available, folder) {
+            (true, Some(folder)) => unsafe {
+                WaitForMultipleObjects(&[event, folder], false, u32::MAX)
+            },
+            (true, None) if fallback_poll => unsafe {
+                WaitForSingleObject(event, FALLBACK_POLL_MS as u32)
+            },
+            (true, None) => unsafe { WaitForSingleObject(event, u32::MAX) },
+            (false, Some(folder)) => unsafe {
+                WaitForSingleObject(folder, FALLBACK_POLL_MS as u32)
+            },
+            (false, None) => {
+                std::thread::sleep(Duration::from_millis(FALLBACK_POLL_MS));
+                WAIT_TIMEOUT
+            }
+        };
+        if !RUNNING.load(Ordering::Acquire) || app::seam::shutdown_requested() {
+            break;
+        }
+
+        if event_available && waited == WAIT_OBJECT_0 {
+            let _ = unsafe { ResetEvent(event) };
+        }
+        let timed_out = waited == WAIT_TIMEOUT;
+        let folder_signaled = match folder {
+            Some(handle) if !fallback_poll => unsafe {
+                WaitForSingleObject(handle, 0) == WAIT_OBJECT_0
+            },
+            Some(_) => timed_out,
+            None => false,
+        };
+        if folder_signaled {
+            let rearmed = folder_watch
+                .as_ref()
+                .is_some_and(|watch| unsafe { FindNextChangeNotification(watch.0) }.is_ok());
+            if !rearmed {
+                // A watch that cannot be re-armed is dropped and the timed event wait takes
+                // over, rather than leaving a handle that signals every wait.
+                folder_watch = None;
+            }
+        }
+
+        // Let the top of the loop settle a generation change before considering a hand edit.
+        if app::seam::config_generation() != last_gen {
+            continue;
+        }
+        if !owns_manual_edits || !(folder_signaled || (fallback_poll && timed_out)) {
             continue;
         }
 
-        let modified = config_path
-            .as_ref()
-            .and_then(|path| fs::metadata(path).ok())
-            .and_then(|meta| meta.modified().ok());
-
+        let modified = config_modified(&config_path);
         if modified == last_modified {
+            continue;
+        }
+
+        let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+        // A publication that won the race after this wait's first check: its generation bump is
+        // the edit this timestamp came from, and letting the top of the loop take it keeps our
+        // own save from being read as a hand edit.
+        if app::seam::config_generation() != last_gen {
+            drop(config);
             continue;
         }
         last_modified = modified;
 
-        let before = {
-            let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                config.text_font_scale_percent,
-                ui::preview_window::pin_always_on_top_for(&config),
-            )
-        };
-
-        let changed = {
-            let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-            config.reload_from_disk_keeping_our_own_levels()
-        };
-
-        // External manual config.ini edit: notify viewers via generation + ConfigChanged.
-        if !app::detach::is_detached() {
-            last_gen = app::seam::bump_config_generation();
-            app::seam::send_preview(app::seam::PreviewMessage::ConfigChanged);
-            app::seam::wake_tray();
-        }
+        let changed = config.reload_from_disk_keeping_our_own_levels();
+        // External manual `config.ini` edit: notify viewers via generation + `ConfigChanged`,
+        // bumping under the lock so a watcher woken by our own save cannot mistake it for a hand
+        // edit before the new generation is visible.
+        last_gen = app::seam::bump_config_generation();
+        drop(config);
+        app::seam::send_preview(app::seam::PreviewMessage::ConfigChanged);
+        app::seam::wake_config_watcher();
+        app::seam::wake_tray();
 
         // Lock released first: the message a publish sends locks `CONFIG` again.
         if changed.0 {
@@ -549,25 +607,42 @@ fn watch_the_configuration() {
             ui::preview_window::publish_tray_volume(true);
         }
 
-        if crate::app::detach::is_detached() {
-            let after = {
-                let config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    config.text_font_scale_percent,
-                    ui::preview_window::pin_always_on_top_for(&config),
-                )
-            };
-            if after.0 != before.0 {
-                ui::preview_window::publish_text_font_size(after.0);
-            }
-            if after.1 != before.1 && crate::ui::preview_window::pin_mode_is_enabled() {
-                ui::preview_window::refresh_pin();
-            }
-            // `pdf_full_mode` is where the next pin's mode starts and never a turn under a
-            // pin that already stands, so a detached window's own pin keeps the mode it was
-            // taken up in and its viewer: the reload above is all the next take-up needs.
-        }
-
         shell::key_input::refresh();
+    }
+}
+
+/// The `config.ini` timestamp as the configuration watcher compares it.
+fn config_modified(path: &Option<PathBuf>) -> Option<std::time::SystemTime> {
+    path.as_ref()
+        .and_then(|path| fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok())
+}
+
+/// The config folder's change notification, closed when the watcher drops it.
+struct FolderChangeWatch(HANDLE);
+
+impl Drop for FolderChangeWatch {
+    fn drop(&mut self) {
+        let _ = unsafe { FindCloseChangeNotification(self.0) };
+    }
+}
+
+/// Start watching the folder `config.ini` sits in for writes, renames and size changes.
+fn watch_config_folder(config_path: Option<&Path>) -> Option<FolderChangeWatch> {
+    let folder = config_path?.parent()?;
+    let folder: Vec<u16> = folder
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    match unsafe {
+        FindFirstChangeNotificationW(
+            PCWSTR(folder.as_ptr()),
+            false,
+            FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE,
+        )
+    } {
+        Ok(handle) => Some(FolderChangeWatch(handle)),
+        Err(_) => None,
     }
 }

@@ -67,13 +67,29 @@ pub(crate) fn trim() {
 /// What the three are holding between them, each read under its own lock.
 fn the_three_are_holding() -> usize {
     crate::text::text_preview::document_bytes_held()
+        + crate::text::text_preview::listing_texts_bytes_held()
         + crate::readers::archive_listing::listing_bytes_held()
         + crate::engines::imagemagick_render::developed_bytes_held()
 }
 
 /// Give one entry back from each of the three, answering what the three freed between them.
+///
+/// The text preview's two tables — the parsed documents and the listing texts registered beside
+/// them — are one group here: the larger of the two gives an entry back first, so a folder of
+/// large documents is bounded without a small listing text registered for an archive preview
+/// being given up before the document that has to read it is built.
 fn drop_one_from_each() -> usize {
-    crate::text::text_preview::drop_the_oldest_document().unwrap_or(0)
+    let documents = crate::text::text_preview::document_bytes_held();
+    let listing_texts = crate::text::text_preview::listing_texts_bytes_held();
+    let text = if documents >= listing_texts {
+        crate::text::text_preview::drop_the_oldest_document()
+            .or_else(crate::text::text_preview::drop_the_oldest_listing_text)
+    } else {
+        crate::text::text_preview::drop_the_oldest_listing_text()
+            .or_else(crate::text::text_preview::drop_the_oldest_document)
+    };
+
+    text.unwrap_or(0)
         + crate::readers::archive_listing::drop_the_oldest_listing().unwrap_or(0)
         + crate::engines::imagemagick_render::drop_the_developed_picture().unwrap_or(0)
 }

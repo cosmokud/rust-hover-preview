@@ -455,6 +455,22 @@ pub(super) fn set_text_scroll_anchor(x: i32, y: i32) {
     }
 }
 
+/// Whether no pointer hold is published at all: no text preview holding, no waiting spinner,
+/// no engine page drag, and no region or wheel box standing.
+///
+/// Read by the loop's heartbeat so an idle window that is already clear is not asked about its
+/// visibility and cleared again every half second.
+pub(super) fn pointer_hold_is_clear() -> bool {
+    !TEXT_PREVIEW_SCROLLABLE.load(Ordering::Acquire)
+        && !TEXT_PREVIEW_HOLDING.load(Ordering::Acquire)
+        && !WAITING_PREVIEW_HOLDING.load(Ordering::Acquire)
+        && !ENGINE_PAGE_DRAG.load(Ordering::Acquire)
+        && crate::app::seam::HOLD_REGION_JOURNEY.get().is_none()
+        && crate::app::seam::HOLD_REGION_PREVIEW.get().is_none()
+        && crate::app::seam::TEXT_SCROLL_REGION.get().is_none()
+        && crate::app::seam::TEXT_SIZE_REGION.get().is_none()
+}
+
 pub(super) fn clear_pointer_hold() {
     TEXT_PREVIEW_SCROLLABLE.store(false, Ordering::Release);
     TEXT_PREVIEW_HOLDING.store(false, Ordering::Release);
@@ -912,7 +928,7 @@ pub(super) unsafe fn step_pinned_text_size(hwnd: HWND, notches: i32) {
 /// The size the reader put the page to is the page's own, and it is kept across all of this. What
 /// overrides it is `font_scale`, which is the tray's own `Font Size` row and the one thing that puts
 /// a page already up to another size: the reader's own goes with the pick the way it goes when the
-/// pin is closed (see `keep_text_place` and `publish_text_font_size`).
+/// pin is closed (see `keep_text_place` and `set_text_font_scale`).
 pub(super) unsafe fn redraw_pinned_page(hwnd: HWND, font_scale: Option<u32>) {
     // A page is a pin's: a hover of the same file is rebuilt from its own load, at the size the
     // configuration names, rather than drawn again under a frame a hover is composed from.

@@ -263,7 +263,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -354,29 +356,27 @@ use pin_window::{
 pub(crate) use dimensions::monitor_dpi_from_point;
 pub(crate) use event_loop::run_preview_window;
 pub(crate) use ffplay_window::kill_stray_video_process;
+pub(crate) use hover_facts::clear_measured_boxes;
 pub(crate) use hover_facts::cursor_preview_hover;
 pub(crate) use hover_facts::PreviewCursorHover;
 pub(crate) use image_cache::clear_image_cache;
 pub(crate) use image_cache::trim_image_cache;
+pub(crate) use media_data::clear_video_geometry_cache;
 pub(crate) use media_types::PreviewMessage;
 pub(crate) use mpv_resident::shut_down_the_resident;
 pub(crate) use pin_drag::publish_pin_media_press;
 pub(crate) use pin_lifecycle::band_place;
 pub(crate) use pin_lifecycle::pin_always_on_top;
 pub(crate) use pin_lifecycle::pin_always_on_top_for;
-/// Whether a pin may be taken up at all: the mode allows one and the toggle key's pin gate is on.
-///
-/// Asked by a detached window's own configuration watch, which must not hand itself the message the
-/// tray's switches send for a change that is about taking pins from a listing rather than about a window
-/// that was taken long ago (see `watch_the_configuration` and `PreviewMessage::PinChanged`).
-pub(crate) use pin_lifecycle::pin_enabled as pin_mode_is_enabled;
 pub(crate) use pin_lifecycle::pin_holds_the_front;
 pub(crate) use pin_lifecycle::PinCommand;
 pub(crate) use pin_lifecycle::PinSide;
 pub(crate) use pin_model::pin_is_focused;
 pub(crate) use pin_walk::PinPlanned;
 pub(crate) use pin_walk::PinStep;
+#[cfg(test)]
 pub(crate) use pixels::rgba_to_bgra;
+pub(crate) use pixels::rgba_to_bgra_in_place;
 pub(crate) use pointer::note_engine_page_drag;
 pub(crate) use pointer::pointer_item_box;
 pub(crate) use pointer::pointer_item_holds;
@@ -416,7 +416,7 @@ pub(crate) fn flush_the_memory_caches() {
 /// The tick's own `nothing_is_on_screen` is the loop's fuller question; this is the same answer
 /// asked where the surfaces and caches are given back, so a `TrimCaches` from the tray cannot
 /// take a surface out from under a preview, a pin, a menu or a tooltip that is still showing.
-fn nothing_is_on_screen_here() -> bool {
+pub(super) fn nothing_is_on_screen_here() -> bool {
     !pinned()
         && !pin_window::pin_take_up_in_flight()
         && !pin_lifecycle::is_deferred_preview_hide_pending()
@@ -442,6 +442,10 @@ pub(crate) fn release_idle_surfaces() -> bool {
         return false;
     }
 
+    // A hidden preview window shrinks to a 1×1 layered box first, so the composition surface
+    // the display kept for its last size goes back with the DIBs (see
+    // `paint::shrink_the_hidden_preview_window`).
+    unsafe { paint::shrink_the_hidden_preview_window() };
     surfaces::release_layered_surfaces();
     paint::release_painted_surfaces();
     crate::text::pin_chrome::release_caption_surface();
@@ -584,7 +588,6 @@ pub(crate) use requests::pinned_path;
 pub(crate) use requests::press_pinned_preview;
 pub(crate) use requests::preview_screen_rect;
 pub(crate) use requests::preview_window_rect;
-pub(crate) use requests::publish_text_font_size;
 pub(crate) use requests::publish_tray_volume;
 pub(crate) use requests::refresh_pin;
 pub(crate) use requests::refresh_preview;

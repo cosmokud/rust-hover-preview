@@ -290,8 +290,9 @@ static DOCUMENTS: Lazy<Mutex<DocumentCache>> =
 /// Bounded small, and a copy of the string rather than of the listing it was built from:
 /// the listing itself is already held by the archive cache under its own budget, and this
 /// holds the words of it once, for as long as its archive is the one being worked in.
-/// Entries the bound puts out are simply listed again the next time their archive is
-/// loaded — which is every load, registration included.
+/// Its bytes are counted against `others_cache_mb` beside the parsed documents (see
+/// `others_cache::trim`), and an entry the bound puts out is simply listed again the next time
+/// its archive is loaded — which is every load, registration included.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ListingKey {
     path: PathBuf,
@@ -325,6 +326,10 @@ pub(crate) fn register_listing_text(path: &Path, text: String) {
     if let Ok(mut texts) = LISTING_TEXTS.lock() {
         texts.insert(key, Arc::new(text));
     }
+
+    // And what is over the budget the tray names goes now rather than at the next parse that
+    // happens to pass through here (see `others_cache::trim`).
+    crate::others_cache::trim();
 }
 
 /// The registered listing text of `path` at this stat, if the archive there was listed.
@@ -445,6 +450,27 @@ pub(super) struct DocLine {
 pub(super) struct Span {
     pub(super) text: String,
     pub(super) style: TextStyle,
+}
+
+/// The bytes the listing texts are holding between them, in bytes (see `others_cache::trim`).
+pub(crate) fn listing_texts_bytes_held() -> usize {
+    LISTING_TEXTS
+        .lock()
+        .map(|texts| {
+            texts
+                .iter_mru()
+                .map(|(_, text)| text.capacity().max(text.len()))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Give the least recently used listing text back, answering what it freed.
+pub(crate) fn drop_the_oldest_listing_text() -> Option<usize> {
+    let mut texts = LISTING_TEXTS.lock().ok()?;
+    let (_, text) = texts.pop_lru()?;
+
+    Some(text.capacity().max(text.len()))
 }
 
 /// The parsed document for `path`, from the cache when the file, its mode and

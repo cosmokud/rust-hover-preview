@@ -210,6 +210,7 @@ mod session;
 
 pub use frame_copy::audio_probe;
 pub(crate) use frame_copy::{force_opaque, open_stream, unpack_pair};
+pub(crate) use playback::clear_playable;
 pub use playback::{
     a_video_only_retry_failed, apply_seek, audio_ended, copy_frame_into, displayed_shape, duration,
     failing_before_a_frame, failing_path, header, is_paused, is_playing, mark_unplayable, play,

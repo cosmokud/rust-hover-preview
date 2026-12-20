@@ -1981,16 +1981,20 @@ pub(super) fn destroy_pin_bubble() -> bool {
     }
     let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
     let retired = RETIRED_BUBBLE_HWND.swap(0, Ordering::SeqCst);
-    if retired != 0 && unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
-        // The window the last pin's end retired, for a process about to exit: put it away with the
-        // bubble this exit found, or instead of one there is none of.
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(retired as *mut _))
-        };
+    if retired != 0 {
+        forget_layered_surface(retired);
+        if unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
+            // The window the last pin's end retired, for a process about to exit: put it away with the
+            // bubble this exit found, or instead of one there is none of.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(retired as *mut _))
+            };
+        }
     }
     if hwnd == 0 {
         return false;
     }
+    forget_layered_surface(hwnd);
     match unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(hwnd as *mut _)) } {
         Ok(()) => true,
         Err(err) => {
@@ -2337,42 +2341,50 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
     // the way a card's menu is (see `paint_menu_popup`).
     if let Ok(menu) = BUBBLE_MENU.lock() {
         if let Some(menu) = menu.as_ref() {
-            // A surface of the window's own size, because the rows' labels are measured and drawn
-            // through GDI and GDI needs a device context of its own — kept between paints and
-            // blanked before each use, the way the pin's own menu surface is (see `MENU_SURFACE`).
-            let wanted = (width.max(1), height.max(1));
-            MENU_SURFACE.with(|cell| {
-                let mut surface = cell.borrow_mut();
-                if surface
-                    .as_ref()
-                    .map(|surface| (surface.width, surface.height))
-                    != Some(wanted)
-                {
-                    *surface = DibSurface::create(wanted.0, wanted.1);
-                }
-                let Some(surface) = surface.as_ref() else {
-                    return;
-                };
-
-                let blanked = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        surface.bits(),
-                        surface.width as usize * surface.height as usize * 4,
-                    )
-                };
-                blanked.fill(0);
-
-                pin_chrome::paint_menu_popup(
-                    out,
-                    width as i32,
-                    &palette,
-                    &menu.popup,
-                    &menu.rows,
-                    menu.hover,
-                    surface,
-                    menu.dpi as f32 / 96.0,
+            // A surface the panel's own size rather than the bubble window's, because the rows'
+            // labels are measured and drawn through GDI and GDI needs a device context of its own —
+            // kept between paints and blanked before each use, the way the pin's own menu surface
+            // is (see `MENU_SURFACE`).
+            let panel = menu.popup.panel;
+            if panel.right > panel.left && panel.bottom > panel.top && !menu.rows.is_empty() {
+                let wanted = (
+                    (panel.right - panel.left).max(1) as u32,
+                    (panel.bottom - panel.top).max(1) as u32,
                 );
-            });
+                MENU_SURFACE.with(|cell| {
+                    let mut surface = cell.borrow_mut();
+                    if surface
+                        .as_ref()
+                        .map(|surface| (surface.width, surface.height))
+                        != Some(wanted)
+                    {
+                        *surface = DibSurface::create(wanted.0, wanted.1);
+                    }
+                    let Some(surface) = surface.as_ref() else {
+                        return;
+                    };
+
+                    let blanked = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            surface.bits(),
+                            surface.width as usize * surface.height as usize * 4,
+                        )
+                    };
+                    blanked.fill(0);
+
+                    pin_chrome::paint_menu_popup_at(
+                        out,
+                        width as i32,
+                        &palette,
+                        &menu.popup,
+                        &menu.rows,
+                        menu.hover,
+                        surface,
+                        menu.dpi as f32 / 96.0,
+                        (panel.left, panel.top),
+                    );
+                });
+            }
         }
     }
 

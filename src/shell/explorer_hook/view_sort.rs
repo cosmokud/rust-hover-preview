@@ -12,14 +12,11 @@ pub(super) const EXPLORER_REAL_FOLDER_CACHE_MAX_ENTRIES: usize = 256;
 pub(super) const FOLDER_PROBE_MS: u64 = 200;
 pub(super) const IDLE_FOLDER_PROBE_MS: u64 = 750;
 pub(super) const FOLDER_PROBE_TRIGGER_MS: u64 = 400;
+/// How long the desktop is given to settle after a change before the hook resets
+/// itself: the displays a machine has, each one's scale, and which of them is the primary
+/// one (see `current_display_signature`). The tray window procedure marks the layout dirty on
+/// `WM_DISPLAYCHANGE` and work-area changes, so the normal path never polls for it.
 pub(super) const DISPLAY_CHANGE_BACKOFF_MS: u64 = 1500;
-/// How often the desktop is walked and compared with what it was: the displays a
-/// machine has, each one's scale, and which of them is the primary one (see
-/// `current_display_signature`). A display change is acted on within this of it
-/// happening, which is a fifth of a second against the backoff the rebuild waits out
-/// anyway — and walking every display on every tick would be the most expensive thing
-/// in a loop that runs two or three dozen times a second.
-pub(super) const DISPLAY_CHECK_MS: u64 = 200;
 pub(super) const KEYBOARD_FOCUS_INPUT_GRACE_MS: u64 = 500;
 pub(super) const HOVER_RESOLVER_INPUT_GRACE_MS: u64 = 1500;
 /// How long a click a pinned preview never got to look at is held for before it is let go.
@@ -60,7 +57,7 @@ pub(super) const STATE_RECHECK_ACTIVE_MS: u64 = 100; // When active
 /// by a loop that is not running, is the leftover process this app exists not to leave
 /// behind (see `engine_processes`). What counts as stopped is the age of the loop's
 /// last tick, which it notes as it runs (`crate::app::seam::preview_stall_ms`) — its own
-/// waits are a sixteenth of a second with a preview up and half a second idle, so
+/// waits are a sixteenth of a second with a preview up and a second and a half idle, so
 /// three seconds of quiet is not a wait but work that has not come back, or a loop
 /// that is gone.
 pub(super) const PREVIEW_STALL_MS: u64 = 3000;

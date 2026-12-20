@@ -19,14 +19,14 @@ fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 fn locale(code: &str, baked: Option<&[(&str, &str)]>, user: Option<&[(&str, &str)]>) -> Locale {
-    Locale {
-        code: code.to_string(),
-        baked: baked.map(map),
-        user: user.map(|pairs| UserCopy {
+    Locale::with_baked_map(
+        code,
+        baked.map(map),
+        user.map(|pairs| UserCopy {
             strings: map(pairs),
             error: None,
         }),
-    }
+    )
 }
 
 /// The user's word beats the baked one, a key the user's file lacks comes from the baked file of
@@ -234,37 +234,37 @@ fn fill_replaces_once_and_leaves_unknown_placeholders_alone() {
 fn missing_count_is_what_the_file_lacks() {
     let english = map(&[("_name", "English"), ("a", "A"), ("b", "B"), ("c", "C")]);
 
-    let partial = Locale {
-        code: "ja-JP".to_string(),
-        baked: None,
-        user: Some(UserCopy {
+    let partial = Locale::with_baked_map(
+        "ja-JP",
+        None,
+        Some(UserCopy {
             strings: map(&[("_name", "日本語"), ("a", "あ")]),
             error: None,
         }),
-    };
+    );
     assert_eq!(missing_count(&partial, Some(&english)), 2);
 
-    let complete = Locale {
-        code: "ja-JP".to_string(),
-        baked: None,
-        user: Some(UserCopy {
+    let complete = Locale::with_baked_map(
+        "ja-JP",
+        None,
+        Some(UserCopy {
             strings: map(&[("_name", "日本語"), ("a", "あ"), ("b", "び"), ("c", "し")]),
             error: None,
         }),
-    };
+    );
     assert_eq!(missing_count(&complete, Some(&english)), 0);
 
     let none = locale("ja-JP", None, None);
     assert_eq!(missing_count(&none, Some(&english)), 0);
 
-    let broken = Locale {
-        code: "ja-JP".to_string(),
-        baked: None,
-        user: Some(UserCopy {
+    let broken = Locale::with_baked_map(
+        "ja-JP",
+        None,
+        Some(UserCopy {
             strings: BTreeMap::new(),
             error: Some("not JSON".to_string()),
         }),
-    };
+    );
     assert_eq!(missing_count(&broken, Some(&english)), 0);
 }
 
@@ -365,6 +365,53 @@ fn boot_reads_the_folder_over_the_baked_file() {
     assert!(
         locales().iter().all(|locale| locale.code != "_template"),
         "the template is the app's own and never a listed language"
+    );
+}
+
+/// **Only the languages in hand are parsed**: booting parses English and the locale in force,
+/// listing every language in the menu parses none of the rest, and switching parses the one
+/// chosen — so a build carrying a file for every language does not build every table at startup.
+#[test]
+fn only_the_language_in_force_is_parsed_until_another_is_chosen() {
+    let folder = Folder::take();
+    PARSED_BAKED.with(|parsed| parsed.borrow_mut().clear());
+
+    boot_in(&folder, "ja-JP");
+    let parsed = parsed_baked_codes();
+    assert!(parsed.iter().any(|code| code == "ja-JP"));
+    assert!(
+        parsed.iter().all(|code| code == "en-US" || code == "ja-JP"),
+        "boot parses only English and the language in force: {parsed:?}"
+    );
+
+    let listed = locales();
+    assert_eq!(
+        listed.len(),
+        BAKED.len(),
+        "the menu still lists every baked language"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|locale| locale.code == "ja-JP" && locale.name == "日本語"),
+        "with the name it is listed under"
+    );
+    let after_listing = parsed_baked_codes();
+    assert!(
+        after_listing
+            .iter()
+            .all(|code| code == "en-US" || code == "ja-JP"),
+        "listing the languages parses no other table: {after_listing:?}"
+    );
+
+    set_language("de-DE");
+    assert_eq!(resolved(), "de-DE");
+    let after_switch = parsed_baked_codes();
+    assert!(
+        after_switch
+            .iter()
+            .all(|code| matches!(code.as_str(), "en-US" | "ja-JP" | "de-DE")),
+        "switching parses only the chosen language: {after_switch:?}"
     );
 }
 

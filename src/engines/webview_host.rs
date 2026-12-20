@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2_3,
+    ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2_19, ICoreWebView2_3,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -395,6 +396,32 @@ impl WebView2Host {
         if let Ok(webview) = self.webview.cast::<ICoreWebView2_3>() {
             unsafe {
                 let _ = webview.Resume();
+            }
+        }
+    }
+
+    /// Ask the browser to keep its working set at a low memory target while it is hidden.
+    ///
+    /// `ICoreWebView2_19` is newer than some runtimes this app runs on: the cast fails there and
+    /// the request is skipped, so an older WebView2 never breaks over it.
+    pub(crate) fn lower_memory_target(&self) {
+        if let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() {
+            unsafe {
+                let _ =
+                    webview.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+            }
+        }
+    }
+
+    /// Restore the browser's normal memory target before it is shown or navigated again.
+    ///
+    /// Ignored where the runtime has no `ICoreWebView2_19`, exactly as the lowering is (see
+    /// `lower_memory_target`).
+    pub(crate) fn restore_memory_target(&self) {
+        if let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() {
+            unsafe {
+                let _ = webview
+                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
             }
         }
     }

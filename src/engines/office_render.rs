@@ -42,7 +42,7 @@ mod worker;
 
 pub(crate) use worker::{
     enabled, held_page, held_whole_page, hover_ended, page_is_narrower_than,
-    page_is_workbook_picture, request, request_whole, shutdown, stop_engines, whole_refused,
+    page_is_workbook_picture, request, request_whole, shutdown, stop_engines, wake, whole_refused,
     whole_supported,
 };
 

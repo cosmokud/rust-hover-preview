@@ -352,6 +352,14 @@ fn publish_pin_up(up: bool) {
     // pinned tick, and the click-ticket baseline that comes with it, delayed by the sleep (see
     // `app::seam::wake_tray` and `wait_for_the_tray`). The transition is the wake, not every
     // swap, so a file swapped into a standing pin costs no wake of its own.
+    if up != was_up {
+        super::tick::wake_pin_watchdog();
+        if up {
+            // A new pin starts with a full bound rather than inheriting the age of the last
+            // one's last tick.
+            super::tick::note_pin_alive();
+        }
+    }
     if up && !was_up {
         crate::app::seam::wake_tray();
     }
@@ -525,6 +533,10 @@ pub(super) fn install(pin: PinnedPreview) {
             }
         }
     }
+
+    // The pin is what this process's screen now shows, and the Office worker spares the family
+    // a local preview shows under `Until away`: wake it once the state names the new file.
+    crate::engines::office_render::wake();
 }
 
 /// What a reader of the pin is owed while it is up: a window and its own state, and nothing
@@ -893,9 +905,11 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
             // the bubble — which is a window of this app's own, standing in for a pin that has
             // gone — goes with it here rather than with the message below. A collapsed pin
             // whose state has been cleared but whose bubble is still on screen is a window
-            // nothing will ever take away again.
+            // nothing will ever take away again, and the window is destroyed rather than kept
+            // hidden: the next collapse makes one again (see `pin_bubble::pin_bubble_window`).
             window.hide_pin_bubble();
-            super::pin_bubble::retire_the_bubble_window(true);
+            window.destroy_pin_bubble();
+            crate::app::seam::PIN_BUBBLE_HWND.store(0, Ordering::Release);
             PinHide::WithTheTakeDown
         }
         PinExit::Watchdog => {

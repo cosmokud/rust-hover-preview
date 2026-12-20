@@ -15,6 +15,12 @@ use super::*;
 
 const PREVIEW_CLASS: PCWSTR = w!("RustHoverPreviewWindow");
 
+/// How long nothing of this app's must be on screen before the idle GDI surfaces are given back:
+/// long enough to outlast the gap between hovers, far short of the away timer's flush — which is
+/// the one that gives the warm hover caches back (see `release_idle_surfaces` and
+/// `app::away_flush`).
+const IDLE_SURFACES_AFTER: Duration = Duration::from_secs(5);
+
 pub fn run_preview_window() {
     // **The one question this app asks the installed player before any film is begun**: which
     // `--focus-on*` spelling it parses, asked once on a thread of its own so that no hover ever waits
@@ -222,10 +228,6 @@ pub fn run_preview_window() {
         // document is one of its own, the render engine where it is one of `[libre]`'s —
         // and whether one has been asked for and is being waited on.
         let mut page_render_pending: Option<(PathBuf, u64)> = None;
-        // The hover an engine has already been asked to come up for, so that the ask is made
-        // once for a file the pointer has settled on rather than on every tick (see
-        // `warm_engines_for`).
-        let mut warmed_generation: Option<u64> = None;
         // The video whose probe a hover is waiting on, and the generation of the hover
         // that is waiting: the geometry is measured on a thread of its own and the hover
         // is replayed when the answer lands (see `VideoProbed`).
@@ -402,6 +404,11 @@ pub fn run_preview_window() {
         // static preview republishes at most twice a second plus on transitions.
         let mut last_hold_publish = Instant::now() - Duration::from_secs(10);
         let mut last_hold_key = (false, false, false, 0u64);
+        // When the screen was last empty, and whether this empty spell's idle GDI surfaces were
+        // already given back: the short release that runs beside the away timer rather than
+        // waiting for it (see `IDLE_SURFACES_AFTER` and `release_idle_surfaces`).
+        let mut screen_empty_since: Option<Instant> = None;
+        let mut idle_surfaces_given_back = false;
         // **The tray app is waiting on this before it makes the rings the road** — the section is joined and
         // the loop is about to turn, which is the whole of what it asks before it publishes into the ring
         // this loop reads (see `app::viewer::begin_the_viewer`).
@@ -744,6 +751,7 @@ pub fn run_preview_window() {
             if current_config_gen != seen_config_gen {
                 seen_config_gen = current_config_gen;
                 let diff = reload_config_for_event_loop();
+                crate::shell::key_input::refresh();
                 apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
             }
 
@@ -3249,6 +3257,22 @@ pub fn run_preview_window() {
                 // for a moment — and what it is playing is on screen all the same.
                 && current_video_path.is_none();
 
+            let nothing_of_ours_is_on_screen = nothing_is_on_screen && nothing_is_on_screen_here();
+
+            if !nothing_of_ours_is_on_screen {
+                screen_empty_since = None;
+                idle_surfaces_given_back = false;
+            } else if !idle_surfaces_given_back {
+                let since = *screen_empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= IDLE_SURFACES_AFTER && release_idle_surfaces() {
+                    // And the hidden custom preview host, which the next hover makes again (see
+                    // `custom_preview::release_the_idle_host`).
+                    custom_preview::release_the_idle_host();
+                    idle_surfaces_given_back = true;
+                    note_pin_trace!("idle surfaces: given back after the screen was clear");
+                }
+            }
+
             if crate::app::away_flush::the_flush_is_owed(nothing_is_on_screen) {
                 crate::app::away_flush::flush_the_caches();
                 note_pin_trace!("away flush: the memory caches were given back");
@@ -3445,6 +3469,7 @@ pub fn run_preview_window() {
                     PreviewMessage::ConfigChanged => {
                         seen_config_gen = crate::app::seam::config_generation();
                         let diff = reload_config_for_event_loop();
+                        crate::shell::key_input::refresh();
                         apply_config_reload_diff(diff, hwnd, &mut latest_preview_msg, &mut session);
                     }
                     // A budget made smaller is trimmed here for the same reason: what a trim may
@@ -3502,7 +3527,7 @@ pub fn run_preview_window() {
                     // The tray's `Text → Font Size` row was picked, and a pin already showing a
                     // page is that page put to the size the row names: a page is laid out on this
                     // thread, so the size is given here rather than where the row was clicked (see
-                    // `publish_text_font_size`).
+                    // `set_text_font_scale`).
                     PreviewMessage::TrayTextSize { percent } => {
                         redraw_pinned_page(hwnd, Some(percent))
                     }
@@ -6358,22 +6383,6 @@ pub fn run_preview_window() {
                 })
                 .unwrap_or((false, false));
 
-            // An engine that draws the hover's page is asked to come up once the pointer has
-            // settled on the file: what the ask overlaps is the rest of the wait — a launch is
-            // a second or more — and a file the pointer is merely crossing costs nothing, since
-            // the ask is not made until the hover has outlasted the settle (see `WARM_SETTLE_MS`
-            // and `warm_engines_for`). Once per hover: an engine is asked for the file under the
-            // hand, and nothing is gained by asking again on every tick.
-            if warmed_generation != Some(current_generation) {
-                if let Some(pl) = pending_load
-                    .as_ref()
-                    .filter(|pl| !pl.upgrade && pl.started.elapsed() >= WARM_SETTLE_MS)
-                {
-                    warmed_generation = Some(current_generation);
-                    warm_engines_for(&pl.path);
-                }
-            }
-
             let render_wait = page_render_pending.as_ref().map(|(path, generation)| {
                 *generation == current_generation && shown_path.as_deref() == Some(path.as_path())
             });
@@ -6426,8 +6435,13 @@ pub fn run_preview_window() {
                 pinned(),
                 current_generation,
             );
+            let heartbeat_due =
+                last_hold_publish.elapsed() >= Duration::from_millis(POINTER_HOLD_HEARTBEAT_MS);
+            // A hold already cleared on an empty screen is not asked about again: the heartbeat
+            // is for a preview that is up, and waking to call `IsWindowVisible` + clear every
+            // half second is work with nothing to find.
             if hold_key != last_hold_key
-                || last_hold_publish.elapsed() >= Duration::from_millis(POINTER_HOLD_HEARTBEAT_MS)
+                || (heartbeat_due && !(nothing_of_ours_is_on_screen && pointer_hold_is_clear()))
             {
                 publish_pointer_hold(hwnd);
                 last_hold_publish = Instant::now();
@@ -6455,6 +6469,13 @@ pub fn run_preview_window() {
                 if let Some(rem) = pin_lifecycle::deferred_preview_hide_remaining_ms(Instant::now())
                 {
                     wait_ms = wait_ms.min(rem);
+                }
+                // And the five-second idle surface release owes its own deadline: when it is
+                // still pending, look again when it is due rather than when the idle wait
+                // happens to end, so an idle screen gives its GDI surfaces back promptly.
+                if let Some(since) = screen_empty_since.filter(|_| !idle_surfaces_given_back) {
+                    let remaining = IDLE_SURFACES_AFTER.saturating_sub(since.elapsed());
+                    wait_ms = wait_ms.min(remaining.as_millis().max(1) as u64);
                 }
                 carried_preview_msg = wait_preview_channel(&rx, wait_ms);
             } else {
@@ -6536,6 +6557,8 @@ pub fn run_preview_window() {
         // asked for shutdown), so the workers waiting on `RUNNING` are told rather than left
         // to time out — or, with blocking waits, to wait for ever.
         RUNNING.store(false, Ordering::SeqCst);
+        super::tick::wake_pin_watchdog();
+        super::ffplay_window::wake_noactivate_monitor();
         super::pin_walk::stop_the_pin_planner();
 
         // Signal the dedicated loader worker to stop and wait for shutdown.
@@ -6661,6 +6684,13 @@ unsafe fn apply_config_reload_diff(
     latest_preview_msg: &mut Option<PreviewMessage>,
     session: &mut HoverSession,
 ) {
+    // The Office worker, the hover browser engine and the PDF viewer wait on their kept engines'
+    // next idle deadline rather than polling, so a setting that moved — an engine TTL, the away
+    // timer — has to wake them to look again.
+    crate::engines::office_render::wake();
+    webview_preview::wake();
+    crate::engines::pdf_viewer::wake();
+
     if diff.video_volume_changed {
         tray_volume_moved(false);
     }

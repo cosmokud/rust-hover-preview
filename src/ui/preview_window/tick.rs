@@ -15,8 +15,14 @@ pub(crate) use crate::app::seam::PREVIEW_SENDER;
 /// to animate, nothing to repaint, and no pointer region left to keep in step.
 /// The wait is the preview channel rather than a sleep, so a hover is answered
 /// the moment it arrives and this interval is only a ceiling on how long a window
-/// message — a resume, a display change — waits to be noticed.
-pub(super) const IDLE_WAIT_MS: u64 = 500;
+/// message — a resume, a display change — waits to be noticed. It is half the
+/// Explorer hook's three-second `PREVIEW_STALL_MS`: a loop sitting out one idle
+/// wait still reads as working rather than as stalled. The kept-engine idle TTLs
+/// (`mpv_resident`, `hover_film_host`) are polled on the tick rather than waited
+/// on directly, so a sixty-second TTL expires at most this much late; the five-
+/// second idle surface release is capped by its remaining time in the loop so it
+/// still fires on time.
+pub(super) const IDLE_WAIT_MS: u64 = 1500;
 /// How long the preview thread waits when a preview is on screen but nothing in
 /// it moves: a static picture or page of text. The wait is the preview channel
 /// rather than a sleep, so a Hide/Show answers the moment it arrives and this
@@ -39,8 +45,8 @@ pub(super) const FRAME_WAIT_MS: u64 = 16;
 /// cadence in one place.
 ///
 /// Four bands, and which one a tick is in is a decision rather than an arithmetic result: it is
-/// the difference between a loop that wakes sixty times a second for the life of the process
-/// doing nothing, and one that wakes twice a second and still answers every button.
+/// the difference between a loop that wakes many times a second for the life of the process
+/// doing nothing, and one that wakes about twice in three seconds and still answers every button.
 ///
 /// *Nothing on screen* does not answer to its cadence at all. There is nothing to animate,
 /// nothing to repaint and nothing left to keep in step, so the wait becomes the preview channel
@@ -164,6 +170,8 @@ pub(super) const ENGINE_PAGE_POLL: Duration = Duration::from_millis(150);
 /// heartbeat plus an immediate publish on those transitions is the whole of
 /// what the hook needs, without the per-tick lock + `GetWindowRect`.
 pub(super) const POINTER_HOLD_HEARTBEAT_MS: u64 = 500;
+/// How long the pin watchdog waits between checks while a pin stands (see `spawn_pin_watchdog`).
+pub(super) const PIN_WATCHDOG_POLL_MS: u64 = 500;
 /// Topmost re-assertion cadence split by context: a pinned video needs the
 /// tighter band (it competes with the pin's own window), a hover video does
 /// not and gets the slow one so DWM is not reordered 5x/s for a tooltip.
@@ -179,7 +187,7 @@ pub(super) static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // The preview loop's liveness is the seam's own number now that the hook that watches it is a
 // process of its own: an `Instant` is this process's own and cannot be read across that boundary, so
-// what crosses is the wall clock of the last tick (see `crate::app::seam::preview_stall_ms`).
+// what crosses is the monotonic tick count of the last tick (see `crate::app::seam::preview_stall_ms`).
 
 /// Note that the preview loop has run a tick — whether the tick did anything or not,
 /// since a loop waiting on the channel for a hover is a loop that is working.
@@ -216,6 +224,21 @@ pub(super) fn note_pin_alive() {
     PIN_ALIVE_MS.store(PIN_CLOCK.elapsed().as_millis() as u64, Ordering::Relaxed);
 }
 
+/// The pin watchdog's own wake, woken by a pin being installed or ended and by the loop shutting
+/// down (see `wake_pin_watchdog`).
+static PIN_WATCHDOG_WAKE: Lazy<(Mutex<u64>, Condvar)> =
+    Lazy::new(|| (Mutex::new(0), Condvar::new()));
+
+/// Wake the pin watchdog: a pin has come up or gone down, or the run is ending.
+pub(super) fn wake_pin_watchdog() {
+    let (epoch, wake) = &*PIN_WATCHDOG_WAKE;
+    let mut epoch = epoch
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *epoch = epoch.wrapping_add(1);
+    wake.notify_all();
+}
+
 /// Watch a pinned window's loop and give up on a window that is not coming back.
 ///
 /// This is the last-resort half of the answer to a pin whose buttons do nothing. The other
@@ -246,12 +269,47 @@ pub(super) fn note_pin_alive() {
 /// nothing; losing the only one that can take a window down costs the window.
 pub(super) fn spawn_pin_watchdog() {
     std::thread::spawn(|| {
+        let (epoch, wake) = &*PIN_WATCHDOG_WAKE;
         while RUNNING.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(500));
-
             if !pinned() {
-                // Nothing to watch. The clock is left where it is, and the next pin is
-                // given a full bound rather than inheriting the age of the last one.
+                // Nothing to watch: wait until a pin installs or the run ends rather than
+                // waking every half second to re-find that out. The clock is left where it
+                // is, and the next pin is given a full bound rather than inheriting the age
+                // of the last one.
+                let mut observed = epoch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if pinned() || !RUNNING.load(Ordering::Acquire) {
+                    continue;
+                }
+                let seen = *observed;
+                while *observed == seen && !pinned() && RUNNING.load(Ordering::Acquire) {
+                    observed = wake
+                        .wait(observed)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                continue;
+            }
+
+            // While a pin stands, look every 500 ms: a pin is the one window the user can lose
+            // entirely to a loop that has stopped turning, and the check is one atomic load.
+            let observed = epoch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !pinned() || !RUNNING.load(Ordering::Acquire) {
+                continue;
+            }
+            let seen = *observed;
+            let (observed, timeout) = wake
+                .wait_timeout(observed, Duration::from_millis(PIN_WATCHDOG_POLL_MS))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let woken_by_change = *observed != seen;
+            drop(observed);
+            if !RUNNING.load(Ordering::Acquire)
+                || !pinned()
+                || woken_by_change
+                || !timeout.timed_out()
+            {
                 continue;
             }
 

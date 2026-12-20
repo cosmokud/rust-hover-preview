@@ -219,6 +219,23 @@ pub fn flush() {
     });
 }
 
+/// Empty the process's copy of the sound memory, which is what the away timer asks for (see
+/// `app::away_flush`): what is dirty is written out first, and the file stays on disk so the next
+/// sound reads it back lazily.
+pub(crate) fn clear_memory() {
+    if let Ok(mut memory) = MEMORY.lock() {
+        if memory.dirty {
+            write(&mut memory);
+            if memory.dirty {
+                return;
+            }
+        }
+        memory.entries = HashMap::new();
+        memory.entries.shrink_to_fit();
+        memory.loaded = false;
+    }
+}
+
 /// Ask the memory a question, reading the file in the first time one is asked.
 fn with_memory<T>(ask: impl FnOnce(&mut Memory) -> T) -> T {
     let Ok(mut memory) = MEMORY.lock() else {

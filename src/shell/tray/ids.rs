@@ -21,6 +21,9 @@ pub(super) const WM_TRAY_TICK: u32 = WM_USER + 4;
 /// The message that takes the tray down: posted when the app is to be ended and started again — the
 /// hand-over an elevated start makes, where the task starts a fresh copy and this one goes.
 pub(super) const WM_TRAY_LEAVE: u32 = WM_USER + 5;
+/// Posted when an update becomes owed an install once the screen is idle, so the tray arms its
+/// one-second due timer only while there is an install to settle (see `AWAITING_INSTALL`).
+pub(super) const WM_TRAY_INSTALL_AWAITING: u32 = WM_USER + 6;
 pub(super) const TIMER_CHECK: usize = 1;
 pub(super) const TIMER_DUE: usize = 2;
 pub(super) const DUE_TICK_MS: u32 = 1000;

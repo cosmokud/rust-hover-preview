@@ -69,6 +69,17 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow, IsWindowV
 /// widescreen picture.
 const PIN_MIRROR_MAX_PIXELS: i32 = 640;
 
+/// The largest box a stored pin picture is kept inside: 1920 by 1080.
+///
+/// `WM_DWMSENDICONICTHUMBNAIL` names the Shell's own bound when it asks for a still, and
+/// `DwmSetIconicLivePreviewBitmap` requires a bitmap no larger than the window's client area; the
+/// answer path already fits the stored picture to each ask (`thumbnail_size`). Capping the stored
+/// copy at a 1080p box leaves those asks the resolution a taskbar preview draws at — a display at
+/// 300% scaling draws one a few hundred pixels wide — while never keeping a 4K pin's ~33 MB frame
+/// between a collapse and the next pin. A picture already inside the box is kept pixel for pixel.
+const PIN_PICTURE_MAX_WIDTH: i32 = 1920;
+const PIN_PICTURE_MAX_HEIGHT: i32 = 1080;
+
 /// The stand-in's mirror: the window the Shell is drawing into it, the size its own window was left
 /// at, and the registration the Shell answered with.
 ///
@@ -228,10 +239,8 @@ pub(super) unsafe fn prepare_stand_in_for_taskbar_from_bubble() {
 /// from a previous file are never shown.
 pub(super) fn invalidate_or_refresh_pin_picture() {
     let refreshed = if pin_is_collapsed() {
-        current_media_pixels().map(|(pixels, width, height)| PinPicture {
-            pixels,
-            width,
-            height,
+        current_media_pixels().and_then(|(pixels, width, height)| {
+            pin_picture_within_the_shells_box(pixels, width, height)
         })
     } else {
         None
@@ -306,16 +315,50 @@ fn take_the_pin_picture() {
     the_stills_are_out_of_date(hwnd);
 }
 
-fn store_pin_picture(pixels: Vec<u8>, width: u32, height: u32) {
-    if width == 0 || height == 0 || pixels.len() < width as usize * height as usize * 4 {
-        return;
+/// Bring a captured picture inside the 1080p box, keeping its shape, or answer nothing for a
+/// buffer with no picture in it.
+fn pin_picture_within_the_shells_box(
+    mut pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Option<PinPicture> {
+    if width == 0 || height == 0 {
+        return None;
     }
-    if let Ok(mut picture) = PIN_PICTURE.lock() {
-        *picture = Some(PinPicture {
-            pixels,
-            width,
-            height,
-        });
+    let expected = width as usize * height as usize * 4;
+    if pixels.len() < expected {
+        return None;
+    }
+    pixels.truncate(expected);
+
+    let (out_width, out_height) = thumbnail_size(
+        (PIN_PICTURE_MAX_WIDTH, PIN_PICTURE_MAX_HEIGHT),
+        (width, height),
+    )?;
+    if (out_width, out_height) != (width, height) {
+        let source = image::RgbaImage::from_raw(width, height, pixels)?;
+        pixels = image::imageops::resize(
+            &source,
+            out_width,
+            out_height,
+            image::imageops::FilterType::Triangle,
+        )
+        .into_raw();
+    }
+
+    Some(PinPicture {
+        pixels,
+        width: out_width,
+        height: out_height,
+    })
+}
+
+fn store_pin_picture(pixels: Vec<u8>, width: u32, height: u32) {
+    let Some(picture) = pin_picture_within_the_shells_box(pixels, width, height) else {
+        return;
+    };
+    if let Ok(mut held) = PIN_PICTURE.lock() {
+        *held = Some(picture);
     }
 }
 
@@ -1024,5 +1067,35 @@ mod tests {
     fn pixels_are_non_black_rejects_blank_frames() {
         assert!(!pixels_are_non_black(&[0, 0, 0, 255, 0, 0, 0, 0]));
         assert!(pixels_are_non_black(&[0, 0, 0, 255, 1, 0, 0, 255]));
+    }
+
+    #[test]
+    fn a_pin_picture_inside_the_shells_box_is_kept_and_a_larger_one_is_fitted_down() {
+        let small: Vec<u8> = [10u8, 20, 30, 255]
+            .into_iter()
+            .cycle()
+            .take(320 * 180 * 4)
+            .collect();
+        let kept = pin_picture_within_the_shells_box(small.clone(), 320, 180)
+            .expect("a picture inside the box is kept");
+        assert_eq!((kept.width, kept.height), (320, 180));
+        assert_eq!(kept.pixels, small, "and is kept pixel for pixel");
+
+        let large = vec![9u8; 2560 * 1440 * 4];
+        let fitted = pin_picture_within_the_shells_box(large, 2560, 1440)
+            .expect("a picture past the box is fitted into it");
+        assert_eq!((fitted.width, fitted.height), (1920, 1080));
+        assert_eq!(
+            fitted.pixels.len(),
+            1920 * 1080 * 4,
+            "the stored buffer is the fitted picture, not the 4K frame it came from"
+        );
+
+        let portrait = pin_picture_within_the_shells_box(vec![0u8; 1080 * 1920 * 4], 1080, 1920)
+            .expect("a portrait picture is fitted too");
+        assert_eq!((portrait.width, portrait.height), (608, 1080));
+
+        assert!(pin_picture_within_the_shells_box(Vec::new(), 0, 10).is_none());
+        assert!(pin_picture_within_the_shells_box(vec![0u8; 8], 10, 10).is_none());
     }
 }

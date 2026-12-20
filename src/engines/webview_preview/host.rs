@@ -608,6 +608,11 @@ impl Host {
             }
         }
 
+        // The hidden browser is asked to lower its memory target as well as to stop rendering:
+        // a suspended WebView still holds its working set at the normal target, and the hover
+        // engine is kept warm through this state.
+        self.surface.lower_memory_target();
+
         // Whether the browser said yes, said no, or said nothing at all, the WebView is
         // recorded as suspended: what the flag is for is not asking again while the browser
         // stays where this left it, however many hides arrive behind it, and `wake` resumes
@@ -644,6 +649,10 @@ impl Host {
     /// COM object to be asked against, so the invariant is on whoever changes this next rather
     /// than on the suite.
     pub(super) fn wake(&mut self) {
+        // The browser is about to be put back to work for a document, so its memory target goes
+        // back to normal before it is navigated to or shown.
+        self.surface.restore_memory_target();
+
         if !self.suspended {
             return;
         }

@@ -63,6 +63,13 @@ pub fn probed_audio_only_in(key: &head::Key) -> bool {
         .is_ok_and(|remembered| remembered.contains_key(key))
 }
 
+/// Give the remembered sounds back, which is what the away timer asks for (see `app::away_flush`).
+pub(crate) fn clear_audio_only() {
+    if let Ok(mut remembered) = AUDIO_ONLY.lock() {
+        remembered.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

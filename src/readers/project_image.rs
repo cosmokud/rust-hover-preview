@@ -128,9 +128,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
         picture
     };
 
-    Some(crate::ui::preview_window::rgba_to_bgra(
-        picture.to_rgba8().as_raw(),
-    ))
+    let mut rgba = picture.into_rgba8().into_raw();
+    crate::ui::preview_window::rgba_to_bgra_in_place(&mut rgba);
+    Some(rgba)
 }
 
 /// The size the picture is stored at, read from the picture's own header.

@@ -187,14 +187,16 @@ pub(super) fn the_resident_may_serve(a_pin_stands: bool) -> bool {
 /// Whether this resident may be let go: only a standby one, whose TTL has run out.
 ///
 /// A resident that is serving a hover is the picture on screen, and one a pin has taken over is the
-/// pin's — neither is this app's to end, however long the clock has run.
+/// pin's — neither is this app's to end, however long the clock has run. The clock itself is the
+/// shared [`crate::app::afk::engine_is_idle`] one, so `Away` caps a resident's own standby time at
+/// the away timer as well as following the run.
 pub(super) fn the_resident_may_be_reaped(
     serving: bool,
     pin_owned: bool,
     idle: EngineIdle,
     idle_for: Duration,
 ) -> bool {
-    !serving && !pin_owned && idle.has_expired(idle_for)
+    !serving && !pin_owned && crate::app::afk::engine_is_idle(idle, idle_for)
 }
 
 /// How long the file a hover asks for is waited on: some of `PIPE_UP_WAIT` for a resident this

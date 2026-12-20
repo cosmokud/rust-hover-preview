@@ -83,7 +83,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, IUnknown, Interface, GUID, VARIANT};
@@ -154,6 +154,24 @@ use main_loop::{
 };
 pub(crate) use probe_trace::window_class_of;
 pub use view_sort::note_explorer_restart;
+
+/// Whether the display layout must be re-read (see `current_display_signature`).
+///
+/// The tray window procedure sets this on `WM_DISPLAYCHANGE` and work-area changes
+/// (`WM_SETTINGCHANGE` for `SPI_SETWORKAREA`); the hook loop consumes it once on its
+/// next turn. It starts true so the first tick records the desktop's baseline.
+static DISPLAY_CHANGE_PENDING: AtomicBool = AtomicBool::new(true);
+
+/// Note that the display layout may have changed (see `DISPLAY_CHANGE_PENDING`).
+pub(crate) fn note_display_change() {
+    DISPLAY_CHANGE_PENDING.store(true, Ordering::Release);
+}
+
+/// Take the pending display-change note, answering whether the desktop must be re-read.
+pub(super) fn take_display_change() -> bool {
+    DISPLAY_CHANGE_PENDING.swap(false, Ordering::AcqRel)
+}
+
 pub(crate) use view_sort::{
     view_sort_of, SortKey, ViewSort, KEYBOARD_POINTER_MOVE_TOLERANCE_PIXELS,
 };

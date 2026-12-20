@@ -470,7 +470,7 @@ pub(super) fn decode_apng_frame_to_image(
     delay_ms: u32,
 ) -> ImageFrame {
     let (source_width, source_height) = source.dimensions();
-    let rgba = if target_width != source_width || target_height != source_height {
+    let mut rgba = if target_width != source_width || target_height != source_height {
         image::imageops::resize(
             source,
             target_width,
@@ -482,7 +482,8 @@ pub(super) fn decode_apng_frame_to_image(
         source.as_raw().clone()
     };
 
-    ImageFrame::new(rgba_to_bgra(&rgba), target_width, target_height, delay_ms)
+    rgba_to_bgra_in_place(&mut rgba);
+    ImageFrame::new(rgba, target_width, target_height, delay_ms)
 }
 
 pub(super) fn load_animated_apng(

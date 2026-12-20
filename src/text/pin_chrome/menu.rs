@@ -764,6 +764,34 @@ pub(crate) fn paint_menu_popup(
     surface: &DibSurface,
     scale: f32,
 ) {
+    paint_menu_popup_at(
+        buffer,
+        width,
+        palette,
+        popup,
+        rows,
+        hover,
+        surface,
+        scale,
+        (0, 0),
+    );
+}
+
+/// The same with `surface_origin`: where the surface's top-left stands in the window's own
+/// coordinates, for a surface sized to the panel it carries rather than to the whole window
+/// (see `paint_menu_popup`). A whole-window surface is the same call with `(0, 0)`.
+#[allow(clippy::too_many_arguments)] // Each one is a distinct fact about the paint, and a struct of them would be a type for one call.
+pub(crate) fn paint_menu_popup_at(
+    buffer: &mut [u8],
+    width: i32,
+    palette: &ChromePalette,
+    popup: &MenuPopup,
+    rows: &[MenuRow],
+    hover: Option<usize>,
+    surface: &DibSurface,
+    scale: f32,
+    surface_origin: (i32, i32),
+) {
     let panel = popup.panel;
     if panel.right <= panel.left || panel.bottom <= panel.top || rows.is_empty() {
         return;
@@ -898,11 +926,18 @@ pub(crate) fn paint_menu_popup(
         };
 
         // The label's background is the row's own colour, so that where the
-        // run is not a letter it is exactly what the row already is.
+        // run is not a letter it is exactly what the row already is. The box is moved
+        // into the surface's own coordinates: the surface is sized to the panel.
+        let local_box = RECT {
+            left: box_.left - surface_origin.0,
+            top: box_.top - surface_origin.1,
+            right: box_.right - surface_origin.0,
+            bottom: box_.bottom - surface_origin.1,
+        };
         painter.draw(
             &row.label,
-            box_.left,
-            box_,
+            local_box.left,
+            local_box,
             &style,
             ink,
             if washed { wash } else { base },
@@ -934,7 +969,7 @@ pub(crate) fn paint_menu_popup(
             MenuMark::Separator => {}
         }
 
-        boxes.push(box_);
+        boxes.push(local_box);
     }
 
     // The arrows the panel's door rows carry, at each door's own right, pointing
@@ -1002,9 +1037,9 @@ pub(crate) fn paint_menu_popup(
 
     // And the runs are carried across onto the panel they were written over in
     // the surface, which is the only place they are wanted: the surface is the
-    // size of the whole window and the rest of it is blank memory, which over
-    // the media would be a sheet of nothing.
-    composite_text_into(surface, buffer, width, panel);
+    // size of the panel and the rest of it is blank memory, which over the media
+    // would be a sheet of nothing.
+    composite_text_into(surface, buffer, width, panel, surface_origin);
 }
 
 /// The check a check row is marked with: a small check mark at the

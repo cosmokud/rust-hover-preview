@@ -561,19 +561,19 @@ pub(super) fn ensure_noactivate_monitor() {
                 let catching_up = pin_film_thumbnail::a_picture_is_owed_its_answer();
                 // And a player waiting to be caught before its show is looked for at the start's
                 // cadence too, whatever age the player it belongs to is.
-                wait_for_noactivate_wake(the_monitor_wait(
+                wait_for_noactivate_wake(Some(the_monitor_wait(
                     elapsed,
                     launching || catching_up || eager.is_some() || a_window_waits_to_be_unlisted,
-                ));
+                )));
             } else if a_window_waits_to_be_unlisted {
                 // A window this app is waiting for is looked for at the start's cadence: it is a player's
                 // first quarter of a second, and the bit has to be on the window before the player shows
                 // it (see `A_WINDOW_COMING_MS`).
-                wait_for_noactivate_wake(A_WINDOW_COMING_MS);
+                wait_for_noactivate_wake(Some(A_WINDOW_COMING_MS));
             } else {
                 // Nothing is playing: the wait is the player's own start, which is what
-                // signals this thread rather than a clock.
-                wait_for_noactivate_wake(NOACTIVATE_IDLE_WAIT_MS);
+                // signals this thread rather than a clock (see `set_noactivate_for_process`).
+                wait_for_noactivate_wake(None);
             }
         }
 
@@ -581,8 +581,8 @@ pub(super) fn ensure_noactivate_monitor() {
     });
 }
 
-/// How long the monitor thread waits while nothing is playing, which is a bound on how long
-/// it takes to notice the run ending rather than a cadence anything is kept in step at.
+/// How long the monitor falls back to waiting when the wake event could not be created: the
+/// bounded wait that lets the thread notice the run ending when there is no event to be woken on.
 pub(super) const NOACTIVATE_IDLE_WAIT_MS: u64 = 500;
 
 /// How long the monitor waits before its next look at the player it follows: the start's own cadence
@@ -1005,21 +1005,25 @@ pub(super) fn noactivate_wake_handle() -> HANDLE {
     HANDLE(*NOACTIVATE_WAKE as *mut core::ffi::c_void)
 }
 
-/// Wait for a player's window to be handed over, or for `timeout_ms` to pass.
-pub(super) fn wait_for_noactivate_wake(timeout_ms: u64) {
+/// Wait for a player's window to be handed over, or for `timeout_ms` to pass; `None` waits until
+/// the monitor is woken, which is what an idle monitor does.
+pub(super) fn wait_for_noactivate_wake(timeout_ms: Option<u64>) {
     let handle = noactivate_wake_handle();
     if handle.0.is_null() {
         // An event that could not be created is not one to wait on: a failed wait returns
         // at once, and a thread that returned at once every time is a thread spinning on a
-        // machine that has no event. What is left is the sleep this was before there was an
-        // event at all, which costs the wakeups it always did and nothing more.
-        std::thread::sleep(Duration::from_millis(timeout_ms));
+        // machine that has no event. What is left is the sleep fallback, capped at the idle
+        // wait so even an untimed wait still notices the run ending.
+        std::thread::sleep(Duration::from_millis(
+            timeout_ms.unwrap_or(NOACTIVATE_IDLE_WAIT_MS),
+        ));
         return;
     }
 
+    let timeout_ms = timeout_ms.map_or(u32::MAX, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
     // A failed wait is the timeout's, and it leaves the caller doing what it would have done
     // anyway: looking at the process it is watching.
-    let _ = unsafe { WaitForSingleObject(handle, timeout_ms as u32) };
+    let _ = unsafe { WaitForSingleObject(handle, timeout_ms) };
 }
 
 /// Wake the monitor thread: a player is playing, and the window it draws in is the

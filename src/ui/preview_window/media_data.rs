@@ -92,6 +92,12 @@ pub(super) fn video_geometry_cache(
     }
 }
 
+/// Give the probed geometries back, which is what the away timer asks for (see `app::away_flush`):
+/// the next film is probed again when it is hovered.
+pub(crate) fn clear_video_geometry_cache() {
+    video_geometry_cache().clear();
+}
+
 /// Media data that can be either static or animated
 pub(super) struct MediaData {
     /// Frames behind an `Arc` so a frame handed over by the image cache is the same
@@ -429,15 +435,19 @@ impl MediaData {
 
     /// How much of this media's frames may be held at once.
     ///
-    /// **A pinned picture is held whole up to the budget the tray's `Performance → Memory → Animated
-    /// WEBP` row names**, which is what leaves the run it decoded the single source of truth a drag,
-    /// a click and a release all read: a run that fits is decoded once and every frame of it stays,
+    /// **A pinned picture's frames and the index built beside them share one budget**, the tray's
+    /// `Performance → Memory → Animated WEBP` row: what the index holds is left out of the room
+    /// this run has (see `pin_index::held_bytes`), and what this run holds is left out of the room
+    /// the index starts with (see `pin_index::index_room`). A pinned picture is held whole up to
+    /// that room, which is what leaves the run it decoded the single source of truth a drag, a
+    /// click and a release all read: a run that fits is decoded once and every frame of it stays,
     /// so a frame a hand names is a playhead put down on it rather than a decode begun again (see
     /// `show_the_frame_of` and `retained_room`'s counterpart in `pin_index`, which reads a run this
     /// one cannot hold). A hover keeps the constant, since a hover is never dragged.
     pub(super) fn retained_room(&self) -> usize {
         if self.media_type.is_animation() && super::pinned() {
             crate::config::config::animated_webp_budget_bytes()
+                .saturating_sub(pin_index::held_bytes())
         } else {
             ANIMATION_RETAINED_BYTES
         }
@@ -1146,21 +1156,6 @@ pub(super) fn current_media_kind() -> Option<PreviewType> {
 /// the picture the document saved — so past this the preview comes down and the
 /// file is left alone.
 pub(super) const OFFICE_RENDER_WAIT_SECS: u64 = 25;
-
-/// How long the pointer has to have been on a file before an engine is asked to come up for it.
-///
-/// An engine's launch is a second or more, and an engine that is up is what the first hover of a
-/// session on a document of its kind is otherwise paying for: the ask is made while the hover
-/// waits, so that the start overlaps what it is waiting for rather than following it (see
-/// `warm_engines_for`).
-///
-/// What the wait is for is the pointer rather than the engine. A hand crossing a folder is on a
-/// new file every few dozen milliseconds, and what a hover is about is the file it comes to rest
-/// on: an engine asked for on every file a sweep touches would be a machine full of
-/// applications for a folder nobody looked at. A sixth of a second is long enough for a hand
-/// that was going somewhere else to be somewhere else, and short enough that a hand that stopped
-/// has the engine starting before it has finished looking at the file.
-pub(super) const WARM_SETTLE_MS: Duration = Duration::from_millis(150);
 
 /// An SVG document as `MediaData`: a kind, and no frame at all, because the engine draws
 /// it in a window of its own.

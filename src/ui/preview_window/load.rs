@@ -187,8 +187,9 @@ fn sized_picture(
         img
     };
 
-    let rgba = resized.to_rgba8();
-    Some((rgba_to_bgra(rgba.as_raw()), width, height))
+    let mut rgba = resized.into_rgba8().into_raw();
+    rgba_to_bgra_in_place(&mut rgba);
+    Some((rgba, width, height))
 }
 
 /// A decoded picture turned the way its EXIF orientation says it is stored.
@@ -498,13 +499,9 @@ pub(super) fn load_magick_picture(
         image
     };
 
-    let rgba = resized.to_rgba8();
-    let frame = Arc::new(ImageFrame::new(
-        rgba_to_bgra(rgba.as_raw()),
-        target_width,
-        target_height,
-        0,
-    ));
+    let mut rgba = resized.into_rgba8().into_raw();
+    rgba_to_bgra_in_place(&mut rgba);
+    let frame = Arc::new(ImageFrame::new(rgba, target_width, target_height, 0));
 
     if let Some(key) = cache_key {
         image_cache_put(key, Arc::clone(&frame));
