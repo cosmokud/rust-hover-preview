@@ -398,6 +398,11 @@ pub(crate) struct SeamFacts {
     toggle_presses: AtomicU32,
     /// Wheel notches the run's one wheel hook has seen (see `WHEEL_TICKS`).
     wheel_ticks: AtomicU64,
+    /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
+    pin_press_seq: AtomicU64,
+    /// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
+    /// `PIN_PRESS_ANSWERED_SEQ`).
+    pin_press_answered_seq: AtomicU64,
     /// Whether a browse dialog is a listing the app previews a file in (see
     /// `BROWSE_DIALOG_PREVIEWS`): the run's rather than a block's, a setting being one setting for
     /// every window of the run.
@@ -440,6 +445,8 @@ impl SeamFacts {
             pin_main_down: AtomicU32::new(0),
             toggle_presses: AtomicU32::new(0),
             wheel_ticks: AtomicU64::new(0),
+            pin_press_seq: AtomicU64::new(0),
+            pin_press_answered_seq: AtomicU64::new(0),
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
@@ -787,8 +794,16 @@ pub(crate) fn a_block_can_be_had() -> bool {
 /// Count one press of the pin key, in every block the run has standing: what a press means is each
 /// window's own, so the tray counts it for all of them and only the blocks a viewer stands in (see
 /// `PIN_PRESSES`).
+///
+/// **The press is numbered before it is counted, and the hook's wait is woken.** A cold press with
+/// nothing hovered is answered with the file under the pointer by the hook loop, and the preview loop
+/// waits for that answer before taking the name (see `PIN_PRESS_SEQ` and `PIN_PRESS_ANSWERED_SEQ`):
+/// the number going up first is what makes a drained press one the answer can be compared with, and
+/// the wake is what lets a held-back hook sleep between presses rather than poll for one.
 pub(crate) fn note_a_pin_press() {
+    PIN_PRESS_SEQ.fetch_add(1, Ordering::AcqRel);
     count_a_pin_press_in(asked_blocks());
+    wake_tray();
 }
 
 /// Count one press of the pin key in `blocks` (see `note_a_pin_press`).
@@ -2771,6 +2786,20 @@ pub(crate) fn tray_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
+/// Wake the hook where it stands, without a message: what a pin-key press counted on a hook's own
+/// thread asks for (see `note_a_pin_press`), and what a config change the hook has not looked at
+/// yet asks for too.
+///
+/// The wait this ends is the hook loop's own (see `wait_for_the_tray`): a press is answered on the
+/// loop's next turn, and a loop sitting out its held-back sleep would otherwise answer it up to a
+/// second late.
+pub(crate) fn wake_tray() {
+    // Safety: an event created once for the process, signalled: nothing here is dereferenced.
+    unsafe {
+        let _ = SetEvent(tray_channel_event());
+    }
+}
+
 /// Tell the tray side something, and wake it where it stands, answering whether the message was
 /// carried — as `send_preview_here` answers for the other direction.
 ///
@@ -3433,6 +3462,21 @@ pub(crate) fn take_the_models_notch() -> Option<((i32, i32), i32)> {
     Some(((edge(0), edge(16)), notches))
 }
 
+/// The monotonic number of the last pin-key press counted (see `note_a_pin_press`).
+///
+/// **`PIN_PRESSES` cannot say whether a press has been answered**, because the preview loop swaps the
+/// count to zero as it drains it: a cold press drained before the Explorer hook has named the file under
+/// the pointer is a press with nothing to pin, and the hook names it a tick later. A number only ever
+/// added to can: the hook counts the press beside it and notes the number it answered with the pointer's
+/// file (see `PIN_PRESS_ANSWERED_SEQ`), so the loop waits for an answer covering the press it has taken
+/// instead of taking an empty pointer file and dropping the press.
+pub(crate) static PIN_PRESS_SEQ: RunFact<AtomicU64> = RunFact::of(|facts| &facts.pin_press_seq);
+
+/// The last `PIN_PRESS_SEQ` the Explorer hook answered with the file under the pointer (see
+/// `note_pin_press_answered`).
+pub(crate) static PIN_PRESS_ANSWERED_SEQ: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.pin_press_answered_seq);
+
 /// Pin-key presses seen since this was last drained, one per press of the key or of the mouse button it
 /// is bound to.
 ///
@@ -3474,6 +3518,30 @@ pub(crate) fn wheel_ticks_seen() -> u64 {
 /// Pin-key presses since this was last called (see `PIN_PRESSES`).
 pub(crate) fn take_presses() -> u32 {
     PIN_PRESSES.swap(0, Ordering::AcqRel)
+}
+
+/// The number of the last pin-key press counted (see `PIN_PRESS_SEQ`).
+pub(crate) fn pin_press_seq() -> u64 {
+    PIN_PRESS_SEQ.load(Ordering::Acquire)
+}
+
+/// The last press the Explorer hook answered with the pointer's file (see `PIN_PRESS_ANSWERED_SEQ`).
+pub(crate) fn pin_press_answered_seq() -> u64 {
+    PIN_PRESS_ANSWERED_SEQ.load(Ordering::Acquire)
+}
+
+/// Note that the Explorer hook has answered the press numbered `seq` with the pointer's file (see
+/// `PIN_PRESS_ANSWERED_SEQ`).
+pub(crate) fn note_pin_press_answered(seq: u64) {
+    PIN_PRESS_ANSWERED_SEQ.store(seq, Ordering::Release);
+}
+
+/// Put `count` drained pin-key presses back on the serving block's count (see `take_presses` and
+/// `PIN_PRESSES`): the preview loop took the press before the Explorer hook had answered it with a file,
+/// so it gives the count back and takes it again on the tick the hook's answer wakes (see
+/// `PIN_PRESS_SEQ`).
+pub(crate) fn requeue_presses(count: u32) {
+    PIN_PRESSES.fetch_add(count, Ordering::AcqRel);
 }
 
 /// Whether a pin-key press has been counted and the viewer has not drained it yet (see
@@ -5128,5 +5196,45 @@ mod tests {
         assert_eq!(cursor_preview_hover(), all);
 
         publish_preview_cursor_hover(previous);
+    }
+
+    /// **A press is numbered before it is counted, and its answer is a number of its own.** A cold press
+    /// drained before the Explorer hook has answered is one the preview loop puts back rather than one it
+    /// pins nothing with: the count it gives back lands on the serving block, and the answer is noted
+    /// against the press's number (see `PIN_PRESS_SEQ`, `note_pin_press_answered` and `requeue_presses`).
+    ///
+    /// The facts are this process's own copy in a test (see `LOCAL_FACTS`), so every number here is read
+    /// against what it was before the call: another test in this binary may count a press beside it.
+    #[test]
+    fn a_pin_press_is_numbered_and_its_answer_covers_the_press_it_answers() {
+        let seq_before = pin_press_seq();
+        let answered_before = pin_press_answered_seq();
+        assert!(
+            answered_before <= seq_before,
+            "no press is answered before it was counted"
+        );
+
+        note_a_pin_press();
+        let counted = pin_press_seq();
+        assert!(
+            counted > seq_before,
+            "a counted press is a number the answer can name"
+        );
+
+        note_pin_press_answered(counted);
+        assert!(
+            pin_press_answered_seq() >= counted,
+            "the hook's answer covers the press it answered"
+        );
+
+        // The serving block is where the count lives, and putting a drained press back lands there.
+        let block = the_serving_facts();
+        let held = PIN_PRESSES.in_block(block).load(Ordering::Acquire);
+        requeue_presses(2);
+        assert!(
+            PIN_PRESSES.in_block(block).load(Ordering::Acquire) >= held + 2,
+            "the drained press is back on the count it was taken from"
+        );
+        let _ = take_presses();
     }
 }

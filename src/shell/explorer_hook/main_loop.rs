@@ -187,46 +187,6 @@ pub fn run_explorer_hook() {
             }
         }
 
-        if let Some(until) = session.explorer_probe_backoff_until {
-            if Instant::now() < until {
-                // The one thing still watched for is the cursor leaving the file
-                // the preview is of: that would leave a preview describing a file
-                // the pointer is no longer on, which is worse than no preview. A
-                // pointer that stays is answered with what it already has.
-                unsafe {
-                    let mut cursor_pos = POINT::default();
-                    if GetCursorPos(&mut cursor_pos).is_ok() {
-                        let dpi = monitor_dpi_from_point(cursor_pos.x, cursor_pos.y);
-                        let threshold = session.pointer_pause.move_threshold_px(false, dpi);
-
-                        if (cursor_pos.x - session.last_cursor_pos.x).abs() > threshold
-                            || (cursor_pos.y - session.last_cursor_pos.y).abs() > threshold
-                        {
-                            session.last_cursor_pos = cursor_pos;
-
-                            if session.last_file.is_some() {
-                                hide_preview();
-                                session.clear_mouse_hover();
-                                session.hover_start = None;
-                            }
-                        }
-                    }
-                }
-
-                crate::app::seam::publish_pin_listing_item_focused(false);
-                crate::app::seam::wait_for_the_tray(MEDIUM_SLEEP_MS);
-                continue;
-            }
-
-            session.explorer_probe_backoff_until = None;
-            // The pause is not a place a hover resumes from: whatever the cursor is
-            // over when it ends has to be probed as something new.
-            session.hover_start = Some(Instant::now());
-            session.stationary_hover_probe_done = false;
-            session.current_state = read_explorer_state();
-            session.last_state_check = Instant::now();
-        }
-
         let config = cached_config.current();
         // The mode gates *invocation* here and nowhere else in the machinery: a hover is raised
         // only where the mode allows one and its toggle gate is on, and the pointer file is
@@ -287,6 +247,75 @@ pub fn run_explorer_hook() {
         let the_key_takes_the_pin_down = preview_enabled && !previews_allowed;
         let pin_may_stand = a_pin_may_stand(pin_enabled) && !the_key_takes_the_pin_down;
 
+        // **A counted pin press is answered here, on every branch of the tick.** The preview loop
+        // drains `PIN_PRESSES` and, where nothing on screen can be promoted, waits for the hook's
+        // answer before taking the pointer's file (see `PIN_PRESS_SEQ`): the hook is what resolves
+        // the file under the hand, so a press the hook has not answered is one the viewer puts back
+        // rather than pins nothing with. Answering before the probe-backoff and held-back branches
+        // below is what makes a press answered whichever of them the tick would take.
+        //
+        // A standing pin is answered without touching the pointer: the press toggles or closes the
+        // pin, and the file under the pointer is no part of that. Otherwise the file is resolved
+        // only when the pointer is over a listing the app answers for, so a press over another
+        // program or the desktop costs no UI Automation walk at all (see
+        // `a_listing_is_previewed`), and no file is named when no pin may stand. The answer is
+        // always noted and the loop woken, even where nothing was published: a press must not be
+        // left outstanding for the viewer to put back for ever.
+        let press_seq = crate::app::seam::pin_press_seq();
+        if press_seq != crate::app::seam::pin_press_answered_seq() {
+            let pin_is_up = crate::app::seam::the_pin_is_up();
+            if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
+                let under_the_pointer = pin_may_stand
+                    .then(read_pointer)
+                    .flatten()
+                    .filter(|pointer| is_cursor_over_explorer_full(pointer.window))
+                    .and_then(|pointer| get_file_under_cursor(&mut resolver, &pointer));
+                crate::app::seam::publish_the_pointer_file(under_the_pointer.as_deref());
+            }
+            crate::app::seam::note_pin_press_answered(press_seq);
+            crate::app::seam::wake_preview_loop();
+        }
+
+        if let Some(until) = session.explorer_probe_backoff_until {
+            if Instant::now() < until {
+                // The one thing still watched for is the cursor leaving the file
+                // the preview is of: that would leave a preview describing a file
+                // the pointer is no longer on, which is worse than no preview. A
+                // pointer that stays is answered with what it already has.
+                unsafe {
+                    let mut cursor_pos = POINT::default();
+                    if GetCursorPos(&mut cursor_pos).is_ok() {
+                        let dpi = monitor_dpi_from_point(cursor_pos.x, cursor_pos.y);
+                        let threshold = session.pointer_pause.move_threshold_px(false, dpi);
+
+                        if (cursor_pos.x - session.last_cursor_pos.x).abs() > threshold
+                            || (cursor_pos.y - session.last_cursor_pos.y).abs() > threshold
+                        {
+                            session.last_cursor_pos = cursor_pos;
+
+                            if session.last_file.is_some() {
+                                hide_preview();
+                                session.clear_mouse_hover();
+                                session.hover_start = None;
+                            }
+                        }
+                    }
+                }
+
+                crate::app::seam::publish_pin_listing_item_focused(false);
+                crate::app::seam::wait_for_the_tray(MEDIUM_SLEEP_MS);
+                continue;
+            }
+
+            session.explorer_probe_backoff_until = None;
+            // The pause is not a place a hover resumes from: whatever the cursor is
+            // over when it ends has to be probed as something new.
+            session.hover_start = Some(Instant::now());
+            session.stationary_hover_probe_done = false;
+            session.current_state = read_explorer_state();
+            session.last_state_check = Instant::now();
+        }
+
         if previews_held_back {
             // The reset always runs, so its one-shot is spent even where the hide itself is
             // dropped for an owed cold pin press below: a hide not sent here is not replayed later
@@ -310,16 +339,21 @@ pub fn run_explorer_hook() {
             if !pin_may_stand && pin_is_up {
                 request_pin_end();
             }
-            // **A run with no hovers still has a file under a hand, and still has a pin key.** What the
-            // viewer is owed is that file and nothing else — it builds the pin from it, measuring the box
-            // itself — so the pointer is read here and resolved, and the answer is published rather than
-            // kept: a name left standing is a press with nothing under it pinning the file the last press
-            // was over (see `take_the_pointer_file`). The rest of the tick is a hover's, and there is none.
-            let under_the_pointer = pin_may_stand
-                .then(read_pointer)
-                .flatten()
-                .and_then(|pointer| get_file_under_cursor(&mut resolver, &pointer));
-            crate::app::seam::publish_the_pointer_file(under_the_pointer.as_deref());
+            // **Explorer's state is re-read on the ladder's own clock here too.** This is what keeps
+            // the away clock (`app::afk`) advancing and the sleep below paced by the window the user
+            // is actually in while previews are held back: without it `AWAY` stopped while `Pin Mode
+            // Only` or `Enable Preview` off sat in this branch.
+            let (_, state_recheck_ms) = explorer_pace(session.current_state, tick_ms);
+            if session.last_state_check.elapsed() > Duration::from_millis(state_recheck_ms) {
+                let was = session.current_state;
+                session.current_state = read_explorer_state();
+                session.last_state_check = Instant::now();
+                if session.current_state == ExplorerState::HiddenByForeground
+                    && was != session.current_state
+                {
+                    note_the_window_that_hides_the_shell();
+                }
+            }
             // **A standing pin is followed on a held-back tick too, so this tick falls through to
             // the pin's own below rather than ending here.** The pin-up tick is the only place
             // `Update Preview` follows a pick (a click, the keyboard, the listing's selection, a
@@ -330,17 +364,25 @@ pub fn run_explorer_hook() {
             // is followed nowhere; a pin that is not up has no tick to fall through to (see
             // `a_standing_pin_is_followed`).
             if !a_standing_pin_is_followed(pin_may_stand, pin_is_up) {
-                // A held key has to be noticed the moment it is released, so the poll stays quick while the
-                // trigger is what is holding previews back, and slows down only when previews are turned off
-                // outright. **A run with a pin key is never one of those**: the pointer is resolved every tick
-                // above, so the name a press is answered with is at most one tick old, and a long sleep would be
-                // a press answered half a second late with whatever was under the hand when it began.
+                // **A pin closed under held-back previews is drained here rather than left latched.**
+                // The hover machinery is reset on every held-back tick already (see
+                // `reset_for_hold_back`), so there is nothing for `reset_for_pin_resume` to clear; a
+                // flag left standing would instead apply that resume — a handed-off one included —
+                // to whatever the pointer is on when previews are switched back on.
+                if take_pin_resumed() {
+                    let _ = take_pin_handed_off();
+                }
+                // **No previews is no reason to poll for a press.** The pointer file is resolved by
+                // the responder above on the press itself, and the wait below is the Explorer
+                // state's pace floored at the long sleep: a press counts and wakes this loop through
+                // `note_a_pin_press` (see `wake_tray`), and a config change wakes it too, so a
+                // held-back run costs one window-state look per long sleep rather than a pointer
+                // resolution every tick.
                 crate::app::seam::publish_pin_listing_item_focused(false);
-                crate::app::seam::wait_for_the_tray(if previews_allowed && !pin_may_stand {
-                    LONG_SLEEP_MS
-                } else {
-                    tick_ms
-                });
+                crate::app::seam::wait_for_the_tray(held_back_sleep_ms(
+                    session.current_state,
+                    tick_ms,
+                ));
                 continue;
             }
             // Followed: fall through to the pin's own tick below, which waits its tick at its end.
@@ -1951,6 +1993,16 @@ pub(super) fn a_pin_may_stand(pin_enabled: bool) -> bool {
 /// held-back tick is the whole tick, as it was (see `previews_are_held_back`).
 pub(super) fn a_standing_pin_is_followed(pin_may_stand: bool, pin_is_up: bool) -> bool {
     pin_may_stand && pin_is_up
+}
+
+/// The sleep a held-back tick takes when no standing pin is followed: the Explorer state's own
+/// pace, floored at `LONG_SLEEP_MS`. A held-back run has no hover to raise or pointer item to
+/// resolve on a clock — a pin press wakes the wait on the press itself (see `wake_tray`) — so the
+/// only things left on the clock are the trigger key's release and the away timer, and the state
+/// ladder paces both: 500 ms while an Explorer window is reachable, minimized or hidden behind the
+/// window in front, and `DEEP_SLEEP_MS` with no Explorer window open at all.
+pub(super) fn held_back_sleep_ms(state: ExplorerState, tick_ms: u64) -> u64 {
+    explorer_pace(state, tick_ms).0.max(LONG_SLEEP_MS)
 }
 
 /// Write down who is in front when the gate decides that no listing can be reached: the window, its

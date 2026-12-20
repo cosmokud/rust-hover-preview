@@ -102,3 +102,36 @@ fn a_hold_back_hide_is_dropped_while_a_counted_pin_press_is_undrained() {
         "once the press is drained the held-back hide is taken as before"
     );
 }
+
+/// **A held-back run sleeps on the Explorer state's ladder, floored at the long sleep.** `Pin Mode
+/// Only` and a run with `Enable Preview` off no longer poll the pointer every tick: a press wakes
+/// the hook's wait through `note_a_pin_press` (see `wake_tray`), so the wait between presses is the
+/// one the window state answers with — 500 ms while an Explorer window is reachable, minimized or
+/// hidden behind the window in front, and 1000 ms when no Explorer window is open at all.
+#[test]
+fn a_held_back_tick_sleeps_at_the_long_sleep_floor_or_the_deep_row() {
+    for (state, expected) in [
+        (ExplorerState::ActiveFocus, 500),
+        (ExplorerState::VisibleNotFocused, 500),
+        (ExplorerState::AllMinimized, 500),
+        (ExplorerState::HiddenByForeground, 500),
+        (ExplorerState::NoExplorerWindows, 1000),
+    ] {
+        assert_eq!(
+            held_back_sleep_ms(state, 15),
+            expected,
+            "{state:?} sleeps the held-back pace"
+        );
+    }
+
+    assert_eq!(
+        held_back_sleep_ms(ExplorerState::NoExplorerWindows, 600),
+        1000,
+        "the deep row is the state's own pace, not a floor over the tick"
+    );
+    assert_eq!(
+        held_back_sleep_ms(ExplorerState::ActiveFocus, 600),
+        600,
+        "and a tick longer than the floor is still the tick"
+    );
+}

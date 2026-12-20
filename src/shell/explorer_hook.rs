@@ -143,6 +143,8 @@ use main_loop::a_standing_pin_is_followed;
 #[cfg(test)]
 pub(crate) use main_loop::answer_what_the_preview_side_asked;
 #[cfg(test)]
+use main_loop::held_back_sleep_ms;
+#[cfg(test)]
 use main_loop::previews_are_held_back;
 pub use main_loop::run_explorer_hook;
 pub(crate) use probe_trace::window_class_of;

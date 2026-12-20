@@ -536,6 +536,7 @@ fn watch_the_configuration() {
         if !app::detach::is_detached() {
             last_gen = app::seam::bump_config_generation();
             app::seam::send_preview(app::seam::PreviewMessage::ConfigChanged);
+            app::seam::wake_tray();
         }
 
         // Lock released first: the message a publish sends locks `CONFIG` again.

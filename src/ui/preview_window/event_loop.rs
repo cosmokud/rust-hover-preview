@@ -907,6 +907,7 @@ pub fn run_preview_window() {
             // The key is drained whether or not it is watched, so that a press made while the
             // feature was off is not acted on when it comes back on.
             let pin_presses = crate::app::seam::take_presses();
+            let press_seq = crate::app::seam::pin_press_seq();
             if pin_presses > 0 && pin_invocation_allowed() {
                 let foreground = GetForegroundWindow();
                 let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
@@ -1065,6 +1066,17 @@ pub fn run_preview_window() {
                             );
                         }
                     }
+                } else if crate::app::seam::pin_press_answered_seq() < press_seq {
+                    // **A cold press waits for the hook's answer before taking the pointer's file.**
+                    // The hook resolves the file under the hand (see `PIN_PRESS_SEQ` and
+                    // `PIN_PRESS_ANSWERED_SEQ`): a press drained before the hook has answered it is
+                    // one the pointer file cannot name yet, so the count is put back and taken
+                    // again on the tick the hook's answer wakes this loop (see
+                    // `requeue_presses`), rather than spending the press on an empty name. No pin
+                    // is up, nothing on screen is being promoted, the shortcuts gate has passed
+                    // and the cold road is allowed — this branch is reached only where the press
+                    // would have been a cold take-up.
+                    crate::app::seam::requeue_presses(pin_presses);
                 } else if let Some(path) = take_the_cold_pins_file() {
                     // **A press with nothing on screen names the file under the hand**, and the hook
                     // is what wrote that name down: the pointer is resolved by the side that watches

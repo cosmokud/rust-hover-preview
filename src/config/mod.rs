@@ -16,7 +16,8 @@ pub(crate) fn snapshot() -> config::AppConfig {
 }
 
 /// Mutate `CONFIG`, persist `config.ini`, bump cross-process config generation, and dispatch
-/// `PreviewMessage::ConfigChanged` (waking the viewer loop). Lock drops before seam notifications.
+/// `PreviewMessage::ConfigChanged` (waking the viewer loop and the Explorer hook). Lock drops
+/// before seam notifications.
 pub(crate) fn commit_config<R>(mutate: impl FnOnce(&mut config::AppConfig) -> R) -> R {
     let result = {
         let mut cfg = crate::CONFIG.lock().unwrap_or_else(|e| e.into_inner());
@@ -26,6 +27,7 @@ pub(crate) fn commit_config<R>(mutate: impl FnOnce(&mut config::AppConfig) -> R)
     };
     seam::bump_config_generation();
     seam::send_preview(PreviewMessage::ConfigChanged);
+    seam::wake_tray();
     result
 }
 
