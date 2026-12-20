@@ -2672,23 +2672,23 @@ fn a_sound_has_no_transport_strip_and_no_caption() {
     // of its window, and the pin's own window is the one on top for as long as any strip of
     // its chrome is showing (see `pin_overlay_chrome`).
     assert!(pin_transport_kind(Some(MediaType::NativeVideo)));
-    assert!(pin_hides_chrome(Some(MediaType::NativeVideo), false));
+    assert!(pin_hides_chrome(Some(MediaType::NativeVideo), false, true));
     assert!(pin_transport_kind(Some(MediaType::Video)));
-    assert!(pin_hides_chrome(Some(MediaType::Video), false));
-    assert!(!pin_hides_chrome(None, false));
+    assert!(pin_hides_chrome(Some(MediaType::Video), false, true));
+    assert!(!pin_hides_chrome(None, false, true));
 
     assert!(
         !pin_transport_kind(Some(MediaType::Audio)),
         "a sound's controls are the card's, drawn on the card's own row"
     );
     assert!(
-        !pin_hides_chrome(Some(MediaType::Audio), false),
+        !pin_hides_chrome(Some(MediaType::Audio), false, true),
         "and it is given no caption to hide, so its chrome never comes or goes"
     );
 
     // The card is its own size and is not framed into one either way (see `pin_frame`).
-    assert_eq!(pin_frame(Some(MediaType::Audio)), PinFrame::None);
-    assert!(!pin_overlay_chrome(Some(MediaType::Audio), false));
+    assert_eq!(pin_frame(Some(MediaType::Audio), true), PinFrame::None);
+    assert!(!pin_overlay_chrome(Some(MediaType::Audio), false, true));
 
     // And those three facts together are what says "this pin is showing a sound's card",
     // which is the gate every question about the card's controls is behind (see
@@ -2715,38 +2715,51 @@ fn the_chrome_is_drawn_over_the_media_of_the_kinds_this_app_draws_itself() {
         MediaType::NativeVideo,
         MediaType::Video,
     ] {
-        assert!(pin_overlay_chrome(Some(kind), false), "{kind:?}");
-        assert!(pin_overlay_chrome(Some(kind), true), "{kind:?}");
+        assert!(pin_overlay_chrome(Some(kind), false, true), "{kind:?}");
+        assert!(pin_overlay_chrome(Some(kind), true, true), "{kind:?}");
     }
 
     // The kinds that keep their chrome in bands around the media: a page that is laid out to
-    // whatever box it is given, a sound's card, a page of HTML the browser runs — the last of which
-    // is a window standing in front of the pin rather than a picture under its chrome — and a
-    // pinned PDF, whose band is Chromium's viewer: chrome painted over that band is chrome under a
-    // live window of somebody else's, and a layered window's pixels can never come out above one
-    // (see `pin_frame`, which is what answers a document's frame and so its bands).
-    for kind in [
-        MediaType::Text,
-        MediaType::Archive,
-        MediaType::Audio,
-        MediaType::Pdf,
-    ] {
-        assert!(!pin_overlay_chrome(Some(kind), false), "{kind:?}");
-        assert!(!pin_overlay_chrome(Some(kind), true), "{kind:?}");
+    // whatever box it is given, a sound's card, and a page of HTML the browser runs — the last of
+    // which is a window standing in front of the pin rather than a picture under its chrome.
+    for kind in [MediaType::Text, MediaType::Archive, MediaType::Audio] {
+        assert!(!pin_overlay_chrome(Some(kind), false, true), "{kind:?}");
+        assert!(!pin_overlay_chrome(Some(kind), true, true), "{kind:?}");
     }
+    // A PDF is the one document whose chrome depends on the mode the pin stands in: Full Mode
+    // hands the band to Chromium's viewer, whose live window a layered window can never paint
+    // over, so the caption keeps to strips around it; Preview Mode draws the single raster page
+    // the hover shows, a picture whose chrome floats over it like any other picture's (see
+    // `pin_frame`, which answers a document's frame and so its bands).
+    assert!(
+        !pin_overlay_chrome(Some(MediaType::Pdf), false, true),
+        "a Full Mode PDF's band is Chromium's viewer"
+    );
+    assert!(
+        !pin_overlay_chrome(Some(MediaType::Pdf), true, true),
+        "and its chrome is in strips whether page_runs says so or not"
+    );
+    assert!(
+        pin_overlay_chrome(Some(MediaType::Pdf), false, false),
+        "a Preview Mode PDF is a shaped raster page with its chrome drawn over it"
+    );
+    assert!(
+        pin_overlay_chrome(Some(MediaType::Pdf), true, false),
+        "and page_runs changes nothing for a kind the browser does not draw"
+    );
     for kind in [MediaType::EngineSvg, MediaType::EngineFont] {
         assert!(
-            pin_overlay_chrome(Some(kind), false),
+            pin_overlay_chrome(Some(kind), false, true),
             "{kind:?} is a picture the pin draws through the Shell's thumbnail"
         );
         assert!(
-            !pin_overlay_chrome(Some(kind), true),
+            !pin_overlay_chrome(Some(kind), true, true),
             "{kind:?} is also a page of HTML, which runs and holds the band itself"
         );
     }
 
-    assert!(!pin_overlay_chrome(None, false));
-    assert!(!pin_overlay_chrome(None, true));
+    assert!(!pin_overlay_chrome(None, false, true));
+    assert!(!pin_overlay_chrome(None, true, true));
 }
 
 /// The caption's popup is the two kinds the Shell composes into the pin and no other, it joins the

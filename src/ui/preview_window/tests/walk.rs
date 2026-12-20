@@ -671,7 +671,7 @@ fn the_mark_is_drawn_wherever_a_frame_is() {
              not draw does not become hideable the moment the user hides films"
     );
     assert_eq!(
-        pin_frame(Some(MediaType::Unplayable)),
+        pin_frame(Some(MediaType::Unplayable), true),
         PinFrame::Shaped,
         "a square of its own is a shape a window scales both sides of"
     );

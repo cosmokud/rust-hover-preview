@@ -1899,7 +1899,7 @@ fn a_cold_pins_box_is_the_files_own_size_under_the_scaling_row() {
         bounds,
         dpi,
         pin_transport_kind(Some(MediaType::StaticImage)),
-        pin_overlay_chrome(Some(MediaType::StaticImage), false),
+        pin_overlay_chrome(Some(MediaType::StaticImage), false, true),
         pinned_caption_height(dpi, Some(MediaType::StaticImage)),
     );
     assert_eq!(
@@ -1962,7 +1962,7 @@ fn a_cold_page_is_laid_out_at_the_scaling_share_of_the_room() {
         bounds,
         dpi,
         pin_transport_kind(Some(MediaType::Text)),
-        pin_overlay_chrome(Some(MediaType::Text), false),
+        pin_overlay_chrome(Some(MediaType::Text), false, true),
         pinned_caption_height(dpi, Some(MediaType::Text)),
     );
 
@@ -2012,11 +2012,12 @@ fn a_cold_page_is_laid_out_at_the_scaling_share_of_the_room() {
     at(PreviewScale::FitToScreen, PreviewScale::Percent(75));
     let pdf_three_quarters = a_cold_pins_box(&document, pdf_shape, bounds, dpi);
 
+    let document_is_full = the_take_ups_document_mode();
     let room = pinned_room(
         bounds,
         dpi,
         pin_transport_kind(Some(MediaType::Pdf)),
-        pin_overlay_chrome(Some(MediaType::Pdf), false),
+        pin_overlay_chrome(Some(MediaType::Pdf), false, document_is_full),
         pinned_caption_height(dpi, Some(MediaType::Pdf)),
     );
     assert_eq!(
@@ -2039,6 +2040,57 @@ fn a_cold_page_is_laid_out_at_the_scaling_share_of_the_room() {
     at(
         crate::config::config::DEFAULT_TEXT_SCALE,
         crate::config::config::DEFAULT_EBOOK_SCALE,
+    );
+
+    stand_pin(previous_pin);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// **A cold pin of a PDF in Preview Mode is boxed as a shaped page with its chrome over it.**
+///
+/// A solo pin mode with `Full Mode in Solo Pin Mode` off starts a fresh document pin as the fast
+/// single page this app draws itself — the Preview Mode `a_cold_pins_kind_of` anticipates as a
+/// `Pdf` page — so the box a cold press measures has to use that same mode: the chrome floats
+/// over the page (the whole display is the page's room) and the page's own 3:4 shape fits it.
+#[test]
+fn a_cold_preview_mode_pdf_pin_is_boxed_as_a_shaped_page() {
+    let _room = the_room_to_itself();
+    let _reader = PdfFullMode::stood_at(false);
+    clear_the_next_pins_document_mode();
+    let previous_pin = take_pin_for_a_test();
+
+    let folder = std::env::temp_dir().join("rust-hover-preview-cold-pin-preview-pdf");
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let document = folder.join("a page.pdf");
+    std::fs::write(&document, b"%PDF-1.4 a page nothing has read").expect("a written document");
+
+    let bounds = ScreenBounds {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 800,
+    };
+    let dpi = TEST_DPI;
+    let shape = (600u32, 800u32);
+    let box_ = a_cold_pins_box(&document, shape, bounds, dpi);
+    let (width, height) = (box_.2 - box_.0, box_.3 - box_.1);
+
+    assert!(
+        pin_overlay_chrome(Some(MediaType::Pdf), false, the_take_ups_document_mode()),
+        "a Preview Mode PDF draws the single raster page with its chrome over it"
+    );
+    let ratio = width as f64 / height as f64;
+    let page = shape.0 as f64 / shape.1 as f64;
+    assert!(
+        (ratio - page).abs() < 0.01,
+        "the page keeps its own shape: {width}x{height} of {}x{}",
+        shape.0,
+        shape.1
+    );
+    assert_eq!(
+        ((box_.0 + box_.2) / 2, (box_.1 + box_.3) / 2),
+        ((bounds.left + bounds.right) / 2, (bounds.top + bounds.bottom) / 2),
+        "the page stands in the middle of the whole display's room, with no caption band taken off it"
     );
 
     stand_pin(previous_pin);

@@ -45,10 +45,10 @@ pub(super) const PIN_TRANSPORT_REPAINT_MS: u64 = 250;
 /// The rule under all three is the one thing a preview is never given: a bar. A picture, a
 /// video, a rendered page — anything whose pixels are the file's own shape — is resized by
 /// scaling the whole box, so its box can only ever be a box of its own shape and the media fills
-/// it exactly. A page that is *laid out* to the box it is given, like a document, needs no such
-/// rule: any box it is handed is a box it draws text into, so its edges move one at a time. And a
-/// sound's card is neither: it is its own size, and a window around it would only be a window
-/// with room in it.
+/// it exactly. A page that is *laid out* to the box it is given, like a page of text or a
+/// document Chromium's viewer holds in Full Mode, needs no such rule: any box it is handed is a
+/// box it draws into or fits its pages to, so its edges move one at a time. And a sound's card is
+/// neither: it is its own size, and a window around it would only be a window with room in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PinFrame {
     /// Shaped: every edge and corner scales both sides, keeping the media's shape.
@@ -59,7 +59,7 @@ pub(super) enum PinFrame {
     None,
 }
 
-pub(super) fn pin_frame(kind: Option<MediaType>) -> PinFrame {
+pub(super) fn pin_frame(kind: Option<MediaType>, document_is_full: bool) -> PinFrame {
     match kind {
         // A sound's card is its own size, and there is no box for it to grow into: it is moved by
         // its caption and its band, and it is not framed. A video is nothing like that, whoever is
@@ -76,15 +76,24 @@ pub(super) fn pin_frame(kind: Option<MediaType>) -> PinFrame {
         // a relaunch at the end of the drag to render it sharply at the size it settled on.
         Some(MediaType::Audio) => PinFrame::None,
         Some(MediaType::Video) | Some(MediaType::NativeVideo) => PinFrame::Shaped,
-        // **A document is poured into its box rather than scaled into it**, whatever draws it: a
-        // PDF's pages are fitted by Chromium's viewer at whatever box the viewer is handed, exactly
-        // as a page of text is poured by this app, so its edges move one at a time. It is also what
-        // gives a PDF its strips — the caption becomes a band above the viewer rather than chrome
-        // painted over a page, which is the one road a viewer standing in the band leaves (see
-        // `pin_overlay_chrome`).
-        Some(MediaType::Pdf)
-        | Some(MediaType::Text)
-        | Some(MediaType::Archive | MediaType::Peazip) => PinFrame::Free,
+        // **A document's frame follows the mode this pin is standing in, and it is the one kind
+        // whose answer the kind alone cannot give.** In Full Mode the band is Chromium's viewer:
+        // a PDF's pages are fitted by the viewer at whatever box it is handed, exactly as a page
+        // of text is poured by this app, so its edges move one at a time. It is also what gives a
+        // pinned document its strips — the caption becomes a band above the viewer rather than
+        // chrome painted over it, which is the one road a viewer standing in the band leaves (see
+        // `pin_overlay_chrome`). In Preview Mode the band is the single raster page this app
+        // draws itself, pixels of the page's own shape (the same page a hover shows), so a box of
+        // another shape is a page stretched out of shape — it keeps the shape it was drawn at
+        // and its edges scale both sides, like every other picture.
+        Some(MediaType::Pdf) => {
+            if document_is_full {
+                PinFrame::Free
+            } else {
+                PinFrame::Shaped
+            }
+        }
+        Some(MediaType::Text) | Some(MediaType::Archive | MediaType::Peazip) => PinFrame::Free,
         _ => PinFrame::Shaped,
     }
 }

@@ -1313,8 +1313,12 @@ pub(super) fn take_up_pinned_window_with_facts(
     // kind's answer is the kind's own (see `pin_overlay_chrome`).
     let page_runs = matches!(kind, Some(MediaType::EngineSvg | MediaType::EngineFont))
         && webview_preview::page_runs(path);
-    let overlay = pin_overlay_chrome(kind, page_runs);
-    let hides_chrome = pin_hides_chrome(kind, page_runs);
+    // `begin_a_take_up` above has just put the mode this pin starts in where the frame, the chrome
+    // and every road that asks whether the band is Chromium's read it from (see
+    // `the_pinned_document_is_full`).
+    let document_is_full = the_pinned_document_is_full();
+    let overlay = pin_overlay_chrome(kind, page_runs, document_is_full);
+    let hides_chrome = pin_hides_chrome(kind, page_runs, document_is_full);
     let caption = pinned_caption_height(dpi, kind);
 
     // A sound's card is not the box its hover was: a hover's card carries no
@@ -1504,7 +1508,7 @@ pub(super) fn take_up_pinned_window_with_facts(
         // carries a button even though nothing behind it can be told anything (see
         // `PinnedPreview::transport_controllable`).
         transport_controllable: is_played_picture(kind),
-        frame: pin_frame(kind),
+        frame: pin_frame(kind, document_is_full),
         overlay,
         hides_chrome,
         caption,
@@ -2704,11 +2708,16 @@ pub(super) fn a_cold_pins_box_of(
     let kind = a_cold_pins_kind_of(hover);
     let page_runs = matches!(kind, Some(MediaType::EngineSvg | MediaType::EngineFont))
         && webview_preview::page_runs(path);
+    // The mode the take-up this box is measured for will start in: a cold pin's own take-up has
+    // not written `PIN_DOCUMENT_FULL` yet, so the answer is the next take-up's rather than a
+    // standing pin's (see `the_take_ups_document_mode`). A Preview Mode PDF is a shaped page while
+    // a Full Mode one is Chromium's viewer, and its room is chromed in bands accordingly.
+    let document_is_full = the_take_ups_document_mode();
     let room = pinned_room(
         bounds,
         dpi,
         pin_transport_kind(kind),
-        pin_overlay_chrome(kind, page_runs),
+        pin_overlay_chrome(kind, page_runs, document_is_full),
         pinned_caption_height(dpi, kind),
     );
     let scale = effective_preview_scale_of(hover, hover.scales);

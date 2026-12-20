@@ -698,21 +698,46 @@ fn what_a_kind_is_framed_by_follows_what_is_inside_it() {
     // the one drawing it. A video FFmpeg plays is framed like any other picture because its
     // pixels are still the file's own shape, and a window of somebody else's can be asked
     // for a different size and even begun again at one (see `relayout_pinned_media`).
-    assert_eq!(pin_frame(Some(MediaType::StaticImage)), PinFrame::Shaped);
-    assert_eq!(pin_frame(Some(MediaType::AnimatedGif)), PinFrame::Shaped);
-    assert_eq!(pin_frame(Some(MediaType::NativeVideo)), PinFrame::Shaped);
-    assert_eq!(pin_frame(Some(MediaType::Video)), PinFrame::Shaped);
+    assert_eq!(
+        pin_frame(Some(MediaType::StaticImage), false),
+        PinFrame::Shaped
+    );
+    assert_eq!(
+        pin_frame(Some(MediaType::AnimatedGif), false),
+        PinFrame::Shaped
+    );
+    assert_eq!(
+        pin_frame(Some(MediaType::NativeVideo), false),
+        PinFrame::Shaped
+    );
+    assert_eq!(pin_frame(Some(MediaType::Video), false), PinFrame::Shaped);
 
-    // A page of text is poured into whatever box it is given, at any shape — and a document is
-    // the same kind of thing, whoever draws it: Chromium's viewer fits a PDF's pages to the box it
+    // A page of text is poured into whatever box it is given, at any shape — and a document in
+    // Full Mode is the same kind of thing: Chromium's viewer fits a PDF's pages to the box it
     // stands in, so a PDF's edges move one at a time as well (see `pin_frame`).
-    assert_eq!(pin_frame(Some(MediaType::Pdf)), PinFrame::Free);
-    assert_eq!(pin_frame(Some(MediaType::Text)), PinFrame::Free);
-    assert_eq!(pin_frame(Some(MediaType::Archive)), PinFrame::Free);
+    assert_eq!(pin_frame(Some(MediaType::Pdf), true), PinFrame::Free);
+    assert_eq!(pin_frame(Some(MediaType::Text), false), PinFrame::Free);
+    assert_eq!(pin_frame(Some(MediaType::Archive), false), PinFrame::Free);
+
+    // **A PDF in Preview Mode is the one document that keeps its page's shape**: the pin draws
+    // the single raster page a hover shows, so a box of another shape would stretch the page —
+    // it is a picture like any other until Full Mode's viewer takes the band. Every other
+    // document kind's media is a raster page too whenever the viewer's `Pdf` kind is not what is
+    // in the slot, so its frame is shaped in both modes alike.
+    assert_eq!(pin_frame(Some(MediaType::Pdf), false), PinFrame::Shaped);
+    for kind in [
+        MediaType::Office,
+        MediaType::Libre,
+        MediaType::Calibre,
+        MediaType::Comic,
+    ] {
+        assert_eq!(pin_frame(Some(kind), false), PinFrame::Shaped, "{kind:?}");
+        assert_eq!(pin_frame(Some(kind), true), PinFrame::Shaped, "{kind:?}");
+    }
 
     // And one kind is framed by nothing: a sound's card is its own size, and a window around
     // it would only be a window with room in it.
-    assert_eq!(pin_frame(Some(MediaType::Audio)), PinFrame::None);
+    assert_eq!(pin_frame(Some(MediaType::Audio), true), PinFrame::None);
 }
 
 #[test]
@@ -1924,21 +1949,39 @@ fn every_spawn_hides_the_pins_chrome_and_a_step_carries_the_pointers() {
 /// `PIN_DOCUMENT_MARGIN_PIXELS`).
 #[test]
 fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
-    let overlay = pin_overlay_chrome(Some(MediaType::Pdf), false);
+    // **Full Mode**: the band is Chromium's viewer, so its chrome is in bands around it.
+    let overlay = pin_overlay_chrome(Some(MediaType::Pdf), false, true);
 
     assert!(
         !overlay,
         "a document's chrome is in bands around its viewer rather than over it"
     );
-    assert_eq!(pin_frame(Some(MediaType::Pdf)), PinFrame::Free);
+    assert_eq!(pin_frame(Some(MediaType::Pdf), true), PinFrame::Free);
     assert!(
-        !pin_hides_chrome(Some(MediaType::Pdf), false),
+        !pin_hides_chrome(Some(MediaType::Pdf), false, true),
         "so the caption never comes and goes: it is the window's title bar, its buttons and all"
     );
     assert!(
         chrome_rows_are_hit_testable(overlay),
         "and its rows are the pin's claim, which is what a press on the caption and its buttons \
          is answered by"
+    );
+
+    // **Preview Mode**: the band is the single raster page this app draws itself — a picture of
+    // the page's own shape — so its chrome is drawn over it and comes and goes like any picture's.
+    let preview_overlay = pin_overlay_chrome(Some(MediaType::Pdf), false, false);
+    assert!(
+        preview_overlay,
+        "a Preview Mode PDF is a shaped page with its chrome over it, not a viewer's band"
+    );
+    assert_eq!(pin_frame(Some(MediaType::Pdf), false), PinFrame::Shaped);
+    assert!(
+        pin_hides_chrome(Some(MediaType::Pdf), false, false),
+        "so its caption comes and goes with the pointer, exactly as a picture's does"
+    );
+    assert!(
+        !chrome_rows_are_hit_testable(preview_overlay),
+        "and the rows its chrome is drawn in are the page's own pixels rather than a claim"
     );
 
     // The viewer's box is the band less the margin on every side, at whatever scale the display is.
@@ -1992,6 +2035,8 @@ fn a_pinned_document_keeps_its_chrome_in_strips_and_its_viewer_inset() {
 #[test]
 fn a_document_is_taken_up_at_the_boxes_page_and_a_caption_above_it() {
     let _room = the_room_to_itself();
+    let _reader = PdfFullMode::stood_at(true);
+    clear_the_next_pins_document_mode();
     let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
     let previous_pin = take_pin_for_a_test();
 
@@ -2023,6 +2068,75 @@ fn a_document_is_taken_up_at_the_boxes_page_and_a_caption_above_it() {
             document.content.3 - document.content.1 + document.caption
         ),
         "and the window around it is that box with the caption's band above it"
+    );
+
+    stand_pin(previous_pin);
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous_media;
+    }
+}
+
+/// **A Preview Mode PDF is taken up as a shaped page, and resizing it keeps the page's shape.**
+///
+/// The band of a PDF in Preview Mode is the single raster page this app draws — the same page a
+/// hover shows — so it is a picture whose pixels are the page's own shape, not a document poured
+/// into whatever box the hand pulls the window to. A `Free` frame here resized one edge alone and
+/// stretched the page out of shape; a shaped frame scales both sides and keeps the page's aspect
+/// ratio, exactly as a picture's resize does.
+#[test]
+fn a_preview_mode_pdf_is_taken_up_shaped_and_resized_as_its_page() {
+    let _room = the_room_to_itself();
+    let _reader = PdfFullMode::stood_at(false);
+    clear_the_next_pins_document_mode();
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pin = take_pin_for_a_test();
+
+    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+        let mut media = create_loading_media(320, 240);
+        media.media_type = MediaType::Pdf;
+        *current = Some(media);
+    }
+
+    let fitted = (100, 80, 420, 320);
+    let page = take_up_pinned_window(&PathBuf::from("document.pdf"), fitted);
+    assert_eq!(
+        page.frame,
+        PinFrame::Shaped,
+        "a Preview Mode PDF's page is a raster of the page's own shape, so its frame is shaped"
+    );
+    assert!(
+        page.overlay,
+        "its chrome is drawn over the page rather than in strips around Chromium's viewer"
+    );
+    assert!(
+        page.hides_chrome,
+        "and the caption comes and goes with the pointer, as every picture's does"
+    );
+    assert_eq!(
+        page.window_box(),
+        fitted,
+        "so the window is the page's own box with its chrome drawn over it"
+    );
+
+    // A 320x240 page pulled 160 px wider by its right edge is 480x360 — the same 4:3 shape —
+    // rather than 480x240, which is the page a `Free` frame would stretch it into.
+    let resized = dragged_overlay(
+        page.content,
+        page.frame,
+        edge(false, false, true, false),
+        160,
+        0,
+        page.overlay,
+    );
+    assert_eq!(
+        (resized.2 - resized.0, resized.3 - resized.1),
+        (480, 360),
+        "the page keeps its aspect ratio when an edge is dragged"
+    );
+    assert_eq!(
+        (resized.2 - resized.0) * 3,
+        (resized.3 - resized.1) * 4,
+        "which is still the page's own shape"
     );
 
     stand_pin(previous_pin);

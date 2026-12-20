@@ -1011,8 +1011,12 @@ pub(super) fn pin_transport_live(kind: Option<MediaType>) -> bool {
 /// The browser's two kinds are asked of the page they are showing rather than of the kind: a page
 /// that does not run is a picture under this app's chrome, and one that runs is a window standing
 /// in front of it (see `pin_overlay_chrome`).
-pub(super) fn pin_hides_chrome(kind: Option<MediaType>, page_runs: bool) -> bool {
-    pin_overlay_chrome(kind, page_runs)
+pub(super) fn pin_hides_chrome(
+    kind: Option<MediaType>,
+    page_runs: bool,
+    document_is_full: bool,
+) -> bool {
+    pin_overlay_chrome(kind, page_runs, document_is_full)
 }
 
 /// The box of the pinned picture the wheel zooms, or nothing where the pin is not one — asked

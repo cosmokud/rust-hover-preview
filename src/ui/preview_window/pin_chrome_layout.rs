@@ -935,10 +935,21 @@ static WINDOW_AT_POINT_STAND_IN: Mutex<Option<isize>> = Mutex::new(None);
 /// the user's standing in front of the pin, and a caption painted over one of those would be a
 /// caption underneath it (see `webview_preview`'s `put_window`). `page_runs` is read and unused by
 /// every other kind.
-pub(super) fn pin_overlay_chrome(kind: Option<MediaType>, page_runs: bool) -> bool {
+///
+/// **And a PDF asks the pin's own mode as well** (`document_is_full`): Full Mode's band is
+/// Chromium's viewer, so its chrome keeps to strips outside it, while Preview Mode's band is the
+/// single raster page this app draws itself — a shaped picture whose chrome is drawn over it, the
+/// same as any other picture's (see `pin_frame`).
+pub(super) fn pin_overlay_chrome(
+    kind: Option<MediaType>,
+    page_runs: bool,
+    document_is_full: bool,
+) -> bool {
     match kind {
         Some(MediaType::EngineSvg) | Some(MediaType::EngineFont) => !page_runs,
-        Some(kind) => !kind.is_engine() && pin_frame(Some(kind)) == PinFrame::Shaped,
+        Some(kind) => {
+            !kind.is_engine() && pin_frame(Some(kind), document_is_full) == PinFrame::Shaped
+        }
         None => false,
     }
 }
