@@ -947,10 +947,15 @@ pub fn run_preview_window() {
             }
 
             // The key is drained whether or not it is watched, so that a press made while the
-            // feature was off is not acted on when it comes back on.
+            // feature was off is not acted on when it comes back on. **And a detached window whose
+            // pin is down for a repin is not a pin an Explorer press may raise another one in**: the
+            // serving viewer owns the listing's hovers and cold pins, while this process owns the
+            // one window coming back through its mode switch.
             let pin_presses = crate::app::seam::take_presses();
             let press_seq = crate::app::seam::pin_press_seq();
-            if pin_presses > 0 && pin_invocation_allowed() {
+            let a_detached_repin_is_down =
+                crate::app::detach::is_detached() && repin_owed.is_some();
+            if pin_presses > 0 && pin_invocation_allowed() && !a_detached_repin_is_down {
                 let foreground = GetForegroundWindow();
                 let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
                 let shortcuts_mode = pin_shortcuts_mode();
