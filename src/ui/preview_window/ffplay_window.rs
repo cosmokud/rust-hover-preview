@@ -3,6 +3,7 @@
 
 use super::pin_trace::note_pin_trace;
 use super::*;
+use std::collections::HashMap;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -32,15 +33,24 @@ pub(super) static VIDEO_PID: AtomicU32 = AtomicU32::new(0);
 /// Cohesive state for the player monitor thread (active process image, eager show watch,
 /// warm-resident unlist watch, and suspended player tracking).
 struct PlayerMonitorState {
+    /// The image of the player this app begun last, kept for the questions that name no pid.
     process_image: &'static str,
+    /// The image each noted player was begun under, by pid, so an old player is verified as the
+    /// player it is rather than as whatever was begun after it.
+    player_images: HashMap<u32, &'static str>,
     player_before_show: Option<(u32, Instant, bool)>,
     window_to_unlist: Option<(u32, Instant)>,
     suspended_players: Vec<(u32, usize)>,
 }
 
+/// The most player images kept before the map is pruned of confirmed-gone pids (see
+/// `prune_player_images`).
+const MAX_PLAYER_IMAGES: usize = 32;
+
 static PLAYER_MONITOR: Lazy<Mutex<PlayerMonitorState>> = Lazy::new(|| {
     Mutex::new(PlayerMonitorState {
         process_image: FFPLAY_IMAGE_NAME,
+        player_images: HashMap::new(),
         player_before_show: None,
         window_to_unlist: None,
         suspended_players: Vec::new(),
@@ -54,9 +64,19 @@ pub(super) fn reset_player_monitor_state() {
     VIDEO_PID.store(0, Ordering::SeqCst);
     if let Ok(mut state) = PLAYER_MONITOR.lock() {
         state.process_image = FFPLAY_IMAGE_NAME;
+        state.player_images.clear();
         state.player_before_show = None;
         state.window_to_unlist = None;
         state.suspended_players.clear();
+    }
+}
+
+/// Drop player images whose processes are confirmed gone when the map has grown past its bound,
+/// keeping the pid just noted; if that is still over the bound, only the pid just noted stays.
+fn prune_player_images(images: &mut HashMap<u32, &'static str>, keep: u32) {
+    images.retain(|pid, _| *pid == keep || engine_processes::is_running(*pid));
+    if images.len() >= MAX_PLAYER_IMAGES {
+        images.retain(|pid, _| *pid == keep);
     }
 }
 
@@ -66,9 +86,47 @@ pub(super) fn note_player_process(pid: u32, image: &'static str) {
 
     if let Ok(mut state) = PLAYER_MONITOR.lock() {
         state.process_image = image;
+        if pid == 0 {
+            // A zero id is a test standing a player in for nothing: it names the latest image and
+            // no process, so the per-pid bookkeeping starts over rather than keeping stale ids.
+            state.player_images.clear();
+        } else {
+            if state.player_images.len() >= MAX_PLAYER_IMAGES {
+                prune_player_images(&mut state.player_images, pid);
+            }
+            state.player_images.insert(pid, image);
+        }
     }
 
     refresh_a_player_may_be_running();
+}
+
+/// Forget the image noted for `pid`: what a call that has confirmed the player gone owns.
+pub(super) fn clear_player_image(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut state) = PLAYER_MONITOR.lock() {
+        state.player_images.remove(&pid);
+    }
+}
+
+/// The image name `pid` was begun under, where this run noted one. A pid of zero answers the
+/// player last begun, which is the question the picture-style passes ask when they name none.
+pub(super) fn video_process_image_for(pid: u32) -> Option<&'static str> {
+    if pid == 0 {
+        return Some(video_process_image());
+    }
+    PLAYER_MONITOR
+        .lock()
+        .ok()
+        .and_then(|state| state.player_images.get(&pid).copied())
+}
+
+/// The image a player pid is styled and placed as: its own where noted, and the last begun one
+/// where a caller names no pid of its own (a test's own window, say).
+fn player_image_or_latest(pid: u32) -> &'static str {
+    video_process_image_for(pid).unwrap_or_else(video_process_image)
 }
 
 /// Publish whether this process may still have a player standing: one `VIDEO_PID` names, or one a
@@ -106,7 +164,8 @@ pub(super) fn ask_the_ffplay_its_level(level: u32) {
 /// Whether the player on screen is FFmpeg's and still holds a process, which is what says a level
 /// can be written to its mixer session at all (see `ask_the_ffplay_its_level`).
 pub(super) fn ffplay_holds_the_level() -> bool {
-    video_process_image() == FFPLAY_IMAGE_NAME && is_video_process_running()
+    let pid = VIDEO_PID.load(Ordering::SeqCst);
+    video_process_image_for(pid) == Some(FFPLAY_IMAGE_NAME) && is_video_process_running()
 }
 
 /// The image name the player of a route is begun, recorded and verified under.
@@ -175,7 +234,7 @@ pub(super) unsafe extern "system" fn enum_windows_callback(
     // `vtkOpenGL` windows of its own while it starts — one of no height, one 300x300 — and only the
     // last of them is the window it was asked for (see `f3d_player`). Every player of this app's
     // draws in a window wider than this at any box the preview is laid out at.
-    if video_process_image() == crate::formats::f3d_render::F3D_NAME
+    if player_image_or_latest(data.target_pid) == crate::formats::f3d_render::F3D_NAME
         && width < MIN_A_MODELS_WINDOW_WIDTH
     {
         return windows::Win32::Foundation::BOOL(1);
@@ -275,17 +334,21 @@ pub(super) unsafe fn apply_noactivate_to_hwnd(hwnd: HWND) -> bool {
     // Store the video window HWND for cursor-over-preview detection
     VIDEO_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
+    let mut window_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+    let image = player_image_or_latest(window_pid);
+
     // **A viewer's frame is asserted off on every pass it is styled.** f3d has no flag for a
     // chrome-less window (see `f3d_player::strip_the_frame`), and a style a viewer writes back on
     // itself is a title bar over the preview until the next pass takes it off again.
-    if video_process_image() == crate::formats::f3d_render::F3D_NAME {
+    if image == crate::formats::f3d_render::F3D_NAME {
         unsafe { f3d_player::strip_the_frame(hwnd) };
     }
 
     // The decision this function is the raise half of, asked once so that the style it writes and
     // the raise it holds off are the same answer (see `player_order`).
     let order = player_order(
-        video_process_image(),
+        image,
         pinned(),
         pin_chrome_up(),
         pin_volume_open(),
@@ -942,9 +1005,12 @@ unsafe extern "system" fn the_films_window_callback(
 
     let mut class: [u16; 64] = [0; 64];
     let named = GetClassNameW(hwnd, &mut class);
+    let class_name = match video_process_image_for(data.target_pid) {
+        Some(image) => films_window_class_for(image),
+        None => a_films_window_class(),
+    };
     if named <= 0
-        || !String::from_utf16_lossy(&class[..named as usize])
-            .eq_ignore_ascii_case(a_films_window_class())
+        || !String::from_utf16_lossy(&class[..named as usize]).eq_ignore_ascii_case(class_name)
     {
         return windows::Win32::Foundation::BOOL(1);
     }
@@ -1285,8 +1351,13 @@ fn is_video_process_running_inner(confirmed_gone: &mut bool) -> bool {
                     Ok(Some(_)) => {
                         let pid = process.id();
                         media.video_process = None;
-                        VIDEO_HWND.store(0, Ordering::SeqCst);
-                        VIDEO_PID.store(0, Ordering::SeqCst);
+                        if VIDEO_PID
+                            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            VIDEO_HWND.store(0, Ordering::SeqCst);
+                        }
+                        clear_player_image(pid);
                         // The player is confirmed gone, so the record of it goes with
                         // it rather than being left for the next run to look for.
                         engine_processes::forget(pid);
@@ -1332,11 +1403,14 @@ pub(super) unsafe fn process_image_matches(handle: HANDLE, expected_name: &str) 
 
 /// True when `pid` still refers to a live player of the kind this app last began.
 pub(super) fn is_player_pid_alive(pid: u32) -> bool {
+    let Some(expected) = video_process_image_for(pid) else {
+        return false;
+    };
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
         };
-        let matches = process_image_matches(handle, video_process_image());
+        let matches = process_image_matches(handle, expected);
         let _ = CloseHandle(handle);
         matches
     }
@@ -1541,22 +1615,30 @@ static SUSPEND_STAND_IN: Mutex<Option<usize>> = Mutex::new(Some(1));
 /// refusal is let go of rather than left frozen: a frozen process nothing will ever resume is the
 /// leak this record exists to rule out (see `resume_suspended_player`).
 pub(super) fn terminate_player_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+
     note_an_end_while_standing(pid);
     // Safety: the handle is opened for the two rights the calls below need and closed before this
-    // answers, and the image check is what keeps a kill by id alone impossible.
-    let requested = unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            false,
-            pid,
-        )
-        .is_ok_and(|handle| {
-            let requested = process_image_matches(handle, video_process_image())
-                && TerminateProcess(handle, 1).is_ok();
-            let _ = CloseHandle(handle);
-            requested
-        })
-    };
+    // answers, and the image check is what keeps a kill by id alone impossible. **This process is
+    // never ended**: a player is another program's process, and a test that stands one in with
+    // its own pid must not be killed by its teardown. The bookkeeping below still runs for it.
+    let expected = video_process_image_for(pid);
+    let requested = pid != std::process::id()
+        && expected.is_some_and(|expected| unsafe {
+            OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+            .is_ok_and(|handle| {
+                let requested =
+                    process_image_matches(handle, expected) && TerminateProcess(handle, 1).is_ok();
+                let _ = CloseHandle(handle);
+                requested
+            })
+        });
 
     if !requested && is_player_pid_alive(pid) && resume_suspended_player(pid) > 0 {
         note_pin_trace!("suspended player could not be ended pid {pid}: let go of");
@@ -1566,6 +1648,7 @@ pub(super) fn terminate_player_pid(pid: u32) {
 
 /// Clear the recorded video process state once `pid` is confirmed gone.
 pub(super) fn clear_video_process_state(pid: u32) {
+    clear_player_image(pid);
     if VIDEO_PID
         .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -2057,5 +2140,53 @@ mod tests {
             "and there is nothing left to let go of"
         );
         assert!(suspended_players().is_empty());
+    }
+
+    /// **An old player is verified as the player it was begun as, not as the one begun after it.**
+    /// The map holds each noted pid's own image, so replacing an mpv with an ffplay leaves the
+    /// mpv's id answering as mpv while the latest image is ffplay.
+    #[test]
+    fn an_old_players_image_is_verified_under_its_own_pid_not_the_latest() {
+        let _room = the_room_to_itself();
+        let was = video_process_image();
+        let was_pid = VIDEO_PID.load(Ordering::SeqCst);
+        let old_pid = u32::MAX - 11;
+        let new_pid = u32::MAX - 9;
+
+        note_player_process(old_pid, MPV_IMAGE_NAME);
+        note_player_process(new_pid, FFPLAY_IMAGE_NAME);
+
+        assert_eq!(
+            video_process_image(),
+            FFPLAY_IMAGE_NAME,
+            "the player last begun is the FFmpeg one"
+        );
+        assert_eq!(
+            video_process_image_for(old_pid),
+            Some(MPV_IMAGE_NAME),
+            "the player begun before it is still verified as mpv"
+        );
+        assert_eq!(
+            video_process_image_for(new_pid),
+            Some(FFPLAY_IMAGE_NAME),
+            "and the new one as ffplay"
+        );
+        assert_eq!(video_process_image_for(0), Some(FFPLAY_IMAGE_NAME));
+        assert_eq!(
+            video_process_image_for(u32::MAX - 3),
+            None,
+            "a pid this run did not note is not verified as the latest player"
+        );
+
+        clear_video_process_state(old_pid);
+        assert_eq!(
+            video_process_image_for(old_pid),
+            None,
+            "clearing the old player clears its own image and no other"
+        );
+        assert_eq!(video_process_image_for(new_pid), Some(FFPLAY_IMAGE_NAME));
+
+        clear_video_process_state(new_pid);
+        note_player_process(was_pid, was);
     }
 }

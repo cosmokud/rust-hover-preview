@@ -349,6 +349,7 @@ fn reap_the_dead_viewer(pid: u32, created: Option<u64>) {
     }
     crate::app::engine_processes::reap_run(pid, created);
     crate::app::engine_processes::end_browsers_started_by_run(pid, created);
+    crate::engines::webview_preview::remove_profile_for_pid(pid);
 }
 
 /// Let go of the viewer's handle, closing it: nothing is standing there any more, and the next hover is what

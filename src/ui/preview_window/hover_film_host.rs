@@ -531,11 +531,31 @@ pub(super) fn tick_the_warm_model() {
     };
     note_pin_trace!("warm model let go pid {}", warm.pid);
     let _ = warm.player.kill();
-    engine_processes::forget(warm.pid);
+    // The record is forgotten only once the player is confirmed gone: a pid left in the record for
+    // a process still on its way out is one the next start's sweep still answers for.
+    if wait_for_the_warm_model_to_go(warm.pid) {
+        engine_processes::forget(warm.pid);
+        ffplay_window::clear_video_process_state(warm.pid);
+    }
     // The host goes last, so that the registration it holds is let go with the window rather than
     // before it: a host left standing with no player behind it is a black rectangle on the desktop
     // the moment anything shows it (see `take_down_the_hover_film_host`).
     unsafe { take_down_the_hover_film_host() };
+}
+
+/// Wait, bounded, for the warm model's process to be gone so its record is only forgotten once
+/// the process it names has answered the kill.
+fn wait_for_the_warm_model_to_go(pid: u32) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        if !engine_processes::is_running(pid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Put the host at `rect` and show it, where this player is the one begun into it and **the Shell

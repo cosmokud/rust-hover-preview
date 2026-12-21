@@ -1069,6 +1069,25 @@ pub fn is_running_match(pid: u32, created: Option<u64>) -> bool {
     }
 }
 
+/// Wait for a process to be gone, up to `timeout`.
+///
+/// A terminate is a request, and this is how a caller that is about to start its replacement
+/// confirms the one before it has answered before it starts anything.
+pub fn wait_until_gone(pid: u32, created: Option<u64>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        if !is_running_match(pid, created) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+
+        std::thread::sleep(PROCESS_GONE_POLL);
+    }
+}
+
 /// One process as a snapshot sees it, with the facts ownership and tree walks decide by.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessFact {
@@ -1179,6 +1198,83 @@ pub fn children_of(parent: u32) -> Vec<u32> {
         .filter(|(_, found_parent, _)| *found_parent == parent)
         .map(|(pid, _, _)| pid)
         .collect()
+}
+
+/// The processes descended from `root`, deepest first, each verified to have started at or
+/// after its parent.
+///
+/// **A child is only taken as one when its own start time is not before its parent's.** The
+/// machine's parent links outlive the process they name and a pid is handed out again, so a
+/// process whose parent id was reused would otherwise be swept as a descendant of something
+/// that has nothing to do with it. Deepest first is the order to end them in: a leaf goes
+/// before the parent that could start another.
+pub fn descendants_of(root: u32, root_created: u64) -> Vec<ProcessFact> {
+    if root == 0 || root_created == 0 {
+        return Vec::new();
+    }
+
+    let snapshot = every_process();
+    tree_below(&snapshot, root, root_created, |pid| {
+        creation_time(pid).unwrap_or(0)
+    })
+}
+
+/// The descendant walk over one process snapshot, with start times supplied by `created_of`.
+fn tree_below(
+    snapshot: &[(u32, u32, String)],
+    root: u32,
+    root_created: u64,
+    created_of: impl Fn(u32) -> u64,
+) -> Vec<ProcessFact> {
+    let mut levels: Vec<Vec<ProcessFact>> = Vec::new();
+    let mut seen = vec![root];
+    let mut frontier = vec![(root, root_created)];
+
+    while !frontier.is_empty() {
+        let mut next: Vec<(ProcessFact, u64)> = Vec::new();
+
+        for (parent, parent_created) in &frontier {
+            let parent_image = snapshot
+                .iter()
+                .find(|(pid, _, _)| pid == parent)
+                .map(|(_, _, image)| image.trim_end_matches('\0').to_string());
+
+            for (pid, parent_pid, image) in snapshot {
+                if parent_pid != parent || seen.contains(pid) {
+                    continue;
+                }
+
+                let created = created_of(*pid);
+                if created == 0 || created < *parent_created {
+                    continue;
+                }
+
+                seen.push(*pid);
+                next.push((
+                    ProcessFact {
+                        pid: *pid,
+                        parent_pid: *parent_pid,
+                        image: image.trim_end_matches('\0').to_string(),
+                        parent_image: parent_image.clone(),
+                        created,
+                    },
+                    created,
+                ));
+            }
+        }
+
+        if next.is_empty() {
+            break;
+        }
+
+        levels.push(next.iter().map(|(fact, _)| fact.clone()).collect());
+        frontier = next
+            .into_iter()
+            .map(|(fact, created)| (fact.pid, created))
+            .collect();
+    }
+
+    levels.into_iter().rev().flatten().collect()
 }
 
 /// Every process the machine is running, by id, in one snapshot — `None` where the machine
@@ -1811,6 +1907,48 @@ mod tests {
             folder.starts_with(std::env::temp_dir()),
             "and it is one of the tests' own: {}",
             folder.display()
+        );
+    }
+
+    /// **A descendant is taken only when it started after its parent, and ended deepest first.**
+    /// The synthetic snapshot holds a child older than the root (its parent id reused), a
+    /// grandchild older than its parent (the same race one level down), and a real chain under
+    /// the root.
+    #[test]
+    fn a_descendant_tree_is_verified_by_start_time_and_ordered_deepest_first() {
+        let snapshot = vec![
+            (10u32, 0u32, String::from("root.exe")),
+            (20, 10, String::from("child.exe")),
+            (30, 10, String::from("reused-parent.exe")),
+            (40, 20, String::from("grandchild.exe")),
+            (50, 40, String::from("older-grandchild.exe")),
+            (60, 40, String::from("great-grandchild.exe")),
+        ];
+        let created = |pid: u32| match pid {
+            10 => 100,
+            20 => 110,
+            30 => 90,
+            40 => 120,
+            50 => 110,
+            60 => 130,
+            _ => 0,
+        };
+
+        let found = tree_below(&snapshot, 10, 100, created);
+        let pids: Vec<u32> = found.iter().map(|fact| fact.pid).collect();
+
+        assert_eq!(
+            pids,
+            vec![60, 40, 20],
+            "only descendants newer than their parent count, leaves before the parent that could start another"
+        );
+        assert_eq!(
+            found
+                .iter()
+                .find(|fact| fact.pid == 40)
+                .and_then(|fact| fact.parent_image.as_deref()),
+            Some("child.exe"),
+            "each fact carries the image of the parent it was verified against"
         );
     }
 }

@@ -193,25 +193,47 @@ fn test_folder() -> PathBuf {
 
 /// Clear away the folders earlier runs left, which nothing is using any more.
 ///
-/// A folder a browser is still holding is left where it is: it cannot be removed while
-/// it is open, and it is not this run's to insist on. What is left is taken by the next
-/// start, once whatever held it is gone. Called once, before anything can create a
-/// folder of this run's own.
+/// **A folder whose run is still alive is left alone, whatever its pid is.** A viewer process of
+/// this same run — the one that has just started beside this tray — keeps its profile under its
+/// own pid, and a sweep that skipped only the tray's own pid would delete a live viewer's browser
+/// state out from under it. A folder a browser is still holding is left where it is as well: it
+/// cannot be removed while it is open. What is left is taken by the next start, once whatever
+/// held it is gone. Called once, before anything can create a folder of this run's own.
 pub(crate) fn clear_stale_profiles() {
-    let root = profile_root();
-    let ours = std::process::id().to_string();
+    clear_stale_profiles_in(
+        &profile_root(),
+        std::process::id(),
+        engine_processes::is_running,
+    );
+}
 
-    let Ok(entries) = std::fs::read_dir(&root) else {
+/// The sweep above over one root and one answer for whether a pid is alive.
+fn clear_stale_profiles_in(root: &Path, own_pid: u32, is_alive: impl Fn(u32) -> bool) {
+    let ours = own_pid.to_string();
+
+    let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
 
     for entry in entries.flatten() {
         // This run's own folders are its own however they are suffixed: `1234` is the hover engine's
-        // and `1234-pin` is a pin's viewer's (see `a_pins_profile_folder`).
+        // and `1234-pin-0` is a pin's viewer's (see `a_pins_profile_folder`).
         let name = entry.file_name().to_string_lossy().to_string();
 
         if name == ours || name.starts_with(&format!("{ours}-")) {
             continue;
+        }
+
+        // Folder names begin with the run that made them; a run whose process is still alive is
+        // not this sweep's to clear.
+        if let Some(pid) = name
+            .split('-')
+            .next()
+            .and_then(|prefix| prefix.parse::<u32>().ok())
+        {
+            if pid != own_pid && is_alive(pid) {
+                continue;
+            }
         }
 
         if entry.path().is_dir() {
@@ -220,13 +242,45 @@ pub(crate) fn clear_stale_profiles() {
     }
 }
 
+/// Remove the profile folders of the process `pid` — `<pid>` and every `<pid>-pin*` — inside the
+/// profiles root and nowhere else.
+///
+/// A browser that is still holding a folder keeps it locked, and that failure is ignored: the
+/// folder is a cache that the next start's `clear_stale_profiles` may take once the browser is
+/// gone. Called after `end_our_browsers` at shutdown and after a dead viewer is reaped.
+pub(crate) fn remove_profile_for_pid(pid: u32) {
+    remove_profile_for_pid_in(&profile_root(), pid);
+}
+
+/// The removal above over one root.
+fn remove_profile_for_pid_in(root: &Path, pid: u32) {
+    if pid == 0 {
+        return;
+    }
+
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+
+    let own = pid.to_string();
+    let pin_prefix = format!("{pid}-pin");
+
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == own || name.starts_with(&pin_prefix) {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            }
+        }
+    }
+}
+
 /// How long the engine may take to be had at all — the environment and the controller
 /// together — before the attempt is read as one that will not answer.
 pub(super) const HOST_CREATION_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) use crate::engines::webview_host::{
-    create_controller, create_environment, file_url, remaining, wide,
-};
+pub(crate) use crate::engines::webview_host::{create_controller, file_url, remaining, wide};
 
 /// The browser's own furniture, all of it taken away: the context menu, the tools, the zoom,
 /// the status bar, the web messages a page could reach this app's threads through, and the
@@ -315,5 +369,80 @@ pub(super) fn background_color(background: TransparentBackground) -> COREWEBVIEW
             G: 184,
             B: 184,
         },
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn a_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir()
+            .join("rust-hover-preview-profile-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("a test root");
+        root
+    }
+
+    /// A folder whose run is still alive is never removed by a startup sweep, whoever that run
+    /// is; a folder whose run is gone is.
+    #[test]
+    fn clear_stale_profiles_leaves_every_live_pid_alone() {
+        let root = a_root("clear-stale");
+        for name in ["4242", "4242-pin-0", "5151", "5151-pin-1", "6262"] {
+            std::fs::create_dir_all(root.join(name)).expect("a profile folder");
+        }
+
+        let alive = |pid: u32| matches!(pid, 4242 | 5151 | 9999);
+        clear_stale_profiles_in(&root, 9999, alive);
+
+        assert!(root.join("4242").is_dir(), "a live hover profile is kept");
+        assert!(root.join("4242-pin-0").is_dir(), "and its pin profiles too");
+        assert!(root.join("5151").is_dir(), "another live pid is kept");
+        assert!(root.join("5151-pin-1").is_dir());
+        assert!(!root.join("6262").exists(), "a dead run's folder goes");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Removing one pid's profiles touches only `<pid>` and `<pid>-pin*` inside the root.
+    #[test]
+    fn remove_profile_for_pid_is_scoped_to_that_pid_and_its_pin_profiles() {
+        let root = a_root("remove-for-pid");
+        for name in [
+            "1234",
+            "1234-pin-0",
+            "1234-pin-1",
+            "1234-other",
+            "12345",
+            "5678",
+            "5678-pin-0",
+        ] {
+            std::fs::create_dir_all(root.join(name)).expect("a profile folder");
+        }
+
+        remove_profile_for_pid_in(&root, 1234);
+
+        assert!(!root.join("1234").exists());
+        assert!(!root.join("1234-pin-0").exists());
+        assert!(!root.join("1234-pin-1").exists());
+        assert!(
+            root.join("1234-other").is_dir(),
+            "a different suffix is not this pid's"
+        );
+        assert!(root.join("12345").is_dir(), "a longer pid is not this pid");
+        assert!(
+            root.join("5678").is_dir(),
+            "another pid's profile is untouched"
+        );
+        assert!(root.join("5678-pin-0").is_dir());
+        remove_profile_for_pid_in(&root, 0);
+        assert!(
+            root.join("5678").is_dir(),
+            "zero names no process and removes nothing"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

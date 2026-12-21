@@ -76,6 +76,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment, ICoreWebView2NavigationCompletedEventHandler,
     ICoreWebView2_3, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
 };
+use webview2_com::TrySuspendCompletedHandler;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::WinRT::EventRegistrationToken;
@@ -89,9 +90,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::app::engine_processes;
 use crate::config::config::{EngineIdle, OfficeEngine, PreviewType};
 use crate::engines::webview_host::{
-    self, create_controller, create_environment, file_url, new_browser_pids, pump_messages,
-    register_navigation_completed, snapshot_browser_pids, wide, Area, PlacementSync,
-    RevealState as Life, RevealStep as Step, StaApartment, WebView2Host,
+    self, create_controller, create_environment_and_new_browsers, file_url, pump_messages,
+    pump_until, register_navigation_completed, wide, Area, PlacementSync, RevealState as Life,
+    RevealStep as Step, StaApartment, WebView2Host,
 };
 use crate::engines::webview_preview::trace;
 use crate::formats::{calibre_formats, libre_formats, office_formats};
@@ -155,8 +156,15 @@ const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(15);
 const VIEWER_POLL: Duration = Duration::from_millis(5);
 
 /// How often a viewer that is hidden or suspended is polled: it is drawing nothing and its pin is
-/// off the screen, so the thread only has to notice the pin coming back.
-const HIDDEN_VIEWER_POLL: Duration = Duration::from_millis(20);
+/// off the screen, so the thread only has to notice the pin coming back — and a placement, open or
+/// wake command wakes the channel sooner than this. A quarter of a second is a backoff from the
+/// frame cadence rather than a spin: a settled hidden host costs four wakeups a second instead of
+/// fifty.
+const HIDDEN_VIEWER_POLL: Duration = Duration::from_millis(250);
+
+/// How long the browser is given to answer a suspend before the viewer reads it as having stopped
+/// rather than answered (the hover engine's own bound).
+const SUSPEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The pins that hold a viewer which is on the screen — revealed, or suspended with its window off
 /// it — as the pin windows that own them.
@@ -195,6 +203,19 @@ static STANDING_BOXES: Lazy<Mutex<Vec<(isize, Area)>>> = Lazy::new(|| Mutex::new
 /// run; the browser environment it holds is let go of after the last viewer under
 /// `webview_pdf_idle` (see `viewer_thread`).
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
+
+/// Set once `shutdown` has begun: no late `open` may start a viewer thread or a browser behind it.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+/// Reset the shutdown latch for a test that stands the shutdown up and then lets it go.
+#[cfg(test)]
+pub(super) fn reset_shutdown_latch_for_test() {
+    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+}
 
 /// The channel into the viewer thread and the thread's own handle: the browser environment the
 /// thread holds is bound by `webview_pdf_idle`, and `shutdown` joins the thread at exit so the
@@ -405,6 +426,10 @@ fn let_go_of_the_ask(asks: &mut Vec<(PathBuf, isize)>, path: &Path, owner: isize
 /// A second ask for the file already asked for is nothing at all — the placement road asks on every
 /// box change, and a viewer is one thing per pin rather than one per move.
 pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
+    if shutting_down() {
+        return false;
+    }
+
     if path.as_os_str().is_empty() || owner == 0 {
         return false;
     }
@@ -447,6 +472,15 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     };
 
     if engine.is_none() {
+        // Checked under the lock as well as before it: a shutdown that set its latch while this
+        // call waited has already taken the engine, and no thread is spawned after it.
+        if shutting_down() {
+            if let Ok(mut asked) = ASKED.lock() {
+                let_go_of_the_ask(&mut asked, path, owner);
+            }
+            return false;
+        }
+
         let (sender, receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || viewer_thread(receiver));
 
@@ -808,6 +842,7 @@ pub(crate) fn wake() {
 /// Let the viewer thread go, window, browser and thread together. Called when the app ends, so
 /// nothing of the browser outlives the app (see `webview_preview::shutdown`).
 pub(crate) fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
 
     if let Some(engine) = engine {
@@ -819,6 +854,7 @@ pub(crate) fn shutdown() {
     // gets to assume about, so any of this process's browsers left behind are ended here as they
     // are by the hover engine's own shutdown.
     crate::app::engine_processes::end_our_browsers();
+    crate::engines::webview_preview::remove_profile_for_pid(std::process::id());
 }
 
 /// What a viewer is apart from its window: the file it shows, the pin it stands in, the box that pin
@@ -995,6 +1031,13 @@ impl Host {
 
         let running = self.the_document_is_on_the_screen();
 
+        // A suspend that was refused or went unanswered left the flag clear so it is asked again
+        // on a later pass, while the pin is still off the screen.
+        if !running && self.seat.life == Life::Suspended && !self.suspended {
+            self.suspend();
+            return;
+        }
+
         match self.seat.life.settle(running) {
             Step::Suspend => self.suspend(),
             Step::Resume => self.wake(),
@@ -1076,7 +1119,9 @@ impl Host {
     }
 
     fn reveal(&mut self) {
-        self.surface.restore_memory_target();
+        if !self.surface.restore_memory_target() {
+            trace("pdf: the browser memory target was not restored");
+        }
         self.put_the_window();
         self.surface.set_visible(true);
         self.surface.show_window(true);
@@ -1189,34 +1234,54 @@ impl Host {
         }
 
         self.surface.set_visible(false);
-
-        if let Ok(webview) = self.surface.webview().cast::<ICoreWebView2_3>() {
-            unsafe {
-                let _ = webview.TrySuspend(&webview2_com::TrySuspendCompletedHandler::create(
-                    Box::new(|_code, _successful| Ok(())),
-                ));
-            }
-        }
-
-        // The hidden browser is asked to lower its memory target as well as to stop rendering:
-        // a suspended viewer still holds its working set at the normal target while its pin is off
-        // the screen.
-        self.surface.lower_memory_target();
         self.surface.show_window(false);
         the_band_owes_a_repaint();
 
-        self.suspended = true;
-        note(&format!(
-            "suspend owner={} (the pin is not on the screen)",
-            self.seat.owner
-        ));
-        trace(&format!("pdf: suspended {}", self.seat.path.display()));
+        let Ok(webview) = self.surface.webview().cast::<ICoreWebView2_3>() else {
+            trace("pdf: this runtime does not suspend; the controller is hidden and no more");
+            return;
+        };
+
+        let (sender, receiver) = mpsc::channel::<bool>();
+        unsafe {
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |_code, successful| {
+                let _ = sender.send(successful);
+                Ok(())
+            }));
+            if webview.TrySuspend(&handler).is_err() {
+                trace("pdf: the browser would not be asked to suspend");
+                return;
+            }
+        }
+
+        // The flag is set only when the browser answered that it suspended: a refusal or an
+        // unanswered ask is retried on a later pass while the pin stays off the screen.
+        match wait_for_suspend(&receiver) {
+            Some(true) => {
+                // The hidden browser is asked to lower its memory target as well as to stop
+                // rendering: a suspended viewer still holds its working set at the normal target
+                // while its pin is off the screen.
+                if !self.surface.lower_memory_target() {
+                    trace("pdf: the browser memory target was not lowered");
+                }
+                self.suspended = true;
+                note(&format!(
+                    "suspend owner={} (the pin is not on the screen)",
+                    self.seat.owner
+                ));
+                trace(&format!("pdf: suspended {}", self.seat.path.display()));
+            }
+            Some(false) => trace("pdf: the browser refused to suspend"),
+            None => trace("pdf: the browser did not answer the suspend in time"),
+        }
     }
 
     fn wake(&mut self) {
         // The viewer is about to be put back to work, so its memory target goes back to normal
         // before its window is shown.
-        self.surface.restore_memory_target();
+        if !self.surface.restore_memory_target() {
+            trace("pdf: the browser memory target was not restored");
+        }
 
         if !self.suspended {
             return;
@@ -1246,6 +1311,16 @@ impl Host {
         self.surface.close();
         trace(&format!("pdf: closed {}", self.seat.path.display()));
     }
+}
+
+/// Wait for the browser to answer a suspend, pumping the thread's messages while it does.
+///
+/// Bounded by `SUSPEND_TIMEOUT`, and answered `None` when the browser gave nothing inside the
+/// bound or the queue is gone.
+fn wait_for_suspend(receiver: &Receiver<bool>) -> Option<bool> {
+    const SUSPEND_TIMER: usize = 2;
+
+    pump_until(SUSPEND_TIMEOUT, SUSPEND_TIMER, || receiver.try_recv().ok()).ok()
 }
 
 /// The browser's own furniture for a document to be worked in: the developer tools, the status bar
@@ -1659,7 +1734,10 @@ fn viewer_thread(commands: Receiver<Command>) {
         // the wait runs to its own TTL deadline, and with no deadline (an indefinite setting) or
         // nothing open the thread sleeps on its channel until a command wakes it.
         let wait = if !hosts.is_empty() {
-            if hosts.iter().any(|host| !host.suspended) {
+            // Only a viewer that is arriving or shown is polled at the frame cadence; one
+            // suspended or hidden behind its pin is on the relaxed clock, and a placement or open
+            // command wakes the thread sooner when the pin comes back.
+            if hosts.iter().any(|host| host.seat.life != Life::Suspended) {
                 Some(VIEWER_POLL)
             } else {
                 Some(HIDDEN_VIEWER_POLL)
@@ -1695,6 +1773,10 @@ fn viewer_thread(commands: Receiver<Command>) {
                 area,
                 full,
             }) => {
+                if shutting_down() {
+                    break;
+                }
+
                 // **A walk between two documents is a navigation rather than a newborn viewer.** The
                 // standing browser is stepped onto the file that arrived and the band is never empty
                 // in between: what the pin shows while the next page comes is the page before it (see
@@ -1726,15 +1808,19 @@ fn viewer_thread(commands: Receiver<Command>) {
                     hosts.retain(|host| !host.seat.life.is_closed());
 
                     if environment.is_none() {
-                        let before = snapshot_browser_pids();
                         let deadline = Instant::now() + NAVIGATION_TIMEOUT;
-                        environment = create_environment(&folder, deadline, BROWSER_ARGUMENTS);
+                        let (created, spawned) = create_environment_and_new_browsers(
+                            &folder,
+                            deadline,
+                            BROWSER_ARGUMENTS,
+                        );
+                        environment = created;
 
                         if environment.is_none() {
                             trace("pdf: no environment");
                         }
 
-                        for pid in new_browser_pids(&before) {
+                        for pid in spawned {
                             trace(&format!("pdf: browser {pid}"));
                             engine_processes::record(engine_processes::BROWSER_IMAGE, pid);
                             browser_pids.push(pid);
@@ -1747,6 +1833,12 @@ fn viewer_thread(commands: Receiver<Command>) {
 
                     if host.is_none() {
                         trace(&format!("pdf: no viewer for {}", path.display()));
+                        // A transient failure must not blank the pin for good: drop the ask so
+                        // the placement road asks again rather than a recorded ask standing for
+                        // a viewer that was never made.
+                        if let Ok(mut asked) = ASKED.lock() {
+                            let_go_of_the_ask(&mut asked, &path, owner);
+                        }
                     }
 
                     if let Some(host) = host {
@@ -3072,5 +3164,43 @@ mod tests {
         let packed = a_notch_lparam(point) as u32;
         assert_eq!((packed & 0xffff) as i16, 300);
         assert_eq!((packed >> 16) as i16, 200);
+    }
+
+    /// **Once shutdown has begun a late open starts no thread and records no ask.** The latch
+    /// is set before the engine lock is taken, so an open that raced it sees it and refuses.
+    #[test]
+    fn a_shutdown_latch_stops_a_late_open() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let owner = 0xC1060;
+
+        SHUTTING_DOWN.store(true, Ordering::SeqCst);
+        let opened = open(
+            Path::new("shutdown-latch.pdf"),
+            owner,
+            Area {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            true,
+        );
+
+        assert!(!opened, "an open after shutdown begins is refused");
+        assert!(
+            ENGINE.lock().ok().is_some_and(|engine| engine.is_none()),
+            "no viewer thread is started after shutdown begins"
+        );
+        assert!(
+            ASKED
+                .lock()
+                .expect("the asks")
+                .iter()
+                .all(|(_, asked_owner)| *asked_owner != owner),
+            "and the refused open leaves no ask behind"
+        );
+
+        reset_shutdown_latch_for_test();
+        assert!(!shutting_down());
     }
 }

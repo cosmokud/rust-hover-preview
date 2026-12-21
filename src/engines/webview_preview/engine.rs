@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -43,14 +43,38 @@ pub(super) struct Engine {
     pub(super) thread: std::thread::JoinHandle<()>,
 }
 
+/// Set once `shutdown` has begun, so a late `show` cannot start a thread or a browser behind it.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the engine is shutting down and must begin nothing new.
+pub(super) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+/// Begin shutting down: no later `Engine::start` or engine-thread host creation may run.
+pub(super) fn begin_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+/// Reset the shutdown latch for a test that sets it.
+#[cfg(test)]
+pub(super) fn reset_shutdown_latch_for_test() {
+    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+}
+
 impl Engine {
     /// Start the engine's thread. Nothing is created until the first document is asked
-    /// for: a machine that never hovers one never starts a browser.
-    pub(super) fn start() -> Self {
+    /// for: a machine that never hovers one never starts a browser. A shutdown that has
+    /// already begun starts no thread at all.
+    pub(super) fn start() -> Option<Self> {
+        if shutting_down() {
+            return None;
+        }
+
         let (sender, receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || engine_thread(receiver));
 
-        Self { sender, thread }
+        Some(Self { sender, thread })
     }
 }
 
@@ -120,6 +144,10 @@ fn engine_thread(commands: Receiver<Command>) {
     let mut idle_since = Instant::now();
 
     loop {
+        if shutting_down() {
+            break;
+        }
+
         // While a document is up the wait is a poll of the message queue, because a browser
         // needs the thread that made it to keep retrieving messages. A kept browser off screen
         // waits until its TTL deadline, which is the setting's own clock; with no deadline — an

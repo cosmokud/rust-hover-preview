@@ -5,7 +5,7 @@ use super::api::{
     draws, drop_placement, owed, showing_path, wake_engine_thread, wanted, Area, Placement, Wanted,
     ENGINE, PLACED, PLACE_ASKED, WANTED, WANTED_GENERATION,
 };
-use super::engine::{trace, Command, Engine};
+use super::engine::{begin_shutting_down, shutting_down, trace, Command, Engine};
 use super::environment::{file_url, user_data_folder};
 
 use crate::app::engine_processes;
@@ -362,6 +362,11 @@ fn escape_text(text: &str) -> String {
 /// moved to, and it keeps the generation it was made under, so a pointer that keeps moving
 /// while the document is on its way does not call off the navigation it is waiting for.
 pub(crate) fn show(path: &Path, area: Area, background: TransparentBackground) {
+    if shutting_down() {
+        trace("show: the engine is shutting down");
+        return;
+    }
+
     if !draws(path) {
         trace(&format!(
             "show({}): not a document the engine draws",
@@ -401,7 +406,27 @@ pub(crate) fn show(path: &Path, area: Area, background: TransparentBackground) {
         return;
     };
 
-    let sender = engine.get_or_insert_with(Engine::start).sender.clone();
+    // Read again under the engine lock: a shutdown that began while this call waited for it
+    // has already latched, and no thread is started after it.
+    if shutting_down() {
+        trace("show: the engine is shutting down");
+        return;
+    }
+
+    let sender = match engine.as_ref() {
+        Some(engine) => engine.sender.clone(),
+        None => match Engine::start() {
+            Some(started) => {
+                let sender = started.sender.clone();
+                *engine = Some(started);
+                sender
+            }
+            None => {
+                trace("show: the engine refused to start while shutting down");
+                return;
+            }
+        },
+    };
 
     if let Err(error) = sender.send(Command::Show { generation }) {
         trace(&format!(
@@ -675,6 +700,7 @@ pub(crate) fn clear_want_for_test() {
 /// Let the engine go, window, browser process and thread together. Called when the app
 /// ends.
 pub(crate) fn shutdown() {
+    begin_shutting_down();
     let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
 
     // A placement published for a window this call is about to destroy belongs to nothing, and
@@ -694,4 +720,48 @@ pub(crate) fn shutdown() {
     // else is not a child of this process, which is what keeps this from reaching
     // past this app's own.
     engine_processes::end_our_browsers();
+    super::environment::remove_profile_for_pid(std::process::id());
+}
+
+#[cfg(test)]
+mod shutdown_latch_tests {
+    use super::*;
+
+    /// Once shutdown has begun, a late show starts neither an engine thread nor a want, and
+    /// Engine::start itself refuses to spawn.
+    #[test]
+    fn a_shutdown_latch_stops_a_late_show_and_engine_start() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        super::super::clear_want_for_test();
+        super::super::engine::begin_shutting_down();
+
+        assert!(
+            super::super::engine::Engine::start().is_none(),
+            "no engine thread is spawned after shutdown begins"
+        );
+
+        let path = std::env::temp_dir().join("rhp-shutdown-latch.svg");
+        show(
+            &path,
+            Area {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 64,
+            },
+            TransparentBackground::Black,
+        );
+
+        assert!(
+            ENGINE.lock().ok().is_some_and(|engine| engine.is_none()),
+            "a late show does not make an engine after shutdown begins"
+        );
+        assert!(
+            wanted().is_none(),
+            "and writes no want for an engine nothing will draw"
+        );
+
+        super::super::engine::reset_shutdown_latch_for_test();
+        assert!(!shutting_down());
+    }
 }

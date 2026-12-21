@@ -822,18 +822,23 @@ fn prune_folder(folder: &Path, limit: u64, held: Option<&str>) {
 /// written by builds that are gone, and the installer takes them once (see `preinstall-section`
 /// in the packaging metadata) rather than every start of the app taking them.
 pub(crate) fn discard_leftovers() {
-    let Ok(entries) = std::fs::read_dir(temp_folder()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_type()
-            .map(|kind| kind.is_file())
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(entry.path());
+    if let Ok(entries) = std::fs::read_dir(temp_folder()) {
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
+
+    // A conversion's stage folder is a scratch tree under each engine's own workspace, and one
+    // left by a run that was ended mid-flight is not a page either. Both sweeps stand down while
+    // this run is converting, and this runs on the tray's startup housekeeping.
+    crate::engines::libreoffice_render::discard_a_leftover_stage();
+    crate::engines::cli_office_render::discard_a_leftover_stage();
 }
 
 #[cfg(test)]

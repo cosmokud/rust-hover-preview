@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -186,6 +187,33 @@ pub(crate) fn new_browser_pids(before: &[u32]) -> Vec<u32> {
         .into_iter()
         .filter(|pid| !before.contains(pid))
         .collect()
+}
+
+/// Serializes environment creation and the browser-PID snapshot around it across both engines
+/// of this process, so the hover browser and a PDF pin's browser cannot attribute each other's
+/// newly started processes.
+static ENVIRONMENT_CREATION: Mutex<()> = Mutex::new(());
+
+/// Create a WebView2 environment with its newly spawned browser PIDs attributed under a
+/// process-wide lock.
+///
+/// The snapshot, the environment creation and the new-pid diff are one critical section: both the
+/// hover engine and the PDF viewer start browsers as children of this process, and two creations
+/// interleaved would let one engine record the other's PID as its own. The returned PIDs are the
+/// ones that appeared during this creation, even when the environment itself failed, so a
+/// failed attempt can end them rather than leave them unowned.
+pub(crate) fn create_environment_and_new_browsers(
+    user_data_folder: &Path,
+    deadline: Instant,
+    arguments: &str,
+) -> (Option<ICoreWebView2Environment>, Vec<u32>) {
+    let _creating = ENVIRONMENT_CREATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let before = snapshot_browser_pids();
+    let environment = create_environment(user_data_folder, deadline, arguments);
+    let spawned = new_browser_pids(&before);
+    (environment, spawned)
 }
 
 /// Create a WebView2 environment with `arguments` under `user_data_folder`, bounded by `deadline`.
@@ -403,27 +431,26 @@ impl WebView2Host {
     /// Ask the browser to keep its working set at a low memory target while it is hidden.
     ///
     /// `ICoreWebView2_19` is newer than some runtimes this app runs on: the cast fails there and
-    /// the request is skipped, so an older WebView2 never breaks over it.
-    pub(crate) fn lower_memory_target(&self) {
-        if let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() {
-            unsafe {
-                let _ =
-                    webview.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-            }
-        }
+    /// the request is not supported, which is answered `false` rather than reported as success.
+    /// A failing `SetMemoryUsageTargetLevel` HRESULT is `false` as well.
+    pub(crate) fn lower_memory_target(&self) -> bool {
+        let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() else {
+            return false;
+        };
+        unsafe { webview.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW) }
+            .is_ok()
     }
 
     /// Restore the browser's normal memory target before it is shown or navigated again.
     ///
-    /// Ignored where the runtime has no `ICoreWebView2_19`, exactly as the lowering is (see
-    /// `lower_memory_target`).
-    pub(crate) fn restore_memory_target(&self) {
-        if let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() {
-            unsafe {
-                let _ = webview
-                    .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-            }
-        }
+    /// Answered `false` where the runtime has no `ICoreWebView2_19` or the HRESULT failed, exactly
+    /// as the lowering is (see `lower_memory_target`).
+    pub(crate) fn restore_memory_target(&self) -> bool {
+        let Ok(webview) = self.webview.cast::<ICoreWebView2_19>() else {
+            return false;
+        };
+        unsafe { webview.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL) }
+            .is_ok()
     }
 
     /// Idempotently close the controller and destroy the host HWND.
