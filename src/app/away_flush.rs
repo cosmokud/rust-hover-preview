@@ -62,10 +62,17 @@ pub(crate) fn the_away_flush_is_owed(
 /// Whether this process owes the flush now, asked of the run's own away clock and the file
 /// (see `the_away_flush_is_owed`).
 ///
+/// `nothing_is_on_screen` is the loop's own answer that no window of this process is showing
+/// anything — the moment a flush is owed. It is not named for what the predicate takes because
+/// the tick has always spoken of the empty screen: passing it straight through as
+/// `something_is_on_screen` inverted the rule, and a process with nothing on screen then owed
+/// nothing while a process drawing a window flushed (see `the_flush_is_owed_with_nothing_showing`
+/// in the tests).
+///
 /// The setting is read from the configuration each time rather than captured, the way every budget
 /// and idle time here is: a row clicked while the machine is away is honoured on the next tick
 /// rather than at the next start.
-pub(crate) fn the_flush_is_owed(something_is_on_screen: bool) -> bool {
+pub(crate) fn the_flush_is_owed(nothing_is_on_screen: bool) -> bool {
     let respects_the_timer = crate::CONFIG
         .lock()
         .map(|config| config.respect_away_timer)
@@ -74,7 +81,7 @@ pub(crate) fn the_flush_is_owed(something_is_on_screen: bool) -> bool {
     the_away_flush_is_owed(
         crate::app::afk::the_run_is_away(),
         respects_the_timer,
-        something_is_on_screen,
+        !nothing_is_on_screen,
         FLUSHED_THIS_AWAY.load(Ordering::Acquire),
     )
 }
@@ -163,10 +170,49 @@ mod tests {
         );
     }
 
+    /// **The loop's answer is the empty screen, and it reaches the predicate un-inverted.** The
+    /// tick passes what it computed — `nothing_is_on_screen` — and the flush is owed at that
+    /// moment and not while a window of this process is up.
+    #[test]
+    fn the_flush_is_owed_when_nothing_is_on_screen_and_not_while_a_window_is_up() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let saved = crate::CONFIG
+            .lock()
+            .ok()
+            .map(|config| (config.afk_timer_seconds, config.respect_away_timer));
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            config.afk_timer_seconds = 60;
+            config.respect_away_timer = true;
+        }
+        FLUSHED_THIS_AWAY.store(false, Ordering::Release);
+        crate::app::afk::note_activity_at_tick_ms(
+            crate::app::seam::tick_millis().saturating_sub(60_000),
+        );
+
+        assert!(
+            the_flush_is_owed(true),
+            "an away run with nothing on screen owes the flush"
+        );
+        assert!(
+            !the_flush_is_owed(false),
+            "a window that is up owes nothing while the flush is not due"
+        );
+
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            if let Some((timer, respects)) = saved {
+                config.afk_timer_seconds = timer;
+                config.respect_away_timer = respects;
+            }
+        }
+        FLUSHED_THIS_AWAY.store(false, Ordering::Release);
+        crate::app::afk::reset_activity_for_test();
+    }
+
     /// **One flush per away period**, which is what the latch is: a period already answered owes
     /// nothing more until the user comes back and leaves again.
     #[test]
     fn one_flush_is_made_per_away_period() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
         the_user_is_back();
         assert!(!FLUSHED_THIS_AWAY.load(Ordering::Acquire));
 
