@@ -237,8 +237,8 @@ pub(super) fn bubble_menu_rows(
     // the one setting row the media's page carries as well as the chrome's, because a document
     // is worked in on both — a right-click on the caption and one on the frame around the
     // viewer ask for the same conversion. A bubble holds no document standing in it, so its
-    // menu opens as it always has (see `FullMode`). A window of its own cannot be taken up
-    // again here, so its row is drawn faded there (see `bubble_menu_chrome_rows`).
+    // menu opens as it always has (see `FullMode`). A window of its own carries the row live
+    // too: its own process repins the document (see `bubble_menu_chrome_rows`).
     if standing && a_document_kind(kind) {
         rows.push(BubbleMenuRow::FullMode);
         rows.push(BubbleMenuRow::Separator);
