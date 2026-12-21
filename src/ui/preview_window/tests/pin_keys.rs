@@ -2597,10 +2597,10 @@ fn explorer_only_reaches_an_unfocused_pin_only_while_a_listing_is_in_front() {
     ));
 }
 
-/// `In-Focus Only` reaches an unfocused pin only while a supported listing is in front, the pin
-/// follows that listing's focused item (`Follow Selection`), and the focus is on an item of the
-/// file view rather than the listing's chrome or an empty folder. A detached window and an
-/// always-on-top pin without `Affect Always On Top` are still immune.
+/// `In-Focus Only` — the default — reaches an unfocused pin only while a supported listing is
+/// in front, the pin follows that listing's focused item (`Follow Selection`), and the focus is
+/// on an item of the file view rather than the listing's chrome or an empty folder. A detached
+/// window and an always-on-top pin without `Affect Always On Top` are still immune.
 #[test]
 fn in_focus_only_counts_a_followed_listing_item_as_in_focus() {
     use crate::config::config::PinShortcutsMode;

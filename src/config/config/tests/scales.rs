@@ -1529,34 +1529,34 @@ fn affect_detached_window_defaults_off_and_round_trips_through_ini() {
     assert!(read_back.pin_always_on_top_affect_detached_window);
 }
 
-/// `Pin Mode → Shortcuts` offers three radio answers and starts at `Explorer Only`: the mode
+/// `Pin Mode → Shortcuts` offers three radio answers and starts at `In-Focus Only`: the mode
 /// key and both older booleans default consistently, a file written before the mode key existed
 /// reads its `pin_shortcuts_global_mode` switch into the mode (and one naming no shortcut key at
 /// all reads the default), and every form round-trips.
 #[test]
-fn pin_shortcuts_mode_defaults_to_explorer_only_and_reads_the_older_switches() {
+fn pin_shortcuts_mode_defaults_to_in_focus_only_and_reads_the_older_switches() {
     let defaults = AppConfig::default();
     assert_eq!(defaults.pin_shortcuts_mode, DEFAULT_PIN_SHORTCUTS_MODE);
-    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::ExplorerOnly);
+    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::InFocusOnly);
     assert_eq!(
         defaults.pin_shortcuts_mode_in_force(),
-        PinShortcutsMode::ExplorerOnly
+        PinShortcutsMode::InFocusOnly
     );
     assert!(!defaults.pin_shortcuts_global_mode);
     assert_eq!(
         defaults.pin_shortcuts_explorer_only,
         DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY
     );
-    assert!(defaults.pin_shortcuts_explorer_only);
+    assert!(!defaults.pin_shortcuts_explorer_only);
 
     let mut older = Ini::new();
     older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
     let read = read_file(&mut older);
     assert_eq!(
         read.pin_shortcuts_mode_in_force(),
-        PinShortcutsMode::ExplorerOnly
+        PinShortcutsMode::InFocusOnly
     );
-    assert!(read.pin_shortcuts_explorer_only);
+    assert!(!read.pin_shortcuts_explorer_only);
 
     let mut older_global = Ini::new();
     older_global.set(
