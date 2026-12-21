@@ -801,7 +801,10 @@ pub(super) unsafe fn populate_context_menu(
                 levels,
                 flags,
                 base + index as u16,
-                &default_label(&format!("{level}%"), *level == default),
+                &default_label(
+                    &crate::lang::trf!("tray.percent", value => level.to_string()),
+                    *level == default,
+                ),
             );
         }
     };
@@ -982,7 +985,7 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED,
-        "Enable in Browse Dialogs",
+        &crate::lang::tr!("tray.general.browse_dialogs"),
     );
     // The same question asked of another kind of listing: Everything's results, where the files its
     // rows name are spread over every folder the search was pointed at. It is a row about *where* a
@@ -996,7 +999,7 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_EVERYTHING_PREVIEWS,
-        "Enable in Everything",
+        &crate::lang::tr!("tray.general.everything"),
     );
     // And of the fourth kind: a Q-Dir frame's four panes, each showing one folder of its own.
     append_labeled_item(
@@ -1008,7 +1011,7 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             },
         ID_TRAY_Q_DIR_PREVIEWS,
-        "Enable in Q-Dir",
+        &crate::lang::tr!("tray.general.q_dir"),
     );
     let _ = append_translated_submenu(
         preview_settings,
@@ -1523,8 +1526,16 @@ pub(super) unsafe fn populate_context_menu(
             &default_label(label, follows_cursor == DEFAULT_FOLLOW_CURSOR),
         );
     };
-    position_item(ID_TRAY_POSITION_FOLLOW, "Follow Cursor", true);
-    position_item(ID_TRAY_POSITION_BEST, "Best Position", false);
+    position_item(
+        ID_TRAY_POSITION_FOLLOW,
+        &crate::lang::tr!("tray.position.follow_cursor"),
+        true,
+    );
+    position_item(
+        ID_TRAY_POSITION_BEST,
+        &crate::lang::tr!("tray.position.best"),
+        false,
+    );
     let _ = CheckMenuRadioItem(
         position_menu,
         ID_TRAY_POSITION_FOLLOW as u32,
@@ -2629,8 +2640,8 @@ pub(super) fn subtitles_label(engine: VideoEngine, mpv_installed: bool) -> Strin
     let mpv_plays = engine == VideoEngine::Mpv || (engine == VideoEngine::Best && mpv_installed);
 
     if mpv_plays {
-        "Subtitles (MPV)".to_string()
+        crate::lang::tr!("tray.subtitles_mpv")
     } else {
-        "Subtitles (Expensive)".to_string()
+        crate::lang::tr!("tray.subtitles_expensive")
     }
 }

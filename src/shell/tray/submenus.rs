@@ -36,11 +36,11 @@ use super::ids::{
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
-    AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, PinEndOfFile, PinInfoMode,
-    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode,
-    PreviewScale, ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS,
-    DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
-    DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE,
+    AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, OfficeFallback, PinEndOfFile,
+    PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
+    PreviewMode, PreviewScale, ToggleKeyTarget, TransparentBackground, VideoEngine,
+    DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK,
+    DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE,
     DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
     DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
     DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
@@ -1611,7 +1611,7 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
         menu,
         MF_STRING | if fallback { MF_CHECKED } else { MF_UNCHECKED },
         ID_TRAY_VIDEO_ENGINE_FALLBACK,
-        "Fallback",
+        &crate::lang::tr!("tray.fallback"),
     );
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
@@ -1912,7 +1912,7 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
             menu,
             MF_STRING | if unavailable { MF_GRAYED } else { MF_ENABLED },
             ID_TRAY_OFFICE_FALLBACK_BASE + index as u16,
-            fallback.label(),
+            &office_fallback_label(*fallback),
         );
     }
 
@@ -1937,6 +1937,15 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
         menu_guard,
         &crate::lang::tr!("tray.fallback"),
     );
+}
+
+/// What a fallback choice is called in the menu: `Best` is words and so looks them up, while a
+/// named engine is its own name in every language.
+fn office_fallback_label(fallback: OfficeFallback) -> String {
+    match fallback {
+        OfficeFallback::Best => crate::lang::tr!("tray.best"),
+        other => other.label().to_string(),
+    }
 }
 
 /// One Office engine with a program of its own: the engine itself, and under it where that
