@@ -690,6 +690,72 @@ fn a_right_click_on_the_caption_facts_is_the_detail_run_and_offers_copy_details(
     let _ = std::fs::remove_dir(&folder);
 }
 
+/// The caption's text tooltip says the whole line the strip had to leave off: the name's tooltip
+/// names the file and then its facts, while the facts' own tooltip says the facts alone. A
+/// caption narrowed past even its name draws no run, and its empty title room answers the pointer
+/// with the whole line (see `caption_tooltip_text` and `CaptionTextLayout::tooltip_part_at`).
+#[test]
+fn a_caption_text_tooltip_says_the_whole_line_where_the_strip_left_it_off() {
+    let _room = the_room_to_itself();
+
+    let folder = std::env::temp_dir().join("rhp-pin-menu-caption-tooltip");
+    let _ = std::fs::create_dir_all(&folder);
+    let path = folder.join("sample.png");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&[0, 0, 0, 13]);
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+    png.resize(2048, 0);
+    std::fs::write(&path, &png).expect("a written fixture");
+    let info = capture_pin_info(&path, None, Some(MediaType::StaticImage), false);
+    let detail = info.detail_in(crate::config::config::PinInfoMode::Standard);
+
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    let mut narrow = a_picture_whose_menu_fits_the_screen();
+    narrow.content = (100, 100, 400, 420);
+    narrow.path = path.clone();
+    narrow.info = info;
+    stand_pin(Some(narrow));
+
+    let Some(layout) = pinned_caption_text_layout() else {
+        panic!("a standing pin's caption is laid out");
+    };
+    assert!(layout.title.is_none(), "no name fits the narrow strip");
+    assert_eq!(
+        layout.tooltip_part_at(1, 15),
+        Some(pin_chrome::CaptionTextPart::Filename),
+        "the empty title room still owes the caption's line"
+    );
+
+    let mut narrow = take_pin_for_a_test().expect("the narrow pin is still standing");
+    narrow.tooltip.text_shown = Some(pin_chrome::CaptionTextPart::Filename);
+    stand_pin(Some(narrow));
+    let paint = pinned_paint().expect("a standing pin has a paint");
+    let tooltip = paint
+        .tooltip
+        .expect("the caption's name tooltip was taken out for the paint");
+    assert!(matches!(tooltip.anchor, PinTooltipAnchor::Filename));
+    assert_eq!(
+        tooltip.text,
+        format!("sample.png · {detail}"),
+        "the name's tooltip names the file and then says its facts"
+    );
+
+    let mut narrow = take_pin_for_a_test().expect("the narrow pin is still standing");
+    narrow.tooltip.text_shown = Some(pin_chrome::CaptionTextPart::Detail);
+    stand_pin(Some(narrow));
+    let paint = pinned_paint().expect("a standing pin has a paint");
+    let tooltip = paint
+        .tooltip
+        .expect("the caption's facts tooltip was taken out for the paint");
+    assert!(matches!(tooltip.anchor, PinTooltipAnchor::Detail));
+    assert_eq!(tooltip.text, detail, "the facts keep their own wording");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&folder);
+}
+
 /// And a right-click out on the media opens the same panel without the rows that write a setting:
 /// the actions on the file and the ways out, which is the menu a picture's own body is answered
 /// with (see `PinMenuPage::Body`).

@@ -584,7 +584,8 @@ pub(crate) struct CaptionTextRun {
 /// Which part of a caption's written line a point is on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CaptionTextPart {
-    /// The file's name.
+    /// The file's name. It is also the empty title room of a caption narrowed past its name,
+    /// where the pointer asks for the file's name and facts together (see `tooltip_part_at`).
     Filename,
     /// The separator or the facts after the name — the whole run that follows the name, so that
     /// the mark and the facts it introduces are one handle to the pointer.
@@ -614,6 +615,14 @@ pub(crate) struct CaptionTextLayout {
     /// Whether the whole run of facts is drawn: true where the file has no facts at all as well, so
     /// that the caller reads it beside the detail string rather than instead of it.
     pub(crate) detail_complete: bool,
+    /// The right edge of the room the written line had to itself: the buttons' left edge, or the
+    /// read-only pill's where one stands. A caption narrowed past its own name draws nothing at
+    /// all, and the empty strip left of this edge is still the room the name would stand in (see
+    /// `tooltip_part_at`).
+    pub(crate) name_right: i32,
+    /// Whether there was a written line to draw at all — a file's name or facts to say. A caption
+    /// too narrow to draw either still owes that line to the pointer over its empty title room.
+    pub(crate) line_present: bool,
 }
 
 impl Default for CaptionTextLayout {
@@ -629,6 +638,8 @@ impl Default for CaptionTextLayout {
             separator: None,
             detail: None,
             detail_complete: true,
+            name_right: 0,
+            line_present: false,
         }
     }
 }
@@ -662,20 +673,63 @@ impl CaptionTextLayout {
         None
     }
 
+    /// Which part of the written line a point asks for a tooltip for, or nothing where the
+    /// pointer is not on a run that has something more to say.
+    ///
+    /// The runs themselves answer as `part_at` does: the facts where they are drawn, and the
+    /// name where the facts did not fit whole beside it. A caption narrowed until even its name
+    /// is gone draws no run at all, and the pointer over the empty room left of its buttons is
+    /// still owed the caption's whole line there (see `caption_text_tooltip_target`).
+    pub(crate) fn tooltip_part_at(&self, x: i32, y: i32) -> Option<CaptionTextPart> {
+        if let Some(part) = self.part_at(x, y) {
+            return match part {
+                CaptionTextPart::Detail if self.detail.is_some() => Some(CaptionTextPart::Detail),
+                CaptionTextPart::Filename if !self.detail_complete => {
+                    Some(CaptionTextPart::Filename)
+                }
+                _ => None,
+            };
+        }
+        if self.line_present
+            && self.title.is_none()
+            && self.detail.is_none()
+            && y >= 0
+            && y < self.height.max(1)
+            && x >= 0
+            && x < self.name_right.max(0)
+        {
+            return Some(CaptionTextPart::Filename);
+        }
+        None
+    }
+
     /// The box the named run occupies, for a tooltip's anchor: the whole caption row at the run's
     /// own columns, so the panel hangs off the strip rather than off the few pixel rows of a text
-    /// cell.
+    /// cell. A caption narrowed past its name anchors the empty title room at its left instead,
+    /// where the pointer asked for the line (see `tooltip_part_at`).
     pub(crate) fn run_anchor(&self, part: CaptionTextPart) -> Option<RECT> {
-        let run = match part {
+        if let Some(run) = match part {
             CaptionTextPart::Filename => self.title.as_ref(),
             CaptionTextPart::Detail => self.detail.as_ref().or(self.separator.as_ref()),
-        }?;
-        Some(RECT {
-            left: run.left,
-            top: 0,
-            right: run.left + run.width.max(1),
-            bottom: self.height.max(1),
-        })
+        } {
+            return Some(RECT {
+                left: run.left,
+                top: 0,
+                right: run.left + run.width.max(1),
+                bottom: self.height.max(1),
+            });
+        }
+        (part == CaptionTextPart::Filename
+            && self.line_present
+            && self.title.is_none()
+            && self.detail.is_none()
+            && self.name_right > 0)
+            .then(|| RECT {
+                left: 0,
+                top: 0,
+                right: self.name_right,
+                bottom: self.height.max(1),
+            })
     }
 }
 
@@ -790,6 +844,7 @@ fn caption_text_layout_with(
     let scale = dpi_scale.factor();
     let mut layout = CaptionTextLayout {
         height,
+        line_present: !title.is_empty() || !detail.is_empty(),
         ..CaptionTextLayout::default()
     };
 
@@ -820,6 +875,7 @@ fn caption_text_layout_with(
     layout.pill = pill;
 
     let name_right = pill.map(|box_| box_.left).unwrap_or(title_right);
+    layout.name_right = name_right;
     let name_fits = if pill.is_some() {
         title_fits_beside_pill(width, dpi, maximizable, full_mode_offered)
     } else {
@@ -907,6 +963,23 @@ fn caption_text_layout_with(
     });
     layout.detail_complete = whole;
     layout
+}
+
+/// What a caption's text tooltip says for the part of the line the pointer is on.
+///
+/// The facts say their own whole wording wherever they are drawn. The name — and the empty title
+/// room of a caption too narrow to draw even that — says the caption's whole line, the file's
+/// name and the facts after it with the separator the strip itself draws, because that is the
+/// part the strip could not say whole and the tooltip is where the rest is read.
+pub(crate) fn caption_tooltip_text(part: CaptionTextPart, title: &str, detail: &str) -> String {
+    match part {
+        CaptionTextPart::Detail => detail.to_string(),
+        CaptionTextPart::Filename => match (title.is_empty(), detail.is_empty()) {
+            (true, _) => detail.to_string(),
+            (false, true) => title.to_string(),
+            (false, false) => format!("{title}{TITLE_DETAIL_SEPARATOR}{detail}"),
+        },
+    }
 }
 
 fn fit_text_with(

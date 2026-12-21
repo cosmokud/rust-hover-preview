@@ -641,10 +641,13 @@ pub(super) fn refresh_pin_chrome(
 /// Which part of the caption's written line owes a tooltip for the pointer at `cursor`, or nothing
 /// where the pointer is not on a run with something to say.
 ///
-/// The name owes the facts as a tooltip where the facts did not fit whole beside it — either cut
-/// short or left off altogether for want of room. The facts owe their whole wording as a tooltip
-/// wherever they are drawn, even where every fact is already said: the strip's run is the whole
-/// line only when the window is wide enough for it, and the tooltip is where the rest is read.
+/// The name owes the caption's whole line — the name and the facts after it — as a tooltip where
+/// the facts did not fit whole beside it, whether they were cut short or left off altogether for
+/// want of room. The facts owe their own whole wording as a tooltip wherever they are drawn, even
+/// where every fact is already said: the strip's run is the whole line only when the window is
+/// wide enough for it, and the tooltip is where the rest is read. A caption narrowed past even its
+/// name draws no run at all, and the empty title room at its top left still owes that whole line
+/// to the pointer over it (see `CaptionTextLayout::tooltip_part_at`).
 fn caption_text_tooltip_target(
     pin: &PinnedPreview,
     cursor: Option<(i32, i32)>,
@@ -669,15 +672,7 @@ fn caption_text_tooltip_target(
         pinned_read_only(),
         full_mode_button_offered(),
     );
-    match layout.part_at(x - window.0, y - window.1)? {
-        pin_chrome::CaptionTextPart::Detail if layout.detail.is_some() => {
-            Some(pin_chrome::CaptionTextPart::Detail)
-        }
-        pin_chrome::CaptionTextPart::Filename if !layout.detail_complete => {
-            Some(pin_chrome::CaptionTextPart::Filename)
-        }
-        _ => None,
-    }
+    layout.tooltip_part_at(x - window.0, y - window.1)
 }
 
 /// The card's own control the pointer is on, asked of the cursor's place on the screen rather than

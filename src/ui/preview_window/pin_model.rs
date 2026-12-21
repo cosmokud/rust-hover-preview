@@ -1091,8 +1091,9 @@ pub(super) struct PinTooltip {
     /// same answer twice.
     pub(super) shown: Option<pin_chrome::CaptionButton>,
     /// The part of the caption's written line the pointer is resting on, and when it got there:
-    /// the file's name or the facts after it. They are the same wait as a button's, because a
-    /// name and a fact are both tooltips that a pointer crossing the strip should not trail.
+    /// the file's name (or the empty title room of a caption narrowed past it) or the facts after
+    /// it. They are the same wait as a button's, because a name and a fact are both tooltips that
+    /// a pointer crossing the strip should not trail.
     pub(super) text: Option<pin_chrome::CaptionTextPart>,
     pub(super) text_since: Option<Instant>,
     /// The part whose whole wording is on screen right now, once the wait is over (see `text`).
