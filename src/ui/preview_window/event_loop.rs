@@ -6484,7 +6484,7 @@ pub fn run_preview_window() {
                 // on window input at once, so a drag never queues behind it (see
                 // `wait_preview_channel`).
                 let mut wait_ms = wait_before_the_next_tick(true, false, pinned());
-                if custom_preview::has_live_preview() {
+                if custom_preview::is_settling() {
                     wait_ms = wait_ms.min(FRAME_WAIT_MS);
                 }
                 if let Some(rem) = pin_lifecycle::deferred_preview_hide_remaining_ms(Instant::now())
@@ -6547,7 +6547,7 @@ pub fn run_preview_window() {
                         || pin_fps_is_moving(),
                     pinned(),
                 );
-                if custom_preview::has_live_preview() {
+                if custom_preview::is_settling() {
                     wait_ms = wait_ms.min(FRAME_WAIT_MS);
                 }
                 if let Some(rem) = pin_lifecycle::deferred_preview_hide_remaining_ms(Instant::now())

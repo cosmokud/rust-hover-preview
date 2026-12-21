@@ -218,14 +218,9 @@ fn run(winget: &Path, id: &str) -> Option<i32> {
     };
 
     let started_at = std::time::Instant::now();
+    let shell_started = matches!(child, Started::ThroughTheShell);
 
     loop {
-        if matches!(child, Started::ThroughTheShell)
-            && started_at.elapsed() > THE_SHELLS_INSTALL_GIVES_UP_AFTER
-        {
-            return None;
-        }
-
         // A code that does not read back yet is a file still being written, and one more look is
         // cheaper than a failure read off half of it.
         if let Ok(text) = std::fs::read_to_string(&rc) {
@@ -236,19 +231,42 @@ fn run(winget: &Path, id: &str) -> Option<i32> {
 
         // The child this side holds is one it started; a console the Shell started is a process
         // this app has no handle on, and its answer is the code it leaves in the file above.
-        if let Started::Child(child) = &mut child {
-            if let Ok(Some(_)) = child.try_wait() {
-                return None;
-            }
+        let console_exited = match &mut child {
+            Started::Child(child) => matches!(child.try_wait(), Ok(Some(_))),
+            Started::ThroughTheShell => false,
+        };
+        if the_wait_is_over(
+            shell_started,
+            console_exited,
+            started_at.elapsed(),
+            THE_SHELLS_INSTALL_GIVES_UP_AFTER,
+        ) {
+            return None;
         }
 
         std::thread::sleep(POLL);
     }
 }
 
+/// Whether the wait for the script's exit code is over: a console this side started that has left
+/// wrote no code, and an install the Shell started is only waited on for its bound — this app has
+/// no handle on that console, so a closed window would otherwise hold `IN_FLIGHT` for hours.
+fn the_wait_is_over(
+    shell_started: bool,
+    console_exited: bool,
+    elapsed: Duration,
+    bound: Duration,
+) -> bool {
+    if console_exited {
+        return true;
+    }
+    shell_started && elapsed >= bound
+}
+
 /// How long an install the Shell started is waited on: a bound rather than a deadline, since the
-/// console is no handle of this app's to watch (see `run`).
-const THE_SHELLS_INSTALL_GIVES_UP_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+/// console is no handle of this app's to watch (see `run`). It is long enough for the slowest
+/// installer and short enough that a console closed early does not hold the install slot for hours.
+const THE_SHELLS_INSTALL_GIVES_UP_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// What is holding the install's console window: a process this app started, or one the Shell did.
 enum Started {
@@ -495,5 +513,30 @@ mod tests {
             script.is_ascii(),
             "cmd reads a batch file in its own codepage"
         );
+    }
+
+    /// A console this side started is watched to its exit; one the Shell started has no handle to
+    /// watch, so the bound is what releases the install slot after a window closed early.
+    #[test]
+    fn the_wait_ends_on_a_console_exit_or_the_shells_bound() {
+        let bound = THE_SHELLS_INSTALL_GIVES_UP_AFTER;
+
+        assert!(
+            !the_wait_is_over(false, false, bound * 10, bound),
+            "a console this side holds is watched for as long as it runs, not timed"
+        );
+        assert!(
+            the_wait_is_over(false, true, Duration::ZERO, bound),
+            "a console that left without writing the code ends the wait"
+        );
+        assert!(
+            !the_wait_is_over(true, false, bound - Duration::from_millis(1), bound),
+            "the Shell's install is still waited on before its bound"
+        );
+        assert!(
+            the_wait_is_over(true, false, bound, bound),
+            "and given up at the bound rather than for hours"
+        );
+        assert!(bound <= Duration::from_secs(60 * 60));
     }
 }

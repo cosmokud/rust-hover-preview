@@ -203,11 +203,15 @@ fn point_the_thumbnail(held: &mut Held, band: Band) -> bool {
 /// and a pin that is not moved, resized or swapped makes no next placement. The tick reads this and
 /// asks (see `place_pinned_siblings`, and `pin_lifecycle::show_pinned_window` for the take-up).
 pub(super) fn the_band_is_owed_a_page() -> bool {
-    if pin_lifecycle::engine_page_in_the_band().is_none() {
-        return false;
-    }
+    // **A registration outlives the page window it drew** unless it is let go here: the tick is
+    // what notices the page has gone, and a registration left pointing at a dead handle is a
+    // Shell resource nothing else would answer for.
     let page = webview_preview::showing_hwnd();
     if page == 0 {
+        let_registration_go("the page window is gone");
+        return false;
+    }
+    if pin_lifecycle::engine_page_in_the_band().is_none() {
         return false;
     }
     let Some(pin) = pin_real_window::real_pin_window() else {
@@ -358,5 +362,30 @@ mod tests {
             held.page != 5,
             "a page that changed is a registration made again"
         );
+    }
+
+    /// A standing registration is let go once the page window it drew is gone: the tick's
+    /// question answers for a handle the Shell can no longer draw from.
+    #[test]
+    fn a_gone_page_window_lets_a_standing_registration_go() {
+        if webview_preview::showing_hwnd() != 0 {
+            return; // a page is on screen in this process; nothing to stand for its absence
+        }
+        let _room = super::super::tests::the_room_to_itself();
+        if let Ok(mut held) = PAGE_THUMBNAIL.lock() {
+            *held = Held {
+                pin: 1,
+                page: 2,
+                registration: 0x1234,
+                shown: Some((0, 0, 10, 10)),
+            };
+        }
+        assert!(!the_band_is_owed_a_page());
+        let held = PAGE_THUMBNAIL.lock().expect("page thumbnail state");
+        assert_eq!(
+            held.registration, 0,
+            "a gone page window leaves no registration standing"
+        );
+        assert_eq!((held.pin, held.page, held.shown), (0, 0, None));
     }
 }

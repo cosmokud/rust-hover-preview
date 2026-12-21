@@ -1944,12 +1944,14 @@ unsafe fn promote_the_hover_film_host(host: HWND, content: ScreenRegion) {
     // stops short of are a pin's to take (see `audio_guard::a_pin_took_it_over`).
     audio_guard::a_pin_took_it_over(pid);
 
-    // If a different pin host HWND was still live, tear down its ownership and destroy it first
-    // so promotion never overwrites and leaks an existing HWND.
+    // If a different pin host HWND was still live, tear down its ownership, unregister any DWM
+    // thumbnail drawn into it and destroy it first so promotion never overwrites and leaks an
+    // existing HWND.
     if let Some(previous) = film_host() {
         if previous != host {
             unsafe {
                 own_the_pin_window(false);
+                pin_film_thumbnail::forget_the_thumbnail_of(previous);
                 destroy_raw_host(previous);
             }
         }

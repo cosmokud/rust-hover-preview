@@ -655,3 +655,36 @@ fn the_trim_gives_up_the_oldest_unit_of_either_kind_and_a_sounds_entry_one_at_a_
 
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// An extraction thread that panics still gives the slot back: a `RUNNING` left claimed would stop
+/// every later film's subtitles from ever being extracted for the rest of the run.
+#[test]
+fn a_panicking_extraction_thread_still_releases_its_slot() {
+    let slot = Mutex::new(Slot::default());
+    let (extraction, displaced) = slot
+        .lock()
+        .expect("slot lock")
+        .claim(Path::new("hl-panic-film.mkv"))
+        .expect("an empty slot is claimed");
+    assert!(displaced.is_none());
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _release = ReleaseOnDrop {
+            extraction: &extraction,
+            slot: &slot,
+        };
+        panic!("simulated panic inside the extraction thread");
+    }));
+    assert!(panicked.is_err(), "the simulated thread panicked");
+    assert!(
+        extraction.ended.load(Ordering::Acquire),
+        "the slot holder is marked ended on the way out"
+    );
+    assert!(
+        slot.lock()
+            .expect("slot lock")
+            .claim(Path::new("hl-next-film.mkv"))
+            .is_some(),
+        "the slot is free for the next film after the panicking thread left"
+    );
+}
