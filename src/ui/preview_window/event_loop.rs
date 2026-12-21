@@ -6415,8 +6415,9 @@ pub fn run_preview_window() {
                 page_render_pending = None;
             }
 
-            // End a detached viewer process once its standalone pin closes.
-            detach_open::settle();
+            // End a detached viewer process once its standalone pin closes, keeping it alive
+            // while a repin its document mode switch raised is still owed the window.
+            detach_open::settle(repin_owed.is_some());
 
             // The preview has waited as long as it waits — a page that has not arrived by
             // now may still be coming, a very large document takes as long as it takes —
@@ -6484,6 +6485,11 @@ pub fn run_preview_window() {
                 // on window input at once, so a drag never queues behind it (see
                 // `wait_preview_channel`).
                 let mut wait_ms = wait_before_the_next_tick(true, false, pinned());
+                // A repin's synthetic hover is raised on the tick after the pin ended: wake for it
+                // at the frame cadence rather than sitting out the idle wait with nothing on screen.
+                if repin_owed.is_some() {
+                    wait_ms = wait_ms.min(FRAME_WAIT_MS);
+                }
                 if custom_preview::is_settling() {
                     wait_ms = wait_ms.min(FRAME_WAIT_MS);
                 }

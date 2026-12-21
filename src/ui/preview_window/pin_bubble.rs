@@ -371,7 +371,10 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
 /// mode closes the pin's window itself as it ends**: destroyed rather than hidden, so the pin
 /// promoted from the hover stands in a window made fresh at its take-up, with nothing of the
 /// full pin's window — its strips, its surface, its still — repainted into it (see
-/// `pin_real_window::destroy_real_pin_window` and the loop's repin ask).
+/// `pin_real_window::destroy_real_pin_window` and the loop's repin ask). **A window of its own
+/// takes this road too**: the repin runs in its own process and ends its own pin for the
+/// moment, and `detach_open::settle` keeps that process alive until the pin is promoted back —
+/// no other window or process is asked for the switch.
 pub(super) fn switch_document_mode() {
     let Some(path) = pinned_path() else {
         return;
@@ -413,11 +416,8 @@ pub(super) fn shared_menu_row_press(
         }
         // The document's mode turned over by ending the pin and taking it up again through
         // its hover (see `switch_document_mode`), and the menu goes away with the pick so the
-        // pin is seen coming down and back up in the other mode. A window of its own has
-        // nothing left to take up again — its row is drawn faded (see
-        // `bubble_menu_chrome_rows`) — so a press on it is a press on nothing and the panel
-        // stays up (see `pin_chrome::MenuRow::disabled`).
-        BubbleMenuRow::FullMode if crate::app::detach::is_detached() => true,
+        // pin is seen coming down and back up in the other mode — a window of its own included,
+        // whose process stays alive across the repin (see `detach_open::settle`).
         BubbleMenuRow::FullMode => {
             switch_document_mode();
             false
@@ -528,8 +528,9 @@ fn bubble_menu_row_mark(
 ///
 /// `detached` is whether this process is a window of its own, which the bubble a hand-off ended in is:
 /// the row that hands the window on is still listed and is listed faded, because there is no window
-/// left to hand it to, and a standing document pin's mode row with it, because taking a window of
-/// its own up again through a hover is an end no tray ask makes of it (see `pin_chrome::MenuRow::disabled`).
+/// left to hand it to. A standing document pin's mode row stays live there, because that window is
+/// still the pin its own process draws and turns over through its own repin (see
+/// `pin_bubble::switch_document_mode` and `pin_chrome::MenuRow::disabled`).
 pub(super) fn bubble_menu_chrome_rows(
     kind: Option<MediaType>,
     playing: bool,
@@ -545,8 +546,7 @@ pub(super) fn bubble_menu_chrome_rows(
         .map(|row| pin_chrome::MenuRow {
             label: bubble_menu_row_label(*row, playing, maximized),
             mark: bubble_menu_row_mark(*row, pause_on_minimize, minimize_to),
-            disabled: (*row == BubbleMenuRow::Detach || *row == BubbleMenuRow::FullMode)
-                && detached,
+            disabled: *row == BubbleMenuRow::Detach && detached,
         })
         .collect()
 }

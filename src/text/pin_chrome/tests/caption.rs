@@ -405,19 +405,24 @@ fn full_mode_is_highlighted_like_always_on_top() {
     assert!(hovered.contains(&palette.hover(0.10)));
     assert!(!hovered.contains(&palette.number));
 
-    // A detached window has no hover to take the pin up again through: the button keeps its place
-    // and still says the mode it holds, but a pointer on it is a pointer on nothing.
+    // A detached window's Full Mode button is still a live switch: its own process repins the
+    // document. Its Detach button stays spent, with no wash and no ink change under the pointer.
     let detached = strip(false, Some(true), None, None);
     let pointed = strip(false, Some(true), Some(CaptionButton::FullMode), None);
-    assert_eq!(
+    assert_ne!(
         detached, pointed,
-        "a pointer on the mode toggle of a detached window changes nothing"
+        "a pointer on the mode toggle of a detached window lights it like any other pin's"
     );
-    let detached_off = strip(false, Some(false), Some(CaptionButton::FullMode), None);
+    let detached_off = strip(false, Some(false), None, None);
+    let detached_off_pointed = strip(false, Some(false), Some(CaptionButton::FullMode), None);
+    assert_ne!(
+        detached_off, detached_off_pointed,
+        "and a normal-mode detached window's toggle lights under the hand too"
+    );
     assert_eq!(
-        detached_off,
-        strip(false, Some(false), None, None),
-        "and a normal-mode detached window's toggle does not light under the hand either"
+        detached,
+        strip(false, Some(true), Some(CaptionButton::Detach), None),
+        "while a detached window's own Detach box answers no pointer"
     );
 }
 
