@@ -331,6 +331,16 @@ fn hold(key: &FontKey, specimen: Option<Specimen>) {
     }
 }
 
+/// Give the specimens held between hovers back, which is what the away timer asks for (see
+/// `app::away_flush`): a font hovered again is read and parsed again.
+pub(crate) fn clear_specimens() {
+    if let Ok(mut cache) = SPECIMENS.lock() {
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+        cache.tick = 0;
+    }
+}
+
 fn file_version(path: &Path) -> FileVersion {
     match std::fs::metadata(path) {
         Ok(metadata) => FileVersion {
@@ -341,5 +351,41 @@ fn file_version(path: &Path) -> FileVersion {
             modified: None,
             len: 0,
         },
+    }
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_specimens_gives_the_held_fonts_back() {
+        let key = FontKey {
+            path: PathBuf::from("cleared.ttf"),
+            version: FileVersion {
+                modified: None,
+                len: 0,
+            },
+            face: 0,
+        };
+        SPECIMENS.lock().expect("specimens").entries.insert(
+            key.clone(),
+            HeldSpecimen {
+                specimen: None,
+                last_used: 1,
+            },
+        );
+        assert!(SPECIMENS
+            .lock()
+            .expect("specimens")
+            .entries
+            .contains_key(&key));
+
+        clear_specimens();
+
+        assert!(
+            SPECIMENS.lock().expect("specimens").entries.is_empty(),
+            "the away flush gives the held specimens back"
+        );
     }
 }

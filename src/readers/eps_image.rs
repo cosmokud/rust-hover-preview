@@ -65,6 +65,14 @@ type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
+/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
+/// next program is looked through again.
+pub(crate) fn clear_dimensions() {
+    if let Ok(mut cache) = DIMENSIONS.lock() {
+        cache.clear();
+    }
+}
+
 /// The size of the picture `path` carries a preview of.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
@@ -682,5 +690,30 @@ mod tests {
         );
         assert_eq!(dimensions(&bad_comment), None);
         let _ = fs::remove_file(bad_comment);
+    }
+
+    #[test]
+    fn clearing_the_dimensions_gives_the_held_programs_back() {
+        let key = dimension_key(Path::new("cleared.eps"));
+        DIMENSIONS
+            .lock()
+            .expect("eps dimensions")
+            .insert(key.clone(), Some((90, 60)));
+        assert!(DIMENSIONS
+            .lock()
+            .expect("eps dimensions")
+            .get(&key)
+            .is_some());
+
+        clear_dimensions();
+
+        assert!(
+            DIMENSIONS
+                .lock()
+                .expect("eps dimensions")
+                .get(&key)
+                .is_none(),
+            "the away flush gives the measured EPS sizes back"
+        );
     }
 }

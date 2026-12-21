@@ -53,7 +53,9 @@ pub(crate) use api::{
     showing_hwnd, showing_path, take_failure_notice, the_shown_page_runs, Area,
 };
 pub(crate) use engine::trace;
-pub(crate) use environment::{a_pins_profile_folder, clear_stale_profiles, stale_profile_pids};
+pub(crate) use environment::{
+    a_pins_profile_folder, clear_stale_profiles, remove_profile_for_pid, stale_profile_pids,
+};
 pub(crate) use pages::{hide, hide_html_preview, place, raise, show, shutdown, wake, wanted_here};
 
 // What the tests below and the pinned-preview tests elsewhere reach for, out of the five

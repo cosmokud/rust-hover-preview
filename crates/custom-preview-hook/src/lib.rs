@@ -577,6 +577,17 @@ unsafe extern "system" fn rhp_subclass_proc(
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     if let Some(state) = unsafe { shared_state() } {
+        // A session letting go clears every lock before it unhooks: a subclass still installed
+        // when the locks are gone takes itself off the window rather than stranding a pointer
+        // into a module the process is unloading.
+        if msg != state.uncloak_msg
+            && state.rect_locked.load(Ordering::Acquire) == 0
+            && state.cloak_enabled.load(Ordering::Acquire) == 0
+            && state.forced_placement.load(Ordering::Acquire) == 0
+        {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, rhp_subclass_proc, u_id_subclass) };
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
         if msg == state.uncloak_msg && state.uncloak_msg != 0 {
             if wparam == CMD_DETACH {
                 unsafe { set_cloak(hwnd, false) };

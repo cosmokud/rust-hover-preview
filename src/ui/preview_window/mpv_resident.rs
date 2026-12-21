@@ -118,6 +118,20 @@ struct Resident {
 /// The one resident, or nothing while there is none.
 static RESIDENT: Mutex<Option<Resident>> = Mutex::new(None);
 
+/// Set once `shut_down_the_resident` has begun: a late `serve` or `tick` must not begin a new mpv
+/// behind a shutdown that has already taken its resident.
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+/// Reset the shutdown latch for a test that stands the shutdown up and then lets it go.
+#[cfg(test)]
+pub(super) fn reset_shutting_down_for_test() {
+    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+}
+
 /// **A prototype's knob, and not a setting: `RHP_NO_RESIDENT`.**
 ///
 /// The hover road keeps one mpv warm and hands it file after file (see the module note). This takes
@@ -376,7 +390,7 @@ pub(super) fn serve(
     behind_the_host: bool,
     box_: (i32, i32, i32, i32),
 ) -> Option<Served> {
-    if !keeping_a_resident() || !the_resident_may_serve(pinned()) {
+    if shutting_down() || !keeping_a_resident() || !the_resident_may_serve(pinned()) {
         return None;
     }
 
@@ -387,6 +401,12 @@ pub(super) fn serve(
     let begun_now;
     let (pid, pipe) = {
         let mut slot = RESIDENT.lock().ok()?;
+
+        // Checked under the lock as well as before it: a shutdown that set its latch while this
+        // call waited for the lock has taken the resident already, and nothing is begun after it.
+        if shutting_down() {
+            return None;
+        }
 
         // A resident that has ended is no resident, and the record goes rather than answering for a
         // player that is not there.
@@ -581,7 +601,7 @@ pub(super) fn a_pin_took_it_over() {
 /// after a pin has closed, or in a mode where no hover film is ever served, is the process this app
 /// would be holding for nothing.
 pub(super) fn tick() {
-    if !keeping_a_resident() {
+    if shutting_down() || !keeping_a_resident() {
         return;
     }
     let Ok(mut slot) = RESIDENT.lock() else {
@@ -620,6 +640,7 @@ pub(super) fn tick() {
 
 /// End the resident, because the app is ending.
 pub(crate) fn shut_down_the_resident() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let Ok(mut slot) = RESIDENT.lock() else {
         return;
     };

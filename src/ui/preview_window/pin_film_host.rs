@@ -1944,12 +1944,14 @@ unsafe fn promote_the_hover_film_host(host: HWND, content: ScreenRegion) {
     // stops short of are a pin's to take (see `audio_guard::a_pin_took_it_over`).
     audio_guard::a_pin_took_it_over(pid);
 
-    // If a different pin host HWND was still live, tear down its ownership and destroy it first
-    // so promotion never overwrites and leaks an existing HWND.
+    // If a different pin host HWND was still live, tear down its ownership, unregister any DWM
+    // thumbnail drawn into it and destroy it first so promotion never overwrites and leaks an
+    // existing HWND.
     if let Some(previous) = film_host() {
         if previous != host {
             unsafe {
                 own_the_pin_window(false);
+                pin_film_thumbnail::forget_the_thumbnail_of(previous);
                 destroy_raw_host(previous);
             }
         }
@@ -2344,6 +2346,21 @@ pub(super) unsafe fn take_the_film_off_the_band() {
     // claiming that pixel would be the opaque black rectangle that stands where the film was and
     // never goes (see `the_band_is_a_standing_host`).
     release_the_band();
+    // **A hosted player the film leaves behind is ended and its record released once it is gone.**
+    // The film can come off the band before a new owner names itself — a swap, or a step onto another
+    // kind — and the player the previous film was drawn by is one nothing else holds any more.
+    if let Some(pid) = hosted_player_pid() {
+        terminate_player_pid(pid);
+        if !ffplay_window::is_player_pid_alive(pid) {
+            engine_processes::forget(pid);
+            ffplay_window::clear_video_process_state(pid);
+        }
+        HOST_ATOMICS.player.store(0, Ordering::SeqCst);
+        HOST_ATOMICS.presented_pid.store(0, Ordering::SeqCst);
+        if let Ok(mut meta) = HOST_META.lock() {
+            meta.player_file = None;
+        }
+    }
     the_band_owes_a_repaint();
 }
 
@@ -2473,6 +2490,12 @@ pub(super) unsafe fn take_down_the_pin_film_host() {
     // ordinary kill road retries to confirmation (see `terminate_player_pid`).
     if let Some(pid) = hosted_player_pid() {
         terminate_player_pid(pid);
+        // The record goes only once the player is confirmed gone; a kill that has not taken yet
+        // keeps its record so the ordinary kill road retries it to confirmation (see
+        // `terminate_player_pid` and `is_player_pid_alive`).
+        if !ffplay_window::is_player_pid_alive(pid) {
+            engine_processes::forget(pid);
+        }
     }
     if let Some(host) = film_host() {
         destroy_raw_host(host);

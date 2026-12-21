@@ -550,6 +550,10 @@ pub(super) fn spawn_subtitle_extraction(path: &Path, codecs: &[String], attachme
     let marker = folder.join(FINISHED_MARKER);
 
     std::thread::spawn(move || {
+        let _release = ReleaseOnDrop {
+            extraction: &extraction,
+            slot: &RUNNING,
+        };
         // The task this one displaced ends first, so that the film it was reading is not being
         // read while this pass runs: one film at a time is the whole of what the slot is for.
         if let Some(displaced) = displaced {
@@ -599,10 +603,23 @@ pub(super) fn spawn_subtitle_extraction(path: &Path, codecs: &[String], attachme
 
             trim_now();
         }
-
-        extraction.ended.store(true, Ordering::Release);
-        release(&extraction);
     });
+}
+
+/// Gives an extraction's slot back and marks it ended when its thread leaves — whether it finished,
+/// returned early, or panicked, so a panicking extraction can never leave `RUNNING` stuck forever.
+struct ReleaseOnDrop<'a> {
+    extraction: &'a Arc<Extraction>,
+    slot: &'a Mutex<Slot>,
+}
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.extraction.ended.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.slot.lock() {
+            slot.release(self.extraction);
+        }
+    }
 }
 
 /// Ask for a film's subtitles to be copied out, where the probe's answer says there is anything
@@ -661,13 +678,6 @@ pub(crate) fn keep_extraction_for(keep: Option<&Path>) {
 /// Claim the one extraction slot for `path` (see `Slot::claim`).
 fn claim(path: &Path) -> Option<(Arc<Extraction>, Option<Arc<Extraction>>)> {
     RUNNING.lock().ok()?.claim(path)
-}
-
-/// Give up the slot, where it is still this task's (see `Slot::release`).
-fn release(extraction: &Arc<Extraction>) {
-    if let Ok(mut slot) = RUNNING.lock() {
-        slot.release(extraction);
-    }
 }
 
 /// Wait for a task that was displaced to end, bounded by `timeout` (see

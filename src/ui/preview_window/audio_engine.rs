@@ -1292,7 +1292,8 @@ pub(super) fn wrap_audio_player(
     let pid = process.id();
     media.video_process = None;
     VIDEO_HWND.store(0, Ordering::SeqCst);
-    VIDEO_PID.store(0, Ordering::SeqCst);
+    let _ = VIDEO_PID.compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
+    ffplay_window::clear_player_image(pid);
     engine_processes::forget(pid);
     refresh_a_player_may_be_running();
 

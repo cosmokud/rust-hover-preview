@@ -845,6 +845,36 @@ fn a_model_is_kept_warm_and_a_repeat_hover_puts_the_same_host_back() {
         "and a file no viewer is kept for is begun as it always was"
     );
 
+    // **The hover's own film path and box go with the hover while the model stays warm.** A go
+    // that keeps the viewer warm leaves the hover's bookkeeping clear for the empty-screen gate
+    // and the idle release, which would otherwise wait forever on a path no frame is coming from
+    // (see `take_the_hover_down`).
+    let hover = unsafe {
+        a_window_of_the_suite(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            WS_POPUP,
+            (NOWHERE, NOWHERE, NOWHERE + 320, NOWHERE + 180),
+        )
+    };
+    let mut hover_path = Some(path.clone());
+    let mut hover_pos = (NOWHERE, NOWHERE, 320, 180);
+    unsafe { pin_lifecycle::take_the_hover_down(hover, &mut hover_path, &mut hover_pos) };
+    assert_eq!(
+        hover_path, None,
+        "the hover's film path is cleared even though the model is kept warm"
+    );
+    assert_eq!(hover_pos, (0, 0, 0, 0), "and so is the box it stood at");
+    assert!(
+        hover_film_host::a_model_is_kept_warm(),
+        "the kept model stays warm through the hover's take-down"
+    );
+    assert!(
+        !unsafe { IsWindowVisible(host) }.as_bool(),
+        "and the kept host comes off the screen with the hover that showed it"
+    );
+    unsafe { put_away_a_window_of_the_suite(hover) };
+
     assert!(
         unsafe { hover_film_host::the_warm_model_is_back(&path, moved) },
         "the repeat hover is that same host, shown again"

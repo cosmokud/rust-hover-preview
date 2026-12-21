@@ -62,12 +62,14 @@ pub(crate) fn the_away_flush_is_owed(
 /// Whether this process owes the flush now, asked of the run's own away clock and the file
 /// (see `the_away_flush_is_owed`).
 ///
-/// `nothing_is_on_screen` is the loop's own answer that no window of this process is showing
-/// anything — the moment a flush is owed. It is not named for what the predicate takes because
-/// the tick has always spoken of the empty screen: passing it straight through as
-/// `something_is_on_screen` inverted the rule, and a process with nothing on screen then owed
-/// nothing while a process drawing a window flushed (see `the_flush_is_owed_with_nothing_showing`
-/// in the tests).
+/// `nothing_is_on_screen` is the loop's own answer that no window, hover, media or preview
+/// surface of this process is showing anything — the moment a flush is owed. It is the fuller
+/// answer (`nothing_of_ours_is_on_screen`), so a tick where `flush_the_memory_caches` would skip
+/// the idle surfaces and unbudgeted caches is not a tick that spends the latch. It is not named
+/// for what the predicate takes because the tick has always spoken of the empty screen: passing
+/// it straight through as `something_is_on_screen` inverted the rule, and a process with nothing
+/// on screen then owed nothing while a process drawing a window flushed (see
+/// `the_flush_is_owed_with_nothing_showing` in the tests).
 ///
 /// The setting is read from the configuration each time rather than captured, the way every budget
 /// and idle time here is: a row clicked while the machine is away is honoured on the next tick
@@ -95,11 +97,14 @@ pub(crate) fn the_flush_is_owed(nothing_is_on_screen: bool) -> bool {
 /// are gone.
 ///
 /// **The safe metadata memos are given back too**, since no window is on screen and the next hover
-/// reads them again lazily: a film's probed geometry, measured boxes, a file's head and content-type
-/// answer, the audio-only marks, playability answers, the audio seek memory (its disk file stays),
-/// the document folder index, and the image converter's developed sizes. The refusal, failure and
-/// codec-probe tables are deliberately kept: they are the one thing here whose loss costs an engine
-/// launch or a probe rather than a read.
+/// reads them again lazily: a film's probed geometry and stream facts, measured boxes, a file's
+/// head and content-type answer, the audio-only marks, playability answers, the sound track and
+/// gain memos (their disk entry stays), the audio seek memory (its disk file stays), the compact
+/// facts for captions, the PDF/comic/EPS/project sizes, SVG measurements, font specimens, the
+/// document folder index and page sizes, the default app names, the text level metrics, and the
+/// image converter's developed sizes. The refusal, failure and codec-probe tables are deliberately
+/// kept: they are the one thing here whose loss costs an engine launch or a probe rather than a
+/// read.
 pub(crate) fn flush_the_caches() {
     crate::ui::preview_window::flush_the_memory_caches();
     crate::others_cache::flush();
@@ -112,10 +117,19 @@ pub(crate) fn flush_the_caches() {
     crate::formats::head::clear_heads();
     crate::formats::content_type::clear_answers();
     crate::formats::audio_formats::clear_audio_only();
+    crate::formats::metadata::clear_compact_facts();
     crate::readers::video_player::clear_playable();
+    crate::readers::audio_track::clear_memos();
     crate::readers::audio_seek::clear_memory();
+    crate::readers::pdf_preview::clear_page_caches();
+    crate::readers::comic_preview::clear_dimensions();
+    crate::readers::eps_image::clear_dimensions();
+    crate::readers::project_image::clear_dimensions();
+    crate::readers::svg_preview::clear_measurements();
+    crate::readers::font_preview::clear_specimens();
     crate::engines::document_cache::clear_index();
     crate::engines::imagemagick_render::clear_developed_sizes();
+    crate::text::text_paint::clear_level_metrics();
 
     // Everything held has been given back, and the preview thread's own surfaces and unbudgeted
     // caches are gone with it; asking the system to trim the working set hands the pages they
@@ -229,5 +243,63 @@ mod tests {
         );
 
         the_user_is_back();
+    }
+
+    /// **The latch is spent only by a tick that could actually flush**: a window still on screen
+    /// answers nothing and keeps the flush it owes, so the first empty tick of the same away
+    /// period is the one that flushes once, and a user who comes back re-arms the next period.
+    #[test]
+    fn the_latch_is_spent_only_when_the_empty_screen_allows_the_flush() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let saved = crate::CONFIG
+            .lock()
+            .ok()
+            .map(|config| (config.afk_timer_seconds, config.respect_away_timer));
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            config.afk_timer_seconds = 60;
+            config.respect_away_timer = true;
+        }
+        the_user_is_back();
+        crate::app::afk::note_activity_at_tick_ms(
+            crate::app::seam::tick_millis().saturating_sub(60_000),
+        );
+
+        assert!(
+            !the_flush_is_owed(false),
+            "a tick with a window on screen owes no flush"
+        );
+        assert!(
+            !FLUSHED_THIS_AWAY.load(Ordering::Acquire),
+            "and the latch is not consumed by that tick"
+        );
+
+        assert!(
+            the_flush_is_owed(true),
+            "the same away period still owes the flush once the screen is empty"
+        );
+        flush_the_caches();
+        assert!(
+            FLUSHED_THIS_AWAY.load(Ordering::Acquire),
+            "the flush answers the away period"
+        );
+        assert!(
+            !the_flush_is_owed(true),
+            "so no second flush is made for the same period"
+        );
+
+        the_user_is_back();
+        assert!(
+            the_flush_is_owed(true),
+            "a user who came back and left again owes the next flush"
+        );
+
+        if let Ok(mut config) = crate::CONFIG.lock() {
+            if let Some((timer, respects)) = saved {
+                config.afk_timer_seconds = timer;
+                config.respect_away_timer = respects;
+            }
+        }
+        the_user_is_back();
+        crate::app::afk::reset_activity_for_test();
     }
 }

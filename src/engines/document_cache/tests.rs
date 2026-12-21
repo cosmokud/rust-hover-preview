@@ -292,3 +292,24 @@ fn an_office_pages_name_carries_its_engine() {
 
     let _ = std::fs::remove_file(&source);
 }
+
+/// The away timer's clear gives the page-size memo back with the folder index, rather than leaving
+/// sizes remembered for pages whose folder reading has been given up.
+#[test]
+fn clearing_the_index_gives_the_page_sizes_back_too() {
+    let source = document("cleared-size.docx");
+    let page_key = key(&source, office());
+    SIZES
+        .lock()
+        .expect("page sizes")
+        .insert(page_key.clone(), (640, 480));
+    assert!(SIZES.lock().expect("page sizes").get(&page_key).is_some());
+
+    clear_index();
+
+    assert!(
+        SIZES.lock().expect("page sizes").get(&page_key).is_none(),
+        "the page-size memo is emptied beside the folder index"
+    );
+    let _ = std::fs::remove_file(&source);
+}

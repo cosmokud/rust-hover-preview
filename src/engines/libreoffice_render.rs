@@ -597,11 +597,21 @@ fn kept_pid() -> Option<u32> {
 /// rather than of a second one started beside it, and what it answers with is the process a
 /// caller waits on before asking (see `wait_until_ready`). A setting that keeps no engine
 /// answers with nothing, and the conversion is the launch it has always been.
+#[cfg(test)]
 fn keep_engine(program: &Path) -> Option<u32> {
-    kept_idle()?;
+    try_keep_engine(program).ok().flatten()
+}
+
+/// The same, telling a conversion whether a kept engine should have been had but could not
+/// because the previous one was not confirmed gone: `Err(())` refuses the conversion rather than
+/// putting a second engine on a profile the first may still hold.
+fn try_keep_engine(program: &Path) -> Result<Option<u32>, ()> {
+    if kept_idle().is_none() {
+        return Ok(None);
+    }
 
     if let Some(pid) = kept_pid() {
-        return Some(pid);
+        return Ok(Some(pid));
     }
 
     start_kept_engine(program)
@@ -613,23 +623,31 @@ fn keep_engine(program: &Path) -> Option<u32> {
 /// the job that ends with the app, and written down so that a run which never got to end it
 /// is answered for by the next one. It is also left running rather than waited on — what
 /// holds it is the document it has open.
-fn start_kept_engine(program: &Path) -> Option<u32> {
-    let folder = workspace()?;
-    let holder = holder_document()?;
+fn start_kept_engine(program: &Path) -> Result<Option<u32>, ()> {
+    let Some(folder) = workspace() else {
+        return Ok(None);
+    };
+    let Some(holder) = holder_document() else {
+        return Ok(None);
+    };
 
     // One engine at a time is what one profile allows: an engine this app still holds — one
     // being let go of, or one a run never got to end — is ended and waited for here, so that
     // the instance about to hold the document is not starting beside another one. It is the
-    // same rule the Office tier keeps a family to, and the same call.
-    crate::app::engine_processes::end_recorded(ENGINE_BIN_IMAGE);
-    crate::app::engine_processes::end_recorded(ENGINE_IMAGE);
+    // same rule the Office tier keeps a family to, and the same call. **Both checks are read**:
+    // a profile one old engine has not answered for is not one a replacement may start on.
+    let behind_gone = crate::app::engine_processes::end_recorded(ENGINE_BIN_IMAGE);
+    let launcher_gone = crate::app::engine_processes::end_recorded(ENGINE_IMAGE);
+    if !behind_gone || !launcher_gone {
+        return Err(());
+    }
 
     // A lock file left by an engine that was let go of is not this one's, and what a wait
     // reads is whether *this* engine has the document open: the mark goes before it starts,
     // so that it means something when it comes back.
     std::fs::remove_file(lock_file(&holder)).ok();
 
-    let child = supervisor::hidden_command(program)
+    let Some(child) = supervisor::hidden_command(program)
         .arg("--headless")
         .arg("--norestore")
         .arg(format!("-env:UserInstallation={}", profile_url(&folder)))
@@ -638,7 +656,10 @@ fn start_kept_engine(program: &Path) -> Option<u32> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .ok()
+    else {
+        return Ok(None);
+    };
 
     crate::app::engine_processes::record(ENGINE_IMAGE, child.id());
 
@@ -649,7 +670,7 @@ fn start_kept_engine(program: &Path) -> Option<u32> {
         });
     }
 
-    Some(child.id())
+    Ok(Some(child.id()))
 }
 
 /// Whether the engine has its own document open yet, waiting for it while it starts.
@@ -717,7 +738,21 @@ fn let_go() {
         // and what is left of the instance once its engine is gone.
         end_the_engine_behind(kept.pid);
 
+        let created = crate::app::engine_processes::recorded_created(kept.pid);
         crate::app::engine_processes::terminate_owned(kept.pid);
+
+        // A record is dropped only once the process it names is confirmed gone. The launcher's
+        // record staying on when it has not answered keeps the next start from putting another
+        // engine on the same profile (see `start_kept_engine`).
+        if let Some(created) = created.filter(|created| *created != 0) {
+            if crate::app::engine_processes::wait_until_gone(
+                kept.pid,
+                Some(created),
+                Duration::from_secs(2),
+            ) {
+                crate::app::engine_processes::forget(kept.pid);
+            }
+        }
     }
 }
 
@@ -728,11 +763,25 @@ fn let_go() {
 /// to reach. It is found by its parent, so an engine a kept instance is holding — a child of that
 /// instance's own launcher — is never one of these.
 fn end_the_engine_behind(launcher: u32) {
-    for engine in
-        crate::app::engine_processes::processes_named_by_parent(ENGINE_BIN_IMAGE, launcher)
-    {
-        crate::app::engine_processes::terminate_verified(engine, ENGINE_BIN_IMAGE, None);
-        crate::app::engine_processes::forget(engine);
+    let root_created = crate::app::engine_processes::process_created(launcher)
+        .or_else(|| crate::app::engine_processes::recorded_created(launcher))
+        .unwrap_or(0);
+    let descendants = crate::app::engine_processes::descendants_of(launcher, root_created);
+
+    // Deepest first, every descendant verified by its own image and start time (each one at or
+    // after its parent). This reaches an `oosplash.exe` wrapper, a nested `soffice.bin`, and
+    // anything else the launcher's tree started.
+    for fact in &descendants {
+        crate::app::engine_processes::terminate_verified(fact.pid, &fact.image, Some(fact.created));
+    }
+
+    // A record goes only once the process it names is confirmed gone.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for fact in &descendants {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if crate::app::engine_processes::wait_until_gone(fact.pid, Some(fact.created), left) {
+            crate::app::engine_processes::forget(fact.pid);
+        }
     }
 }
 
@@ -973,6 +1022,7 @@ fn convert(program: &Path, source: &Path, whole: bool) -> Option<Page> {
     // writes after what it was given, and only the file of this conversion is looked for.
     std::fs::remove_dir_all(&stage).ok();
     std::fs::create_dir_all(&stage).ok()?;
+    let _stage_guard = supervisor::TempDirGuard::new(stage.clone());
 
     let condensed = crate::engines::office_condense::family_of(source).and_then(|family| {
         crate::engines::office_condense::prepare_for_request(source, family, &stage, whole)
@@ -1021,7 +1071,13 @@ fn convert_attempt(
     // — the one thing keeping an engine is not for — so what the wait is for is the engine
     // that is starting. The page is asked for either way: what differs is whose engine draws
     // it.
-    let kept_engine = keep_engine(program);
+    let kept_engine = match try_keep_engine(program) {
+        Ok(kept_engine) => kept_engine,
+        // A setting that keeps an engine but whose old one is still on the profile: starting
+        // another engine or a one-off converter on that profile is exactly what one-engine-per-
+        // profile forbids, so this document is refused until the old engine answers.
+        Err(()) => return None,
+    };
     if let Some(pid) = kept_engine {
         wait_until_ready(pid);
     }
@@ -1059,10 +1115,15 @@ fn convert_attempt(
     // the one-off launch whose engine is the launcher's own child, and that child is tracked and
     // ended with the launcher when the bound runs out (see `wait_for_a_conversion`).
     let (drawn, engine) = match kept_engine {
-        Some(_) => (
-            supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some(),
-            None,
-        ),
+        Some(_) => {
+            let drew = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL);
+            if drew.is_none() {
+                // The conversion outran its bound waiting on the kept engine: let the kept
+                // engine go directly rather than leaving it spinning on the same document.
+                let_go();
+            }
+            (drew.is_some(), None)
+        }
         None => wait_for_a_conversion(&mut child, engine_give_up()),
     };
 
@@ -1134,6 +1195,20 @@ fn wait_for_a_conversion(
 
 /// The one conversion running at a time, for the reason the engine has one profile.
 static CONVERTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+/// Clear a stage folder a previous run's conversion left behind, unless this run is converting
+/// right now. Called once, from the tray's startup sweep (`document_cache::discard_leftovers`).
+pub(crate) fn discard_a_leftover_stage() {
+    if CONVERTING.try_lock().is_err() {
+        return;
+    }
+
+    let Some(folder) = workspace() else {
+        return;
+    };
+
+    let _ = std::fs::remove_dir_all(folder.join("stage"));
+}
 
 #[cfg(test)]
 mod tests;

@@ -36,6 +36,20 @@ static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
 /// The one conversion running at a time, for the reason the worker is one.
 static CONVERTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
+/// Clear a stage tree a previous run's conversion left behind, unless this run is converting
+/// right now. Called once, from the tray's startup sweep (`document_cache::discard_leftovers`).
+pub(crate) fn discard_a_leftover_stage() {
+    if CONVERTING.try_lock().is_err() {
+        return;
+    }
+
+    let Some(folder) = workspace() else {
+        return;
+    };
+
+    let _ = std::fs::remove_dir_all(folder.join("stage"));
+}
+
 /// The program an engine runs, by the name a record carries and the file a folder is searched
 /// for.
 fn exe_name(engine: OfficeEngine) -> &'static str {
@@ -535,6 +549,7 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
     let stage = folder.join("stage").join(engine.as_str());
     std::fs::remove_dir_all(&stage).ok();
     std::fs::create_dir_all(&stage).ok()?;
+    let _stage_guard = supervisor::TempDirGuard::new(stage.clone());
 
     // Only a ranged hover asks for a page rather than the whole document. ONLYOFFICE's one
     // conversion is both the hover's page and the pin's whole document, so condensing its

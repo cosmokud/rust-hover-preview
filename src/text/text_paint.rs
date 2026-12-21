@@ -190,6 +190,16 @@ pub(crate) fn clear_character_advances() {
     });
 }
 
+/// Give back the 1x1 surface this thread measures text on, once nothing of this app's is on screen
+/// (see `release_idle_surfaces`). The next measurement makes it again.
+pub(crate) fn release_measure_surface() {
+    MEASURE_SURFACE.with(|surface| {
+        if let Ok(mut surface) = surface.try_borrow_mut() {
+            *surface = None;
+        }
+    });
+}
+
 /// The advance of each character of `text`, in the face and at the size `style` is drawn in.
 ///
 /// **A fixed-pitch face is one number a character — for the characters it carries.** Consolas
@@ -377,6 +387,14 @@ enum MetricsKey {
 
 static LEVEL_METRICS: Lazy<Mutex<crate::cache::BoundedCache<MetricsKey, LevelMetrics>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(LEVEL_METRICS_MAX_ENTRIES)));
+
+/// Give the font metrics measured for each display scale back, which is what the away timer asks
+/// for (see `app::away_flush`): the next card or page measures them again.
+pub(crate) fn clear_level_metrics() {
+    if let Ok(mut cache) = LEVEL_METRICS.lock() {
+        cache.clear();
+    }
+}
 
 /// Font metrics for one display scale and font scale, taken from GDI once per
 /// scale and font size. The ink rows are the rows of a line box the level's
@@ -1075,5 +1093,36 @@ mod tests {
         // Top-left (0,0) is filled BGRA = [0x33, 0x22, 0x11, 0xff]; bottom-right (3,3) stays black (opaque readback).
         assert_eq!(&px[0..4], &[0x33, 0x22, 0x11, 0xff]);
         assert_eq!(&px[px.len() - 4..], &[0, 0, 0, 255]);
+    }
+
+    /// The away flush gives every memo and surface text painting keeps between hovers back: the
+    /// level metrics and the 1x1 measure surface are rebuilt lazily by the next paint.
+    #[test]
+    fn the_away_flush_clears_level_metrics_and_releases_the_measure_surface() {
+        let dc = unsafe { CreateCompatibleDC(None) };
+        let _ = TextMetrics::new(dc, 96, 100).expect("metrics");
+        unsafe {
+            let _ = DeleteDC(dc);
+        }
+        assert!(
+            !LEVEL_METRICS.lock().expect("level metrics").is_empty(),
+            "a measured level is held"
+        );
+
+        clear_level_metrics();
+        assert_eq!(
+            LEVEL_METRICS.lock().expect("level metrics").len(),
+            0,
+            "the level metrics are emptied by the away flush"
+        );
+
+        MEASURE_SURFACE.with(|surface| *surface.borrow_mut() = DibSurface::create(1, 1));
+        release_measure_surface();
+        MEASURE_SURFACE.with(|surface| {
+            assert!(
+                surface.borrow().is_none(),
+                "the thread's 1x1 measure surface is released"
+            );
+        });
     }
 }

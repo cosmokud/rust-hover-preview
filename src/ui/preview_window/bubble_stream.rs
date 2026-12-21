@@ -542,12 +542,19 @@ fn the_next_frames_due(due: Option<Instant>, now: Instant, interval: Duration) -
     }
 }
 
-/// End a stream: the child is killed and waited for, because a handle dropped is not a process
-/// ended, and the frames it had landed are dropped with it (see `latest_frame`).
+/// End a stream: the child is killed and its reaping is left to a thread of its own, because a
+/// wait on the loop's thread is a wait nobody can bound, and the frames it had landed are dropped
+/// with it (see `latest_frame`).
 fn end(mut running: Running) {
     if let Some(mut child) = running.child.take() {
         let _ = child.kill();
-        let _ = child.wait();
+        // The detached thread owns the child and closes its handle once it is gone, so neither the
+        // process handle nor the wait is left on the caller's thread.
+        let _ = std::thread::Builder::new()
+            .name("bubble-stream-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
 
     if let Ok(mut slot) = running.latest.lock() {

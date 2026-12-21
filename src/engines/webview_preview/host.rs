@@ -8,9 +8,9 @@ use webview2_com::TrySuspendCompletedHandler;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
-    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    DestroyWindow, GetClientRect, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW,
+    GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
 };
 
 use super::api::{
@@ -20,17 +20,17 @@ use super::api::{
 };
 use super::engine::trace;
 use super::environment::{
-    background_color, configure, create_controller, create_environment, create_host_window,
-    ex_style_for, file_version, register_class, remaining, set_scripts, user_data_folder, wide,
-    HOST_CREATION_TIMEOUT, SOURCE_ALPHA,
+    background_color, configure, create_controller, create_host_window, ex_style_for, file_version,
+    register_class, remaining, set_scripts, user_data_folder, wide, HOST_CREATION_TIMEOUT,
+    SOURCE_ALPHA,
 };
 use super::pages::{font_page, frame_page, html_page};
 
 use crate::app::engine_processes;
 use crate::config::config::TransparentBackground;
 use crate::engines::webview_host::{
-    new_browser_pids, pump_until, register_navigation_completed, snapshot_browser_pids,
-    PlacementSync, Unanswered, WebView2Host,
+    create_environment_and_new_browsers, pump_until, register_navigation_completed, PlacementSync,
+    Unanswered, WebView2Host,
 };
 use crate::formats::font_formats;
 use crate::formats::text_formats;
@@ -43,20 +43,82 @@ pub(super) struct Host {
     current: Option<(PathBuf, TransparentBackground, usize)>,
     placement: PlacementSync,
     a_source: bool,
-    browser_pid: u32,
+    /// Every browser process this attempt started, recorded and owned by this host.
+    browser_pids: Vec<u32>,
     hung: bool,
     suspended: bool,
+}
+
+/// Destroys the host window when an attempt to create a `Host` returns early before the
+/// `WebView2Host` owns it.
+struct PendingHostWindow {
+    hwnd: HWND,
+    armed: bool,
+}
+
+impl PendingHostWindow {
+    fn new(hwnd: HWND) -> Self {
+        Self { hwnd, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingHostWindow {
+    fn drop(&mut self) {
+        if self.armed {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Ends the browser processes one failed creation attempt spawned: a browser started during an
+/// attempt that returned nothing would otherwise outlive the engine it was started for.
+fn end_browsers(pids: &mut Vec<u32>) {
+    for pid in pids.drain(..) {
+        if engine_processes::is_running(pid) {
+            engine_processes::terminate_owned(pid);
+        } else {
+            engine_processes::forget(pid);
+        }
+    }
+}
+
+/// Records the browser PIDs a `Host` attempt spawned and ends them if the attempt returns early.
+struct SpawnedBrowsers {
+    pids: Vec<u32>,
+}
+
+impl SpawnedBrowsers {
+    fn new(pids: Vec<u32>) -> Self {
+        for pid in &pids {
+            engine_processes::record(engine_processes::BROWSER_IMAGE, *pid);
+        }
+        Self { pids }
+    }
+
+    fn first(&self) -> u32 {
+        self.pids.first().copied().unwrap_or(0)
+    }
+
+    fn take(mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pids)
+    }
+}
+
+impl Drop for SpawnedBrowsers {
+    fn drop(&mut self) {
+        end_browsers(&mut self.pids);
+    }
 }
 
 impl Host {
     pub(super) fn create() -> Option<Self> {
         register_class();
-
-        // What the browser is running as before this engine is begun, so the one it
-        // starts can be told from one an earlier engine of this same run left
-        // closing: both are children of this process, and only the one that was not
-        // there a moment ago is this engine's.
-        let before = snapshot_browser_pids();
 
         let folder = user_data_folder();
         std::fs::create_dir_all(&folder).ok()?;
@@ -68,14 +130,20 @@ impl Host {
             windows::core::Error::from_win32().code().0
         ));
         let hwnd = window?;
+        let mut window_guard = PendingHostWindow::new(hwnd);
 
         // One deadline for the whole attempt at having an engine: what is waited on is the
         // runtime answering at all, and one that has not answered by then is not going to
         // (see `HOST_CREATION_TIMEOUT`).
         let deadline = Instant::now() + HOST_CREATION_TIMEOUT;
 
+        // What the browser is running as before this engine is begun, and the new PIDs it starts
+        // during environment creation, are taken under the process-wide creation lock so a PDF
+        // pin's browser starting beside this one cannot be attributed to either engine wrongly.
         let started = Instant::now();
-        let environment = create_environment(&folder, deadline, BROWSER_ARGUMENTS);
+        let (environment, spawned_browsers) =
+            create_environment_and_new_browsers(&folder, deadline, BROWSER_ARGUMENTS);
+        let spawned_browsers = SpawnedBrowsers::new(spawned_browsers);
         trace(&format!(
             "host: environment {:?} in {} ms",
             environment.is_some(),
@@ -115,7 +183,15 @@ impl Host {
         let controller = controller?;
         let controller_ms = started.elapsed().as_millis() as u64;
 
-        let webview = unsafe { controller.CoreWebView2().ok()? };
+        let webview = match unsafe { controller.CoreWebView2() } {
+            Ok(webview) => webview,
+            Err(_) => {
+                unsafe {
+                    let _ = controller.Close();
+                }
+                return None;
+            }
+        };
         configure(&webview);
 
         // The browser is the runtime's, but the process is this app's: the loader
@@ -123,11 +199,8 @@ impl Host {
         // is put in the job and written down for is the same thing the Office engines
         // are — a process that must not outlive the app that started it, however the
         // app ends.
-        let browser_pid = new_browser_pids(&before).into_iter().next().unwrap_or(0);
-
-        if browser_pid != 0 {
-            engine_processes::record(engine_processes::BROWSER_IMAGE, browser_pid);
-        }
+        let browser_pid = spawned_browsers.first();
+        let browser_pids = spawned_browsers.take();
         trace(&format!("host: browser {browser_pid}"));
 
         if let Ok(mut timings) = LAST_TIMINGS.lock() {
@@ -135,8 +208,11 @@ impl Host {
             timings.controller_ms = controller_ms;
         }
 
+        let surface = WebView2Host::new(hwnd, controller, webview);
+        window_guard.disarm();
+
         let host = Self {
-            surface: WebView2Host::new(hwnd, controller, webview),
+            surface,
             environment,
             current: None,
             placement: PlacementSync::new(Area {
@@ -146,7 +222,7 @@ impl Host {
                 height: 1,
             }),
             a_source: false,
-            browser_pid,
+            browser_pids,
             hung: false,
             suspended: false,
         };
@@ -611,22 +687,22 @@ impl Host {
         // The hidden browser is asked to lower its memory target as well as to stop rendering:
         // a suspended WebView still holds its working set at the normal target, and the hover
         // engine is kept warm through this state.
-        self.surface.lower_memory_target();
+        if !self.surface.lower_memory_target() {
+            trace("host: the browser memory target was not lowered");
+        }
 
-        // Whether the browser said yes, said no, or said nothing at all, the WebView is
-        // recorded as suspended: what the flag is for is not asking again while the browser
-        // stays where this left it, however many hides arrive behind it, and `wake` resumes
-        // a browser that may not really have suspended — harmlessly, its result being
-        // ignored. A refusal is therefore retried on the next hide, which is deliberate: a
-        // browser that refused because of something transient — a script dialog left open,
-        // say — is quite likely to say yes the next time it is asked (see `wake`).
+        // The WebView is recorded as suspended only when the browser said yes. A refusal or an
+        // unanswered ask leaves the flag clear so the next hide asks again — a browser that
+        // refused because of something transient — a script dialog left open, say — is quite
+        // likely to say yes the next time it is asked (see `wake`).
         match wait_for_suspend(&receiver) {
-            Some(true) => trace("host: the browser is suspended"),
+            Some(true) => {
+                trace("host: the browser is suspended");
+                self.suspended = true;
+            }
             Some(false) => trace("host: the browser refused to suspend"),
             None => trace("host: the browser did not answer the suspend in time"),
         }
-
-        self.suspended = true;
     }
 
     /// Put the browser back to work, which is what a page that runs needs before the next
@@ -651,7 +727,9 @@ impl Host {
     pub(super) fn wake(&mut self) {
         // The browser is about to be put back to work for a document, so its memory target goes
         // back to normal before it is navigated to or shown.
-        self.surface.restore_memory_target();
+        if !self.surface.restore_memory_target() {
+            trace("host: the browser memory target was not restored");
+        }
 
         if !self.suspended {
             return;
@@ -665,11 +743,8 @@ impl Host {
         self.hide();
         self.current = None;
 
-        if self.hung && self.browser_pid != 0 {
-            if engine_processes::is_running(self.browser_pid) {
-                engine_processes::terminate_owned(self.browser_pid);
-            }
-            engine_processes::forget(self.browser_pid);
+        if self.hung && !self.browser_pids.is_empty() {
+            end_browsers(&mut self.browser_pids);
         }
 
         self.surface.close();
@@ -862,13 +937,7 @@ impl Drop for Host {
         // app is gone, so the process is asked about here and ended if it is still
         // there: it is one this app started, and nothing of it should outlive the
         // app. Its own children are its business — ending it ends them.
-        if self.browser_pid != 0 {
-            if engine_processes::is_running(self.browser_pid) {
-                engine_processes::terminate_owned(self.browser_pid);
-            } else {
-                engine_processes::forget(self.browser_pid);
-            }
-        }
+        end_browsers(&mut self.browser_pids);
     }
 }
 

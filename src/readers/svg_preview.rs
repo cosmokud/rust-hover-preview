@@ -340,6 +340,16 @@ fn hold(key: &DocumentKey, size: Option<(u32, u32)>) {
     }
 }
 
+/// Give the measurements held between hovers back, which is what the away timer asks for (see
+/// `app::away_flush`): a document hovered again is read and parsed again.
+pub(crate) fn clear_measurements() {
+    if let Ok(mut cache) = MEASUREMENTS.lock() {
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+        cache.tick = 0;
+    }
+}
+
 fn file_version(path: &Path) -> FileVersion {
     match std::fs::metadata(path) {
         Ok(metadata) => FileVersion {
@@ -522,5 +532,28 @@ mod tests {
             assert_eq!(measure(&path), None, "{name}");
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    #[test]
+    fn clearing_the_measurements_gives_the_held_documents_back() {
+        let path = fixture(
+            "cleared-measurements.svg",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="24"/>"#,
+        );
+        assert_eq!(measure(&path), Some((40, 24)));
+        assert!(!MEASUREMENTS
+            .lock()
+            .expect("svg measurements")
+            .entries
+            .is_empty());
+
+        clear_measurements();
+
+        assert!(MEASUREMENTS
+            .lock()
+            .expect("svg measurements")
+            .entries
+            .is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 }

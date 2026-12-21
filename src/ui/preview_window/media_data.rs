@@ -92,10 +92,13 @@ pub(super) fn video_geometry_cache(
     }
 }
 
-/// Give the probed geometries back, which is what the away timer asks for (see `app::away_flush`):
-/// the next film is probed again when it is hovered.
+/// Give the probed geometries and their stream facts back, which is what the away timer asks for
+/// (see `app::away_flush`): the next film is probed again when it is hovered.
 pub(crate) fn clear_video_geometry_cache() {
     video_geometry_cache().clear();
+    if let Ok(mut facts) = VIDEO_STREAM_FACTS.lock() {
+        facts.clear();
+    }
 }
 
 /// Media data that can be either static or animated

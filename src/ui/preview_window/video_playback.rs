@@ -1771,8 +1771,18 @@ pub(super) fn kill_player_process(media: &mut MediaData) {
         audio_guard::a_player_ended(process.id());
         // Kill only, never wait: a process stuck in kernel I/O would block the
         // caller (possibly the Explorer hook thread) indefinitely. The leftover
-        // process checks confirm death and clear VIDEO_PID.
-        let _ = process.kill();
+        // process checks confirm death and clear VIDEO_PID. **A resident a pin took
+        // over is no longer the resident's to stop** (`finish` answered false), so it
+        // is ended by its verified pid here instead of the no-op `Served` handle.
+        #[cfg(not(test))]
+        let was_taken_over = matches!(process, PlayerProcess::Served(_));
+        #[cfg(test)]
+        let was_taken_over = false;
+        if was_taken_over {
+            ffplay_window::terminate_player_pid(process.id());
+        } else {
+            let _ = process.kill();
+        }
         // **And whether that kill was answered, where a trace asked** — a wait of nothing on the
         // handle this app still holds, which is a read rather than a wait and so is the one
         // observation this road can afford (see `PlayerProcess::exit_confirmed`). It is written down
@@ -2102,7 +2112,7 @@ pub(super) fn settle_pinned_mpv_ontop() {
     }
 
     let pid = VIDEO_PID.load(Ordering::SeqCst);
-    if pid == 0 || video_process_image() != MPV_IMAGE_NAME {
+    if pid == 0 || video_process_image_for(pid) != Some(MPV_IMAGE_NAME) {
         return;
     }
 
@@ -2238,8 +2248,10 @@ pub(super) fn ensure_video_window_topmost(x: i32, y: i32, width: i32, height: i3
     // nothing this road places, and a raise puts the pin back over the film it raised (see
     // `place_player_window`).
     //
+    let pid = VIDEO_PID.load(Ordering::SeqCst);
+    let image = video_process_image_for(pid).unwrap_or_else(video_process_image);
     let order = player_order(
-        video_process_image(),
+        image,
         pinned(),
         pin_chrome_up(),
         pin_volume_open(),

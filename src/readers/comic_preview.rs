@@ -84,6 +84,14 @@ type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
+/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
+/// next comic is opened and read again.
+pub(crate) fn clear_dimensions() {
+    if let Ok(mut cache) = DIMENSIONS.lock() {
+        cache.clear();
+    }
+}
+
 /// The size of the first plate of the comic `path` holds, in pixels.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
@@ -394,6 +402,31 @@ mod tests {
             natural_order("Chapter/1.jpg", "chapter/01.jpg"),
             std::cmp::Ordering::Less,
             "a name is written by whoever scanned it, so it is compared without case"
+        );
+    }
+
+    #[test]
+    fn clearing_the_dimensions_gives_the_held_comics_back() {
+        let key = dimension_key(Path::new("cleared.cbz"));
+        DIMENSIONS
+            .lock()
+            .expect("comic dimensions")
+            .insert(key.clone(), Some((120, 180)));
+        assert!(DIMENSIONS
+            .lock()
+            .expect("comic dimensions")
+            .get(&key)
+            .is_some());
+
+        clear_dimensions();
+
+        assert!(
+            DIMENSIONS
+                .lock()
+                .expect("comic dimensions")
+                .get(&key)
+                .is_none(),
+            "the away flush gives the measured comic sizes back"
         );
     }
 }

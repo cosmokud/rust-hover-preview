@@ -1228,6 +1228,15 @@ pub(super) static APP_NAMES: Lazy<Mutex<HashMap<String, String>>> =
 /// same bound `pin_navigation::FOLDER_LIMIT` puts on the folder lists beside it.
 pub(super) const APP_NAMES_LIMIT: usize = 64;
 
+/// Give the default app names held for captions back, which is what the away timer asks for (see
+/// `app::away_flush`): the next caption asks the Shell again.
+pub(crate) fn clear_app_names() {
+    if let Ok(mut names) = APP_NAMES.lock() {
+        names.clear();
+        names.shrink_to_fit();
+    }
+}
+
 /// The program the Shell would open this file with, as it names it, or nothing where the
 /// machine has no association for the format at all.
 ///

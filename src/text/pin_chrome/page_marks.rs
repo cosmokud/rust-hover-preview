@@ -95,6 +95,16 @@ thread_local! {
         std::cell::RefCell::new(crate::cache::BoundedCache::new(16));
 }
 
+/// Give the pill widths measured on this thread back, once nothing of this app's is on screen
+/// (see `clear_idle_caches`). The next caption measures its pill again.
+pub(crate) fn clear_read_only_pill_widths() {
+    READ_ONLY_PILL_WIDTHS.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            cache.clear();
+        }
+    });
+}
+
 /// How wide the pill is at `dpi`, measured via `measurer`.
 pub(super) fn read_only_pill_width_with(measurer: &impl TextMeasurer, dpi: DpiScale) -> i32 {
     let padding = dpi.scaled(7);
@@ -260,4 +270,24 @@ pub(super) fn paint_read_only_pill(
     // GDI leaves the alpha byte of what it draws at zero, and the caption seals its own coverage
     // after this is called (see `paint_caption`) — so nothing is sealed here, and the pill's own
     // pixels are the caption's to hand back.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_pill_widths_gives_the_measured_pills_back() {
+        READ_ONLY_PILL_WIDTHS.with(|cache| {
+            cache.borrow_mut().insert(("read only".to_string(), 96), 70);
+        });
+        assert!(!READ_ONLY_PILL_WIDTHS.with(|cache| cache.borrow().is_empty()));
+
+        clear_read_only_pill_widths();
+
+        assert!(
+            READ_ONLY_PILL_WIDTHS.with(|cache| cache.borrow().is_empty()),
+            "the thread's measured pill widths are given back"
+        );
+    }
 }

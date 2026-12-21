@@ -89,6 +89,14 @@ type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
+/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
+/// next container is opened and read again.
+pub(crate) fn clear_dimensions() {
+    if let Ok(mut cache) = DIMENSIONS.lock() {
+        cache.clear();
+    }
+}
+
 /// The size of the picture `path` holds a preview of.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
@@ -287,5 +295,30 @@ mod tests {
         assert_eq!(dimensions(&path), Some((4, 6)));
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn clearing_the_dimensions_gives_the_held_containers_back() {
+        let key = dimension_key(Path::new("cleared.psd"));
+        DIMENSIONS
+            .lock()
+            .expect("project dimensions")
+            .insert(key.clone(), Some((75, 50)));
+        assert!(DIMENSIONS
+            .lock()
+            .expect("project dimensions")
+            .get(&key)
+            .is_some());
+
+        clear_dimensions();
+
+        assert!(
+            DIMENSIONS
+                .lock()
+                .expect("project dimensions")
+                .get(&key)
+                .is_none(),
+            "the away flush gives the measured container sizes back"
+        );
     }
 }

@@ -147,6 +147,16 @@ thread_local! {
         std::cell::RefCell::new(crate::cache::BoundedCache::new(CLOCK_WIDTHS_MAX_ENTRIES));
 }
 
+/// Give the measured clock widths on this thread back, once nothing of this app's is on screen
+/// (see `clear_idle_caches`). The next repaint measures a clock again.
+pub(crate) fn clear_clock_widths() {
+    CLOCK_WIDTHS.with(|widths| {
+        if let Ok(mut widths) = widths.try_borrow_mut() {
+            widths.clear();
+        }
+    });
+}
+
 /// The room a clock takes, counted in the advances its characters have at the strip's own face and
 /// size rather than measured: the floor a measurement that came back with nothing falls to, and
 /// the answer the font's own advances are not available for.
@@ -1651,5 +1661,25 @@ pub(crate) fn fps_popup_text_rect(popup: &VolumePopup, dpi: u32) -> RECT {
         // A pixel of the figure is still drawn on a panel squeezed under its own gaps: a number no
         // room is left for is a slider whose value cannot be read.
         bottom: (top + cell).min(popup.track.top - gap).max(top + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_clock_widths_gives_the_measured_clocks_back() {
+        CLOCK_WIDTHS.with(|widths| {
+            widths.borrow_mut().insert(("0:00".to_string(), 96), 24);
+        });
+        assert!(!CLOCK_WIDTHS.with(|widths| widths.borrow().is_empty()));
+
+        clear_clock_widths();
+
+        assert!(
+            CLOCK_WIDTHS.with(|widths| widths.borrow().is_empty()),
+            "the thread's grown clock widths are given back"
+        );
     }
 }

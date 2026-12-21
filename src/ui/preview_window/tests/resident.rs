@@ -705,3 +705,48 @@ fn a_resident_names_its_window_for_the_shells_lists() {
 
     ffplay_window::forget_the_window_to_unlist();
 }
+
+/// **Once shutdown has begun, no late hover can begin a resident or serve a film on one.**
+/// The latch is set before the resident is taken down, and `serve` reads it again under the
+/// resident's lock so a hover that raced the shutdown does not spawn one behind it.
+#[test]
+fn a_shutdown_latch_stops_a_late_serve_and_resident_begin() {
+    let _room = the_room_to_itself();
+    let _stand = ResidentStand::new(true);
+
+    /// Lets the latch go on the way out even if an assertion fails.
+    struct LatchStand;
+    impl Drop for LatchStand {
+        fn drop(&mut self) {
+            mpv_resident::reset_shutting_down_for_test();
+        }
+    }
+    let _latch = LatchStand;
+
+    let pid = a_resident(true);
+    mpv_resident::shut_down_the_resident();
+    assert_eq!(
+        mpv_resident::the_resident_pid(),
+        None,
+        "the shutdown ended the resident that stood"
+    );
+
+    mpv_ipc::clear_noted();
+    let _ = take_last_spawned_command();
+    let served = mpv_resident::serve(&a_film(), 55, false, (100, 100, 1400, 800));
+
+    assert!(
+        served.is_none(),
+        "a hover arriving after shutdown began is not served by a new resident"
+    );
+    assert_eq!(
+        mpv_resident::the_resident_pid(),
+        None,
+        "and no resident was begun behind the shutdown"
+    );
+    assert!(
+        take_last_spawned_command().is_none(),
+        "nothing at all was spawned: the late hover falls back to beginning its own player outside the resident"
+    );
+    assert_ne!(pid, 0);
+}

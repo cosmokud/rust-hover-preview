@@ -222,12 +222,16 @@ impl FolderIndex {
 /// not a page of the other (see `prune_folder`).
 static INDEX: Lazy<Mutex<HashMap<PathBuf, FolderIndex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Give this run's reading of the page folders back, which is what the away timer asks for (see
-/// `app::away_flush`): each folder is read again the next time a page is asked of it.
+/// Give this run's reading of the page folders and the sizes remembered for its pages back, which
+/// is what the away timer asks for (see `app::away_flush`): each folder is read again the next time
+/// a page is asked of it, and each page's size is read from its file again.
 pub(crate) fn clear_index() {
     if let Ok(mut indexes) = INDEX.lock() {
         indexes.clear();
         indexes.shrink_to_fit();
+    }
+    if let Ok(mut sizes) = SIZES.lock() {
+        sizes.clear();
     }
 }
 
@@ -822,18 +826,23 @@ fn prune_folder(folder: &Path, limit: u64, held: Option<&str>) {
 /// written by builds that are gone, and the installer takes them once (see `preinstall-section`
 /// in the packaging metadata) rather than every start of the app taking them.
 pub(crate) fn discard_leftovers() {
-    let Ok(entries) = std::fs::read_dir(temp_folder()) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_type()
-            .map(|kind| kind.is_file())
-            .unwrap_or(false)
-        {
-            let _ = std::fs::remove_file(entry.path());
+    if let Ok(entries) = std::fs::read_dir(temp_folder()) {
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
+
+    // A conversion's stage folder is a scratch tree under each engine's own workspace, and one
+    // left by a run that was ended mid-flight is not a page either. Both sweeps stand down while
+    // this run is converting, and this runs on the tray's startup housekeeping.
+    crate::engines::libreoffice_render::discard_a_leftover_stage();
+    crate::engines::cli_office_render::discard_a_leftover_stage();
 }
 
 #[cfg(test)]

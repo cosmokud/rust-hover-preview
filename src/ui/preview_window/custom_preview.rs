@@ -133,7 +133,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering,
 };
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCSTR, PCWSTR, PWSTR};
@@ -444,9 +444,12 @@ impl PreviewJob {
     }
 
     /// Clear `KILL_ON_JOB_CLOSE` before closing so the process survives independently on promote.
-    fn detach(mut self) -> bool {
+    ///
+    /// Answers the job back on failure and leaves its handle open: closing a job whose kill-on-close
+    /// flag could not be cleared would immediately terminate the process being promoted.
+    fn detach(mut self) -> Result<(), Self> {
         if self.handle.is_invalid() || self.handle.0.is_null() {
-            return false;
+            return Err(self);
         }
         let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
             BasicLimitInformation:
@@ -465,9 +468,12 @@ impl PreviewJob {
             )
         }
         .is_ok();
+        if !cleared {
+            return Err(self);
+        }
         let _ = unsafe { CloseHandle(self.handle) };
         self.handle = HANDLE::default();
-        cleared
+        Ok(())
     }
 }
 
@@ -763,6 +769,9 @@ static PROGRAM: Mutex<Option<Program>> = Mutex::new(None);
 static LIVE: AtomicBool = AtomicBool::new(false);
 /// Lock-free flag indicating a `CustomPlacement::Forced` launch is in its initial settle/snap window.
 static FORCED_SETTLING: AtomicBool = AtomicBool::new(false);
+/// Whether the live preview has been presented at least once (host shown, or direct window
+/// placed); the hover loop only keeps its frame cadence while one has not.
+static REVEALED: AtomicBool = AtomicBool::new(false);
 /// Launched child PID for the currently active custom preview.
 static LAUNCHED_PID: AtomicU32 = AtomicU32::new(0);
 /// Newly-created PIDs owned by the active custom preview (updated by `run_it`, cleared on teardown/detach).
@@ -771,6 +780,73 @@ static OWNED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 /// program has been ended, and it neither places nor shows anything.
 static LAUNCH: AtomicU64 = AtomicU64::new(0);
 static CLASS_REGISTERED: Once = Once::new();
+/// Serializes teardown (`end_the_program`) and promotion (`try_detach_active_preview`) so they
+/// never half-take the one global preview state at once.
+static TEARDOWN: Mutex<()> = Mutex::new(());
+
+/// The thread running the current launch's `run_it`, with the signal it has left.
+struct Worker {
+    thread_id: std::thread::ThreadId,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// The current launch's worker, while one has been begun.
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+/// Signals the worker's `done` flag when the thread leaves — normally, early or by panic — after
+/// `run_it` has returned, and with it the hook session it owns.
+struct WorkerDone(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+fn worker_is_current_thread() -> bool {
+    let me = std::thread::current().id();
+    WORKER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|worker| worker.thread_id == me))
+        .unwrap_or(false)
+}
+
+/// Wait until the worker of the current launch has left. Called by teardown and promotion (never
+/// by the worker itself) so no window, cloak, thumbnail or hook outlives the call.
+fn wait_for_the_worker() {
+    let done = WORKER
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|worker| Arc::clone(&worker.done)));
+    let Some(done) = done else {
+        return;
+    };
+    let (lock, cvar) = &*done;
+    let mut finished = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while !*finished {
+        finished = cvar
+            .wait(finished)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Take the teardown serialization, without blocking when this is the worker calling teardown on
+/// itself: the teardown already holding the lock is the one this call would re-enter.
+fn take_teardown() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if worker_is_current_thread() {
+        TEARDOWN.try_lock().ok()
+    } else {
+        Some(
+            TEARDOWN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
 
 /// Whether a custom preview is on screen.
 pub(super) fn is_showing() -> bool {
@@ -785,6 +861,14 @@ pub(super) fn has_live_preview() -> bool {
 /// Lock-free check whether a `Forced`-placement custom preview is currently settling/snapping.
 pub(super) fn is_forced_settling() -> bool {
     !DETACHING.load(Ordering::Acquire) && FORCED_SETTLING.load(Ordering::Acquire)
+}
+
+/// Whether the hover loop owes a live custom preview its fast cadence: only while it is settling
+/// into place or inside its forced settle window. A preview at rest is moved and redrawn by its
+/// own worker, and the hover loop wakes on the messages that show or hide it.
+pub(super) fn is_settling() -> bool {
+    has_live_preview()
+        && (FORCED_SETTLING.load(Ordering::Acquire) || !REVEALED.load(Ordering::Acquire))
 }
 
 fn point_in_rect(pt: POINT, rect: RECT) -> bool {
@@ -1612,12 +1696,12 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
 
     let launch_filetime = current_filetime_u64();
     let launched_at = Instant::now();
-    let (process, pid, tid, hook_session, capture_technique) = if requested_capture
+    let (process, pid, tid, hook_session, capture_technique, job) = if requested_capture
         == CustomCaptureTechnique::InProcessHook
         || uses_hook_enforcement(placement)
     {
         let init = hook_init_for(requested_capture, placement, hook_provisional);
-        let Some((proc_handle, pid, tid, session)) = launch_with_hook(
+        let Some((proc_handle, pid, tid, session, job)) = launch_with_hook(
             &exe,
             &arguments,
             path,
@@ -1641,9 +1725,9 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
             } else {
                 requested_capture
             };
-        (proc_handle, pid, tid, session, effective)
+        (proc_handle, pid, tid, session, effective, job)
     } else {
-        let Some((proc_handle, pid)) = launch(
+        let Some((proc_handle, pid, job)) = launch(
             &exe,
             &arguments,
             path,
@@ -1660,7 +1744,7 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
             );
             return false;
         };
-        (proc_handle, pid, 0, None, requested_capture)
+        (proc_handle, pid, 0, None, requested_capture, job)
     };
     let process = Arc::new(process);
     let Some(host) = (unsafe { ensure_host() }) else {
@@ -1671,6 +1755,11 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
             pid
         );
         drop(hook_session);
+        // The per-preview job's `KILL_ON_JOB_CLOSE` ends the launched program and anything it
+        // already started when the handle goes; without one the retained handle is the process.
+        if let Some(job) = job {
+            drop(job);
+        }
         let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) };
         return false;
     };
@@ -1686,8 +1775,12 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
         .filter(|dir| is_safe_app_install_dir(dir))
         .map(Path::to_path_buf);
     // Per-preview detachable Job Object: crash-reaps while previewing, detaches cleanly on promote.
-    let job = PreviewJob::create_and_assign(pid);
-    engine_processes::record_player(&exe, pid);
+    // The program is owned by its own job, never by the global `KILL_ON_JOB_CLOSE` job: a process
+    // in that job cannot be un-assigned on promote and would die with this app. Only the rare
+    // launch where no PreviewJob could be made falls back to the engine record.
+    if job.is_none() {
+        engine_processes::record_player(&exe, pid);
+    }
     if let Ok(mut held) = PROGRAM.lock() {
         *held = Some(Program {
             path: path.to_path_buf(),
@@ -1777,31 +1870,57 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
     // The window is carried as a number: `HWND` is a pointer and a pointer is not `Send`, and
     // what the worker does with it is a placement the Shell answers for either way.
     let host = host.0 as isize;
-    std::thread::spawn(move || {
-        run_it(
-            HWND(host as *mut _),
-            launch,
-            scaling,
-            window_mode,
-            capture_technique,
-            volume,
-            hook_session,
-        )
-    });
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let worker_done = Arc::clone(&done);
+    let spawned = std::thread::Builder::new()
+        .name(format!("custom-preview-{id}"))
+        .spawn(move || {
+            let _done = WorkerDone(worker_done);
+            run_it(
+                HWND(host as *mut _),
+                launch,
+                scaling,
+                window_mode,
+                capture_technique,
+                volume,
+                hook_session,
+            );
+        });
+    match spawned {
+        Ok(handle) => {
+            if let Ok(mut slot) = WORKER.lock() {
+                *slot = Some(Worker {
+                    thread_id: handle.thread().id(),
+                    done,
+                });
+            }
+        }
+        Err(_) => {
+            end_the_program();
+            return false;
+        }
+    }
     true
 }
 
 /// Take the hover down immediately: tears down the host and spawned preview program unless a
 /// promote/detach is currently in flight.
 pub(super) fn hide() {
-    let detaching = DETACHING.load(Ordering::Acquire);
-    let showing = is_showing();
-    if detaching || showing {
-        cp_trace!("hide: detaching={} showing={}", detaching, showing);
-    }
-    if detaching {
+    if DETACHING.load(Ordering::Acquire) {
         return;
     }
+    // The Hide message reaches the loop for every hover that ends, most of them with no custom
+    // preview to take down: an idle hide answers from the atomics without locking any state.
+    let active_atomics = LIVE.load(Ordering::Acquire)
+        || SHOWN.load(Ordering::Acquire)
+        || FORCED_SETTLING.load(Ordering::Acquire)
+        || LAUNCHED_PID.load(Ordering::Acquire) != 0
+        || SOURCE.load(Ordering::Acquire) != 0
+        || REVEALED.load(Ordering::Acquire);
+    if !active_atomics && !is_showing() && !PROGRAM.lock().ok().is_some_and(|held| held.is_some()) {
+        return;
+    }
+    cp_trace!("hide: showing={}", is_showing());
     end_the_program();
 }
 
@@ -1940,6 +2059,10 @@ unsafe fn raise_source_above_explorer(
 
 /// Detach & promote an active live custom preview for `path` in-place; returns `true` if detached.
 fn try_detach_active_preview(path: &Path) -> bool {
+    // One teardown or promotion at a time: the state below is process-wide.
+    let Some(_teardown) = take_teardown() else {
+        return false;
+    };
     let matches_active = PROGRAM
         .lock()
         .ok()
@@ -1953,6 +2076,22 @@ fn try_detach_active_preview(path: &Path) -> bool {
         return false;
     }
 
+    // Detach the preview's job before taking any state apart. On failure the job handle is kept
+    // open (closing it would kill the program being promoted), ownership is put back untouched,
+    // and the caller's own teardown ends the preview rather than promoting a doomed window.
+    let Some(mut program) = PROGRAM.lock().ok().and_then(|mut held| held.take()) else {
+        return false;
+    };
+    if let Some(job) = program.job.take() {
+        if let Err(job) = job.detach() {
+            program.job = Some(job);
+            if let Ok(mut held) = PROGRAM.lock() {
+                *held = Some(program);
+            }
+            return false;
+        }
+    }
+
     // Hold DETACHING until `source` is positioned, raised, and DWM-flushed behind `host` so neither
     // `run_it()` nor `hide()` can hide `host` early and cause a flash.
     DETACHING.store(true, Ordering::SeqCst);
@@ -1964,10 +2103,12 @@ fn try_detach_active_preview(path: &Path) -> bool {
         (raw != 0 && unsafe { IsWindow(hwnd) }.as_bool()).then_some(hwnd)
     };
 
-    // Bump LAUNCH first so `run_it` stops touching `source` and drops `InProcessHookSession`.
-    // Clear hook shared-memory locks immediately before promotion moves/restores `source_hwnd`.
+    // Bump LAUNCH first so `run_it` stops touching `source` and leaves its loop; wait for the
+    // worker to finish (dropping its hook session: subclasses detached, hooks removed, DLL let go)
+    // before promotion moves or restores anything it was mutating.
     LAUNCH.fetch_add(1, Ordering::SeqCst);
     FORCED_SETTLING.store(false, Ordering::Release);
+    REVEALED.store(false, Ordering::Release);
     let hook_ctrl = ACTIVE_HOOK_CONTROL.lock().ok().and_then(|mut g| g.take());
     if let Some(ref ctrl) = hook_ctrl {
         ctrl.clear_locks_for_detach();
@@ -1980,12 +2121,9 @@ fn try_detach_active_preview(path: &Path) -> bool {
     if let Ok(mut want) = WANT.lock() {
         *want = None;
     }
-    if let Some(mut program) = PROGRAM.lock().ok().and_then(|mut held| held.take()) {
-        if let Some(job) = program.job.take() {
-            let _ = job.detach();
-        }
-        engine_processes::forget(program.pid);
-    }
+    engine_processes::forget(program.pid);
+    wait_for_the_worker();
+    REVEALED.store(false, Ordering::Release);
 
     SOURCE.store(0, Ordering::SeqCst);
     let mut source_pid = SOURCE_PID.swap(0, Ordering::SeqCst);
@@ -2173,7 +2311,6 @@ fn try_detach_active_preview(path: &Path) -> bool {
     }
 
     if source_pid != 0 {
-        engine_processes::forget(source_pid);
         let _ = unsafe { AllowSetForegroundWindow(source_pid) };
     }
     let _ = unsafe { BringWindowToTop(source_hwnd) };
@@ -2313,9 +2450,16 @@ fn merge_owned_pids_to_end(inputs: OwnedPidInputs<'_>) -> Vec<u32> {
 
 /// End the program, its window's registration, and the hover it was drawing.
 fn end_the_program() {
+    // One teardown or promotion at a time. A worker calling teardown on itself does not re-enter
+    // a teardown already holding the lock: that teardown is the one doing this work.
+    let Some(_teardown) = take_teardown() else {
+        return;
+    };
+
     // First, so that a worker still waiting on the program's window stops placing and showing.
     LAUNCH.fetch_add(1, Ordering::SeqCst);
     FORCED_SETTLING.store(false, Ordering::Release);
+    REVEALED.store(false, Ordering::Release);
     LIVE.store(false, Ordering::Release);
     LAUNCHED_PID.store(0, Ordering::Release);
     SHOWN.store(false, Ordering::SeqCst);
@@ -2323,6 +2467,14 @@ fn end_the_program() {
     if let Ok(mut want) = WANT.lock() {
         *want = None;
     }
+
+    // The worker sees the launch superseded (or the want gone) within its poll slice and leaves;
+    // wait for it before touching source windows, the thumbnail or the hook session it owns. The
+    // worker itself skips this so it can finish the teardown it began.
+    if !worker_is_current_thread() {
+        wait_for_the_worker();
+    }
+    REVEALED.store(false, Ordering::Release);
 
     let program = PROGRAM.lock().ok().and_then(|mut held| held.take());
     let tracked_owned = OWNED_PIDS
@@ -2452,6 +2604,7 @@ fn end_the_program() {
         my_pid,
     });
 
+    let targets = capture_owned_processes(&pids_to_end);
     if let Some(program) = program {
         if program.pid != 0 && program.pid != my_pid {
             let _ = unsafe { TerminateProcess(HANDLE(program.process.as_raw_handle()), 1) };
@@ -2459,8 +2612,8 @@ fn end_the_program() {
         }
         // Dropping `program` drops `PreviewJob` (triggering `KILL_ON_JOB_CLOSE`).
     }
-    for &pid in &pids_to_end {
-        end_process(pid);
+    for target in &targets {
+        let _ = target.end();
     }
 
     let thumbnail = THUMBNAIL
@@ -2474,14 +2627,41 @@ fn end_the_program() {
     restore_foreground_on_teardown(previous_foreground, fg_before, &pids_to_end);
 }
 
-/// End a process this app did not begin: a program that hands its file to a process of its own is
-/// one whose window outlives the launcher, and it is the window that is the preview.
-fn end_process(pid: u32) {
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
-        return;
-    };
-    let _ = unsafe { TerminateProcess(process, 1) };
-    let _ = unsafe { CloseHandle(process) };
+/// One process this app may end, with the identity it had when the list was taken: the image it
+/// runs and the moment it started. A pid alone is not proof — ids are handed out again — so
+/// every end is checked against these facts by `engine_processes::terminate_verified`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnedProcess {
+    pid: u32,
+    created: u64,
+    image: String,
+}
+
+impl OwnedProcess {
+    fn capture(pid: u32) -> Option<Self> {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let created = engine_processes::process_created(pid).filter(|&created| created != 0)?;
+        let path = engine_processes::image_path_of(pid)?;
+        let image = image_name_from_path(Path::new(&path))?;
+        Some(Self {
+            pid,
+            created,
+            image,
+        })
+    }
+
+    fn end(&self) -> bool {
+        engine_processes::terminate_verified(self.pid, &self.image, Some(self.created))
+    }
+}
+
+fn capture_owned_processes(pids: &[u32]) -> Vec<OwnedProcess> {
+    pids.iter()
+        .copied()
+        .filter_map(OwnedProcess::capture)
+        .collect()
 }
 
 /// Take the host off the screen, on the thread that made it.
@@ -2775,7 +2955,7 @@ fn launch(
     method: CustomPathMethod,
     provisional: Option<(i32, i32, i32, i32)>,
     capture_technique: CustomCaptureTechnique,
-) -> Option<(OwnedHandle, u32)> {
+) -> Option<(OwnedHandle, u32, Option<PreviewJob>)> {
     let application = wide_null(OsStr::new(exe));
     let mut cmdline = build_command_line(Path::new(exe), arguments, path, method);
     let cwd_wide = Path::new(exe)
@@ -2802,7 +2982,7 @@ fn launch(
             None,
             None,
             inherit_handles,
-            preview_creation_flags(false),
+            preview_creation_flags(true),
             None,
             cwd_ptr,
             &si,
@@ -2811,10 +2991,15 @@ fn launch(
     };
     drop(nul);
     created.ok()?;
-    let _ = unsafe { CloseHandle(pi.hThread) };
     // SAFETY: `pi.hProcess` is uniquely owned by this call and closed on `OwnedHandle` drop.
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
-    Some((process, pi.dwProcessId))
+    let pid = pi.dwProcessId;
+    // The per-preview job is assigned before the target's main thread is resumed, so everything
+    // it starts from its first instruction is born inside the job and crash cleanup reaches it.
+    let job = PreviewJob::create_and_assign(pid);
+    let _ = unsafe { ResumeThread(pi.hThread) };
+    let _ = unsafe { CloseHandle(pi.hThread) };
+    Some((process, pid, job))
 }
 
 unsafe extern "system" fn host_proc(
@@ -2968,13 +3153,16 @@ fn sweep_launch_tree(launch: &Launch) {
             to_end.push(pid);
         }
     }
-    for pid in to_end {
-        if pid != 0
-            && pid != my_pid
-            && (pid == launch.pid || !launch.processes_before.contains(&pid))
-        {
-            end_process(pid);
-        }
+    let pids: Vec<u32> = to_end
+        .into_iter()
+        .filter(|&pid| {
+            pid != 0
+                && pid != my_pid
+                && (pid == launch.pid || !launch.processes_before.contains(&pid))
+        })
+        .collect();
+    for target in capture_owned_processes(&pids) {
+        let _ = target.end();
     }
 }
 
@@ -2996,13 +3184,55 @@ fn cleanup_aborted_source(source: HWND, launch: &Launch) {
         let _ = unsafe { PostMessageW(source, WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
     if source_is_new && launch.child_scope != CustomChildScope::Disabled {
-        for pid in process_tree_to(source_pid, launch.child_scope.depth()) {
-            if pid != 0 && pid != my_pid && !launch.processes_before.contains(&pid) {
-                end_process(pid);
-            }
+        let pids: Vec<u32> = process_tree_to(source_pid, launch.child_scope.depth())
+            .into_iter()
+            .filter(|&pid| pid != 0 && pid != my_pid && !launch.processes_before.contains(&pid))
+            .collect();
+        for target in capture_owned_processes(&pids) {
+            let _ = target.end();
         }
     }
     sweep_launch_tree(launch);
+}
+
+/// Store `registration` as the thumbnail this launch draws through, only while the launch is
+/// still current and not being promoted: a registration made concurrently with teardown is let go
+/// by the caller instead of being stored as a live handle nothing would unregister.
+fn publish_thumbnail(registration: isize, launch_id: u64) -> bool {
+    if registration == 0 {
+        return false;
+    }
+    let Ok(mut held) = THUMBNAIL.lock() else {
+        return false;
+    };
+    if !is_current(launch_id) || DETACHING.load(Ordering::Acquire) {
+        return false;
+    }
+    *held = registration;
+    true
+}
+
+/// Unregister a registration this worker made when the global slot still names it, so an early
+/// return never leaves a thumbnail alive for a teardown that has already been past it.
+fn release_local_thumbnail(registered: &mut isize) {
+    let registration = std::mem::replace(registered, 0);
+    if registration == 0 {
+        return;
+    }
+    let ours = THUMBNAIL
+        .lock()
+        .map(|mut held| {
+            if *held == registration {
+                *held = 0;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
+    if ours {
+        let _ = unsafe { DwmUnregisterThumbnail(registration) };
+    }
 }
 
 /// Find the program's window and keep the box and the picture in step with the hover until the
@@ -3865,6 +4095,7 @@ fn run_it(
     loop {
         if !is_current(launch.id) {
             cp_trace!("run_it: exit reason=superseded id={}", launch.id);
+            release_local_thumbnail(&mut registered);
             return;
         }
         if !unsafe { IsWindow(source) }.as_bool() {
@@ -3932,6 +4163,7 @@ fn run_it(
 
         let Some(layout) = layout_for(at, own, scale, follow_cursor(), bypass_placement()) else {
             if !is_current(launch.id) {
+                release_local_thumbnail(&mut registered);
                 return;
             }
             if !was_layout_none {
@@ -4012,6 +4244,7 @@ fn run_it(
 
         if let Some(ref session) = hook_session {
             if !is_current(launch.id) || DETACHING.load(Ordering::Acquire) {
+                release_local_thumbnail(&mut registered);
                 return;
             }
             session.view.set_forced_mode(sh_forced_mode(placement));
@@ -4405,6 +4638,9 @@ fn run_it(
         if !uses_dwm_host(capture_technique) {
             // DirectWindow shows `source` directly as HWND_TOPMOST; never register thumbnail or show host.
             let direct_shown = placed_mode == Some(PlacementMode::DirectWindow);
+            if direct_shown {
+                REVEALED.store(true, Ordering::Release);
+            }
             if direct_shown && pre_cloaked {
                 let _ = set_window_cloak(source, false);
                 pre_cloaked = false;
@@ -4436,6 +4672,7 @@ fn run_it(
         };
         if !placement_ok {
             if !is_current(launch.id) {
+                release_local_thumbnail(&mut registered);
                 return;
             }
             hide_the_host();
@@ -4480,17 +4717,24 @@ fn run_it(
         if registered == 0 {
             match unsafe { DwmRegisterThumbnail(host, source) } {
                 Ok(registration) => {
-                    registered = registration;
-                    if let Ok(mut held) = THUMBNAIL.lock() {
-                        *held = registration;
+                    if publish_thumbnail(registration, launch.id) {
+                        registered = registration;
+                        cp_trace!(
+                            "run_it: std_dwm_register id={} reg=0x{:x} host=0x{:x} src=0x{:x}",
+                            launch.id,
+                            registration as usize,
+                            host.0 as usize,
+                            source.0 as usize
+                        );
+                    } else {
+                        let _ = unsafe { DwmUnregisterThumbnail(registration) };
+                        cp_trace!(
+                            "run_it: std_dwm_register_discarded id={} reg=0x{:x}",
+                            launch.id,
+                            registration as usize
+                        );
+                        return;
                     }
-                    cp_trace!(
-                        "run_it: std_dwm_register id={} reg=0x{:x} host=0x{:x} src=0x{:x}",
-                        launch.id,
-                        registration as usize,
-                        host.0 as usize,
-                        source.0 as usize
-                    );
                 }
                 Err(e) => {
                     cp_trace!("run_it: std_dwm_register_err id={} err={:?}", launch.id, e);
@@ -4521,6 +4765,7 @@ fn run_it(
                 && !SHOWN.load(Ordering::SeqCst)
             {
                 SHOWN.store(true, Ordering::SeqCst);
+                REVEALED.store(true, Ordering::Release);
                 if pre_cloaked {
                     let _ = unsafe {
                         SendMessageTimeoutW(
@@ -7852,9 +8097,11 @@ fn run_offscreen_staged_settle_and_reveal(
 
     if *state.registered == 0 {
         if let Ok(registration) = unsafe { DwmRegisterThumbnail(host, source) } {
-            *state.registered = registration;
-            if let Ok(mut held) = THUMBNAIL.lock() {
-                *held = registration;
+            if publish_thumbnail(registration, launch.id) {
+                *state.registered = registration;
+            } else {
+                let _ = unsafe { DwmUnregisterThumbnail(registration) };
+                return false;
             }
         }
     }
@@ -7877,6 +8124,7 @@ fn run_offscreen_staged_settle_and_reveal(
         let properties = thumbnail_properties(client.right, client.bottom, picture, window_mode);
         if unsafe { DwmUpdateThumbnailProperties(*state.registered, &properties) }.is_ok() {
             SHOWN.store(true, Ordering::SeqCst);
+            REVEALED.store(true, Ordering::Release);
             let _ = unsafe {
                 SendMessageTimeoutW(
                     host,
@@ -8391,8 +8639,61 @@ impl InProcessHookSession {
     }
 }
 
+/// Detach every in-process subclass this session installed in `pid` and clear the shared locks
+/// so no new one is installed while the window list is walked. A subclass left installed points
+/// into a DLL the target unmaps when the last hook is removed, so this runs before the hooks are
+/// unhooked and the DLL let go. Answers whether every live window acknowledged.
+fn detach_hook_subclasses(pid: u32, view: &HookSharedView) -> bool {
+    view.clear_locks_for_detach();
+    if pid == 0 || pid == std::process::id() {
+        return true;
+    }
+    struct Looking {
+        pid: u32,
+        hwnds: Vec<isize>,
+    }
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let looking = unsafe { &mut *(lparam.0 as *mut Looking) };
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+        if owner == looking.pid {
+            looking.hwnds.push(hwnd.0 as isize);
+        }
+        BOOL(1)
+    }
+    let mut looking = Looking {
+        pid,
+        hwnds: Vec::new(),
+    };
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut looking as *mut Looking as isize)) };
+    let mut all_detached = true;
+    for raw in looking.hwnds {
+        let hwnd = HWND(raw as *mut _);
+        if !unsafe { IsWindow(hwnd) }.as_bool() {
+            continue;
+        }
+        let delivered = unsafe {
+            SendMessageTimeoutW(
+                hwnd,
+                view.uncloak_msg,
+                WPARAM(CMD_DETACH),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                100,
+                None,
+            )
+        }
+        .0 != 0;
+        if !delivered && unsafe { IsWindow(hwnd) }.as_bool() {
+            all_detached = false;
+        }
+    }
+    all_detached
+}
+
 impl Drop for InProcessHookSession {
     fn drop(&mut self) {
+        let subclasses_detached = detach_hook_subclasses(self.pid, &self.view);
         if let Ok(mut active) = ACTIVE_HOOK_CONTROL.lock() {
             if active
                 .as_ref()
@@ -8400,6 +8701,15 @@ impl Drop for InProcessHookSession {
             {
                 *active = None;
             }
+        }
+        if !subclasses_detached {
+            // A live window's thread did not acknowledge `CMD_DETACH`: keeping the hooks and the
+            // DLL loaded keeps its stale subclass pointing at mapped code rather than freed memory.
+            cp_trace!(
+                "hook_detach: subclass not confirmed removed pid={} keeping hooks and dll loaded",
+                self.pid
+            );
+            return;
         }
         for &(_, cbt_hook, callwnd_hook) in &self.hooks {
             if !cbt_hook.0.is_null() {
@@ -8591,6 +8901,16 @@ fn attach_dynamic_hook_session(
 
 const IN_PROCESS_HOOK_SHOW_CMD: u16 = SW_HIDE.0 as u16;
 
+/// What `launch_with_hook` answers: the spawned process handle, its pid and starting thread, the
+/// hook session when the DLL attached, and the per-preview job that owns the process.
+type HookedLaunch = (
+    OwnedHandle,
+    u32,
+    u32,
+    Option<InProcessHookSession>,
+    Option<PreviewJob>,
+);
+
 /// Spawn target with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, initialize per-PID shared memory,
 /// and attach `WH_CBT` + `WH_CALLWNDPROC` before/immediately after `ResumeThread`. Falls back to `None` session
 /// if DLL is missing or hook cannot attach.
@@ -8602,7 +8922,7 @@ fn launch_with_hook(
     provisional: Option<(i32, i32, i32, i32)>,
     capture_technique: CustomCaptureTechnique,
     init: HookSharedInit,
-) -> Option<(OwnedHandle, u32, u32, Option<InProcessHookSession>)> {
+) -> Option<HookedLaunch> {
     let Some((hmod, cbt_proc, cwp_proc)) = load_hook_dll() else {
         let fallback_tech = if capture_technique == CustomCaptureTechnique::InProcessHook {
             CustomCaptureTechnique::InvisibleLayered
@@ -8614,8 +8934,9 @@ fn launch_with_hook(
             fallback_tech,
             path_basename(Path::new(exe))
         );
-        let (proc_handle, pid) = launch(exe, arguments, path, method, provisional, fallback_tech)?;
-        return Some((proc_handle, pid, 0, None));
+        let (proc_handle, pid, job) =
+            launch(exe, arguments, path, method, provisional, fallback_tech)?;
+        return Some((proc_handle, pid, 0, None, job));
     };
 
     let application = wide_null(OsStr::new(exe));
@@ -8670,6 +8991,9 @@ fn launch_with_hook(
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
     let pid = pi.dwProcessId;
     let tid = pi.dwThreadId;
+    // The per-preview job is assigned while the target is still suspended, before `ResumeThread`
+    // lets it run: everything it starts is born inside the job and crash cleanup reaches it.
+    let job = PreviewJob::create_and_assign(pid);
     let wow64 = process_is_wow64(HANDLE(process.as_raw_handle()));
     cp_trace!(
         "launch_with_hook: created pid={} tid={} wow64={:?} cap={:?} si_flags=0x{:x} si_show={} si_xy=({},{}) si_wh=({},{})",
@@ -8693,7 +9017,7 @@ fn launch_with_hook(
         let _ = unsafe { ResumeThread(pi.hThread) };
         let _ = unsafe { CloseHandle(pi.hThread) };
         let _ = unsafe { FreeLibrary(hmod) };
-        return Some((process, pid, tid, None));
+        return Some((process, pid, tid, None, job));
     }
     let uncloak_msg = unsafe { RegisterWindowMessageW(HOOK_CONTROL_MSG_NAME) };
     let view = HookSharedView::create(pid, init, uncloak_msg).map(Arc::new);
@@ -8793,7 +9117,7 @@ fn launch_with_hook(
             None
         }
     };
-    Some((process, pid, tid, session))
+    Some((process, pid, tid, session, job))
 }
 
 /// Validate a `captured_hwnd` candidate: live, non-blocked owner, non-toolwindow, and titled or >= 64x64.
@@ -9238,10 +9562,16 @@ fn reveal_in_process_hook(
     if *state.registered == 0 {
         match unsafe { DwmRegisterThumbnail(host, source) } {
             Ok(registration) => {
-                *state.registered = registration;
-                if let Ok(mut held) = THUMBNAIL.lock() {
-                    *held = registration;
+                if !publish_thumbnail(registration, launch.id) {
+                    let _ = unsafe { DwmUnregisterThumbnail(registration) };
+                    cp_trace!(
+                        "reveal_hook: dwm_register_discarded id={} reg=0x{:x}",
+                        launch.id,
+                        registration as usize
+                    );
+                    return;
                 }
+                *state.registered = registration;
                 cp_trace!(
                     "reveal_hook: dwm_register id={} reg=0x{:x} host=0x{:x} src=0x{:x}",
                     launch.id,
@@ -9281,6 +9611,7 @@ fn reveal_in_process_hook(
         match unsafe { DwmUpdateThumbnailProperties(*state.registered, &properties) } {
             Ok(()) => {
                 SHOWN.store(true, Ordering::SeqCst);
+                REVEALED.store(true, Ordering::Release);
                 let _ = unsafe {
                     SendMessageTimeoutW(
                         host,
@@ -11976,7 +12307,7 @@ mod tests {
             .expect("spawn hidden helper child");
         let pid = child.id();
         let job = PreviewJob::create_and_assign(pid).expect("create per-preview job");
-        assert!(job.detach(), "detach must clear KILL_ON_JOB_CLOSE");
+        assert!(job.detach().is_ok(), "detach must clear KILL_ON_JOB_CLOSE");
         // Child must still be alive after detached job is closed.
         std::thread::sleep(Duration::from_millis(50));
         assert!(
@@ -13730,5 +14061,214 @@ mod tests {
             ),
             Some(cap_hwnd)
         );
+    }
+
+    #[test]
+    fn launch_assigns_the_job_while_suspended_and_drop_takes_the_child_with_it() {
+        let cmd = std::env::var_os("ComSpec").expect("ComSpec must be set on Windows");
+        let exe = cmd.to_string_lossy().into_owned();
+        let (process, pid, job) = launch(
+            &exe,
+            "/C ping -n 30",
+            Path::new("127.0.0.1"),
+            CustomPathMethod::Plain,
+            None,
+            CustomCaptureTechnique::OffscreenStaged,
+        )
+        .expect("launch must spawn the helper");
+        let job = job.expect("a per-preview job must be created");
+        let created = engine_processes::process_created(pid);
+        assert!(engine_processes::is_running(pid));
+        assert!(
+            job.process_ids().contains(&pid),
+            "the launched pid must be a member of the job from the start"
+        );
+
+        // Dropping the job closes its only handle with `KILL_ON_JOB_CLOSE` set: the child it owns
+        // goes with it, while a retained process handle is still open.
+        drop(job);
+        assert!(
+            engine_processes::wait_until_gone(pid, created, Duration::from_secs(3)),
+            "dropping the preview job must end the process it holds"
+        );
+        drop(process);
+    }
+
+    #[test]
+    fn try_detach_refuses_promotion_when_the_job_cannot_be_detached() {
+        let _room = super::super::tests::the_room_to_itself();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        end_the_program();
+
+        let path = PathBuf::from("refuse-promote.custom");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Refuse Promote"),
+                WS_CAPTION,
+                STAGE_COORD,
+                STAGE_COORD,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create refuse-promote test window")
+        };
+        let not_a_job = unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, false, PCWSTR::null())
+        }
+        .expect("create event handle for the un-detachable job");
+        let mut program = dummy_program(path.clone());
+        program.job = Some(PreviewJob { handle: not_a_job });
+        if let Ok(mut held) = PROGRAM.lock() {
+            *held = Some(program);
+        }
+        if let Ok(mut want) = WANT.lock() {
+            *want = Some(Want {
+                at: pointer((120, 120)),
+                placement: CustomPlacement::FollowTray,
+            });
+        }
+        SOURCE.store(hwnd.0 as isize, Ordering::SeqCst);
+        LIVE.store(true, Ordering::Release);
+
+        let launch_before = LAUNCH.load(Ordering::SeqCst);
+        assert!(
+            !try_detach_active_preview(&path),
+            "a job whose kill-on-close flag cannot be cleared must refuse promotion"
+        );
+        assert_eq!(
+            LAUNCH.load(Ordering::SeqCst),
+            launch_before,
+            "the refused promotion leaves the launch current"
+        );
+        assert!(
+            is_showing(),
+            "the refused promotion leaves the hover standing"
+        );
+        let held = PROGRAM.lock().expect("preview program state");
+        let kept = held.as_ref().expect("the program is put back on refusal");
+        assert!(
+            kept.job.as_ref().is_some_and(|job| job.handle == not_a_job),
+            "the job handle stays open on the restored program"
+        );
+        drop(held);
+
+        end_the_program();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn a_failed_job_detach_hands_the_handle_back_instead_of_closing_it() {
+        // A valid handle that is not a job makes `SetInformationJobObject` fail: the job must be
+        // returned with its handle still open, because closing a job that still carries
+        // `KILL_ON_JOB_CLOSE` would terminate the process the promotion was trying to keep.
+        let not_a_job = unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, false, PCWSTR::null())
+        }
+        .expect("create event handle for detach failure test");
+        let job = PreviewJob { handle: not_a_job };
+        let returned = job
+            .detach()
+            .expect_err("a non-job handle cannot be detached");
+        assert_eq!(
+            returned.handle, not_a_job,
+            "the failed detach owns the handle back instead of closing it"
+        );
+        assert!(!returned.handle.is_invalid());
+        drop(returned); // Drop closes the event handle once
+    }
+
+    #[test]
+    fn an_idle_hide_returns_before_entering_teardown() {
+        let _room = super::super::tests::the_room_to_itself();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        end_the_program();
+        let before = LAUNCH.load(Ordering::SeqCst);
+        hide();
+        assert_eq!(
+            LAUNCH.load(Ordering::SeqCst),
+            before,
+            "hide with no custom preview active or pending must not bump the launch"
+        );
+        assert!(!is_settling());
+    }
+
+    #[test]
+    fn the_fast_cadence_is_owed_only_while_a_custom_preview_settles() {
+        let _room = super::super::tests::the_room_to_itself();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        end_the_program();
+        assert!(!is_settling());
+
+        LIVE.store(true, Ordering::Release);
+        assert!(
+            is_settling(),
+            "a live preview that has not presented yet is still settling"
+        );
+        REVEALED.store(true, Ordering::Release);
+        assert!(
+            !is_settling(),
+            "a presented preview at rest wakes on events, not on the frame cadence"
+        );
+        FORCED_SETTLING.store(true, Ordering::Release);
+        assert!(
+            is_settling(),
+            "a forced preview inside its settle window is still transitioning"
+        );
+        FORCED_SETTLING.store(false, Ordering::Release);
+        DETACHING.store(true, Ordering::SeqCst);
+        assert!(!is_settling(), "a preview being promoted owes no tick");
+        DETACHING.store(false, Ordering::SeqCst);
+        end_the_program();
+        assert!(!is_settling());
+    }
+
+    #[test]
+    fn a_verified_process_snapshot_ends_only_the_process_it_captured() {
+        let mut child = engine_processes::hidden_command("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn hidden helper child");
+        let pid = child.id();
+
+        let target = OwnedProcess::capture(pid).expect("capture own child's identity");
+        assert_eq!(target.pid, pid);
+        assert_ne!(target.created, 0);
+        assert!(target.image.eq_ignore_ascii_case("cmd.exe"));
+
+        let wrong_created = OwnedProcess {
+            created: target.created + 1,
+            ..target.clone()
+        };
+        assert!(
+            !wrong_created.end(),
+            "a different creation time is not the captured process"
+        );
+        let wrong_image = OwnedProcess {
+            image: "not-this-image.exe".to_string(),
+            ..target.clone()
+        };
+        assert!(
+            !wrong_image.end(),
+            "another image is not the captured process"
+        );
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "a mismatched identity must leave the child running"
+        );
+
+        assert!(
+            target.end(),
+            "the captured identity must still match and be ended"
+        );
+        let _ = child.wait();
+        assert!(child.try_wait().expect("try_wait").is_some());
+        assert!(OwnedProcess::capture(0).is_none());
+        assert!(OwnedProcess::capture(std::process::id()).is_none());
     }
 }

@@ -255,6 +255,14 @@ static COMPACT_FACTS: Lazy<
     Mutex<crate::cache::BoundedCache<crate::formats::head::Key, CompactFacts>>,
 > = Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(COMPACT_FACTS_MAX_ENTRIES)));
 
+/// Give the compact facts held for captions back, which is what the away timer asks for (see
+/// `app::away_flush`): the next caption reads its file again.
+pub(crate) fn clear_compact_facts() {
+    if let Ok(mut memo) = COMPACT_FACTS.lock() {
+        memo.clear();
+    }
+}
+
 /// The compact facts about the file at `path`, read once per version of it: the parse
 /// [`read`] makes fills the memo, and a miss does that parse here.
 ///

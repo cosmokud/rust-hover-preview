@@ -360,6 +360,48 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// RAII directory guard: removes `path` and everything under it on drop, so a conversion's stage
+/// folder never outlives the conversion that made it, on success or early return alike.
+pub struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// End the descendants of the process behind `child`, verified by image and start time, before
+/// the child itself is killed.
+///
+/// A converter started through a launcher can have grandchildren — `ebook-convert.exe`,
+/// `documentbuilder.exe`, `wordcraft-cli.exe`, `magick.exe`, `peazip` and LibreOffice's
+/// `soffice.exe` all can — and killing only the direct child leaves those running, holding the
+/// output files and the stdout pipe open past the give-up. Deepest first, each verified to have
+/// started at or after its parent, and then waited for so the handle's pipes are released.
+fn end_descendants(child: &Child) {
+    let pid = child.id();
+    let created = engine_processes::process_created(pid)
+        .or_else(|| engine_processes::recorded_created(pid))
+        .unwrap_or(0);
+    let descendants = engine_processes::descendants_of(pid, created);
+
+    for fact in &descendants {
+        engine_processes::terminate_verified(fact.pid, &fact.image, Some(fact.created));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for fact in &descendants {
+        let left = deadline.saturating_duration_since(Instant::now());
+        engine_processes::wait_until_gone(fact.pid, Some(fact.created), left);
+    }
+}
+
 pub fn wait(child: &mut Child, give_up: Duration, poll: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + give_up;
 
@@ -368,6 +410,7 @@ pub fn wait(child: &mut Child, give_up: Duration, poll: Duration) -> Option<Exit
             Ok(Some(status)) => return Some(status),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(poll),
             _ => {
+                end_descendants(child);
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -849,5 +892,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_dir_guard_removes_a_stage_directory_on_drop() {
+        let dir = std::env::temp_dir().join("rhp-supervisor-dir-guard-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nested")).expect("a stage directory");
+        std::fs::write(dir.join("nested").join("page.pdf"), b"%PDF-1.7").expect("a written page");
+
+        let early_return = || -> Option<()> {
+            let _guard = TempDirGuard::new(dir.clone());
+            assert!(dir.is_dir());
+            None
+        };
+
+        assert!(early_return().is_none());
+        assert!(!dir.exists(), "the stage directory is removed on drop");
     }
 }
