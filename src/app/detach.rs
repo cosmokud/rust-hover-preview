@@ -9,7 +9,7 @@
 //! `pin_detach::detach_the_pinned_window`).
 
 use std::ffi::OsString;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, BOOL};
 
@@ -39,6 +39,46 @@ static DETACHED_HERE: AtomicBool = AtomicBool::new(false);
 /// The answer this detached window keeps for itself while `Always on Top` does not reach it:
 /// `0` where nothing has been remembered yet, `1` for off and `2` for on.
 static DETACHED_ALWAYS_ON_TOP: AtomicU8 = AtomicU8::new(0);
+
+/// The levels a detached window is playing films and sounds at, one per kind, kept by the
+/// window's own process: seeded when the pin detaches and moved only by that window's own knob.
+/// `NO_DETACHED_VOLUME` means this process is not detached or nothing has been remembered for
+/// that kind yet, where a caller falls back to the setting it would otherwise read.
+const NO_DETACHED_VOLUME: u32 = u32::MAX;
+static DETACHED_VIDEO_VOLUME: AtomicU32 = AtomicU32::new(NO_DETACHED_VOLUME);
+static DETACHED_AUDIO_VOLUME: AtomicU32 = AtomicU32::new(NO_DETACHED_VOLUME);
+
+fn detached_volume_slot(audio: bool) -> &'static AtomicU32 {
+    if audio {
+        &DETACHED_AUDIO_VOLUME
+    } else {
+        &DETACHED_VIDEO_VOLUME
+    }
+}
+
+/// The volume a detached window of the named kind is playing at — `Volume → Audio` for a sound,
+/// `Volume → Video` for every other kind — or `None` where this process is not a window of its own
+/// or no level has been remembered for that kind yet.
+pub(crate) fn detached_volume(audio: bool) -> Option<u32> {
+    if !is_detached() {
+        return None;
+    }
+    let stored = detached_volume_slot(audio).load(Ordering::Acquire);
+    (stored != NO_DETACHED_VOLUME).then_some(stored)
+}
+
+/// Remember the two levels a window inherits when its pin is detached: its own for the kind the
+/// pin was playing, and the setting's (or the pin's kept level) for the other kind.
+pub(crate) fn remember_the_detached_windows_volume(video: u32, audio: u32) {
+    DETACHED_VIDEO_VOLUME.store(video.min(100), Ordering::Release);
+    DETACHED_AUDIO_VOLUME.store(audio.min(100), Ordering::Release);
+}
+
+/// Remember the level a detached window's own volume control moved to. It is that window's alone:
+/// no setting is written and no other window is told.
+pub(crate) fn remember_the_detached_windows_level(audio: bool, level: u32) {
+    detached_volume_slot(audio).store(level.min(100), Ordering::Release);
+}
 
 /// How this process was started, read from its own command line.
 pub(crate) fn startup_mode() -> Startup {
@@ -111,6 +151,8 @@ pub(crate) fn remember_the_detached_windows_always_on_top(always_on_top: bool) {
 pub(crate) fn forget_this_window_is_its_own() {
     DETACHED_HERE.store(false, Ordering::Release);
     DETACHED_ALWAYS_ON_TOP.store(0, Ordering::Release);
+    DETACHED_VIDEO_VOLUME.store(NO_DETACHED_VOLUME, Ordering::Release);
+    DETACHED_AUDIO_VOLUME.store(NO_DETACHED_VOLUME, Ordering::Release);
 }
 
 /// End this process once its detached window closes.

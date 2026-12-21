@@ -113,6 +113,306 @@ fn a_level_moved_on_a_pin_is_the_pins_and_not_the_setting() {
     }
 }
 
+/// A detached window's volume belongs to that window: a level moved on its pin moves neither the
+/// shared setting nor the file, and a level moved in the shared setting — by a normal pin or the
+/// tray — reaches no pin in it.
+#[test]
+fn a_detached_window_keeps_its_own_volume_and_writes_no_setting() {
+    let _room = the_room_to_itself();
+    let _config_file = crate::config::config::ConfigFolderOfItsOwn::take();
+    let mut levels = PinLevels::set(30, 20);
+    levels.remembering(true, true);
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pin = take_pin_for_a_test();
+    let previous_generation = crate::app::seam::config_generation();
+
+    let mut video = create_loading_media(320, 240);
+    video.media_type = MediaType::NativeVideo;
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = Some(video);
+    }
+
+    let config_file = crate::config::config::AppConfig::config_path()
+        .expect("the test's own config folder names a file");
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        config.save();
+    }
+    let on_disk = std::fs::read(&config_file).expect("the seeded configuration was written");
+
+    let mut pin = overlay_pin((100, 100, 420, 340), PinChrome::always());
+    pin.volume = PinVolume {
+        audio: false,
+        level: 30,
+        playing_at: 30,
+        ..Default::default()
+    };
+    stand_pin(Some(pin));
+    let _detached = DetachedForTheTest;
+    super::super::pin_detach::detach_the_pinned_window();
+    assert!(
+        crate::app::detach::is_detached(),
+        "the pin is a window of its own to begin with"
+    );
+    assert_eq!(pinned_volume_level(), 30, "at the level it stood at");
+    assert_eq!(
+        current_video_volume(),
+        30,
+        "and the window's own film level is that level"
+    );
+    assert_eq!(
+        current_audio_volume(),
+        20,
+        "while its sound level is the setting it inherited"
+    );
+
+    set_pin_volume(12);
+    settle_pin_volume();
+
+    assert_eq!(pinned_volume_level(), 12, "the window is at 12");
+    assert_eq!(
+        current_video_volume(),
+        12,
+        "and its own film level moved with the knob"
+    );
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        assert_eq!(
+            config.video_volume, 30,
+            "the shared film setting is left where the user put it"
+        );
+        assert_eq!(
+            config.audio_volume, 20,
+            "and the shared sound setting is untouched"
+        );
+    }
+    assert_eq!(
+        std::fs::read(&config_file).expect("the configuration file is there"),
+        on_disk,
+        "and the configuration file was never rewritten"
+    );
+    assert_eq!(
+        crate::app::seam::config_generation(),
+        previous_generation,
+        "and no configuration generation was published by the knob"
+    );
+
+    // A normal pin or a tray row moving the shared setting later reaches no pin in this window.
+    levels.set_levels(90, 85);
+    tray_volume_moved(false);
+    tray_volume_moved(true);
+    assert_eq!(
+        pinned_volume_level(),
+        12,
+        "the detached window keeps its own level"
+    );
+    assert_eq!(
+        current_video_volume(),
+        12,
+        "and its own film level, not the shared setting's"
+    );
+    assert_eq!(
+        current_audio_volume(),
+        20,
+        "and its own sound level, not the shared setting's"
+    );
+
+    drop(_detached);
+    stand_pin(previous_pin);
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous_media;
+    }
+}
+
+/// The levels a detached window inherits come from the standing pin — including a level no
+/// `Remember` row ever wrote down — and survive the pin being taken up again in that window. The
+/// normal setting and the next normal pin are left at the setting's own level.
+#[test]
+fn a_detached_window_keeps_its_level_through_a_retake_and_leaves_the_normal_next_pin_the_settings()
+{
+    let _room = the_room_to_itself();
+    let _config_file = crate::config::config::ConfigFolderOfItsOwn::take();
+    let mut levels = PinLevels::set(70, 40);
+    levels.remembering(false, false);
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pin = take_pin_for_a_test();
+
+    let mut video = create_loading_media(320, 240);
+    video.media_type = MediaType::NativeVideo;
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = Some(video);
+    }
+
+    // A pin standing at 33 while the setting says 70 and nothing is remembered.
+    let mut pin = overlay_pin((100, 100, 420, 340), PinChrome::always());
+    pin.volume = PinVolume {
+        audio: false,
+        level: 33,
+        playing_at: 33,
+        ..Default::default()
+    };
+    stand_pin(Some(pin));
+    assert_eq!(current_video_volume(), 70);
+
+    let detached = DetachedForTheTest;
+    super::super::pin_detach::detach_the_pinned_window();
+    assert_eq!(
+        current_video_volume(),
+        33,
+        "the window inherits the pin's level, not the setting it never wrote"
+    );
+
+    // A knob moved to silence is the window's own, and a pin taken up again in it starts there.
+    set_pin_volume(0);
+    assert_eq!(current_video_volume(), 0);
+    stand_pin(None);
+    assert_eq!(
+        pin_volume_taken_up(None, false).level,
+        0,
+        "the window's next pin starts at the window's own level"
+    );
+
+    // In an ordinary process the setting and its next pin still answer 70.
+    drop(detached);
+    assert_eq!(current_video_volume(), 70);
+    assert_eq!(
+        pin_volume_taken_up(None, false).level,
+        70,
+        "while a normal pin's next take-up still starts from the setting"
+    );
+    assert_eq!(
+        CONFIG.lock().expect("the configuration").video_volume,
+        70,
+        "and the shared setting is still its own 70"
+    );
+
+    stand_pin(previous_pin);
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous_media;
+    }
+}
+
+/// A detached sound's card owns its level too: moving it changes neither `Volume → Audio` nor
+/// the file, and the save a normal pin would make on release writes nothing there.
+#[test]
+fn a_detached_sounds_level_is_its_own_and_writes_nothing() {
+    let _room = the_room_to_itself();
+    let _config_file = crate::config::config::ConfigFolderOfItsOwn::take();
+    let mut levels = PinLevels::set(70, 40);
+    levels.remembering(true, true);
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pin = take_pin_for_a_test();
+
+    let mut sound = create_loading_media(320, 240);
+    sound.media_type = MediaType::Audio;
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = Some(sound);
+    }
+
+    let config_file = crate::config::config::AppConfig::config_path()
+        .expect("the test's own config folder names a file");
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        config.save();
+    }
+    let on_disk = std::fs::read(&config_file).expect("the seeded configuration was written");
+
+    let mut pin = sound_pin();
+    pin.volume = PinVolume {
+        audio: true,
+        level: 40,
+        playing_at: 40,
+        ..Default::default()
+    };
+    stand_pin(Some(pin));
+    let _detached = DetachedForTheTest;
+    super::super::pin_detach::detach_the_pinned_window();
+
+    set_pin_volume(55);
+    save_remembered_pin_volume(55);
+
+    assert_eq!(pinned_audio_level(), 55, "the card is at 55%");
+    assert_eq!(
+        current_audio_volume(),
+        55,
+        "and the window's own sound level moved with it"
+    );
+    assert_eq!(
+        current_video_volume(),
+        70,
+        "while its film level stayed at the inherited setting"
+    );
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        assert_eq!(
+            config.audio_volume, 40,
+            "the shared sound setting is unchanged"
+        );
+        assert_eq!(config.video_volume, 70, "and so is the shared film setting");
+    }
+    assert_eq!(
+        std::fs::read(&config_file).expect("the configuration file is there"),
+        on_disk,
+        "and the configuration file was never rewritten"
+    );
+
+    drop(_detached);
+    stand_pin(previous_pin);
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous_media;
+    }
+}
+
+/// An ordinary pin's knob still behaves as it always has: with `Remember Level` on, the level
+/// reaches the shared setting, is written to the file, and the next normal pin starts there.
+#[test]
+fn a_normal_pins_level_still_reaches_the_setting_and_the_next_pin() {
+    let _room = the_room_to_itself();
+    let _config_file = crate::config::config::ConfigFolderOfItsOwn::take();
+    let mut levels = PinLevels::set(30, 20);
+    levels.remembering(true, true);
+    let previous_media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
+    let previous_pin = take_pin_for_a_test();
+
+    let mut video = create_loading_media(320, 240);
+    video.media_type = MediaType::NativeVideo;
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = Some(video);
+    }
+
+    let mut pin = overlay_pin((100, 100, 420, 340), PinChrome::always());
+    pin.volume = PinVolume {
+        audio: false,
+        level: 30,
+        playing_at: 30,
+        ..Default::default()
+    };
+    stand_pin(Some(pin));
+
+    set_pin_volume(77);
+    settle_pin_volume();
+
+    assert_eq!(current_video_volume(), 77, "the shared setting moved");
+    assert_eq!(pinned_volume_level(), 77);
+    assert_eq!(
+        pin_volume_taken_up(None, false).level,
+        77,
+        "and the next normal pin starts from the moved setting"
+    );
+    let config_file = crate::config::config::AppConfig::config_path()
+        .expect("the test's own config folder names a file");
+    let written = std::fs::read_to_string(&config_file).expect("the setting file was written");
+    assert!(
+        written.lines().any(|line| line.trim() == "video_volume=77"),
+        "the level was written to the setting file"
+    );
+
+    stand_pin(previous_pin);
+    if let Ok(mut media) = CURRENT_MEDIA.lock() {
+        *media = previous_media;
+    }
+}
+
 /// The tray's two levels, for a test that is about which of them a pin is holding. Put back when
 /// the guard is dropped, so a test beside this one is answered with the machine's own.
 struct PinLevels {
@@ -121,6 +421,16 @@ struct PinLevels {
     /// The two `Remember` rows beside them, put where `remembering` says and put back with the
     /// levels (see `pin_level_is_remembered`).
     remember: Option<(bool, bool)>,
+}
+
+/// A process declared a window of its own for the length of a test, putting the flip and the
+/// window's remembered volume levels back when the guard is dropped, including on a panic.
+struct DetachedForTheTest;
+
+impl Drop for DetachedForTheTest {
+    fn drop(&mut self) {
+        crate::app::detach::forget_this_window_is_its_own();
+    }
 }
 
 impl PinLevels {
@@ -141,10 +451,10 @@ impl PinLevels {
     /// moved on a pin's own knob outlives (see `PinVolume::kept`).
     fn remembering(&mut self, audio: bool, video: bool) {
         if let Ok(mut config) = CONFIG.lock() {
+            self.remember = Some((config.remember_audio_volume, config.remember_video_volume));
             config.remember_audio_volume = audio;
             config.remember_video_volume = video;
         }
-        self.remember = Some((audio, video));
     }
 
     /// The two levels moved again under a guard already taken, which is what reading the setting

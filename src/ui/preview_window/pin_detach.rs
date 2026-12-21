@@ -68,6 +68,13 @@ pub(super) fn detach_the_pinned_window() {
     // was detached with, remembered before the flip so the window keeps the band it had.
     let inherited = super::pin_lifecycle::pin_always_on_top();
     crate::app::detach::remember_the_detached_windows_always_on_top(inherited);
+    // And the levels it plays at: the standing pin's own level for its kind, and the setting's (or
+    // the pin's kept level) for the other, so the window has a volume of its own from here on and
+    // neither reads nor writes the shared one (see `app::detach::detached_volume`).
+    let standing = pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume));
+    let video = super::pin_chrome_layout::pin_level_for(standing, false);
+    let audio = super::pin_chrome_layout::pin_level_for(standing, true);
+    crate::app::detach::remember_the_detached_windows_volume(video, audio);
     crate::app::detach::this_window_is_its_own();
 }
 
