@@ -117,6 +117,10 @@ pub(super) fn hook_is_idle_for_backoff(
 pub fn run_explorer_hook() {
     // Declared before `resolver` so COM interfaces drop before `CoUninitialize`.
     let _com = ComGuard::init_sta();
+    // The listing's own selection and focus changes are witnessed by an out-of-context WinEvent
+    // hook on a thread of its own, started with this loop and stopped with it: the guard posts its
+    // quit and joins it on every exit (see `SelectionEventWatch`).
+    let _selection_events = SelectionEventWatch::start();
 
     // What both paths resolve an item to a file with: one UI Automation client
     // whose property reads are batched into a round trip per element, plus the

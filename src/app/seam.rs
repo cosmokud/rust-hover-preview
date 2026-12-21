@@ -432,6 +432,9 @@ pub(crate) struct SeamFacts {
     last_keyboard_action: AtomicU64,
     /// The ticket of the last mouse action (see `note_a_mouse_action`).
     last_mouse_action: AtomicU64,
+    /// The ticket of the last selection or focus change a listing reported after applying input
+    /// (see `note_a_listing_selection_event`).
+    selection_event_ticket: AtomicU64,
     /// The monotonic number of the last pin-key press a hook counted (see `PIN_PRESS_SEQ`).
     pin_press_seq: AtomicU64,
     /// The press-time snapshot of the last counted pin-key press (see `note_a_pin_press_at`):
@@ -503,6 +506,7 @@ impl SeamFacts {
             input_action_ticket: AtomicU64::new(0),
             last_keyboard_action: AtomicU64::new(0),
             last_mouse_action: AtomicU64::new(0),
+            selection_event_ticket: AtomicU64::new(0),
             pin_press_seq: AtomicU64::new(0),
             pin_press_keyboard_last: AtomicBool::new(false),
             pin_press_explorer_fg: AtomicBool::new(false),
@@ -4066,6 +4070,11 @@ pub(crate) static LAST_KEYBOARD_ACTION: RunFact<AtomicU64> =
 pub(crate) static LAST_MOUSE_ACTION: RunFact<AtomicU64> =
     RunFact::of(|facts| &facts.last_mouse_action);
 
+/// The ticket of the last selection or focus change a listing reported after applying input (see
+/// `explorer_hook::selection_events` and `note_a_listing_selection_event`).
+pub(crate) static SELECTION_EVENT_TICKET: RunFact<AtomicU64> =
+    RunFact::of(|facts| &facts.selection_event_ticket);
+
 /// Note a keyboard navigation action over a listing: an arrow, Home/End/PageUp/PageDown or a
 /// type-ahead character typed into a supported listing (see `key_input::key_hook_proc`).
 ///
@@ -4091,6 +4100,19 @@ pub(crate) fn last_keyboard_action() -> u64 {
 /// The ticket of the last mouse action (see `note_a_mouse_action`).
 pub(crate) fn last_mouse_action() -> u64 {
     LAST_MOUSE_ACTION.load(Ordering::Acquire)
+}
+
+/// Note a selection or focus change a listing reported after applying input: Explorer's view
+/// raises this once its selection has moved to the item the key or click named, so a tick that
+/// reads the selection on it sees the landed file (see `explorer_hook::selection_events`).
+pub(crate) fn note_a_listing_selection_event() {
+    SELECTION_EVENT_TICKET.fetch_add(1, Ordering::Release);
+}
+
+/// The ticket of the last selection or focus change a listing reported (see
+/// `note_a_listing_selection_event`).
+pub(crate) fn selection_event_ticket() -> u64 {
+    SELECTION_EVENT_TICKET.load(Ordering::Acquire)
 }
 
 /// Whether the keyboard moved after the mouse, from the two tickets: `kb > mouse`. Both `0` is a

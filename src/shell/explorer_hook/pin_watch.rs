@@ -114,9 +114,13 @@ pub(super) struct PinUpdateWatch {
     /// tick: a key that walks the listing is one witness that reads the selection without a click
     /// (see `PinUpdateWatch::selection_witness`).
     pub(super) sel_keyboard_ticket: Option<u64>,
+    /// The selection-event ticket the selection read last saw, or nothing until the watch's first
+    /// tick: a selection or focus change a listing reported after applying input is the other
+    /// witness on the keyboard side that reads the selection (see `selection_events`).
+    pub(super) sel_event_ticket: Option<u64>,
     /// The wheel count the selection read last saw, or nothing until the watch's first tick. A
-    /// wheel notch that advances with no click or key witness means the list moved under a parked
-    /// hand, which is no pick, and marks `sel_needs_rebaseline`.
+    /// wheel notch that advances with no click, key or selection-event witness means the list moved
+    /// under a parked hand, which is no pick, and marks `sel_needs_rebaseline`.
     pub(super) sel_wheel_ticket: Option<u64>,
     /// Whether the selection baseline has to be taken again before the next read: set by a
     /// scroll with no click/key witness so the next real click or key re-baselines
@@ -140,6 +144,9 @@ pub(super) enum SelectionWitness {
     Click,
     /// A key walked the listing since the last tick: read it and offer a changed selection.
     Keyboard,
+    /// The listing reported a selection or focus change since the last tick (see
+    /// `selection_events`): read it and offer a changed selection.
+    SelectionEvent,
 }
 
 /// A click in hand: the three things that are always said of it together — when it was read,
@@ -770,9 +777,9 @@ impl PinUpdateWatch {
         // this runs on every such tick rather than only where the press or the focus above
         // answered (see `PinUpdateWatch::follow_selection`).
         if !on_hover {
-            // The selection read's `is_cursor_over_explorer_full` is asked only when a click or
-            // keyboard witness is due: on the ticks between, `over_explorer_known` is absent and
-            // the closure is not called.
+            // The selection read's `is_cursor_over_explorer_full` is asked only when a click,
+            // keyboard or selection-event witness is due: on the ticks between,
+            // `over_explorer_known` is absent and the closure is not called.
             self.follow_selection(resolver, &pointer, showing, pick, || {
                 over_explorer_known.unwrap_or_else(|| is_cursor_over_explorer_full(pointer.window))
             });
@@ -859,8 +866,13 @@ impl PinUpdateWatch {
             next.sel_place = self.sel_place.clone();
             next.sel_selected = self.sel_selected.clone();
             next.sel_keyboard_ticket = self.sel_keyboard_ticket;
+            next.sel_event_ticket = self.sel_event_ticket;
             next.sel_wheel_ticket = self.sel_wheel_ticket;
             next.sel_needs_rebaseline = self.sel_needs_rebaseline;
+            // The key that walked the listing belongs to the listing as well: a swap is not the
+            // focus moving by other means, and dropping the witness on it lost the focus pick a
+            // held key landed on the same tick the pin was shown the previous file.
+            next.walk_at = self.walk_at;
         }
 
         *self = next;
@@ -1143,13 +1155,18 @@ impl PinUpdateWatch {
     /// before the shell has caught up with it and the focus is not read until Explorer is in
     /// front again.
     ///
-    /// **The selection is read only on a witness, never on a clock.** A click the mouse hook saw
-    /// or a key the keyboard hook saw walk the listing is what a pick is made of; a wheel notch is
-    /// not a witness, because it moves the list under a parked hand without selecting anything, so
-    /// a tick with no click or key witness reads nothing and offers nothing (see
-    /// `PinUpdateWatch::selection_witness`). Nothing is asked where the pointer is not over
-    /// Explorer at all either: the selection of a listing the hand is not in is not a file anybody
-    /// just picked.
+    /// **The selection is read only on a witness, never on a clock.** A click the mouse hook saw,
+    /// a key the keyboard hook saw walk the listing, or a selection or focus change the listing
+    /// itself reported after applying input (see `selection_events`) is what a pick is made of; a
+    /// wheel notch is not a witness, because it moves the list under a parked hand without
+    /// selecting anything, so a tick with no click, key or selection-event witness reads nothing
+    /// and offers nothing (see `PinUpdateWatch::selection_witness`). Nothing is asked where the
+    /// pointer is not over Explorer at all either: the selection of a listing the hand is not in
+    /// is not a file anybody just picked.
+    ///
+    /// **A witness the tick cannot read is kept, not spent.** A pointer that is not over Explorer
+    /// or a place the shell cannot describe yet returns before the read, and the tickets stay
+    /// pending so the next tick that can make the read still makes it.
     fn follow_selection(
         &mut self,
         resolver: &mut ItemResolver,
@@ -1158,13 +1175,24 @@ impl PinUpdateWatch {
         clicked: bool,
         over_explorer: impl FnOnce() -> bool,
     ) {
-        let Some(witness) = self.selection_witness(
-            clicked,
-            crate::app::seam::last_keyboard_action(),
-            crate::app::seam::wheel_ticks_seen(),
-        ) else {
+        let keyboard_ticket = crate::app::seam::last_keyboard_action();
+        let selection_event_ticket = crate::app::seam::selection_event_ticket();
+        let wheel_ticket = crate::app::seam::wheel_ticks_seen();
+
+        // A tick with no witness due reads nothing and records the wheel baseline for the next
+        // witness.
+        if self
+            .selection_witness_due(clicked, keyboard_ticket, selection_event_ticket)
+            .is_none()
+        {
+            let _ = self.selection_witness(
+                clicked,
+                keyboard_ticket,
+                selection_event_ticket,
+                wheel_ticket,
+            );
             return;
-        };
+        }
         if !over_explorer() {
             return;
         }
@@ -1176,6 +1204,14 @@ impl PinUpdateWatch {
         // describes nothing leaves the last baseline standing rather than answering either
         // way.
         let Some(place) = click_place(resolver, pointer) else {
+            return;
+        };
+        let Some(witness) = self.selection_witness(
+            clicked,
+            keyboard_ticket,
+            selection_event_ticket,
+            wheel_ticket,
+        ) else {
             return;
         };
         let selected = selected_file_in_view(resolver, pointer);
@@ -1195,50 +1231,89 @@ impl PinUpdateWatch {
         }
     }
 
-    /// Whether this tick reads the listing's selection, from the two witnesses the hooks count: a
-    /// click the mouse hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`) and a
-    /// keyboard walk the keyboard hook saw (see `app::seam::last_keyboard_action`).
+    /// What this tick's selection read is owed, without spending the witnesses: a click the mouse
+    /// hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`), a keyboard walk the
+    /// keyboard hook saw (see `app::seam::last_keyboard_action`), or a selection or focus change a
+    /// listing reported after applying input (see `selection_events` and
+    /// `app::seam::selection_event_ticket`).
+    ///
+    /// **The tickets are spent by `selection_witness` only once the tick has passed the gates
+    /// before the read** — a pointer over Explorer and a place the shell can describe — so a
+    /// witness whose tick returns early stays due on the next tick rather than being lost (see
+    /// `PinUpdateWatch::follow_selection`). The first tick of a watch has seen no ticket yet and
+    /// is a baseline for all of them, so nothing that happened before the pin went up is a pick
+    /// while it is up.
+    pub(super) fn selection_witness_due(
+        &self,
+        clicked: bool,
+        keyboard_ticket: u64,
+        selection_event_ticket: u64,
+    ) -> Option<SelectionWitness> {
+        if clicked {
+            return Some(SelectionWitness::Click);
+        }
+
+        let keyboard_advanced = self
+            .sel_keyboard_ticket
+            .is_some_and(|seen| keyboard_ticket != seen);
+        if keyboard_advanced {
+            return Some(SelectionWitness::Keyboard);
+        }
+
+        let selection_event_advanced = self
+            .sel_event_ticket
+            .is_some_and(|seen| selection_event_ticket != seen);
+        if selection_event_advanced {
+            return Some(SelectionWitness::SelectionEvent);
+        }
+
+        None
+    }
+
+    /// Whether this tick reads the listing's selection, from the three witnesses the hooks count:
+    /// a click the mouse hook saw (see `FocusMoveInput::clicked` and `app::seam::click_ticket`), a
+    /// keyboard walk the keyboard hook saw (see `app::seam::last_keyboard_action`), and a
+    /// selection or focus change a listing reported after applying input (see `selection_events`
+    /// and `app::seam::selection_event_ticket`).
     ///
     /// A wheel notch is no witness: it moves the list under a parked hand without picking
-    /// anything, so a tick with no click or key witness and a wheel that advanced reads nothing and
-    /// offers nothing, and marks the baseline for a fresh read on the next real witness. The first
-    /// tick of a watch is a baseline for both witnesses, so nothing that happened before the pin
-    /// went up is a pick while it is up.
+    /// anything, so a tick with no click, key or selection-event witness and a wheel that advanced
+    /// reads nothing and offers nothing, and marks the baseline for a fresh read on the next real
+    /// witness. The first tick of a watch is a baseline for all of them, so nothing that happened
+    /// before the pin went up is a pick while it is up.
+    ///
+    /// The tickets are spent here, when the read is made; `follow_selection` asks
+    /// `selection_witness_due` first so a witness its gates cannot read yet stays due.
     pub(super) fn selection_witness(
         &mut self,
         clicked: bool,
         keyboard_ticket: u64,
+        selection_event_ticket: u64,
         wheel_ticket: u64,
     ) -> Option<SelectionWitness> {
-        let keyboard_advanced = self
-            .sel_keyboard_ticket
-            .is_some_and(|seen| keyboard_ticket != seen);
         let wheel_advanced = self
             .sel_wheel_ticket
             .is_some_and(|seen| wheel_ticket != seen);
+        let due = self.selection_witness_due(clicked, keyboard_ticket, selection_event_ticket);
 
         self.sel_keyboard_ticket = Some(keyboard_ticket);
+        self.sel_event_ticket = Some(selection_event_ticket);
         self.sel_wheel_ticket = Some(wheel_ticket);
 
-        if !clicked && !keyboard_advanced {
+        let Some(witness) = due else {
             if wheel_advanced {
                 self.sel_needs_rebaseline = true;
             }
             return None;
-        }
+        };
 
-        let rebaseline = self.sel_needs_rebaseline;
-        if rebaseline {
+        if self.sel_needs_rebaseline {
             self.sel_place = None;
             self.sel_selected = None;
             self.sel_needs_rebaseline = false;
         }
 
-        Some(if clicked {
-            SelectionWitness::Click
-        } else {
-            SelectionWitness::Keyboard
-        })
+        Some(witness)
     }
 
     /// Note what the listing under the pointer has selected, and answer which file the pin is

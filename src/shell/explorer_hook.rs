@@ -30,6 +30,7 @@
 //! - `input` — the keys and the buttons, read once per tick.
 //! - `hover_location` — where the pointer is, and which listing it is over.
 //! - `pin_watch` — what a pinned preview watches while it waits to be given the next file.
+//! - `selection_events` — the listing's own selection changes, witnessed by a WinEvent hook.
 //! - `pin_front` — where a standing pin's front stands: whether Explorer has just taken it back.
 //! - `focus_items` — the item the keyboard is on rather than the one under the pointer.
 //! - `main_loop` — `run_explorer_hook` itself.
@@ -58,6 +59,7 @@ mod pin_watch;
 mod probe_trace;
 mod q_dir;
 mod resolver;
+mod selection_events;
 mod shell_views;
 mod ui_elements;
 mod view_sort;
@@ -207,6 +209,7 @@ pub(crate) use probe_trace::note_pin_click;
 use probe_trace::*;
 use q_dir::*;
 use resolver::*;
+use selection_events::*;
 use shell_views::*;
 use ui_elements::*;
 use view_sort::*;

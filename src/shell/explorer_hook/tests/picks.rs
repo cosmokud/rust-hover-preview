@@ -995,10 +995,13 @@ fn a_swap_carries_the_keyboard_baseline_forward() {
     );
 
     // A listing is read into it, and the hand arrives. A click is held for a retry, as one
-    // that landed while the shell was still catching up would be.
+    // that landed while the shell was still catching up would be, and the key that walked the
+    // listing and the selection event the listing reported are both the listing's own.
     watch.focused = Some(item("one.png", 100));
     watch.note_place(Some(here.clone()));
     watch.arrived = true;
+    watch.walk_at = Some(Instant::now());
+    watch.sel_event_ticket = Some(4);
     watch.pending = Some(PendingClick {
         at: Instant::now(),
         point: POINT { x: 120, y: 240 },
@@ -1025,6 +1028,15 @@ fn a_swap_carries_the_keyboard_baseline_forward() {
     assert!(
         watch.arrived,
         "a window that has moved is not a hand that has not come"
+    );
+    assert!(
+        watch.walk_at.is_some(),
+        "the key that walked the listing belongs to the listing, not to the file the pin shows"
+    );
+    assert_eq!(
+        watch.sel_event_ticket,
+        Some(4),
+        "and so does the selection event the listing reported"
     );
     assert!(
         watch.pointer.is_none() && watch.settled_at.is_none() && !watch.probed,
@@ -1682,27 +1694,29 @@ fn a_press_on_no_item_hides_the_listings_focus_until_an_item_is_focused() {
     );
 }
 
-/// **A scroll with no click or key witness reads no selection and offers nothing.** The selection
-/// read is gated on the two input witnesses, and a wheel notch is no witness: the first tick of a
-/// watch baselines both tickets, and a wheel that advances after it marks the selection baseline
-/// for a fresh read on the next real witness (see `PinUpdateWatch::selection_witness`).
+/// **A scroll with no click, key or selection-event witness reads no selection and offers
+/// nothing.** The selection read is gated on the three input witnesses, and a wheel notch is no
+/// witness: the first tick of a watch baselines all the tickets, and a wheel that advances after
+/// it marks the selection baseline for a fresh read on the next real witness (see
+/// `PinUpdateWatch::selection_witness`). A pure scroll raises no listing selection event, so its
+/// ticket stays put and the wheel cannot make the pin read the row under a parked pointer.
 #[test]
-fn a_scroll_with_no_click_or_key_witness_reads_no_selection() {
+fn a_scroll_with_no_click_key_or_selection_event_witness_reads_no_selection() {
     let mut watch = PinUpdateWatch::default();
 
     assert_eq!(
-        watch.selection_witness(false, 5, 20),
+        watch.selection_witness(false, 5, 10, 20),
         None,
-        "the first tick of a watch is a baseline for both witnesses"
+        "the first tick of a watch is a baseline for all the witnesses"
     );
     assert!(
         !watch.sel_needs_rebaseline,
         "and reads nothing to re-baseline yet"
     );
     assert_eq!(
-        watch.selection_witness(false, 5, 21),
+        watch.selection_witness(false, 5, 10, 21),
         None,
-        "a wheel that advanced with no click or key is no witness to read the selection"
+        "a wheel that advanced with no click, key or selection event is no witness to read the selection"
     );
     assert!(
         watch.sel_needs_rebaseline,
@@ -1730,12 +1744,12 @@ fn a_wheel_advanced_rebaseline_prevents_a_stale_offer() {
         ..PinUpdateWatch::default()
     };
 
-    assert_eq!(watch.selection_witness(false, 1, 1), None);
-    assert_eq!(watch.selection_witness(false, 1, 2), None);
+    assert_eq!(watch.selection_witness(false, 1, 0, 1), None);
+    assert_eq!(watch.selection_witness(false, 1, 0, 2), None);
     assert!(watch.sel_needs_rebaseline);
 
     assert_eq!(
-        watch.selection_witness(false, 2, 2),
+        watch.selection_witness(false, 2, 0, 2),
         Some(SelectionWitness::Keyboard),
         "a key that walked the listing is a real witness after the scroll"
     );
@@ -1770,9 +1784,9 @@ fn a_keyboard_witness_without_a_wheel_offers_the_selection_change() {
     let two = std::path::PathBuf::from("D:/Pictures/two.png");
     let mut watch = PinUpdateWatch::default();
 
-    assert_eq!(watch.selection_witness(false, 7, 30), None);
+    assert_eq!(watch.selection_witness(false, 7, 0, 30), None);
     assert_eq!(
-        watch.selection_witness(false, 8, 30),
+        watch.selection_witness(false, 8, 0, 30),
         Some(SelectionWitness::Keyboard),
         "the keyboard ticket advanced with no wheel in between"
     );
@@ -1782,7 +1796,7 @@ fn a_keyboard_witness_without_a_wheel_offers_the_selection_change() {
         "the first sighting baselines"
     );
     assert_eq!(
-        watch.selection_witness(false, 9, 30),
+        watch.selection_witness(false, 9, 0, 30),
         Some(SelectionWitness::Keyboard),
         "the next key that walked the listing is another witness"
     );
@@ -1809,14 +1823,14 @@ fn a_click_event_witness_offers_the_clicked_selection() {
     let three = std::path::PathBuf::from("D:/Pictures/three.png");
     let mut watch = PinUpdateWatch::default();
 
-    assert_eq!(watch.selection_witness(false, 3, 9), None);
+    assert_eq!(watch.selection_witness(false, 3, 0, 9), None);
     assert_eq!(
         watch.note_selection(watched.clone(), Some(one.clone()), false),
         None,
         "the baseline read before any click is not a pick"
     );
     assert_eq!(
-        watch.selection_witness(true, 3, 9),
+        watch.selection_witness(true, 3, 0, 9),
         Some(SelectionWitness::Click),
         "a click is a witness even when no key walked and no wheel turned"
     );
@@ -1828,10 +1842,10 @@ fn a_click_event_witness_offers_the_clicked_selection() {
 
     // A click after a scroll still offers the clicked selection: the re-baseline drops the
     // stale place/selection, and a click's selection is offered whatever the baseline was.
-    assert_eq!(watch.selection_witness(false, 3, 10), None);
+    assert_eq!(watch.selection_witness(false, 3, 0, 10), None);
     assert!(watch.sel_needs_rebaseline);
     assert_eq!(
-        watch.selection_witness(true, 3, 10),
+        watch.selection_witness(true, 3, 0, 10),
         Some(SelectionWitness::Click),
         "the click is a witness after the scroll"
     );
@@ -1844,4 +1858,157 @@ fn a_click_event_witness_offers_the_clicked_selection() {
         Some(three.clone()),
         "and its selection is offered even though the baseline was just dropped"
     );
+}
+
+/// **A selection event that lands after a premature keyboard read still offers the file.** A held
+/// arrow key bumps the keyboard ticket when the key goes down, before Explorer has applied it to
+/// the listing: the tick that reads the key sees the old selection (`file 6`) and spends the key's
+/// ticket. The selection event Explorer raises once it applies the key is a witness of its own, so
+/// the landed selection (`file 7`) is read and offered instead of being lost (see
+/// `PinUpdateWatch::selection_witness` and `selection_events`).
+#[test]
+fn a_selection_event_after_a_premature_keyboard_read_offers_the_landed_file() {
+    let watched = HoverLocation {
+        folder: None,
+        search_root: None,
+        location_url: Some("file:///D:/Pictures".to_string()),
+        view_hwnd: Some(0x1234),
+    };
+    let file6 = std::path::PathBuf::from("D:/Pictures/file 6.png");
+    let file7 = std::path::PathBuf::from("D:/Pictures/file 7.png");
+    let mut watch = PinUpdateWatch::default();
+
+    assert_eq!(
+        watch.selection_witness(false, 5, 10, 20),
+        None,
+        "the first tick baselines the keyboard, selection-event and wheel tickets"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(file6.clone()), false),
+        None,
+        "the first sighting baselines on file 6"
+    );
+
+    assert_eq!(
+        watch.selection_witness(false, 6, 10, 20),
+        Some(SelectionWitness::Keyboard),
+        "the held arrow's key-down bumps the keyboard ticket"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(file6.clone()), false),
+        None,
+        "but Explorer has not applied it yet: the tick reads file 6 and spends the key's ticket"
+    );
+
+    assert_eq!(
+        watch.selection_witness(false, 6, 11, 20),
+        Some(SelectionWitness::SelectionEvent),
+        "the listing's selection event after applying the key is a witness of its own"
+    );
+    assert_eq!(
+        watch.note_selection(watched.clone(), Some(file7.clone()), false),
+        Some(file7.clone()),
+        "so the landed file 7 is read and offered"
+    );
+}
+
+/// **An early return before the selection read does not drop the pending witness.** The witness is
+/// checked before the gates (pointer over Explorer, a place the shell can describe) and its tickets
+/// are spent only once the read is made, so a selection event a tick could not read yet is still
+/// due on the next tick (see `PinUpdateWatch::selection_witness_due`).
+#[test]
+fn an_early_return_before_reading_keeps_a_selection_event_witness_pending() {
+    let mut watch = PinUpdateWatch::default();
+
+    assert_eq!(
+        watch.selection_witness(false, 5, 10, 20),
+        None,
+        "the first tick baselines the tickets"
+    );
+    assert_eq!(
+        watch.selection_witness_due(false, 5, 11),
+        Some(SelectionWitness::SelectionEvent),
+        "a listing selection event is due"
+    );
+    assert_eq!(
+        watch.selection_witness_due(false, 5, 11),
+        Some(SelectionWitness::SelectionEvent),
+        "an early return before the read leaves the witness unspent and still due"
+    );
+
+    assert_eq!(
+        watch.selection_witness(false, 5, 11, 20),
+        Some(SelectionWitness::SelectionEvent),
+        "the tick that makes the read spends the witness"
+    );
+    assert_eq!(
+        watch.selection_witness_due(false, 5, 11),
+        None,
+        "so the same event is not read a second time"
+    );
+}
+
+/// **A WinEvent witnesses a listing's selection change only from an item host and only in the
+/// selection range up to `EVENT_OBJECT_SELECTIONREMOVE`.** `EVENT_OBJECT_SELECTIONWITHIN` is
+/// outside that range on purpose: it can fire while the list scrolls without a different item
+/// picked, and a wheel is no witness (see `PinUpdateWatch::selection_witness`). Explorer's toolbar,
+/// address bar and search box are other classes, so a focus move there wakes nothing.
+#[test]
+fn a_listing_selection_event_is_read_only_from_an_item_host_and_not_from_chrome() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SELECTION,
+        EVENT_OBJECT_SELECTIONADD, EVENT_OBJECT_SELECTIONREMOVE, EVENT_OBJECT_SELECTIONWITHIN,
+    };
+
+    let utf16 = |name: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(name)
+            .encode_wide()
+            .collect::<Vec<u16>>()
+    };
+    let hosts = [
+        utf16("DirectUIHWND"),
+        utf16("SysListView32"),
+        utf16("SHELLDLL_DefView"),
+    ];
+
+    for event in [
+        EVENT_OBJECT_FOCUS,
+        EVENT_OBJECT_SELECTION,
+        EVENT_OBJECT_SELECTIONADD,
+        EVENT_OBJECT_SELECTIONREMOVE,
+    ] {
+        for host in &hosts {
+            assert!(
+                is_a_listing_selection_event(event, host),
+                "an item host's selection or focus event is read"
+            );
+        }
+    }
+
+    assert!(
+        !is_a_listing_selection_event(EVENT_OBJECT_SELECTIONWITHIN, &hosts[0]),
+        "selection within a control is no witness, so pure scrolling cannot drive a read"
+    );
+    assert!(
+        !is_a_listing_selection_event(EVENT_OBJECT_SELECTIONWITHIN, &hosts[1]),
+        "nor is it for a plain list view"
+    );
+    assert!(
+        !is_a_listing_selection_event(EVENT_OBJECT_LOCATIONCHANGE, &hosts[0]),
+        "an event outside the selection range is not read"
+    );
+
+    for chrome in [
+        "ToolbarWindow32",
+        "Edit",
+        "Breadcrumb Parent",
+        "Address Band Root",
+        "CabinetWClass",
+        "SysTreeView32",
+    ] {
+        assert!(
+            !is_a_listing_selection_event(EVENT_OBJECT_FOCUS, &utf16(chrome)),
+            "{chrome} is chrome, not an item host"
+        );
+    }
 }
