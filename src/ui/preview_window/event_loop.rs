@@ -947,10 +947,15 @@ pub fn run_preview_window() {
             }
 
             // The key is drained whether or not it is watched, so that a press made while the
-            // feature was off is not acted on when it comes back on.
+            // feature was off is not acted on when it comes back on. **And a detached window whose
+            // pin is down for a repin is not a pin an Explorer press may raise another one in**: the
+            // serving viewer owns the listing's hovers and cold pins, while this process owns the
+            // one window coming back through its mode switch.
             let pin_presses = crate::app::seam::take_presses();
             let press_seq = crate::app::seam::pin_press_seq();
-            if pin_presses > 0 && pin_invocation_allowed() {
+            let a_detached_repin_is_down =
+                crate::app::detach::is_detached() && repin_owed.is_some();
+            if pin_presses > 0 && pin_invocation_allowed() && !a_detached_repin_is_down {
                 let foreground = GetForegroundWindow();
                 let explorer_focused = crate::shell::window_classes::the_foreground_is_explorer();
                 let shortcuts_mode = pin_shortcuts_mode();
@@ -6415,8 +6420,9 @@ pub fn run_preview_window() {
                 page_render_pending = None;
             }
 
-            // End a detached viewer process once its standalone pin closes.
-            detach_open::settle();
+            // End a detached viewer process once its standalone pin closes, keeping it alive
+            // while a repin its document mode switch raised is still owed the window.
+            detach_open::settle(repin_owed.is_some());
 
             // The preview has waited as long as it waits — a page that has not arrived by
             // now may still be coming, a very large document takes as long as it takes —
@@ -6484,6 +6490,11 @@ pub fn run_preview_window() {
                 // on window input at once, so a drag never queues behind it (see
                 // `wait_preview_channel`).
                 let mut wait_ms = wait_before_the_next_tick(true, false, pinned());
+                // A repin's synthetic hover is raised on the tick after the pin ended: wake for it
+                // at the frame cadence rather than sitting out the idle wait with nothing on screen.
+                if repin_owed.is_some() {
+                    wait_ms = wait_ms.min(FRAME_WAIT_MS);
+                }
                 if custom_preview::is_settling() {
                     wait_ms = wait_ms.min(FRAME_WAIT_MS);
                 }

@@ -17,7 +17,14 @@ use crate::formats::routing::NavCategory;
 /// itself zero, which is a film an untouched tray plays silently on purpose; what this changes is
 /// that a failed read answers the same number for the same reason the file does, rather than a
 /// number that happens to mean the same thing.
+///
+/// A detached window reads its own remembered level instead (see
+/// `crate::app::detach::detached_volume`), so neither the shared setting nor another window's
+/// knob moves it.
 pub(super) fn current_video_volume() -> u32 {
+    if let Some(level) = crate::app::detach::detached_volume(false) {
+        return level;
+    }
     CONFIG
         .lock()
         .map(|cfg| cfg.video_volume)
@@ -31,7 +38,12 @@ pub(super) fn current_video_volume() -> u32 {
 /// previewed at `DEFAULT_AUDIO_VOLUME` — quiet, and not silent — so a failed read that answered zero
 /// would be a sound file played as a film with no audio track is, which is a card with nothing behind
 /// it.
+///
+/// A detached window reads its own remembered level instead, for the same reason the video's does.
 pub(super) fn current_audio_volume() -> u32 {
+    if let Some(level) = crate::app::detach::detached_volume(true) {
+        return level;
+    }
     CONFIG
         .lock()
         .map(|cfg| cfg.audio_volume)

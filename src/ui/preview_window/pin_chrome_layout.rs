@@ -29,10 +29,11 @@ pub(super) const PIN_CHROME_ARRIVAL_SECONDS: f32 = 1.5;
 ///
 /// A pin is given the level the tray names at the moment it is taken up — which is the level the
 /// preview it came from is already playing at — and everything done to it after that belongs to
-/// that window alone. A hand on the pin's volume control moves this and writes nothing: the setting
-/// under `Volume → Video` stays exactly where the user put it, and the next preview begins at that
-/// (see `current_video_volume`). That is why the level is kept here rather than read from the
-/// configuration where it is needed.
+/// that window alone. In an ordinary pin a hand on the volume control writes the setting under
+/// `Volume → Video` or `Volume → Audio` only where its `Remember Level` row is on; a detached
+/// window's level is its own and is never written to the setting or the file, and no shared volume
+/// change reaches it (see `app::detach::detached_volume`). That is why the level is kept here
+/// rather than read from the configuration where it is needed.
 #[derive(Clone, Copy, Default)]
 pub(super) struct PinVolume {
     /// Which of the tray's two level settings this level is: `Volume → Audio` where it is a sound's
@@ -139,6 +140,13 @@ pub(super) fn pin_level_for(holding: Option<PinVolume>, audio: bool) -> u32 {
         return holding.level;
     }
 
+    // A detached window owns its own level for each kind. Walking onto the other kind is answered
+    // by that window's remembered level rather than by a `Remember` row or by the shared setting,
+    // which another pin or the tray may have moved since the window detached.
+    if crate::app::detach::is_detached() {
+        return tray();
+    }
+
     match holding.kept {
         Some((kind, level)) if kind == audio && pin_level_is_remembered(audio) => level,
         _ => tray(),
@@ -168,6 +176,9 @@ pub(super) fn pin_volume_taken_up(holding: Option<PinVolume>, audio: bool) -> Pi
         kept,
         ..Default::default()
     };
+    if crate::app::detach::is_detached() {
+        crate::app::detach::remember_the_detached_windows_level(audio, taken.level);
+    }
     note_playback_trace!(
         "volume takeup audio {} level {} kept {}",
         u8::from(audio),
@@ -215,8 +226,16 @@ pub(super) fn pin_level_is_remembered(audio: bool) -> bool {
 /// playing: a sound's level moved is not a hand on a film, which is the same answer a film
 /// stepped onto from a sound is given (see `pinned_level`). Where no pin of that kind is up, the row
 /// is a hover's player's instead, which is FFmpeg's and is told at the mixer (see
-/// `ask_the_ffplay_its_level`).
+/// `ask_the_ffplay_its_level`). A detached window is left alone altogether: its volume is the
+/// window's own, and neither a tray row nor a normal pin's level moved into the setting reaches it.
 pub(super) fn tray_volume_moved(audio: bool) {
+    // A detached window's volume is its own: a row moved in the tray, a level moved on a normal
+    // pin or a hand-edited setting is the shared setting's, and none of it reaches this window.
+    if crate::app::detach::is_detached() {
+        note_playback_trace!("volume tray audio {} detached left alone", u8::from(audio));
+        return;
+    }
+
     let held = pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume.dragging));
     let row_level = if audio {
         current_audio_volume()
@@ -1558,8 +1577,13 @@ fn mpv_takes_a_level_as_it_moves() -> bool {
 /// knob that is not remembered leaves the next sound where this one is.
 ///
 /// The file is written once and when the knob is let go of, not once per pixel of a drag (see
-/// `settle_pin_volume`).
+/// `settle_pin_volume`). A detached window writes no setting at all: its level is kept for that
+/// window alone (see `app::detach::remember_the_detached_windows_level`).
 pub(super) fn remember_pin_volume(level: u32) {
+    if crate::app::detach::is_detached() {
+        remember_the_detached_pins_level(level);
+        return;
+    }
     if let Ok(mut config) = CONFIG.lock() {
         match current_media_type() {
             Some(MediaType::Audio) if config.remember_audio_volume => {
@@ -1582,13 +1606,35 @@ pub(super) fn remember_pin_volume(level: u32) {
 /// the file is brought up to the level in hand, and where it is off nothing is written at all (see
 /// `put_remembered_pin_volume`). It is asked for whether or not a player was owed a level: a knob
 /// turned on a paused pin settles nothing to a player but is still a level the next sound is wanted
-/// at (see `remember_pin_volume`).
+/// at (see `remember_pin_volume`). A detached window never writes the file: its own level is
+/// remembered in this process and nowhere else.
 pub(super) fn save_remembered_pin_volume(level: u32) {
+    // A detached window's own level is never written to the setting or the file: it belongs to
+    // that window, and another window hearing of it is the leak this keeps closed.
+    if crate::app::detach::is_detached() {
+        remember_the_detached_pins_level(level);
+        return;
+    }
     let Ok(mut config) = CONFIG.lock() else {
         return;
     };
     if put_remembered_pin_volume(&mut config, current_media_type(), level) {
         config.save();
+    }
+}
+
+/// Remember a level moved on a detached window's own pin under the kind of the media it is
+/// showing. The window keeps one level per kind, read by `current_*_volume` in place of the
+/// shared settings (see `crate::app::detach::detached_volume`).
+fn remember_the_detached_pins_level(level: u32) {
+    match current_media_type() {
+        Some(MediaType::Audio) => {
+            crate::app::detach::remember_the_detached_windows_level(true, level)
+        }
+        Some(MediaType::NativeVideo) | Some(MediaType::Video) => {
+            crate::app::detach::remember_the_detached_windows_level(false, level)
+        }
+        _ => {}
     }
 }
 

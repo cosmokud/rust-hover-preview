@@ -480,6 +480,84 @@ fn the_full_mode_caption_button_toggles_the_document_mode() {
     stand_pin(previous_pin);
 }
 
+/// A detached window's **Full Mode** caption button is the same live switch: the pointer reaches
+/// it, the press arms it, and the release asks that window's own process to repin the document in
+/// the other mode, with the setting left as it stands.
+#[test]
+fn the_full_mode_caption_button_still_answers_in_a_detached_window() {
+    let _room = the_room_to_itself();
+    let previous_pin = take_pin_for_a_test();
+    let _media = DocumentCaptionPutBack::stood_at(MediaType::Pdf, true);
+    let _ = crate::app::seam::take_the_repin_ask();
+
+    crate::app::detach::this_window_is_its_own();
+    struct DetachedForTheTest;
+    impl Drop for DetachedForTheTest {
+        fn drop(&mut self) {
+            crate::app::detach::forget_this_window_is_its_own();
+        }
+    }
+    let _detached = DetachedForTheTest;
+
+    let mut pin = wide_banded_video_pin((100, 80, 420, 320), 30.0);
+    pin.path = PathBuf::from("report.docx");
+    stand_pin(Some(pin));
+
+    let caption = pinned_caption_geometry().expect("a detached pin with a caption above it");
+    assert!(
+        caption.full_mode_offered,
+        "a detached document pin still offers the Full Mode button"
+    );
+    assert!(
+        pin_chrome::button_boxes(
+            caption.width,
+            caption.height,
+            caption.dpi,
+            true,
+            caption.full_mode_offered,
+        )
+        .iter()
+        .any(|button| button.kind == pin_chrome::CaptionButton::FullMode),
+        "and its box list carries it"
+    );
+
+    let (x, y) = a_caption_button_point(pin_chrome::CaptionButton::FullMode);
+    unsafe { pinned_mouse_move(HWND(0x1000 as *mut _), x, y) };
+    assert_eq!(
+        pin_state().and_then(|pinned| pinned.pin().and_then(|pin| pin.hovered)),
+        Some(pin_chrome::CaptionButton::FullMode),
+        "the pointer is said to be on the mode button of a window of its own"
+    );
+    assert!(
+        unsafe { pinned_press(HWND(0x1000 as *mut _), x, y) },
+        "a hand on Full Mode is the caption's to act on"
+    );
+    assert_eq!(
+        the_pressed_button(),
+        Some(pin_chrome::CaptionButton::FullMode),
+        "so the press armed it"
+    );
+    let window = CapturingWindow::around(RecordedPinWindow::new(0x1000));
+    assert!(
+        unsafe { pinned_release(HWND(0x1000 as *mut _), x, y, &window) },
+        "and the release is the caption's own to answer"
+    );
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some((PathBuf::from("report.docx"), false)),
+        "a detached Full Mode document asks its own process to take the file up again as the page"
+    );
+    assert!(
+        CONFIG
+            .lock()
+            .map(|config| config.pdf_full_mode)
+            .unwrap_or(false),
+        "the setting is left standing"
+    );
+
+    stand_pin(previous_pin);
+}
+
 /// A caption of a kind with no document mode offers no **Full Mode** button and leaves the row the
 /// window has always had — the same answer the painter and the hook's box strip are given.
 #[test]

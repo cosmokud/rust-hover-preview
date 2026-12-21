@@ -273,11 +273,7 @@ fn caption_button_at(x: i32, y: i32, caption: &PinnedCaption) -> Option<pin_chro
     )?;
 
     let detached = crate::app::detach::is_detached();
-    let offered = !(detached
-        && matches!(
-            button,
-            pin_chrome::CaptionButton::Detach | pin_chrome::CaptionButton::FullMode
-        ));
+    let offered = !(detached && button == pin_chrome::CaptionButton::Detach);
     offered.then_some(button)
 }
 

@@ -1250,10 +1250,9 @@ fn paint_button(
     // in answer to the hand is washed under it, and the ink it keeps is the one that says what became
     // of the window rather than a choice it is still offering (see `Caption::detachable`). A caption
     // with no document mode to toggle carries no `FullMode` box at all, so the box list already keeps
-    // that button off every other kind; a detached window keeps the box in its old place but it is a
-    // spent road too — a window of its own has no hover to take the pin up again through.
+    // that button off every other kind; a detached window keeps its Detach box in its old place as a
+    // spent road, while Full Mode stays a live switch there — the window's own process repins it.
     let offered = (caption.detachable || button.kind != CaptionButton::Detach)
-        && (caption.detachable || button.kind != CaptionButton::FullMode)
         && (caption.full_mode.is_some() || button.kind != CaptionButton::FullMode);
     let pressed = offered && caption.pressed == Some(button.kind);
     let hovered = offered && caption.hovered == Some(button.kind);

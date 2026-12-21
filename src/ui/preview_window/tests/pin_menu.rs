@@ -143,6 +143,16 @@ impl Drop for PutBack {
     }
 }
 
+/// A process declared a window of its own for the length of a test, putting the flip back when
+/// the guard is dropped, including when a body panics.
+struct DetachedForTheTest;
+
+impl Drop for DetachedForTheTest {
+    fn drop(&mut self) {
+        crate::app::detach::forget_this_window_is_its_own();
+    }
+}
+
 /// The bubble a collapsed pin leaves, put up where a test asks and taken away again when the
 /// guard is dropped: its handle and the menu it holds are slots for the whole process, and a
 /// test that leaves either filled is a test every test after it stands inside (see
@@ -1205,6 +1215,78 @@ fn a_press_on_the_mode_row_turns_a_pin_whole_with_the_setting_off() {
          setting off"
     );
     assert_setting_off_untouched("taken up plain at the setting off");
+}
+
+/// A detached window's own menu carries the same document mode row live: its own process repins
+/// its pin on the same file and in the other mode, with the setting it started from and the
+/// detached state itself left as they stand — no other window is asked to change.
+#[test]
+fn a_press_on_the_mode_row_turns_full_mode_over_in_a_detached_window() {
+    let _room = the_room_to_itself();
+
+    let _config_file = ConfigFilePutBack::take();
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _full = FullModePutBack::put(true);
+    let _kind = MediaKindPutBack::put(MediaType::Pdf);
+    crate::app::detach::this_window_is_its_own();
+    let _detached = DetachedForTheTest;
+    let _ = crate::app::seam::take_the_repin_ask();
+
+    stand_pin(Some(a_picture_whose_menu_fits_the_screen()));
+    let path = pinned_path().expect("the detached pin is standing on a file");
+    let config_file = crate::config::config::AppConfig::config_path()
+        .expect("the test's own config folder names a file");
+    {
+        let config = CONFIG.lock().expect("the configuration");
+        config.save();
+    }
+    let config_on_disk = std::fs::read(&config_file).expect("the seeded configuration was written");
+
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::Chrome) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("a detached document pin's chrome menu is up")
+    };
+    assert_eq!(
+        paint.rows[0].label, "Preview Mode",
+        "a detached pin holding its document whole names the page a press switches to"
+    );
+    assert!(
+        !paint.rows[0].disabled,
+        "and its mode row is live: the window's own process is what takes the pin up again"
+    );
+    let detach_row = row_at(&paint.rows, "Detach Window");
+    assert!(
+        paint.rows[detach_row].disabled,
+        "while the hand-off row beside it stays spent"
+    );
+
+    let (x, y) = menu_row_point(&paint, 0);
+    assert!(
+        unsafe { pinned_menu_press(HWND(0x1000 as *mut _), x, y) },
+        "a hand on the mode row is the menu's own"
+    );
+    assert!(!pin_menu_is_open(), "and the menu goes away with the pick");
+    assert_eq!(
+        crate::app::seam::take_the_repin_ask(),
+        Some((path, false)),
+        "and the detached pin was asked to take its own file up again as the page"
+    );
+    assert!(
+        CONFIG
+            .lock()
+            .map(|config| config.pdf_full_mode)
+            .unwrap_or(false),
+        "the Full Mode setting is left standing: only this window's pin changes mode"
+    );
+    assert_eq!(
+        std::fs::read(&config_file).expect("the configuration file is there"),
+        config_on_disk,
+        "and the configuration file was never rewritten"
+    );
+    assert!(
+        crate::app::detach::is_detached(),
+        "and the window is still a window of its own"
+    );
 }
 
 /// A swap's install queues a second take-up for the file it has just installed onto the pin

@@ -139,12 +139,21 @@ fn a_standing_document_pin_opens_on_its_mode() {
         );
     }
 
-    // A window of its own is not taken up again from here, so its mode row is listed faded —
-    // the hand-off row's own answer (see `bubble_menu_chrome_rows`).
+    // A window of its own keeps its mode row live: its own process repins the document where it
+    // stands (see `bubble_menu_chrome_rows` and `pin_bubble::switch_document_mode`), while the
+    // hand-off row stays spent.
     let detached = bubble_menu_chrome_rows(Some(MediaType::Pdf), false, true, false, false, true);
     assert!(
-        detached[0].disabled,
-        "a detached document pin's mode row is faded: there is no pin here to end and take up again"
+        !detached[0].disabled,
+        "a detached document pin's mode row is live: its own process takes the document up again"
+    );
+    let detach_index = detached
+        .iter()
+        .position(|row| row.label == "Detach Window")
+        .expect("a detached window's menu still lists its hand-off row");
+    assert!(
+        detached[detach_index].disabled,
+        "and the hand-off row beside it is still faded"
     );
     let standing = bubble_menu_chrome_rows(Some(MediaType::Pdf), false, true, false, false, false);
     assert!(
