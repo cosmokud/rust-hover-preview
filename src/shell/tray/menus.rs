@@ -448,7 +448,7 @@ pub(super) unsafe fn populate_context_menu(
 
     // The `Shortcuts` submenu below `Always on Top`, above `Out of Focus`: the switches of the
     // pin mode shortcut's own reach and precedence — the three radio answers of its reach
-    // (`Global Mode`, `Explorer Only` and `In-Focus Only`, the second the default) and whether
+    // (`Global Mode`, `Explorer Only` and `In-Focus Only`, the third the default) and whether
     // the mode in force reaches an always-on-top pin (`Affect Always On Top`, on), then a rule,
     // then whether it wins over a Space shortcut the file on screen has (`Prioritize Shortcuts`,
     // off). The submenu's name is plural because it holds them, and it names the pin key the way

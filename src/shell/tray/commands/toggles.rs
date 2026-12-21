@@ -615,13 +615,14 @@ pub(in super::super) fn toggle_pin_shortcuts_global_mode() {
     super::setters::set_pin_shortcuts_global_mode();
 }
 
-/// Select `Explorer Only` for the pin mode shortcut, the default radio row below `Global Mode`.
+/// Select `Explorer Only` for the pin mode shortcut, the radio row below `Global Mode`.
 #[allow(dead_code)]
 pub(in super::super) fn toggle_pin_shortcuts_explorer_only() {
     super::setters::set_pin_shortcuts_explorer_only();
 }
 
-/// Select `In-Focus Only` for the pin mode shortcut, the radio row below `Explorer Only`.
+/// Select `In-Focus Only` for the pin mode shortcut, the default radio row below `Explorer
+/// Only`.
 #[allow(dead_code)]
 pub(in super::super) fn toggle_pin_shortcuts_in_focus_only() {
     super::setters::set_pin_shortcuts_in_focus_only();

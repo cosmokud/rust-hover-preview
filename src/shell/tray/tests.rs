@@ -522,11 +522,11 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         crate::config::config::DEFAULT_PIN_SHORTCUTS_MODE,
         "the pin shortcut's mode starts where the setting's own default says"
     );
-    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::ExplorerOnly);
+    assert_eq!(defaults.pin_shortcuts_mode, PinShortcutsMode::InFocusOnly);
     assert_eq!(
         defaults.pin_shortcuts_mode_in_force(),
-        PinShortcutsMode::ExplorerOnly,
-        "`Explorer Only` is the mode in force where the app starts"
+        PinShortcutsMode::InFocusOnly,
+        "`In-Focus Only` is the mode in force where the app starts"
     );
     assert_eq!(
         defaults.pin_shortcuts_global_mode,
@@ -535,7 +535,7 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     );
     assert!(
         !defaults.pin_shortcuts_global_mode,
-        "`Global Mode` starts off: the pin key reaches an unfocused pin only from a listing"
+        "`Global Mode` starts off: the pin key reaches an unfocused pin only when the pin itself holds the keyboard"
     );
     assert_eq!(
         defaults.pin_shortcuts_explorer_only,
@@ -543,8 +543,8 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         "`Explorer Only` starts where its own default says"
     );
     assert!(
-        defaults.pin_shortcuts_explorer_only,
-        "and `Explorer Only` starts enabled, as the default mode"
+        !defaults.pin_shortcuts_explorer_only,
+        "and `Explorer Only` starts off, now that `In-Focus Only` is the default mode"
     );
     assert_eq!(
         defaults.pin_shortcuts_prioritize,
@@ -686,22 +686,22 @@ fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
         ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP
     );
     assert_eq!(pin_shortcuts_global_mode_label(), "Global Mode");
+    assert_eq!(pin_shortcuts_explorer_only_label(), "Explorer Only");
     assert_eq!(
-        pin_shortcuts_explorer_only_label(),
-        "Explorer Only (Default)"
+        pin_shortcuts_in_focus_only_label(),
+        "In-Focus Only (Default)"
     );
-    assert_eq!(pin_shortcuts_in_focus_only_label(), "In-Focus Only");
     assert_eq!(
         pin_shortcuts_mode_label(PinShortcutsMode::Global),
         "Global Mode"
     );
     assert_eq!(
         pin_shortcuts_mode_label(PinShortcutsMode::ExplorerOnly),
-        "Explorer Only (Default)"
+        "Explorer Only"
     );
     assert_eq!(
         pin_shortcuts_mode_label(PinShortcutsMode::InFocusOnly),
-        "In-Focus Only"
+        "In-Focus Only (Default)"
     );
 }
 
@@ -2980,7 +2980,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // The default: the three mode bullets with Explorer Only checked, a rule, Prioritize
+    // The default: the three mode bullets with In-Focus Only checked, a rule, Prioritize
     // Shortcuts off, and the Affect Always On Top row on and enabled for all three modes.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -2992,8 +2992,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
         rows_of(shortcuts),
         vec![
             Some("Global Mode".to_string()),
-            Some("Explorer Only (Default)".to_string()),
-            Some("In-Focus Only".to_string()),
+            Some("Explorer Only".to_string()),
+            Some("In-Focus Only (Default)".to_string()),
             None,
             Some("Prioritize Shortcuts".to_string()),
             Some("Affect Always On Top".to_string()),
@@ -3008,13 +3008,13 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     );
     assert_eq!(
         state(1) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
-        MF_CHECKED.0 | MF_RADIOCHECK.0,
-        "`Explorer Only` starts bulleted as the default mode"
+        MF_UNCHECKED.0,
+        "`Explorer Only` starts unticked as an empty bullet"
     );
     assert_eq!(
         state(2) & (MF_CHECKED.0 | MF_RADIOCHECK.0),
-        MF_UNCHECKED.0,
-        "`In-Focus Only` starts unticked as an empty bullet"
+        MF_CHECKED.0 | MF_RADIOCHECK.0,
+        "`In-Focus Only` starts bulleted as the default mode"
     );
     assert_eq!(
         state(4) & MF_CHECKED.0,
@@ -3029,7 +3029,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     assert_eq!(
         state(5) & MF_GRAYED.0,
         0,
-        "and it is enabled for Explorer Only too, not greyed"
+        "and it is enabled for In-Focus Only too, not greyed"
     );
     let _ = unsafe { DestroyMenu(menu) };
 
@@ -3096,7 +3096,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     assert_eq!(
         affect_state & MF_GRAYED.0,
         0,
-        "and remains enabled under Explorer Only"
+        "and remains enabled under In-Focus Only"
     );
     let _ = unsafe { DestroyMenu(menu) };
 }
