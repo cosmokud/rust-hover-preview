@@ -2189,4 +2189,79 @@ fn a_caption_without_facts_has_no_separator_and_a_long_name_leaves_the_facts_for
         Some(CaptionTextPart::Filename),
         "the pointer is on the file's name, which is what carries the facts tooltip"
     );
+    assert_eq!(
+        caption_tooltip_text(
+            CaptionTextPart::Filename,
+            "a rather long file name that has to be cut short.txt",
+            "Image · 12.4 MB · 4032 × 3024"
+        ),
+        "a rather long file name that has to be cut short.txt · Image · 12.4 MB · 4032 × 3024",
+        "the name's tooltip says the whole line, not the facts alone"
+    );
+    assert_eq!(
+        caption_tooltip_text(
+            CaptionTextPart::Detail,
+            "a rather long file name that has to be cut short.txt",
+            "Image · 12.4 MB · 4032 × 3024"
+        ),
+        "Image · 12.4 MB · 4032 × 3024",
+        "the facts' tooltip says their own wording"
+    );
+    assert_eq!(
+        caption_tooltip_text(CaptionTextPart::Filename, "photo.png", ""),
+        "photo.png",
+        "a caption with no facts still names its file"
+    );
+}
+
+/// A caption narrowed until even the file's name is gone draws no written line, and the empty
+/// title room at its top left still answers the pointer with the caption's whole line as a
+/// tooltip. The role of the right-click hit test is unchanged: an empty room is not a written
+/// run to copy.
+#[test]
+fn a_caption_narrowed_past_its_name_owes_its_line_to_the_empty_title_room() {
+    let layout = caption_text_layout(
+        300,
+        30,
+        96,
+        true,
+        false,
+        false,
+        false,
+        "photo.png",
+        "Image · 12.4 MB · 4032 × 3024",
+    );
+    assert!(layout.title.is_none(), "no name fits at this width");
+    assert!(layout.detail.is_none(), "no facts fit either");
+    assert!(
+        layout.name_right > 0,
+        "the room left of the buttons is real"
+    );
+    assert_eq!(
+        layout.part_at(1, 15),
+        None,
+        "no run is drawn to right-click"
+    );
+    assert_eq!(
+        layout.tooltip_part_at(1, 15),
+        Some(CaptionTextPart::Filename),
+        "the empty room at the strip's top left still owes the captioned line"
+    );
+    assert_eq!(
+        layout.tooltip_part_at(layout.name_right, 15),
+        None,
+        "the button strip is not the empty title room"
+    );
+    assert_eq!(
+        layout.tooltip_part_at(1, 30),
+        None,
+        "the room answers only the caption's own rows"
+    );
+    let anchor = layout
+        .run_anchor(CaptionTextPart::Filename)
+        .expect("the empty title room anchors the tooltip");
+    assert_eq!(anchor.left, 0);
+    assert_eq!(anchor.right, layout.name_right);
+    assert_eq!(anchor.top, 0);
+    assert_eq!(anchor.bottom, 30);
 }

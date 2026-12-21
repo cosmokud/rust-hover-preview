@@ -1270,7 +1270,8 @@ pub(super) struct PinTooltipPaint {
 
 /// What a caption tooltip belongs to: one of the caption's buttons, the file's name, or the facts
 /// after it. A name and a fact are text runs rather than buttons, so the tooltip hangs off their
-/// own columns in the strip (see `CaptionTextLayout::run_anchor`).
+/// own columns in the strip — and a caption narrowed past its own name hangs it off the empty
+/// title room at its left (see `CaptionTextLayout::run_anchor`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PinTooltipAnchor {
     Button(pin_chrome::CaptionButton),
@@ -1296,6 +1297,13 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
         let pinned = pin_state()?;
         let pin = pinned.pin()?;
         let (width, height) = pin.window_size();
+        // The file, kept for the walk a picture that plays places its playhead against: the
+        // timeline is held under the file's own version, so this is a cache read per paint.
+        let title = pin
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
         let detail = pin.info.detail_in(info_mode);
         let tooltip = pin
             .tooltip
@@ -1309,14 +1317,14 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
             .or_else(|| {
                 pin.tooltip
                     .text_shown
-                    .filter(|_| !detail.is_empty())
                     .map(|part| PinTooltipPaint {
                         anchor: match part {
                             pin_chrome::CaptionTextPart::Filename => PinTooltipAnchor::Filename,
                             pin_chrome::CaptionTextPart::Detail => PinTooltipAnchor::Detail,
                         },
-                        text: detail.clone(),
+                        text: pin_chrome::caption_tooltip_text(part, &title, &detail),
                     })
+                    .filter(|tooltip| !tooltip.text.is_empty())
             });
 
         PinnedPaint {
@@ -1348,13 +1356,7 @@ pub(super) fn pinned_paint() -> Option<PinnedPaint> {
             bar: pin.chrome.bar,
             dpi: pin.dpi,
             loading: pin_arc_angle(),
-            // The file, kept for the walk a picture that plays places its playhead against: the
-            // timeline is held under the file's own version, so this is a cache read per paint.
-            title: pin
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default(),
+            title,
             // Formatted from the facts captured when the pin took its file up, against the mode
             // the setting names now, so no read of the file happens on a paint (see `PinInfo`).
             detail,
