@@ -509,6 +509,21 @@ pub fn run_preview_window() {
                 // one the resume let go of, and the frame it was for is not coming.
                 first_frame_wait = None;
 
+                // The hover's media and its session go with the reset, unless a pin owns the
+                // window the take-down would take: a native player left running across sleep has
+                // lost its device and keeps its DXVA resources, and a session still showing would
+                // keep the away flush and the idle release from running.
+                if !pin_lifecycle::a_pin_owns_the_window_a_hide_would_take_down() {
+                    if let Ok(mut current) = CURRENT_MEDIA.lock() {
+                        if let Some(ref mut media) = *current {
+                            media.cancel_background_work();
+                            stop_video_playback(media);
+                        }
+                        *current = None;
+                    }
+                    session.on_hide();
+                }
+
                 // A browser engine is a process that does not survive a suspend in any
                 // state worth keeping, so it is let go with everything else and begun
                 // again when the next document asks for it.
@@ -3262,6 +3277,11 @@ pub fn run_preview_window() {
                 // for a moment — and what it is playing is on screen all the same.
                 && current_video_path.is_none();
 
+            // The flush gate takes the fuller answer of the two: `nothing_is_on_screen_here`
+            // includes a window take-up in flight, a deferred hide, a hosted player's HWND and a
+            // visible preview window, and `flush_the_memory_caches` skips the idle surfaces and
+            // unbudgeted caches on that same answer. Passing only the loop's `nothing_is_on_screen`
+            // would spend the away latch on a tick where those were not given back.
             let nothing_of_ours_is_on_screen = nothing_is_on_screen && nothing_is_on_screen_here();
 
             if !nothing_of_ours_is_on_screen {
@@ -3278,7 +3298,7 @@ pub fn run_preview_window() {
                 }
             }
 
-            if crate::app::away_flush::the_flush_is_owed(nothing_is_on_screen) {
+            if crate::app::away_flush::the_flush_is_owed(nothing_of_ours_is_on_screen) {
                 crate::app::away_flush::flush_the_caches();
                 note_pin_trace!("away flush: the memory caches were given back");
             } else if !crate::app::afk::the_run_is_away() {

@@ -246,6 +246,16 @@ pub(crate) fn factory() -> Option<IWICImagingFactory> {
     })
 }
 
+/// Give back the imaging factory this thread keeps, once nothing of this app's is on screen (see
+/// `clear_idle_caches`). The next decode makes it again on the thread that asks.
+pub(crate) fn release_factory() {
+    FACTORY.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 /// The file's first frame, read by whichever codec claims the file.
 ///
 /// What a file is, is its own header's business rather than its name's: WIC is asked
@@ -1076,5 +1086,21 @@ mod tests {
             .expect("the measuring thread");
 
         assert!(made, "a factory is made on a fresh thread");
+    }
+
+    #[test]
+    fn releasing_the_factory_gives_the_threads_codec_entry_point_back() {
+        let _ = factory();
+        assert!(
+            FACTORY.with(|slot| slot.borrow().is_some()),
+            "the thread holds its imaging factory"
+        );
+
+        release_factory();
+
+        assert!(
+            FACTORY.with(|slot| slot.borrow().is_none()),
+            "and releases it once nothing is on screen"
+        );
     }
 }

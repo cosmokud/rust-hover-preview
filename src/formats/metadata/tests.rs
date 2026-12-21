@@ -466,6 +466,36 @@ fn file_facts_are_the_general_ones() {
     assert!(row("Size").is_some());
 }
 
+/// The away flush gives the compact facts for a caption back, so the next caption reads them
+/// from the file again.
+#[test]
+fn clearing_the_compact_facts_gives_the_caption_memo_back() {
+    let key = crate::formats::head::key(std::path::Path::new("cleared-facts.jpg"));
+    COMPACT_FACTS.lock().expect("compact facts").insert(
+        key.clone(),
+        CompactFacts {
+            exif: Some("held".to_string()),
+            pixel_format: None,
+        },
+    );
+    assert!(COMPACT_FACTS
+        .lock()
+        .expect("compact facts")
+        .get(&key)
+        .is_some());
+
+    clear_compact_facts();
+
+    assert!(
+        COMPACT_FACTS
+            .lock()
+            .expect("compact facts")
+            .get(&key)
+            .is_none(),
+        "the caption memo is empty after the away flush"
+    );
+}
+
 /// Parse a byte string the way [`read`] parses a file, without a file system.
 fn parse_bytes(data: &[u8]) -> Metadata {
     let mut metadata = Metadata::default();

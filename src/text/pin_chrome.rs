@@ -56,7 +56,7 @@ pub(crate) use menu::{
     menu_row_at, paint_menu_popup, paint_menu_popup_at, MenuArrow, MenuMark, MenuPopup, MenuRow,
     MENU_SHADOW_PIXELS,
 };
-pub(crate) use page_marks::paint_text_caret;
+pub(crate) use page_marks::{clear_read_only_pill_widths, paint_text_caret};
 pub(crate) use playlist::{
     name_travel, paint_playlist, playlist_edge_at, playlist_layout, playlist_reach, playlist_row,
     playlist_row_at, playlist_row_height, playlist_scroll_at, playlist_scroll_max, playlist_shown,
@@ -64,12 +64,15 @@ pub(crate) use playlist::{
     search_field_holds, search_field_top, search_index_at, snapped_playlist_height, PlaylistBand,
     PlaylistEdge, PlaylistLayout, PlaylistRow, PlaylistSearch, WHEEL_ROWS as PLAYLIST_WHEEL_ROWS,
 };
-pub(crate) use primitives::{fill_disc, fill_ring, stroke_segment, surface_pixels, ChromePalette};
+pub(crate) use primitives::{
+    fill_disc, fill_ring, release_scratch_measure_surface, stroke_segment, surface_pixels,
+    ChromePalette,
+};
 #[allow(unused_imports)]
 pub(crate) use primitives::{DpiScale, GdiTextMeasurer, TextMeasurer};
 pub(crate) use transport::{
-    clock_width, fps_at, fps_popup_from_button, paint_card_control, paint_fps_popup,
-    paint_fps_popup_text, paint_transport, paint_volume_popup, transport_part_at,
+    clear_clock_widths, clock_width, fps_at, fps_popup_from_button, paint_card_control,
+    paint_fps_popup, paint_fps_popup_text, paint_transport, paint_volume_popup, transport_part_at,
     transport_share_at, volume_popup_bounds, volume_popup_from_button, volume_share_at, BarShape,
     ControlGlyph, TransportPart, TransportState, VolumePopup,
 };

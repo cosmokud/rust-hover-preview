@@ -168,6 +168,13 @@ pub(super) unsafe fn take_the_hover_down(
         }
         *current = None;
     }
+    // **The hover's own record of the film goes with the hover, whether a model is kept warm or
+    // not.** A warm model's replay is answered by `the_warm_model_holds` rather than by this path,
+    // and a stale path left standing here would keep the away flush and the idle surface release
+    // believing a player is still on screen (see `the_warm_model_holds` and `app::away_flush`).
+    *current_video_path = None;
+    *video_pos = (0, 0, 0, 0);
+
     // **A model kept warm is still where the hover left it**, so the loop goes on knowing which
     // file the warm picture is and the box it stands in: the next hover of that file is the
     // `should_start == false` replay rather than a launch of a second f3d, and a hover of anything
@@ -180,8 +187,6 @@ pub(super) unsafe fn take_the_hover_down(
         hover_film_host::hide_the_hover_film_host();
         return;
     }
-    *current_video_path = None;
-    *video_pos = (0, 0, 0, 0);
 
     unsafe { hover_film_host::take_down_the_hover_film_host() };
 }

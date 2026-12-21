@@ -454,6 +454,11 @@ pub(super) fn hide_the_hover_film_host() {
     let Some(host) = hover_film_host() else {
         return;
     };
+    // **The host's retained cover goes with the hide, when it ever held one**: the frame is the
+    // cover's own allocation and nothing off the screen owes it (see `pin_film_host::put_the_cover_away`).
+    // A host a pin has taken over is no longer the hover's, and the guard above leaves the pin's
+    // own cover alone.
+    pin_film_host::put_the_cover_away();
     if HOVER_FILM_HOST_THREAD.load(Ordering::SeqCst) == unsafe { GetCurrentThreadId() } {
         let _ = unsafe { ShowWindow(host, SW_HIDE) };
     } else {

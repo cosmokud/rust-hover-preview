@@ -479,9 +479,10 @@ pub fn retry_video_only() -> bool {
         };
         let loop_ = current.loop_;
 
-        if let Some(old) = slot.take() {
-            let _ = unsafe { old.engine.Shutdown() };
-            drop(old.byte_stream);
+        if let Some(mut old) = slot.take() {
+            old.shut_down();
+            // Dropping the session lets the player go before the source it was reading from
+            // (`engine` is declared before `byte_stream`).
         }
 
         // Volume zero asks the engine for a muted session, and `video_only` sets the attribute
@@ -1166,13 +1167,10 @@ pub fn copy_frame_into(pixels: &mut Vec<u8>) -> Option<(u32, u32)> {
 /// nothing here to wait for: the frames stop being asked for and the player is gone.
 pub fn stop() {
     SESSION.with(|slot| {
-        if let Some(session) = slot.borrow_mut().take() {
-            unsafe { session.engine.Shutdown() }.ok();
-
-            // The player is let go before the source it was reading from is. What the
-            // stream is held for is the calls a running engine still makes on it, and
-            // there are none of those left.
-            drop(session.byte_stream);
+        if let Some(mut session) = slot.borrow_mut().take() {
+            session.shut_down();
+            // The player is let go before the source it was reading from is, because
+            // `engine` is declared before `byte_stream` and the session is dropped here.
         }
     });
 }

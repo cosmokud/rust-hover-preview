@@ -406,6 +406,7 @@ pub(crate) fn flush_the_memory_caches() {
     clear_image_cache();
     pin_index::forget();
     pin_scrub::forget();
+    pin_model::clear_app_names();
     release_idle_surfaces();
     clear_idle_caches();
 }
@@ -448,6 +449,8 @@ pub(crate) fn release_idle_surfaces() -> bool {
     unsafe { paint::shrink_the_hidden_preview_window() };
     surfaces::release_layered_surfaces();
     paint::release_painted_surfaces();
+    crate::text::text_paint::release_measure_surface();
+    crate::text::pin_chrome::release_scratch_measure_surface();
     crate::text::pin_chrome::release_caption_surface();
     true
 }
@@ -460,6 +463,9 @@ fn clear_idle_caches() -> bool {
     }
 
     crate::text::text_paint::clear_character_advances();
+    crate::text::pin_chrome::clear_clock_widths();
+    crate::text::pin_chrome::clear_read_only_pill_widths();
+    crate::readers::wic_image::release_factory();
     crate::text::text_preview::clear_document_workspace();
     pin_navigation::clear_folders();
     pin_playlist::clear_playlist();

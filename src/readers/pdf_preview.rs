@@ -64,6 +64,17 @@ static BOOK_PAGES: Lazy<Mutex<BookPageCache>> = Lazy::new(|| {
     ))
 });
 
+/// Give the page sizes and converted book pages held back, which is what the away timer asks for
+/// (see `app::away_flush`): the next document is opened and read again.
+pub(crate) fn clear_page_caches() {
+    if let Ok(mut cache) = PAGE_DIMENSIONS.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = BOOK_PAGES.lock() {
+        cache.clear();
+    }
+}
+
 /// Initialize the apartment this module's WinRT calls need. Every thread that
 /// probes or renders a page has to call this once before its first call.
 pub fn initialize_apartment() {
@@ -875,5 +886,38 @@ mod tests {
                 "the pixels of the book's page are the size it reports"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod clear_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_page_caches_gives_the_sizes_and_book_pages_back() {
+        let key = page_dimension_key(Path::new("cleared.pdf"));
+        PAGE_DIMENSIONS
+            .lock()
+            .expect("page dimensions")
+            .insert(key.clone(), Some((600, 800)));
+        BOOK_PAGES
+            .lock()
+            .expect("book pages")
+            .insert(key.clone(), None);
+
+        clear_page_caches();
+
+        assert!(
+            PAGE_DIMENSIONS
+                .lock()
+                .expect("page dimensions")
+                .get(&key)
+                .is_none(),
+            "the measured page size is given back"
+        );
+        assert!(
+            BOOK_PAGES.lock().expect("book pages").get(&key).is_none(),
+            "and the picked book page goes with it"
+        );
     }
 }

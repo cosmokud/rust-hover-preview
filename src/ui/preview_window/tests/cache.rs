@@ -20,6 +20,11 @@ fn a_cache_key_for(name: &str) -> ImageCacheKey {
     }
 }
 
+/// What one frame and its key, entry and table slot are accounted as.
+fn a_cache_cost(name: &str, pixels: usize) -> usize {
+    image_cache_entry_bytes(&a_cache_key_for(name), &a_frame_of(pixels))
+}
+
 /// A cache holding one frame per name, each `bytes` long, stored in that order so that
 /// `first` is the least recently used and `last` the most.
 ///
@@ -29,17 +34,13 @@ fn a_cache_key_for(name: &str) -> ImageCacheKey {
 /// applies without a restart (see `image_cache_limit_bytes`).
 fn a_cache_of(names: &[(&str, usize)]) -> ImageCache {
     let mut cache = ImageCache::default();
-    for (name, bytes) in names {
-        cache.tick += 1;
-        cache.entries.insert(
+    for (name, pixels) in names {
+        image_cache_put_into(
+            &mut cache,
             a_cache_key_for(name),
-            ImageCacheEntry {
-                frame: a_frame_of(*bytes),
-                bytes: *bytes,
-                last_used: cache.tick,
-            },
+            a_frame_of(*pixels),
+            usize::MAX,
         );
-        cache.bytes += bytes;
     }
     cache
 }
@@ -50,13 +51,9 @@ fn a_cache_of(names: &[(&str, usize)]) -> ImageCache {
 /// because the order *is* the policy: a test that could not see it would pass against a
 /// cache that dropped frames by some other rule entirely.
 fn held_by_a_cache(cache: &ImageCache) -> Vec<String> {
-    let mut held: Vec<(&ImageCacheKey, u64)> = cache
+    let mut held: Vec<String> = cache
         .entries
-        .iter()
-        .map(|(key, entry)| (key, entry.last_used))
-        .collect();
-    held.sort_by_key(|(_, last_used)| *last_used);
-    held.into_iter()
+        .iter_mru()
         .map(|(key, _)| {
             key.path
                 .file_name()
@@ -64,7 +61,9 @@ fn held_by_a_cache(cache: &ImageCache) -> Vec<String> {
                 .to_string_lossy()
                 .into_owned()
         })
-        .collect()
+        .collect();
+    held.reverse();
+    held
 }
 
 /// The frame least recently used is the one dropped, and the rest are kept whatever their
@@ -98,7 +97,8 @@ fn the_frame_least_recently_used_is_the_one_dropped() {
              whatever its size"
     );
     assert_eq!(
-        cache.bytes, 4_100,
+        cache.bytes,
+        a_cache_cost("middle.png", 100) + a_cache_cost("newest.png", 4_000),
         "and the accounting is what is left, not what was held"
     );
 }
@@ -130,7 +130,7 @@ fn a_budget_of_zero_empties_the_cache_rather_than_looping() {
     let mut cache = a_cache_of(&[("a.png", 100)]);
     image_cache_trim(&mut cache, 1_000_000);
     assert_eq!(held_by_a_cache(&cache), vec!["a.png"]);
-    assert_eq!(cache.bytes, 100);
+    assert_eq!(cache.bytes, a_cache_cost("a.png", 100));
 }
 
 /// A budget that lands between two frames drops exactly as many as it takes, and stops.
@@ -151,7 +151,181 @@ fn the_budget_is_hit_by_whole_frames_and_no_further() {
     // and dropping a second would free 1000 bytes the budget did not ask for.
     image_cache_trim(&mut cache, 1_500);
     assert_eq!(held_by_a_cache(&cache), vec!["c.png"]);
-    assert_eq!(cache.bytes, 1_000);
+    assert_eq!(cache.bytes, a_cache_cost("c.png", 1_000));
+}
+
+/// **The entry ceiling is a bound beside the byte budget**, and it drops the least recently used
+/// frame rather than growing the table without end. A sweep of thousands of tiny pictures must
+/// not hold thousands of keys and buckets even when their pixels are a few kilobytes in total.
+#[test]
+fn the_entry_ceiling_holds_the_cache_to_2048_frames() {
+    let mut cache = ImageCache::default();
+    let over = IMAGE_CACHE_MAX_ENTRIES + 5;
+
+    for index in 0..over {
+        let name = format!("frame-{index}.png");
+        image_cache_put_into(
+            &mut cache,
+            a_cache_key_for(&name),
+            a_frame_of(4),
+            usize::MAX,
+        );
+    }
+
+    assert_eq!(
+        cache.entries.len(),
+        IMAGE_CACHE_MAX_ENTRIES,
+        "the cache holds no more than the ceiling"
+    );
+    assert!(
+        !cache.entries.contains_key(&a_cache_key_for("frame-0.png")),
+        "and the frames that crossed it are the ones nobody has asked for since"
+    );
+    assert!(
+        cache
+            .entries
+            .contains_key(&a_cache_key_for(&format!("frame-{}.png", over - 1))),
+        "while the newest frame is still held"
+    );
+
+    let expected: usize = (over - IMAGE_CACHE_MAX_ENTRIES..over)
+        .map(|index| a_cache_cost(&format!("frame-{index}.png"), 4))
+        .sum();
+    assert_eq!(
+        cache.bytes, expected,
+        "and the bytes of what the ceiling dropped are not still counted"
+    );
+}
+
+/// **The key, the structures and the table slot are counted beside the pixels.** A cache of
+/// small frames is not free just because its pixels are: accounting only for `pixels.len()`
+/// understated what a sweep of tiny icons left in memory.
+#[test]
+fn the_cache_counts_the_key_and_the_table_slot_beside_the_pixels() {
+    let key = a_cache_key_for("overhead.png");
+    let frame = a_frame_of(1_024);
+    let bytes = image_cache_entry_bytes(&key, &frame);
+
+    assert!(
+        bytes > frame.pixels.len(),
+        "an entry costs its pixels plus what holds them"
+    );
+    assert_eq!(
+        bytes,
+        frame.pixels.len()
+            + key.path.as_os_str().len()
+            + std::mem::size_of::<ImageCacheKey>()
+            + std::mem::size_of::<ImageCacheEntry>()
+            + IMAGE_CACHE_BUCKET_OVERHEAD,
+        "the key's path, both structures and one table slot are all accounted"
+    );
+
+    let cache = a_cache_of(&[("overhead.png", 1_024)]);
+    assert_eq!(
+        cache.bytes, bytes,
+        "and the pool counts the entry the same way"
+    );
+}
+
+/// **A hit makes a frame the most recent, and the eviction takes the oldest in O(1) order.** The
+/// lookup walks the cache's own least-recently-used links rather than scanning or cloning keys.
+#[test]
+fn a_hit_makes_a_frame_the_most_recent_and_the_oldest_is_evicted() {
+    let mut cache = a_cache_of(&[("a.png", 1_000), ("b.png", 1_000), ("c.png", 1_000)]);
+
+    assert!(
+        image_cache_get_from(&mut cache, &a_cache_key_for("a.png"), usize::MAX).is_some(),
+        "the oldest frame is still held"
+    );
+
+    // Room for two entries: the one just asked for is kept and the one nobody has asked for
+    // since is the one dropped.
+    image_cache_trim(&mut cache, 2_500);
+    assert_eq!(
+        held_by_a_cache(&cache),
+        vec!["c.png", "a.png"],
+        "the hit frame survives and the frame between the two is evicted"
+    );
+}
+
+/// **A clear empties the pool and gives back the bytes it was accounting**, and the cache can be
+/// filled fresh afterwards.
+#[test]
+fn clearing_the_cache_gives_its_frames_and_bytes_back() {
+    let mut cache = a_cache_of(&[("a.png", 4_000), ("b.png", 4_000)]);
+    assert!(cache.bytes > 8_000);
+
+    image_cache_clear(&mut cache);
+
+    assert!(cache.entries.is_empty(), "every frame is given back");
+    assert_eq!(
+        cache.bytes, 0,
+        "and nothing is still counted against the budget"
+    );
+    assert_eq!(
+        cache.entries.capacity(),
+        IMAGE_CACHE_MAX_ENTRIES,
+        "the cleared pool is the same bounded table"
+    );
+
+    image_cache_put_into(
+        &mut cache,
+        a_cache_key_for("fresh.png"),
+        a_frame_of(100),
+        usize::MAX,
+    );
+    assert_eq!(held_by_a_cache(&cache), vec!["fresh.png"]);
+}
+
+/// The away flush gives the video's probed geometry and its stream facts back together: the
+/// caption's facts and the layout's geometry are two halves of one probe.
+#[test]
+fn the_away_flush_clears_the_video_geometry_and_stream_facts_together() {
+    let path = PathBuf::from("films/clip.mkv");
+    let key = VideoGeometryKey {
+        path: path.clone(),
+        version: file_version(&path),
+    };
+    VIDEO_STREAM_FACTS.lock().expect("stream facts").insert(
+        key.clone(),
+        VideoStreamFacts {
+            codec: Some("h264".to_string()),
+            fps: Some(30.0),
+        },
+    );
+    video_geometry_cache().insert(key.clone(), ProbedGeometry::Unmeasurable);
+
+    clear_video_geometry_cache();
+
+    assert!(
+        VIDEO_STREAM_FACTS
+            .lock()
+            .expect("stream facts")
+            .get(&key)
+            .is_none(),
+        "the stream facts are given back beside the geometry"
+    );
+    assert!(
+        video_geometry_cache().get(&key).is_none(),
+        "and the probed geometry is given back"
+    );
+}
+
+/// The away flush gives the default app names back: the next caption asks the Shell again rather
+/// than answering from a table filled by a sweep.
+#[test]
+fn the_away_flush_gives_the_default_app_names_back() {
+    APP_NAMES
+        .lock()
+        .expect("app names")
+        .insert(".docx".to_string(), "Word".to_string());
+
+    clear_app_names();
+
+    assert!(
+        APP_NAMES.lock().expect("app names").is_empty(),
+        "the default app names are given back"
+    );
 }
 
 /// A loop with nothing on screen does not wake for a caption that is not there, and one with a

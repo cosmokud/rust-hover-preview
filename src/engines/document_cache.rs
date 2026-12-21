@@ -222,12 +222,16 @@ impl FolderIndex {
 /// not a page of the other (see `prune_folder`).
 static INDEX: Lazy<Mutex<HashMap<PathBuf, FolderIndex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Give this run's reading of the page folders back, which is what the away timer asks for (see
-/// `app::away_flush`): each folder is read again the next time a page is asked of it.
+/// Give this run's reading of the page folders and the sizes remembered for its pages back, which
+/// is what the away timer asks for (see `app::away_flush`): each folder is read again the next time
+/// a page is asked of it, and each page's size is read from its file again.
 pub(crate) fn clear_index() {
     if let Ok(mut indexes) = INDEX.lock() {
         indexes.clear();
         indexes.shrink_to_fit();
+    }
+    if let Ok(mut sizes) = SIZES.lock() {
+        sizes.clear();
     }
 }
 

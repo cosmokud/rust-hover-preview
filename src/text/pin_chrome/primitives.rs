@@ -1262,6 +1262,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Give back the 1x1 scratch surface this thread measures text on, once nothing of this app's is
+/// on screen (see `release_idle_surfaces`). The next measurement makes it again.
+pub(crate) fn release_scratch_measure_surface() {
+    SCRATCH_MEASURE_SURFACE.with(|cell| {
+        if let Ok(mut cell) = cell.try_borrow_mut() {
+            *cell = None;
+        }
+    });
+}
+
 /// Pooled GDI text measurer backed by a lazily created per-thread 1x1 `DibSurface`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct GdiTextMeasurer;
@@ -1317,5 +1327,26 @@ impl TextMeasurer for FixedWidthMeasurer {
             columns.push((idx as f32 * self.char_width_px * scale.factor()).round() as i32);
         }
         columns
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_the_scratch_measure_surface_gives_it_back() {
+        let _ = GdiTextMeasurer::with_surface(|_| ());
+        assert!(
+            SCRATCH_MEASURE_SURFACE.with(|cell| cell.borrow().is_some()),
+            "the thread has a pooled 1x1 measure surface"
+        );
+
+        release_scratch_measure_surface();
+
+        assert!(
+            SCRATCH_MEASURE_SURFACE.with(|cell| cell.borrow().is_none()),
+            "and gives it back once nothing is on screen"
+        );
     }
 }

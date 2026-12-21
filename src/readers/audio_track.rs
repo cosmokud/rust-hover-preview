@@ -306,6 +306,21 @@ pub fn remember_gain(path: &Path, gain: f64) {
     }
 }
 
+/// Give the probed tracks and measured gains back, which is what the away timer asks for (see
+/// `app::away_flush`): the next sound is probed again, and its gain measured again where it is
+/// normalized. Only the answers in memory go: the disk memo a run wrote is still where the next
+/// ask reads it.
+pub(crate) fn clear_memos() {
+    if let Ok(mut held) = PROBED.lock() {
+        held.clear();
+        held.shrink_to_fit();
+    }
+    if let Ok(mut held) = GAINS.lock() {
+        held.clear();
+        held.shrink_to_fit();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,6 +519,31 @@ mod tests {
             GAINS.lock().expect("the memo's own lock").len() <= GAINS_MAX_ENTRIES,
             "a memo given twice its bound holds no more than its bound: {}",
             GAINS.lock().expect("the memo's own lock").len()
+        );
+    }
+
+    /// The away flush gives both sound memos back, so the next ask reads the file again rather
+    /// than answering from what the flush gave up.
+    #[test]
+    fn the_away_flush_gives_both_sound_memos_back() {
+        let _one = ONE_AT_A_TIME.lock();
+        let path = a_file("cleared", 0);
+        remember(&path, a_track(120.0));
+        remember_gain(&path, 3.0);
+        assert!(matches!(probed(&path), Probed::Track(_)));
+        assert_eq!(gain(&path), Some(3.0));
+
+        clear_memos();
+
+        assert_eq!(
+            probed(&path),
+            Probed::NotAsked,
+            "the probed track is no longer held in memory"
+        );
+        assert_eq!(
+            gain(&path),
+            None,
+            "and the measured gain is not held either"
         );
     }
 }

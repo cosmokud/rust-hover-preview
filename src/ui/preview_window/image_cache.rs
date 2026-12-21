@@ -3,17 +3,17 @@
 
 use super::*;
 
-/// A frame's place in the cache, and when it was last asked for. The stamp is a
-/// counter rather than a clock, so the order frames are dropped in cannot be
-/// changed by the system clock moving.
+/// A frame's place in the cache and what it is accounted as. The cache's own order is the
+/// least-recently-used order (`crate::cache::BoundedCache`), so an entry carries no stamp of its
+/// own: a counter rather than a clock was enough, and the table's own links make the eviction O(1).
 pub(super) struct ImageCacheEntry {
     /// Held behind an `Arc` because a frame is the size of the box it is decoded into —
     /// 33 MB at 4K — and both the store and every hit used to copy all of it: a cache that
     /// exists to avoid decoding a file was paying a memcpy per answer instead. One allocation
     /// is made where the pixels are, and the cache and the player share it.
     pub(super) frame: Arc<ImageFrame>,
+    /// The pixels plus the key's path, the key and entry structures and the table's own share.
     pub(super) bytes: usize,
-    pub(super) last_used: u64,
 }
 
 /// The file's modification time and length: what says a file is not the one that
@@ -43,11 +43,26 @@ pub(super) struct ImageCacheKey {
     pub(super) metadata: u8,
 }
 
-#[derive(Default)]
+/// The most frames the cache may hold, whatever the byte budget allows: the ceiling documented
+/// beside `image_cache_mb` (see `ARCHITECTURE.md`). A sweep of many tiny pictures must not grow
+/// the table without end when each frame is a handful of bytes.
+pub(super) const IMAGE_CACHE_MAX_ENTRIES: usize = 2048;
+
+/// Bytes one `HashMap` slot and its control overhead take beyond the key and value themselves.
+pub(super) const IMAGE_CACHE_BUCKET_OVERHEAD: usize = 64;
+
 pub(super) struct ImageCache {
-    pub(super) entries: HashMap<ImageCacheKey, ImageCacheEntry>,
+    pub(super) entries: crate::cache::BoundedCache<ImageCacheKey, ImageCacheEntry>,
     pub(super) bytes: usize,
-    pub(super) tick: u64,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self {
+            entries: crate::cache::BoundedCache::new(IMAGE_CACHE_MAX_ENTRIES),
+            bytes: 0,
+        }
+    }
 }
 
 pub(super) static IMAGE_CACHE: Lazy<Mutex<ImageCache>> =
@@ -77,6 +92,17 @@ pub(super) fn image_cache_limit_bytes() -> usize {
     megabytes as usize * 1024 * 1024
 }
 
+/// What an entry is accounted as: the decoded pixels, the path's own bytes, the key and entry
+/// structures, and the table slot they sit in — so a cache of many tiny pictures is counted for
+/// the keys and buckets it holds and not only for the few pixels it decoded.
+pub(super) fn image_cache_entry_bytes(key: &ImageCacheKey, frame: &ImageFrame) -> usize {
+    frame.pixels.len()
+        + key.path.as_os_str().len()
+        + std::mem::size_of::<ImageCacheKey>()
+        + std::mem::size_of::<ImageCacheEntry>()
+        + IMAGE_CACHE_BUCKET_OVERHEAD
+}
+
 /// Drop frames, least recently used first, until the cache fits inside `limit`.
 ///
 /// A limit of zero empties it, which is what makes `image_cache_mb = 0` mean
@@ -88,24 +114,15 @@ pub(super) fn image_cache_limit_bytes() -> usize {
 /// rather than at the next decode that happens to pass through. Which frames go is a policy —
 /// *least recently used*, not *largest*, and not *first decoded* — because a cache of decoded
 /// frames that evicts by size keeps re-decoding a file the user has moved on from and evicts
-/// nothing at all when every frame is the same size.
+/// nothing at all when every frame is the same size. The order is the table's own, so popping
+/// the oldest frame is O(1) rather than a scan and a key clone per drop.
 pub(super) fn image_cache_trim(cache: &mut ImageCache, limit: usize) {
     while cache.bytes > limit {
-        // Bound to its own statement so the borrow of `entries` has ended before
-        // the frame is removed.
-        let oldest = cache
-            .entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| (*key).clone());
-
-        let Some(oldest) = oldest else {
+        let Some((_, dropped)) = cache.entries.pop_lru() else {
             break;
         };
 
-        if let Some(dropped) = cache.entries.remove(&oldest) {
-            cache.bytes -= dropped.bytes;
-        }
+        cache.bytes = cache.bytes.saturating_sub(dropped.bytes);
     }
 }
 
@@ -129,11 +146,15 @@ pub(crate) fn trim_image_cache() {
 /// reference is one of several rather than the last.
 pub(crate) fn clear_image_cache() {
     if let Ok(mut cache) = IMAGE_CACHE.lock() {
-        cache.entries.clear();
-        cache.entries.shrink_to_fit();
-        cache.bytes = 0;
-        cache.tick = 0;
+        image_cache_clear(&mut cache);
     }
+}
+
+/// Empty the pool and give its tables back. `BoundedCache::clear` shrinks the index, the entry
+/// table and the free list before returning, so the capacity a full pool took is not kept.
+pub(super) fn image_cache_clear(cache: &mut ImageCache) {
+    cache.entries.clear();
+    cache.bytes = 0;
 }
 
 /// The frame held for `key`, if the cache still has it.
@@ -141,15 +162,17 @@ pub(super) fn image_cache_get(key: &ImageCacheKey) -> Option<Arc<ImageFrame>> {
     let limit = image_cache_limit_bytes();
     let mut cache = IMAGE_CACHE.lock().ok()?;
 
-    image_cache_trim(&mut cache, limit);
+    image_cache_get_from(&mut cache, key, limit)
+}
 
-    cache.tick += 1;
-    let tick = cache.tick;
-
-    let entry = cache.entries.get_mut(key)?;
-    entry.last_used = tick;
-
-    Some(entry.frame.clone())
+/// The same lookup against a cache the caller holds, for a trim or a test that owns its own.
+pub(super) fn image_cache_get_from(
+    cache: &mut ImageCache,
+    key: &ImageCacheKey,
+    limit: usize,
+) -> Option<Arc<ImageFrame>> {
+    image_cache_trim(cache, limit);
+    cache.entries.get(key).map(|entry| &entry.frame).cloned()
 }
 
 /// Hold `frame` for `key`, dropping whatever no longer fits beside it.
@@ -159,29 +182,37 @@ pub(super) fn image_cache_put(key: ImageCacheKey, frame: Arc<ImageFrame>) {
         return;
     };
 
-    image_cache_trim(&mut cache, limit);
+    image_cache_put_into(&mut cache, key, frame, limit);
+}
 
-    let bytes = frame.pixels.len();
+/// The same store against a cache the caller holds, keeping both the byte budget and the entry
+/// ceiling: a key not in the pool at the ceiling drops the least recently used frame first so the
+/// table's own eviction never drops one whose bytes were not subtracted here.
+pub(super) fn image_cache_put_into(
+    cache: &mut ImageCache,
+    key: ImageCacheKey,
+    frame: Arc<ImageFrame>,
+    limit: usize,
+) {
+    image_cache_trim(cache, limit);
+
+    let bytes = image_cache_entry_bytes(&key, &frame);
     // A frame larger than the whole budget would evict everything else and still
     // not fit, so it is simply not held.
     if bytes > limit {
         return;
     }
 
-    cache.tick += 1;
-    let tick = cache.tick;
+    if !cache.entries.contains_key(&key) && cache.entries.len() >= IMAGE_CACHE_MAX_ENTRIES {
+        if let Some((_, dropped)) = cache.entries.pop_lru() {
+            cache.bytes = cache.bytes.saturating_sub(dropped.bytes);
+        }
+    }
 
-    if let Some(previous) = cache.entries.insert(
-        key,
-        ImageCacheEntry {
-            frame,
-            bytes,
-            last_used: tick,
-        },
-    ) {
-        cache.bytes -= previous.bytes;
+    if let Some(previous) = cache.entries.insert(key, ImageCacheEntry { frame, bytes }) {
+        cache.bytes = cache.bytes.saturating_sub(previous.bytes);
     }
     cache.bytes += bytes;
 
-    image_cache_trim(&mut cache, limit);
+    image_cache_trim(cache, limit);
 }

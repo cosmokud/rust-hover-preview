@@ -191,36 +191,6 @@ fn main() {
     }
     trace.step("browser sweep");
 
-    // Everything that is left is files rather than processes, and none of it is anything the
-    // app has to be able to preview with: what a render that was ended mid-flight left in the
-    // temp folder, and the browser profiles of the runs that are gone. What that costs grows
-    // with what those runs left behind — thousands of files is a few thousand deletions — and
-    // what the user is waiting for is a tray icon, which is a window and an icon and nothing
-    // else, so it is done on a thread of its own rather than between the launch and the icon.
-    //
-    // The two sweeps above are deliberately not on that thread: they end processes, and what
-    // they are for is not leaving a leftover engine beside a new one, which is a question
-    // this run's first hover asks. What moves here can race the first hover's writes instead
-    // — the page cache's folder and this app's temp folder are the tree being walked — and
-    // what that can cost is a page rendered again: the cache's index stats a page before it
-    // hands one back and drops an entry whose file is gone, so a swept page is a page that
-    // is drawn a second time and never a preview answered from nothing.
-    let mut housekeeping = trace.clone();
-    std::thread::spawn(move || {
-        // Whatever a render that was ended mid-flight left in the temp folder goes — the pages
-        // this version keeps are not that, and are left where they are so that a document drawn
-        // before this run is a read rather than another render.
-        engines::document_cache::discard_leftovers();
-
-        // The browser that draws a document keeps its state in a folder of its
-        // own, one per run; what earlier runs left behind is cleared away here, before this
-        // run has a folder for something to hold.
-        engines::webview_preview::clear_stale_profiles();
-
-        housekeeping.step("housekeeping");
-    });
-    trace.step("housekeeping started");
-
     // Initialize COM
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -245,6 +215,41 @@ fn main() {
             ui::preview_window::run_preview_window();
         }));
     }
+
+    // Everything that is left is files rather than processes, and none of it is anything the
+    // app has to be able to preview with: what a render that was ended mid-flight left in the
+    // temp folder, and the browser profiles of the runs that are gone. What that costs grows
+    // with what those runs left behind — thousands of files is a few thousand deletions — and
+    // what the user is waiting for is a tray icon, which is a window and an icon and nothing
+    // else, so it is done on a thread of its own rather than between the launch and the icon.
+    //
+    // **Started after `begin_the_viewer`** so a viewer this run has just begun is alive before the
+    // sweep looks for profiles to clear: `clear_stale_profiles` leaves every profile whose live
+    // pid owns it alone (see `webview_preview::clear_stale_profiles`), and starting the sweep
+    // second means the viewer's own folder is already named by a live pid when it is read.
+    //
+    // The two sweeps above are deliberately not on that thread: they end processes, and what
+    // they are for is not leaving a leftover engine beside a new one, which is a question
+    // this run's first hover asks. What moves here can race the first hover's writes instead
+    // — the page cache's folder and this app's temp folder are the tree being walked — and
+    // what that can cost is a page rendered again: the cache's index stats a page before it
+    // hands one back and drops an entry whose file is gone, so a swept page is a page that
+    // is drawn a second time and never a preview answered from nothing.
+    let mut housekeeping = trace.clone();
+    std::thread::spawn(move || {
+        // Whatever a render that was ended mid-flight left in the temp folder goes — the pages
+        // this version keeps are not that, and are left where they are so that a document drawn
+        // before this run is a read rather than another render.
+        engines::document_cache::discard_leftovers();
+
+        // The browser that draws a document keeps its state in a folder of its
+        // own, one per run; what earlier runs left behind is cleared away here, before this
+        // run has a folder for something to hold.
+        engines::webview_preview::clear_stale_profiles();
+
+        housekeeping.step("housekeeping");
+    });
+    trace.step("housekeeping started");
 
     // Watch config.ini changes off the hover hot path.
     let config_watch_handle = std::thread::spawn(watch_the_configuration);
@@ -288,6 +293,7 @@ fn main() {
 
     // Signal other threads to stop
     RUNNING.store(false, Ordering::SeqCst);
+    app::seam::wake_preview_loop();
     app::seam::wake_config_watcher();
     shell::wheel_input::request_stop();
     shell::key_input::request_stop();
@@ -301,6 +307,13 @@ fn main() {
         while Instant::now() < deadline && app::seam::any_live_viewer_other_than(self_pid) {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    // **The preview thread stops before the engines do**: it is the one that owns them and may be
+    // inside a call on one of them, so an engine ended while it is still turning would be a
+    // teardown racing the work it is tearing down.
+    if let Some(preview_handle) = preview_handle {
+        let _ = preview_handle.join();
     }
 
     // The engine thread is joined only when it is idle: a COM call into Office
@@ -319,13 +332,14 @@ fn main() {
     // process: a run that ends leaves nothing of it behind (see `mpv_resident`).
     ui::preview_window::shut_down_the_resident();
 
+    // A clean run has let go of everything it started, so its state file goes with it (see
+    // `engine_processes::remove_own_state_file`).
+    app::engine_processes::remove_own_state_file();
+
     // Wait for the threads that end by themselves. The hook is not one of them: every probe
     // it makes crosses into Explorer, and a shell that has stopped answering holds one of
     // those crossings for as long as it likes — which is the wait the Office engine's own
     // thread is not given, for the same reason. It goes with the process.
-    if let Some(preview_handle) = preview_handle {
-        let _ = preview_handle.join();
-    }
     drop(hook_handle);
     if let Some(wheel_handle) = wheel_handle {
         let _ = wheel_handle.join();
@@ -454,6 +468,10 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
 
     shell::wheel_input::request_stop();
 
+    // **The preview thread stops before the engines do**, because it is the one that owns them and
+    // may still be inside a call on one of them.
+    let _ = preview_handle.join();
+
     // The engines are this process's own and are ended with it the way the tray app's are ended with it:
     // nothing of this app's should outlive the window it was begun for.
     engines::office_render::shutdown();
@@ -461,7 +479,10 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     engines::pdf_viewer::shutdown();
     ui::preview_window::shut_down_the_resident();
 
-    let _ = preview_handle.join();
+    // A clean run has let go of everything it started, so its state file goes with it (see
+    // `engine_processes::remove_own_state_file`).
+    app::engine_processes::remove_own_state_file();
+
     let _ = wheel_handle.join();
     let _ = config_watch_handle.join();
 

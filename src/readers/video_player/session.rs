@@ -27,7 +27,9 @@ use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 pub(super) struct Session {
     pub(super) engine: IMFMediaEngine,
     /// The stream the engine was handed, kept until the video is over so that nothing it is
-    /// still reading from can go out of scope under it.
+    /// still reading from can go out of scope under it. It is held for its drop order beside
+    /// `engine` rather than read, so it is not named anywhere.
+    #[allow(dead_code)]
     pub(super) byte_stream: IMFByteStream,
     /// Where a video's frames are delivered, and nothing at all for a sound — which has no
     /// frames to deliver and no box to draw one in.
@@ -110,6 +112,8 @@ pub(super) struct Session {
     /// has not read the header of its file in this long is not going to, and a seek left
     /// standing is a seek made on every read of the clock after it.
     pub(super) began: Instant,
+    /// Whether the engine has been shut down, so that `Drop` does not shut it down twice.
+    shut_down: bool,
 }
 
 /// Whether the stream at `index` of the media engine's own stream table is an audio stream.
@@ -318,6 +322,7 @@ impl Session {
             drawn: None,
             pending_seek: None,
             began: Instant::now(),
+            shut_down: false,
         };
 
         // A sound that was asked to start somewhere other than the beginning is taken there
@@ -575,6 +580,20 @@ impl Session {
         }
 
         Take::Refused
+    }
+
+    /// Shut the media engine down once, letting go of its decoder and its surface.
+    pub(super) fn shut_down(&mut self) {
+        if !self.shut_down {
+            self.shut_down = true;
+            let _ = unsafe { self.engine.Shutdown() };
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shut_down();
     }
 }
 
