@@ -7,8 +7,8 @@ use crate::ui::preview_window;
 use once_cell::sync::Lazy;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -70,8 +70,7 @@ static WHOLE_REQUESTS: Lazy<Mutex<VecDeque<PathBuf>>> = Lazy::new(|| Mutex::new(
 static WHOLE_ACTIVE: Lazy<Mutex<Option<(u64, PathBuf)>>> = Lazy::new(|| Mutex::new(None));
 static FAILURES: Lazy<Mutex<crate::cache::BoundedCache<PathBuf, Failure>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(FAILURE_CACHE_MAX_ENTRIES)));
-static WORKER_HANDLE: Lazy<Mutex<Option<std::thread::JoinHandle<()>>>> =
-    Lazy::new(|| Mutex::new(None));
+static WORKER_HANDLE: Lazy<Mutex<Option<WorkerHandle>>> = Lazy::new(|| Mutex::new(None));
 static WORKER_STARTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 /// Which worker is the current one.
 ///
@@ -80,11 +79,193 @@ static WORKER_STARTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 /// it, including when it finally returns and cleans up.
 pub(super) static WORKER_GENERATION: AtomicU64 = AtomicU64::new(0);
 static WORKER_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// How long shutdown waits for a worker that is finishing on its own before ending its
+/// Office processes and leaving the stuck thread behind.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
+/// The latch that says this process is shutting down: once set, no late hover or pin
+/// tick may begin an engine worker or queue a request for one.
+struct ShutdownLatch {
+    flag: AtomicBool,
+}
+
+impl ShutdownLatch {
+    const fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+        }
+    }
+
+    fn begin_shutdown(&self) -> bool {
+        !self.flag.swap(true, Ordering::AcqRel)
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    fn allows_start(&self, thread_present: bool) -> bool {
+        !self.is_shutting_down() && !thread_present
+    }
+}
+
+static SHUTDOWN_LATCH: ShutdownLatch = ShutdownLatch::new();
+
+fn shutting_down() -> bool {
+    SHUTDOWN_LATCH.is_shutting_down()
+}
+
+/// What the proactive watchdog should do next.
+#[derive(Debug, PartialEq, Eq)]
+enum WatchdogStep {
+    /// Nothing is busy: wait on the condvar with no timeout, zero polling.
+    Idle,
+    /// Wait at most this long before checking the elapsed time again.
+    Wait(Duration),
+    /// This generation has exceeded the give-up bound: abandon it.
+    Abandon(u64),
+}
+
+fn watchdog_step(busy: Option<(u64, Instant)>, now: Instant, give_up: Duration) -> WatchdogStep {
+    let Some((generation, since)) = busy else {
+        return WatchdogStep::Idle;
+    };
+    let elapsed = now.saturating_duration_since(since);
+    if elapsed >= give_up {
+        WatchdogStep::Abandon(generation)
+    } else {
+        WatchdogStep::Wait(give_up - elapsed)
+    }
+}
+
 /// The work a worker is inside, and which generation of worker is inside it. Every
 /// step that can block is done inside this marker — the render, and the engine
 /// being ended — so "the worker is stuck" is a question about the whole thread
-/// rather than about one call in it.
-static WORKER_BUSY: Lazy<Mutex<Option<(u64, Instant)>>> = Lazy::new(|| Mutex::new(None));
+/// rather than about one call in it. The condvar is what the proactive watchdog waits
+/// on, so nothing polls while no work is in flight.
+struct WorkTracker {
+    busy: Mutex<Option<(u64, Instant)>>,
+    changed: Condvar,
+}
+
+impl WorkTracker {
+    const fn new() -> Self {
+        Self {
+            busy: Mutex::new(None),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(u64, Instant)>> {
+        self.busy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn notify_all(&self) {
+        self.changed.notify_all();
+    }
+
+    fn wait<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, Option<(u64, Instant)>>,
+    ) -> std::sync::MutexGuard<'a, Option<(u64, Instant)>> {
+        self.changed
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn wait_timeout<'a>(
+        &self,
+        guard: std::sync::MutexGuard<'a, Option<(u64, Instant)>>,
+        timeout: Duration,
+    ) -> std::sync::MutexGuard<'a, Option<(u64, Instant)>> {
+        self.changed
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+    }
+
+    /// Mark `generation` busy, if it is still current and no newer worker already owns
+    /// the marker. `true` when the marker changed.
+    fn begin(&self, generation: u64, is_current: bool) -> bool {
+        if !is_current {
+            return false;
+        }
+        let mut busy = self.lock();
+        if !is_current {
+            return false;
+        }
+        if busy.is_some_and(|(busy_generation, _)| busy_generation != generation) {
+            return false;
+        }
+        *busy = Some((generation, Instant::now()));
+        self.changed.notify_all();
+        true
+    }
+
+    /// Clear the marker, only when it belongs to `generation`: a stale worker cannot
+    /// clear the busy marker of the worker that replaced it.
+    fn end(&self, generation: u64) -> bool {
+        let mut busy = self.lock();
+        if busy
+            .as_ref()
+            .is_some_and(|(busy_generation, _)| *busy_generation == generation)
+        {
+            *busy = None;
+            self.changed.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn busy(&self) -> Option<(u64, Instant)> {
+        *self.lock()
+    }
+
+    fn busy_generation(&self) -> Option<u64> {
+        self.busy().map(|(generation, _)| generation)
+    }
+
+    fn is_stuck(&self, give_up: Duration) -> bool {
+        self.busy()
+            .is_some_and(|(_, since)| since.elapsed() >= give_up)
+    }
+}
+
+static WORK_TRACKER: WorkTracker = WorkTracker::new();
+static WATCHDOG: Lazy<Mutex<Option<std::thread::JoinHandle<()>>>> = Lazy::new(|| Mutex::new(None));
+
+struct WorkerHandle {
+    handle: std::thread::JoinHandle<()>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl WorkerHandle {
+    fn wait_finished(&self, timeout: Duration) -> bool {
+        let (lock, condvar) = &*self.done;
+        let done = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *done {
+            return true;
+        }
+        let (done, _) = condvar
+            .wait_timeout(done, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done
+    }
+}
+
+struct WorkerFinishSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for WorkerFinishSignal {
+    fn drop(&mut self) {
+        let (lock, condvar) = &*self.0;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        condvar.notify_all();
+    }
+}
 
 /// Whether the render tier may run at all: the `Document` gate in the tray's
 /// `Preview Types` submenu.
@@ -190,7 +371,7 @@ pub(crate) fn hover_ended(source: &Path) {
 /// Ask for a page to be rendered, unless one is already waiting or the file has
 /// just refused to give one.
 pub(crate) fn request(source: &Path, width: u32, height: u32, generation: u64) {
-    if !enabled() {
+    if !enabled() || shutting_down() {
         return;
     }
 
@@ -240,7 +421,7 @@ pub(crate) fn request(source: &Path, width: u32, height: u32, generation: u64) {
 /// cached page is not the whole document. Nothing is waited on here; the caller polls
 /// `pdf_viewer::whole_pdf_is_owed` until the conversion lands or is refused.
 pub(crate) fn request_whole(source: &Path) {
-    if !enabled() || !whole_supported(source) {
+    if !enabled() || shutting_down() || !whole_supported(source) {
         return;
     }
     if held_whole_page(source).is_some() || whole_refused(source) {
@@ -281,7 +462,16 @@ pub(crate) fn request_whole(source: &Path) {
 /// Take the next whole-document request and record it as this generation's active
 /// work, so abandonment can end the right pin's wait.
 fn take_whole_request(generation: u64) -> Option<PathBuf> {
+    if !is_current_worker(generation) {
+        return None;
+    }
     let source = WHOLE_REQUESTS.lock().ok()?.pop_front()?;
+    if !is_current_worker(generation) {
+        if let Ok(mut requests) = WHOLE_REQUESTS.lock() {
+            requests.push_front(source);
+        }
+        return None;
+    }
     if let Ok(mut active) = WHOLE_ACTIVE.lock() {
         *active = Some((generation, source.clone()));
     }
@@ -351,28 +541,57 @@ pub(crate) fn remember_failure(source: &Path) {
     }
 }
 
-/// Stop the worker, joining it only when it is not inside anything that can block:
-/// a COM call into Office cannot be cancelled, and waiting on one would hold the
-/// app's exit for as long as Office takes.
+/// Stop the worker, waiting for it for a bounded grace period and joining it only when
+/// it has finished on its own: a COM call into Office cannot be cancelled, and waiting
+/// on one would hold the app's exit for as long as Office takes.
 ///
-/// A worker that cannot be joined is one whose engines are never let go of itself —
-/// the thread ends when the process does, and nothing of it runs again — so what it
-/// started is ended here instead. Those are this app's own Office processes and
-/// nobody else's: an instance the user is working in is not one this app created,
-/// and is never one of these.
+/// The shutting-down latch is set first, so no late request can spawn a worker once
+/// this begins. When the grace period runs out, what the worker started is ended here
+/// and the stuck thread is detached: it goes with the process. Those are this app's own
+/// Office processes and nobody else's: an instance the user is working in is not one
+/// this app created, and is never one of these.
 pub(crate) fn shutdown() {
+    SHUTDOWN_LATCH.begin_shutdown();
+    WORK_TRACKER.notify_all();
     wake();
+
+    if let Some(watchdog) = WATCHDOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        let _ = watchdog.join();
+    }
+
+    let worker = WORKER_HANDLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
 
     if work_in_flight() {
         end_owned_office();
+    }
+
+    let Some(worker) = worker else {
+        end_owned_office();
+        crate::app::engine_processes::remove_own_state_file();
+        return;
+    };
+
+    if worker.wait_finished(SHUTDOWN_GRACE) {
+        let _ = worker.handle.join();
+        crate::app::engine_processes::remove_own_state_file();
         return;
     }
 
-    if let Ok(mut handle) = WORKER_HANDLE.lock() {
-        if let Some(handle) = handle.take() {
-            let _ = handle.join();
-        }
-    }
+    // The worker is still inside a call that cannot be cut short — a modal Word dialog
+    // during Quit, say. End what it started, mark its generation stale and detach it.
+    end_owned_office();
+    WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let thread = WORKER_THREAD.load(Ordering::Acquire);
+    let _ = WORKER_THREAD.compare_exchange(thread, 0, Ordering::AcqRel, Ordering::Acquire);
+    drop(worker.handle);
+    crate::app::engine_processes::remove_own_state_file();
 }
 
 /// Let go of every engine at once, for a preview kind that has been switched off.
@@ -408,11 +627,7 @@ pub(crate) fn wake() {
 }
 
 fn work_in_flight() -> bool {
-    WORKER_BUSY
-        .lock()
-        .ok()
-        .map(|busy| busy.is_some())
-        .unwrap_or(false)
+    WORK_TRACKER.busy().is_some()
 }
 
 /// Whether the worker has been inside one piece of work for longer than the give-up
@@ -420,12 +635,7 @@ fn work_in_flight() -> bool {
 /// block is not only the render — quitting an engine is another COM call, and a dialog
 /// inside Office holds any of them for as long as it is up.
 fn work_is_stuck() -> bool {
-    WORKER_BUSY
-        .lock()
-        .ok()
-        .and_then(|busy| *busy)
-        .map(|(_, since)| since.elapsed() >= engine_give_up())
-        .unwrap_or(false)
+    WORK_TRACKER.is_stuck(engine_give_up())
 }
 
 /// Stop counting on the worker that is inside a piece of work, and end the Office
@@ -437,12 +647,86 @@ fn work_is_stuck() -> bool {
 /// clearing the thread id, ending an engine — is conditional on it still being the
 /// current worker, which it no longer is.
 fn abandon_worker() {
+    if let Some(generation) = WORK_TRACKER.busy_generation() {
+        abandon_generation(generation, true);
+    }
+}
+
+/// Abandon `generation`, once — only if it is still the current worker and, when
+/// `only_if_stuck` is set, still past the give-up bound. `true` when it was claimed.
+fn abandon_generation(generation: u64, only_if_stuck: bool) -> bool {
+    {
+        let mut busy = WORK_TRACKER.lock();
+        let Some((busy_generation, since)) = *busy else {
+            return false;
+        };
+        if busy_generation != generation {
+            return false;
+        }
+        if only_if_stuck && since.elapsed() < engine_give_up() {
+            return false;
+        }
+        if !is_current_worker(generation) {
+            *busy = None;
+            WORK_TRACKER.notify_all();
+            return false;
+        }
+        let old_tid = WORKER_THREAD.load(Ordering::Acquire);
+        if WORKER_GENERATION
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let _ = WORKER_THREAD.compare_exchange(old_tid, 0, Ordering::AcqRel, Ordering::Acquire);
+        *busy = None;
+        WORK_TRACKER.notify_all();
+    }
+
     refuse_the_whole_in_flight();
     end_owned_office();
-    WORKER_GENERATION.fetch_add(1, Ordering::AcqRel);
-    WORKER_THREAD.store(0, Ordering::Release);
-    if let Ok(mut busy) = WORKER_BUSY.lock() {
-        *busy = None;
+    true
+}
+
+fn ensure_watchdog() {
+    if shutting_down() {
+        return;
+    }
+    let mut slot = WATCHDOG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|handle| !handle.is_finished()) {
+        return;
+    }
+    *slot = Some(std::thread::spawn(watchdog_main));
+}
+
+/// The proactive stuck-worker watchdog: waits on the work tracker's condvar with zero
+/// polling while nothing is busy, and with one timed wait to the give-up deadline while
+/// a worker is inside work. It exits as soon as shutdown raises the latch.
+fn watchdog_main() {
+    loop {
+        let mut busy = WORK_TRACKER.lock();
+        if shutting_down() {
+            return;
+        }
+        match watchdog_step(*busy, Instant::now(), engine_give_up()) {
+            WatchdogStep::Idle => {
+                busy = WORK_TRACKER.wait(busy);
+            }
+            WatchdogStep::Wait(remaining) => {
+                busy = WORK_TRACKER.wait_timeout(busy, remaining);
+            }
+            WatchdogStep::Abandon(generation) => {
+                drop(busy);
+                abandon_generation(generation, true);
+            }
+        }
     }
 }
 
@@ -482,17 +766,26 @@ pub(super) enum RenderOutcome {
 }
 
 fn start_worker() {
+    if !SHUTDOWN_LATCH.allows_start(WORKER_THREAD.load(Ordering::Acquire) != 0) {
+        return;
+    }
     let Ok(_starting) = WORKER_STARTING.lock() else {
         return;
     };
-    if WORKER_THREAD.load(Ordering::Acquire) != 0 {
+    if !SHUTDOWN_LATCH.allows_start(WORKER_THREAD.load(Ordering::Acquire) != 0) {
         return;
     }
 
-    let handle = std::thread::spawn(worker_main);
-    if let Ok(mut slot) = WORKER_HANDLE.lock() {
-        *slot = Some(handle);
-    }
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let finish = WorkerFinishSignal(Arc::clone(&done));
+    let handle = std::thread::spawn(move || {
+        let _finish = finish;
+        worker_main();
+    });
+    let mut slot = WORKER_HANDLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(WorkerHandle { handle, done });
 }
 
 /// The engine thread: an apartment-threaded COM thread with a message pump.
@@ -503,6 +796,10 @@ fn start_worker() {
 /// pumped — the opposite of every other worker in this app, which initializes a
 /// multithreaded apartment for WinRT.
 fn worker_main() {
+    if shutting_down() {
+        return;
+    }
+
     // Which worker this is. One that has been given up on is still running, and
     // everything it does on the way out is conditional on this still being the
     // current generation, so it cannot take the place of its replacement.
@@ -537,7 +834,10 @@ fn worker_main() {
 
     let mut engines = Engines::new();
 
-    while crate::RUNNING.load(Ordering::Acquire) && is_current_worker(generation) {
+    while crate::RUNNING.load(Ordering::Acquire)
+        && !shutting_down()
+        && is_current_worker(generation)
+    {
         pump_messages();
 
         if let Some(request) = take_request() {
@@ -565,18 +865,20 @@ fn worker_main() {
                 // the render that refused it, which would otherwise leave the file
                 // unprompted for minutes over a switch.
                 RenderOutcome::Refused => {
-                    if enabled() {
+                    if is_current_worker(generation) && enabled() {
                         remember_failure(&request.source);
                     }
                 }
                 RenderOutcome::NoEngine => {}
             }
 
-            preview_window::notify_office_render(
-                &request.source,
-                request.generation,
-                outcome == RenderOutcome::Rendered,
-            );
+            if is_current_worker(generation) {
+                preview_window::notify_office_render(
+                    &request.source,
+                    request.generation,
+                    outcome == RenderOutcome::Rendered,
+                );
+            }
             continue;
         }
 
@@ -589,10 +891,12 @@ fn worker_main() {
                 .unwrap_or(RenderOutcome::Refused);
                 end_work(generation);
 
-                if is_current_worker(generation) && outcome != RenderOutcome::Rendered {
-                    refuse_whole_if_missing(&source);
+                if is_current_worker(generation) {
+                    if outcome != RenderOutcome::Rendered {
+                        refuse_whole_if_missing(&source);
+                    }
+                    finish_whole(generation, &source);
                 }
-                finish_whole(generation, &source);
                 continue;
             }
         }
@@ -610,9 +914,12 @@ fn worker_main() {
         // over a process that is gone, and the hover that would have been answered
         // from one is never even asked for, since the gate is what asks.
         let switched_off = !enabled();
-        if switched_off {
+        if switched_off && is_current_worker(generation) {
             refuse_the_whole_in_flight();
             refuse_queued_whole_requests();
+        }
+        if !is_current_worker(generation) {
+            break;
         }
         if engines.has_idle() || switched_off {
             begin_work(generation);
@@ -630,11 +937,18 @@ fn worker_main() {
         wait_for_the_next_idle_expiry(engines.next_idle_in());
     }
 
-    // Whatever engines are left are let go the same way, inside the marker.
+    // Whatever engines are left are let go the same way, inside the marker. An
+    // abandoned worker still lets its own engines drop — with abandonment semantics,
+    // so their processes are ended and their COM objects released — but must not touch
+    // the busy marker or anything the worker that replaced it owns.
     if !engines.is_empty() {
-        begin_work(generation);
-        engines.drop_all();
-        end_work(generation);
+        if is_current_worker(generation) {
+            begin_work(generation);
+            engines.drop_all();
+            end_work(generation);
+        } else {
+            engines.abandon_and_drop_all();
+        }
     }
 
     // A request that arrived while this thread was shutting down would otherwise
@@ -645,7 +959,10 @@ fn worker_main() {
         WORKER_THREAD.store(0, Ordering::Release);
         let hover_waiting = REQUEST.lock().ok().is_some_and(|slot| slot.is_some());
         let whole_waiting = has_whole_requests();
-        if (hover_waiting || whole_waiting) && crate::RUNNING.load(Ordering::Acquire) {
+        if (hover_waiting || whole_waiting)
+            && crate::RUNNING.load(Ordering::Acquire)
+            && !shutting_down()
+        {
             start_worker();
         }
     }
@@ -674,17 +991,13 @@ impl Drop for WorkerRegistration {
 }
 
 fn begin_work(generation: u64) {
-    if let Ok(mut busy) = WORKER_BUSY.lock() {
-        *busy = Some((generation, Instant::now()));
+    if WORK_TRACKER.begin(generation, is_current_worker(generation)) {
+        ensure_watchdog();
     }
 }
 
 fn end_work(generation: u64) {
-    if let Ok(mut busy) = WORKER_BUSY.lock() {
-        if busy.map(|(busy_generation, _)| busy_generation) == Some(generation) {
-            *busy = None;
-        }
-    }
+    WORK_TRACKER.end(generation);
 }
 
 fn take_request() -> Option<RenderRequest> {
@@ -727,6 +1040,36 @@ pub(super) fn wait_for_message_for(milliseconds: Option<u32>) {
 fn wait_for_the_next_idle_expiry(next: Option<Duration>) {
     let wait = next.map(|left| left.as_millis().min((u32::MAX - 1) as u128) as u32);
     wait_for_message_for(wait);
+}
+
+/// Let go of an engine that failed a render, and wait out every process it recorded.
+///
+/// `true` when the next instance may be started — an attached user instance is the
+/// user's, and an owned engine with nothing recorded is an activation whose process is
+/// still starting, so starting a new one beside it would be a duplicate Office.
+fn abandon_and_wait(engine: Engine) -> bool {
+    let owned = !engine.attached;
+    let identities: Vec<(u32, Option<u64>)> = engine
+        .owned_pids
+        .iter()
+        .map(|pid| {
+            (
+                *pid,
+                engine_processes::recorded_created(*pid).filter(|&created| created != 0),
+            )
+        })
+        .collect();
+    engine.abandon();
+
+    if !owned {
+        return true;
+    }
+    if identities.is_empty() {
+        return false;
+    }
+    identities
+        .iter()
+        .all(|(pid, created)| wait_for_exit(*pid, *created))
 }
 
 pub(super) fn render_request(
@@ -845,6 +1188,9 @@ pub(super) fn render_request(
         // a file a failed export left behind is not one the next attempt is allowed
         // to find.
         let page = take_render(&target);
+        if !is_current_worker(generation) {
+            return RenderOutcome::NoEngine;
+        }
         if let Some((kind, bytes)) = page.filter(|_| rendered) {
             document_cache::store(
                 &request.source,
@@ -869,12 +1215,10 @@ pub(super) fn render_request(
         // which is another call it may not answer, made worse by the wait that
         // follows an unanswered quit — and the next pass asks a new one.
         if let Some(engine) = engines.slot(app_kind).take() {
-            let (pid, owned) = (engine.owned_pid, !engine.attached);
-            engine.abandon();
-
-            // What is started next is not started beside it: the process is waited
-            // out, and one that outlasts the wait is not replaced at all.
-            if owned && !wait_for_exit(pid) {
+            // What is started next is not started beside it: every process it
+            // recorded is waited out, and one that outlasts the wait is not
+            // replaced at all.
+            if !abandon_and_wait(engine) {
                 return RenderOutcome::NoEngine;
             }
         }
@@ -939,6 +1283,9 @@ fn render_whole_request(engines: &mut Engines, source: &Path, generation: u64) -
         };
 
         let page = take_render(&target);
+        if !is_current_worker(generation) {
+            return RenderOutcome::NoEngine;
+        }
         if let Some((PageKind::Pdf, bytes)) = page.filter(|_| rendered) {
             if bytes.starts_with(b"%PDF-") {
                 document_cache::store(source, &whole_key(), PageKind::Pdf, &bytes);
@@ -951,12 +1298,91 @@ fn render_whole_request(engines: &mut Engines, source: &Path, generation: u64) -
         }
 
         if let Some(engine) = engines.slot(app_kind).take() {
-            let (pid, owned) = (engine.owned_pid, !engine.attached);
-            engine.abandon();
-            if owned && !wait_for_exit(pid) {
+            if !abandon_and_wait(engine) {
                 return RenderOutcome::NoEngine;
             }
         }
         retried = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_generation_cannot_clear_the_current_workers_busy_marker() {
+        let tracker = WorkTracker::new();
+
+        assert!(
+            tracker.begin(2, true),
+            "the current worker claims the marker"
+        );
+        assert_eq!(tracker.busy_generation(), Some(2));
+
+        assert!(
+            !tracker.end(1),
+            "a stale worker cannot clear a newer generation's marker"
+        );
+        assert_eq!(tracker.busy_generation(), Some(2));
+
+        assert!(!tracker.begin(1, false), "a stale worker starts nothing");
+        assert_eq!(tracker.busy_generation(), Some(2));
+
+        assert!(
+            !tracker.begin(1, true),
+            "an older generation cannot overwrite a newer marker"
+        );
+        assert_eq!(tracker.busy_generation(), Some(2));
+
+        assert!(tracker.end(2));
+        assert_eq!(tracker.busy_generation(), None);
+        assert!(!tracker.end(2), "clearing twice changes nothing");
+    }
+
+    #[test]
+    fn the_shutdown_latch_blocks_starts_once_set() {
+        let latch = ShutdownLatch::new();
+        assert!(latch.allows_start(false));
+        assert!(latch.begin_shutdown(), "the first shutdown sets the latch");
+        assert!(!latch.begin_shutdown(), "a second shutdown is idempotent");
+        assert!(!latch.allows_start(false), "no worker may start after it");
+        assert!(!latch.allows_start(true));
+    }
+
+    #[test]
+    fn watchdog_step_is_idle_then_waits_then_fires_at_the_deadline() {
+        let now = Instant::now();
+        let give_up = Duration::from_secs(60);
+
+        assert_eq!(watchdog_step(None, now, give_up), WatchdogStep::Idle);
+
+        match watchdog_step(Some((7, now)), now, give_up) {
+            WatchdogStep::Wait(remaining) => {
+                assert_eq!(remaining, give_up, "a fresh worker waits to its deadline");
+            }
+            other => panic!("expected a timed wait, got {other:?}"),
+        }
+
+        match watchdog_step(Some((7, now)), now + Duration::from_secs(59), give_up) {
+            WatchdogStep::Wait(remaining) => {
+                assert_eq!(remaining, Duration::from_secs(1));
+            }
+            other => panic!("expected the remainder, got {other:?}"),
+        }
+
+        assert_eq!(
+            watchdog_step(Some((7, now)), now + give_up, give_up),
+            WatchdogStep::Abandon(7),
+            "the exact deadline fires"
+        );
+        assert_eq!(
+            watchdog_step(
+                Some((7, now)),
+                now + give_up + Duration::from_secs(5),
+                give_up
+            ),
+            WatchdogStep::Abandon(7)
+        );
     }
 }

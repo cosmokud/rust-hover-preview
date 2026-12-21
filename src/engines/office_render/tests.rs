@@ -120,8 +120,8 @@ fn engine_lifecycle_probe() {
             continue;
         };
         println!(
-            "created: attached={} owned_pid={}",
-            engine.attached, engine.owned_pid
+            "created: attached={} owned_pids={:?}",
+            engine.attached, engine.owned_pids
         );
 
         drop(engine);
@@ -268,8 +268,8 @@ fn office_render_probe() {
         );
         match app_for(&path).and_then(|app_kind| engines.get(app_kind)) {
             Some(engine) => println!(
-                "engine: attached={} owned_pid={}",
-                engine.attached, engine.owned_pid
+                "engine: attached={} owned_pids={:?}",
+                engine.attached, engine.owned_pids
             ),
             None => println!("engine: none"),
         }
@@ -468,8 +468,8 @@ fn office_render_smoke_test() {
         // and is never hidden, quit or ended; one this app started is.
         match engines.get(app_kind) {
             Some(engine) => println!(
-                "engine: attached={} owned_pid={}",
-                engine.attached, engine.owned_pid
+                "engine: attached={} owned_pids={:?}",
+                engine.attached, engine.owned_pids
             ),
             None => println!("engine: none"),
         }
@@ -964,14 +964,14 @@ fn excel_warm_render_probe() {
 
         let engine_before = app_for(path)
             .and_then(|app_kind| engines.get(app_kind))
-            .map(|engine| engine.owned_pid);
+            .map(|engine| engine.owned_pids.clone());
         let started = Instant::now();
         let outcome = render_here(&mut engines, &request);
         let took = started.elapsed();
         let kind = held_page(path).map(|page| page.kind);
         let engine_after = app_for(path)
             .and_then(|app_kind| engines.get(app_kind))
-            .map(|engine| engine.owned_pid);
+            .map(|engine| engine.owned_pids.clone());
 
         println!(
             "{}: rendered {} in {took:?}, page {:?}, engine {:?} -> {:?}, last failure: {}",

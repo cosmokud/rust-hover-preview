@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
 
 /// How long a viewer that was just begun is given to say its preview loop is running (see
 /// `begin_the_viewer`).
@@ -101,7 +101,7 @@ pub(crate) fn begin_the_viewer() -> bool {
         // Ended rather than left standing: a viewer that answered nothing draws nothing, and a second
         // process holding a preview loop of its own is one this run has no use for. And this process's own
         // windows are once again the ones the hook judges a press by (see `seam::window_is_a_viewers`).
-        let _ = child.kill();
+        discard_the_viewer(&mut child);
         abort_generation(generation, false);
         return false;
     }
@@ -181,7 +181,7 @@ fn begin_the_viewer_again() {
     // killed, because a run losing this one has lost the hovers until a hover brings another (see
     // `note_the_road`).
     note_a_silent_replacement(child.id());
-    let _ = child.kill();
+    discard_the_viewer(&mut child);
     // Only clear recorded PID/handle if no newer generation superseded this timed-out attempt.
     abort_generation(generation, true);
 }
@@ -273,7 +273,8 @@ fn commit_generation(generation: u64, mut child: std::process::Child) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !coord.is_current(generation) {
-        let _ = child.kill();
+        drop(coord);
+        discard_the_viewer(&mut child);
         return false;
     }
     keep_the_handle(child);
@@ -302,11 +303,52 @@ fn keep_the_handle(child: std::process::Child) {
         return;
     }
 
+    let old_handle = HANDLE(before as *mut core::ffi::c_void);
+    // Safety: a process handle this process owns, asked whether it has exited without waiting.
+    let exited = unsafe { WaitForSingleObject(old_handle, 0) == WAIT_OBJECT_0 };
+    let (old_pid, old_created) = if exited {
+        // Safety: the same owned handle, still open until closed below.
+        let pid = unsafe { GetProcessId(old_handle) };
+        let created = crate::app::engine_processes::creation_time_of_handle(old_handle);
+        (pid, created)
+    } else {
+        // A viewer that has become a window of its own is still alive and still owns its
+        // engines and its detached pins: what it holds is not this run's to reap.
+        (0, None)
+    };
+
     // Safety: the handle recorded before this one, which this process owns and nothing asks about any
     // more: a viewer that has gone is not looked for again.
     unsafe {
-        let _ = CloseHandle(HANDLE(before as *mut core::ffi::c_void));
+        let _ = CloseHandle(old_handle);
     }
+
+    if exited && old_pid != 0 {
+        reap_the_dead_viewer(old_pid, old_created);
+    }
+}
+
+/// End a viewer process that is being discarded (timed out answering, superseded), confirm
+/// it has exited, and reap what it left behind.
+fn discard_the_viewer(child: &mut std::process::Child) {
+    let pid = child.id();
+    let created = crate::app::engine_processes::process_created(pid);
+    let _ = child.kill();
+    let waited = child.wait().is_ok();
+    if waited && !crate::app::engine_processes::is_running_match(pid, created) {
+        reap_the_dead_viewer(pid, created);
+    }
+}
+
+/// Reap a viewer process that is confirmed dead: its recorded engines (Office, LibreOffice,
+/// players, converters), its WebView2 browsers and its `<pid>.state` file do not linger
+/// until tray exit.
+fn reap_the_dead_viewer(pid: u32, created: Option<u64>) {
+    if pid == 0 {
+        return;
+    }
+    crate::app::engine_processes::reap_run(pid, created);
+    crate::app::engine_processes::end_browsers_started_by_run(pid, created);
 }
 
 /// Let go of the viewer's handle, closing it: nothing is standing there any more, and the next hover is what
