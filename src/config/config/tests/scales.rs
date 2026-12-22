@@ -2079,6 +2079,136 @@ fn reads_how_much_a_pin_caption_says_from_its_own_key() {
     assert_eq!(DEFAULT_PIN_INFO_MODE, PinInfoMode::Standard);
 }
 
+/// How much a hover's chrome bar says and what chrome it wears are settings of their own,
+/// read from their own keys: `hover_info_mode`, `hover_chrome_bar` and the hand-edited
+/// `hover_chrome_transparency`. A file written before they existed starts at them.
+#[test]
+fn reads_hover_information_from_its_own_keys() {
+    assert_eq!(DEFAULT_HOVER_INFO_MODE, HoverInfoMode::Standard);
+    assert_eq!(
+        DEFAULT_HOVER_CHROME_BAR,
+        HoverChromeBar::ChromeBarTransparent
+    );
+    assert_eq!(DEFAULT_HOVER_CHROME_TRANSPARENCY, 25);
+
+    let mut ini = Ini::new();
+    ini.set(
+        CONFIG_SECTION,
+        "hover_info_mode",
+        Some("verbose".to_string()),
+    );
+    assert_eq!(read_file(&mut ini).hover_info_mode, HoverInfoMode::Verbose);
+
+    ini.set(
+        CONFIG_SECTION,
+        "hover_info_mode",
+        Some("extremely_detailed".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).hover_info_mode,
+        HoverInfoMode::ExtremelyDetailed
+    );
+
+    ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_bar",
+        Some("chrome_bar".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).hover_chrome_bar,
+        HoverChromeBar::ChromeBar
+    );
+
+    ini.set(CONFIG_SECTION, "hover_chrome_bar", Some("none".to_string()));
+    assert_eq!(read_file(&mut ini).hover_chrome_bar, HoverChromeBar::None);
+
+    ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_transparency",
+        Some("70".to_string()),
+    );
+    assert_eq!(read_file(&mut ini).hover_chrome_transparency, 70);
+
+    ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_transparency",
+        Some("150".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).hover_chrome_transparency,
+        100,
+        "a transparency past the whole is bounded to it"
+    );
+
+    let mut unknown = Ini::new();
+    unknown.set(CONFIG_SECTION, "hover_info_mode", Some("loud".to_string()));
+    unknown.set(CONFIG_SECTION, "hover_chrome_bar", Some("huge".to_string()));
+    let config = read_file(&mut unknown);
+    assert_eq!(config.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
+    assert_eq!(config.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
+
+    let mut older = Ini::new();
+    older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
+    let config = read_file(&mut older);
+    assert_eq!(config.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
+    assert_eq!(config.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
+    assert_eq!(
+        config.hover_chrome_transparency,
+        DEFAULT_HOVER_CHROME_TRANSPARENCY
+    );
+}
+
+#[test]
+fn the_hover_information_settings_survive_a_write_and_a_read() {
+    let config = AppConfig {
+        hover_info_mode: HoverInfoMode::ExtremelyDetailed,
+        hover_chrome_bar: HoverChromeBar::ChromeBar,
+        hover_chrome_transparency: 60,
+        ..AppConfig::default()
+    };
+
+    let written = ordered_text(&config.to_ini());
+    assert!(written.contains("hover_info_mode=extremely_detailed"));
+    assert!(written.contains("hover_chrome_bar=chrome_bar"));
+    assert!(written.contains("hover_chrome_transparency=60"));
+    assert!(
+        written
+            .find(
+                "; Scaling
+"
+            )
+            .unwrap()
+            < written
+                .find(
+                    "; Information
+"
+                )
+                .unwrap()
+            && written
+                .find(
+                    "; Information
+"
+                )
+                .unwrap()
+                < written
+                    .find(
+                        "; Background
+"
+                    )
+                    .unwrap(),
+        "the settings sit under Information between Scaling and Background"
+    );
+
+    let mut read_back = Ini::new();
+    read_back
+        .read(written)
+        .expect("a file this app wrote is one it can read");
+    let config = read_file(&mut read_back);
+    assert_eq!(config.hover_info_mode, HoverInfoMode::ExtremelyDetailed);
+    assert_eq!(config.hover_chrome_bar, HoverChromeBar::ChromeBar);
+    assert_eq!(config.hover_chrome_transparency, 60);
+}
+
 #[test]
 fn the_pin_info_setting_survives_a_write_and_a_read() {
     let config = AppConfig {

@@ -143,6 +143,7 @@ pub(super) unsafe fn take_the_hover_down(
     // The hover's own window, its held pointer and the document the engine is playing all go with
     // it. A document's window is its own, so nothing else here takes it down.
     cancel_deferred_preview_hide();
+    hover_chrome::clear();
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     if !pin_owns_the_window {
         unsafe { pin_real_window::hide_real_pin_window() };

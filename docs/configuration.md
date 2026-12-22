@@ -29,7 +29,6 @@ pin_ctrl_right_click_menu=false
 pin_open_key=enter
 pin_out_of_focus=nothing
 pin_out_of_focus_affect_always_on_top=false
-pin_info_mode=standard
 pin_key=mouse3,space
 pin_nav_audio=category
 pin_nav_image=category
@@ -117,6 +116,12 @@ preview_scale=100
 text_scale=fit
 vector_scale=fit
 video_scale=100
+
+; Information
+hover_chrome_bar=chrome_bar_transparent
+hover_chrome_transparency=25
+hover_info_mode=standard
+pin_info_mode=standard
 
 ; Background
 dds_background=white
@@ -349,7 +354,10 @@ volume=100
   - Names are case-insensitive, spaces around `,` and `+` are ignored, and underscore spellings such as `page_down`, `page_up` and `caps_lock` work.
 - `pin_always_on_top`: whether a pin stays above every other window. `true` (default) keeps it topmost; `false` makes it an ordinary window that other programs can cover. Every pin wears this app's own taskbar button while it is up either way. The caption's own mark toggles the same setting, a film mpv plays is put in the same band, and the wheel over such a pin is the pin's only while the pin is the window you are in. The tray's **Pin Mode → Always on Top** submenu writes it.
   - `pin_always_on_top_affect_detached_window`: whether that switch also reaches a detached window. Default `false`: a window of its own keeps the answer it was detached with, and its caption mark moves only itself. On, the setting reaches every window of the app. Written by **Pin Mode → Always on Top → Shared Across Windows**.
-- `pin_info_mode`: how much a pinned window's caption says after the file's name. `filename_only` is the name alone, `standard` (default) adds the file's category, size, a film's length and its pixel shape after a `·`, and `verbose` adds the aspect ratio, a film's codec, pace and average bit rate, a picture's bit depth, pixel format and EXIF line, and the modified date last. Right-clicking the name or the facts copies the path, the name or the details; written by **Pin Mode → Info**.
+- `pin_info_mode`: how much a pinned window's caption says after the file's name. `filename_only` is the name alone, `standard` (default) adds the file's category, size, a film's length and its pixel shape after a `·`, and `verbose` adds the aspect ratio, a film's codec, pace and average bit rate, a picture's bit depth, pixel format and EXIF line, and the modified date last. Right-clicking the name or the facts copies the path, the name or the details; written by **Information → Verbosity → Pin Mode**.
+- `hover_info_mode`: how much a hover preview's chrome bar says after the file's name. `standard` (default) is the same standard set of facts, `verbose` the verbose set, and `extremely_detailed` adds the file's created and accessed dates and the metadata rows of every enabled `Metadata` family. Written by **Information → Verbosity → Hover Preview**.
+- `hover_chrome_bar`: what chrome a hover preview wears. `chrome_bar_transparent` (default) draws the translucent pin-style chrome bar without command buttons over the top of the preview without shrinking it; `chrome_bar` draws the opaque normal title bar above the preview, without command buttons, taking its rows from the preview so it never overlaps the file's pixels; `none` leaves hover previews as they were. Written by **Information → Chrome Bar**.
+- `hover_chrome_transparency`: hand-edited `config.ini` setting for the translucent `chrome_bar_transparent` bar, `0` (solid) to `100` (fully see-through); default `25`. Clamped to `0`–`100` on read. The opaque `chrome_bar` ignores it.
 - `pin_double_click_center` / `pin_double_click_reset_size`: what a double-click on a pinned window does. Both default `true`: the window is put back to the size its kind's scaling setting asks for, and in the middle of the screen it stands on. Off, either half is left out — with the size reset off, a hand's own size stands and the double-click is the move alone.
 - `pin_update_enabled`: whether a pin that is up is shown the file picked next, by click or by keyboard, without moving the window. Default `true`.
   - Off, the pin keeps the file it was taken up on until it is closed — a pin is also a window to read in, and one that swapped its file out from under the hand on every keystroke would be unreadable.

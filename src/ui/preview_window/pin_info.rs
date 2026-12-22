@@ -15,7 +15,7 @@
 //! standard mode says, plus its aspect ratio and the date it was written.
 
 use super::*;
-use crate::config::config::{PinInfoMode, PreviewType, DEFAULT_PIN_INFO_MODE};
+use crate::config::config::{HoverInfoMode, PinInfoMode, PreviewType, DEFAULT_PIN_INFO_MODE};
 use crate::formats::head;
 use crate::formats::metadata;
 
@@ -41,12 +41,18 @@ pub(super) struct PinInfo {
     /// A film's length in seconds, where its probe read one.
     duration: Option<f64>,
     modified: Option<SystemTime>,
+    /// The file's creation and last-access times, shown only by the hover's extremely
+    /// detailed verbosity.
+    created: Option<SystemTime>,
+    accessed: Option<SystemTime>,
     /// What kind of verbose facts this file can carry (see `VerboseGroup`).
     group: VerboseGroup,
     video_codec: Option<String>,
     video_fps: Option<f64>,
     pixel_format: Option<String>,
     exif: Option<String>,
+    /// The metadata rows the hover's extremely detailed verbosity lists after the verbose facts.
+    extended: Vec<String>,
     /// Whether the verbose facts have been read for this pin (or found not to be there).
     verbose_done: bool,
 }
@@ -61,12 +67,13 @@ pub(super) fn capture_pin_info(
     verbose: bool,
 ) -> PinInfo {
     let facts = hover.and_then(|hover| hover.probe.facts());
+    let directory = std::fs::metadata(path).ok();
     let size = facts
         .map(head::Facts::len)
-        .or_else(|| std::fs::metadata(path).ok().map(|metadata| metadata.len()));
+        .or_else(|| directory.as_ref().map(std::fs::Metadata::len));
     let modified = facts.and_then(|facts| facts.key().stamp().1).or_else(|| {
-        std::fs::metadata(path)
-            .ok()
+        directory
+            .as_ref()
             .and_then(|metadata| metadata.modified().ok())
     });
 
@@ -79,6 +86,12 @@ pub(super) fn capture_pin_info(
             _ => None,
         },
         modified,
+        created: directory
+            .as_ref()
+            .and_then(|metadata| metadata.created().ok()),
+        accessed: directory
+            .as_ref()
+            .and_then(|metadata| metadata.accessed().ok()),
         group: verbose_group(kind),
         ..PinInfo::default()
     };
@@ -87,6 +100,52 @@ pub(super) fn capture_pin_info(
         info.capture_verbose(path);
     }
 
+    info
+}
+
+/// The facts for a hovered file's chrome bar, captured when the hover begins against the
+/// verbosity the configuration names (see `HoverInfoMode`). `hover` is the hover's own facts;
+/// `mode` decides which extra facts (verbose stream/metadata and the extended rows) are read now
+/// rather than on the paint of the bar.
+pub(super) fn capture_hover_info(path: &Path, hover: &HoverFacts, mode: HoverInfoMode) -> PinInfo {
+    let kind = hover.routed_kind();
+    let facts = hover.probe.facts();
+    let directory = (facts.is_none() || mode == HoverInfoMode::ExtremelyDetailed)
+        .then(|| std::fs::metadata(path).ok())
+        .flatten();
+    let size = facts
+        .map(head::Facts::len)
+        .or_else(|| directory.as_ref().map(std::fs::Metadata::len));
+    let modified = facts.and_then(|facts| facts.key().stamp().1).or_else(|| {
+        directory
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+    });
+    let mut info = PinInfo {
+        kind: kind.map(kind_key),
+        size,
+        resolution: resolution_of_hover(path, kind),
+        duration: match kind {
+            Some(PreviewType::Videos) => video_duration(path),
+            _ => None,
+        },
+        modified,
+        created: directory
+            .as_ref()
+            .and_then(|metadata| metadata.created().ok()),
+        accessed: directory
+            .as_ref()
+            .and_then(|metadata| metadata.accessed().ok()),
+        group: hover_verbose_group(kind),
+        ..PinInfo::default()
+    };
+
+    if mode != HoverInfoMode::Standard {
+        info.capture_verbose(path);
+    }
+    if mode == HoverInfoMode::ExtremelyDetailed {
+        info.capture_extended(path);
+    }
     info
 }
 
@@ -139,6 +198,14 @@ fn verbose_group(kind: Option<MediaType>) -> VerboseGroup {
     }
 }
 
+fn hover_verbose_group(kind: Option<PreviewType>) -> VerboseGroup {
+    match kind {
+        Some(PreviewType::Videos) => VerboseGroup::Video,
+        Some(PreviewType::Images | PreviewType::Design) => VerboseGroup::Picture,
+        _ => VerboseGroup::None,
+    }
+}
+
 /// The file's own shape in pixels, from where the layout already measured it or the video probe
 /// already answered it — never by measuring here.
 fn resolution_of(path: &Path, kind: Option<MediaType>) -> Option<(u32, u32)> {
@@ -174,6 +241,38 @@ fn resolution_of(path: &Path, kind: Option<MediaType>) -> Option<(u32, u32)> {
     }
 }
 
+/// The same answer for a hover preview, whose kind is the router's `PreviewType` rather than
+/// the `MediaType` a pin holds.
+fn resolution_of_hover(path: &Path, kind: Option<PreviewType>) -> Option<(u32, u32)> {
+    let kind = kind?;
+    match kind {
+        PreviewType::Videos => match cached_video_geometry(path) {
+            Some(ProbedGeometry::Measured(geometry)) => {
+                Some((geometry.frame_width, geometry.frame_height))
+            }
+            _ => None,
+        },
+        PreviewType::Images
+        | PreviewType::Magick
+        | PreviewType::Design
+        | PreviewType::Vector
+        | PreviewType::Fonts
+        | PreviewType::Document
+        | PreviewType::Ebook
+        | PreviewType::Calibre => {
+            let version = file_version(path);
+            held_box(path, &version, &MeasureScope::File)
+                .flatten()
+                .or_else(|| {
+                    matches!(kind, PreviewType::Images | PreviewType::Magick)
+                        .then(|| crate::engines::imagemagick_render::dimensions(path))
+                        .flatten()
+                })
+        }
+        _ => None,
+    }
+}
+
 impl PinInfo {
     /// Read the verbose facts for the file at `path`, once: a film's codec and pace from the probe
     /// beside the geometry, a picture's pixel format and EXIF line from the compact facts the
@@ -199,6 +298,19 @@ impl PinInfo {
             }
             VerboseGroup::None => {}
         }
+    }
+
+    /// Read the metadata rows the hover's extremely detailed verbosity says after the verbose
+    /// facts, for the families the configuration has enabled.
+    fn capture_extended(&mut self, path: &Path) {
+        let settings = metadata::Settings::current();
+        let facts = metadata::compact_facts(path);
+        self.extended = facts
+            .extended
+            .into_iter()
+            .filter(|(kind, _, _)| kind.enabled(&settings))
+            .map(|(kind, name, value)| format!("{} {name}: {value}", kind.label()))
+            .collect();
     }
 
     /// Whether the verbose facts for this pin have not been read yet, and the path and kind are
@@ -260,6 +372,33 @@ impl PinInfo {
         }
 
         parts.join(" · ")
+    }
+
+    /// What the hover chrome bar says after the file's name under `mode` (see `HoverInfoMode`):
+    /// the standard facts, the verbose facts, or those plus the file's creation and access dates
+    /// and the metadata rows of every enabled family.
+    pub(super) fn detail_in_hover(&self, mode: HoverInfoMode) -> String {
+        match mode {
+            HoverInfoMode::Standard => self.detail_in(PinInfoMode::Standard),
+            HoverInfoMode::Verbose => self.detail_in(PinInfoMode::Verbose),
+            HoverInfoMode::ExtremelyDetailed => {
+                let mut parts: Vec<String> = Vec::new();
+                let base = self.detail_in(PinInfoMode::Verbose);
+                if !base.is_empty() {
+                    parts.push(base);
+                }
+                for (label, time) in [("Created", self.created), ("Accessed", self.accessed)] {
+                    if let Some(time) = time {
+                        let date = metadata::human_date(time);
+                        if !date.is_empty() {
+                            parts.push(format!("{label} {date}"));
+                        }
+                    }
+                }
+                parts.extend(self.extended.iter().cloned());
+                parts.join(" · ")
+            }
+        }
     }
 
     /// The picture's or film's shape as a ratio a person reads: `16:9`, `4:3`, and the decimal
@@ -435,6 +574,41 @@ mod tests {
         assert_eq!(ratio(4032, 3024).as_deref(), Some("4:3"));
         assert_eq!(ratio(2560, 1080).as_deref(), Some("2.37:1"));
         assert_eq!(ratio(1366, 768).as_deref(), Some("1.78:1"));
+    }
+
+    #[test]
+    fn hover_verbosity_levels_extend_the_caption_line() {
+        let info = PinInfo {
+            kind: Some("kind.image"),
+            size: Some(2048),
+            resolution: Some((16, 9)),
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86_400)),
+            created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_728_000_000)),
+            accessed: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_728_086_400)),
+            group: VerboseGroup::Picture,
+            pixel_format: Some("8-bit RGBA".to_string()),
+            exif: Some("Camera ISO 100".to_string()),
+            extended: vec!["EXIF Lens: 50mm".to_string()],
+            ..PinInfo::default()
+        };
+
+        let standard = info.detail_in_hover(HoverInfoMode::Standard);
+        assert!(
+            standard.starts_with("Image · 2.0 KB · 16 × 9"),
+            "{standard}"
+        );
+        assert!(!standard.contains("8-bit"));
+
+        let verbose = info.detail_in_hover(HoverInfoMode::Verbose);
+        assert!(verbose.contains("16:9"), "{verbose}");
+        assert!(verbose.contains("8-bit RGBA"), "{verbose}");
+        assert!(verbose.contains("Camera ISO 100"), "{verbose}");
+        assert!(verbose.contains("1970-01-02"), "{verbose}");
+
+        let extreme = info.detail_in_hover(HoverInfoMode::ExtremelyDetailed);
+        assert!(extreme.contains("Created 2024-10-04"), "{extreme}");
+        assert!(extreme.contains("Accessed 2024-10-05"), "{extreme}");
+        assert!(extreme.contains("EXIF Lens: 50mm"), "{extreme}");
     }
 
     #[test]

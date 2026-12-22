@@ -457,7 +457,7 @@ pub(super) struct PinnedPreview {
     /// and scale decisions cannot drift from the hover that produced the pin.
     pub(super) hover_facts: Option<Arc<HoverFacts>>,
     /// What this pin's caption says after the file's name, captured when the file was taken up or
-    /// swapped in and formatted on every paint from the `Pin Mode → Info` mode (see `PinInfo`).
+    /// swapped in and formatted on every paint from the `Information → Verbosity → Pin Mode` mode (see `PinInfo`).
     pub(super) info: PinInfo,
     /// The box the media occupies on screen. Everything the window draws besides the media is
     /// chrome over or around this box, which is why the box is what the pin remembers and what a

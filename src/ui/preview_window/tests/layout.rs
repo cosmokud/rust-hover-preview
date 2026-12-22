@@ -629,6 +629,7 @@ fn puts_the_spinner_up_once_the_load_has_run_for_the_delay() {
         spinner_pos: (0, 0),
         spinner_side: office_preview::WAITING_BOX,
         placement: None,
+        hover_chrome_bar: HoverChromeBar::None,
         upgrade,
         awaiting_engine: false,
     };
@@ -875,6 +876,7 @@ fn bypass_placement_sizing_half_planes_avoid_and_no_double_shrink() {
         PreviewScale::FitToScreenReduced(50),
         false,
         true,
+        HoverChromeBar::None,
     );
     let rendered = scale_dimensions(1920, 1080, load_w, load_h, load_scale);
     assert_eq!(rendered, (940, 529));

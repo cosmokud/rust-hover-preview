@@ -1174,7 +1174,7 @@ pub(super) struct PinnedPaint {
     pub(super) bar: bool,
     pub(super) dpi: u32,
     pub(super) title: String,
-    /// What the caption says after the file's name, as the `Pin Mode → Info` mode asks for it (see
+    /// What the caption says after the file's name, as the `Information → Verbosity → Pin Mode` mode asks for it (see
     /// `pin_info`): nothing for `Filename Only` and for a file with nothing more to say.
     pub(super) detail: String,
     /// The angle the caption's loading arc has turned to, where a pin is waiting for a file.

@@ -1354,7 +1354,7 @@ pub const DEFAULT_PIN_OPEN_KEY: &str = "enter";
 ///
 /// How much a pinned window's caption says after the file's name: nothing but the name, the
 /// facts a file list would show, or those and the facts read out of the file itself (see
-/// `Pin Mode -> Info`).
+/// `Information -> Verbosity -> Pin Mode`).
 ///
 /// It is the caption's own business rather than the file's: the same file pinned says its name
 /// and its size, or its name alone, at the user's taste — and the mode is read on every paint of
@@ -1394,6 +1394,98 @@ impl PinInfoMode {
 /// otherwise: the standard set of facts, so a caption says what the file is and how large it is
 /// without being asked.
 pub const DEFAULT_PIN_INFO_MODE: PinInfoMode = PinInfoMode::Standard;
+
+/// How much a hover preview's chrome bar says after the file's name: the standard set of
+/// facts, the verbose set, or the verbose set with everything the file states about itself
+/// (see `Information -> Verbosity -> Hover Preview`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverInfoMode {
+    /// The file's kind, size, a film's length and the picture's or film's own shape.
+    Standard,
+    /// The same, and what more the file states: aspect ratio, film codec and pace, picture
+    /// pixel format, an EXIF summary, and the modified date.
+    Verbose,
+    /// The same, and the file's creation and access dates plus the metadata rows of every
+    /// enabled metadata family.
+    ExtremelyDetailed,
+}
+
+impl HoverInfoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Verbose => "verbose",
+            Self::ExtremelyDetailed => "extremely_detailed",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no mode.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" | "normal" => Some(Self::Standard),
+            "verbose" | "full" | "detailed" => Some(Self::Verbose),
+            "extremely_detailed" | "extremely detailed" | "extremely-detailed" | "extreme"
+            | "max" => Some(Self::ExtremelyDetailed),
+            _ => None,
+        }
+    }
+}
+
+/// What a hover preview shows in its chrome bar unless the configuration says otherwise:
+/// the standard set of facts.
+pub const DEFAULT_HOVER_INFO_MODE: HoverInfoMode = HoverInfoMode::Standard;
+
+/// What a hover preview is drawn with around its file name: an opaque title bar that takes
+/// room from the preview on top of it, a translucent chrome bar over the preview (the default),
+/// or nothing at all, which is the behaviour the app had before hover chrome existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverChromeBar {
+    /// A normal opaque title bar above the preview, without command buttons; the preview's
+    /// pixels are laid out below it, inside the same overall box.
+    ChromeBar,
+    /// A translucent version of the pin's own chrome bar, without command buttons, drawn over
+    /// the top of the preview without shrinking it. Its transparency is `hover_chrome_transparency`.
+    ChromeBarTransparent,
+    /// No chrome bar at all on hover previews.
+    None,
+}
+
+impl HoverChromeBar {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChromeBar => "chrome_bar",
+            Self::ChromeBarTransparent => "chrome_bar_transparent",
+            Self::None => "none",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no style.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "chrome_bar" | "chrome bar" | "bar" | "opaque" | "normal" => Some(Self::ChromeBar),
+            "chrome_bar_transparent"
+            | "chrome bar (transparent)"
+            | "chrome bar transparent"
+            | "transparent"
+            | "translucent" => Some(Self::ChromeBarTransparent),
+            "none" | "off" | "disabled" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// What a hover preview wears unless the configuration says otherwise: the translucent
+/// chrome bar over the preview.
+pub const DEFAULT_HOVER_CHROME_BAR: HoverChromeBar = HoverChromeBar::ChromeBarTransparent;
+
+/// How see-through the translucent hover chrome bar is at a fresh installation: a quarter of
+/// the way transparent, so the preview behind it shows while the name stays readable.
+pub const DEFAULT_HOVER_CHROME_TRANSPARENCY: u32 = 25;
+
+/// Bound a hand-edited transparency to a share of the whole: `0` is solid and `100` is gone.
+pub fn sanitize_hover_chrome_transparency(value: u32) -> u32 {
+    value.min(100)
+}
 
 /// A pin is a window the user put there, and a caption's minimize is how it is put away for a
 /// while. There are two places it can go, and they are two different things to want: `Bubble`

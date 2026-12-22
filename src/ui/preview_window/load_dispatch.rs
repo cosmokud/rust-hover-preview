@@ -733,6 +733,9 @@ pub(super) struct PendingLoad {
     /// moved along the item since; a keyboard hover's placement belongs to the
     /// item and carries none.
     pub(super) placement: Option<HoverPlacement>,
+    /// The chrome bar the hover being loaded wears, so following the pointer places the preview
+    /// with the same opaque-bar reserve the first layout gave it (see `hover_chrome::apply_bar_layout`).
+    pub(super) hover_chrome_bar: HoverChromeBar,
     /// Whether this load is replacing what is already on screen — the page that
     /// arrived for the hover that is up — rather than opening a new preview. An
     /// upgrade never shows the spinner: what is there stays where it is, at its own
@@ -801,6 +804,7 @@ impl PendingLoad {
         self.room = bounds.room();
 
         if let Some(layout) = compute_mouse_layout(cursor.x, cursor.y, placement, bounds, dpi) {
+            let layout = hover_chrome::apply_bar_layout(layout, self.hover_chrome_bar, dpi);
             followed.preview = (layout.pos_x, layout.pos_y) != (self.pos_x, self.pos_y)
                 || (layout.preview_w, layout.preview_h) != (self.width, self.height);
             if followed.preview {

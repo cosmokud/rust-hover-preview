@@ -4382,11 +4382,12 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let _ = std::fs::remove_file(&picked);
 }
 
-/// `Pin Mode → Info` says how much a pinned window's caption says after the file's name: three
-/// answers in one radio group, with `Standard` marked as the one the app starts at, and the
-/// submenu hung under `Pin Mode` below `QoL`.
+/// `Information` sits between `Scaling` and `Background`, and holds `Verbosity` — whose
+/// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome bar says after the
+/// file's name — then a rule and the three hover chrome styles, with `Chrome Bar (Transparent)`
+/// marked as the default. `Pin Mode` itself no longer carries an `Info` row.
 #[test]
-fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
+fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
         GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED, MF_BYPOSITION,
@@ -4424,9 +4425,37 @@ fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
         rows
     }
 
+    fn assert_radio(menu: HMENU, ids: &[u16], checked_at: usize, what: &str) {
+        for (position, id) in ids.iter().enumerate() {
+            assert_eq!(
+                unsafe { GetMenuItemID(menu, position as i32) },
+                *id as u32,
+                "{what} row {position} has its own id"
+            );
+            let state = unsafe { GetMenuState(menu, position as u32, MF_BYPOSITION) };
+            assert_eq!(
+                state & MFS_CHECKED.0 != 0,
+                position == checked_at,
+                "only the answer at {checked_at} is radio-marked for {what} at {position}"
+            );
+        }
+    }
+
     let defaults = crate::config::config::AppConfig::default();
     assert_eq!(defaults.pin_info_mode, DEFAULT_PIN_INFO_MODE);
     assert_eq!(defaults.pin_info_mode, PinInfoMode::Standard);
+    assert_eq!(defaults.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
+    assert_eq!(defaults.hover_info_mode, HoverInfoMode::Standard);
+    assert_eq!(defaults.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
+    assert_eq!(
+        defaults.hover_chrome_bar,
+        HoverChromeBar::ChromeBarTransparent
+    );
+    assert_eq!(
+        defaults.hover_chrome_transparency,
+        DEFAULT_HOVER_CHROME_TRANSPARENCY
+    );
+
     assert_eq!(
         pin_info_mode_label(PinInfoMode::FilenameOnly),
         "Filename Only"
@@ -4436,52 +4465,126 @@ fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
         "Standard (Default)"
     );
     assert_eq!(pin_info_mode_label(PinInfoMode::Verbose), "Verbose");
-    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD);
-    assert_ne!(ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE);
-    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_VERBOSE);
+    assert_eq!(
+        hover_info_mode_label(HoverInfoMode::Standard),
+        "Standard (Default)"
+    );
+    assert_eq!(hover_info_mode_label(HoverInfoMode::Verbose), "Verbose");
+    assert_eq!(
+        hover_info_mode_label(HoverInfoMode::ExtremelyDetailed),
+        "Extremely Detailed"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::ChromeBar),
+        "Chrome Bar"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::ChromeBarTransparent),
+        "Chrome Bar (Transparent) (Default)"
+    );
+    assert_eq!(hover_chrome_bar_label(HoverChromeBar::None), "None");
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &defaults).is_some() });
-    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
-    let info = submenu_named(pin_menu, "Info").expect("Pin Mode has an Info submenu");
-    let qol = position_of(pin_menu, "QoL").expect("Pin Mode has a QoL row");
-    let info_row = position_of(pin_menu, "Info").expect("Pin Mode has an Info row");
+
+    let scaling = position_of(menu, "Scaling").expect("the tray has a Scaling row");
+    let information = position_of(menu, "Information").expect("the tray has an Information row");
+    let background = position_of(menu, "Background").expect("the tray has a Background row");
     assert!(
-        info_row > qol,
-        "Info sits below QoL in Pin Mode (QoL at {qol}, Info at {info_row})"
+        scaling < information && information < background,
+        "Information sits above Background and below Scaling (Scaling at {scaling}, Information at {information}, Background at {background})"
     );
 
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    assert!(
+        submenu_named(pin_menu, "Info").is_none() && position_of(pin_menu, "Info").is_none(),
+        "Pin Mode no longer carries an Info row"
+    );
+
+    let info = submenu_named(menu, "Information").expect("the tray has an Information submenu");
     assert_eq!(
         rows_of(info),
+        vec![
+            Some("Verbosity".to_string()),
+            None,
+            Some("Chrome Bar".to_string()),
+            Some("Chrome Bar (Transparent) (Default)".to_string()),
+            Some("None".to_string()),
+        ],
+        "Verbosity, a rule, then the three chrome styles"
+    );
+    let chrome_rows = 2..5;
+    for position in chrome_rows {
+        let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
+        assert_eq!(
+            state & MFS_CHECKED.0 != 0,
+            position == 3,
+            "only Chrome Bar (Transparent) is radio-marked at {position}"
+        );
+    }
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 2) },
+        ID_TRAY_HOVER_CHROME_BAR as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 3) },
+        ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 4) },
+        ID_TRAY_HOVER_CHROME_BAR_NONE as u32
+    );
+
+    let verbosity = submenu_named(info, "Verbosity").expect("Information has a Verbosity submenu");
+    assert_eq!(
+        rows_of(verbosity),
+        vec![
+            Some("Hover Preview".to_string()),
+            Some("Pin Mode".to_string()),
+        ],
+        "Verbosity has a Hover Preview half and a Pin Mode half"
+    );
+
+    let hover = submenu_named(verbosity, "Hover Preview").expect("Verbosity has Hover Preview");
+    assert_eq!(
+        rows_of(hover),
+        vec![
+            Some("Standard (Default)".to_string()),
+            Some("Verbose".to_string()),
+            Some("Extremely Detailed".to_string()),
+        ]
+    );
+    assert_radio(
+        hover,
+        &[
+            ID_TRAY_HOVER_INFO_STANDARD,
+            ID_TRAY_HOVER_INFO_VERBOSE,
+            ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED,
+        ],
+        0,
+        "Hover Preview verbosity",
+    );
+
+    let pin_info = submenu_named(verbosity, "Pin Mode").expect("Verbosity has Pin Mode");
+    assert_eq!(
+        rows_of(pin_info),
         vec![
             Some("Filename Only".to_string()),
             Some("Standard (Default)".to_string()),
             Some("Verbose".to_string()),
         ]
     );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 0) },
-        ID_TRAY_PIN_INFO_FILENAME_ONLY as u32
+    assert_radio(
+        pin_info,
+        &[
+            ID_TRAY_PIN_INFO_FILENAME_ONLY,
+            ID_TRAY_PIN_INFO_STANDARD,
+            ID_TRAY_PIN_INFO_VERBOSE,
+        ],
+        1,
+        "Pin Mode verbosity",
     );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 1) },
-        ID_TRAY_PIN_INFO_STANDARD as u32
-    );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 2) },
-        ID_TRAY_PIN_INFO_VERBOSE as u32
-    );
-    for position in 0..3u32 {
-        let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
-        assert_eq!(
-            state & MFS_CHECKED.0 != 0,
-            position == 1,
-            "only Standard is radio-marked at position {position}"
-        );
-    }
 
-    let _ = unsafe { DestroyMenu(info) };
-    let _ = unsafe { DestroyMenu(pin_menu) };
     let _ = unsafe { DestroyMenu(menu) };
 }

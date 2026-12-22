@@ -239,12 +239,53 @@ fn front(path: &Path) -> Option<(Vec<u8>, crate::formats::head::Key)> {
     Some((data, key))
 }
 
+/// One metadata family a file carries, as the extended hover verbosity names its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MetadataKind {
+    Exif,
+    Iptc,
+    Xmp,
+    C2pa,
+    Icc,
+    MakerNotes,
+}
+
+impl MetadataKind {
+    /// Whether the configuration's `Metadata` switch for this family is on.
+    pub(crate) fn enabled(self, settings: &Settings) -> bool {
+        match self {
+            Self::Exif => settings.exif,
+            Self::Iptc => settings.iptc,
+            Self::Xmp => settings.xmp,
+            Self::C2pa => settings.c2pa,
+            Self::Icc => settings.icc,
+            Self::MakerNotes => settings.maker_notes,
+        }
+    }
+
+    /// The family's heading, for a caption line that names where a fact came from.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Exif => "EXIF",
+            Self::Iptc => "IPTC",
+            Self::Xmp => "XMP",
+            Self::C2pa => "C2PA",
+            Self::Icc => "ICC",
+            Self::MakerNotes => "MakerNotes",
+        }
+    }
+}
+
 /// What a caption's verbose facts need about a file, in the compact form they are shown in: a
-/// one-line EXIF summary and a picture's bit depth and pixel format.
+/// one-line EXIF summary and a picture's bit depth and pixel format, plus the rows the
+/// `Extremely Detailed` hover verbosity lists for the families the file carries.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompactFacts {
     pub(crate) exif: Option<String>,
     pub(crate) pixel_format: Option<String>,
+    /// Name/value rows of every metadata family found, capped so a camera's hundreds of tags do
+    /// not become a caption nobody can read.
+    pub(crate) extended: Vec<(MetadataKind, String, String)>,
 }
 
 /// Entries the compact facts hold before the cache is emptied: what a folder of pins is walked
@@ -288,9 +329,43 @@ pub(crate) fn compact_facts(path: &Path) -> CompactFacts {
 }
 
 fn compact_facts_of(metadata: &Metadata, front: &[u8]) -> CompactFacts {
+    let mut extended = Vec::new();
+    let mut add = |kind: MetadataKind, rows: &[(String, String)]| {
+        for (name, value) in rows {
+            if extended.len() >= 64 {
+                return;
+            }
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            let value: String = value.chars().take(120).collect();
+            extended.push((kind, name.to_string(), value));
+        }
+    };
+    if let Some(exif) = &metadata.exif {
+        add(MetadataKind::Exif, &exif.rows);
+    }
+    if let Some(iptc) = &metadata.iptc {
+        add(MetadataKind::Iptc, &iptc.rows);
+    }
+    if let Some(xmp) = &metadata.xmp {
+        add(MetadataKind::Xmp, &xmp.rows);
+    }
+    if let Some(c2pa) = &metadata.c2pa {
+        add(MetadataKind::C2pa, &c2pa.rows);
+    }
+    if let Some(icc) = &metadata.icc {
+        add(MetadataKind::Icc, &icc.rows);
+    }
+    if let Some(notes) = &metadata.maker_notes {
+        add(MetadataKind::MakerNotes, &notes.rows);
+    }
     CompactFacts {
         exif: metadata.exif.as_ref().and_then(exif_summary),
         pixel_format: crate::formats::image_format::pixel_format(front),
+        extended,
     }
 }
 

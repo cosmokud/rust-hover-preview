@@ -5,6 +5,7 @@
 use super::*;
 
 /// Computed preview window layout
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct PreviewLayout {
     pub(super) pos_x: i32,
     pub(super) pos_y: i32,
@@ -725,6 +726,7 @@ pub(super) fn hover_load_target(
     preview_scale: PreviewScale,
     painted: bool,
     bypass_placement: bool,
+    chrome_bar: HoverChromeBar,
 ) -> (u32, u32, PreviewScale) {
     if bypass_placement {
         (
@@ -734,6 +736,15 @@ pub(super) fn hover_load_target(
         )
     } else if painted {
         (layout.preview_w, layout.preview_h, preview_scale)
+    } else if hover_chrome::is_opaque_bar(chrome_bar) {
+        // The layout already fitted the media below the bar inside the preview's own box; the
+        // loader is given that fitted box and asked to fit the file into it whole rather than
+        // re-applying the scale share that sized the box before the bar took its rows.
+        (
+            layout.preview_w,
+            layout.preview_h,
+            PreviewScale::FitToScreen,
+        )
     } else {
         (layout.max_width, layout.max_height, preview_scale)
     }

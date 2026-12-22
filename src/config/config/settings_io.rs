@@ -135,9 +135,6 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
     // submenu, which is why the key sits under one heading rather than beside the pin's
     // own ones: it is what the minimize button does, not how a pin is taken up.
     ("Minimize", &["pin_minimize_to"]),
-    // What a pin's caption says after the file's name — the `Pin Mode → Info` submenu, hung
-    // under `Pin Mode` after `QoL` and kept under a heading of its own beside `Minimize`.
-    ("Info", &["pin_info_mode"]),
     (
         "Preview Types",
         &[
@@ -208,6 +205,17 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "text_scale",
             "vector_scale",
             "video_scale",
+        ],
+    ),
+    // What the two previews say and wear around their file names — the `Information` submenu,
+    // between `Scaling` and `Background` as the tray lists it.
+    (
+        "Information",
+        &[
+            "hover_chrome_bar",
+            "hover_chrome_transparency",
+            "hover_info_mode",
+            "pin_info_mode",
         ],
     ),
     (

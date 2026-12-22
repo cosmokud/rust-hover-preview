@@ -18,9 +18,11 @@ use super::ids::{
     AVOID_CHOICES, BACKGROUND_CHOICES, BITMAP_SCALE_CHOICES, DDS_BACKGROUND_CHOICES,
     DOCUMENT_SCALE_CHOICES, ENGINE_IDLE_CHOICES, HTML_BACKGROUND_CHOICES, ID_TRAY_AFK_TIMER_BASE,
     ID_TRAY_ARTCRAFT_ENABLED, ID_TRAY_ARTCRAFT_PATH_BASE, ID_TRAY_AUDIO_SEEK_BASE,
-    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE, ID_TRAY_INSTALL_BASE,
-    ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
-    ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
+    ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE,
+    ID_TRAY_HOVER_CHROME_BAR, ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
+    ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE,
+    ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC,
+    ID_TRAY_METADATA_IPTC, ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
     ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
@@ -36,16 +38,16 @@ use super::ids::{
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
-    AppConfig, AudioSeek, AvoidMode, EngineIdle, OfficeEngine, OfficeFallback, PinEndOfFile,
-    PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
-    PreviewMode, PreviewScale, ToggleKeyTarget, TransparentBackground, VideoEngine,
-    DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK,
-    DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE,
-    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
-    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
-    DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
-    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE,
-    DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
+    AppConfig, AudioSeek, AvoidMode, EngineIdle, HoverChromeBar, HoverInfoMode, OfficeEngine,
+    OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
+    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, ToggleKeyTarget,
+    TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
+    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_HOVER_CHROME_BAR,
+    DEFAULT_HOVER_INFO_MODE, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE, DEFAULT_PIN_MINIMIZE_TO,
+    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
+    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE,
+    DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OUT_OF_FOCUS,
+    DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -564,15 +566,11 @@ pub(super) fn pin_info_mode_label(mode: PinInfoMode) -> String {
     default_label(&label, mode == DEFAULT_PIN_INFO_MODE)
 }
 
-/// The `Info` submenu: how much a pinned window's caption says after the file's name, hung
-/// under `Pin Mode` below `QoL`. Its three rows are one radio group: `Filename Only`, the caption
-/// as it has always been; `Standard` (the default), the file's kind, size and own shape; and
-/// `Verbose`, those and the more the file states about itself (see `PinInfoMode`).
-pub(super) fn append_pin_info_menu(parent: HMENU, mode: PinInfoMode) {
-    let Some(menu_guard) = MenuGuard::new() else {
-        return;
-    };
-    let menu = menu_guard.handle();
+/// The rows of the `Verbosity -> Pin Mode` submenu: how much a pinned window's caption says
+/// after the file's name. Its three rows are one radio group: `Filename Only`, the caption as it
+/// has always been; `Standard` (the default), the file's kind, size and own shape; and `Verbose`,
+/// those and the more the file states about itself (see `PinInfoMode`).
+fn append_pin_info_rows(menu: HMENU, mode: PinInfoMode) {
     for (choice, id) in [
         (PinInfoMode::FilenameOnly, ID_TRAY_PIN_INFO_FILENAME_ONLY),
         (PinInfoMode::Standard, ID_TRAY_PIN_INFO_STANDARD),
@@ -593,11 +591,137 @@ pub(super) fn append_pin_info_menu(parent: HMENU, mode: PinInfoMode) {
             MF_BYCOMMAND.0,
         )
     };
+}
+
+/// What one hover verbosity row is called, with the answer the app starts at marked as the
+/// default (see `default_label` and `HoverInfoMode`).
+pub(super) fn hover_info_mode_label(mode: HoverInfoMode) -> String {
+    let label = match mode {
+        HoverInfoMode::Standard => crate::lang::tr!("tray.info.standard"),
+        HoverInfoMode::Verbose => crate::lang::tr!("tray.info.verbose"),
+        HoverInfoMode::ExtremelyDetailed => crate::lang::tr!("tray.info.extremely_detailed"),
+    };
+
+    default_label(&label, mode == DEFAULT_HOVER_INFO_MODE)
+}
+
+/// What one hover chrome style row is called, with the answer the app starts at marked as the
+/// default (see `default_label` and `HoverChromeBar`).
+pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
+    let label = match bar {
+        HoverChromeBar::ChromeBar => crate::lang::tr!("tray.information.chrome_bar"),
+        HoverChromeBar::ChromeBarTransparent => {
+            crate::lang::tr!("tray.information.chrome_bar_transparent")
+        }
+        HoverChromeBar::None => crate::lang::tr!("tray.information.none"),
+    };
+
+    default_label(&label, bar == DEFAULT_HOVER_CHROME_BAR)
+}
+
+/// The `Information` submenu: `Verbosity` — whose `Hover Preview` and `Pin Mode` halves say how
+/// much each preview's chrome bar says after the file's name — then a rule, then whether a hover
+/// preview wears a chrome bar of its own and which kind (see `HoverInfoMode` and `HoverChromeBar`).
+pub(super) fn append_information_menu(
+    parent: HMENU,
+    pin_info_mode: PinInfoMode,
+    hover_info_mode: HoverInfoMode,
+    chrome_bar: HoverChromeBar,
+) {
+    let Some(info_guard) = MenuGuard::new() else {
+        return;
+    };
+    let info = info_guard.handle();
+
+    let Some(verbosity_guard) = MenuGuard::new() else {
+        return;
+    };
+    let verbosity = verbosity_guard.handle();
+
+    let Some(hover_guard) = MenuGuard::new() else {
+        return;
+    };
+    let hover = hover_guard.handle();
+    for (choice, id) in [
+        (HoverInfoMode::Standard, ID_TRAY_HOVER_INFO_STANDARD),
+        (HoverInfoMode::Verbose, ID_TRAY_HOVER_INFO_VERBOSE),
+        (
+            HoverInfoMode::ExtremelyDetailed,
+            ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED,
+        ),
+    ] {
+        append_labeled_item(hover, MF_STRING, id, &hover_info_mode_label(choice));
+    }
+    let _ = unsafe {
+        CheckMenuRadioItem(
+            hover,
+            ID_TRAY_HOVER_INFO_STANDARD as u32,
+            ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED as u32,
+            match hover_info_mode {
+                HoverInfoMode::Standard => ID_TRAY_HOVER_INFO_STANDARD as u32,
+                HoverInfoMode::Verbose => ID_TRAY_HOVER_INFO_VERBOSE as u32,
+                HoverInfoMode::ExtremelyDetailed => ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED as u32,
+            },
+            MF_BYCOMMAND.0,
+        )
+    };
+    let _ = append_translated_submenu(
+        verbosity,
+        MF_STRING,
+        hover_guard,
+        &crate::lang::tr!("tray.information.hover_preview"),
+    );
+
+    let Some(pin_guard) = MenuGuard::new() else {
+        return;
+    };
+    let pin = pin_guard.handle();
+    append_pin_info_rows(pin, pin_info_mode);
+    let _ = append_translated_submenu(
+        verbosity,
+        MF_STRING,
+        pin_guard,
+        &crate::lang::tr!("tray.pin_mode"),
+    );
+
+    let _ = append_translated_submenu(
+        info,
+        MF_STRING,
+        verbosity_guard,
+        &crate::lang::tr!("tray.information.verbosity"),
+    );
+
+    let _ = unsafe { AppendMenuW(info, MF_SEPARATOR, 0, PCWSTR::null()) };
+
+    for (choice, id) in [
+        (HoverChromeBar::ChromeBar, ID_TRAY_HOVER_CHROME_BAR),
+        (
+            HoverChromeBar::ChromeBarTransparent,
+            ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
+        ),
+        (HoverChromeBar::None, ID_TRAY_HOVER_CHROME_BAR_NONE),
+    ] {
+        append_labeled_item(info, MF_STRING, id, &hover_chrome_bar_label(choice));
+    }
+    let _ = unsafe {
+        CheckMenuRadioItem(
+            info,
+            ID_TRAY_HOVER_CHROME_BAR as u32,
+            ID_TRAY_HOVER_CHROME_BAR_NONE as u32,
+            match chrome_bar {
+                HoverChromeBar::ChromeBar => ID_TRAY_HOVER_CHROME_BAR as u32,
+                HoverChromeBar::ChromeBarTransparent => ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT as u32,
+                HoverChromeBar::None => ID_TRAY_HOVER_CHROME_BAR_NONE as u32,
+            },
+            MF_BYCOMMAND.0,
+        )
+    };
+
     let _ = append_translated_submenu(
         parent,
         MF_STRING,
-        menu_guard,
-        &crate::lang::tr!("tray.info"),
+        info_guard,
+        &crate::lang::tr!("tray.information"),
     );
 }
 

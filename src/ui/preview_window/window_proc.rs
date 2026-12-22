@@ -5,6 +5,7 @@ use super::pin_trace::note_pin_trace;
 use super::*;
 
 pub(super) unsafe fn reset_preview_after_display_change(hwnd: HWND) {
+    hover_chrome::clear();
     let _ = ShowWindow(hwnd, SW_HIDE);
     clear_pointer_hold();
 

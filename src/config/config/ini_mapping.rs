@@ -22,11 +22,12 @@ use super::defaults::{
 };
 use super::migrate;
 use super::setting_types::{
-    sanitize_afk_timer_secs, sanitize_dds_background, sanitize_html_background,
-    sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle, MarkdownMode, OfficeEngine,
-    OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
-    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget,
-    TransparentBackground, TriggerKeyMode, VideoEngine,
+    sanitize_afk_timer_secs, sanitize_dds_background, sanitize_hover_chrome_transparency,
+    sanitize_html_background, sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle,
+    HoverChromeBar, HoverInfoMode, MarkdownMode, OfficeEngine, OfficeFallback, PinEndOfFile,
+    PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
+    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
+    VideoEngine,
 };
 
 impl AppConfig {
@@ -187,6 +188,21 @@ impl AppConfig {
             CONFIG_SECTION,
             "pin_info_mode",
             Some(self.pin_info_mode.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_mode",
+            Some(self.hover_info_mode.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_chrome_bar",
+            Some(self.hover_chrome_bar.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_chrome_transparency",
+            Some(sanitize_hover_chrome_transparency(self.hover_chrome_transparency).to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -995,6 +1011,23 @@ impl AppConfig {
         if let Some(value) = ini.get(CONFIG_SECTION, "pin_info_mode") {
             if let Some(mode) = PinInfoMode::from_str(&value) {
                 self.pin_info_mode = mode;
+            }
+        }
+        // How much a hover's chrome bar says after the file's name, and what chrome it wears.
+        // A value that names none leaves the file's own answer — the one a fresh file starts at.
+        if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_mode") {
+            if let Some(mode) = HoverInfoMode::from_str(&value) {
+                self.hover_info_mode = mode;
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "hover_chrome_bar") {
+            if let Some(style) = HoverChromeBar::from_str(&value) {
+                self.hover_chrome_bar = style;
+            }
+        }
+        if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "hover_chrome_transparency") {
+            if let Ok(value) = u32::try_from(value) {
+                self.hover_chrome_transparency = sanitize_hover_chrome_transparency(value);
             }
         }
         // What a pin does when it loses focus: nothing where the app starts, so a file written
