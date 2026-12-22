@@ -2,6 +2,10 @@
 
 ## [0.6.15] - Unreleased
 
+### Added
+
+- **Previews in rustyfiles, Arke and other GPUI applications, each behind its own switch in `Preview Settings → General`.** `Enable in rustyfiles` and `Enable in Arke` are on where the app starts, then a separator and `Enable in GPUI App`, off where the app starts. Arke is matched by its own `ArkeWindow` class; rustyfiles by the GPUI window class (`Zed::Window` or `GPUI::PlatformWindow`) and the `rustyfiles.exe` process image, and every other GPUI window by the same class and the generic switch. The rows are read through AccessKit's Windows UI Automation provider — a row's name is tried longest first (`name, type, size, date` may hold a comma), every candidate is vouched for by the file's own entry, and the folder is the nearest path line or breadcrumb row drawn above the item whose box covers its centre, so a multi-pane or columns window answers only for the pane the pointer is in (Arke's list is named after its folder; rustyfiles' address bar is the active pane's, and a dual-pane window answers only the focused side). Arke's integration API (`arke.exe --api -`, off the hover thread, cached and with a respite after silence) is the fallback for the folder and names a search pane's item under the pointer. A GPU-drawn program that puts a full file path on a non-row element — a breadcrumb, a tab, a line of text — is read too, and `Enable in GPUI App` points the same reader at other GPUI programs.
+
 ## [0.6.14] - 2026-12-21
 
 ### Added

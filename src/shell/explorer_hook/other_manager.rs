@@ -825,6 +825,38 @@ mod tests {
         assert_eq!(folder_in_text("not a folder at all"), None);
     }
 
+    /// **A row name with a comma in it is tried whole before any shorter prefix of it**: a folder
+    /// holding both `report.png` and `report, final.png` must answer the row `report, final.png` with
+    /// the file the row names, not with the shorter name a stem search would find first.
+    #[test]
+    fn a_row_name_with_a_comma_answers_the_longest_name_that_is_a_file() {
+        let folder = std::env::temp_dir().join(format!(
+            "rust-hover-preview-other-manager-comma-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("a folder of the test's own");
+        let picture = |name: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, b"\x89PNG\x0d\x0a\x1a\x0a").expect("a picture");
+            path
+        };
+        let _shorter = picture("report.png");
+        let longer = picture("report, final.png");
+
+        let row = "report, final.png, PNG File, 1 KB";
+        let answer = candidate_names(row)
+            .into_iter()
+            .find_map(|candidate| item_path_in_folder(&folder, candidate));
+        assert_eq!(
+            answer,
+            normalize_media_path(longer),
+            "the longest candidate that is a file is the row's own file"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn a_list_name_is_the_folder_it_shows() {
         assert!(list_name_matches_crumb("Downloads", "Downloads"));

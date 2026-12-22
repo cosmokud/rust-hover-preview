@@ -135,26 +135,7 @@ pub(super) fn uia_item_from_point(
         {
             return None;
         }
-        let name = element_name(&element).unwrap_or_default();
-        let value = element_value(&element);
-        let description = element_description(&element);
-        let carrier = [
-            description.as_deref(),
-            value.as_deref(),
-            Some(name.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|text| resolve_media_path_from_text(text).is_some())?;
-        Some(HoveredItem {
-            index: None,
-            name: carrier.to_string(),
-            value: None,
-            description: None,
-            bounds,
-            text: None,
-            native_window: element_native_window(&element),
-        })
+        a_path_carrying_item(&element, bounds)
     })();
     note_probe_ms(&PROBE_ITEM_SLOWEST_MS, started.elapsed());
 
@@ -189,25 +170,66 @@ pub(super) fn uia_item_from_focus(resolver: &mut ItemResolver) -> Option<Hovered
     let started = Instant::now();
     let found = (|| {
         let focused = unsafe { automation.GetFocusedElementBuildCache(cache) }.ok()?;
+        let gpu_drawn = a_manager_frame_is_previewed(unsafe { GetForegroundWindow() });
 
         // A view can report the list itself as focused while the focus it draws is on
-        // one of its items — the search results view does — and a list's name is not a
-        // file's, so the selection is where the item has to be taken from. For a
-        // focused element that already is an item this is the element itself.
-        let start = if element_names_an_item(&focused) {
+        // one of its items — the search results view does, and a GPU-drawn file manager's list is
+        // named after the folder it shows rather than "File list" — so the selection is where the
+        // item has to be taken from unless the focused element itself is a row. For a focused
+        // element that already is an item this is the element itself.
+        let control_type = element_control_type(&focused);
+        let is_row = control_type.is_some_and(|control_type| {
+            control_type == UIA_ListItemControlTypeId
+                || control_type == UIA_DataItemControlTypeId
+                || (gpu_drawn && control_type == UIA_TreeItemControlTypeId)
+        });
+        let start = if is_row && element_names_an_item(&focused) {
             focused
         } else {
-            selected_item_of_focused_list(&focused)?
+            selected_item_of_focused_list(&focused).unwrap_or(focused)
         };
 
         // A keyboard preview is placed from the item alone, so the text the region is
         // made of is read with it — see `item_text_box`.
-        let accept_tree_items = a_manager_frame_is_previewed(unsafe { GetForegroundWindow() });
-        walk_to_item(resolver, &start, None, true, accept_tree_items)
+        if let Some(item) = walk_to_item(resolver, &start, None, true, gpu_drawn) {
+            return Some(item);
+        }
+        // The keyboard may be on an element that names a file's path without being a list row
+        // (see `uia_item_from_point`); only a GPU-drawn listing is read that way.
+        if gpu_drawn {
+            return a_path_carrying_item(&start, element_bounds(&start)?);
+        }
+        None
     })();
     note_probe_ms(&PROBE_ITEM_SLOWEST_MS, started.elapsed());
 
     found
+}
+
+/// An item made of an element that carries a file's own path in its description, value or name —
+/// where a GPU-drawn program puts a path on an element that is no list row (a breadcrumb, a tab, a
+/// line of text). The path is the item's name, so `other_manager::item_path` answers it first.
+fn a_path_carrying_item(element: &IUIAutomationElement, bounds: RECT) -> Option<HoveredItem> {
+    let name = element_name(element).unwrap_or_default();
+    let value = element_value(element);
+    let description = element_description(element);
+    let carrier = [
+        description.as_deref(),
+        value.as_deref(),
+        Some(name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|text| resolve_media_path_from_text(text).is_some())?;
+    Some(HoveredItem {
+        index: None,
+        name: carrier.to_string(),
+        value: None,
+        description: None,
+        bounds,
+        text: None,
+        native_window: element_native_window(element),
+    })
 }
 
 /// The nearest item at or above an element, as the view reports it.
