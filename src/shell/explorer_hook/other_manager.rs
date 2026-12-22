@@ -14,8 +14,7 @@
 //! Where the program states its folder as a property of the window rather than of the item (Arke's
 //! integration API, rustyfiles' address bar) that answer is taken only when it belongs to the item's
 //! own pane: Arke's list is named after the folder it shows, and rustyfiles' address bar is the active
-//! pane's — so a dual-pane window answers for the active pane and nothing for the other side unless a
-//! path line above the item says otherwise.
+//! pane's — so a dual-pane window answers for the active pane and nothing for the other side.
 //!
 //! **Every candidate path is vouched for by the file itself** (`normalize_media_path`, through
 //! `item_path_in_folder`), so a row's name is a hint and never a path on its own. A folder that tells
@@ -631,8 +630,12 @@ pub(super) fn item_path(
     }
 
     // A search pane is the one place Arke names the file itself: its selection is the result under
-    // the cursor, as a full path.
-    if manager == Manager::Arke {
+    // the cursor, as a full path. It is the active pane's selection, so a split tab answers it only
+    // where the item is in the pane holding the keyboard focus (or there is one pane at all).
+    if manager == Manager::Arke
+        && (candidates.listboxes.len() <= 1
+            || item_is_in_focused_listbox(resolver, frame, &candidates, item.bounds))
+    {
         if let Some(path) =
             arke::the_item_arke_has_under_the_pointer(frame).and_then(normalize_media_path)
         {
