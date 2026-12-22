@@ -424,7 +424,20 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     trace.step("com");
 
     let preview_handle = std::thread::spawn(|| {
-        ui::preview_window::run_preview_window();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            ui::preview_window::run_preview_window,
+        ));
+        // **The preview loop is the viewer.** A loop that unwound out of a tick — or returned while
+        // the process was not ending — leaves a viewer process with nothing drawing, no pin it can
+        // take down and no message it will ever read, while the tray would still judge it alive by
+        // its process handle. Give its block back at rest and end the process, so the tray begins a
+        // replacement on the next hover (see `app::viewer`) and no stale pin block outlives the loop
+        // (see `seam::owner_is_alive`). The engines it held are reaped when the tray replaces it.
+        if outcome.is_err() || (RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested())
+        {
+            app::seam::release_this_block();
+            std::process::exit(101);
+        }
     });
 
     // The configuration is watched here too, though only the tray process owns manual-edit

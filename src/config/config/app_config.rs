@@ -6,13 +6,13 @@ use crate::readers::tone_map::Curve;
 
 use super::defaults::{
     DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_FPS_MAX, DEFAULT_ANIMATED_SCALE_PERCENT,
-    DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_MARK_OFFSET_Y, DEFAULT_AUDIO_VOLUME,
-    DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED, DEFAULT_CHECK_FOR_UPDATES,
+    DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_ARKE_PREVIEWS, DEFAULT_AUDIO_MARK_OFFSET_Y,
+    DEFAULT_AUDIO_VOLUME, DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED, DEFAULT_CHECK_FOR_UPDATES,
     DEFAULT_CUSTOM_PREVIEW_ENABLED, DEFAULT_DECK_CRAFT_PATH, DEFAULT_DECODE_BUDGET_GB,
     DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_ELEVATE_HAND_OFFS, DEFAULT_ENGINE_GIVE_UP_SECS,
     DEFAULT_EVERYTHING_PREVIEWS, DEFAULT_F3D_PATH, DEFAULT_FFMPEG_PATH,
-    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GRID_CRAFT_PATH, DEFAULT_HDR_EXPOSURE,
-    DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
+    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_GPUI_APP_PREVIEWS, DEFAULT_GRID_CRAFT_PATH,
+    DEFAULT_HDR_EXPOSURE, DEFAULT_HDR_TONE_MAP, DEFAULT_HOVER_DELAY_MS, DEFAULT_IMAGE_CACHE_MB,
     DEFAULT_IMAGE_DISK_CACHE_MB, DEFAULT_LANGUAGE, DEFAULT_LIBREOFFICE_PATH, DEFAULT_METADATA_C2PA,
     DEFAULT_METADATA_EXIF, DEFAULT_METADATA_ICC, DEFAULT_METADATA_IPTC,
     DEFAULT_METADATA_MAKER_NOTES, DEFAULT_METADATA_XMP, DEFAULT_MPV_PATH,
@@ -22,9 +22,9 @@ use super::defaults::{
     DEFAULT_PIN_ZOOM_BOUNCE_MS, DEFAULT_PIN_ZOOM_BOUNCE_POWER, DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS,
     DEFAULT_PREVIEW_SCALE_PERCENT, DEFAULT_Q_DIR_PREVIEWS, DEFAULT_REMEMBER_AUDIO_VOLUME,
     DEFAULT_REMEMBER_VIDEO_VOLUME, DEFAULT_RENDER_HTML, DEFAULT_RESPECT_AWAY_TIMER,
-    DEFAULT_RUN_AS_ADMINISTRATOR, DEFAULT_SAME_FILE_REHOVER_DELAY_MS, DEFAULT_SETTLING_DELAY_MS,
-    DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SOLO_PIN_MODE, DEFAULT_SPINNER_DELAY_MS,
-    DEFAULT_TEXT_DONT_PREVIEW_SECRETS, DEFAULT_TEXT_FONT_SCALE_PERCENT,
+    DEFAULT_RUN_AS_ADMINISTRATOR, DEFAULT_RUSTYFILES_PREVIEWS, DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
+    DEFAULT_SETTLING_DELAY_MS, DEFAULT_SILENT_AUTO_UPDATE, DEFAULT_SOLO_PIN_MODE,
+    DEFAULT_SPINNER_DELAY_MS, DEFAULT_TEXT_DONT_PREVIEW_SECRETS, DEFAULT_TEXT_FONT_SCALE_PERCENT,
     DEFAULT_TEXT_SCROLL_FAR_EDGE_GRACE_PIXELS, DEFAULT_TEXT_SHOW_EXTENSIONLESS, DEFAULT_TICK_MS,
     DEFAULT_TOGGLE_KEY, DEFAULT_TTC_FACE, DEFAULT_UPDATE_CHECK_HOURS, DEFAULT_VIDEO_ENGINE,
     DEFAULT_VIDEO_ENGINE_FALLBACK, DEFAULT_VIDEO_HW_ACCEL, DEFAULT_VIDEO_SCALE_PERCENT,
@@ -124,6 +124,29 @@ pub struct AppConfig {
     /// no lock, and the setting is published and read where a preview is decided instead (see
     /// `app::seam::Q_DIR_PREVIEWS`).
     pub q_dir_previews: bool,
+    /// Whether a preview is made where **rustyfiles** is showing a folder (see the `Preview Settings →
+    /// General → Enable in rustyfiles` row and `DEFAULT_RUSTYFILES_PREVIEWS`).
+    ///
+    /// Off, a rustyfiles window is no listing the app answers for and every road reads it as the
+    /// window it was before the feature: the class predicate stays the GPUI class, because a hook
+    /// callback may take no lock, and the setting is published and read where a preview is decided
+    /// instead (see `app::seam::RUSTYFILES_PREVIEWS`).
+    pub rustyfiles_previews: bool,
+    /// Whether a preview is made where **Arke** is showing a folder (see the `Preview Settings →
+    /// General → Enable in Arke` row and `DEFAULT_ARKE_PREVIEWS`).
+    ///
+    /// Off, an Arke window is no listing the app answers for and every road reads it as the window it
+    /// was before the feature: the class predicate stays Arke's own, and the setting is published and
+    /// read where a preview is decided instead (see `app::seam::ARKE_PREVIEWS`).
+    pub arke_previews: bool,
+    /// Whether a preview is made in **any other GPUI application** — the Zed editor and every other
+    /// program drawn by the same framework (see the `Preview Settings → General → Enable in GPUI App`
+    /// row and `DEFAULT_GPUI_APP_PREVIEWS`).
+    ///
+    /// Off where the app starts, because the class is every GPUI window's: on, the app tries the
+    /// generic path-and-row reader in every GPUI window it finds, and a window that names no path
+    /// answers nothing. It is published like the two above (see `app::seam::GPUI_APP_PREVIEWS`).
+    pub gpui_app_previews: bool,
     /// The key that turns the gates on or off wherever it is pressed,
     /// by the same spellings the trigger and pin keys accept.
     pub toggle_key: String,
@@ -1034,6 +1057,9 @@ impl Default for AppConfig {
             browse_dialog_preview_enabled: DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED,
             everything_previews: DEFAULT_EVERYTHING_PREVIEWS,
             q_dir_previews: DEFAULT_Q_DIR_PREVIEWS,
+            rustyfiles_previews: DEFAULT_RUSTYFILES_PREVIEWS,
+            arke_previews: DEFAULT_ARKE_PREVIEWS,
+            gpui_app_previews: DEFAULT_GPUI_APP_PREVIEWS,
             toggle_key: DEFAULT_TOGGLE_KEY.to_string(),
             toggle_key_target: DEFAULT_TOGGLE_KEY_TARGET,
             trigger_key: "alt".to_string(),

@@ -464,6 +464,15 @@ pub(crate) struct SeamFacts {
     /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
     /// reason.
     q_dir_previews: AtomicBool,
+    /// Whether a rustyfiles window is a listing the app previews a file in (see
+    /// `RUSTYFILES_PREVIEWS`), for the same reason.
+    rustyfiles_previews: AtomicBool,
+    /// Whether an Arke window is a listing the app previews a file in (see `ARKE_PREVIEWS`), for the
+    /// same reason.
+    arke_previews: AtomicBool,
+    /// Whether any other GPUI window is a listing the app previews a file in (see
+    /// `GPUI_APP_PREVIEWS`), for the same reason.
+    gpui_app_previews: AtomicBool,
     /// When the run last saw a hover, preview or pin event, in milliseconds on the machine's
     /// monotonic tick count: the clock `Engine → Away Timer` counts from (see `app::afk`).
     ///
@@ -520,6 +529,9 @@ impl SeamFacts {
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
+            rustyfiles_previews: AtomicBool::new(true),
+            arke_previews: AtomicBool::new(true),
+            gpui_app_previews: AtomicBool::new(false),
             last_activity_tick_ms: AtomicU64::new(0),
             document_viewer_up: AtomicBool::new(false),
             player_may_be_running: AtomicBool::new(false),
@@ -529,14 +541,21 @@ impl SeamFacts {
     }
 
     /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
-    fn facts_of(&'static self, pid: u32) -> Option<&'static ViewerFacts> {
+    fn facts_of_at(&'static self, pid: u32) -> Option<(usize, &'static ViewerFacts)> {
         if pid == 0 || pid == CLAIMING_OWNER {
             return None;
         }
 
         self.viewers
             .iter()
-            .find(|block| block.owner.load(Ordering::Acquire) == pid)
+            .enumerate()
+            .find(|(_, block)| block.owner.load(Ordering::Acquire) == pid)
+    }
+
+    /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
+    #[cfg(test)]
+    fn facts_of(&'static self, pid: u32) -> Option<&'static ViewerFacts> {
+        self.facts_of_at(pid).map(|(_, block)| block)
     }
 
     /// The blocks a question about the run's pin is asked of, and the ones a number the run keeps for its
@@ -555,14 +574,26 @@ impl SeamFacts {
             return blocks;
         }
 
-        for (slot, block) in blocks.iter_mut().zip(self.viewers.iter()) {
+        let mut any_claimed = false;
+        for (at, (slot, block)) in blocks.iter_mut().zip(self.viewers.iter()).enumerate() {
             let owner = block.owner.load(Ordering::Acquire);
-            *slot = (owner != 0 && owner != CLAIMING_OWNER).then_some(block);
+            if owner == 0 || owner == CLAIMING_OWNER {
+                continue;
+            }
+            any_claimed = true;
+            // **A block whose owner has gone is a viewer that crashed.** Its last published facts stay
+            // in the section — `pin_up` included — because no code in that process ran to withdraw
+            // them. Reading them would keep the pin gate up for the rest of the run (no hovers, no
+            // replacement pin window) and let a dead window's last box answer presses; the next viewer
+            // claims a block and starts at rest (see `claim_a_block`).
+            if owner_is_alive(at, owner) {
+                *slot = Some(block);
+            }
         }
 
-        // Nothing is claimed: this is a run of one process drawing its own previews, and the block it
-        // publishes into is the one every question about the run is asked of (see `the_facts`).
-        if blocks.iter().all(Option::is_none) {
+        // Nothing is claimed at all: this is a run of one process drawing its own previews, and the
+        // block it publishes into is the one every question about the run is asked of (see `the_facts`).
+        if !any_claimed {
             blocks[0] = Some(own);
         }
 
@@ -805,17 +836,64 @@ pub(crate) fn the_facts() -> &'static ViewerFacts {
 /// names below are read and written in it: an asker inside a viewer is answered with its own block,
 /// because `the_viewer_process` is that process's own pid where no viewer was noted — so a viewer that
 /// has become a window of its own still draws, wheels and keys its own preview and only stops being
-/// asked what the pointer is on.
+/// asked what the pointer is on. A serving viewer whose process has died answers nothing here: the run
+/// falls back to its own live block at rest rather than reading the dead viewer's last hover and key
+/// facts (see `owner_is_alive`).
 fn the_serving_facts() -> &'static ViewerFacts {
-    facts_of(the_viewer_process()).unwrap_or_else(the_facts)
+    let run = the_run_facts();
+    if let Some((at, block)) = run.facts_of_at(the_viewer_process()) {
+        if owner_is_alive(at, block.owner.load(Ordering::Acquire)) {
+            return block;
+        }
+    }
+    the_facts()
 }
 
-/// The block of the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
+/// How long a block's owner liveness answer is reused before the process is asked again.
+const OWNER_ALIVE_FOR_MS: u64 = 500;
+
+/// One cached liveness answer per viewer block, packed: owner pid in the low 32 bits, the answer in
+/// bit 32, and the low 31 bits of the tick it was checked at above that.
+static OWNER_ALIVE_CACHE: [AtomicU64; SEAM_VIEWERS] = [const { AtomicU64::new(0) }; SEAM_VIEWERS];
+
+/// Whether the process `owner` that claimed `at` is still running.
 ///
-/// One pointer load and a walk of the blocks, and no lock: it is asked from the hooks, which may take
-/// none (see `the_facts`).
-pub(crate) fn facts_of(pid: u32) -> Option<&'static ViewerFacts> {
-    the_run_facts().facts_of(pid)
+/// A viewer that ends normally releases its block at rest; a viewer that crashes leaves its block
+/// claimed with every last fact it published (see `SeamFacts::blocks`). The check is one `OpenProcess`
+/// and `GetExitCodeProcess` into the caller's own stack, no lock and no allocation, so a hook callback
+/// may ask it; this process's own pid is answered without a syscall. A refused open is conservatively
+/// read as alive (see `engine_processes::is_running`).
+///
+/// **The answer is cached per block for `OWNER_ALIVE_FOR_MS`**, because `the_pin_is_up`,
+/// `the_serving_facts` and the rest of the hook's tick ask it several times a second even while the
+/// machine is idle: the cache keeps that to one process query per live block per half second and no
+/// query at all for the rest.
+fn owner_is_alive(at: usize, owner: u32) -> bool {
+    if owner == 0 || owner == CLAIMING_OWNER {
+        return false;
+    }
+    if owner == std::process::id() {
+        return true;
+    }
+
+    let now = tick_millis() & 0x7fff_ffff;
+    if let Some(slot) = OWNER_ALIVE_CACHE.get(at) {
+        let packed = slot.load(Ordering::Relaxed);
+        let cached_owner = packed as u32;
+        let checked = (packed >> 33) & 0x7fff_ffff;
+        if cached_owner == owner && now.wrapping_sub(checked) & 0x7fff_ffff < OWNER_ALIVE_FOR_MS {
+            return packed & (1 << 32) != 0;
+        }
+    }
+
+    let alive = crate::app::engine_processes::is_running(owner);
+    if let Some(slot) = OWNER_ALIVE_CACHE.get(at) {
+        slot.store(
+            u64::from(owner) | (u64::from(alive) << 32) | (now << 33),
+            Ordering::Relaxed,
+        );
+    }
+    alive
 }
 
 /// The blocks of this run a question about the pin, or about a key of the pin's, is asked of: every one
@@ -824,6 +902,7 @@ pub(crate) fn facts_of(pid: u32) -> Option<&'static ViewerFacts> {
 /// **A pin is one window of this run wherever it stands**, so the tray asks every block before it
 /// answers that no pin is up, that no button is under the press or that the foreground is no pin's. A
 /// viewer asks about its own window and no other, which is why it is answered with its own block alone.
+/// A block whose owner has gone is not standing and is skipped (see `owner_is_alive`).
 fn asked_blocks() -> [Option<&'static ViewerFacts>; SEAM_VIEWERS] {
     the_run_facts().blocks(the_facts(), this_process_is_a_viewer())
 }
@@ -883,26 +962,70 @@ pub(crate) fn a_block_can_be_had() -> bool {
     the_run_facts().a_block_can_be_had()
 }
 
+/// What one of a test's two temporary blocks held before it was stood up.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct BlockSnapshot {
+    at: usize,
+    owner: u32,
+    pin_up: bool,
+    pin_window_box: u64,
+    pin_button: u64,
+    bubble: isize,
+    menu: isize,
+    pin_keys_owner: u64,
+    pin_keys_video: u64,
+    preview_hover: u32,
+}
+
 /// What a test's two temporary blocks held before it stood them up, put back when the guard goes.
 #[cfg(test)]
 struct TwoBlocksPutBack {
-    saved: [(usize, u32, bool, u64, u64, isize, isize); 2],
+    saved: [BlockSnapshot; 2],
+}
+
+#[cfg(test)]
+impl BlockSnapshot {
+    fn of(facts: &SeamFacts, at: usize) -> Self {
+        let block = &facts.viewers[at];
+        Self {
+            at,
+            owner: block.owner.load(Ordering::Acquire),
+            pin_up: block.pin_up.load(Ordering::Acquire),
+            pin_window_box: block.pin_window_box.load(Ordering::Acquire),
+            pin_button: block.pin_buttons[0].load(Ordering::Acquire),
+            bubble: block.pin_bubble_hwnd.load(Ordering::Acquire),
+            menu: block.pin_menu_hwnd.load(Ordering::Acquire),
+            pin_keys_owner: block.pin_keys_owner.load(Ordering::Acquire),
+            pin_keys_video: block.pin_keys_video.load(Ordering::Acquire),
+            preview_hover: block.preview_hover.load(Ordering::Acquire),
+        }
+    }
 }
 
 #[cfg(test)]
 impl Drop for TwoBlocksPutBack {
     fn drop(&mut self) {
         let facts = the_run_facts();
-        for (at, owner, pin_up, pin_window_box, pin_button, bubble, menu) in self.saved {
-            let block = &facts.viewers[at];
-            block.owner.store(owner, Ordering::Release);
-            block.pin_up.store(pin_up, Ordering::Release);
+        for saved in self.saved {
+            let block = &facts.viewers[saved.at];
+            block.owner.store(saved.owner, Ordering::Release);
+            block.pin_up.store(saved.pin_up, Ordering::Release);
             block
                 .pin_window_box
-                .store(pin_window_box, Ordering::Release);
-            block.pin_buttons[0].store(pin_button, Ordering::Release);
-            block.pin_bubble_hwnd.store(bubble, Ordering::Release);
-            block.pin_menu_hwnd.store(menu, Ordering::Release);
+                .store(saved.pin_window_box, Ordering::Release);
+            block.pin_buttons[0].store(saved.pin_button, Ordering::Release);
+            block.pin_bubble_hwnd.store(saved.bubble, Ordering::Release);
+            block.pin_menu_hwnd.store(saved.menu, Ordering::Release);
+            block
+                .pin_keys_owner
+                .store(saved.pin_keys_owner, Ordering::Release);
+            block
+                .pin_keys_video
+                .store(saved.pin_keys_video, Ordering::Release);
+            block
+                .preview_hover
+                .store(saved.preview_hover, Ordering::Release);
         }
     }
 }
@@ -922,18 +1045,7 @@ pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let facts = the_run_facts();
-    let saved = std::array::from_fn(|at| {
-        let block = &facts.viewers[at];
-        (
-            at,
-            block.owner.load(Ordering::Acquire),
-            block.pin_up.load(Ordering::Acquire),
-            block.pin_window_box.load(Ordering::Acquire),
-            block.pin_buttons[0].load(Ordering::Acquire),
-            block.pin_bubble_hwnd.load(Ordering::Acquire),
-            block.pin_menu_hwnd.load(Ordering::Acquire),
-        )
-    });
+    let saved = std::array::from_fn(|at| BlockSnapshot::of(facts, at));
     let _put_back = TwoBlocksPutBack { saved };
 
     facts.viewers[0].owner.store(0x00DE_AD01, Ordering::Release);
@@ -949,7 +1061,9 @@ pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
         .pin_menu_hwnd
         .store(0x1A0A, Ordering::Release);
 
-    facts.viewers[1].owner.store(0x00DE_AD02, Ordering::Release);
+    facts.viewers[1]
+        .owner
+        .store(std::process::id(), Ordering::Release);
     facts.viewers[1].pin_up.store(true, Ordering::Release);
     facts.viewers[1]
         .pin_window_box
@@ -3282,9 +3396,11 @@ pub(crate) static PIN_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_up);
 
 /// Whether a preview is pinned, answered without a lock and without waiting for one (see `PIN_UP`).
 ///
-/// **Every block is asked**, because a pin is one window of the run's wherever it stands: a pin
+/// **Every live block is asked**, because a pin is one window of the run's wherever it stands: a pin
 /// detached into a window of its own still holds the hovers back, and a viewer that took its place in
-/// the ring is a viewer with no pin on screen.
+/// the ring is a viewer with no pin on screen. A block whose viewer process has gone is no block at
+/// all (see `SeamFacts::blocks`), so a viewer that crashed with its pin up cannot hold every preview
+/// back for the rest of the run.
 pub(crate) fn the_pin_is_up() -> bool {
     the_pin_block().is_some()
 }
@@ -4259,6 +4375,9 @@ pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
         || a_dialog_is_previewed(hwnd)
         || an_everything_is_previewed(hwnd)
         || a_q_dir_is_previewed(hwnd)
+        || an_arke_is_previewed(hwnd)
+        || a_rustyfiles_is_previewed(hwnd)
+        || a_gpui_app_is_previewed(hwnd)
 }
 
 /// Whether `hwnd` is a browse dialog the app previews in right now — the dialog half of
@@ -4375,6 +4494,94 @@ pub(crate) fn q_dir_previews() -> bool {
 /// `a_listing_is_previewed` (see `explorer_hook::q_dir`, which is the only road that may read its panes).
 pub(crate) fn a_q_dir_is_previewed(hwnd: HWND) -> bool {
     q_dir_previews() && crate::shell::window_classes::q_dir_class_matches(hwnd)
+}
+
+/// Whether a preview is made where **rustyfiles** is showing a folder (`Preview Settings → General →
+/// Enable in rustyfiles`), published for every road that may take no lock.
+///
+/// **The window class is not this question**, because rustyfiles draws in a stock GPUI window class
+/// shared with the Zed editor and every other GPUI program: the class is what tells a GPUI window from
+/// another program's, and the process image (`rustyfiles.exe`) is what tells rustyfiles from the rest of
+/// them. The process lookup is one `OpenProcess` and one `QueryFullProcessImageNameW` into this
+/// function's own stack buffer, no lock and no allocation, so a low-level hook may ask it; off, a
+/// rustyfiles window is the window it was before the feature (see `RUSTYFILES_PREVIEWS`).
+pub(crate) static RUSTYFILES_PREVIEWS: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.rustyfiles_previews);
+
+/// Tell every road that may take no lock whether a rustyfiles window is a listing the app answers for
+/// (see `RUSTYFILES_PREVIEWS`).
+pub(crate) fn publish_rustyfiles_previews(enabled: bool) {
+    RUSTYFILES_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether a rustyfiles window is a listing the app answers for, as it was last published (see
+/// `RUSTYFILES_PREVIEWS`).
+pub(crate) fn rustyfiles_previews() -> bool {
+    RUSTYFILES_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is a rustyfiles window the app previews in right now: the GPUI window class and the
+/// `rustyfiles.exe` process behind it (see `window_classes::gpui_class_matches` and
+/// `window_classes::window_process_image_matches`).
+pub(crate) fn a_rustyfiles_is_previewed(hwnd: HWND) -> bool {
+    rustyfiles_previews()
+        && crate::shell::window_classes::gpui_class_matches(hwnd)
+        && crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
+}
+
+/// Whether a preview is made where **Arke** is showing a folder (`Preview Settings → General → Enable in
+/// Arke`), published for every road that may take no lock.
+///
+/// Arke's window class (`ArkeWindow`) is its own, so the class is the whole of the test and the setting
+/// is read beside it; off, an Arke window is the window it was before the feature (see
+/// `ARKE_PREVIEWS`).
+pub(crate) static ARKE_PREVIEWS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.arke_previews);
+
+/// Tell every road that may take no lock whether an Arke window is a listing the app answers for (see
+/// `ARKE_PREVIEWS`).
+pub(crate) fn publish_arke_previews(enabled: bool) {
+    ARKE_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether an Arke window is a listing the app answers for, as it was last published (see
+/// `ARKE_PREVIEWS`).
+pub(crate) fn arke_previews() -> bool {
+    ARKE_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is an Arke frame the app previews in right now (see `window_classes::arke_class_matches`).
+pub(crate) fn an_arke_is_previewed(hwnd: HWND) -> bool {
+    arke_previews() && crate::shell::window_classes::arke_class_matches(hwnd)
+}
+
+/// Whether a preview is made in **any other GPUI application** (`Preview Settings → General → Enable in
+/// GPUI App`), published for every road that may take no lock.
+///
+/// **The GPUI window class is shared by every GPUI program**, so this switch is the one that says the
+/// generic path reader is tried in a window that is not rustyfiles's: on, a GPUI window whose process is
+/// not `rustyfiles.exe` is a listing the generic reader is pointed at, and a window that names no path
+/// answers nothing. Off where the app starts (see `GPUI_APP_PREVIEWS`).
+pub(crate) static GPUI_APP_PREVIEWS: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.gpui_app_previews);
+
+/// Tell every road that may take no lock whether any other GPUI window is a listing the app answers for
+/// (see `GPUI_APP_PREVIEWS`).
+pub(crate) fn publish_gpui_app_previews(enabled: bool) {
+    GPUI_APP_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether any other GPUI window is a listing the app answers for, as it was last published (see
+/// `GPUI_APP_PREVIEWS`).
+pub(crate) fn gpui_app_previews() -> bool {
+    GPUI_APP_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is a GPUI window the app previews in right now through the generic reader: the GPUI
+/// window class and a process that is not `rustyfiles.exe` (see `window_classes::gpui_class_matches`).
+pub(crate) fn a_gpui_app_is_previewed(hwnd: HWND) -> bool {
+    gpui_app_previews()
+        && crate::shell::window_classes::gpui_class_matches(hwnd)
+        && !crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
 }
 
 /// The keys a standing pin answers, as the commands they mean.
@@ -4853,6 +5060,107 @@ mod tests {
             assert!(pin_button_covers((live.0 + 1, live.1 + 1)));
             assert!(!pin_button_covers((stale.0 + 1, stale.1 + 1)));
         });
+    }
+
+    /// **A crashed viewer's pin block no longer keeps the pin gate up or answers presses.** A viewer
+    /// that dies with a pin standing leaves its block claimed with `pin_up` set and the last box,
+    /// buttons, windows, key owner and hover facts it published — no code ran in the dead process to
+    /// withdraw them. Read as facts of the run, that pin held every hover back and refused every pin
+    /// press for the rest of the session; only the blocks of live processes answer, so the next hover
+    /// is previewed again and a new pin can be taken up, and the crashed viewer's block is reclaimable
+    /// by a replacement viewer.
+    #[test]
+    fn a_crashed_viewers_pin_block_no_longer_holds_the_pin_gate_or_answers_presses() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
+        let _input = the_input_facts();
+        let facts = the_run_facts();
+
+        // A real process that has ended, so the liveness answer is the machine's own.
+        let mut short_lived = crate::app::engine_processes::hidden_command(
+            std::env::current_exe().expect("this test's own binary"),
+        )
+        .arg("--exact")
+        .arg("no_test_of_that_name")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a process that exits at once");
+        let crashed = short_lived.id();
+        let _ = short_lived.wait();
+        assert!(
+            !crate::app::engine_processes::is_running(crashed),
+            "the viewer process is gone"
+        );
+
+        let saved = std::array::from_fn(|at| BlockSnapshot::of(facts, at));
+        let _put_back = TwoBlocksPutBack { saved };
+        let previous_viewer = THE_VIEWER.swap(crashed, Ordering::AcqRel);
+        let _viewer_put_back = ViewerPutBack(previous_viewer);
+
+        // This process's own block is alive and at rest.
+        let own = &facts.viewers[0];
+        own.owner.store(std::process::id(), Ordering::Release);
+        own.pin_up.store(false, Ordering::Release);
+        own.pin_window_box.store(NO_REGION, Ordering::Release);
+        own.pin_buttons[0].store(NO_REGION, Ordering::Release);
+        own.pin_bubble_hwnd.store(0, Ordering::Release);
+        own.pin_menu_hwnd.store(0, Ordering::Release);
+        own.pin_keys_owner.store(0, Ordering::Release);
+        own.pin_keys_video.store(0, Ordering::Release);
+        own.preview_hover.store(0, Ordering::Release);
+
+        // The crashed viewer's block still says a pin stands, with the last window, button, key and
+        // hover facts it published.
+        let dead = &facts.viewers[1];
+        let stale_box = pack_a_box(Some((100, 100, 300, 200)));
+        dead.owner.store(crashed, Ordering::Release);
+        dead.pin_up.store(true, Ordering::Release);
+        dead.pin_window_box.store(stale_box, Ordering::Release);
+        dead.pin_buttons[0].store(stale_box, Ordering::Release);
+        dead.pin_bubble_hwnd.store(0x1B0B, Ordering::Release);
+        dead.pin_menu_hwnd.store(0x1A0A, Ordering::Release);
+        dead.pin_keys_owner.store(0xAB00, Ordering::Release);
+        dead.pin_keys_video.store(0xAB01, Ordering::Release);
+        dead.preview_hover.store(1, Ordering::Release);
+
+        assert!(
+            !the_pin_is_up(),
+            "a pin published by a dead viewer is no pin standing"
+        );
+        assert_eq!(
+            preview_window_rect(),
+            None,
+            "and its last box is no pin's box"
+        );
+        assert!(
+            !pin_button_covers((150, 150)),
+            "nor are its last buttons the pin's buttons"
+        );
+        assert_eq!(the_bubble_window(), 0, "nor is its bubble the pin's bubble");
+        assert_eq!(the_menu_window(), 0, "nor its menu the pin's menu");
+        assert_eq!(
+            PIN_KEYS_OWNER.load(Ordering::Acquire),
+            0,
+            "the serving facts fall back to the live block, not the dead viewer's key owner"
+        );
+        assert!(
+            !cursor_preview_hover().any(),
+            "and the dead viewer's last hover is not the run's hover"
+        );
+        assert!(
+            facts.a_block_can_be_had(),
+            "the crashed viewer's block can be claimed by a replacement viewer"
+        );
+    }
+
+    /// Put the process-local viewer pid back when a test that names one is done.
+    struct ViewerPutBack(u32);
+
+    impl Drop for ViewerPutBack {
+        fn drop(&mut self) {
+            note_the_viewer_process(self.0);
+        }
     }
 
     /// **Releasing a viewer's block leaves nothing of the viewer's pin behind.** The block goes

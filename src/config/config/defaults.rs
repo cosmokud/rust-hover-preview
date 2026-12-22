@@ -268,6 +268,32 @@ pub const DEFAULT_EVERYTHING_PREVIEWS: bool = true;
 /// the hook reads stays Q-Dir's class, and it is the preview that is not made there (see
 /// `q_dir_class_matches` and `a_listing_is_previewed`).
 pub const DEFAULT_Q_DIR_PREVIEWS: bool = true;
+/// Whether a preview is made where **rustyfiles** (github.com/gelenmedya/rustyfiles) is showing a
+/// folder, hovered or walked with the keyboard.
+///
+/// It is on where the app starts: rustyfiles is a GPUI file manager that draws its rows itself and
+/// exposes them through AccessKit/UI Automation, so a row of it is a file as surely as a row of a
+/// folder view is. Off, its windows are no listing at all and the app behaves exactly as it did
+/// before rustyfiles was one (see `gpui_class_matches`, `window_process_image_matches` and
+/// `a_listing_is_previewed`).
+pub const DEFAULT_RUSTYFILES_PREVIEWS: bool = true;
+/// Whether a preview is made where **Arke** (github.com/Koimsurai/Arke) is showing a folder, hovered or
+/// walked with the keyboard.
+///
+/// It is on where the app starts, for the reason rustyfiles' is: Arke draws its rows with GPUI and
+/// exposes them through AccessKit/UI Automation, and its window class is its own (`ArkeWindow`). Off,
+/// Arke's windows are no listing at all and the app behaves exactly as it did before Arke was one.
+pub const DEFAULT_ARKE_PREVIEWS: bool = true;
+/// Whether a preview is made in **any other GPUI application** — the Zed editor and every program built
+/// on the same GPU-drawn UI framework, whose window class is stock GPUI's (`Zed::Window`) or rf-gpui's
+/// (`GPUI::Window`).
+///
+/// It is off where the app starts: the class is every GPUI window's, so turning it on points UI
+/// Automation at programs that are not file managers, and what a generic GPUI window offers a hover
+/// is a row name and a path bar that may or may not be there. It is the switch a user turns on when a
+/// GPUI program they use exposes the file path of the row under the pointer (see
+/// `gpui_class_matches` and `a_listing_is_previewed`).
+pub const DEFAULT_GPUI_APP_PREVIEWS: bool = false;
 /// The key that turns the gates on or off wherever it is pressed. F7 by default,
 /// so the switch has a shortcut without taking a key another program may be using.
 pub const DEFAULT_TOGGLE_KEY: &str = "f7";

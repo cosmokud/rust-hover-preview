@@ -158,6 +158,7 @@ fn a_dialog_item(name: &str) -> HoveredItem {
         index: None,
         name: name.to_string(),
         value: None,
+        description: None,
         bounds: RECT {
             left: 0,
             top: 0,
@@ -166,5 +167,6 @@ fn a_dialog_item(name: &str) -> HoveredItem {
         },
         text: None,
         native_window: 0,
+        active_pane_vouched: false,
     }
 }

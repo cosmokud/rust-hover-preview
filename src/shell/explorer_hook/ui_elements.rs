@@ -90,9 +90,8 @@ pub(super) fn uia_item_from_point(
     point: POINT,
     measure_content: bool,
 ) -> Option<HoveredItem> {
-    if let Some(frame) = the_everything_frame_of(
-        crate::shell::window_classes::the_window_under_the_point(point),
-    ) {
+    let under = crate::shell::window_classes::the_window_under_the_point(point);
+    if let Some(frame) = the_everything_frame_of(under) {
         return row_at(resolver, frame, point).map(|row| row.item());
     }
 
@@ -106,6 +105,7 @@ pub(super) fn uia_item_from_point(
     let automation = resolver.automation.as_ref()?;
     let cache = resolver.cache.as_ref()?;
     note_probe(&PROBE_ITEM_WALKS);
+    let gpu_drawn = a_manager_frame_is_previewed(under);
 
     // Timed from the first crossing to the last — the element is asked of the view's
     // provider and the walk climbs from it — and timed around the early answers too,
@@ -113,7 +113,29 @@ pub(super) fn uia_item_from_point(
     let started = Instant::now();
     let found = (|| {
         let element = unsafe { automation.ElementFromPointBuildCache(point, cache) }.ok()?;
-        walk_to_item(resolver, &element, Some(point), measure_content)
+        if let Some(item) =
+            walk_to_item(resolver, &element, Some(point), measure_content, gpu_drawn)
+        {
+            return Some(item);
+        }
+        // **A GPU-drawn program may put a file's own path on an element that is no list row** — a
+        // breadcrumb, a tab, a line of text. Where the row walk found nothing, the element under the
+        // pointer itself is read for a path, and an element that names one is the item. Only in a
+        // GPU-drawn listing: Explorer's chrome is full of text, and none of it is a file to preview.
+        if !gpu_drawn {
+            return None;
+        }
+        let bounds = element_bounds(&element)?;
+        if bounds.left >= bounds.right
+            || bounds.top >= bounds.bottom
+            || point.x < bounds.left
+            || point.x >= bounds.right
+            || point.y < bounds.top
+            || point.y >= bounds.bottom
+        {
+            return None;
+        }
+        a_path_carrying_item(&element, bounds)
     })();
     note_probe_ms(&PROBE_ITEM_SLOWEST_MS, started.elapsed());
 
@@ -146,26 +168,92 @@ pub(super) fn uia_item_from_focus(resolver: &mut ItemResolver) -> Option<Hovered
     note_probe(&PROBE_ITEM_WALKS);
 
     let started = Instant::now();
-    let found = (|| {
-        let focused = unsafe { automation.GetFocusedElementBuildCache(cache) }.ok()?;
+    let foreground = unsafe { GetForegroundWindow() };
+    let gpu_drawn = a_manager_frame_is_previewed(foreground);
+    let mut path_carrier = None;
+    let mut root_focused = false;
+    let found = {
+        let focused = unsafe { automation.GetFocusedElementBuildCache(cache) }.ok();
+        focused.and_then(|focused| {
+            // A view can report the list itself as focused while the focus it draws is on
+            // one of its items — the search results view does, and a GPU-drawn file manager's list is
+            // named after the folder it shows rather than "File list" — so the selection is where the
+            // item has to be taken from unless the focused element itself is a row. For a focused
+            // element that already is an item this is the element itself.
+            let control_type = element_control_type(&focused);
+            root_focused = control_type == Some(UIA_WindowControlTypeId);
+            let is_row = control_type.is_some_and(|control_type| {
+                control_type == UIA_ListItemControlTypeId
+                    || control_type == UIA_DataItemControlTypeId
+                    || (gpu_drawn && control_type == UIA_TreeItemControlTypeId)
+            });
+            let start = if is_row && element_names_an_item(&focused) {
+                focused
+            } else {
+                selected_item_of_focused_list(&focused).unwrap_or(focused)
+            };
 
-        // A view can report the list itself as focused while the focus it draws is on
-        // one of its items — the search results view does — and a list's name is not a
-        // file's, so the selection is where the item has to be taken from. For a
-        // focused element that already is an item this is the element itself.
-        let start = if element_names_an_item(&focused) {
-            focused
-        } else {
-            selected_item_of_focused_list(&focused)?
-        };
-
-        // A keyboard preview is placed from the item alone, so the text the region is
-        // made of is read with it — see `item_text_box`.
-        walk_to_item(resolver, &start, None, true)
-    })();
+            // A keyboard preview is placed from the item alone, so the text the region is
+            // made of is read with it — see `item_text_box`.
+            if let Some(item) = walk_to_item(resolver, &start, None, true, gpu_drawn) {
+                return Some(item);
+            }
+            if gpu_drawn {
+                path_carrier = Some(start);
+            }
+            None
+        })
+    };
+    let found = found.or_else(|| {
+        if !gpu_drawn {
+            return None;
+        }
+        // **A GPU-drawn program may keep its keyboard focus on the window root**, because the
+        // focused element has no accessible role (rustyfiles draws keyboard focus on a plain
+        // container): UIA names the root and the row's active descendant is never exposed, while
+        // the file-list pane's Selection pattern still names the selected row. Only the root is
+        // read this way; a focused control of the window's own (an address or filter box) is not a
+        // file list's row and answers nothing here.
+        if root_focused {
+            if let Some(item) = other_manager::selected_item_in_gpu_frame(resolver, foreground) {
+                return Some(item);
+            }
+        }
+        // The keyboard may be on an element that names a file's path without being a list row
+        // (see `uia_item_from_point`); only a GPU-drawn listing is read that way.
+        let start = path_carrier?;
+        a_path_carrying_item(&start, element_bounds(&start)?)
+    });
     note_probe_ms(&PROBE_ITEM_SLOWEST_MS, started.elapsed());
 
     found
+}
+
+/// An item made of an element that carries a file's own path in its description, value or name —
+/// where a GPU-drawn program puts a path on an element that is no list row (a breadcrumb, a tab, a
+/// line of text). The path is the item's name, so `other_manager::item_path` answers it first.
+fn a_path_carrying_item(element: &IUIAutomationElement, bounds: RECT) -> Option<HoveredItem> {
+    let name = element_name(element).unwrap_or_default();
+    let value = element_value(element);
+    let description = element_description(element);
+    let carrier = [
+        description.as_deref(),
+        value.as_deref(),
+        Some(name.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|text| resolve_media_path_from_text(text).is_some())?;
+    Some(HoveredItem {
+        index: None,
+        name: carrier.to_string(),
+        value: None,
+        description: None,
+        bounds,
+        text: None,
+        native_window: element_native_window(element),
+        active_pane_vouched: false,
+    })
 }
 
 /// The nearest item at or above an element, as the view reports it.
@@ -179,13 +267,20 @@ pub(super) fn walk_to_item(
     start: &IUIAutomationElement,
     point: Option<POINT>,
     measure_content: bool,
+    accept_tree_items: bool,
 ) -> Option<HoveredItem> {
     let cache = resolver.cache.as_ref()?;
     let walker = resolver.walker.as_ref()?;
     let mut element = start.clone();
 
     for _ in 0..=POINTER_ITEM_ANCESTOR_LIMIT {
-        if let Some(mut item) = item_from_element(resolver, &element, point, measure_content) {
+        if let Some(mut item) = item_from_element(
+            resolver,
+            &element,
+            point,
+            measure_content,
+            accept_tree_items,
+        ) {
             // An item's box is the place its content is drawn, which for an item that has
             // been scrolled partly out of the view is not the place the view shows it: the
             // box carries on behind the toolbar above and past the edge of the window
@@ -267,9 +362,16 @@ pub(super) fn item_from_element(
     element: &IUIAutomationElement,
     point: Option<POINT>,
     measure_content: bool,
+    accept_tree_items: bool,
 ) -> Option<HoveredItem> {
     let control_type = element_control_type(element)?;
-    if control_type != UIA_ListItemControlTypeId && control_type != UIA_DataItemControlTypeId {
+    let is_item = control_type == UIA_ListItemControlTypeId
+        || control_type == UIA_DataItemControlTypeId
+        // A GPU-drawn file manager may draw its rows as a tree (a project panel, a folder tree):
+        // a tree item is a row there. Only there — Explorer's own navigation tree is a tree of
+        // folders, not the folder view's rows, and it is never answered as an item.
+        || (accept_tree_items && control_type == UIA_TreeItemControlTypeId);
+    if !is_item {
         return None;
     }
 
@@ -301,9 +403,11 @@ pub(super) fn item_from_element(
         index: element_item_index(element, resolver.item_index_property),
         name: element_name(element).unwrap_or_default().trim().to_string(),
         value: element_value(element),
+        description: element_description(element),
         bounds,
         text,
         native_window: element_native_window(element),
+        active_pane_vouched: false,
     })
 }
 
@@ -449,6 +553,36 @@ pub(super) fn element_name(element: &IUIAutomationElement) -> Option<String> {
             .or_else(|_| element.CurrentName())
             .ok()
             .map(|name| name.to_string())
+    }
+}
+
+/// The element's full description, which is where an AccessKit provider puts what a GPUI element
+/// passed to `aria_description` — rustyfiles' address group names its folder there. Read from the
+/// batched cache first and from the provider otherwise, like `element_name`.
+pub(super) fn element_description(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let value = element
+            .GetCachedPropertyValue(UIA_FullDescriptionPropertyId)
+            .or_else(|_| element.GetCurrentPropertyValue(UIA_FullDescriptionPropertyId))
+            .ok()?;
+        windows::core::BSTR::try_from(&value)
+            .ok()
+            .map(|description| description.to_string())
+            .filter(|description| !description.trim().is_empty())
+    }
+}
+
+/// The element's ARIA role (`"listbox"`, `"list"`, `"button"`, ...), which is where AccessKit
+/// keeps the difference between a `Role::ListBox` and a `Role::List`: both map to UIA's one List
+/// control type, and the file lists of a GPU-drawn window are the listboxes.
+pub(super) fn element_aria_role(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        element
+            .CachedAriaRole()
+            .or_else(|_| element.CurrentAriaRole())
+            .ok()
+            .map(|role| role.to_string())
+            .filter(|role| !role.trim().is_empty())
     }
 }
 
