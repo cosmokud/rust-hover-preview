@@ -379,6 +379,50 @@ fn the_loop_s_own_cadence_is_the_slowest_thing_it_does() {
     );
 }
 
+/// A pinned window nothing is asking anything of sleeps until a message or a wake, rather than
+/// keeping the short pinned cadence that makes a hand's chrome and hover instant.
+///
+/// The short cadence is what a pin with the pointer near it, a strip or a button hovered, a panel or
+/// a tooltip or a menu up, a caret blinking or a question pending keeps; an idle picture pin has none
+/// of those, and ten detached windows left standing were twenty wakeups a second each for nothing.
+#[test]
+fn an_idle_pin_sleeps_until_something_asks_it() {
+    let pinned_cadence = wait_before_the_next_tick(false, false, true);
+    assert_eq!(pinned_cadence, STATIC_PIN_WAIT_MS);
+
+    assert_eq!(
+        the_wait_a_tick_takes(pinned_cadence, false, true, false, false),
+        STATIC_PIN_IDLE_WAIT_MS,
+        "a pin with nothing asked of it sleeps for the idle ceiling"
+    );
+    assert_eq!(
+        the_wait_a_tick_takes(pinned_cadence, false, true, false, true),
+        pinned_cadence,
+        "a pin the pointer or a clock is asking about keeps the short cadence"
+    );
+    assert_eq!(
+        the_wait_a_tick_takes(pinned_cadence, false, true, true, false),
+        pinned_cadence,
+        "and so does one with a question pending on another thread"
+    );
+    assert_eq!(
+        the_wait_a_tick_takes(FRAME_WAIT_MS, true, true, false, false),
+        FRAME_WAIT_MS,
+        "something moving keeps the frame cadence it was handed"
+    );
+    assert_eq!(
+        the_wait_a_tick_takes(STATIC_WAIT_MS, false, false, false, false),
+        STATIC_WAIT_MS,
+        "a hover's own wait is not a pin's to change"
+    );
+    const {
+        assert!(
+            STATIC_PIN_IDLE_WAIT_MS < 3000,
+            "the idle ceiling is under the Explorer hook's three-second stall bound"
+        )
+    };
+}
+
 /// A static tick skips the media lock, and the four things that stop it are each a way the
 /// hint can be wrong.
 ///

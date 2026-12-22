@@ -1106,6 +1106,19 @@ pub(super) struct PinTooltip {
 pub(super) const PIN_TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 impl PinTooltip {
+    /// Whether a name is being waited for or is on the screen: a button or a written part the
+    /// pointer is resting on, or one whose words are showing (see `refresh_with_text`).
+    ///
+    /// It is the one thing about a tooltip the loop has to keep a clock for: the delay before the
+    /// words appear and the tick that puts them away when the pointer leaves (see
+    /// `the_pin_asks_the_pointer`).
+    pub(super) fn is_asking(&self) -> bool {
+        self.button.is_some()
+            || self.shown.is_some()
+            || self.text.is_some()
+            || self.text_shown.is_some()
+    }
+
     /// Ask what the caption should be saying, answering whether that is a change — which is the
     /// whole of what a name costs, since a caption is either painting one or not.
     ///

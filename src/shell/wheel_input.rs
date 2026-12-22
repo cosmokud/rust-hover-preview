@@ -326,6 +326,12 @@ pub(crate) unsafe extern "system" fn wheel_hook_proc(
                 if !detached {
                     note_a_pointer_move(info.pt);
                 }
+                // And whether the pointer has come near a standing pin or left it, which is what
+                // tells a loop that is sleeping between ticks to wake and ask the pin's chrome
+                // again: the hook is the one thing of ours that sees the pointer while it is over
+                // nobody of ours, and a hand arriving at the edge of a pin is just such a move
+                // (see `note_the_pointer_near_a_pin`).
+                crate::ui::preview_window::note_the_pointer_near_a_pin((info.pt.x, info.pt.y));
             }
             // A press, and not the pin key's button: the button a pin key names is a press that raises or
             // lowers the pin, and a demotion on it would be the key answering twice (see `note_a_press`).

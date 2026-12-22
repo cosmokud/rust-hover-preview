@@ -403,7 +403,7 @@ pub fn run_preview_window() {
         // time the region was published and the shape it was published for, so a
         // static preview republishes at most twice a second plus on transitions.
         let mut last_hold_publish = Instant::now() - Duration::from_secs(10);
-        let mut last_hold_key = (false, false, false, 0u64);
+        let mut last_hold_key = (false, false, false, 0u64, None);
         // When the screen was last empty, and whether this empty spell's idle GDI surfaces were
         // already given back: the short release that runs beside the away timer rather than
         // waiting for it (see `IDLE_SURFACES_AFTER` and `release_idle_surfaces`).
@@ -6461,6 +6461,11 @@ pub fn run_preview_window() {
                 pending_load.is_some(),
                 pinned(),
                 current_generation,
+                // A pinned window's own box is part of the key as well: a pin carried or resized
+                // under a hand that did not move is a box the hold region has to be told about on
+                // the tick that sees it, rather than at the heartbeat a tick that is otherwise
+                // idle would now sleep out (see `the_wait_a_tick_takes`).
+                pinned_window_box().map(|(window, _, _)| window),
             );
             let heartbeat_due =
                 last_hold_publish.elapsed() >= Duration::from_millis(POINTER_HOLD_HEARTBEAT_MS);
@@ -6548,15 +6553,36 @@ pub fn run_preview_window() {
                 // its flush are only as smooth as the ticks they land on, and the pin's own wait is
                 // four times the frame's (see `pin_volume_is_moving`). A pace is the same thing one
                 // control along, and for the same reason (see `pin_fps_is_moving`).
-                let mut wait_ms = wait_before_the_next_tick(
-                    false,
-                    media_dynamic_hint
-                        || tick_has_wait
-                        || travelling
-                        || panning
-                        || pin_volume_is_moving()
-                        || pin_fps_is_moving(),
+                let moving = media_dynamic_hint
+                    || tick_has_wait
+                    || travelling
+                    || panning
+                    || pin_volume_is_moving()
+                    || pin_fps_is_moving();
+                // A question already out on another thread or in an engine's folder is one the
+                // next tick is waiting to take the answer of — a frame being laid out again, a
+                // swap held for a player's first frame, a probe, a page — so a pin keeps its short
+                // cadence while one stands rather than sleeping through the answer.
+                let pending = pin_relayout.is_some()
+                    || pin_swap_hold.is_some()
+                    || video_probe.is_some()
+                    || page_render_pending.is_some()
+                    // A grace the loop is counting down — a pick's front, a cold press's owed
+                    // promotion, a repin's — is a deadline the next tick has to come back for.
+                    || pin_front_owed.is_some()
+                    || cold_promote_owed.is_some()
+                    || repin_owed.is_some();
+                // **A pin nothing is asking anything of sleeps until it is asked.** The short pinned
+                // ceiling is what keeps a hand's chrome and hover instant; a window with no pointer
+                // near it and nothing open has none of that to answer, and the idle ceiling is what
+                // stops ten detached windows waking twenty times a second for nothing (see
+                // `the_wait_a_tick_takes` and `the_pin_asks_the_pointer`).
+                let mut wait_ms = the_wait_a_tick_takes(
+                    wait_before_the_next_tick(false, moving, pinned()),
+                    moving,
                     pinned(),
+                    pending,
+                    pinned() && !moving && !pending && the_pin_asks_the_pointer(),
                 );
                 if custom_preview::is_settling() {
                     wait_ms = wait_ms.min(FRAME_WAIT_MS);

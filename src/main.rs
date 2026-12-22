@@ -401,9 +401,13 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     if !app::seam::join_the_seam_section(tray) {
         return;
     }
-    // And the rings are the road from here on: every hover, every pin and every notice crosses there
+    // The rings are the road from here on: every hover, every pin and every notice crosses there
     // rather than through a channel of this process's own.
     app::seam::carry_messages_in_the_rings();
+    // And this viewer's own wake event is made before anything can be asked to wake it — the tray
+    // opens it by name when a key it swallowed is counted into this window's block (see
+    // `app::seam::wake_the_viewer_of`).
+    app::seam::note_the_viewers_wake_event();
     trace.step("seam section");
 
     configure_dpi_awareness();

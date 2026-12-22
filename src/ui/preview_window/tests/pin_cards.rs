@@ -3000,6 +3000,96 @@ fn a_pins_chrome_is_asked_for_one_strip_at_a_time() {
     assert_eq!(pin_chrome_near(&playing, Some((300, 100))), (true, false));
 }
 
+/// The near answer the loop keeps its short cadence for is the chrome's own bands and nothing else:
+/// a pointer near the top or the bottom of the pin, where a strip is drawn, and not one resting in
+/// the middle of the picture, which is asking the pin for nothing.
+#[test]
+fn the_pointer_is_near_a_pin_only_at_the_ends_its_chrome_stands_at() {
+    let window = (100, 100, 500, 400);
+    assert!(pointer_is_near_the_pin_box(window, (300, 100)));
+    assert!(pointer_is_near_the_pin_box(
+        window,
+        (300, 100 - POINTER_NEAR_PIN_PIXELS)
+    ));
+    assert!(pointer_is_near_the_pin_box(
+        window,
+        (300, 400 + POINTER_NEAR_PIN_PIXELS)
+    ));
+    assert!(pointer_is_near_the_pin_box(
+        window,
+        (100 - POINTER_NEAR_PIN_PIXELS, 100)
+    ));
+    assert!(
+        !pointer_is_near_the_pin_box(window, (300, 250)),
+        "the middle of the picture asks the pin for nothing"
+    );
+    assert!(!pointer_is_near_the_pin_box(
+        window,
+        (300, 100 - POINTER_NEAR_PIN_PIXELS - 1)
+    ));
+    assert!(!pointer_is_near_the_pin_box(
+        window,
+        (500 + POINTER_NEAR_PIN_PIXELS + 1, 100)
+    ));
+}
+
+/// A pinned picture at rest asks the pointer for nothing: its chrome hidden, no button hovered, no
+/// tooltip, panel, menu or drag up means the loop has nothing to poll and may sleep until a message
+/// or a wake arrives. Each thing that is asked of the pointer is what keeps the short cadence.
+#[test]
+fn an_idle_pin_asks_the_pointer_for_nothing() {
+    let mut pin = overlay_pin((100, 100, 500, 400), PinChrome::hidden());
+    assert!(
+        !a_pin_asks_the_pointer(&pin),
+        "a pin with nothing asked of it asks the pointer for nothing"
+    );
+
+    pin.chrome.caption = true;
+    assert!(
+        a_pin_asks_the_pointer(&pin),
+        "a strip a hand asked for is a strip the loop has to notice leaving"
+    );
+    pin.chrome.caption = false;
+
+    pin.hovered = Some(pin_chrome::CaptionButton::Close);
+    assert!(a_pin_asks_the_pointer(&pin), "a button under the pointer");
+    pin.hovered = None;
+
+    pin.tooltip.button = Some(pin_chrome::CaptionButton::Close);
+    assert!(a_pin_asks_the_pointer(&pin), "a name being waited for");
+    pin.tooltip.button = None;
+    pin.tooltip.shown = Some(pin_chrome::CaptionButton::Close);
+    assert!(a_pin_asks_the_pointer(&pin), "a name on the screen");
+    pin.tooltip.shown = None;
+
+    pin.volume.open = true;
+    assert!(a_pin_asks_the_pointer(&pin), "an open volume panel");
+    pin.volume.open = false;
+
+    pin.fps.open = true;
+    assert!(a_pin_asks_the_pointer(&pin), "an open pace panel");
+    pin.fps.open = false;
+
+    pin.menu.open = true;
+    assert!(a_pin_asks_the_pointer(&pin), "an open menu");
+    pin.menu.open = false;
+
+    pin.dragging = Some(PinDrag {
+        from: (300, 200),
+        window: (100, 100, 500, 400),
+        action: PinDragAction::Move,
+        delivered: true,
+        carried: (300, 200),
+    });
+    assert!(a_pin_asks_the_pointer(&pin), "a drag under the hand");
+    pin.dragging = None;
+
+    assert!(
+        !a_pin_asks_the_pointer(&pin),
+        "and once the hand is gone it asks the pointer for nothing again"
+    );
+}
+
 #[test]
 fn a_pins_chrome_is_shown_and_hidden_by_where_the_pointer_is() {
     let _room = the_room_to_itself();

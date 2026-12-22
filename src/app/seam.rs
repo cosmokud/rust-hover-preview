@@ -54,14 +54,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, ResetEvent, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
+    CreateEventW, GetCurrentProcessId, OpenEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject, EVENT_MODIFY_STATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, MSG, MWMO_INPUTAVAILABLE,
@@ -1189,6 +1189,7 @@ fn unpack_point(packed: u64) -> (i32, i32) {
 fn count_a_pin_press_in(blocks: [Option<&'static ViewerFacts>; SEAM_VIEWERS]) {
     for block in blocks.iter().flatten() {
         PIN_PRESSES.in_block(block).fetch_add(1, Ordering::AcqRel);
+        wake_the_viewer_of(block);
     }
 }
 
@@ -1737,6 +1738,65 @@ pub(crate) fn preview_channel_event() -> HANDLE {
     HANDLE(*EVENT as *mut core::ffi::c_void)
 }
 
+/// The event one viewer process's own preview loop waits on, named for that viewer's pid: the
+/// wake a window of its own is given (see `this_viewers_wake_event` and `wake_preview_loop`).
+///
+/// The run's own preview event is the serving viewer's, and a detached window waiting on that one
+/// would reset a wake meant for the hovers (see `wait_preview_channel`). Its own is this process's
+/// and nobody else's, which is also what lets the tray wake it by name when a key it swallowed is
+/// counted into that window's block (see `wake_the_viewer_of`).
+fn viewer_wake_event_name(pid: u32) -> Vec<u16> {
+    the_seam_name(&format!("-wake-{pid}"))
+}
+
+/// This viewer process's own wake event, made once and kept.
+fn this_viewers_wake_event() -> HANDLE {
+    static EVENT: Lazy<isize> = Lazy::new(|| {
+        let name = viewer_wake_event_name(std::process::id());
+        // Safety: an event of this process's own name and no security descriptor, manual-reset,
+        // which is what a wait that may be woken several times before it is read wants.
+        unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+            .map(|handle| handle.0 as isize)
+            .unwrap_or_default()
+    });
+
+    HANDLE(*EVENT as *mut core::ffi::c_void)
+}
+
+/// Make this viewer's own wake event before anything can be asked to wake it: a viewer that has
+/// not made it yet would be a name the tray opens and finds nothing under (see `wake_the_viewer_of`).
+pub(crate) fn note_the_viewers_wake_event() {
+    let _ = this_viewers_wake_event();
+}
+
+/// Wake the preview loop of the viewer that owns `block`, where it is not this process's own.
+///
+/// A command counted into a window of its own is read off the seam by that window's loop, and the
+/// run's preview event belongs to the serving viewer: so what is signalled is the event named for
+/// the owner's pid (see `viewer_wake_event_name`). A tray-side hook calls this from its low-level
+/// callback, so it opens the name only for a block whose owner is not this process and closes it
+/// again at once; a key press is a hand's pace and not a loop's.
+fn wake_the_viewer_of(block: &'static ViewerFacts) {
+    let owner = block.owner.load(Ordering::Acquire);
+    if owner == 0 || owner == CLAIMING_OWNER {
+        return;
+    }
+    if owner == std::process::id() {
+        wake_preview_loop();
+        return;
+    }
+
+    let name = viewer_wake_event_name(owner);
+    // Safety: a name of this run's own, opened to be signalled and closed again; nothing here is
+    // dereferenced.
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+}
+
 /// Wake the preview loop where it stands, without a message: what a wheel notch over a pinned
 /// picture, or a pin button press, asks for.
 ///
@@ -1751,7 +1811,18 @@ pub(crate) fn preview_channel_event() -> HANDLE {
 /// It is the channel's own event rather than one of its own, so nothing new is waited on: the loop is
 /// already armed on it, and a signal to an event nobody is waiting on is read by the next wait — it is
 /// manual-reset, and reset after the wait rather than at the send (see `wait_preview_channel`).
+///
+/// **A window of its own is woken on an event of its own.** It has left the room the run's preview
+/// event belongs to (see `the_preview_ring_was_left`), so what it waits on is the event named for its
+/// own pid (see `this_viewers_wake_event`).
 pub(crate) fn wake_preview_loop() {
+    if crate::app::detach::is_detached() {
+        // Safety: an event created once for this process, signalled: nothing here is dereferenced.
+        unsafe {
+            let _ = SetEvent(this_viewers_wake_event());
+        }
+        return;
+    }
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(preview_channel_event());
@@ -1996,9 +2067,7 @@ fn send_preview_here(message: PreviewMessage) -> bool {
 
     // Signalled after the send rather than before, so an armed wait can only be woken by a message
     // that is already in the channel to be read.
-    unsafe {
-        let _ = SetEvent(preview_channel_event());
-    }
+    wake_preview_loop();
     true
 }
 
@@ -2076,11 +2145,20 @@ pub(crate) fn wait_preview_channel(
         // **A viewer that has become a window of its own is not in the room any more.** The event is the
         // one the viewer that took its place is waiting on, and this wait resets it after the wait — a
         // wake eaten out from under the viewer the hover was meant for. So this process waits on its own
-        // message queue alone, and its own channel is still polled below, on whatever the wait hands back.
-        // Safety: a wait on this thread's own message queue for a bound; nothing here is dereferenced.
+        // wake event and its own message queue alone, and its own channel is still polled below, on
+        // whatever the wait hands back (see `this_viewers_wake_event`).
+        let wake = this_viewers_wake_event();
+        let handles = [wake];
+        // Safety: a wait on an event of this process's own and this thread's message queue for a
+        // bound; nothing here is dereferenced.
         unsafe {
-            let _ =
-                MsgWaitForMultipleObjectsEx(None, wait_ms as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                wait_ms as u32,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            let _ = ResetEvent(wake);
         }
     } else {
         // Safety: an event of this run's own, waited on for a bound and reset after the wait, which is what
@@ -2406,6 +2484,7 @@ pub(crate) fn take_pin_win_chords() -> Vec<u8> {
 pub(crate) fn note_a_pin_win_chord(block: &'static ViewerFacts, chord: u8) {
     if let Some(count) = PIN_WIN_CHORDS.in_block(block).get(chord as usize) {
         count.fetch_add(1, Ordering::AcqRel);
+        wake_the_viewer_of(block);
     }
 }
 
@@ -2431,6 +2510,7 @@ pub(crate) fn take_pin_key_presses() -> Vec<u8> {
 pub(crate) fn note_a_pin_key_command(block: &'static ViewerFacts, command: u8) {
     if let Some(count) = PIN_KEY_PRESSES.in_block(block).get(command as usize) {
         count.fetch_add(1, Ordering::AcqRel);
+        wake_the_viewer_of(block);
     }
 }
 
@@ -3272,6 +3352,14 @@ pub(crate) fn wake_config_watcher() {
     // Safety: an event created once for the process, signalled: nothing here is dereferenced.
     unsafe {
         let _ = SetEvent(config_changed_event());
+    }
+    // **And every window of the run's own preview loop is woken for the change too.** The config
+    // event is one manual-reset event for the whole run and each watcher resets it after its wait,
+    // so a watcher that was not first to wake can miss it; the loop itself asks the generation on
+    // every tick, so waking the loop is what makes a setting reach a detached window at once
+    // rather than at the end of its idle wait.
+    for block in asked_blocks().iter().flatten() {
+        wake_the_viewer_of(block);
     }
 }
 
@@ -5929,6 +6017,44 @@ mod tests {
             "and it is the notice it pushed: {said}"
         );
         assert_eq!(the_fact, -3, "a fact it published is read here: {said}");
+    }
+
+    /// **A window of its own is woken on an event of its own.** The run's preview event is the
+    /// serving viewer's, and a detached window that waited on it would reset a wake meant for the
+    /// hovers (see `wait_preview_channel`); what it waits on instead is the event named for its own
+    /// pid, which is also what lets the tray wake it by name (see `wake_the_viewer_of`).
+    #[test]
+    fn a_detached_window_is_woken_on_an_event_of_its_own() {
+        struct DetachedNoLonger;
+        impl Drop for DetachedNoLonger {
+            fn drop(&mut self) {
+                crate::app::detach::forget_this_window_is_its_own();
+            }
+        }
+
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let wake = this_viewers_wake_event();
+        assert!(
+            !wake.0.is_null(),
+            "this process has a wake event of its own to be waited on"
+        );
+        // Safety: an event of this process's own, reset and waited on for nothing; nothing here is
+        // dereferenced.
+        unsafe {
+            let _ = ResetEvent(wake);
+        }
+
+        let _detached = DetachedNoLonger;
+        crate::app::detach::this_window_is_its_own();
+        wake_preview_loop();
+
+        // Safety: an event of this process's own, asked whether the wake reached it; nothing here is
+        // dereferenced.
+        assert_eq!(
+            unsafe { WaitForSingleObject(wake, 0) },
+            WAIT_OBJECT_0,
+            "the wake a detached window is sent lands on its own event"
+        );
     }
 
     /// The second process: a viewer's own start, and then the answers a viewer owes the tray.

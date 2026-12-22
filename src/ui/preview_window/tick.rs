@@ -84,6 +84,39 @@ pub(super) fn wait_before_the_next_tick(
     }
 }
 
+/// Ceiling for a static pinned tick with nothing asked of it: the idle loop's own wait rather than
+/// the short pinned cadence above.
+///
+/// The short ceiling is what keeps a hand's chrome and hover instant, and a window nobody is
+/// touching has none of those to answer: no pointer near it, no strip or button or panel or tooltip
+/// up, no keyboard claim waiting, no caret blinking, nothing pending. A detached window left
+/// standing was waking twenty times a second to read the cursor, the window and the seam for
+/// nothing; this is the same window waking about twice in three seconds until a message, a wake or
+/// the pointer near it comes back. It is half the Explorer hook's three-second stall bound, so a
+/// loop sitting out one of these still reads as working (see `IDLE_WAIT_MS`).
+pub(super) const STATIC_PIN_IDLE_WAIT_MS: u64 = 1500;
+
+/// The wait a tick takes: the long idle ceiling where a pin is standing and nothing is asking
+/// anything of it, and `wait_ms` otherwise.
+///
+/// `moving` is anything with a frame to advance or a glide to finish, `pending` is a question out on
+/// another thread or in an engine's folder that the next tick is waiting to take the answer of, and
+/// `asks_the_pointer` is what `the_pin_asks_the_pointer` answers: something on the pin that the
+/// pointer or a clock is asked about rather than told to it by a message.
+pub(super) fn the_wait_a_tick_takes(
+    wait_ms: u64,
+    moving: bool,
+    pinned: bool,
+    pending: bool,
+    asks_the_pointer: bool,
+) -> u64 {
+    if !moving && pinned && !pending && !asks_the_pointer {
+        wait_ms.max(STATIC_PIN_IDLE_WAIT_MS)
+    } else {
+        wait_ms
+    }
+}
+
 /// Whether this tick takes a full look at the media behind the preview, or trusts the hint.
 ///
 /// A full look is the expensive one — it takes the media lock and reads what is on screen — and

@@ -497,6 +497,19 @@ pub(super) fn refresh_pin_chrome(
     now: Instant,
     cursor: Option<(i32, i32)>,
 ) -> bool {
+    // Whether the pointer is close enough to the pin that its chrome could be asked for — the one
+    // thing the loop has to keep asking the desktop while it is up, and the reason a pinned static
+    // tick stays at its short cadence while a hand is near and sleeps when none is (see
+    // `the_pin_asks_the_pointer`). It is asked of the box the wheel hook reads, so the tick and the
+    // hook answer the one question the one way.
+    set_pointer_near_the_pin(
+        !pin.collapsed
+            && crate::app::seam::PIN_WINDOW_BOX
+                .get()
+                .zip(cursor)
+                .is_some_and(|(window, point)| pointer_is_near_the_pin_box(window, point)),
+    );
+
     // The volume popup is asked about on this clock before the strips are, and asked about for
     // every kind: it is the transport bar's own, and a kind whose chrome is never hidden still has
     // a popup that belongs on screen only while it is being used (see `refresh_pin_volume`).
@@ -838,6 +851,129 @@ pub(super) fn pin_chrome_near(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -
         transport > 0 && y >= window.3 - transport - margin && y <= window.3 + margin;
 
     (at_the_top, at_the_bottom)
+}
+
+/// How near the pointer has to come to a standing pin's window for the loop to keep its short
+/// cadence: past the window's own edge, so that the 24 logical pixels the chrome asks within are
+/// covered on a display scaled up as well as one at 100%.
+pub(super) const POINTER_NEAR_PIN_PIXELS: i32 = 48;
+
+/// Whether `point` is close enough to the pin's window `window` that the pointer may be asking it
+/// for its chrome (see `pin_chrome_near`, which asks the same question of the same box).
+///
+/// It is the band across the top and the band across the bottom, the two places a strip is drawn
+/// at, and not the whole window: a pointer resting in the middle of a picture is asking it for
+/// nothing and is not a reason to keep the loop ticking.
+pub(super) fn pointer_is_near_the_pin_box(window: ScreenRegion, point: (i32, i32)) -> bool {
+    let (x, y) = point;
+    let margin = POINTER_NEAR_PIN_PIXELS;
+    let across = x >= window.0 - margin && x <= window.2 + margin;
+    let at_the_top = y >= window.1 - margin && y <= window.1 + 2 * margin;
+    let at_the_bottom = y >= window.3 - 2 * margin && y <= window.3 + margin;
+
+    across && (at_the_top || at_the_bottom)
+}
+
+/// Whether the pointer was last seen near the standing pin's window (see
+/// `note_the_pointer_near_a_pin` and `the_pin_asks_the_pointer`).
+static POINTER_NEAR_PIN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the pointer is near the standing pin, as the wheel hook and the tick last answered it.
+pub(super) fn pointer_is_near_the_pin() -> bool {
+    POINTER_NEAR_PIN.load(Ordering::Acquire)
+}
+
+/// Note whether the pointer is near the standing pin's window, waking the preview loop where the
+/// answer changed.
+///
+/// **It is the wheel hook's own read**, on every move the desktop reports: the hook is the one
+/// thing this app has that sees the pointer while it is over nobody of ours, and a pin whose
+/// hidden chrome is asked for by a hand approaching its top edge has to be told — a loop that
+/// slept until the pointer entered the window would keep the caption from appearing for the 24
+/// pixels a hand travels before it gets there (see `pin_chrome_near`). A move that changes nothing
+/// costs the hook one comparison and no wake.
+pub(crate) fn note_the_pointer_near_a_pin(point: (i32, i32)) {
+    let near = pinned()
+        && crate::app::seam::PIN_WINDOW_BOX
+            .get()
+            .is_some_and(|window| pointer_is_near_the_pin_box(window, point));
+
+    if POINTER_NEAR_PIN.swap(near, Ordering::AcqRel) != near {
+        crate::app::seam::wake_preview_loop();
+    }
+}
+
+/// Set the near answer from the tick that has the pin's own box and the cursor in hand, without
+/// waking anything: the loop is already awake and is the one asking.
+pub(super) fn set_pointer_near_the_pin(near: bool) {
+    POINTER_NEAR_PIN.store(near, Ordering::Release);
+}
+
+/// Whether the standing pin still has something the loop has to ask the desktop about on its own
+/// clock, and so keeps the short pinned cadence instead of sleeping until a message or a wake.
+///
+/// What is asked of a pin and not told to it by a message is the pointer's own place: a strip a
+/// hand asked for (so the loop notices when the hand leaves), a caption button it is on, a tooltip
+/// it is waiting on or reading, a volume or pace panel or a menu that is open, a card's hover
+/// states, an arrival window still running, or a drag in progress. The pointer being near the pin
+/// at all is one of them, because that is what asks a hidden strip for its chrome.
+///
+/// And the two things outside the pin's own state: a keyboard claim the pin is still waiting to be
+/// given back (one it holds no longer, so the next tick asks again), and a text page's caret blink,
+/// which is the one mark that turns over with nothing having happened.
+///
+/// **Nothing on this list is true of an idle pinned picture**, which is the whole of what lets its
+/// loop sleep through a wheel's travel that is not running, a pointer that is elsewhere and a
+/// window that is doing nothing: it wakes for a message or a wake, not twenty times a second.
+pub(super) fn the_pin_asks_the_pointer() -> bool {
+    if !pinned() {
+        return false;
+    }
+    if super::pin_window::pin_claims_the_keyboard() && !pin_is_focused() {
+        return true;
+    }
+    if text_find::is_open() || text_caret::a_caret_is_blinking() || pin_playlist::search_has_focus()
+    {
+        return true;
+    }
+
+    let Some(pinned) = pin_state() else {
+        return pointer_is_near_the_pin();
+    };
+    let Some(pin) = pinned.pin() else {
+        return pointer_is_near_the_pin();
+    };
+    // A collapsed pin is a bubble that stands in a window of its own, so the box the pointer would
+    // be near is the hidden window's rather than the bubble's: it asks for no chrome.
+    if !pin.collapsed && pointer_is_near_the_pin() {
+        return true;
+    }
+
+    a_pin_asks_the_pointer(pin)
+}
+
+/// Whether the pin's own state has something the pointer or a clock is asked about (see
+/// `the_pin_asks_the_pointer`).
+pub(super) fn a_pin_asks_the_pointer(pin: &PinnedPreview) -> bool {
+    if pin.collapsed {
+        // A bubble is a window of its own that answers its own presses, and it has no chrome the
+        // pointer asks for: what is left on this clock is a panel or a name over it.
+        return pin.menu.open || pin.tooltip.is_asking();
+    }
+
+    pin.dragging.is_some()
+        || pin.chrome.until.is_some()
+        || (pin.hides_chrome && (pin.chrome.caption || pin.chrome.bar))
+        || pin.hovered.is_some()
+        || pin.pressed.is_some()
+        || pin.volume.open
+        || pin.fps.open
+        || pin.menu.open
+        || pin.tooltip.is_asking()
+        || pin.audio_hovered.is_some()
+        || pin.audio_pressed.is_some()
+        || pin.audio_window_buttons
+        || pin.audio_facts_hovered
 }
 
 /// Whether the pointer the chrome's hover question is about is over another window rather than

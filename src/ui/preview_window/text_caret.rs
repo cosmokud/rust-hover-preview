@@ -353,6 +353,27 @@ pub(super) fn caret_mark() -> Option<text_preview::TextCaret> {
     Some(text_preview::TextCaret { at, lit })
 }
 
+/// Whether the page holds a caret that is blinking, which is the one thing about a page that
+/// changes with nothing having happened (see `the_caret_turned`).
+///
+/// Asked without turning the blink over, by the loop that has to decide how long it may sleep: a
+/// page holding a blinking caret is a page the loop keeps its short cadence for, and one holding
+/// none has nothing to wake for.
+pub(super) fn a_caret_is_blinking() -> bool {
+    let Ok(media) = CURRENT_MEDIA.lock() else {
+        return false;
+    };
+    let Some(state) = media.as_ref().and_then(|media| media.text_state.as_ref()) else {
+        return false;
+    };
+
+    state.focused
+        && state.caret.is_some()
+        && !state
+            .selection
+            .is_some_and(|selection| !selection.is_empty())
+}
+
 /// Whether the caret's blink has turned over since the last time this was asked, which is the one
 /// thing about a page that changes with nothing else having happened (see `CaretBlink::advance`).
 pub(super) fn the_caret_turned() -> bool {
