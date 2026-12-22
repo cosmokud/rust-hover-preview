@@ -567,14 +567,26 @@ impl SeamFacts {
             return blocks;
         }
 
+        let mut any_claimed = false;
         for (slot, block) in blocks.iter_mut().zip(self.viewers.iter()) {
             let owner = block.owner.load(Ordering::Acquire);
-            *slot = (owner != 0 && owner != CLAIMING_OWNER).then_some(block);
+            if owner == 0 || owner == CLAIMING_OWNER {
+                continue;
+            }
+            any_claimed = true;
+            // **A block whose owner has gone is a viewer that crashed.** Its last published facts stay
+            // in the section — `pin_up` included — because no code in that process ran to withdraw
+            // them. Reading them would keep the pin gate up for the rest of the run (no hovers, no
+            // replacement pin window) and let a dead window's last box answer presses; the next viewer
+            // claims a block and starts at rest (see `claim_a_block`).
+            if owner_is_alive(owner) {
+                *slot = Some(block);
+            }
         }
 
-        // Nothing is claimed: this is a run of one process drawing its own previews, and the block it
-        // publishes into is the one every question about the run is asked of (see `the_facts`).
-        if blocks.iter().all(Option::is_none) {
+        // Nothing is claimed at all: this is a run of one process drawing its own previews, and the
+        // block it publishes into is the one every question about the run is asked of (see `the_facts`).
+        if !any_claimed {
             blocks[0] = Some(own);
         }
 
@@ -817,9 +829,13 @@ pub(crate) fn the_facts() -> &'static ViewerFacts {
 /// names below are read and written in it: an asker inside a viewer is answered with its own block,
 /// because `the_viewer_process` is that process's own pid where no viewer was noted — so a viewer that
 /// has become a window of its own still draws, wheels and keys its own preview and only stops being
-/// asked what the pointer is on.
+/// asked what the pointer is on. A serving viewer whose process has died answers nothing here: the run
+/// falls back to its own live block at rest rather than reading the dead viewer's last hover and key
+/// facts (see `owner_is_alive`).
 fn the_serving_facts() -> &'static ViewerFacts {
-    facts_of(the_viewer_process()).unwrap_or_else(the_facts)
+    facts_of(the_viewer_process())
+        .filter(|block| owner_is_alive(block.owner.load(Ordering::Acquire)))
+        .unwrap_or_else(the_facts)
 }
 
 /// The block of the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
@@ -830,12 +846,24 @@ pub(crate) fn facts_of(pid: u32) -> Option<&'static ViewerFacts> {
     the_run_facts().facts_of(pid)
 }
 
+/// Whether the process `owner` that claimed a block is still running.
+///
+/// A viewer that ends normally releases its block at rest; a viewer that crashes leaves its block
+/// claimed with every last fact it published (see `SeamFacts::blocks`). The check is one `OpenProcess`
+/// and `GetExitCodeProcess` into the caller's own stack, no lock and no allocation, so a hook callback
+/// may ask it; this process's own pid is answered without a syscall. A refused open is conservatively
+/// read as alive (see `engine_processes::is_running`).
+fn owner_is_alive(owner: u32) -> bool {
+    owner == std::process::id() || crate::app::engine_processes::is_running(owner)
+}
+
 /// The blocks of this run a question about the pin, or about a key of the pin's, is asked of: every one
 /// standing, or the one block of a process that is itself a viewer.
 ///
 /// **A pin is one window of this run wherever it stands**, so the tray asks every block before it
 /// answers that no pin is up, that no button is under the press or that the foreground is no pin's. A
 /// viewer asks about its own window and no other, which is why it is answered with its own block alone.
+/// A block whose owner has gone is not standing and is skipped (see `owner_is_alive`).
 fn asked_blocks() -> [Option<&'static ViewerFacts>; SEAM_VIEWERS] {
     the_run_facts().blocks(the_facts(), this_process_is_a_viewer())
 }
@@ -895,26 +923,70 @@ pub(crate) fn a_block_can_be_had() -> bool {
     the_run_facts().a_block_can_be_had()
 }
 
+/// What one of a test's two temporary blocks held before it was stood up.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct BlockSnapshot {
+    at: usize,
+    owner: u32,
+    pin_up: bool,
+    pin_window_box: u64,
+    pin_button: u64,
+    bubble: isize,
+    menu: isize,
+    pin_keys_owner: u64,
+    pin_keys_video: u64,
+    preview_hover: u32,
+}
+
 /// What a test's two temporary blocks held before it stood them up, put back when the guard goes.
 #[cfg(test)]
 struct TwoBlocksPutBack {
-    saved: [(usize, u32, bool, u64, u64, isize, isize); 2],
+    saved: [BlockSnapshot; 2],
+}
+
+#[cfg(test)]
+impl BlockSnapshot {
+    fn of(facts: &SeamFacts, at: usize) -> Self {
+        let block = &facts.viewers[at];
+        Self {
+            at,
+            owner: block.owner.load(Ordering::Acquire),
+            pin_up: block.pin_up.load(Ordering::Acquire),
+            pin_window_box: block.pin_window_box.load(Ordering::Acquire),
+            pin_button: block.pin_buttons[0].load(Ordering::Acquire),
+            bubble: block.pin_bubble_hwnd.load(Ordering::Acquire),
+            menu: block.pin_menu_hwnd.load(Ordering::Acquire),
+            pin_keys_owner: block.pin_keys_owner.load(Ordering::Acquire),
+            pin_keys_video: block.pin_keys_video.load(Ordering::Acquire),
+            preview_hover: block.preview_hover.load(Ordering::Acquire),
+        }
+    }
 }
 
 #[cfg(test)]
 impl Drop for TwoBlocksPutBack {
     fn drop(&mut self) {
         let facts = the_run_facts();
-        for (at, owner, pin_up, pin_window_box, pin_button, bubble, menu) in self.saved {
-            let block = &facts.viewers[at];
-            block.owner.store(owner, Ordering::Release);
-            block.pin_up.store(pin_up, Ordering::Release);
+        for saved in self.saved {
+            let block = &facts.viewers[saved.at];
+            block.owner.store(saved.owner, Ordering::Release);
+            block.pin_up.store(saved.pin_up, Ordering::Release);
             block
                 .pin_window_box
-                .store(pin_window_box, Ordering::Release);
-            block.pin_buttons[0].store(pin_button, Ordering::Release);
-            block.pin_bubble_hwnd.store(bubble, Ordering::Release);
-            block.pin_menu_hwnd.store(menu, Ordering::Release);
+                .store(saved.pin_window_box, Ordering::Release);
+            block.pin_buttons[0].store(saved.pin_button, Ordering::Release);
+            block.pin_bubble_hwnd.store(saved.bubble, Ordering::Release);
+            block.pin_menu_hwnd.store(saved.menu, Ordering::Release);
+            block
+                .pin_keys_owner
+                .store(saved.pin_keys_owner, Ordering::Release);
+            block
+                .pin_keys_video
+                .store(saved.pin_keys_video, Ordering::Release);
+            block
+                .preview_hover
+                .store(saved.preview_hover, Ordering::Release);
         }
     }
 }
@@ -934,18 +1006,7 @@ pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let facts = the_run_facts();
-    let saved = std::array::from_fn(|at| {
-        let block = &facts.viewers[at];
-        (
-            at,
-            block.owner.load(Ordering::Acquire),
-            block.pin_up.load(Ordering::Acquire),
-            block.pin_window_box.load(Ordering::Acquire),
-            block.pin_buttons[0].load(Ordering::Acquire),
-            block.pin_bubble_hwnd.load(Ordering::Acquire),
-            block.pin_menu_hwnd.load(Ordering::Acquire),
-        )
-    });
+    let saved = std::array::from_fn(|at| BlockSnapshot::of(facts, at));
     let _put_back = TwoBlocksPutBack { saved };
 
     facts.viewers[0].owner.store(0x00DE_AD01, Ordering::Release);
@@ -961,7 +1022,9 @@ pub(crate) fn with_a_stale_block_and_a_live_pin<R>(
         .pin_menu_hwnd
         .store(0x1A0A, Ordering::Release);
 
-    facts.viewers[1].owner.store(0x00DE_AD02, Ordering::Release);
+    facts.viewers[1]
+        .owner
+        .store(std::process::id(), Ordering::Release);
     facts.viewers[1].pin_up.store(true, Ordering::Release);
     facts.viewers[1]
         .pin_window_box
@@ -3294,9 +3357,11 @@ pub(crate) static PIN_UP: Fact<AtomicBool> = Fact::of(|facts| &facts.pin_up);
 
 /// Whether a preview is pinned, answered without a lock and without waiting for one (see `PIN_UP`).
 ///
-/// **Every block is asked**, because a pin is one window of the run's wherever it stands: a pin
+/// **Every live block is asked**, because a pin is one window of the run's wherever it stands: a pin
 /// detached into a window of its own still holds the hovers back, and a viewer that took its place in
-/// the ring is a viewer with no pin on screen.
+/// the ring is a viewer with no pin on screen. A block whose viewer process has gone is no block at
+/// all (see `SeamFacts::blocks`), so a viewer that crashed with its pin up cannot hold every preview
+/// back for the rest of the run.
 pub(crate) fn the_pin_is_up() -> bool {
     the_pin_block().is_some()
 }
@@ -4956,6 +5021,107 @@ mod tests {
             assert!(pin_button_covers((live.0 + 1, live.1 + 1)));
             assert!(!pin_button_covers((stale.0 + 1, stale.1 + 1)));
         });
+    }
+
+    /// **A crashed viewer's pin block no longer keeps the pin gate up or answers presses.** A viewer
+    /// that dies with a pin standing leaves its block claimed with `pin_up` set and the last box,
+    /// buttons, windows, key owner and hover facts it published — no code ran in the dead process to
+    /// withdraw them. Read as facts of the run, that pin held every hover back and refused every pin
+    /// press for the rest of the session; only the blocks of live processes answer, so the next hover
+    /// is previewed again and a new pin can be taken up, and the crashed viewer's block is reclaimable
+    /// by a replacement viewer.
+    #[test]
+    fn a_crashed_viewers_pin_block_no_longer_holds_the_pin_gate_or_answers_presses() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let _the_section_is_mine = the_one_section();
+        let _input = the_input_facts();
+        let facts = the_run_facts();
+
+        // A real process that has ended, so the liveness answer is the machine's own.
+        let mut short_lived = crate::app::engine_processes::hidden_command(
+            std::env::current_exe().expect("this test's own binary"),
+        )
+        .arg("--exact")
+        .arg("no_test_of_that_name")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("a process that exits at once");
+        let crashed = short_lived.id();
+        let _ = short_lived.wait();
+        assert!(
+            !crate::app::engine_processes::is_running(crashed),
+            "the viewer process is gone"
+        );
+
+        let saved = std::array::from_fn(|at| BlockSnapshot::of(facts, at));
+        let _put_back = TwoBlocksPutBack { saved };
+        let previous_viewer = THE_VIEWER.swap(crashed, Ordering::AcqRel);
+        let _viewer_put_back = ViewerPutBack(previous_viewer);
+
+        // This process's own block is alive and at rest.
+        let own = &facts.viewers[0];
+        own.owner.store(std::process::id(), Ordering::Release);
+        own.pin_up.store(false, Ordering::Release);
+        own.pin_window_box.store(NO_REGION, Ordering::Release);
+        own.pin_buttons[0].store(NO_REGION, Ordering::Release);
+        own.pin_bubble_hwnd.store(0, Ordering::Release);
+        own.pin_menu_hwnd.store(0, Ordering::Release);
+        own.pin_keys_owner.store(0, Ordering::Release);
+        own.pin_keys_video.store(0, Ordering::Release);
+        own.preview_hover.store(0, Ordering::Release);
+
+        // The crashed viewer's block still says a pin stands, with the last window, button, key and
+        // hover facts it published.
+        let dead = &facts.viewers[1];
+        let stale_box = pack_a_box(Some((100, 100, 300, 200)));
+        dead.owner.store(crashed, Ordering::Release);
+        dead.pin_up.store(true, Ordering::Release);
+        dead.pin_window_box.store(stale_box, Ordering::Release);
+        dead.pin_buttons[0].store(stale_box, Ordering::Release);
+        dead.pin_bubble_hwnd.store(0x1B0B, Ordering::Release);
+        dead.pin_menu_hwnd.store(0x1A0A, Ordering::Release);
+        dead.pin_keys_owner.store(0xAB00, Ordering::Release);
+        dead.pin_keys_video.store(0xAB01, Ordering::Release);
+        dead.preview_hover.store(1, Ordering::Release);
+
+        assert!(
+            !the_pin_is_up(),
+            "a pin published by a dead viewer is no pin standing"
+        );
+        assert_eq!(
+            preview_window_rect(),
+            None,
+            "and its last box is no pin's box"
+        );
+        assert!(
+            !pin_button_covers((150, 150)),
+            "nor are its last buttons the pin's buttons"
+        );
+        assert_eq!(the_bubble_window(), 0, "nor is its bubble the pin's bubble");
+        assert_eq!(the_menu_window(), 0, "nor its menu the pin's menu");
+        assert_eq!(
+            PIN_KEYS_OWNER.load(Ordering::Acquire),
+            0,
+            "the serving facts fall back to the live block, not the dead viewer's key owner"
+        );
+        assert!(
+            !cursor_preview_hover().any(),
+            "and the dead viewer's last hover is not the run's hover"
+        );
+        assert!(
+            facts.a_block_can_be_had(),
+            "the crashed viewer's block can be claimed by a replacement viewer"
+        );
+    }
+
+    /// Put the process-local viewer pid back when a test that names one is done.
+    struct ViewerPutBack(u32);
+
+    impl Drop for ViewerPutBack {
+        fn drop(&mut self) {
+            note_the_viewer_process(self.0);
+        }
     }
 
     /// **Releasing a viewer's block leaves nothing of the viewer's pin behind.** The block goes
