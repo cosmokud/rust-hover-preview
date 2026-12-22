@@ -158,6 +158,7 @@ fn a_dialog_item(name: &str) -> HoveredItem {
         index: None,
         name: name.to_string(),
         value: None,
+        description: None,
         bounds: RECT {
             left: 0,
             top: 0,

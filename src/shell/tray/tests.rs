@@ -2856,6 +2856,89 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
+/// The `General` submenu ends with the two named GPU-drawn file managers, a rule, and the generic
+/// GPUI switch: rustyfiles and Arke are checked where the app starts and the generic switch is not,
+/// and each row carries its own command id.
+#[test]
+fn the_general_submenu_ends_with_rustyfiles_arke_a_rule_and_the_gpui_switch() {
+    use crate::shell::tray::ids::{
+        ID_TRAY_ARKE_PREVIEWS, ID_TRAY_GPUI_APP_PREVIEWS, ID_TRAY_RUSTYFILES_PREVIEWS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
+        GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED, MF_BYPOSITION,
+    };
+
+    fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
+        for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
+            let mut text = [0u16; 160];
+            let written = unsafe { GetMenuStringW(menu, position, Some(&mut text), MF_BYPOSITION) };
+            if String::from_utf16_lossy(&text[..written as usize]) == label {
+                return Some(unsafe { GetSubMenu(menu, position as i32) });
+            }
+        }
+        None
+    }
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    let snap = crate::config::config::AppConfig::default();
+    let menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
+
+    let preview =
+        submenu_named(menu, "Preview Settings").expect("the tray has a Preview Settings submenu");
+    let general =
+        submenu_named(preview, "General").expect("Preview Settings has a General submenu");
+
+    let mut rows: Vec<Option<String>> = Vec::new();
+    for position in 0..unsafe { GetMenuItemCount(general) } as u32 {
+        let mut text = [0u16; 160];
+        let written = unsafe { GetMenuStringW(general, position, Some(&mut text), MF_BYPOSITION) };
+        if written == 0 {
+            rows.push(None);
+            continue;
+        }
+        rows.push(Some(String::from_utf16_lossy(&text[..written as usize])));
+    }
+    assert_eq!(
+        rows,
+        vec![
+            Some("Enable in Browse Dialogs".to_string()),
+            Some("Enable in Everything".to_string()),
+            Some("Enable in Q-Dir".to_string()),
+            Some("Enable in rustyfiles".to_string()),
+            Some("Enable in Arke".to_string()),
+            None,
+            Some("Enable in GPUI App".to_string()),
+        ],
+        "the two named GPUI file managers, a rule, then the generic GPUI switch"
+    );
+
+    for (label, id, checked) in [
+        ("Enable in rustyfiles", ID_TRAY_RUSTYFILES_PREVIEWS, true),
+        ("Enable in Arke", ID_TRAY_ARKE_PREVIEWS, true),
+        ("Enable in GPUI App", ID_TRAY_GPUI_APP_PREVIEWS, false),
+    ] {
+        let position = rows
+            .iter()
+            .position(|row| row.as_deref() == Some(label))
+            .expect("the row is listed") as u32;
+        assert_eq!(
+            unsafe { GetMenuItemID(general, position as i32) },
+            u32::from(id),
+            "`{label}` carries its own command id"
+        );
+        let state = unsafe { GetMenuState(general, position, MF_BYPOSITION) };
+        assert_eq!(
+            state & MFS_CHECKED.0 != 0,
+            checked,
+            "`{label}` is checked exactly where the app starts"
+        );
+    }
+
+    let _ = unsafe { DestroyMenu(menu) };
+}
+
 /// `Pin Mode → Always on Top` holds its `Enable` switch, a rule, then `Shared Across Windows`,
 /// each drawing its own setting and carrying an id of its own.
 #[test]

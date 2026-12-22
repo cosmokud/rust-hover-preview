@@ -557,6 +557,7 @@ impl ListViewRow {
             index: Some(self.index + 1),
             name: self.name().to_string(),
             value: None,
+            description: None,
             bounds: self.bounds,
             text: Some(ItemText {
                 all: self.bounds,

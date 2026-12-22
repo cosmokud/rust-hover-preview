@@ -464,6 +464,15 @@ pub(crate) struct SeamFacts {
     /// Whether a Q-Dir pane is a listing the app previews a file in (see `Q_DIR_PREVIEWS`), for the same
     /// reason.
     q_dir_previews: AtomicBool,
+    /// Whether a rustyfiles window is a listing the app previews a file in (see
+    /// `RUSTYFILES_PREVIEWS`), for the same reason.
+    rustyfiles_previews: AtomicBool,
+    /// Whether an Arke window is a listing the app previews a file in (see `ARKE_PREVIEWS`), for the
+    /// same reason.
+    arke_previews: AtomicBool,
+    /// Whether any other GPUI window is a listing the app previews a file in (see
+    /// `GPUI_APP_PREVIEWS`), for the same reason.
+    gpui_app_previews: AtomicBool,
     /// When the run last saw a hover, preview or pin event, in milliseconds on the machine's
     /// monotonic tick count: the clock `Engine → Away Timer` counts from (see `app::afk`).
     ///
@@ -520,6 +529,9 @@ impl SeamFacts {
             browse_dialog_previews: AtomicBool::new(true),
             everything_previews: AtomicBool::new(true),
             q_dir_previews: AtomicBool::new(true),
+            rustyfiles_previews: AtomicBool::new(true),
+            arke_previews: AtomicBool::new(true),
+            gpui_app_previews: AtomicBool::new(false),
             last_activity_tick_ms: AtomicU64::new(0),
             document_viewer_up: AtomicBool::new(false),
             player_may_be_running: AtomicBool::new(false),
@@ -4259,6 +4271,9 @@ pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
         || a_dialog_is_previewed(hwnd)
         || an_everything_is_previewed(hwnd)
         || a_q_dir_is_previewed(hwnd)
+        || an_arke_is_previewed(hwnd)
+        || a_rustyfiles_is_previewed(hwnd)
+        || a_gpui_app_is_previewed(hwnd)
 }
 
 /// Whether `hwnd` is a browse dialog the app previews in right now — the dialog half of
@@ -4375,6 +4390,94 @@ pub(crate) fn q_dir_previews() -> bool {
 /// `a_listing_is_previewed` (see `explorer_hook::q_dir`, which is the only road that may read its panes).
 pub(crate) fn a_q_dir_is_previewed(hwnd: HWND) -> bool {
     q_dir_previews() && crate::shell::window_classes::q_dir_class_matches(hwnd)
+}
+
+/// Whether a preview is made where **rustyfiles** is showing a folder (`Preview Settings → General →
+/// Enable in rustyfiles`), published for every road that may take no lock.
+///
+/// **The window class is not this question**, because rustyfiles draws in a stock GPUI window class
+/// shared with the Zed editor and every other GPUI program: the class is what tells a GPUI window from
+/// another program's, and the process image (`rustyfiles.exe`) is what tells rustyfiles from the rest of
+/// them. The process lookup is one `OpenProcess` and one `QueryFullProcessImageNameW` into this
+/// function's own stack buffer, no lock and no allocation, so a low-level hook may ask it; off, a
+/// rustyfiles window is the window it was before the feature (see `RUSTYFILES_PREVIEWS`).
+pub(crate) static RUSTYFILES_PREVIEWS: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.rustyfiles_previews);
+
+/// Tell every road that may take no lock whether a rustyfiles window is a listing the app answers for
+/// (see `RUSTYFILES_PREVIEWS`).
+pub(crate) fn publish_rustyfiles_previews(enabled: bool) {
+    RUSTYFILES_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether a rustyfiles window is a listing the app answers for, as it was last published (see
+/// `RUSTYFILES_PREVIEWS`).
+pub(crate) fn rustyfiles_previews() -> bool {
+    RUSTYFILES_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is a rustyfiles window the app previews in right now: the GPUI window class and the
+/// `rustyfiles.exe` process behind it (see `window_classes::gpui_class_matches` and
+/// `window_classes::window_process_image_matches`).
+pub(crate) fn a_rustyfiles_is_previewed(hwnd: HWND) -> bool {
+    rustyfiles_previews()
+        && crate::shell::window_classes::gpui_class_matches(hwnd)
+        && crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
+}
+
+/// Whether a preview is made where **Arke** is showing a folder (`Preview Settings → General → Enable in
+/// Arke`), published for every road that may take no lock.
+///
+/// Arke's window class (`ArkeWindow`) is its own, so the class is the whole of the test and the setting
+/// is read beside it; off, an Arke window is the window it was before the feature (see
+/// `ARKE_PREVIEWS`).
+pub(crate) static ARKE_PREVIEWS: RunFact<AtomicBool> = RunFact::of(|facts| &facts.arke_previews);
+
+/// Tell every road that may take no lock whether an Arke window is a listing the app answers for (see
+/// `ARKE_PREVIEWS`).
+pub(crate) fn publish_arke_previews(enabled: bool) {
+    ARKE_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether an Arke window is a listing the app answers for, as it was last published (see
+/// `ARKE_PREVIEWS`).
+pub(crate) fn arke_previews() -> bool {
+    ARKE_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is an Arke frame the app previews in right now (see `window_classes::arke_class_matches`).
+pub(crate) fn an_arke_is_previewed(hwnd: HWND) -> bool {
+    arke_previews() && crate::shell::window_classes::arke_class_matches(hwnd)
+}
+
+/// Whether a preview is made in **any other GPUI application** (`Preview Settings → General → Enable in
+/// GPUI App`), published for every road that may take no lock.
+///
+/// **The GPUI window class is shared by every GPUI program**, so this switch is the one that says the
+/// generic path reader is tried in a window that is not rustyfiles's: on, a GPUI window whose process is
+/// not `rustyfiles.exe` is a listing the generic reader is pointed at, and a window that names no path
+/// answers nothing. Off where the app starts (see `GPUI_APP_PREVIEWS`).
+pub(crate) static GPUI_APP_PREVIEWS: RunFact<AtomicBool> =
+    RunFact::of(|facts| &facts.gpui_app_previews);
+
+/// Tell every road that may take no lock whether any other GPUI window is a listing the app answers for
+/// (see `GPUI_APP_PREVIEWS`).
+pub(crate) fn publish_gpui_app_previews(enabled: bool) {
+    GPUI_APP_PREVIEWS.store(enabled, Ordering::Release);
+}
+
+/// Whether any other GPUI window is a listing the app answers for, as it was last published (see
+/// `GPUI_APP_PREVIEWS`).
+pub(crate) fn gpui_app_previews() -> bool {
+    GPUI_APP_PREVIEWS.load(Ordering::Acquire)
+}
+
+/// Whether `hwnd` is a GPUI window the app previews in right now through the generic reader: the GPUI
+/// window class and a process that is not `rustyfiles.exe` (see `window_classes::gpui_class_matches`).
+pub(crate) fn a_gpui_app_is_previewed(hwnd: HWND) -> bool {
+    gpui_app_previews()
+        && crate::shell::window_classes::gpui_class_matches(hwnd)
+        && !crate::shell::window_classes::window_process_image_matches(hwnd, b"rustyfiles.exe")
 }
 
 /// The keys a standing pin answers, as the commands they mean.

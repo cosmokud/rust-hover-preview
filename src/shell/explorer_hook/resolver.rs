@@ -26,6 +26,7 @@ impl ItemResolver {
             probe: None,
             dialog_folder: None,
             pane_folder: None,
+            other_manager_folder: None,
             list_view: None,
         };
         resolver.rebuild_automation_parts();
@@ -47,6 +48,12 @@ impl ItemResolver {
                         UIA_BoundingRectanglePropertyId,
                         UIA_NativeWindowHandlePropertyId,
                         UIA_NamePropertyId,
+                        // The folder a GPU-drawn window states as its description (rustyfiles'
+                        // omnibar) and the ARIA role that tells a file list (a listbox) from the
+                        // sidebar (a list) — both read by `other_manager`, and one extra cached
+                        // property beside the four every element already carries.
+                        UIA_FullDescriptionPropertyId,
+                        UIA_AriaRolePropertyId,
                     ] {
                         let _ = cache.AddProperty(property);
                     }
@@ -54,6 +61,10 @@ impl ItemResolver {
                         let _ = cache.AddProperty(item_index);
                     }
                     let _ = cache.AddPattern(UIA_LegacyIAccessiblePatternId);
+                    // The Value pattern is how an AccessKit text input states its text (a
+                    // LegacyIAccessible pattern does not exist there); cached so reading an edit
+                    // field's path is not a crossing per element.
+                    let _ = cache.AddPattern(UIA_ValuePatternId);
                 }
                 (cache, automation.ControlViewWalker().ok())
             },
@@ -119,6 +130,7 @@ impl ItemResolver {
         self.item = None;
         self.dialog_folder = None;
         self.pane_folder = None;
+        self.other_manager_folder = None;
     }
 
     /// Drop a window's views, for a caller that has just seen the place they describe
@@ -137,6 +149,7 @@ impl ItemResolver {
     pub(super) fn forget_dialog_folder(&mut self) {
         self.dialog_folder = None;
         self.pane_folder = None;
+        self.other_manager_folder = None;
     }
 
     /// The view of `frame` the pointer was last inside, out of the set kept for that frame.

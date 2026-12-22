@@ -849,6 +849,59 @@ fn the_q_dir_switch_is_on_until_the_file_says_otherwise() {
     assert!(read_file(&mut ini).q_dir_previews);
 }
 
+/// Whether a preview is made in a **rustyfiles** window is on where the app starts, and a file that
+/// says nothing about it is read as that same on; off is a value of the file's own and is written
+/// back. **Arke** is the same, and the generic **GPUI App** switch is off where the app starts, so a
+/// file that says nothing about it keeps pointing UI Automation at named GPUI windows only.
+#[test]
+fn the_rustyfiles_arke_and_gpui_switches_start_where_they_should() {
+    let config = AppConfig::default();
+    assert_eq!(config.rustyfiles_previews, DEFAULT_RUSTYFILES_PREVIEWS);
+    assert_eq!(config.arke_previews, DEFAULT_ARKE_PREVIEWS);
+    assert_eq!(config.gpui_app_previews, DEFAULT_GPUI_APP_PREVIEWS);
+    assert!(config.rustyfiles_previews, "rustyfiles is on by default");
+    assert!(config.arke_previews, "Arke is on by default");
+    assert!(
+        !config.gpui_app_previews,
+        "the generic GPUI switch is off by default"
+    );
+
+    for (key, default) in [
+        ("rustyfiles_previews", DEFAULT_RUSTYFILES_PREVIEWS),
+        ("arke_previews", DEFAULT_ARKE_PREVIEWS),
+        ("gpui_app_previews", DEFAULT_GPUI_APP_PREVIEWS),
+    ] {
+        let mut ini = written_file();
+        ini.set(CONFIG_SECTION, key, Some((!default).to_string()));
+        let read = read_file(&mut ini);
+        let got = match key {
+            "rustyfiles_previews" => read.rustyfiles_previews,
+            "arke_previews" => read.arke_previews,
+            _ => read.gpui_app_previews,
+        };
+        assert_eq!(got, !default, "`{key}` in the file is read back as written");
+
+        let file = super::persistence::ConfigFileAsItWas::take();
+        read.save();
+        let written = fs::read_to_string(&file.path).expect("the file a save writes");
+        assert!(
+            written
+                .lines()
+                .any(|line| line == format!("{key}={}", !default)),
+            "a save writes `{key}` the way it is set"
+        );
+    }
+
+    // A file written before the switches existed says nothing about them, and saying nothing is each
+    // switch left where it starts.
+    let mut ini = Ini::new();
+    ini.set(CONFIG_SECTION, "preview_enabled", Some("true".to_string()));
+    let read = read_file(&mut ini);
+    assert!(read.rustyfiles_previews);
+    assert!(read.arke_previews);
+    assert!(!read.gpui_app_previews);
+}
+
 /// Whether an update a check finds is put on without asking is the user's to switch on: a fresh
 /// configuration checks for one and installs nothing, which is what a row above the `System`
 /// submenu is for.

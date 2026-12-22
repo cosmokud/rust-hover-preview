@@ -21,12 +21,16 @@
 //! the cached form of the same question).
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChildWindowFromPointEx, FindWindowExW, GetAncestor, GetClassNameW, GetDlgItem,
-    GetForegroundWindow, GetWindow, GetWindowRect, IsWindowVisible, WindowFromPoint,
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT, GW_HWNDNEXT,
+    GetForegroundWindow, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    WindowFromPoint, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT,
+    GW_HWNDNEXT,
 };
 
 /// The frame a window stands in: the top-level window whose band every part of it is drawn in.
@@ -339,9 +343,10 @@ pub(crate) fn file_dialog_class_matches(hwnd: HWND) -> bool {
     }
 }
 
-// Four kinds of frame are a listing now — Explorer's folder window, a Common Item Dialog,
-// Everything's results and a Q-Dir pane — and they are four predicates rather than one union, because
-// each is a setting of its own where a preview is decided (`app::seam::a_listing_is_previewed`).
+// A listing is Explorer's folder window, a Common Item Dialog, Everything's results, a Q-Dir pane, or
+// a GPU-drawn file manager (Arke, rustyfiles, another GPUI application) — one predicate per kind rather
+// than one union, because each is a setting of its own where a preview is decided
+// (`app::seam::a_listing_is_previewed`).
 // Anything that means "is this Explorer's own folder window" asks `explorer_class_matches`, which stays
 // narrow: none of the others is an Explorer window, and counting one as one would move the window
 // counts the pace and the covered-window rule are read from.
@@ -419,6 +424,146 @@ pub(crate) fn a_frame_class_of_q_dir(class_name: &[u16]) -> bool {
         && class_name[THE_PREFIX.len()..]
             .iter()
             .all(|ch| *ch < 0x80 && (*ch as u8).is_ascii_hexdigit())
+}
+
+/// Whether a window is an **Arke** frame (`github.com/Koimsurai/Arke`): the class `ArkeWindow`, which
+/// the program registers itself. Popups, menus and tooltips carry a different class
+/// (`ArkeWindow.Popup`), so the class is matched whole and a popup is never a frame.
+///
+/// Allocation-free and one class lookup, because a low-level hook callback reaches this through
+/// `app::seam::a_listing_is_previewed` and may wait on nothing (see `the_frame_of`).
+pub(crate) fn arke_class_matches(hwnd: HWND) -> bool {
+    a_frame_class_is_one_of(hwnd, &[b"arkewindow"])
+}
+
+/// Whether a window is a **GPUI** window: the class stock GPUI registers (`Zed::Window`) or the one
+/// rf-gpui registers (`GPUI::PlatformWindow`, rustyfiles 1.3 and later).
+///
+/// **The class is every GPUI program's**, so it is not by itself a listing: the caller asks the process
+/// image beside it (`window_process_image_matches`) and the setting that belongs to that program (see
+/// `app::seam::a_listing_is_previewed`). Allocation-free and one class lookup, so a low-level hook may
+/// ask it.
+pub(crate) fn gpui_class_matches(hwnd: HWND) -> bool {
+    a_frame_class_is_one_of(hwnd, &[b"zed::window", b"gpui::platformwindow"])
+}
+
+/// Whether a window's frame class is one of `classes`, compared whole and case-insensitively against
+/// ASCII class names. The frame is what is asked (see `the_frame_of`), so a window of a popup or a
+/// child is answered by the frame it stands in.
+fn a_frame_class_is_one_of(hwnd: HWND, classes: &[&[u8]]) -> bool {
+    let frame = the_frame_of(hwnd);
+    if frame.is_invalid() {
+        return false;
+    }
+
+    unsafe {
+        let mut class_name = [0u16; 128];
+        let len = GetClassNameW(frame, &mut class_name);
+        if len <= 0 {
+            return false;
+        }
+
+        let class_name = &class_name[..len as usize];
+        classes.iter().any(|class| {
+            class_name.len() == class.len()
+                && class_name
+                    .iter()
+                    .zip(class.iter())
+                    .all(|(ch, byte)| *ch < 0x80 && (*ch as u8).eq_ignore_ascii_case(byte))
+        })
+    }
+}
+
+/// Whether the program behind `hwnd` has the image name `exe` (`rustyfiles.exe`), compared against the
+/// last path component of its full image path.
+///
+/// **The window class is not the program.** A stock GPUI class is shared by every GPUI application and
+/// a WinUI class by every WinUI 3 one, so the executable name is what tells one program from another.
+/// It is one `GetWindowThreadProcessId`, one `OpenProcess`, one `QueryFullProcessImageNameW` into this
+/// function's own stack buffer and one `CloseHandle`: no lock and no heap allocation, so a low-level
+/// hook callback may ask it. A process that cannot be opened (another user's, an elevated program's
+/// from a non-elevated caller) answers no rather than a wrong name.
+pub(crate) fn window_process_image_matches(hwnd: HWND, exe: &[u8]) -> bool {
+    let frame = the_frame_of(hwnd);
+    if frame.is_invalid() {
+        return false;
+    }
+
+    let mut pid = 0u32;
+    // Safety: asks the desktop for the process of a handle it gave out; dereferences nothing.
+    unsafe { GetWindowThreadProcessId(frame, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+
+    let mut name = [0u16; 1024];
+    let mut length = name.len() as u32;
+    // Safety: the buffer is this call's own and its length is handed over with it; a process that
+    // cannot be opened answers `false` rather than a name.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let asked = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(name.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(process);
+        if asked.is_err() {
+            return false;
+        }
+    }
+
+    let path = &name[..length as usize];
+    let leaf_start = path
+        .iter()
+        .rposition(|ch| *ch == '\\' as u16 || *ch == '/' as u16)
+        .map_or(0, |at| at + 1);
+    let leaf = &path[leaf_start..];
+    leaf.len() == exe.len()
+        && leaf
+            .iter()
+            .zip(exe)
+            .all(|(ch, byte)| *ch < 0x80 && (*ch as u8).eq_ignore_ascii_case(byte))
+}
+
+/// The full image path of the program behind `hwnd`, for the roads that need to start it again (Arke's
+/// own `--api` command line, see `explorer_hook::arke`). Allocation is fine here: it is read once per
+/// frame when an answer is due, never from a hook callback.
+pub(crate) fn the_image_path_of(hwnd: HWND) -> Option<std::path::PathBuf> {
+    let frame = the_frame_of(hwnd);
+    if frame.is_invalid() {
+        return None;
+    }
+
+    let mut pid = 0u32;
+    // Safety: asks the desktop for the process of a handle it gave out; dereferences nothing.
+    unsafe { GetWindowThreadProcessId(frame, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+
+    let mut name = [0u16; 1024];
+    let mut length = name.len() as u32;
+    // Safety: the buffer is this call's own and its length is handed over with it; a process that
+    // cannot be opened answers `None` rather than a path.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let asked = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(name.as_mut_ptr()),
+            &mut length,
+        );
+        let _ = CloseHandle(process);
+        asked.ok()?;
+    }
+
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &name[..length as usize],
+    )))
 }
 
 /// Whether a class name begins with an ASCII needle, compared one code unit at a time and without
@@ -838,6 +983,99 @@ mod tests {
                 "{not_the_frame:?} is not the frame a pane is drawn in"
             );
         }
+    }
+
+    /// **Arke and the GPUI windows are listings of their own kinds, and each has its own published
+    /// switch.** Arke's class is its own and the class is the whole of the test; the GPUI classes are
+    /// every GPUI program's, so the process image is asked beside them — this test's own process is not
+    /// `rustyfiles.exe`, which is exactly what the generic GPUI switch is for.
+    #[test]
+    fn arke_and_gpui_windows_are_listings_with_their_own_switches() {
+        let mut windows = WindowsOfTheTest::default();
+        let was_arke = crate::app::seam::arke_previews();
+        let was_rustyfiles = crate::app::seam::rustyfiles_previews();
+        let was_gpui = crate::app::seam::gpui_app_previews();
+
+        // Safety: this test's own windows, made where no display is and shown never.
+        let (arke, popup, zed, gpui, folder) = unsafe {
+            (
+                windows.a_window_named(w!("ArkeWindow"), None),
+                windows.a_window_named(w!("ArkeWindow.Popup"), None),
+                windows.a_window_named(w!("Zed::Window"), None),
+                windows.a_window_named(w!("GPUI::PlatformWindow"), None),
+                windows.a_window_named(w!("CabinetWClass"), None),
+            )
+        };
+
+        assert!(arke_class_matches(arke), "Arke's own frame class is Arke's");
+        assert!(
+            !arke_class_matches(popup),
+            "a popup of Arke's is a different class and never the frame"
+        );
+        assert!(
+            gpui_class_matches(zed) && gpui_class_matches(gpui),
+            "stock GPUI's class and rf-gpui's are both GPUI windows"
+        );
+        assert!(
+            !gpui_class_matches(arke) && !gpui_class_matches(folder),
+            "and no other program's frame is one"
+        );
+
+        crate::app::seam::publish_arke_previews(true);
+        assert!(
+            crate::app::seam::a_listing_is_previewed(arke),
+            "on, an Arke frame is a listing a file is previewed in"
+        );
+        crate::app::seam::publish_arke_previews(false);
+        assert!(
+            !crate::app::seam::a_listing_is_previewed(arke),
+            "off, it is no listing at all"
+        );
+        assert!(
+            arke_class_matches(arke),
+            "and the class still answers for it: a hook callback may take no lock"
+        );
+
+        // This test's own process is not `rustyfiles.exe`, so a GPUI window here is the generic kind.
+        let own_exe = std::env::current_exe()
+            .ok()
+            .and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .expect("the test's own executable name");
+        assert!(
+            window_process_image_matches(gpui, own_exe.as_bytes()),
+            "the process image of a window is its executable's own name"
+        );
+        assert!(
+            !window_process_image_matches(gpui, b"rustyfiles.exe"),
+            "and not another program's"
+        );
+        assert!(
+            !crate::app::seam::a_rustyfiles_is_previewed(gpui),
+            "no rustyfiles is behind this window"
+        );
+
+        crate::app::seam::publish_rustyfiles_previews(true);
+        crate::app::seam::publish_gpui_app_previews(false);
+        assert!(
+            !crate::app::seam::a_listing_is_previewed(gpui),
+            "rustyfiles' switch does not answer for another program's GPUI window"
+        );
+        crate::app::seam::publish_gpui_app_previews(true);
+        assert!(
+            crate::app::seam::a_listing_is_previewed(gpui),
+            "the generic GPUI switch is the one that answers for it"
+        );
+        assert!(
+            crate::app::seam::a_listing_is_previewed(folder),
+            "and a folder view is Explorer's own whatever the switches say"
+        );
+
+        crate::app::seam::publish_arke_previews(was_arke);
+        crate::app::seam::publish_rustyfiles_previews(was_rustyfiles);
+        crate::app::seam::publish_gpui_app_previews(was_gpui);
     }
 
     /// **The class of a Q-Dir frame is not the setting either**, and the setting is what decides

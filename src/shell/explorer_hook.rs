@@ -45,6 +45,7 @@
 //! items rather than naming them through their own — so that moving one question across a
 //! boundary is not a change to it.
 
+mod arke;
 mod everything;
 mod file_dialog;
 mod focus_items;
@@ -54,6 +55,7 @@ mod input;
 mod list_view;
 mod locations;
 mod main_loop;
+mod other_manager;
 mod pin_front;
 mod pin_watch;
 mod probe_trace;
@@ -104,12 +106,14 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, CUIAutomationRegistrar, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationRegistrar, IUIAutomationSelectionPattern, IUIAutomationTreeWalker,
-    TreeScope_Children, TreeScope_Element, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_DataItemControlTypeId,
-    UIA_EditControlTypeId, UIA_GroupControlTypeId, UIA_LegacyIAccessiblePatternId,
+    TreeScope_Children, TreeScope_Element, TreeScope_Subtree, UIA_AriaRolePropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_ControlTypePropertyId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_FullDescriptionPropertyId, UIA_GroupControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_SelectionPatternId, UIA_TextControlTypeId, UIAutomationPropertyInfo, UIAutomationType_Int,
-    UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
+    UIA_SelectionPatternId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
+    UIAutomationPropertyInfo, UIAutomationType_Int, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -203,6 +207,7 @@ use hover_location::*;
 use input::*;
 use list_view::*;
 use locations::*;
+use other_manager::*;
 use pin_front::*;
 use pin_watch::*;
 pub(crate) use probe_trace::note_pin_click;
@@ -215,6 +220,10 @@ use ui_elements::*;
 use view_sort::*;
 use views::*;
 use window_state::*;
+
+/// Whether a window is a GPU-drawn file manager whose switch is on (see `other_manager`), for the
+/// places outside the hook that ask the same question the loop does (`Listing::of`).
+pub(crate) use other_manager::a_manager_frame_is_previewed;
 
 #[cfg(test)]
 mod tests;

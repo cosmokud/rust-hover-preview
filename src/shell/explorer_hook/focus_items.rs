@@ -88,7 +88,13 @@ pub(super) fn selected_file_in_view(
                         }
                     }
                     if let Some(candidate) = focused_named.or(first_named) {
-                        if let Some(item) = walk_to_item(resolver, &candidate, None, false) {
+                        if let Some(item) = walk_to_item(
+                            resolver,
+                            &candidate,
+                            None,
+                            false,
+                            window.is(Listing::OtherManager),
+                        ) {
                             return item_file_path(resolver, &window, &item);
                         }
                         return None;

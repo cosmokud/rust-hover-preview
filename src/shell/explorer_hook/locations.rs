@@ -372,6 +372,19 @@ pub(super) fn anchored_view_context(
         });
     }
 
+    // **A GPU-drawn file manager's place is its frame and the folder its window shows**, as a pane's
+    // is: its frame registers no Shell view, and a folder that changes is a place that changed. The
+    // folder is the active pane's where the program states it, else the first path line or crumb row
+    // its window names (see `other_manager::folder_of_window`).
+    if window.is(Listing::OtherManager) {
+        return Some(ActiveShellViewContext {
+            shell_view_hwnd: window.frame,
+            location_url: None,
+            folder_path: folder_of_window(resolver, window.frame)
+                .map(|folder| folder.to_string_lossy().to_string()),
+        });
+    }
+
     let remembered = resolver.remembered_view(window.frame);
     let registrations = shell_window_count(resolver);
 

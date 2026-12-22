@@ -548,6 +548,47 @@ pub(in super::super) fn toggle_q_dir_previews() {
     refresh_preview();
 }
 
+/// Whether a preview is made where **rustyfiles** is showing a folder is a setting rather than a view of
+/// one, and it is read by the Explorer hook on its next tick like the three above (see
+/// `rustyfiles_previews`).
+///
+/// What it also does is tell the run's published fact, because the press road and the pin's own placement
+/// may take no lock and answer for a rustyfiles window they find before any tick has been read (see
+/// `app::seam::RUSTYFILES_PREVIEWS`).
+pub(in super::super) fn toggle_rustyfiles_previews() {
+    let enabled = commit_config(|config| {
+        config.rustyfiles_previews = !config.rustyfiles_previews;
+        config.rustyfiles_previews
+    });
+
+    crate::app::seam::publish_rustyfiles_previews(enabled);
+    refresh_preview();
+}
+
+/// Whether a preview is made where **Arke** is showing a folder is a setting rather than a view of one,
+/// read the same way (see `arke_previews` and `app::seam::ARKE_PREVIEWS`).
+pub(in super::super) fn toggle_arke_previews() {
+    let enabled = commit_config(|config| {
+        config.arke_previews = !config.arke_previews;
+        config.arke_previews
+    });
+
+    crate::app::seam::publish_arke_previews(enabled);
+    refresh_preview();
+}
+
+/// Whether a preview is made in **any other GPUI application** is a setting rather than a view of one,
+/// read the same way (see `gpui_app_previews` and `app::seam::GPUI_APP_PREVIEWS`).
+pub(in super::super) fn toggle_gpui_app_previews() {
+    let enabled = commit_config(|config| {
+        config.gpui_app_previews = !config.gpui_app_previews;
+        config.gpui_app_previews
+    });
+
+    crate::app::seam::publish_gpui_app_previews(enabled);
+    refresh_preview();
+}
+
 /// Whether a pin that is up is shown the file the user picks next is a setting rather than a
 /// view of one, and it is the one switch here that changes nothing that is already on screen:
 /// the pin keeps the file it is showing until the user picks another, and what the switch says

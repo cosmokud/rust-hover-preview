@@ -121,6 +121,21 @@ impl AppConfig {
             "q_dir_previews",
             Some(self.q_dir_previews.to_string()),
         );
+        ini.set(
+            CONFIG_SECTION,
+            "rustyfiles_previews",
+            Some(self.rustyfiles_previews.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "arke_previews",
+            Some(self.arke_previews.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "gpui_app_previews",
+            Some(self.gpui_app_previews.to_string()),
+        );
         ini.set(CONFIG_SECTION, "toggle_key", Some(self.toggle_key.clone()));
         ini.set(
             CONFIG_SECTION,
@@ -894,6 +909,19 @@ impl AppConfig {
         // before the switch existed is where it starts (see `q_dir_previews`).
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "q_dir_previews") {
             self.q_dir_previews = value;
+        }
+        // Whether a preview is made in a rustyfiles window, read the same way: no key in a file
+        // written before the switch existed is where it starts — on (see `rustyfiles_previews`).
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "rustyfiles_previews") {
+            self.rustyfiles_previews = value;
+        }
+        // And in an Arke window: on where the file says nothing (see `arke_previews`).
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "arke_previews") {
+            self.arke_previews = value;
+        }
+        // And in any other GPUI window: off where the file says nothing (see `gpui_app_previews`).
+        if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "gpui_app_previews") {
+            self.gpui_app_previews = value;
         }
         // The key that turns previews on or off from Explorer, read the way the trigger and
         // pin keys are: a name that is empty is nothing to bind, and an unreadable one is left

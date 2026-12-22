@@ -296,6 +296,14 @@ pub(super) fn item_file_path(
         return everything::item_path(resolver, window, item);
     }
 
+    // **A GPU-drawn file manager answers before the position is asked for too.** Its rows are its own
+    // process's, not a Shell view's, so no position in a view describes them: the row's name is joined
+    // onto the folder the window shows, and the file's own entry vouches for it (see
+    // `other_manager::item_path`).
+    if window.is(Listing::OtherManager) {
+        return other_manager::item_path(resolver, window, item);
+    }
+
     let index = item.index? - 1;
     let registrations = shell_window_count(resolver);
 
@@ -555,10 +563,11 @@ pub(super) fn get_file_under_cursor(
     // file at the same box under a parked pointer, and the memo would go on answering the file of the row
     // that has gone (see `everything` and `q_dir`). A pane that navigates puts another file at the same
     // box the same way.
-    if window
-        .as_ref()
-        .is_some_and(|window| window.is(Listing::Everything) || window.is(Listing::QDir))
-    {
+    if window.as_ref().is_some_and(|window| {
+        window.is(Listing::Everything)
+            || window.is(Listing::QDir)
+            || window.is(Listing::OtherManager)
+    }) {
         let look = resolve_file_under_cursor(resolver, point, window.as_ref());
         resolver.remember_probe(point, look.path.clone());
         return look.path;

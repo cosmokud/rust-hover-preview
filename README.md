@@ -40,7 +40,7 @@
 
 ## Overview
 
-Rust Hover Preview is a free, open-source Windows 11 File Explorer preview utility inspired by **QTTabBar** and **QuickLook** — and a lightweight native alternative to **PowerToys Peek**. Hover over any file in **Windows 11 File Explorer**, **Open/Save Browse Dialogs**, or **voidtools Everything** search results (or navigate with the keyboard) for an instant preview without opening a separate app, or press `Space` or middle-click to pin it into its own movable, resizable window.
+Rust Hover Preview is a free, open-source Windows 11 File Explorer preview utility inspired by **QTTabBar** and **QuickLook** — and a lightweight native alternative to **PowerToys Peek**. Hover over any file in **Windows 11 File Explorer**, **Open/Save Browse Dialogs**, **voidtools Everything** search results, **rustyfiles**, **Arke**, or other GPUI applications (or navigate with the keyboard) for an instant preview without opening a separate app, or press `Space` or middle-click to pin it into its own movable, resizable window.
 
 Built in native Rust with no Electron overhead and no code injection into File Explorer, it stays light on idle CPU, runs per-user with no admin rights required, and configures cleanly from the system tray menu or a plain `config.ini`.
 
@@ -48,7 +48,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ## Features
 
-- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, Open/Save **Browse Dialogs**, and **voidtools Everything** search results — hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays.
+- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, Open/Save **Browse Dialogs**, **voidtools Everything** search results, **Q-Dir** panes, **rustyfiles**, **Arke**, and other GPUI applications — hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays.
 - **Pin previews with Space or middle-click:** Turn any preview into a movable, resizable window of its own — always on top by default, with a taskbar button either way, **Minimize to Bubble** or **Minimize to Taskbar** (live preview + media buttons), **Detach Window** to keep multiple previews open (each with its own Always on Top and volume), folder navigation, a caption that can say the file's own details after its name (**Pin Mode → Info**), **Full Mode** for documents (whole Word, Excel and PowerPoint documents included), and interactive PDF/text/audio controls, with a pinned archive worked in as a searchable page of text.
 - **Broad format coverage out of the box:** Previews images, videos, audio, ebooks, PDFs, Office documents, design files (PSD, AI, Figma, Sketch, XD), syntax-highlighted text and code, archives, camera RAW, vector drawings (SVG, EPS, WMF/EMF), fonts, and 3D models.
 - **Flexible scaling & placement:** Independent sizing (fit-to-screen, percentage-based, or 25%–400% native scale) across all 11 file categories, **Best Position** vs **Follow Cursor** with filename avoidance, and **Bypass Placement** to size against the whole screen.
@@ -360,7 +360,7 @@ QuickLook and PowerToys Peek require selecting a file and pressing a shortcut to
 | Capability                         | Rust Hover Preview          | QuickLook             | PowerToys Peek             | QTTabBar           |
 | :--------------------------------- | :-------------------------- | :-------------------- | :------------------------- | :----------------- |
 | **Mouse-hover preview**            | Yes (instant, no click)     | No (select + `Space`) | No (select + `Ctrl+Space`) | Yes                |
-| **Open/Save dialogs & Everything** | Yes (on by default)         | File dialogs (varies) | Explorer only              | Explorer only      |
+| **Open/Save dialogs, Everything, rustyfiles, Arke** | Yes (on by default; GPUI App opt-in) | File dialogs (varies) | Explorer only              | Explorer only      |
 | **Pin / Bubble minimize / Detach** | Yes (`Space`/middle-click)  | Single preview window | Single preview window      | Hover tooltip only |
 | **Custom preview per extension**   | Yes (`Tray → Custom Preview`) | Via plugins         | Built-in set               | Built-in set       |
 | **No Explorer code injection**     | Yes                         | Yes                   | Yes                        | No (shell add-on)  |
@@ -371,7 +371,7 @@ Run Rust Hover Preview in the system tray and hover over any file—or move thro
 
 ### Can I preview files outside File Explorer, like in Open/Save dialogs or third-party apps?
 
-Yes. Rust Hover Preview works in **voidtools Everything** search results and standard Windows **Open / Save As** dialogs out of the box with both mouse hover and keyboard navigation, and either can be toggled in the tray menu.
+Yes. Rust Hover Preview works in **voidtools Everything** search results, standard Windows **Open / Save As** dialogs, **rustyfiles** and **Arke** out of the box with both mouse hover and keyboard navigation, and either can be toggled in the tray menu. **Enable in GPUI App** (off by default) lets the same reader try any other GPUI application — the Zed editor and programs built on the same UI framework — wherever it exposes a file path to UI Automation.
 
 ### How do I preview unsupported file formats in Windows File Explorer?
 

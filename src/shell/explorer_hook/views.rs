@@ -101,6 +101,10 @@ pub(super) struct ItemResolver {
     /// The folder a Q-Dir pane was last read as showing, against **the list** it was read from — a frame
     /// holds four panes — see `q_dir::pane_folder`.
     pub(super) pane_folder: Option<DialogFolderMemo>,
+    /// What a GPU-drawn file manager's frame was last read as showing — its path lines, breadcrumb
+    /// rows, address folder and file-list panes — against its frame, for `FOLDER_PROBE_MS` (see
+    /// `other_manager::folder_candidates`).
+    pub(super) other_manager_folder: Option<other_manager::FolderCandidatesMemo>,
     /// The scratch page in the listing's own process that its list view is read through, kept for as
     /// long as it describes the list being read — see `list_view::ListViewReads`.
     pub(super) list_view: Option<ListViewReads>,
@@ -267,16 +271,21 @@ pub(super) enum Listing {
     Everything,
     /// A Q-Dir pane (see `q_dir`).
     QDir,
+    /// A GPU-drawn file manager other than the Shell: Arke, rustyfiles or another GPUI application
+    /// (see `other_manager`).
+    OtherManager,
 }
 
 impl Listing {
     /// The kind of listing the item in `frame` — drawn in `drawn_in` — is read in.
     ///
-    /// Three asks, made in the order the kinds are unlikely to be: Explorer's class is the one every
+    /// The asks are made in the order the kinds are unlikely to be: Explorer's class is the one every
     /// window of the desktop is compared against, and a window that is none of them is a window of
     /// somebody else's program. Each of the settings is read beside its own class (see
     /// `app::seam::a_listing_is_previewed`), so a switch turned off leaves the frame the window it was
-    /// before the kind was one.
+    /// before the kind was one. The last ask — a GPU-drawn file manager — is the cached one of
+    /// `other_manager::a_manager_frame_is_previewed`, because its class is shared by every GPUI
+    /// program and the process image is what tells them apart.
     pub(super) fn of(frame: HWND, _drawn_in: HWND) -> Self {
         if crate::app::seam::a_dialog_is_previewed(frame) {
             Self::Dialog
@@ -284,6 +293,8 @@ impl Listing {
             Self::Everything
         } else if crate::app::seam::a_q_dir_is_previewed(frame) {
             Self::QDir
+        } else if a_manager_frame_is_previewed(frame) {
+            Self::OtherManager
         } else {
             Self::Shell
         }
@@ -440,6 +451,10 @@ pub(super) struct HoveredItem {
     /// is normally the file's own path, which is the second way an item is
     /// answered when it reports no position.
     pub(super) value: Option<String>,
+    /// The item's full description (AccessKit's `aria_description`), which a GPU-drawn
+    /// program may put a file's own path in. Read with the batched request beside the name,
+    /// and asked only by the GPU-drawn reader (`other_manager::item_path`).
+    pub(super) description: Option<String>,
     /// The box the item occupies on screen, which is what says the pointer is
     /// inside it and where a keyboard preview is placed.
     pub(super) bounds: RECT,
