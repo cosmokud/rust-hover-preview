@@ -122,8 +122,7 @@ const THE_MOST_ELEMENTS_READ: i32 = 512;
 /// What a frame shows about the folders its panes hold, read once per `FOLDER_PROBE_MS`:
 ///
 /// - `lines`: every element whose `FullDescription`, value or name names an existing folder, with the
-///   box it is drawn in and whether it came from a description (an explicit path property rather than
-///   a text that happens to read as one);
+///   box it is drawn in;
 /// - `crumb_rows`: every row of links that joins into an existing folder, with the row's box and its
 ///   last crumb's label;
 /// - `address_folder`: the folder the window's own address element names, wherever its box is — the
@@ -132,7 +131,7 @@ const THE_MOST_ELEMENTS_READ: i32 = 512;
 ///   dual-pane window's active side from the other one.
 #[derive(Clone, Default)]
 pub(super) struct FolderCandidates {
-    lines: Vec<(RECT, PathBuf, bool)>,
+    lines: Vec<(RECT, PathBuf)>,
     crumb_rows: Vec<(RECT, PathBuf, String)>,
     address_folder: Option<PathBuf>,
     listboxes: Vec<(RECT, String)>,
@@ -299,9 +298,7 @@ fn read_candidates(resolver: &ItemResolver, frame: HWND) -> FolderCandidates {
                 }
             }
             if let Some(path) = found_path {
-                candidates
-                    .lines
-                    .push((bounds, path.clone(), from_description));
+                candidates.lines.push((bounds, path.clone()));
                 if from_description && width >= widest_address {
                     widest_address = width;
                     candidates.address_folder = Some(path);
@@ -366,7 +363,7 @@ fn folder_for_item(
     // address bar, and that is read below where the pane it belongs to can be checked.
     let mut nearest: Option<(i32, PathBuf)> = None;
     if manager != Manager::Rustyfiles {
-        for (bounds, path, _) in &candidates.lines {
+        for (bounds, path) in &candidates.lines {
             if bounds.left <= center
                 && center <= bounds.right
                 && bounds.bottom <= above_limit
@@ -376,17 +373,19 @@ fn folder_for_item(
             }
         }
     }
-    for (bounds, path, last_crumb) in &candidates.crumb_rows {
-        if bounds.left <= center && center <= bounds.right && bounds.bottom <= above_limit {
-            if manager == Manager::Arke {
-                if let Some(list_name) = listbox_name_holding(candidates, item.bounds) {
-                    if !list_name_matches_crumb(&list_name, last_crumb) {
-                        continue;
+    if manager != Manager::Rustyfiles {
+        for (bounds, path, last_crumb) in &candidates.crumb_rows {
+            if bounds.left <= center && center <= bounds.right && bounds.bottom <= above_limit {
+                if manager == Manager::Arke {
+                    if let Some(list_name) = listbox_name_holding(candidates, item.bounds) {
+                        if !list_name_matches_crumb(&list_name, last_crumb) {
+                            continue;
+                        }
                     }
                 }
-            }
-            if nearest.as_ref().is_none_or(|(at, _)| bounds.bottom > *at) {
-                nearest = Some((bounds.bottom, path.clone()));
+                if nearest.as_ref().is_none_or(|(at, _)| bounds.bottom > *at) {
+                    nearest = Some((bounds.bottom, path.clone()));
+                }
             }
         }
     }
@@ -586,12 +585,7 @@ pub(super) fn folder_of_window(resolver: &mut ItemResolver, frame: isize) -> Opt
             .crumb_rows
             .first()
             .map(|(_, folder, _)| folder.clone())
-            .or_else(|| {
-                candidates
-                    .lines
-                    .first()
-                    .map(|(_, folder, _)| folder.clone())
-            }),
+            .or_else(|| candidates.lines.first().map(|(_, folder)| folder.clone())),
     }
 }
 
