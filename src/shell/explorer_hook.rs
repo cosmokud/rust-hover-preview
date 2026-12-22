@@ -113,7 +113,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_LegacyIAccessiblePatternId, UIA_ListControlTypeId,
     UIA_ListItemControlTypeId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_SelectionPatternId, UIA_TextControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId,
-    UIAutomationPropertyInfo, UIAutomationType_Int, UIA_CONTROLTYPE_ID, UIA_PROPERTY_ID,
+    UIA_WindowControlTypeId, UIAutomationPropertyInfo, UIAutomationType_Int, UIA_CONTROLTYPE_ID,
+    UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{

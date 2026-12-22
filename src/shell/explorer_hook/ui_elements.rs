@@ -168,39 +168,62 @@ pub(super) fn uia_item_from_focus(resolver: &mut ItemResolver) -> Option<Hovered
     note_probe(&PROBE_ITEM_WALKS);
 
     let started = Instant::now();
-    let found = (|| {
-        let focused = unsafe { automation.GetFocusedElementBuildCache(cache) }.ok()?;
-        let gpu_drawn = a_manager_frame_is_previewed(unsafe { GetForegroundWindow() });
+    let foreground = unsafe { GetForegroundWindow() };
+    let gpu_drawn = a_manager_frame_is_previewed(foreground);
+    let mut path_carrier = None;
+    let mut root_focused = false;
+    let found = {
+        let focused = unsafe { automation.GetFocusedElementBuildCache(cache) }.ok();
+        focused.and_then(|focused| {
+            // A view can report the list itself as focused while the focus it draws is on
+            // one of its items — the search results view does, and a GPU-drawn file manager's list is
+            // named after the folder it shows rather than "File list" — so the selection is where the
+            // item has to be taken from unless the focused element itself is a row. For a focused
+            // element that already is an item this is the element itself.
+            let control_type = element_control_type(&focused);
+            root_focused = control_type == Some(UIA_WindowControlTypeId);
+            let is_row = control_type.is_some_and(|control_type| {
+                control_type == UIA_ListItemControlTypeId
+                    || control_type == UIA_DataItemControlTypeId
+                    || (gpu_drawn && control_type == UIA_TreeItemControlTypeId)
+            });
+            let start = if is_row && element_names_an_item(&focused) {
+                focused
+            } else {
+                selected_item_of_focused_list(&focused).unwrap_or(focused)
+            };
 
-        // A view can report the list itself as focused while the focus it draws is on
-        // one of its items — the search results view does, and a GPU-drawn file manager's list is
-        // named after the folder it shows rather than "File list" — so the selection is where the
-        // item has to be taken from unless the focused element itself is a row. For a focused
-        // element that already is an item this is the element itself.
-        let control_type = element_control_type(&focused);
-        let is_row = control_type.is_some_and(|control_type| {
-            control_type == UIA_ListItemControlTypeId
-                || control_type == UIA_DataItemControlTypeId
-                || (gpu_drawn && control_type == UIA_TreeItemControlTypeId)
-        });
-        let start = if is_row && element_names_an_item(&focused) {
-            focused
-        } else {
-            selected_item_of_focused_list(&focused).unwrap_or(focused)
-        };
-
-        // A keyboard preview is placed from the item alone, so the text the region is
-        // made of is read with it — see `item_text_box`.
-        if let Some(item) = walk_to_item(resolver, &start, None, true, gpu_drawn) {
-            return Some(item);
+            // A keyboard preview is placed from the item alone, so the text the region is
+            // made of is read with it — see `item_text_box`.
+            if let Some(item) = walk_to_item(resolver, &start, None, true, gpu_drawn) {
+                return Some(item);
+            }
+            if gpu_drawn {
+                path_carrier = Some(start);
+            }
+            None
+        })
+    };
+    let found = found.or_else(|| {
+        if !gpu_drawn {
+            return None;
+        }
+        // **A GPU-drawn program may keep its keyboard focus on the window root**, because the
+        // focused element has no accessible role (rustyfiles draws keyboard focus on a plain
+        // container): UIA names the root and the row's active descendant is never exposed, while
+        // the file-list pane's Selection pattern still names the selected row. Only the root is
+        // read this way; a focused control of the window's own (an address or filter box) is not a
+        // file list's row and answers nothing here.
+        if root_focused {
+            if let Some(item) = other_manager::selected_item_in_gpu_frame(resolver, foreground) {
+                return Some(item);
+            }
         }
         // The keyboard may be on an element that names a file's path without being a list row
         // (see `uia_item_from_point`); only a GPU-drawn listing is read that way.
-        if gpu_drawn {
-            return a_path_carrying_item(&start, element_bounds(&start)?);
-        }
-        None
-    })();
+        let start = path_carrier?;
+        a_path_carrying_item(&start, element_bounds(&start)?)
+    });
     note_probe_ms(&PROBE_ITEM_SLOWEST_MS, started.elapsed());
 
     found
@@ -229,6 +252,7 @@ fn a_path_carrying_item(element: &IUIAutomationElement, bounds: RECT) -> Option<
         bounds,
         text: None,
         native_window: element_native_window(element),
+        active_pane_vouched: false,
     })
 }
 
@@ -383,6 +407,7 @@ pub(super) fn item_from_element(
         bounds,
         text,
         native_window: element_native_window(element),
+        active_pane_vouched: false,
     })
 }
 

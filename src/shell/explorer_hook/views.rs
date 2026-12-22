@@ -469,6 +469,12 @@ pub(super) struct HoveredItem {
     /// The window the item is drawn in, whose frame is the window the item's view
     /// belongs to.
     pub(super) native_window: isize,
+    /// Whether a GPU-drawn reader has already vouched that this row is in the active
+    /// pane: a keyboard row picked from the listbox selection that names a file in the
+    /// folder the window's address bar states. A split window accepts the folder for it
+    /// without asking the focused listbox again, which is what an accessible focus on the
+    /// role-less container cannot answer.
+    pub(super) active_pane_vouched: bool,
 }
 
 impl HoveredItem {

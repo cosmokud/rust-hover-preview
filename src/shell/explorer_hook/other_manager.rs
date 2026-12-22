@@ -399,6 +399,7 @@ fn folder_for_item(
             // one (a split tab or a columns view) the list the item is in has to agree with the
             // folder: named after it, or holding the keyboard focus the active pane has.
             if candidates.listboxes.len() <= 1
+                || item.active_pane_vouched
                 || item_is_in_focused_listbox(resolver, frame, candidates, item.bounds)
                 || listbox_name_holding(candidates, item.bounds)
                     .is_some_and(|name| list_name_matches_folder(&name, &folder))
@@ -411,6 +412,7 @@ fn folder_for_item(
         Manager::Rustyfiles => {
             let folder = candidates.address_folder.clone()?;
             if candidates.listboxes.len() <= 1
+                || item.active_pane_vouched
                 || item_is_in_focused_listbox(resolver, frame, candidates, item.bounds)
             {
                 Some(folder)
@@ -586,6 +588,128 @@ pub(super) fn folder_of_window(resolver: &mut ItemResolver, frame: isize) -> Opt
             .map(|(_, folder, _)| folder.clone())
             .or_else(|| candidates.lines.first().map(|(_, folder)| folder.clone())),
     }
+}
+
+/// Which selected row belongs to the active pane of a GPU-drawn listing.
+///
+/// With one file list the answer is that list's selected row. With several (a split tab) the
+/// listboxes' own names do not tell the panes apart, so the row has to name a file in the folder the
+/// window's address bar states — the active pane's — and only one such row is accepted. Two matches
+/// are two panes' rows and answer nothing rather than guess a file.
+fn the_selected_row_of_the_active_pane(
+    listbox_count: usize,
+    active_folder: Option<&Path>,
+    rows: Vec<(RECT, String, IUIAutomationElement)>,
+) -> Option<(RECT, String, IUIAutomationElement)> {
+    let names: Vec<&str> = rows.iter().map(|(_, name, _)| name.as_str()).collect();
+    let at = selected_row_index_of_active_pane(listbox_count, active_folder, &names)?;
+    rows.into_iter().nth(at)
+}
+
+/// Which of the selected row names belongs to the active pane (see
+/// `the_selected_row_of_the_active_pane`).
+fn selected_row_index_of_active_pane(
+    listbox_count: usize,
+    active_folder: Option<&Path>,
+    names: &[&str],
+) -> Option<usize> {
+    if listbox_count <= 1 {
+        return (names.len() == 1).then_some(0);
+    }
+
+    let folder = active_folder?;
+    let mut matches = names.iter().enumerate().filter(|(_, name)| {
+        candidate_names(name)
+            .into_iter()
+            .any(|candidate| item_path_in_folder(folder, candidate).is_some())
+    });
+    let (at, _) = matches.next()?;
+    matches.next().is_none().then_some(at)
+}
+
+/// Every file-list pane's selected row in a GPU-drawn frame, as the listbox's own Selection pattern
+/// reports it.
+fn selected_listbox_rows(
+    resolver: &ItemResolver,
+    frame: HWND,
+) -> Vec<(RECT, String, IUIAutomationElement)> {
+    let mut rows = Vec::new();
+    let (Some(automation), Some(cache)) = (resolver.automation.as_ref(), resolver.cache.as_ref())
+    else {
+        return rows;
+    };
+    let Ok(root) = (unsafe { automation.ElementFromHandle(frame) }) else {
+        return rows;
+    };
+    let Ok(condition) = (unsafe {
+        automation.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_ListControlTypeId.0),
+        )
+    }) else {
+        return rows;
+    };
+    let Ok(found) = (unsafe { root.FindAllBuildCache(TreeScope_Subtree, &condition, cache) })
+    else {
+        return rows;
+    };
+
+    unsafe {
+        for index in 0..found.Length().unwrap_or(0).min(THE_MOST_ELEMENTS_READ) {
+            let Ok(listbox) = found.GetElement(index) else {
+                continue;
+            };
+            if element_aria_role(&listbox).as_deref() != Some("listbox") {
+                continue;
+            }
+            let Some(row) = selected_item_of_focused_list(&listbox) else {
+                continue;
+            };
+            let Some(bounds) = element_bounds(&row) else {
+                continue;
+            };
+            let name = element_name(&row).unwrap_or_default();
+            if name.trim().is_empty() || is_container_name(&name) {
+                continue;
+            }
+            rows.push((bounds, name, row));
+        }
+    }
+
+    rows
+}
+
+/// The item a GPU-drawn file manager has selected when its accessibility focus does not name a row.
+///
+/// rustyfiles draws keyboard focus on an element with no accessible role, so GPUI's tree reports no
+/// focused node and the row's active descendant is never exposed; the focused element UIA answers
+/// with is the window root, which names no item. The file list is still a `ListBox` whose rows carry
+/// `aria_selected` through the Selection pattern, so the selected row of its listbox is read here.
+/// Only used as the fallback after the focused element itself answered nothing.
+pub(super) fn selected_item_in_gpu_frame(
+    resolver: &mut ItemResolver,
+    frame: HWND,
+) -> Option<HoveredItem> {
+    let frame = crate::shell::window_classes::the_frame_of(frame);
+    if frame.is_invalid() {
+        return None;
+    }
+    let manager = the_manager_of(frame)?;
+    if !manager.is_enabled() {
+        return None;
+    }
+
+    let candidates = folder_candidates(resolver, frame.0 as isize);
+    let rows = selected_listbox_rows(resolver, frame);
+    let (_, _, row) = the_selected_row_of_the_active_pane(
+        candidates.listboxes.len(),
+        candidates.address_folder.as_deref(),
+        rows,
+    )?;
+
+    let mut item = walk_to_item(resolver, &row, None, true, true)?;
+    item.active_pane_vouched = true;
+    Some(item)
 }
 
 /// The file the hovered row of a GPU-drawn file manager stands for, or nothing where nothing vouches
@@ -865,5 +989,50 @@ mod tests {
         let name = folder.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(list_name_matches_folder(name, &folder));
         assert!(!list_name_matches_folder("another-folder", &folder));
+    }
+
+    /// **A selected row of a split window answers only when its pane is the active one.** One list is
+    /// the item's own and answers its selected row; with two, a row whose name is not in the active
+    /// pane's folder is the other pane's and answers nothing, and two rows that both name files in the
+    /// active folder are ambiguous rather than guessed.
+    #[test]
+    fn a_dual_pane_selection_answers_only_for_the_active_panes_file() {
+        let folder = std::env::temp_dir().join(format!(
+            "rust-hover-preview-dual-pane-selection-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("a folder of the test's own");
+        for name in ["one.png", "two.png"] {
+            std::fs::write(folder.join(name), b"\x89PNG\x0d\x0a\x1a\x0a").expect("a picture");
+        }
+
+        assert_eq!(
+            selected_row_index_of_active_pane(1, None, &["one.png"]),
+            Some(0),
+            "one list answers its selected row"
+        );
+        assert_eq!(
+            selected_row_index_of_active_pane(2, Some(&folder), &["elsewhere.png", "one.png"]),
+            Some(1),
+            "in a split window the row that is in the active folder is the active pane's"
+        );
+        assert_eq!(
+            selected_row_index_of_active_pane(2, Some(&folder), &["elsewhere.png"]),
+            None,
+            "and a row that is not in the active folder is the other pane's"
+        );
+        assert_eq!(
+            selected_row_index_of_active_pane(2, Some(&folder), &["one.png", "two.png"]),
+            None,
+            "two matching rows are ambiguous and answer nothing"
+        );
+        assert_eq!(
+            selected_row_index_of_active_pane(2, None, &["one.png"]),
+            None,
+            "and without the active folder a split window answers nothing"
+        );
+
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

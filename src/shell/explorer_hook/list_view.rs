@@ -565,6 +565,7 @@ impl ListViewRow {
                 columns: self.columns,
             }),
             native_window: self.list,
+            active_pane_vouched: false,
         }
     }
 

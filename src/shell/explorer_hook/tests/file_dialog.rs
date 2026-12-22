@@ -167,5 +167,6 @@ fn a_dialog_item(name: &str) -> HoveredItem {
         },
         text: None,
         native_window: 0,
+        active_pane_vouched: false,
     }
 }
