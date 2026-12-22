@@ -541,14 +541,21 @@ impl SeamFacts {
     }
 
     /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
-    fn facts_of(&'static self, pid: u32) -> Option<&'static ViewerFacts> {
+    fn facts_of_at(&'static self, pid: u32) -> Option<(usize, &'static ViewerFacts)> {
         if pid == 0 || pid == CLAIMING_OWNER {
             return None;
         }
 
         self.viewers
             .iter()
-            .find(|block| block.owner.load(Ordering::Acquire) == pid)
+            .enumerate()
+            .find(|(_, block)| block.owner.load(Ordering::Acquire) == pid)
+    }
+
+    /// The block the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
+    #[cfg(test)]
+    fn facts_of(&'static self, pid: u32) -> Option<&'static ViewerFacts> {
+        self.facts_of_at(pid).map(|(_, block)| block)
     }
 
     /// The blocks a question about the run's pin is asked of, and the ones a number the run keeps for its
@@ -568,7 +575,7 @@ impl SeamFacts {
         }
 
         let mut any_claimed = false;
-        for (slot, block) in blocks.iter_mut().zip(self.viewers.iter()) {
+        for (at, (slot, block)) in blocks.iter_mut().zip(self.viewers.iter()).enumerate() {
             let owner = block.owner.load(Ordering::Acquire);
             if owner == 0 || owner == CLAIMING_OWNER {
                 continue;
@@ -579,7 +586,7 @@ impl SeamFacts {
             // them. Reading them would keep the pin gate up for the rest of the run (no hovers, no
             // replacement pin window) and let a dead window's last box answer presses; the next viewer
             // claims a block and starts at rest (see `claim_a_block`).
-            if owner_is_alive(owner) {
+            if owner_is_alive(at, owner) {
                 *slot = Some(block);
             }
         }
@@ -833,28 +840,60 @@ pub(crate) fn the_facts() -> &'static ViewerFacts {
 /// falls back to its own live block at rest rather than reading the dead viewer's last hover and key
 /// facts (see `owner_is_alive`).
 fn the_serving_facts() -> &'static ViewerFacts {
-    facts_of(the_viewer_process())
-        .filter(|block| owner_is_alive(block.owner.load(Ordering::Acquire)))
-        .unwrap_or_else(the_facts)
+    let run = the_run_facts();
+    if let Some((at, block)) = run.facts_of_at(the_viewer_process()) {
+        if owner_is_alive(at, block.owner.load(Ordering::Acquire)) {
+            return block;
+        }
+    }
+    the_facts()
 }
 
-/// The block of the viewer `pid` stands in, or `None` where no viewer of that pid is standing.
-///
-/// One pointer load and a walk of the blocks, and no lock: it is asked from the hooks, which may take
-/// none (see `the_facts`).
-pub(crate) fn facts_of(pid: u32) -> Option<&'static ViewerFacts> {
-    the_run_facts().facts_of(pid)
-}
+/// How long a block's owner liveness answer is reused before the process is asked again.
+const OWNER_ALIVE_FOR_MS: u64 = 500;
 
-/// Whether the process `owner` that claimed a block is still running.
+/// One cached liveness answer per viewer block, packed: owner pid in the low 32 bits, the answer in
+/// bit 32, and the low 31 bits of the tick it was checked at above that.
+static OWNER_ALIVE_CACHE: [AtomicU64; SEAM_VIEWERS] = [const { AtomicU64::new(0) }; SEAM_VIEWERS];
+
+/// Whether the process `owner` that claimed `at` is still running.
 ///
 /// A viewer that ends normally releases its block at rest; a viewer that crashes leaves its block
 /// claimed with every last fact it published (see `SeamFacts::blocks`). The check is one `OpenProcess`
 /// and `GetExitCodeProcess` into the caller's own stack, no lock and no allocation, so a hook callback
 /// may ask it; this process's own pid is answered without a syscall. A refused open is conservatively
 /// read as alive (see `engine_processes::is_running`).
-fn owner_is_alive(owner: u32) -> bool {
-    owner == std::process::id() || crate::app::engine_processes::is_running(owner)
+///
+/// **The answer is cached per block for `OWNER_ALIVE_FOR_MS`**, because `the_pin_is_up`,
+/// `the_serving_facts` and the rest of the hook's tick ask it several times a second even while the
+/// machine is idle: the cache keeps that to one process query per live block per half second and no
+/// query at all for the rest.
+fn owner_is_alive(at: usize, owner: u32) -> bool {
+    if owner == 0 || owner == CLAIMING_OWNER {
+        return false;
+    }
+    if owner == std::process::id() {
+        return true;
+    }
+
+    let now = tick_millis() & 0x7fff_ffff;
+    if let Some(slot) = OWNER_ALIVE_CACHE.get(at) {
+        let packed = slot.load(Ordering::Relaxed);
+        let cached_owner = packed as u32;
+        let checked = (packed >> 33) & 0x7fff_ffff;
+        if cached_owner == owner && now.wrapping_sub(checked) & 0x7fff_ffff < OWNER_ALIVE_FOR_MS {
+            return packed & (1 << 32) != 0;
+        }
+    }
+
+    let alive = crate::app::engine_processes::is_running(owner);
+    if let Some(slot) = OWNER_ALIVE_CACHE.get(at) {
+        slot.store(
+            u64::from(owner) | (u64::from(alive) << 32) | (now << 33),
+            Ordering::Relaxed,
+        );
+    }
+    alive
 }
 
 /// The blocks of this run a question about the pin, or about a key of the pin's, is asked of: every one
