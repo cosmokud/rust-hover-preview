@@ -3,9 +3,10 @@
 ## Features
 
 - **File Format Support:**
-  - More design & project files (`.xcf`, ...)
-  - AutoCAD's `.dwg`, which f3d does not read (every other CAD and 3D name is the `[f3d]` list's)
-- Add setting window
+  - Support more design and project files (`.xcf`, ...).
+  - Support AutoCAD `.dwg` files, which f3d does not read (every other CAD and 3D name is in the `[f3d]` list).
+- Add support for Rustyfiles, Arke, Files and OneCommander.
+- Add a settings window.
 
 ## Multi-Frame Formats The Front Does Not Count
 
@@ -36,7 +37,7 @@ A sound is played by the engine Windows has where its decoders reach the format 
 
 **A format neither engine decodes at all**
 
-- **MIDI** (`.mid`, `.midi`, `.rmi`, `.kar`). The GS Wavetable synthesizer Windows ships is a MIDI *out* device and not a decoder: Media Foundation is never handed a `.mid`, and FFmpeg's own demuxer produces MIDI events that no decoder of its consumes — its player shows the file's name and plays silence. What it would take is a synthesizer rather than a decoder: a SoundFont engine (FluidSynth, or `munt` for the MT-32 files) driven beside the two players the way the engines of the other kinds are driven, which is another program to detect.
+- **MIDI** (`.mid`, `.midi`, `.rmi`, `.kar`). The GS Wavetable synthesizer Windows ships is a MIDI *out* device and not a decoder: Media Foundation is never handed a `.mid`, and FFmpeg's own demuxer produces MIDI events that no decoder of its own consumes — its player shows the file's name and plays silence. What it would take is a synthesizer rather than a decoder: a SoundFont engine (FluidSynth, or `munt` for the MT-32 files) driven beside the two players the way the engines of the other kinds are driven, which is another program to detect.
 - **The tracker modules** (`.mod`, `.xm`, `.it`, `.s3m`, `.669`, `.stm`, `.amf`, `.far`). Their instruments are samples inside the file and the player *is* the synthesizer, which is why no decoder for one is in FFmpeg's default build: libopenmpt is a build option there, and an FFmpeg built with it plays every one of them. A machine whose `ffplay` carries libopenmpt needs only the name added to `[audio]` by hand; everyone else needs another program (OpenMPT) driven as an engine.
 - **The protected files** (`.m4p`, `.aa`, `.aax`). DRM: an iTunes purchase and an Audible book are encrypted, and neither engine decrypts one. No list entry reaches them, and what it would take is a decryption this app has no business doing.
 
@@ -65,7 +66,7 @@ Two gaps. The first is a file that is shown only when its name is right, because
 - `agd` `fhd` `jtd` `jtt` `plt` `pxl` `rl` `sdp` `sgf` `sgl` `uof` `uop` `uos` `uot` `vor` — no LibreOffice filter claims them at all. A reader for one is a piece of work of its own (Ichitaro, the uniform office formats), with nothing here to test it against.
 - `swf` — a Flash animation. The engine did not fail on it, it froze, so the name was taken out a step earlier and is played as a video instead.
 - Any of them comes back with a reader, or an engine that has the filter: add the name to `[libre]` in `config.ini` on a machine whose LibreOffice reads it.
-- The engine also reads names the list has never held — `qxd` `qxt` (QuarkXPress) and `p65` (PageMaker) — which could be added just as the list stands; what is missing is a file of one to settle that it converts.
+- The engine also reads names the list has never held — `qxd` `qxt` (QuarkXPress) and `p65` (PageMaker) — which could be added just as the list stands; what is missing is a sample of one to settle that it converts.
 
 ## Legacy Office Formats Not Condensed for Hover
 
@@ -76,7 +77,7 @@ The hover condense path handles OOXML packages and legacy Word 97–2003 `.doc` 
 
 ## Unsupported ImageMagick File Format
 
-Every name an installed engine's own registry carries — `magick -list format`, the same list the built-in `[magick]` extensions were read out of one name at a time — and this app does not preview through it: 80 of them, measured against ImageMagick 7.1.2 Q16-HDRI for Windows, which is the build whose coders the `[magick]` list was settled on. Another build carries what its own coders are built with, so `magick -list format` on the machine in hand is the question to ask there. None of the names below is missing by accident: the groups are the reasons, and what each would take is beside it. Adding a name to `[magick]` in `config.ini` is the whole change wherever the engine here really reads the format; the rest is a reader, a delegate or a build feature.
+Every name an installed engine's own registry carries — `magick -list format`, the same list the built-in `[magick]` extensions were read out of one name at a time — and that this app does not preview: 80 of them, measured against ImageMagick 7.1.2 Q16-HDRI for Windows, which is the build whose coders the `[magick]` list was settled on. Another build carries what its own coders are built with, so `magick -list format` on the machine in hand is the question to ask there. None of the names below is missing by accident: the groups are the reasons, and what each would take is beside it. Adding a name to `[magick]` in `config.ini` is the whole change wherever the engine here really reads the format; the rest is a reader, a delegate or a build feature.
 
 What the list is made of is the camera raw formats and, beside them, the names the engine will read when it is forced and the raw sample dumps. Every name the engine draws when forced is an entry there — the second spelling of a format another list holds (`pict`, `sun`, `pcds`, `dxt1`, `dxt5`, `group4`, `icb`, `vda`, `vst`, `picon`) as much as the formats no preview was ever asked for (an `.hrz`, a `.fax`, a `.mac`, a `.wbinfo`) — and the dumps (`rgb`, `rgba`, `gray`, `cmyk` and their kin) are read at a shape worked out from the file's own length, since a dump has no header to read one out of. What is left below is what neither of those reaches.
 
