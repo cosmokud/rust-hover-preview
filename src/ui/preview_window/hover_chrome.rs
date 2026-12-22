@@ -8,12 +8,16 @@
 //! same palette and title layout as a pin's caption, with no command buttons — a hover is not a
 //! window the user is working in.
 //!
-//! There are three styles. `ChromeBar` is the opaque title bar that takes its own rows above the
-//! preview: `apply_bar_layout` shrinks the media into the box left below it, so the strip never
-//! overlaps a pixel of the file. `ChromeBarTransparent` draws the same bar translucent over the
-//! top of the preview without changing the layout, its transparency read from
-//! `hover_chrome_transparency`. `None` draws no bar at all, which is what every hover did before
-//! this chrome existed.
+//! There are three kinds of chrome. `ChromeBar` is the opaque title bar that takes its own rows
+//! above the preview: `apply_bar_layout` shrinks the media into the box left below it, so the
+//! strip never overlaps a pixel of the file. `ChromeBarTransparent` draws the same bar
+//! translucent over the top of the preview without changing the layout, its transparency read
+//! from `hover_chrome_transparency`. `PreviewFooter` draws a themed footer underneath the
+//! preview carrying the file's name and facts: one line written like the bar, or two to five
+//! columns of facts (see `pin_chrome::hover_footer_columns_layout`). The footer sits below the
+//! preview in open room and is moved up over the preview's own bottom rows when the preview is
+//! hugging the bottom of the display, so its pixels are never lost past the screen edge; wrapped
+//! columns may still run past the display. `None` draws no chrome at all, which is the default.
 //!
 //! The bar follows the window the hover is actually showing: `sync` asks which of the preview
 //! window, the hover film host or the browser is visible and places the strip against that
@@ -34,6 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 struct HoverChromeState {
     title: String,
     detail: String,
+    /// The facts one by one, which is what the columns footer flows into its columns; `detail`
+    /// is the same facts joined with ` · ` for the bar and the single-line footer.
+    items: Vec<String>,
     style: HoverChromeBar,
     transparency: u32,
     dpi: u32,
@@ -48,6 +55,53 @@ thread_local! {
     /// What the strip's layered surface was last painted from, so an animated hover's frame
     /// cadence does not re-measure and re-draw the title sixty times a second.
     static HOVER_CHROME_PAINTED: RefCell<Option<HoverChromePainted>> = const { RefCell::new(None) };
+    /// The footer's columns layout and what it was measured from, so an animated hover does not
+    /// re-measure every line of its footer on every frame cadence.
+    static HOVER_FOOTER_LAYOUT: RefCell<Option<(HoverFooterLayoutKey, pin_chrome::HoverFooterLayout)>> =
+        const { RefCell::new(None) };
+}
+
+#[derive(PartialEq, Eq)]
+struct HoverFooterLayoutKey {
+    width: i32,
+    dpi: u32,
+    columns: usize,
+    title: String,
+    items: Vec<String>,
+}
+
+/// The columns footer layout for this hover at this width, measured the first time and kept
+/// while every input it was measured from stands: a film plays at the frame cadence and its
+/// footer has no business asking GDI for every line's width sixty times a second.
+fn cached_hover_footer_layout(
+    media_w: i32,
+    state: &HoverChromeState,
+    columns: usize,
+) -> pin_chrome::HoverFooterLayout {
+    let key = HoverFooterLayoutKey {
+        width: media_w,
+        dpi: state.dpi,
+        columns,
+        title: state.title.clone(),
+        items: state.items.clone(),
+    };
+    HOVER_FOOTER_LAYOUT.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if let Some((cached, layout)) = held.as_ref() {
+            if *cached == key {
+                return layout.clone();
+            }
+        }
+        let layout = pin_chrome::hover_footer_columns_layout(
+            media_w,
+            state.dpi,
+            &state.title,
+            &state.items,
+            columns,
+        );
+        *held = Some((key, layout.clone()));
+        layout
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -60,6 +114,8 @@ struct HoverChromePainted {
     opacity: u8,
     title: String,
     detail: String,
+    items: Vec<String>,
+    style: HoverChromeBar,
     background: [u8; 3],
     foreground: [u8; 3],
     accent: [u8; 3],
@@ -86,6 +142,8 @@ impl HoverChromePainted {
             opacity,
             title: state.title.clone(),
             detail: state.detail.clone(),
+            items: state.items.clone(),
+            style: state.style,
             background: palette.background,
             foreground: palette.foreground,
             accent: palette.accent,
@@ -110,6 +168,8 @@ impl HoverChromePainted {
             && self.opacity == opacity
             && self.title == state.title
             && self.detail == state.detail
+            && self.items == state.items
+            && self.style == state.style
             && self.background == palette.background
             && self.foreground == palette.foreground
             && self.accent == palette.accent
@@ -153,16 +213,20 @@ pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) {
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    let detail = if hover.hover_chrome_bar == HoverChromeBar::None {
-        String::new()
+    let style = hover.hover_chrome_bar;
+    let (detail, items) = if style == HoverChromeBar::None {
+        (String::new(), Vec::new())
     } else {
-        pin_info::capture_hover_info(path, hover, hover.hover_info_mode)
-            .detail_in_hover(hover.hover_info_mode)
+        let info = pin_info::capture_hover_info(path, hover, hover.hover_info_mode);
+        let detail = info.detail_in_hover(hover.hover_info_mode);
+        let items = info.detail_items_hover(hover.hover_info_mode);
+        (detail, items)
     };
     let state = HoverChromeState {
         title,
         detail,
-        style: hover.hover_chrome_bar,
+        items,
+        style,
         transparency: hover.hover_chrome_transparency.min(100),
         dpi,
     };
@@ -237,18 +301,35 @@ pub(super) unsafe fn sync() {
     }
 
     let bar_h = bar_height(state.dpi);
-    let (x, y) = match state.style {
-        HoverChromeBar::ChromeBar => (media_x, media_y - bar_h),
-        HoverChromeBar::ChromeBarTransparent => (media_x, media_y),
-        HoverChromeBar::None => return,
+    let footer_layout = match state.style {
+        HoverChromeBar::PreviewFooter(mode) => mode
+            .columns()
+            .map(|columns| cached_hover_footer_layout(media_w, &state, columns)),
+        _ => None,
     };
-    let opacity = match state.style {
-        HoverChromeBar::ChromeBar => 255u8,
+    let (width, height) = match &footer_layout {
+        Some(layout) => (layout.width.max(1), layout.height.max(1)),
+        None => (media_w.max(1), bar_h.max(1)),
+    };
+    let (x, y, opacity) = match state.style {
+        HoverChromeBar::ChromeBar => (media_x, media_y - bar_h, 255u8),
         HoverChromeBar::ChromeBarTransparent => {
             let transparent = state.transparency.min(100);
-            (((100 - transparent) * 255 + 50) / 100).min(255) as u8
+            let opacity = (((100 - transparent) * 255 + 50) / 100).min(255) as u8;
+            (media_x, media_y, opacity)
         }
-        HoverChromeBar::None => 0,
+        HoverChromeBar::PreviewFooter(_) => {
+            // Under the preview in the room below it; when the preview hugs the bottom of the
+            // display the footer moves up over the preview's own bottom rows rather than being
+            // cut off past the screen edge. A footer taller than the whole display still keeps
+            // its top at the work area's top, so its last wrapped columns may run past the
+            // screen as intended.
+            let bounds = work_area_at(media_x + media_w / 2, media_y + media_h / 2);
+            let desired_y = media_y + media_h;
+            let lowest_top = (bounds.bottom - height).max(bounds.top);
+            (media_x, desired_y.min(lowest_top), 255u8)
+        }
+        HoverChromeBar::None => return,
     };
     if opacity == 0 {
         hide_strip();
@@ -265,14 +346,14 @@ pub(super) unsafe fn sync() {
     let up_to_date = HOVER_CHROME_PAINTED.with(|cell| {
         cell.borrow()
             .as_ref()
-            .is_some_and(|last| last.matches((x, y, media_w, bar_h), &state, opacity, &palette))
+            .is_some_and(|last| last.matches((x, y, width, height), &state, opacity, &palette))
     });
     let visible = IsWindowVisible(strip).as_bool();
     if !up_to_date || !visible {
-        let width = media_w.max(1) as u32;
-        let height = bar_h.max(1) as u32;
-        let length = width as usize * height as usize * 4;
-        let Some(bits) = ensure_layered_surface(strip.0 as isize, width, height) else {
+        let width_u = width.max(1) as u32;
+        let height_u = height.max(1) as u32;
+        let length = width_u as usize * height_u as usize * 4;
+        let Some(bits) = ensure_layered_surface(strip.0 as isize, width_u, height_u) else {
             hide_strip();
             return;
         };
@@ -280,22 +361,26 @@ pub(super) unsafe fn sync() {
             let mut held = cell.borrow_mut();
             let resized = held
                 .as_ref()
-                .map(|surface| surface.width != width || surface.height != height)
+                .map(|surface| surface.width != width_u || surface.height != height_u)
                 .unwrap_or(true);
             if resized {
-                *held = DibSurface::create(width, height);
+                *held = DibSurface::create(width_u, height_u);
             }
             let Some(surface) = held.as_ref() else {
                 return false;
             };
-            pin_chrome::paint_hover_chrome(
-                surface,
-                &palette,
-                &state.title,
-                &state.detail,
-                state.dpi,
-                opacity,
-            );
+            if let Some(layout) = footer_layout.as_ref() {
+                pin_chrome::paint_hover_footer_columns(surface, &palette, layout, state.dpi);
+            } else {
+                pin_chrome::paint_hover_chrome(
+                    surface,
+                    &palette,
+                    &state.title,
+                    &state.detail,
+                    state.dpi,
+                    opacity,
+                );
+            }
             let source =
                 unsafe { std::slice::from_raw_parts(pin_chrome::surface_pixels(surface), length) };
             let target = unsafe { std::slice::from_raw_parts_mut(bits, length) };
@@ -312,8 +397,8 @@ pub(super) unsafe fn sync() {
         };
         let dst = POINT { x, y };
         let size = SIZE {
-            cx: media_w.max(1),
-            cy: bar_h.max(1),
+            cx: width.max(1),
+            cy: height.max(1),
         };
         let src = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {
@@ -335,7 +420,7 @@ pub(super) unsafe fn sync() {
         );
         HOVER_CHROME_PAINTED.with(|cell| {
             *cell.borrow_mut() = Some(HoverChromePainted::of(
-                x, y, media_w, bar_h, &state, opacity, &palette,
+                x, y, width, height, &state, opacity, &palette,
             ));
         });
     }
@@ -348,8 +433,8 @@ pub(super) unsafe fn sync() {
         HWND_TOPMOST,
         x,
         y,
-        media_w.max(1),
-        bar_h.max(1),
+        width.max(1),
+        height.max(1),
         SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
     if !IsWindowVisible(strip).as_bool() {
@@ -495,6 +580,11 @@ pub(super) fn release_surface() {
             *held = None;
         }
     });
+    HOVER_FOOTER_LAYOUT.with(|cell| {
+        if let Ok(mut held) = cell.try_borrow_mut() {
+            *held = None;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -537,5 +627,10 @@ mod tests {
             apply_bar_layout(planned(), HoverChromeBar::None, 96),
             planned()
         );
+        for mode in crate::config::config::HoverFooterMode::ALL {
+            let footer = HoverChromeBar::PreviewFooter(mode);
+            assert_eq!(apply_bar_layout(planned(), footer, 96), planned());
+            assert!(!is_opaque_bar(footer));
+        }
     }
 }

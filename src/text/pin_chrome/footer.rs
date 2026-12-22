@@ -1,0 +1,451 @@
+//! The footer a hover preview wears under its media (`Information -> Preview Footer`).
+//!
+//! The footer is drawn from the same `ChromePalette` as the pin caption and the hover chrome bar,
+//! so it follows the configured text theme — One Dark Pro on the dark side and Atom One Light on
+//! the light one: the bar's own background, a hairline against the preview, the file's name in
+//! the foreground ink and its facts in the numbers' ink. It carries the file's name as a heading
+//! and the hover's verbosity-dependent facts under it.
+//!
+//! The columns mode flows the facts into two to five vertical columns. A column is as wide as its
+//! widest line — the columns never share the window's width equally — and when the next column
+//! does not fit the room left in the preview's width, it wraps to a new row underneath the columns
+//! already placed, growing the footer downward; the footer may run past the screen's edge when the
+//! wrapped columns ask for more rows than the display has. A line wider than the window is still
+//! laid out whole, so the area may widen past the preview rather than clipping the file's facts.
+//! Nothing here reads the file or the setting: the facts are captured with the hover (see
+//! `hover_chrome::prepare`) and this module only lays out and paints what it is handed.
+
+use super::primitives::{
+    caption_style, surface_pixels, ChromePalette, DpiScale, GdiTextMeasurer, TextMeasurer,
+};
+use crate::text::text_paint::{self, DibSurface};
+use windows::Win32::Foundation::RECT;
+
+/// Room kept between the footer's edge and its text, in logical pixels: the same left inset the
+/// hover chrome bar keeps, so the footer's first character lines up under the bar's.
+const FOOTER_PADDING_PIXELS: f32 = 12.0;
+/// Room above the first line and below the last.
+const FOOTER_VERTICAL_PADDING_PIXELS: f32 = 8.0;
+/// Space between two lines of one column, below the cell the glyphs are drawn in.
+const FOOTER_LINE_GAP_PIXELS: f32 = 5.0;
+/// Space between two columns placed side by side.
+const FOOTER_COLUMN_GAP_PIXELS: f32 = 24.0;
+
+/// One line of the footer, placed in the strip's own pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HoverFooterLine {
+    pub(crate) text: String,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    /// The measured width of the line's text, which is what makes a column as wide as its
+    /// widest line.
+    pub(crate) width: i32,
+    /// Whether this is the file's name rather than one of its facts.
+    pub(crate) heading: bool,
+}
+
+/// A laid-out hover preview footer: the surface it needs, every line in it, and the width of
+/// each column the facts were flowed into in the order they were placed.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct HoverFooterLayout {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) lines: Vec<HoverFooterLine>,
+    pub(crate) column_widths: Vec<i32>,
+}
+
+/// Lay out a columns footer at `width` (the preview window's own width) and `dpi`: the file's
+/// name as a heading line, then `items` flowed into `columns` vertical columns, each as wide as
+/// its widest line, wrapping columns down to a new row whenever the next one does not fit the
+/// room left across the preview.
+pub(crate) fn hover_footer_columns_layout(
+    width: i32,
+    dpi: u32,
+    title: &str,
+    items: &[String],
+    columns: usize,
+) -> HoverFooterLayout {
+    hover_footer_columns_layout_with(&GdiTextMeasurer, width, dpi, title, items, columns)
+}
+
+/// The layout with the measurer handed in, so the flow and column widths are testable without a
+/// screen or GDI.
+fn hover_footer_columns_layout_with(
+    measurer: &impl TextMeasurer,
+    width: i32,
+    dpi: u32,
+    title: &str,
+    items: &[String],
+    columns: usize,
+) -> HoverFooterLayout {
+    let requested_width = width.max(1);
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let style = caption_style([0, 0, 0]);
+
+    let padding = text_paint::scaled(FOOTER_PADDING_PIXELS as i32, scale);
+    let vpadding = text_paint::scaled(FOOTER_VERTICAL_PADDING_PIXELS as i32, scale);
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+    let line_step = cell + text_paint::scaled(FOOTER_LINE_GAP_PIXELS as i32, scale);
+    let column_gap = text_paint::scaled(FOOTER_COLUMN_GAP_PIXELS as i32, scale);
+
+    let mut lines = Vec::new();
+    let mut max_right = requested_width;
+
+    // The file's name is the first line, full stop, across the whole footer rather than inside
+    // one of the columns: the facts below it are the file's, and the name is what they are about.
+    let heading_bottom = if title.is_empty() {
+        vpadding
+    } else {
+        let title_width = measurer.measure_width(&style, title, dpi_scale);
+        lines.push(HoverFooterLine {
+            text: title.to_string(),
+            x: padding,
+            y: vpadding,
+            width: title_width,
+            heading: true,
+        });
+        max_right = max_right.max(padding + title_width + padding);
+        vpadding + line_step
+    };
+
+    // Split the facts into at most `columns` columns, balancing the lines: the earlier columns
+    // take one more item where the count does not divide evenly, and a column with no item is no
+    // column at all. The split is by line count rather than by width so every column is about as
+    // tall as the next.
+    let column_count = columns.max(1).min(items.len().max(1));
+    let base = if items.is_empty() {
+        0
+    } else {
+        items.len() / column_count
+    };
+    let extra = if items.is_empty() {
+        0
+    } else {
+        items.len() % column_count
+    };
+    let mut chunks: Vec<&[String]> = Vec::with_capacity(column_count);
+    let mut start = 0;
+    for index in 0..column_count {
+        let count = base + usize::from(index < extra);
+        if count == 0 {
+            continue;
+        }
+        chunks.push(&items[start..start + count]);
+        start += count;
+    }
+
+    // Flow the columns left to right, wrapping the next column to a new row below the ones in
+    // front of it when it does not fit the room left in the preview's width. A single column wider
+    // than the whole preview still gets its own row and widens the footer rather than being cut;
+    // a single line wider than the window does the same.
+    let mut x = padding;
+    let mut y = heading_bottom;
+    let mut row_height = 0i32;
+    let mut column_widths = Vec::new();
+    for chunk in chunks {
+        let column_width = chunk
+            .iter()
+            .map(|line| measurer.measure_width(&style, line, dpi_scale))
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let column_height = chunk.len() as i32 * line_step;
+        if x > padding && x + column_width > requested_width - padding {
+            x = padding;
+            y += row_height;
+            row_height = 0;
+        }
+        for (index, text) in chunk.iter().enumerate() {
+            let line_width = measurer.measure_width(&style, text, dpi_scale);
+            lines.push(HoverFooterLine {
+                text: text.clone(),
+                x,
+                y: y + index as i32 * line_step,
+                width: line_width,
+                heading: false,
+            });
+        }
+        column_widths.push(column_width);
+        x += column_width + column_gap;
+        row_height = row_height.max(column_height);
+        max_right = max_right.max(x - column_gap + padding);
+    }
+
+    let content_bottom = lines
+        .iter()
+        .map(|line| line.y + cell)
+        .max()
+        .unwrap_or(vpadding);
+    let height = (content_bottom + vpadding).max(cell + vpadding * 2);
+    HoverFooterLayout {
+        width: max_right.max(requested_width),
+        height,
+        lines,
+        column_widths,
+    }
+}
+
+/// Paint a laid-out columns footer into a surface of exactly `layout.width` by `layout.height`
+/// in the chrome theme's palette. The background covers the whole surface (the whole preview
+/// width and then some only where a column is wider than the window), the heading is drawn in
+/// the foreground ink and the facts in the numbers' ink, and the pixels are sealed opaque after
+/// GDI has drawn so the layered strip carries the bar whole.
+pub(crate) fn paint_hover_footer_columns(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    layout: &HoverFooterLayout,
+    dpi: u32,
+) {
+    let length = surface.width as usize * surface.height as usize * 4;
+    let width = surface.width as i32;
+    let height = surface.height as i32;
+
+    text_paint::fill_rect(
+        surface,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        palette.background,
+    );
+
+    let hairline = palette.hover(0.18);
+    text_paint::fill_rect(
+        surface,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: 1.min(height),
+        },
+        hairline,
+    );
+    text_paint::fill_rect(
+        surface,
+        RECT {
+            left: 0,
+            top: height - 1,
+            right: width,
+            bottom: height,
+        },
+        hairline,
+    );
+
+    let scale = DpiScale::from_dpi(dpi).factor();
+    let heading_style = caption_style(palette.foreground);
+    let detail_style = caption_style(palette.number);
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+
+    let mut painter = text_paint::RunPainter::new(surface, scale);
+    for line in &layout.lines {
+        if line.text.is_empty() || line.x >= width || line.y >= height {
+            continue;
+        }
+        // The line's clipping box reaches the surface's right edge, as the chrome bar's does:
+        // the drawing is suspended and filled with the bar's own background, so glyph overhang
+        // past the measured width is not cut off and the same background harms nothing.
+        let right = width;
+        let bottom = (line.y + cell).min(height);
+        if right <= line.x || bottom <= line.y {
+            continue;
+        }
+        let (style, ink) = match line.heading {
+            true => (&heading_style, palette.foreground),
+            false => (&detail_style, palette.number),
+        };
+        painter.draw(
+            &line.text,
+            line.x + 1,
+            RECT {
+                left: line.x,
+                top: line.y,
+                right,
+                bottom,
+            },
+            style,
+            ink,
+            palette.background,
+        );
+    }
+    drop(painter);
+
+    let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::pin_chrome::primitives::FixedWidthMeasurer;
+
+    fn items() -> Vec<String> {
+        ["A", "BBBB", "CC", "DDDDDD"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    }
+
+    /// A column is as wide as its own longest line, which is what makes the columns uneven, and
+    /// each column sits a gap after the one before it.
+    #[test]
+    fn a_column_takes_the_width_of_its_widest_line_and_columns_do_not_share_width_equally() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let layout = hover_footer_columns_layout_with(&fake, 400, 96, "file.mkv", &items(), 2);
+
+        // Items split 2/2: [A, BBBB] and [CC, DDDDDD], so the columns are 32 and 48 wide at 8 px
+        // a character rather than each being half of some shared width.
+        assert_eq!(layout.column_widths, vec![32, 48]);
+        let facts: Vec<&HoverFooterLine> =
+            layout.lines.iter().filter(|line| !line.heading).collect();
+        assert_eq!(facts.len(), 4);
+        assert_eq!(facts[0].text, "A");
+        assert_eq!(facts[1].text, "BBBB");
+        assert_eq!(facts[2].text, "CC");
+        assert_eq!(facts[3].text, "DDDDDD");
+
+        let padding = 12;
+        assert_eq!(facts[0].x, padding);
+        assert_eq!(facts[2].x, padding + 32 + 24);
+        assert!(facts[0].y < facts[1].y);
+        assert_eq!(facts[0].y, facts[2].y, "the two columns start on one line");
+        assert!(
+            facts[1].y > facts[2].y,
+            "the second column's first line is beside the first"
+        );
+    }
+
+    /// A column that does not fit the room left by the preview's width wraps to a new row below
+    /// the columns already placed, growing the footer down rather than sharing the width.
+    #[test]
+    fn a_column_too_wide_for_the_room_left_wraps_to_the_bottom() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let items: Vec<String> = ["AAAA", "BBBB", "CCCC", "DDDD"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        // Each column is 32 wide; with padding 12 each side the available width is 60, so only
+        // one column fits in a row (12 + 32 = 44, plus gap 24 + 32 = 100 > 88).
+        let layout = hover_footer_columns_layout_with(&fake, 88, 96, "name", &items, 2);
+
+        assert_eq!(layout.column_widths, vec![32, 32]);
+        let facts: Vec<&HoverFooterLine> =
+            layout.lines.iter().filter(|line| !line.heading).collect();
+        let heading = layout.lines.iter().find(|line| line.heading).unwrap();
+        assert_eq!(facts[0].x, 12);
+        assert_eq!(
+            facts[2].x, 12,
+            "the second column wraps back to the left edge"
+        );
+        assert!(
+            facts[2].y > facts[0].y,
+            "and is placed a row below the first"
+        );
+        assert!(heading.y < facts[0].y);
+        assert!(layout.height > facts[0].y + 13);
+    }
+
+    /// A line wider than the window is not cut: the footer surface grows past the preview width
+    /// instead, which is the "it's all right if it goes past our screen" side of the rule.
+    #[test]
+    fn a_line_wider_than_the_window_widens_the_footer_rather_than_being_clipped() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let items = vec!["a very long fact line".to_string()];
+        let layout = hover_footer_columns_layout_with(&fake, 80, 96, "name", &items, 2);
+        assert!(layout.width > 80, "layout was {} wide", layout.width);
+    }
+
+    /// The real GDI measurer lays out the same structure the fake one pins: the heading and one
+    /// line per fact, finite widths, and at least the preview's own width.
+    #[test]
+    fn the_real_font_lays_the_heading_and_facts_out_in_columns() {
+        let items: Vec<String> = ["Video", "1.4 GB", "1:42:07", "1920 × 1080"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let layout = hover_footer_columns_layout(400, 96, "Quick 2019.mkv", &items, 2);
+        assert_eq!(layout.lines.len(), 5);
+        assert_eq!(layout.lines.iter().filter(|line| line.heading).count(), 1);
+        assert_eq!(layout.lines[0].text, "Quick 2019.mkv");
+        assert!(layout.width >= 400);
+        assert!(layout.height > 0);
+        assert_eq!(layout.column_widths.len(), 2);
+        assert!(layout.column_widths.iter().all(|width| *width > 0));
+    }
+
+    /// The footer is painted from `ChromePalette`'s own colours: the surface's background is the
+    /// theme's background, and a dark theme and a light theme paint the same footer visibly
+    /// differently. Both bundled themes come through the same palette the pin caption uses, so a
+    /// footer follows One Dark Pro and Atom One Light the way the rest of the chrome does.
+    #[test]
+    fn the_footer_is_painted_in_the_chrome_palettes_own_theme_colours() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let layout = hover_footer_columns_layout_with(&fake, 200, 96, "sample.png", &items(), 2);
+        let surface =
+            DibSurface::create(layout.width as u32, layout.height as u32).expect("a surface");
+        let paint = |palette: &ChromePalette| {
+            paint_hover_footer_columns(&surface, palette, &layout, 96);
+            surface.pixels()
+        };
+
+        let dark = ChromePalette {
+            background: [40, 44, 52],
+            foreground: [171, 178, 191],
+            accent: [86, 182, 194],
+            blue: [97, 175, 239],
+            number: [209, 154, 102],
+            dark: true,
+        };
+        let light = ChromePalette {
+            background: [250, 250, 250],
+            foreground: [56, 58, 66],
+            accent: [1, 132, 188],
+            blue: [64, 120, 242],
+            number: [152, 104, 1],
+            dark: false,
+        };
+
+        let background_index = |layout: &HoverFooterLayout| {
+            ((layout.height / 2) as usize * layout.width as usize + layout.width as usize - 1) * 4
+        };
+        let dark_pixels = paint(&dark);
+        let dark_background = background_index(&layout);
+        assert_eq!(
+            &dark_pixels[dark_background..dark_background + 4],
+            &[52, 44, 40, 255],
+            "the dark footer's face is its palette's background (BGRA)"
+        );
+        assert_ne!(
+            &dark_pixels[0..4],
+            &[52, 44, 40, 255],
+            "the hairline separates the footer from the preview"
+        );
+        assert!(
+            dark_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| *pixel != [52, 44, 40, 255]),
+            "the footer draws its name and facts over the background"
+        );
+
+        let light_pixels = paint(&light);
+        let light_background = background_index(&layout);
+        assert_eq!(
+            &light_pixels[light_background..light_background + 4],
+            &[250, 250, 250, 255],
+            "the light footer's face is its palette's background (BGRA)"
+        );
+        assert_ne!(dark_pixels, light_pixels);
+    }
+}

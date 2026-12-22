@@ -293,9 +293,9 @@ define_tray_ids! {
     ID_TRAY_PIN_NAV_OTHERS_ALL : 1,
     ID_TRAY_PIN_NAV_OTHERS_CATEGORY : 1,
     ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU : 1,
-    // The `Information` submenu: how much each preview's chrome bar says and whether a hover
-    // wears one. Each trio shares one radio group, so its members stay adjacent for
-    // `CheckMenuRadioItem`.
+    // The `Information` submenu: how much each preview's chrome bar or footer says and what
+    // chrome a hover wears. Each choice group shares one radio group, so its members stay
+    // adjacent for `CheckMenuRadioItem`.
     ID_TRAY_PIN_INFO_FILENAME_ONLY : 1,
     ID_TRAY_PIN_INFO_STANDARD : 1,
     ID_TRAY_PIN_INFO_VERBOSE : 1,
@@ -304,6 +304,11 @@ define_tray_ids! {
     ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED : 1,
     ID_TRAY_HOVER_CHROME_BAR : 1,
     ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT : 1,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE : 1,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS : 1,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS : 1,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS : 1,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS : 1,
     ID_TRAY_HOVER_CHROME_BAR_NONE : 1,
     ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE : 1,
     ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY : 1,

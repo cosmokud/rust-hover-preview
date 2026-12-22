@@ -30,6 +30,7 @@
 mod bubble;
 mod caption;
 mod find_bar;
+mod footer;
 mod lucide;
 mod menu;
 mod page_marks;
@@ -50,6 +51,9 @@ pub(crate) use caption::{
 pub(crate) use find_bar::{
     count_text as find_bar_count_text, find_bar_layout, find_bar_surface_size, paint_find_bar,
     query_index_at, FindBar, FindBarPaint, FindBarPart,
+};
+pub(crate) use footer::{
+    hover_footer_columns_layout, paint_hover_footer_columns, HoverFooterLayout,
 };
 pub(crate) use menu::{
     menu_flyout_from_menu, menu_flyout_gap_holds, menu_popup_from_point, menu_popup_shifted,

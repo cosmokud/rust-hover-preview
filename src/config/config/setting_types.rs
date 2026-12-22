@@ -1395,9 +1395,9 @@ impl PinInfoMode {
 /// without being asked.
 pub const DEFAULT_PIN_INFO_MODE: PinInfoMode = PinInfoMode::Standard;
 
-/// How much a hover preview's chrome bar says after the file's name: the standard set of
-/// facts, the verbose set, or the verbose set with everything the file states about itself
-/// (see `Information -> Verbosity -> Hover Preview`).
+/// How much a hover preview's chrome bar or footer says after the file's name: the standard
+/// set of facts, the verbose set, or the verbose set with everything the file states about
+/// itself (see `Information -> Verbosity -> Hover Preview`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverInfoMode {
     /// The file's kind, size, a film's length and the picture's or film's own shape.
@@ -1406,7 +1406,7 @@ pub enum HoverInfoMode {
     /// pixel format, an EXIF summary, and the modified date.
     Verbose,
     /// The same, and the file's creation and access dates plus the metadata rows of every
-    /// enabled metadata family.
+    /// enabled metadata family. Shown as `More Verbose` in the tray.
     ExtremelyDetailed,
 }
 
@@ -1435,9 +1435,99 @@ impl HoverInfoMode {
 /// the standard set of facts.
 pub const DEFAULT_HOVER_INFO_MODE: HoverInfoMode = HoverInfoMode::Standard;
 
+/// How a hover preview's `Preview Footer` arranges the file's details under the preview:
+/// one line separated by ` · `, or two to five columns (see `Information -> Preview Footer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverFooterMode {
+    /// One line under the preview, written like the chrome bar: `name · kind · size · …`.
+    SingleLine,
+    TwoColumns,
+    ThreeColumns,
+    FourColumns,
+    FiveColumns,
+}
+
+impl HoverFooterMode {
+    /// The modes in the order the tray lists them.
+    pub const ALL: [HoverFooterMode; 5] = [
+        Self::SingleLine,
+        Self::TwoColumns,
+        Self::ThreeColumns,
+        Self::FourColumns,
+        Self::FiveColumns,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleLine => "preview_footer_single_line",
+            Self::TwoColumns => "preview_footer_two_columns",
+            Self::ThreeColumns => "preview_footer_three_columns",
+            Self::FourColumns => "preview_footer_four_columns",
+            Self::FiveColumns => "preview_footer_five_columns",
+        }
+    }
+
+    /// How many columns the columns mode flows its facts into; `None` for the single line.
+    pub fn columns(self) -> Option<usize> {
+        match self {
+            Self::SingleLine => None,
+            Self::TwoColumns => Some(2),
+            Self::ThreeColumns => Some(3),
+            Self::FourColumns => Some(4),
+            Self::FiveColumns => Some(5),
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no footer mode.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "preview_footer_single_line"
+            | "preview_footer_single-line"
+            | "preview_footer single line"
+            | "preview_footer:single_line"
+            | "footer_single_line"
+            | "single_line"
+            | "single line" => Some(Self::SingleLine),
+            "preview_footer_two_columns"
+            | "preview_footer_2_columns"
+            | "preview_footer two columns"
+            | "preview_footer:two_columns"
+            | "footer_two_columns"
+            | "two_columns"
+            | "two columns"
+            | "2_columns" => Some(Self::TwoColumns),
+            "preview_footer_three_columns"
+            | "preview_footer_3_columns"
+            | "preview_footer three columns"
+            | "preview_footer:three_columns"
+            | "footer_three_columns"
+            | "three_columns"
+            | "three columns"
+            | "3_columns" => Some(Self::ThreeColumns),
+            "preview_footer_four_columns"
+            | "preview_footer_4_columns"
+            | "preview_footer four columns"
+            | "preview_footer:four_columns"
+            | "footer_four_columns"
+            | "four_columns"
+            | "four columns"
+            | "4_columns" => Some(Self::FourColumns),
+            "preview_footer_five_columns"
+            | "preview_footer_5_columns"
+            | "preview_footer five columns"
+            | "preview_footer:five_columns"
+            | "footer_five_columns"
+            | "five_columns"
+            | "five columns"
+            | "5_columns" => Some(Self::FiveColumns),
+            _ => None,
+        }
+    }
+}
+
 /// What a hover preview is drawn with around its file name: an opaque title bar that takes
-/// room from the preview on top of it, a translucent chrome bar over the preview (the default),
-/// or nothing at all, which is the behaviour the app had before hover chrome existed.
+/// room from the preview on top of it, a translucent chrome bar over the preview, a preview
+/// footer of the file's details underneath it, or nothing at all (the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HoverChromeBar {
     /// A normal opaque title bar above the preview, without command buttons; the preview's
@@ -1446,7 +1536,10 @@ pub enum HoverChromeBar {
     /// A translucent version of the pin's own chrome bar, without command buttons, drawn over
     /// the top of the preview without shrinking it. Its transparency is `hover_chrome_transparency`.
     ChromeBarTransparent,
-    /// No chrome bar at all on hover previews.
+    /// A footer underneath the preview carrying the file's name and details, laid out as one
+    /// line or two to five columns (see `HoverFooterMode`).
+    PreviewFooter(HoverFooterMode),
+    /// No chrome at all on hover previews.
     None,
 }
 
@@ -1455,13 +1548,23 @@ impl HoverChromeBar {
         match self {
             Self::ChromeBar => "chrome_bar",
             Self::ChromeBarTransparent => "chrome_bar_transparent",
+            Self::PreviewFooter(mode) => mode.as_str(),
             Self::None => "none",
+        }
+    }
+
+    /// The footer mode this chrome wears, or `None` when it wears a bar or nothing.
+    pub fn footer_mode(self) -> Option<HoverFooterMode> {
+        match self {
+            Self::PreviewFooter(mode) => Some(mode),
+            _ => None,
         }
     }
 
     /// The way a `config.ini` value names, or `None` for one that names no style.
     pub(super) fn from_str(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let lowered = value.trim().to_ascii_lowercase();
+        match lowered.as_str() {
             "chrome_bar" | "chrome bar" | "bar" | "opaque" | "normal" => Some(Self::ChromeBar),
             "chrome_bar_transparent"
             | "chrome bar (transparent)"
@@ -1469,14 +1572,13 @@ impl HoverChromeBar {
             | "transparent"
             | "translucent" => Some(Self::ChromeBarTransparent),
             "none" | "off" | "disabled" => Some(Self::None),
-            _ => None,
+            _ => HoverFooterMode::from_str(&lowered).map(Self::PreviewFooter),
         }
     }
 }
 
-/// What a hover preview wears unless the configuration says otherwise: the translucent
-/// chrome bar over the preview.
-pub const DEFAULT_HOVER_CHROME_BAR: HoverChromeBar = HoverChromeBar::ChromeBarTransparent;
+/// What a hover preview wears unless the configuration says otherwise: no chrome at all.
+pub const DEFAULT_HOVER_CHROME_BAR: HoverChromeBar = HoverChromeBar::None;
 
 /// How see-through the translucent hover chrome bar is at a fresh installation: a quarter of
 /// the way transparent, so the preview behind it shows while the name stays readable.

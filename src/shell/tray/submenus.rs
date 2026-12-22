@@ -21,8 +21,11 @@ use super::ids::{
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE,
     ID_TRAY_HOVER_CHROME_BAR, ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
     ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE,
-    ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC,
-    ID_TRAY_METADATA_IPTC, ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS, ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE, ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
+    ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS, ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA,
+    ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
+    ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
     ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
     ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
@@ -38,9 +41,9 @@ use super::ids::{
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
-    AppConfig, AudioSeek, AvoidMode, EngineIdle, HoverChromeBar, HoverInfoMode, OfficeEngine,
-    OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
-    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, ToggleKeyTarget,
+    AppConfig, AudioSeek, AvoidMode, EngineIdle, HoverChromeBar, HoverFooterMode, HoverInfoMode,
+    OfficeEngine, OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes,
+    PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, ToggleKeyTarget,
     TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
     DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_HOVER_CHROME_BAR,
     DEFAULT_HOVER_INFO_MODE, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE, DEFAULT_PIN_MINIMIZE_TO,
@@ -55,9 +58,9 @@ use crate::formats::codecs::{self, Row};
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CheckMenuItem, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, HMENU,
-    MENU_ITEM_FLAGS, MFT_RADIOCHECK, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    AppendMenuW, CheckMenuItem, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetMenuItemCount,
+    HMENU, MENU_ITEM_FLAGS, MFT_RADIOCHECK, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_ENABLED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
 };
 
 /// The mark a row of a menu where exactly one answer is in force carries instead of the tick:
@@ -606,22 +609,57 @@ pub(super) fn hover_info_mode_label(mode: HoverInfoMode) -> String {
 }
 
 /// What one hover chrome style row is called, with the answer the app starts at marked as the
-/// default (see `default_label` and `HoverChromeBar`).
+/// default (see `default_label` and `HoverChromeBar`). The footer rows are listed in their own
+/// submenu instead, so a footer style answers the submenu's own label here.
 pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
-    let label = match bar {
-        HoverChromeBar::ChromeBar => crate::lang::tr!("tray.information.chrome_bar"),
-        HoverChromeBar::ChromeBarTransparent => {
-            crate::lang::tr!("tray.information.chrome_bar_transparent")
+    match bar {
+        HoverChromeBar::ChromeBar => default_label(
+            &crate::lang::tr!("tray.information.chrome_bar"),
+            bar == DEFAULT_HOVER_CHROME_BAR,
+        ),
+        HoverChromeBar::ChromeBarTransparent => default_label(
+            &crate::lang::tr!("tray.information.chrome_bar_transparent"),
+            bar == DEFAULT_HOVER_CHROME_BAR,
+        ),
+        HoverChromeBar::PreviewFooter(_) => {
+            crate::lang::tr!("tray.information.preview_footer")
         }
-        HoverChromeBar::None => crate::lang::tr!("tray.information.none"),
-    };
+        HoverChromeBar::None => default_label(
+            &crate::lang::tr!("tray.information.none"),
+            bar == DEFAULT_HOVER_CHROME_BAR,
+        ),
+    }
+}
 
-    default_label(&label, bar == DEFAULT_HOVER_CHROME_BAR)
+/// What one `Preview Footer` row is called (see `HoverFooterMode`). None of the footer modes is
+/// the app's starting answer — the default is `None`, which is a top-level row of `Information`
+/// rather than a footer mode — so none carries the default mark.
+pub(super) fn hover_footer_mode_label(mode: HoverFooterMode) -> String {
+    match mode {
+        HoverFooterMode::SingleLine => {
+            crate::lang::tr!("tray.information.preview_footer_single_line")
+        }
+        HoverFooterMode::TwoColumns => {
+            crate::lang::tr!("tray.information.preview_footer_two_columns")
+        }
+        HoverFooterMode::ThreeColumns => {
+            crate::lang::tr!("tray.information.preview_footer_three_columns")
+        }
+        HoverFooterMode::FourColumns => {
+            crate::lang::tr!("tray.information.preview_footer_four_columns")
+        }
+        HoverFooterMode::FiveColumns => {
+            crate::lang::tr!("tray.information.preview_footer_five_columns")
+        }
+    }
 }
 
 /// The `Information` submenu: `Verbosity` — whose `Hover Preview` and `Pin Mode` halves say how
 /// much each preview's chrome bar says after the file's name — then a rule, then whether a hover
-/// preview wears a chrome bar of its own and which kind (see `HoverInfoMode` and `HoverChromeBar`).
+/// preview wears a chrome bar of its own (an opaque or translucent bar), a `Preview Footer`
+/// beneath it (single line or two to five columns), or nothing at all (the default). The chrome
+/// styles and the footer modes are one choice: whichever row is picked, the rest are unchecked
+/// (see `HoverInfoMode` and `HoverChromeBar`).
 pub(super) fn append_information_menu(
     parent: HMENU,
     pin_info_mode: PinInfoMode,
@@ -693,29 +731,105 @@ pub(super) fn append_information_menu(
 
     let _ = unsafe { AppendMenuW(info, MF_SEPARATOR, 0, PCWSTR::null()) };
 
+    // The two bar rows above the footer submenu and `None` below it. Their check marks are set
+    // one by one (rather than with one `CheckMenuRadioItem` range) because the footer is a popup
+    // row of its own between them and carries no command id of its own: a bar style marks its
+    // own row, while a footer style leaves all three unmarked and marks the footer row instead.
     for (choice, id) in [
         (HoverChromeBar::ChromeBar, ID_TRAY_HOVER_CHROME_BAR),
         (
             HoverChromeBar::ChromeBarTransparent,
             ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
         ),
-        (HoverChromeBar::None, ID_TRAY_HOVER_CHROME_BAR_NONE),
     ] {
-        append_labeled_item(info, MF_STRING, id, &hover_chrome_bar_label(choice));
+        let flags = MF_STRING
+            | if chrome_bar == choice {
+                MF_CHECKED | MF_RADIOCHECK
+            } else {
+                MF_UNCHECKED
+            };
+        append_labeled_item(info, flags, id, &hover_chrome_bar_label(choice));
     }
-    let _ = unsafe {
-        CheckMenuRadioItem(
-            info,
-            ID_TRAY_HOVER_CHROME_BAR as u32,
-            ID_TRAY_HOVER_CHROME_BAR_NONE as u32,
-            match chrome_bar {
-                HoverChromeBar::ChromeBar => ID_TRAY_HOVER_CHROME_BAR as u32,
-                HoverChromeBar::ChromeBarTransparent => ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT as u32,
-                HoverChromeBar::None => ID_TRAY_HOVER_CHROME_BAR_NONE as u32,
-            },
-            MF_BYCOMMAND.0,
-        )
+
+    let Some(footer_guard) = MenuGuard::new() else {
+        return;
     };
+    let footer = footer_guard.handle();
+    for (choice, id) in [
+        (
+            HoverFooterMode::SingleLine,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
+        ),
+        (
+            HoverFooterMode::TwoColumns,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
+        ),
+        (
+            HoverFooterMode::ThreeColumns,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
+        ),
+        (
+            HoverFooterMode::FourColumns,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
+        ),
+        (
+            HoverFooterMode::FiveColumns,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
+        ),
+    ] {
+        append_labeled_item(footer, MF_STRING, id, &hover_footer_mode_label(choice));
+    }
+    if let Some(active) = chrome_bar.footer_mode() {
+        let _ = unsafe {
+            CheckMenuRadioItem(
+                footer,
+                ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE as u32,
+                ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS as u32,
+                match active {
+                    HoverFooterMode::SingleLine => ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE as u32,
+                    HoverFooterMode::TwoColumns => ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS as u32,
+                    HoverFooterMode::ThreeColumns => {
+                        ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS as u32
+                    }
+                    HoverFooterMode::FourColumns => {
+                        ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS as u32
+                    }
+                    HoverFooterMode::FiveColumns => {
+                        ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS as u32
+                    }
+                },
+                MF_BYCOMMAND.0,
+            )
+        };
+    }
+    let _ = append_translated_submenu(
+        info,
+        MF_STRING,
+        footer_guard,
+        &crate::lang::tr!("tray.information.preview_footer"),
+    );
+    let footer_index = unsafe { GetMenuItemCount(info) - 1 };
+    if footer_index >= 0 {
+        let check = if chrome_bar.footer_mode().is_some() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let _ = unsafe { CheckMenuItem(info, footer_index as u32, (MF_BYPOSITION | check).0) };
+    }
+
+    let none_flags = MF_STRING
+        | if chrome_bar == HoverChromeBar::None {
+            MF_CHECKED | MF_RADIOCHECK
+        } else {
+            MF_UNCHECKED
+        };
+    append_labeled_item(
+        info,
+        none_flags,
+        ID_TRAY_HOVER_CHROME_BAR_NONE,
+        &hover_chrome_bar_label(HoverChromeBar::None),
+    );
 
     let _ = append_translated_submenu(
         parent,

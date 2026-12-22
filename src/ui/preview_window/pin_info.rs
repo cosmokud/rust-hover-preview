@@ -51,7 +51,7 @@ pub(super) struct PinInfo {
     video_fps: Option<f64>,
     pixel_format: Option<String>,
     exif: Option<String>,
-    /// The metadata rows the hover's extremely detailed verbosity lists after the verbose facts.
+    /// The metadata rows the hover's `More Verbose` verbosity lists after the verbose facts.
     extended: Vec<String>,
     /// Whether the verbose facts have been read for this pin (or found not to be there).
     verbose_done: bool,
@@ -300,7 +300,7 @@ impl PinInfo {
         }
     }
 
-    /// Read the metadata rows the hover's extremely detailed verbosity says after the verbose
+    /// Read the metadata rows the hover's `More Verbose` verbosity says after the verbose
     /// facts, for the families the configuration has enabled.
     fn capture_extended(&mut self, path: &Path) {
         let settings = metadata::Settings::current();
@@ -374,31 +374,78 @@ impl PinInfo {
         parts.join(" · ")
     }
 
-    /// What the hover chrome bar says after the file's name under `mode` (see `HoverInfoMode`):
-    /// the standard facts, the verbose facts, or those plus the file's creation and access dates
-    /// and the metadata rows of every enabled family.
-    pub(super) fn detail_in_hover(&self, mode: HoverInfoMode) -> String {
-        match mode {
-            HoverInfoMode::Standard => self.detail_in(PinInfoMode::Standard),
-            HoverInfoMode::Verbose => self.detail_in(PinInfoMode::Verbose),
-            HoverInfoMode::ExtremelyDetailed => {
-                let mut parts: Vec<String> = Vec::new();
-                let base = self.detail_in(PinInfoMode::Verbose);
-                if !base.is_empty() {
-                    parts.push(base);
-                }
-                for (label, time) in [("Created", self.created), ("Accessed", self.accessed)] {
-                    if let Some(time) = time {
-                        let date = metadata::human_date(time);
-                        if !date.is_empty() {
-                            parts.push(format!("{label} {date}"));
-                        }
-                    }
-                }
-                parts.extend(self.extended.iter().cloned());
-                parts.join(" · ")
+    /// The individual facts the hover chrome bar or preview footer says after the file's name
+    /// under `mode` (see `HoverInfoMode`): the standard facts, the verbose facts, or those plus
+    /// the file's creation and access dates and the metadata rows of every enabled family.
+    ///
+    /// One fact per entry, which is what lets the footer's columns put each fact on a line of
+    /// its own while the single line and the chrome bar join the same entries with ` · `.
+    pub(super) fn detail_items_hover(&self, mode: HoverInfoMode) -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(key) = self.kind {
+            parts.push(crate::lang::translate(crate::lang::checked(key)));
+        }
+        if let Some(size) = self.size {
+            parts.push(metadata::human_bytes(size));
+        }
+        if let Some(seconds) = self.duration {
+            parts.push(clock_label(seconds));
+        }
+        if let Some((width, height)) = self.resolution {
+            parts.push(format!("{width} × {height}"));
+        }
+
+        if mode == HoverInfoMode::Standard {
+            return parts;
+        }
+
+        if let Some(aspect) = self.aspect_ratio() {
+            parts.push(aspect);
+        }
+        if let Some(codec) = &self.video_codec {
+            parts.push(codec.clone());
+        }
+        if let Some(fps) = self.video_fps {
+            parts.push(fps_label(fps));
+        }
+        if let (Some(size), Some(seconds)) = (self.size, self.duration) {
+            if let Some(rate) = bitrate_label(size, seconds) {
+                parts.push(rate);
             }
         }
+        if let Some(format) = &self.pixel_format {
+            parts.push(format.clone());
+        }
+        if let Some(exif) = &self.exif {
+            parts.push(exif.clone());
+        }
+        if let Some(modified) = self.modified {
+            let date = metadata::human_date(modified);
+            if !date.is_empty() {
+                parts.push(date);
+            }
+        }
+
+        if mode == HoverInfoMode::Verbose {
+            return parts;
+        }
+
+        for (label, time) in [("Created", self.created), ("Accessed", self.accessed)] {
+            if let Some(time) = time {
+                let date = metadata::human_date(time);
+                if !date.is_empty() {
+                    parts.push(format!("{label} {date}"));
+                }
+            }
+        }
+        parts.extend(self.extended.iter().cloned());
+        parts
+    }
+
+    /// What the hover chrome bar or single-line footer says after the file's name under `mode`
+    /// (see `HoverInfoMode`): the facts of `detail_items_hover` joined with ` · `.
+    pub(super) fn detail_in_hover(&self, mode: HoverInfoMode) -> String {
+        self.detail_items_hover(mode).join(" · ")
     }
 
     /// The picture's or film's shape as a ratio a person reads: `16:9`, `4:3`, and the decimal

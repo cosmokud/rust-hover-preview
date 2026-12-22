@@ -250,11 +250,12 @@ pub struct AppConfig {
     /// `DEFAULT_PIN_INFO_MODE` and `Information -> Verbosity -> Pin Mode`).
     pub pin_info_mode: PinInfoMode,
     /// How much a hovered preview's chrome bar says after the file's name: standard, verbose,
-    /// or extremely detailed (see `DEFAULT_HOVER_INFO_MODE` and
+    /// or more verbose (see `DEFAULT_HOVER_INFO_MODE` and
     /// `Information -> Verbosity -> Hover Preview`).
     pub hover_info_mode: HoverInfoMode,
     /// What chrome a hovered preview wears: an opaque title bar above the preview, a translucent
-    /// bar over it, or none (see `DEFAULT_HOVER_CHROME_BAR` and `Information -> Chrome Bar`).
+    /// bar over it, a preview footer underneath it (single line or 2–5 columns), or none (see
+    /// `DEFAULT_HOVER_CHROME_BAR` and `Information -> Preview Footer`).
     pub hover_chrome_bar: HoverChromeBar,
     /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone (see
     /// `DEFAULT_HOVER_CHROME_TRANSPARENCY`). Hand-edited in `config.ini`.

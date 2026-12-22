@@ -2085,10 +2085,7 @@ fn reads_how_much_a_pin_caption_says_from_its_own_key() {
 #[test]
 fn reads_hover_information_from_its_own_keys() {
     assert_eq!(DEFAULT_HOVER_INFO_MODE, HoverInfoMode::Standard);
-    assert_eq!(
-        DEFAULT_HOVER_CHROME_BAR,
-        HoverChromeBar::ChromeBarTransparent
-    );
+    assert_eq!(DEFAULT_HOVER_CHROME_BAR, HoverChromeBar::None);
     assert_eq!(DEFAULT_HOVER_CHROME_TRANSPARENCY, 25);
 
     let mut ini = Ini::new();
@@ -2121,6 +2118,20 @@ fn reads_hover_information_from_its_own_keys() {
 
     ini.set(CONFIG_SECTION, "hover_chrome_bar", Some("none".to_string()));
     assert_eq!(read_file(&mut ini).hover_chrome_bar, HoverChromeBar::None);
+
+    for mode in HoverFooterMode::ALL {
+        ini.set(
+            CONFIG_SECTION,
+            "hover_chrome_bar",
+            Some(mode.as_str().to_string()),
+        );
+        assert_eq!(
+            read_file(&mut ini).hover_chrome_bar,
+            HoverChromeBar::PreviewFooter(mode),
+            "{} read back as its footer mode",
+            mode.as_str()
+        );
+    }
 
     ini.set(
         CONFIG_SECTION,
@@ -2231,4 +2242,35 @@ fn the_pin_info_setting_survives_a_write_and_a_read() {
         read_file(&mut read_back).pin_info_mode,
         PinInfoMode::Verbose
     );
+}
+
+/// Every `Preview Footer` mode is a value of `hover_chrome_bar` of its own, and a file this app
+/// wrote with one reads back as the same mode rather than falling back to `None`.
+#[test]
+fn every_preview_footer_mode_survives_a_write_and_a_read() {
+    for mode in HoverFooterMode::ALL {
+        let chrome = HoverChromeBar::PreviewFooter(mode);
+        assert_eq!(chrome.as_str(), mode.as_str());
+        assert_eq!(HoverChromeBar::from_str(chrome.as_str()), Some(chrome));
+        assert_eq!(chrome.footer_mode(), Some(mode));
+        assert_eq!(HoverFooterMode::from_str(mode.as_str()), Some(mode));
+
+        let config = AppConfig {
+            hover_chrome_bar: chrome,
+            ..AppConfig::default()
+        };
+        let written = ordered_text(&config.to_ini());
+        assert!(
+            written.contains(&format!("hover_chrome_bar={}", mode.as_str())),
+            "the written file names {}",
+            mode.as_str()
+        );
+        let mut ini = Ini::new();
+        ini.read(written).expect("a written file reads back");
+        assert_eq!(read_file(&mut ini).hover_chrome_bar, chrome);
+    }
+
+    assert_eq!(HoverChromeBar::ChromeBar.footer_mode(), None);
+    assert_eq!(HoverChromeBar::ChromeBarTransparent.footer_mode(), None);
+    assert_eq!(HoverChromeBar::None.footer_mode(), None);
 }

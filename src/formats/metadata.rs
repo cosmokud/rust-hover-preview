@@ -278,7 +278,7 @@ impl MetadataKind {
 
 /// What a caption's verbose facts need about a file, in the compact form they are shown in: a
 /// one-line EXIF summary and a picture's bit depth and pixel format, plus the rows the
-/// `Extremely Detailed` hover verbosity lists for the families the file carries.
+/// `More Verbose` hover verbosity lists for the families the file carries.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CompactFacts {
     pub(crate) exif: Option<String>,

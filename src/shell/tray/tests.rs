@@ -4384,8 +4384,10 @@ fn only_the_engine_in_force_carries_a_bullet() {
 
 /// `Information` sits between `Scaling` and `Background`, and holds `Verbosity` — whose
 /// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome bar says after the
-/// file's name — then a rule and the three hover chrome styles, with `Chrome Bar (Transparent)`
-/// marked as the default. `Pin Mode` itself no longer carries an `Info` row.
+/// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
+/// `Chrome Bar (Transparent)`, the `Preview Footer` submenu (single line and 2-5 columns), and
+/// `None`, marked as the default. `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
+/// itself no longer carries an `Info` row.
 #[test]
 fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -4441,16 +4443,28 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         }
     }
 
+    fn assert_radio_unchecked(menu: HMENU, ids: &[u16], what: &str) {
+        for (position, id) in ids.iter().enumerate() {
+            assert_eq!(
+                unsafe { GetMenuItemID(menu, position as i32) },
+                *id as u32,
+                "{what} row {position} has its own id"
+            );
+            let state = unsafe { GetMenuState(menu, position as u32, MF_BYPOSITION) };
+            assert!(
+                state & MFS_CHECKED.0 == 0,
+                "{what} row {position} is unchecked while the default is in force"
+            );
+        }
+    }
+
     let defaults = crate::config::config::AppConfig::default();
     assert_eq!(defaults.pin_info_mode, DEFAULT_PIN_INFO_MODE);
     assert_eq!(defaults.pin_info_mode, PinInfoMode::Standard);
     assert_eq!(defaults.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
     assert_eq!(defaults.hover_info_mode, HoverInfoMode::Standard);
     assert_eq!(defaults.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
-    assert_eq!(
-        defaults.hover_chrome_bar,
-        HoverChromeBar::ChromeBarTransparent
-    );
+    assert_eq!(defaults.hover_chrome_bar, HoverChromeBar::None);
     assert_eq!(
         defaults.hover_chrome_transparency,
         DEFAULT_HOVER_CHROME_TRANSPARENCY
@@ -4472,7 +4486,7 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     assert_eq!(hover_info_mode_label(HoverInfoMode::Verbose), "Verbose");
     assert_eq!(
         hover_info_mode_label(HoverInfoMode::ExtremelyDetailed),
-        "Extremely Detailed"
+        "More Verbose"
     );
     assert_eq!(
         hover_chrome_bar_label(HoverChromeBar::ChromeBar),
@@ -4480,9 +4494,21 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     );
     assert_eq!(
         hover_chrome_bar_label(HoverChromeBar::ChromeBarTransparent),
-        "Chrome Bar (Transparent) (Default)"
+        "Chrome Bar (Transparent)"
     );
-    assert_eq!(hover_chrome_bar_label(HoverChromeBar::None), "None");
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::None),
+        "None (Default)"
+    );
+    for (mode, label) in [
+        (HoverFooterMode::SingleLine, "Single Line"),
+        (HoverFooterMode::TwoColumns, "Two Columns"),
+        (HoverFooterMode::ThreeColumns, "Three Columns"),
+        (HoverFooterMode::FourColumns, "Four Columns"),
+        (HoverFooterMode::FiveColumns, "Five Columns"),
+    ] {
+        assert_eq!(hover_footer_mode_label(mode), label);
+    }
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -4509,18 +4535,18 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
             Some("Verbosity".to_string()),
             None,
             Some("Chrome Bar".to_string()),
-            Some("Chrome Bar (Transparent) (Default)".to_string()),
-            Some("None".to_string()),
+            Some("Chrome Bar (Transparent)".to_string()),
+            Some("Preview Footer".to_string()),
+            Some("None (Default)".to_string()),
         ],
-        "Verbosity, a rule, then the three chrome styles"
+        "Verbosity, a rule, the two chrome bars, the Preview Footer submenu and None"
     );
-    let chrome_rows = 2..5;
-    for position in chrome_rows {
+    for position in 2..6u32 {
         let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
         assert_eq!(
             state & MFS_CHECKED.0 != 0,
-            position == 3,
-            "only Chrome Bar (Transparent) is radio-marked at {position}"
+            position == 5,
+            "only None is radio-marked at {position}"
         );
     }
     assert_eq!(
@@ -4532,8 +4558,31 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT as u32
     );
     assert_eq!(
-        unsafe { GetMenuItemID(info, 4) },
+        unsafe { GetMenuItemID(info, 5) },
         ID_TRAY_HOVER_CHROME_BAR_NONE as u32
+    );
+
+    let footer = submenu_named(info, "Preview Footer").expect("Information has Preview Footer");
+    assert_eq!(
+        rows_of(footer),
+        vec![
+            Some("Single Line".to_string()),
+            Some("Two Columns".to_string()),
+            Some("Three Columns".to_string()),
+            Some("Four Columns".to_string()),
+            Some("Five Columns".to_string()),
+        ]
+    );
+    assert_radio_unchecked(
+        footer,
+        &[
+            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
+        ],
+        "Preview Footer",
     );
 
     let verbosity = submenu_named(info, "Verbosity").expect("Information has a Verbosity submenu");
@@ -4552,7 +4601,7 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         vec![
             Some("Standard (Default)".to_string()),
             Some("Verbose".to_string()),
-            Some("Extremely Detailed".to_string()),
+            Some("More Verbose".to_string()),
         ]
     );
     assert_radio(
@@ -4587,4 +4636,33 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     );
 
     let _ = unsafe { DestroyMenu(menu) };
+    // A footer mode marks the Preview Footer row and its own column row, and leaves the bar rows
+    // and None unchecked - the footer and the bars are one choice.
+    let mut footer_config = defaults.clone();
+    footer_config.hover_chrome_bar = HoverChromeBar::PreviewFooter(HoverFooterMode::ThreeColumns);
+    let footer_menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(footer_menu, &footer_config).is_some() });
+    let footer_info = submenu_named(footer_menu, "Information").expect("Information submenu");
+    for position in 2..6u32 {
+        let state = unsafe { GetMenuState(footer_info, position, MF_BYPOSITION) };
+        assert_eq!(
+            state & MFS_CHECKED.0 != 0,
+            position == 4,
+            "only Preview Footer is marked at {position} when a footer mode is on"
+        );
+    }
+    let footer_sub = submenu_named(footer_info, "Preview Footer").expect("Preview Footer");
+    assert_radio(
+        footer_sub,
+        &[
+            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
+            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
+        ],
+        2,
+        "Preview Footer",
+    );
+    let _ = unsafe { DestroyMenu(footer_menu) };
 }
