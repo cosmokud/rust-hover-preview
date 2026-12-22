@@ -286,7 +286,7 @@ pub const DEFAULT_RUSTYFILES_PREVIEWS: bool = true;
 pub const DEFAULT_ARKE_PREVIEWS: bool = true;
 /// Whether a preview is made in **any other GPUI application** — the Zed editor and every program built
 /// on the same GPU-drawn UI framework, whose window class is stock GPUI's (`Zed::Window`) or rf-gpui's
-/// (`GPUI::PlatformWindow`).
+/// (`GPUI::Window`).
 ///
 /// It is off where the app starts: the class is every GPUI window's, so turning it on points UI
 /// Automation at programs that are not file managers, and what a generic GPUI window offers a hover

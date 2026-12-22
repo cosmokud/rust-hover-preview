@@ -437,14 +437,17 @@ pub(crate) fn arke_class_matches(hwnd: HWND) -> bool {
 }
 
 /// Whether a window is a **GPUI** window: the class stock GPUI registers (`Zed::Window`) or the one
-/// rf-gpui registers (`GPUI::PlatformWindow`, rustyfiles 1.3 and later).
+/// rf-gpui registers (`GPUI::Window`, rustyfiles 1.3 and later).
 ///
 /// **The class is every GPUI program's**, so it is not by itself a listing: the caller asks the process
 /// image beside it (`window_process_image_matches`) and the setting that belongs to that program (see
 /// `app::seam::a_listing_is_previewed`). Allocation-free and one class lookup, so a low-level hook may
 /// ask it.
+///
+/// `GPUI::PlatformWindow` is deliberately not matched: that class is GPUI's hidden platform message
+/// window (created with no size and never shown), not a window in which a program draws its files.
 pub(crate) fn gpui_class_matches(hwnd: HWND) -> bool {
-    a_frame_class_is_one_of(hwnd, &[b"zed::window", b"gpui::platformwindow"])
+    a_frame_class_is_one_of(hwnd, &[b"zed::window", b"gpui::window"])
 }
 
 /// Whether a window's frame class is one of `classes`, compared whole and case-insensitively against
@@ -997,11 +1000,12 @@ mod tests {
         let was_gpui = crate::app::seam::gpui_app_previews();
 
         // Safety: this test's own windows, made where no display is and shown never.
-        let (arke, popup, zed, gpui, folder) = unsafe {
+        let (arke, popup, zed, gpui, platform, folder) = unsafe {
             (
                 windows.a_window_named(w!("ArkeWindow"), None),
                 windows.a_window_named(w!("ArkeWindow.Popup"), None),
                 windows.a_window_named(w!("Zed::Window"), None),
+                windows.a_window_named(w!("GPUI::Window"), None),
                 windows.a_window_named(w!("GPUI::PlatformWindow"), None),
                 windows.a_window_named(w!("CabinetWClass"), None),
             )
@@ -1014,7 +1018,11 @@ mod tests {
         );
         assert!(
             gpui_class_matches(zed) && gpui_class_matches(gpui),
-            "stock GPUI's class and rf-gpui's are both GPUI windows"
+            "stock GPUI's class and rf-gpui's drawn window class are both GPUI windows"
+        );
+        assert!(
+            !gpui_class_matches(platform),
+            "GPUI's hidden platform message window is not a drawn window"
         );
         assert!(
             !gpui_class_matches(arke) && !gpui_class_matches(folder),
