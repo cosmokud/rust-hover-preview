@@ -2349,3 +2349,133 @@ fn a_documents_frame_is_painted_in_the_chromes_colour() {
         }
     }
 }
+
+/// The road a band is scaled by and the formula it is written from agree pixel for pixel.
+///
+/// The sampler has two roads — the scalar four-tap walk and the SSE4.1 one — and the whole of what
+/// lets either be trusted is that they are the same arithmetic. The frame here is not the band's
+/// size, lands a fraction of a pixel off whole ones and runs off two of the band's edges, and each of
+/// the five ways a sample is written down is asked of it: an opaque picture, and the four backdrops a
+/// picture with transparency in it is composited over.
+#[test]
+fn the_scaled_band_is_the_four_tap_sample_at_every_place_it_lands() {
+    let (source_width, source_height) = (7u32, 5u32);
+    let mut source = Vec::new();
+    for index in 0..(source_width * source_height) as usize {
+        let v = (index * 37 + 11) as u8;
+        source.extend_from_slice(&[
+            v,
+            v.wrapping_mul(3),
+            v.wrapping_add(91),
+            180u8.wrapping_add((index * 13) as u8),
+        ]);
+    }
+
+    let (band_width, band_height) = (23u32, 17u32);
+    let (origin_y, surface_height) = (3u32, 20u32);
+    let frame = (-4, -2, 30, 24);
+    let exact = (-4.3f32, -2.7, 29.6, 23.4);
+
+    let step_x = ((source_width as f64 / exact.2 as f64) * SAMPLE_ONE) as u64;
+    let step_y = ((source_height as f64 / exact.3 as f64) * SAMPLE_ONE) as u64;
+    let base_x =
+        ((0.5 - (exact.0 - frame.0 as f32) as f64) * step_x as f64 - SAMPLE_ONE / 2.0) as i64;
+    let base_y =
+        ((0.5 - (exact.1 - frame.1 as f32) as f64) * step_y as f64 - SAMPLE_ONE / 2.0) as i64;
+    let row_bytes = source_width as usize * 4;
+
+    let modes = [
+        (true, TransparentBackground::Black),
+        (false, TransparentBackground::Transparent),
+        (false, TransparentBackground::Black),
+        (false, TransparentBackground::White),
+        (false, TransparentBackground::Checkerboard),
+    ];
+
+    for (opaque, background) in modes {
+        let mut out = vec![0u8; (band_width * surface_height * 4) as usize];
+        resample_into_band(
+            &source,
+            (source_width, source_height),
+            (band_width, band_height),
+            background,
+            opaque,
+            BandTarget {
+                out: &mut out,
+                width: band_width,
+                origin_y,
+                height: band_height,
+                frame,
+                exact,
+            },
+        );
+
+        let mut expected = vec![0u8; (band_width * surface_height * 4) as usize];
+        for y in 0..band_height {
+            let offset_y = y as i32 - frame.1;
+            if offset_y < 0 || offset_y >= frame.3 {
+                continue;
+            }
+            let sy = (offset_y as i64 * step_y as i64 + base_y).max(0) as u64;
+            let top_row = ((sy >> 32) as usize).min(source_height as usize - 1);
+            let bottom_row = (top_row + 1).min(source_height as usize - 1);
+            let wy = ((sy >> 24) & 0xFF) as u32;
+            let top = &source[top_row * row_bytes..top_row * row_bytes + row_bytes];
+            let bottom = &source[bottom_row * row_bytes..bottom_row * row_bytes + row_bytes];
+
+            for x in 0..band_width {
+                let offset_x = x as i32 - frame.0;
+                if offset_x < 0 || offset_x >= frame.2 {
+                    continue;
+                }
+                let sx = (offset_x as i64 * step_x as i64 + base_x).max(0) as u64;
+                let left = ((sx >> 32) as usize).min(source_width as usize - 1);
+                let right = (left + 1).min(source_width as usize - 1);
+                let wx = ((sx >> 24) & 0xFF) as u32;
+                let [b, g, r, a] = sample_bilinear(top, bottom, left * 4, right * 4, wx, wy);
+                let at = ((origin_y + y) * band_width + x) as usize * 4;
+                let pixel = &mut expected[at..at + 4];
+
+                if opaque {
+                    pixel.copy_from_slice(&[b, g, r, a]);
+                } else {
+                    match background {
+                        TransparentBackground::Transparent => {
+                            if a == 0 {
+                                pixel.copy_from_slice(&[1, 1, 1, 1]);
+                            } else {
+                                let alpha = a as u32;
+                                pixel[0] = ((b as u32 * alpha + 127) / 255) as u8;
+                                pixel[1] = ((g as u32 * alpha + 127) / 255) as u8;
+                                pixel[2] = ((r as u32 * alpha + 127) / 255) as u8;
+                                pixel[3] = a;
+                            }
+                        }
+                        TransparentBackground::Black => {
+                            blend_pixel_over(&[b, g, r, a], pixel, 0, 0, 0)
+                        }
+                        TransparentBackground::White => {
+                            blend_pixel_over(&[b, g, r, a], pixel, 255, 255, 255)
+                        }
+                        TransparentBackground::Checkerboard => {
+                            let (square_r, square_g, square_b) = checkerboard_color(x, y);
+                            blend_pixel_over(
+                                &[b, g, r, a],
+                                pixel,
+                                square_b as u32,
+                                square_g as u32,
+                                square_r as u32,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            out, expected,
+            "opaque={opaque} background={background:?}: the scaled band is the four-tap sample \
+             at every place it lands"
+        );
+    }
+}

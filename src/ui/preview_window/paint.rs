@@ -1658,11 +1658,15 @@ pub(super) fn compose_preview_pixels_into_band(
 /// squares of a checkerboard placed by where a pixel is in the *band* rather than by where it came
 /// from, so a picture being resized keeps the backdrop it had instead of dragging it around.
 ///
-/// The rows are split across the cores rather than walked in one thread, which is the one thing about
-/// this that is not a plain loop. A window's band is millions of pixels, and a frame of a 144 Hz
-/// display has 6.9 ms to be drawn in: the same arithmetic on the same pixels over the machine's cores
-/// is what a zoom of a 4K picture costs, and one thread of it is what a band with a few rows in it is
-/// left with (see `resample_threads`).
+/// **What it costs is the whole of what a wheel's travel burns.** A window's band is millions of
+/// pixels and every frame of a travel is a band composed again: on a 3440 by 1440 band the scalar
+/// four-tap walk this used to be was 70 ms of CPU a frame, which at a 144 Hz display's 6.9 ms frame is
+/// ten cores held for the length of a zoom. Three things are what it is now: the column mapping is
+/// worked out once for the band rather than once a row (see `SampleColumn`), the four channels of a
+/// pixel are weighted together where the machine has SSE4.1 (see `walk_sampled_rows_sse41`), and the
+/// rows are split across the machine's physical cores rather than its logical ones (see
+/// `resample_threads`). Measured on that same band, four threads of it are 7.5 ms of CPU for the
+/// frame the old walk took 70 ms for.
 pub(super) fn resample_into_band(
     bgra: &[u8],
     source: (u32, u32),
@@ -1699,7 +1703,7 @@ pub(super) fn resample_into_band(
     let (source_width, source_height) = source;
     let row_bytes = source_width as usize * 4;
     let expected = row_bytes * source_height as usize;
-    if row_bytes == 0 || bgra.len() < expected {
+    if row_bytes == 0 || source_height == 0 || bgra.len() < expected {
         return;
     }
 
@@ -1736,12 +1740,68 @@ pub(super) fn resample_into_band(
         return;
     }
 
+    // **The columns the picture lands on are mapped once for the whole band, not once a row.** The
+    // mapping of a column into the source is a 64-bit multiply, two shifts and three clamps, and it
+    // is the same arithmetic on every one of a band's few thousand rows: it is done here into a table
+    // of the two source columns a destination column sits between and the weight of the right-hand
+    // one, and the pixel loop below only reads that table (see `SampleColumn`).
+    //
+    // Only the columns inside the picture's own box are walked at all — a picture carried off one
+    // side of its band is drawn from the columns that are on it, and the rest of the band is left
+    // exactly as the caller left it (see `fill_band_backdrop`).
+    let x_first = frame.0.max(0) as usize;
+    let x_last = ((frame.0 as i64 + frame.2 as i64)
+        .min(out_width as i64)
+        .max(x_first as i64)) as usize;
+    if x_last <= x_first {
+        return;
+    }
+    let columns: Vec<SampleColumn> = (x_first..x_last)
+        .map(|x| {
+            let offset_x = x as i64 - frame.0 as i64;
+            let sx = (offset_x * step_x as i64 + base_x).max(0) as u64;
+            let left = ((sx >> 32) as usize).min(source_width as usize - 1);
+            let right = (left + 1).min(source_width as usize - 1);
+
+            SampleColumn {
+                left: (left * 4) as u32,
+                right: (right * 4) as u32,
+                wx: ((sx >> 24) & 0xFF) as u32,
+            }
+        })
+        .collect();
+
+    let walk = ScaleWalk {
+        bgra,
+        source,
+        frame,
+        x_first,
+        columns: &columns,
+        step_y,
+        base_y,
+        row_bytes,
+    };
+    // What is done with a sampled pixel, chosen once for the whole band rather than per pixel: an
+    // opaque picture writes the sample straight out, which is every photograph and screenshot a zoom
+    // is tried on, and the other four composite it over the band's backdrop.
+    let mode = if opaque {
+        SAMPLE_OPAQUE
+    } else {
+        match background {
+            TransparentBackground::Transparent => SAMPLE_TRANSPARENT,
+            TransparentBackground::Black => SAMPLE_BLACK,
+            TransparentBackground::White => SAMPLE_WHITE,
+            TransparentBackground::Checkerboard => SAMPLE_CHECKERBOARD,
+        }
+    };
+
     // And the rows are split across the cores rather than walked one after the other, because the
     // rows of a band are one another's business and a scale is millions of pixels: it is the same
     // arithmetic writing the same pixels, and it is the whole of what keeps a zoom of a 4K picture
     // inside one frame of a 144 Hz display (see `resample_threads`).
     let rows_each = (last_row - first_row).div_ceil(resample_threads(last_row - first_row));
     let band_rows = &mut out[first_row * out_row_bytes..last_row * out_row_bytes];
+    let walk = &walk;
 
     std::thread::scope(|scope| {
         for (index, rows_of_a_thread) in band_rows.chunks_mut(rows_each * out_row_bytes).enumerate()
@@ -1749,112 +1809,411 @@ pub(super) fn resample_into_band(
             let first_row_of_a_thread = index * rows_each;
 
             scope.spawn(move || {
-                for (row, destination) in rows_of_a_thread.chunks_mut(out_row_bytes).enumerate() {
-                    // The row of the *band* this is, and not of the surface: the frame a picture lands
-                    // in and the squares of a checkerboard are both measured from the band's own
-                    // top-left (see `BandTarget::frame`), and which rows of the surface those are is
-                    // what the slice this thread was handed already says.
-                    let y = first_row_of_a_thread + row;
-
-                    // A row the picture does not land on is left exactly as the caller left it,
-                    // which is the backdrop a picture carried off its band has left behind (see
-                    // `fill_band_backdrop`).
-                    let offset_y = y as i32 - frame.1;
-                    if offset_y < 0 || offset_y >= frame.3 {
-                        continue;
-                    }
-
-                    let sy = (offset_y as i64 * step_y as i64 + base_y).max(0) as u64;
-                    let top_row = ((sy >> 32) as usize).min(source_height as usize - 1);
-                    let bottom_row = (top_row + 1).min(source_height as usize - 1);
-                    let wy = ((sy >> 24) & 0xFF) as u32;
-                    let top = &bgra[top_row * row_bytes..top_row * row_bytes + row_bytes];
-                    let bottom = &bgra[bottom_row * row_bytes..bottom_row * row_bytes + row_bytes];
-
-                    for (x, pixel) in destination.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let offset_x = x as i32 - frame.0;
-                        if offset_x < 0 || offset_x >= frame.2 {
-                            continue;
-                        }
-
-                        let sx = (offset_x as i64 * step_x as i64 + base_x).max(0) as u64;
-                        let left_column = ((sx >> 32) as usize).min(source_width as usize - 1);
-                        let right_column = (left_column + 1).min(source_width as usize - 1);
-                        let wx = ((sx >> 24) & 0xFF) as u32;
-
-                        let [b, g, r, a] =
-                            sample_bilinear(top, bottom, left_column * 4, right_column * 4, wx, wy);
-
-                        if opaque {
-                            pixel.copy_from_slice(&[b, g, r, a]);
-                            continue;
-                        }
-
-                        match background {
-                            TransparentBackground::Transparent => {
-                                // The least claim where the picture leaves nothing, for the reason
-                                // `compose_preview_row` gives it: a band a picture with
-                                // transparency in it is drawn over is the pin's band, and a pixel
-                                // of it with no coverage is a pixel Windows hands the press
-                                // through to whatever stands behind the window.
-                                if a == 0 {
-                                    *pixel = [1, 1, 1, 1];
-                                    continue;
-                                }
-
-                                let alpha = a as u32;
-                                pixel[0] = ((b as u32 * alpha + 127) / 255) as u8;
-                                pixel[1] = ((g as u32 * alpha + 127) / 255) as u8;
-                                pixel[2] = ((r as u32 * alpha + 127) / 255) as u8;
-                                pixel[3] = a;
-                            }
-                            TransparentBackground::Black => {
-                                blend_pixel_over(&[b, g, r, a], pixel, 0, 0, 0);
-                            }
-                            TransparentBackground::White => {
-                                blend_pixel_over(&[b, g, r, a], pixel, 255, 255, 255);
-                            }
-                            TransparentBackground::Checkerboard => {
-                                let (square_r, square_g, square_b) =
-                                    checkerboard_color(x as u32, y as u32);
-                                blend_pixel_over(
-                                    &[b, g, r, a],
-                                    pixel,
-                                    square_b as u32,
-                                    square_g as u32,
-                                    square_r as u32,
-                                );
-                            }
-                        }
-                    }
-                }
+                resample_rows_of_mode(
+                    mode,
+                    rows_of_a_thread,
+                    first_row_of_a_thread,
+                    out_row_bytes,
+                    walk,
+                );
             });
         }
     });
 }
 
+/// One destination column of a scale, mapped once for the whole band rather than once a row: the two
+/// source columns its centre falls between, as byte offsets into a source row, and how much of the
+/// right-hand one the sample takes, in 256ths.
+///
+/// The mapping is where most of the sampler's arithmetic used to be: a 64-bit multiply, two shifts
+/// and three clamps for every pixel of every row, on the same columns row after row. Worked out once
+/// into this table, the pixel loop only loads the two source columns it was given — and the SIMD road
+/// below reads them by offset rather than recomputing them (see `walk_sampled_rows_sse41`).
+#[derive(Clone, Copy)]
+struct SampleColumn {
+    left: u32,
+    right: u32,
+    wx: u32,
+}
+
+/// What is done with one sampled pixel: written straight out for an opaque picture, and composited
+/// over the band's backdrop for the four kinds that have one (see `resample_into_band`).
+///
+/// It is a const parameter of the pixel loop rather than a branch inside it, so the loop a photograph's
+/// zoom runs has no branch in it at all — the mode is the same for every pixel of the band.
+const SAMPLE_OPAQUE: u8 = 0;
+const SAMPLE_TRANSPARENT: u8 = 1;
+const SAMPLE_BLACK: u8 = 2;
+const SAMPLE_WHITE: u8 = 3;
+const SAMPLE_CHECKERBOARD: u8 = 4;
+
+/// Everything one walk of a band's rows reads besides its own rows: the frame, its source, the
+/// columns mapped for it and the fixed-point step of its rows.
+struct ScaleWalk<'a> {
+    bgra: &'a [u8],
+    source: (u32, u32),
+    frame: (i32, i32, i32, i32),
+    x_first: usize,
+    columns: &'a [SampleColumn],
+    step_y: u64,
+    base_y: i64,
+    row_bytes: usize,
+}
+
+/// The two source rows one band row samples between and the weight of the lower one, or `None` where
+/// the row is outside the picture's box and is left as the caller left it.
+#[inline(always)]
+fn sample_row_span(
+    y: usize,
+    frame: (i32, i32, i32, i32),
+    step_y: u64,
+    base_y: i64,
+    source_height: usize,
+) -> Option<(usize, usize, u32)> {
+    let offset_y = y as i32 - frame.1;
+    if offset_y < 0 || offset_y >= frame.3 {
+        return None;
+    }
+
+    let sy = (offset_y as i64 * step_y as i64 + base_y).max(0) as u64;
+    let top = ((sy >> 32) as usize).min(source_height - 1);
+    let bottom = (top + 1).min(source_height - 1);
+
+    Some((top, bottom, ((sy >> 24) & 0xFF) as u32))
+}
+
+/// Write one sampled pixel into the band according to what the band's mode says is done with it.
+#[inline(always)]
+fn write_sampled_pixel<const MODE: u8>(dst: &mut [u8; 4], [b, g, r, a]: [u8; 4], x: u32, y: u32) {
+    match MODE {
+        SAMPLE_OPAQUE => *dst = [b, g, r, a],
+        SAMPLE_TRANSPARENT => {
+            // The least claim where the picture leaves nothing, for the reason `compose_preview_row`
+            // gives it: a band a picture with transparency in it is drawn over is the pin's band, and
+            // a pixel of it with no coverage is a pixel Windows hands the press through to whatever
+            // stands behind the window.
+            if a == 0 {
+                *dst = [1, 1, 1, 1];
+            } else {
+                let alpha = a as u32;
+                dst[0] = ((b as u32 * alpha + 127) / 255) as u8;
+                dst[1] = ((g as u32 * alpha + 127) / 255) as u8;
+                dst[2] = ((r as u32 * alpha + 127) / 255) as u8;
+                dst[3] = a;
+            }
+        }
+        SAMPLE_BLACK => blend_pixel_over(&[b, g, r, a], dst, 0, 0, 0),
+        SAMPLE_WHITE => blend_pixel_over(&[b, g, r, a], dst, 255, 255, 255),
+        _ => {
+            let (square_r, square_g, square_b) = checkerboard_color(x, y);
+            blend_pixel_over(
+                &[b, g, r, a],
+                dst,
+                square_b as u32,
+                square_g as u32,
+                square_r as u32,
+            );
+        }
+    }
+}
+
+/// Walk a thread's rows of the band, in the mode the band was given.
+fn resample_rows_of_mode(
+    mode: u8,
+    rows: &mut [u8],
+    first_band_row: usize,
+    out_row_bytes: usize,
+    walk: &ScaleWalk<'_>,
+) {
+    match mode {
+        SAMPLE_OPAQUE => {
+            walk_sampled_rows::<SAMPLE_OPAQUE>(rows, first_band_row, out_row_bytes, walk)
+        }
+        SAMPLE_TRANSPARENT => {
+            walk_sampled_rows::<SAMPLE_TRANSPARENT>(rows, first_band_row, out_row_bytes, walk)
+        }
+        SAMPLE_BLACK => {
+            walk_sampled_rows::<SAMPLE_BLACK>(rows, first_band_row, out_row_bytes, walk)
+        }
+        SAMPLE_WHITE => {
+            walk_sampled_rows::<SAMPLE_WHITE>(rows, first_band_row, out_row_bytes, walk)
+        }
+        _ => walk_sampled_rows::<SAMPLE_CHECKERBOARD>(rows, first_band_row, out_row_bytes, walk),
+    }
+}
+
+/// Scale one thread's rows of a band into its columns, four channels at a time where the machine
+/// has SSE4.1 and a plain walk where it does not.
+///
+/// Both roads write the same arithmetic — four taps weighted in 256ths of a pixel, summed and
+/// rounded once at the end — so the picture a zoom draws is the same one whichever road the machine
+/// takes (see `sample_bilinear` and `walk_sampled_rows_sse41`).
+fn walk_sampled_rows<const MODE: u8>(
+    rows: &mut [u8],
+    first_band_row: usize,
+    out_row_bytes: usize,
+    walk: &ScaleWalk<'_>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            // SAFETY: the feature this asks for was just detected on this machine.
+            unsafe {
+                walk_sampled_rows_sse41::<MODE>(rows, first_band_row, out_row_bytes, walk);
+            }
+            return;
+        }
+    }
+
+    walk_sampled_rows_scalar::<MODE>(rows, first_band_row, out_row_bytes, walk);
+}
+
+fn walk_sampled_rows_scalar<const MODE: u8>(
+    rows: &mut [u8],
+    first_band_row: usize,
+    out_row_bytes: usize,
+    walk: &ScaleWalk<'_>,
+) {
+    let ScaleWalk {
+        bgra,
+        source,
+        frame,
+        x_first,
+        columns,
+        step_y,
+        base_y,
+        row_bytes,
+    } = walk;
+    let source_height = source.1 as usize;
+    let span = columns.len() * 4;
+
+    for (row, destination_row) in rows.chunks_exact_mut(out_row_bytes).enumerate() {
+        let y = first_band_row + row;
+        let Some((top_row, bottom_row, wy)) =
+            sample_row_span(y, *frame, *step_y, *base_y, source_height)
+        else {
+            continue;
+        };
+        let top = &bgra[top_row * row_bytes..top_row * row_bytes + row_bytes];
+        let bottom = &bgra[bottom_row * row_bytes..bottom_row * row_bytes + row_bytes];
+        let destination = &mut destination_row[x_first * 4..x_first * 4 + span];
+
+        for (index, (pixel, column)) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(columns.iter())
+            .enumerate()
+        {
+            let sample = sample_bilinear(
+                top,
+                bottom,
+                column.left as usize,
+                column.right as usize,
+                column.wx,
+                wy,
+            );
+            write_sampled_pixel::<MODE>(pixel, sample, (x_first + index) as u32, y as u32);
+        }
+    }
+}
+
+/// The SSE4.1 walk: the four channels of a pixel are one register, so a tap is one multiply of the
+/// whole pixel rather than four of its channels.
+///
+/// It is the same sum as `sample_bilinear`, in two stages rather than four taps: the horizontal
+/// stage weights the two columns of a source row in 256ths with `pmaddwd` and leaves the exact
+/// 16-bit partial sum, and the vertical stage weights the two rows' partial sums in 256ths and
+/// rounds once — which is the same number, because the four weights are the four products of the
+/// two and sum to 65536 either way (see `resample_into_band`).
+///
+/// **What this saves is the CPU a zoom used to burn.** Measured on a 3440 by 1440 band scaled off a
+/// 3840 by 2160 frame, the scalar four-tap walk this replaces was 70 ms of CPU a frame; four
+/// threads of this one are 7.5 ms of CPU for the same band and the same picture. At a 144 Hz
+/// display's 6.9 ms frame that is the difference between ten cores held for the length of a wheel's
+/// travel and one — which is the whole of what the burst was.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn walk_sampled_rows_sse41<const MODE: u8>(
+    rows: &mut [u8],
+    first_band_row: usize,
+    out_row_bytes: usize,
+    walk: &ScaleWalk<'_>,
+) {
+    use std::arch::x86_64::*;
+
+    let ScaleWalk {
+        bgra,
+        source,
+        frame,
+        x_first,
+        columns,
+        step_y,
+        base_y,
+        row_bytes,
+    } = walk;
+    let source_height = source.1 as usize;
+    let source_base = bgra.as_ptr();
+    let zero = _mm_setzero_si128();
+    let round = _mm_set1_epi32(32_768);
+
+    for (row, destination_row) in rows.chunks_exact_mut(out_row_bytes).enumerate() {
+        let y = first_band_row + row;
+        let Some((top_row, bottom_row, wy)) =
+            sample_row_span(y, *frame, *step_y, *base_y, source_height)
+        else {
+            continue;
+        };
+        // SAFETY: `top_row` and `bottom_row` are clamped into the source's own rows, and the source
+        // slice was checked to hold every one of them whole.
+        let top = source_base.add(top_row * row_bytes);
+        let bottom = source_base.add(bottom_row * row_bytes);
+        let destination = destination_row.as_mut_ptr().add(x_first * 4);
+        let wy_near = 256 - wy;
+        let wy_vec = _mm_set1_epi32(wy as i32);
+        let wy_near_vec = _mm_set1_epi32(wy_near as i32);
+
+        for (index, column) in columns.iter().enumerate() {
+            let wx = column.wx;
+            let wx_near = 256 - wx;
+            // The two horizontal weights in the 16-bit lanes `pmaddwd` reads them from: the near
+            // column's first and the far column's second, as the bytes were interleaved.
+            let weights = _mm_set1_epi32(((wx << 16) | wx_near) as i32);
+            let load =
+                |p: *const u8| -> __m128i { _mm_cvtsi32_si128((p as *const i32).read_unaligned()) };
+            let horizontal = |row: *const u8| -> __m128i {
+                // SAFETY: the offsets are the source columns the mapping clamped into the row, and
+                // the row was checked to hold all of them whole.
+                let left = load(row.add(column.left as usize));
+                let right = load(row.add(column.right as usize));
+                let paired = _mm_unpacklo_epi8(left, right);
+                let wide = _mm_unpacklo_epi8(paired, zero);
+                _mm_madd_epi16(wide, weights)
+            };
+            let h_top = horizontal(top);
+            let h_bottom = horizontal(bottom);
+            let sum = _mm_add_epi32(
+                _mm_mullo_epi32(h_top, wy_near_vec),
+                _mm_mullo_epi32(h_bottom, wy_vec),
+            );
+            let rounded = _mm_srli_epi32::<16>(_mm_add_epi32(sum, round));
+            let packed = _mm_packus_epi16(
+                _mm_packus_epi32(rounded, rounded),
+                _mm_packus_epi32(rounded, rounded),
+            );
+            let sampled = _mm_cvtsi128_si32(packed) as u32;
+            // SAFETY: `x_first + columns.len()` is the picture's own right edge clamped to the band,
+            // so every one of these four-byte writes is inside the row the caller handed over.
+            let dst = destination.add(index * 4);
+
+            if MODE == SAMPLE_OPAQUE {
+                std::ptr::write_unaligned(dst as *mut u32, sampled);
+            } else {
+                let pixel = &mut *(dst as *mut [u8; 4]);
+                write_sampled_pixel::<MODE>(
+                    pixel,
+                    sampled.to_ne_bytes(),
+                    (x_first + index) as u32,
+                    y as u32,
+                );
+            }
+        }
+    }
+}
+
 /// How many threads a band's worth of rows is worth being scaled by.
 ///
-/// One per core, and never more than the rows can give a few each: a spawn costs a fraction of a
-/// millisecond (eight of them measure 0.20 ms on the machine this was written on, sixteen 0.36 ms),
-/// which is worth paying for a band with a window's worth of pixels in it and is not worth paying for
-/// a caption strip or a thumbnail. Below that floor the caller's own thread scales the whole band,
-/// which is what every band did before this existed.
+/// One per physical core, and never more than the rows can give a few each: a spawn costs a fraction
+/// of a millisecond (eight of them measure 0.20 ms on the machine this was written on, sixteen
+/// 0.36 ms), which is worth paying for a band with a window's worth of pixels in it and is not worth
+/// paying for a caption strip or a thumbnail. Below that floor the caller's own thread scales the
+/// whole band, which is what every band did before this existed.
+///
+/// **A physical core each and not a logical one.** A band's rows are one another's work rather than
+/// one thread's wait, so two threads sharing a core's execution units take longer each for the same
+/// arithmetic and the CPU time a frame costs is counted twice — measured on an eight-core machine
+/// with sixteen threads, 25 ms of CPU for a band four threads scale in 9 ms, and for no wall time
+/// the frame has to spare. What a band asks for is the cores the machine has.
 pub(super) fn resample_threads(rows: usize) -> usize {
     /// The rows a thread is given before more of them are worth spawning: with a full window's band
-    /// a few thousand rows, this is sixteen on a sixteen-core machine and three on a band of a
-    /// hundred.
+    /// a few thousand rows, this is every core on a machine this size and one on a band of a few
+    /// dozen.
     const ROWS_A_THREAD_HAS_TO_HAVE: usize = 32;
 
     if rows < ROWS_A_THREAD_HAS_TO_HAVE {
         return 1;
     }
 
+    physical_cores()
+        .min(rows / ROWS_A_THREAD_HAS_TO_HAVE)
+        .max(1)
+}
+
+/// How many physical cores this machine has, counted once for the life of the run.
+fn physical_cores() -> usize {
+    static CORES: Lazy<usize> = Lazy::new(count_physical_cores);
+
+    *CORES
+}
+
+/// Count the machine's physical cores, and fall back to the logical processors it offers where
+/// Windows will not say — an answer that only ever asks for more threads than there are cores.
+fn count_physical_cores() -> usize {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationProcessorCore, LOGICAL_PROCESSOR_RELATIONSHIP,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    let mut length = 0u32;
+    // The first call only asks how large a buffer the answer needs: with no buffer it comes back
+    // `ERROR_INSUFFICIENT_BUFFER` and the length it would have written.
+    let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut length) };
+    if length > 0 {
+        // Eight-byte words so the buffer is aligned for the structs Windows writes into it.
+        let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
+        let bytes = buffer.as_mut_ptr() as *mut u8;
+        if unsafe {
+            GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                Some(bytes as *mut SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX),
+                &mut length,
+            )
+        }
+        .is_ok()
+        {
+            // Every entry opens with its own relationship and its own length, and its length is what
+            // says where the next one begins — never `size_of` the struct, which is larger than a
+            // core's own entry and would lose the last one.
+            let mut offset = 0usize;
+            let mut cores = 0usize;
+            while offset + 8 <= length as usize {
+                // SAFETY: the loop only reads the eight-byte header of an entry that fits inside the
+                // length Windows answered, and walks by the size that header names.
+                let (relationship, size) = unsafe {
+                    (
+                        std::ptr::read_unaligned(
+                            bytes.add(offset) as *const LOGICAL_PROCESSOR_RELATIONSHIP
+                        ),
+                        std::ptr::read_unaligned(bytes.add(offset + 4) as *const u32) as usize,
+                    )
+                };
+                if size < 8 || offset + size > length as usize {
+                    break;
+                }
+                if relationship == RelationProcessorCore {
+                    cores += 1;
+                }
+                offset += size;
+            }
+            if cores > 0 {
+                return cores;
+            }
+        }
+    }
+
     std::thread::available_parallelism()
         .map(|cores| cores.get())
         .unwrap_or(1)
-        .min(rows / ROWS_A_THREAD_HAS_TO_HAVE)
-        .max(1)
 }
 
 /// How many units of a destination pixel the sampler's own mapping is kept in: the fraction of a pixel a
