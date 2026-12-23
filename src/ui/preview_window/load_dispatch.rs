@@ -43,6 +43,7 @@ pub(super) fn load_media(
     text_font_scale_percent: Option<u32>,
     cancel: Arc<AtomicBool>,
     resume_at: usize,
+    remember: bool,
 ) -> Option<MediaData> {
     if cancel.load(Ordering::Acquire) {
         return None;
@@ -93,6 +94,7 @@ pub(super) fn load_media(
             preview_scale,
             &cancel,
             resume_at,
+            remember,
         );
     }
 
@@ -107,6 +109,7 @@ pub(super) fn load_media(
         text_font_scale_percent,
         cancel,
         resume_at,
+        remember,
     )
 }
 
@@ -131,6 +134,7 @@ pub(super) fn load_media_of_kind(
     text_font_scale_percent: Option<u32>,
     cancel: Arc<AtomicBool>,
     resume_at: usize,
+    remember: bool,
 ) -> Option<MediaData> {
     match hover.routed_kind() {
         Some(PreviewType::Videos) => {
@@ -203,9 +207,14 @@ pub(super) fn load_media_of_kind(
                 preview_scale,
             )
         }),
-        Some(PreviewType::Magick) => {
-            load_magick_picture(path, max_width, max_height, preview_scale, &cancel)
-        }
+        Some(PreviewType::Magick) => load_magick_picture(
+            path,
+            max_width,
+            max_height,
+            preview_scale,
+            &cancel,
+            remember,
+        ),
         // An archive an engine listed is loaded as an archive: the listing it produced is in the
         // same cache under the same key, so the page is measured and painted from it without this
         // arm knowing where it came from — and a file the engine has not answered for yet is a
@@ -223,7 +232,7 @@ pub(super) fn load_media_of_kind(
         Some(PreviewType::Calibre) => calibre_render::rendered_page(path)
             .and_then(|page| load_book_page(&page, max_width, max_height, preview_scale)),
         Some(PreviewType::Design) => {
-            load_design_preview(path, max_width, max_height, preview_scale)
+            load_design_preview(path, max_width, max_height, preview_scale, remember)
         }
         // Which half of the drawing kind this is, is the name's to say here rather than the
         // content's: a document is drawn by the browser engine and a metafile by the drawing
@@ -232,7 +241,7 @@ pub(super) fn load_media_of_kind(
             if hover.svg_document() {
                 webview_preview::draws(path).then(engine_svg_media)
             } else {
-                load_vector_preview(path, max_width, max_height, preview_scale)
+                load_vector_preview(path, max_width, max_height, preview_scale, remember)
             }
         }
         // A page of HTML the engine draws is handed over the way a document is: the media carries
@@ -275,13 +284,23 @@ pub(super) fn load_media_of_kind(
             preview_scale,
             &cancel,
             resume_at,
+            remember,
         )
         // And the picture the installed image converter developed, where the readers of this app
         // came back with nothing: a camera raw on a machine without the codec for it, a `.heic`
         // with no HEIF extension. The picture is in hand or it is the wait for it — either way the
         // engine is behind the readers here rather than beside them (see `routing::chain` and
         // `magick_box`).
-        .or_else(|| load_magick_picture(path, max_width, max_height, preview_scale, &cancel))
+        .or_else(|| {
+            load_magick_picture(
+                path,
+                max_width,
+                max_height,
+                preview_scale,
+                &cancel,
+                remember,
+            )
+        })
         // And, when the engine is not there to draw it or has already given up on it, the
         // picture the camera left in the file. A camera raw is the whole of what this is for:
         // a JPEG or a PNG never reaches it, because the readers above answered.
@@ -296,7 +315,7 @@ pub(super) fn load_media_of_kind(
             if engine_still_owed {
                 None
             } else {
-                load_raw_preview(path, max_width, max_height, preview_scale)
+                load_raw_preview(path, max_width, max_height, preview_scale, remember)
             }
         }),
 
@@ -368,6 +387,7 @@ pub(super) fn load_picture(
     preview_scale: PreviewScale,
     cancel: &Arc<AtomicBool>,
     resume_at: usize,
+    remember: bool,
 ) -> Option<MediaData> {
     // A raw whose codec answered a thumbnail rather than its frame is the converter's to
     // draw: what it developed is asked for first, and until it has, this is the wait the
@@ -378,7 +398,7 @@ pub(super) fn load_picture(
         && crate::engines::imagemagick_render::available()
         && !crate::engines::imagemagick_render::refused(path)
     {
-        return load_magick_picture(path, max_width, max_height, preview_scale, cancel);
+        return load_magick_picture(path, max_width, max_height, preview_scale, cancel, remember);
     }
 
     let job = native_formats::picture_job(path);
@@ -469,7 +489,7 @@ pub(super) fn load_picture(
     if cancel.load(Ordering::Acquire) {
         return None;
     }
-    load_static_image(path, max_width, max_height, preview_scale)
+    load_static_image(path, max_width, max_height, preview_scale, remember)
 }
 
 /// Result from background image loading thread
@@ -580,6 +600,8 @@ pub(super) fn spawn_load_worker(
                     Arc::clone(&request.cancel),
                     // A hover's file is read from its first frame.
                     0,
+                    // A hover's frame is the one the cache is for.
+                    true,
                 )
             }))
             .unwrap_or(None);

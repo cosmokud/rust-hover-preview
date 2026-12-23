@@ -26,7 +26,6 @@
 //! decoded from there.
 
 use crate::config::config::{decode_budget_bytes, image_decode_limits};
-use image::GenericImageView;
 use once_cell::sync::Lazy;
 use std::fs::File;
 use std::io::Read;
@@ -129,16 +128,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     reader.limits(image_decode_limits());
     let picture = reader.decode().ok()?;
 
-    let (source_width, source_height) = picture.dimensions();
-    let picture = if source_width != width || source_height != height {
-        picture.resize_exact(width, height, image::imageops::FilterType::Triangle)
-    } else {
-        picture
-    };
-
-    let mut rgba = picture.into_rgba8().into_raw();
-    crate::ui::preview_window::rgba_to_bgra_in_place(&mut rgba);
-    Some(rgba)
+    Some(crate::ui::preview_window::resize_picture_to_bgra(
+        &picture, width, height,
+    ))
 }
 
 /// The size the picture is stored at, read from the picture's own header.

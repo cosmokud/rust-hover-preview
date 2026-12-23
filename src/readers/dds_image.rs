@@ -174,18 +174,11 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     }
 
     let source = image::RgbaImage::from_raw(level_width, level_height, pixels)?;
-    let scaled = if (level_width, level_height) == (width, height) {
-        source
+    let mut pixels = if (level_width, level_height) == (width, height) {
+        source.into_raw()
     } else {
-        image::imageops::resize(
-            &source,
-            width,
-            height,
-            image::imageops::FilterType::Triangle,
-        )
+        crate::ui::preview_window::resize_rgba_image(&source, width, height).into_raw()
     };
-
-    let mut pixels = scaled.into_raw();
     crate::ui::preview_window::rgba_to_bgra_in_place(&mut pixels);
     Some(pixels)
 }

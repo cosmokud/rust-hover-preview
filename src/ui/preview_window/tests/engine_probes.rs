@@ -106,6 +106,7 @@ fn office_hover_probe() {
             None,
             Arc::clone(&cancel),
             0,
+            true,
         ) {
             Some(media) => println!(
                 "loaded: {}x{}, {} frame(s), in {:?}",
@@ -274,6 +275,7 @@ fn libre_hover_probe() {
             None,
             Arc::clone(&cancel),
             0,
+            true,
         ) {
             Some(media) => println!(
                 "loaded: {}x{}, {} frame(s), in {:?}",
@@ -447,6 +449,7 @@ fn peazip_hover_probe() {
             None,
             Arc::clone(&cancel),
             0,
+            true,
         ) {
             Some(media) => println!(
                 "loaded: {}x{}, {} frame(s), in {:?}",
@@ -580,6 +583,7 @@ fn comic_hover_probe() {
             None,
             Arc::clone(&cancel),
             0,
+            true,
         ) {
             Some(media) => println!(
                 "loaded: {}x{}, {} frame(s), in {:?}",
@@ -754,6 +758,7 @@ fn calibre_hover_probe() {
             None,
             Arc::clone(&cancel),
             0,
+            true,
         ) {
             Some(media) => println!(
                 "loaded: {}x{}, {} frame(s), in {:?}",

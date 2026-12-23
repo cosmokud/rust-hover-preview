@@ -270,18 +270,11 @@ fn palette_frame(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 /// decoder read it or the palette reader did.
 fn frame_from(picture: image::RgbaImage, width: u32, height: u32) -> Option<Vec<u8>> {
     let (source_width, source_height) = picture.dimensions();
-    let picture = if source_width != width || source_height != height {
-        image::imageops::resize(
-            &picture,
-            width,
-            height,
-            image::imageops::FilterType::Triangle,
-        )
+    let mut pixels = if source_width != width || source_height != height {
+        crate::ui::preview_window::resize_rgba_image(&picture, width, height).into_raw()
     } else {
-        picture
+        picture.into_raw()
     };
-
-    let mut pixels = picture.into_raw();
     crate::ui::preview_window::rgba_to_bgra_in_place(&mut pixels);
     Some(pixels)
 }

@@ -239,9 +239,7 @@ pub(super) unsafe fn prepare_stand_in_for_taskbar_from_bubble() {
 /// from a previous file are never shown.
 pub(super) fn invalidate_or_refresh_pin_picture() {
     let refreshed = if pin_is_collapsed() {
-        current_media_pixels().and_then(|(pixels, width, height)| {
-            pin_picture_within_the_shells_box(pixels, width, height)
-        })
+        current_media_pin_picture()
     } else {
         None
     };
@@ -299,8 +297,10 @@ static PIN_PICTURE: Mutex<Option<PinPicture>> = Mutex::new(None);
 fn take_the_pin_picture() {
     if let Some(source) = mirror_source(current_media_type()) {
         take_the_picture_of(source);
-    } else if let Some((pixels, width, height)) = current_media_pixels() {
-        store_pin_picture(pixels, width, height);
+    } else if let Some(picture) = current_media_pin_picture() {
+        if let Ok(mut held) = PIN_PICTURE.lock() {
+            *held = Some(picture);
+        }
     } else {
         return;
     }
@@ -336,14 +336,7 @@ fn pin_picture_within_the_shells_box(
         (width, height),
     )?;
     if (out_width, out_height) != (width, height) {
-        let source = image::RgbaImage::from_raw(width, height, pixels)?;
-        pixels = image::imageops::resize(
-            &source,
-            out_width,
-            out_height,
-            image::imageops::FilterType::Triangle,
-        )
-        .into_raw();
+        pixels = resize_bgra_pixels(&pixels, width, height, out_width, out_height);
     }
 
     Some(PinPicture {
@@ -369,6 +362,62 @@ fn pixels_are_non_black(pixels: &[u8]) -> bool {
         .0
         .iter()
         .any(|px| (px[0] | px[1] | px[2]) != 0)
+}
+
+/// The taskbar picture a still of `CURRENT_MEDIA` makes, resampled straight from an opaque frame's
+/// own BGRA bytes.
+///
+/// An opaque frame's composition is a copy of its pixels (see `compose_preview_pixels_into`), so
+/// the full-size copy `current_media_pixels` made is skipped and the picture is written directly
+/// into the 1920×1080 box — the collapse of a 24 MP 100% pin used to compose a 91.6 MB copy and
+/// then hand it to `image::imageops::resize`'s ~99 MB float intermediate beside the frame. A frame
+/// with transparency still composes its backdrop at full size first, since that blend has to
+/// happen before the scale.
+fn current_media_pin_picture() -> Option<PinPicture> {
+    let guard = CURRENT_MEDIA.lock().ok()?;
+    let media = guard.as_ref()?;
+    if matches!(
+        media.media_type,
+        MediaType::Video
+            | MediaType::EngineSvg
+            | MediaType::EngineFont
+            | MediaType::Model
+            | MediaType::Loading
+    ) {
+        return None;
+    }
+    if media.media_type == MediaType::Pdf && the_pinned_document_is_full() {
+        return None;
+    }
+
+    let width = media.current_width();
+    let height = media.current_height();
+    let expected = width as usize * height as usize * 4;
+    let src = media.current_pixels();
+    if width == 0 || height == 0 || src.len() < expected {
+        return None;
+    }
+    let (out_width, out_height) = thumbnail_size(
+        (PIN_PICTURE_MAX_WIDTH, PIN_PICTURE_MAX_HEIGHT),
+        (width, height),
+    )?;
+
+    if media.current_frame_is_opaque() {
+        let pixels = if (out_width, out_height) == (width, height) {
+            src[..expected].to_vec()
+        } else {
+            resize_bgra_pixels(&src[..expected], width, height, out_width, out_height)
+        };
+        return Some(PinPicture {
+            pixels,
+            width: out_width,
+            height: out_height,
+        });
+    }
+
+    drop(guard);
+    let (pixels, width, height) = current_media_pixels()?;
+    pin_picture_within_the_shells_box(pixels, width, height)
 }
 
 /// Read BGRA pixels directly from `CURRENT_MEDIA` for in-process rendered media kinds.

@@ -1253,12 +1253,7 @@ pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> 
     let scale = (side as f32 / width as f32).max(side as f32 / height as f32);
     let scaled_width = ((width as f32 * scale).round() as u32).max(side);
     let scaled_height = ((height as f32 * scale).round() as u32).max(side);
-    let scaled = image::imageops::resize(
-        &picture,
-        scaled_width,
-        scaled_height,
-        image::imageops::FilterType::Triangle,
-    );
+    let scaled = resize_rgba_image(&picture, scaled_width, scaled_height);
     let cropped = image::imageops::crop_imm(
         &scaled,
         (scaled_width - side) / 2,
@@ -2627,12 +2622,7 @@ pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> 
     let scale = (side as f32 / width as f32).max(side as f32 / height as f32);
     let scaled_width = ((width as f32 * scale).round() as u32).max(side);
     let scaled_height = ((height as f32 * scale).round() as u32).max(side);
-    let scaled = image::imageops::resize(
-        &picture,
-        scaled_width,
-        scaled_height,
-        image::imageops::FilterType::Triangle,
-    );
+    let scaled = resize_rgba_image(&picture, scaled_width, scaled_height);
     let cropped = image::imageops::crop_imm(
         &scaled,
         (scaled_width - side) / 2,

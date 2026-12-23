@@ -9819,6 +9819,9 @@ fn deferred_preview_hide_lifecycle_on_hover_to_pin() {
     };
     let prev_preview = PREVIEW_HWND.swap(preview.0 as isize, Ordering::SeqCst);
     pin_lifecycle::cancel_deferred_preview_hide();
+    // The hover's layered surface is the memory the take-up gives back: the hidden preview keeps
+    // nothing of the box it was drawn in once the pin has its own window.
+    assert!(ensure_layered_surface(preview.0 as isize, 64, 48).is_some());
 
     let film = StandingFilm::new();
     unsafe { show_pinned_window(film.pin_hwnd) };
@@ -9868,6 +9871,10 @@ fn deferred_preview_hide_lifecycle_on_hover_to_pin() {
     assert!(
         !unsafe { IsWindowVisible(preview) }.as_bool(),
         "PREVIEW_HWND is hidden after 1-frame deadline elapses"
+    );
+    assert!(
+        layered_surface_dc(preview.0 as isize).is_none(),
+        "and the hover's layered surface is given back once the pin stands in its own window"
     );
 
     drop(film);

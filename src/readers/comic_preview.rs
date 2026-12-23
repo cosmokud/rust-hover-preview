@@ -40,7 +40,6 @@
 
 use crate::config::config::image_decode_limits;
 use crate::readers::archive_listing;
-use image::GenericImageView;
 use once_cell::sync::Lazy;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -123,16 +122,9 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     reader.limits(image_decode_limits());
     let plate = reader.decode().ok()?;
 
-    let (source_width, source_height) = plate.dimensions();
-    let plate = if source_width != width || source_height != height {
-        plate.resize_exact(width, height, image::imageops::FilterType::Triangle)
-    } else {
-        plate
-    };
-
-    let mut rgba = plate.into_rgba8().into_raw();
-    crate::ui::preview_window::rgba_to_bgra_in_place(&mut rgba);
-    Some(rgba)
+    Some(crate::ui::preview_window::resize_picture_to_bgra(
+        &plate, width, height,
+    ))
 }
 
 /// The name of the plate a comic is previewed from, out of the archive's own table of contents.

@@ -1400,6 +1400,7 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         PreviewScale::FitToScreen,
         0,
         Arc::new(AtomicBool::new(false)),
+        true,
     );
     let Some(relaid) = answer
         .recv_timeout(Duration::from_secs(5))
@@ -1441,6 +1442,7 @@ fn a_page_laid_out_again_is_loaded_at_the_size_the_reader_put_it_to() {
         PreviewScale::FitToScreen,
         0,
         Arc::new(AtomicBool::new(false)),
+        true,
     );
     let Some(plain) = answer
         .recv_timeout(Duration::from_secs(5))

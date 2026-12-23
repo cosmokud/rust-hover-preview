@@ -9,6 +9,13 @@
 //! and `app::viewer`). The notifications here are two published facts and one seam message, which is
 //! why this is answered on whatever thread pressed the button.
 //!
+//! **What the hovers left in memory stays behind with the hover viewer.** This process is now a
+//! window of its own: it serves no hovers, so the decoded frames of every file hovered before the
+//! detach are dead weight — and a detached window is never empty, so neither the idle surface
+//! release nor the away flush ever runs in it (see `nothing_is_on_screen_here`). The frame on
+//! screen is held by the media's own `Arc` and is not taken by the clear; only the cache's
+//! references and the other hover caches are given back (see `clear_image_cache`).
+//!
 //! What is left of the old road — the hand-off, the box, the second a sound had got to — is kept for the
 //! `--detach` process to be deleted with (see `crate::app::detach`).
 
@@ -17,7 +24,7 @@ use std::sync::atomic::Ordering;
 use super::pin_window::{pin_state, PIN_UP};
 
 /// Detach the pinned window: it stops being a pin of the tray's and becomes a window of its own, here,
-/// with everything it is holding left as it is.
+/// showing the picture it was showing while the caches the hover viewer had filled are given back.
 ///
 /// Does nothing where there is no pin to detach — every road that reaches here after the pin it was drawn
 /// for has gone — nothing where this window is one of its own already, and nothing where the run has no
@@ -76,6 +83,11 @@ pub(super) fn detach_the_pinned_window() {
     let audio = super::pin_chrome_layout::pin_level_for(standing, true);
     crate::app::detach::remember_the_detached_windows_volume(video, audio);
     crate::app::detach::this_window_is_its_own();
+
+    // The hover caches belong to the viewer this process was; the detached window is not a viewer any
+    // more. The picture on screen is the media's own reference, so nothing it is showing is taken.
+    crate::ui::preview_window::clear_image_cache();
+    crate::others_cache::flush();
 }
 
 /// Whether there is a pin on this screen to detach: the state rather than either published copy, because
@@ -309,6 +321,51 @@ mod tests {
             config.pin_always_on_top = before.0;
             config.pin_always_on_top_affect_detached_window = before.1;
         }
+    }
+
+    /// **A detached window is not a hover viewer, so the frames the hovers cached are given back.**
+    /// The picture on screen is the media's own reference, which the clear does not touch; what goes
+    /// is every other frame the hover sweep left in `IMAGE_CACHE` (up to 128 MB of them).
+    #[test]
+    fn detaching_gives_the_hover_frame_cache_back() {
+        let _room = the_room_to_itself();
+
+        crate::ui::preview_window::clear_image_cache();
+        let key = super::super::ImageCacheKey {
+            path: PathBuf::from("hovered-elsewhere.png"),
+            version: super::super::FileVersion {
+                modified: None,
+                len: 0,
+            },
+            width: 4,
+            height: 3,
+            metadata: 0,
+        };
+        let frame =
+            std::sync::Arc::new(super::super::ImageFrame::new(vec![1u8; 4 * 3 * 4], 4, 3, 0));
+        super::super::image_cache_put(key, std::sync::Arc::clone(&frame));
+        assert_eq!(
+            super::super::IMAGE_CACHE.lock().unwrap().entries.len(),
+            1,
+            "a hovered frame is in the cache before the detach"
+        );
+
+        install(PinnedPreview::for_test());
+        let _flipped = AWindowOfItsOwnNoLonger;
+        detach_the_pinned_window();
+
+        assert_eq!(
+            super::super::IMAGE_CACHE.lock().unwrap().entries.len(),
+            0,
+            "the hover cache belongs to the viewer this process was and goes with the detach"
+        );
+        assert_eq!(
+            std::sync::Arc::strong_count(&frame),
+            1,
+            "and a frame the window itself is holding is left alive by the media's own reference"
+        );
+
+        end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
     }
 
     fn row_at(rows: &[crate::text::pin_chrome::MenuRow], label: &str) -> usize {

@@ -13,6 +13,7 @@ pub(super) fn load_static_image(
     max_width: u32,
     max_height: u32,
     preview_scale: PreviewScale,
+    remember: bool,
 ) -> Option<MediaData> {
     // What the file says about itself, read once: the orientation is a fact about how the
     // samples are stored, so it has to be known before the box is chosen - a picture stored
@@ -106,8 +107,10 @@ pub(super) fn load_static_image(
 
     let frame = Arc::new(ImageFrame::new(pixels, target_width, target_height, 0));
 
-    if let Some(key) = cache_key {
-        image_cache_put(key, Arc::clone(&frame));
+    if remember {
+        if let Some(key) = cache_key {
+            image_cache_put(key, Arc::clone(&frame));
+        }
     }
 
     Some(static_image_media(frame, kind))
@@ -181,15 +184,12 @@ fn sized_picture(
         ),
     };
 
-    let resized = if width != orig_width || height != orig_height {
-        img.resize_exact(width, height, image::imageops::FilterType::Triangle)
-    } else {
-        img
-    };
-
-    let mut rgba = resized.into_rgba8().into_raw();
-    rgba_to_bgra_in_place(&mut rgba);
-    Some((rgba, width, height))
+    // The same Triangle resampling `img.resize_exact(..., Triangle)` gave, without the
+    // `Rgba32FImage` of `source_width × target_height` that put a 24 MP preview's peak at 209 MB
+    // for an 11.9 MB frame; the result is already the BGRA the frame is composed in (see
+    // `picture_resize`).
+    let bgra = resize_picture_to_bgra(&img, width, height);
+    Some((bgra, width, height))
 }
 
 /// A decoded picture turned the way its EXIF orientation says it is stored.
@@ -235,6 +235,7 @@ pub(super) fn load_design_preview(
     max_width: u32,
     max_height: u32,
     preview_scale: PreviewScale,
+    remember: bool,
 ) -> Option<MediaData> {
     let (source_width, source_height) = design_dimensions(path)?;
     let (target_width, target_height) = scale_dimensions(
@@ -278,7 +279,9 @@ pub(super) fn load_design_preview(
 
     let frame = Arc::new(ImageFrame::new(pixels, width, height, 0));
 
-    image_cache_put(key, Arc::clone(&frame));
+    if remember {
+        image_cache_put(key, Arc::clone(&frame));
+    }
 
     Some(static_image_media(frame, MediaType::Design))
 }
@@ -434,6 +437,7 @@ pub(super) fn load_magick_picture(
     max_height: u32,
     preview_scale: PreviewScale,
     cancel: &Arc<AtomicBool>,
+    remember: bool,
 ) -> Option<MediaData> {
     // The size the engine developed this file at — which is the picture's own size rather
     // than the file's, since what the engine writes is a picture fitted into the room — and
@@ -488,23 +492,13 @@ pub(super) fn load_magick_picture(
         imagemagick_render::forget_page(path);
         return None;
     };
-    let (orig_width, orig_height) = image.dimensions();
-    let resized = if target_width != orig_width || target_height != orig_height {
-        image.resize_exact(
-            target_width,
-            target_height,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        image
-    };
-
-    let mut rgba = resized.into_rgba8().into_raw();
-    rgba_to_bgra_in_place(&mut rgba);
+    let rgba = resize_picture_to_bgra(&image, target_width, target_height);
     let frame = Arc::new(ImageFrame::new(rgba, target_width, target_height, 0));
 
-    if let Some(key) = cache_key {
-        image_cache_put(key, Arc::clone(&frame));
+    if remember {
+        if let Some(key) = cache_key {
+            image_cache_put(key, Arc::clone(&frame));
+        }
     }
 
     Some(static_image_media(frame, MediaType::Magick))
@@ -522,6 +516,7 @@ pub(super) fn load_raw_preview(
     max_width: u32,
     max_height: u32,
     preview_scale: PreviewScale,
+    remember: bool,
 ) -> Option<MediaData> {
     let settings = crate::formats::metadata::Settings::current();
     let information = crate::formats::metadata::read(path);
@@ -563,7 +558,9 @@ pub(super) fn load_raw_preview(
     }
 
     let frame = Arc::new(ImageFrame::new(pixels, frame_width, frame_height, 0));
-    image_cache_put(key, Arc::clone(&frame));
+    if remember {
+        image_cache_put(key, Arc::clone(&frame));
+    }
     Some(static_image_media(frame, MediaType::StaticImage))
 }
 
@@ -597,6 +594,7 @@ pub(super) fn load_vector_preview(
     max_width: u32,
     max_height: u32,
     preview_scale: PreviewScale,
+    remember: bool,
 ) -> Option<MediaData> {
     let (source_width, source_height) = vector_dimensions(path)?;
     let (target_width, target_height) = scale_dimensions(
@@ -629,7 +627,9 @@ pub(super) fn load_vector_preview(
 
     let frame = Arc::new(ImageFrame::new(pixels, target_width, target_height, 0));
 
-    image_cache_put(key, Arc::clone(&frame));
+    if remember {
+        image_cache_put(key, Arc::clone(&frame));
+    }
 
     Some(static_image_media(frame, MediaType::Vector))
 }

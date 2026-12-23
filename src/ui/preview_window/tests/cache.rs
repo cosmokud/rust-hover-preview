@@ -553,3 +553,46 @@ fn a_compositor_frame_is_only_the_pace_of_a_tick_that_was_drawn() {
         "the floor is under any display's period, so a frame a display drew is never refused"
     );
 }
+
+/// **A frame loaded for a settled zoom is answered but not stored.** While the larger frame is on
+/// screen every smaller zoom box is already covered by it (`box_is_covered`), so a zoom-in walk's
+/// intermediate frames are dead weight in the shared 128 MB cache; `remember = false` is what the
+/// zoom relayout passes. The same load with `remember = true` is cached exactly as a hover's is.
+#[test]
+fn a_load_that_does_not_remember_is_answered_without_filling_the_frame_cache() {
+    clear_image_cache();
+    let folder = std::env::temp_dir().join(format!(
+        "rust-hover-preview-zoom-remember-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&folder);
+    let path = folder.join("picture.png");
+    let picture = image::RgbImage::from_fn(48, 32, |x, y| {
+        image::Rgb([(x * 5) as u8, (y * 7) as u8, ((x + y) * 3) as u8])
+    });
+    picture.save(&path).expect("a temporary picture");
+
+    let pathbuf = path.clone();
+    let media = load_static_image(&pathbuf, 24, 16, PreviewScale::Percent(100), false)
+        .expect("the frame is still answered");
+    assert_eq!((media.current_width(), media.current_height()), (24, 16));
+    assert_eq!(
+        IMAGE_CACHE.lock().unwrap().entries.len(),
+        0,
+        "a zoom's settled frame is not remembered in the shared hover cache"
+    );
+    drop(media);
+
+    let media = load_static_image(&pathbuf, 24, 16, PreviewScale::Percent(100), true)
+        .expect("the same load remembered");
+    assert_eq!((media.current_width(), media.current_height()), (24, 16));
+    assert_eq!(
+        IMAGE_CACHE.lock().unwrap().entries.len(),
+        1,
+        "while a hover, take-up or box-change load still fills the cache"
+    );
+
+    drop(media);
+    clear_image_cache();
+    let _ = std::fs::remove_dir_all(&folder);
+}

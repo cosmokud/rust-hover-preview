@@ -991,6 +991,7 @@ impl PinLoad {
             PreviewScale::FitToScreen,
             0,
             Arc::clone(&cancel),
+            true,
         );
 
         PinLoad {
@@ -1132,6 +1133,7 @@ pub(super) fn pin_media_load(
     scale: PreviewScale,
     resume_at: usize,
     cancel: Arc<AtomicBool>,
+    remember: bool,
 ) -> Receiver<Option<MediaData>> {
     let (answer, answers) = channel();
     let path = path.to_path_buf();
@@ -1174,6 +1176,7 @@ pub(super) fn pin_media_load(
                 reader_size,
                 Arc::clone(&cancel),
                 resume_at,
+                remember,
             )
         }))
         .unwrap_or(None);
@@ -1870,6 +1873,11 @@ pub(super) fn relayout_pinned_media(
                     scale,
                     place,
                     Arc::clone(&cancel),
+                    // A settled zoom frame is dead weight in the shared frame cache: while
+                    // the larger frame is held the next smaller box is already covered by
+                    // it (`box_is_covered`), and the hover, take-up and box-change frames
+                    // stay cached as they always were.
+                    !matches!(road, PinRelayoutRoad::Zoom),
                 ),
                 cancel: Some(cancel),
                 decoded: None,

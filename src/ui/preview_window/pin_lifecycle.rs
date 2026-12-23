@@ -54,6 +54,9 @@ pub(super) fn flush_deferred_preview_hide() {
     if let Some(pending) = pending {
         if pending.hwnd != 0 {
             let _ = unsafe { ShowWindow(HWND(pending.hwnd as *mut _), SW_HIDE) };
+            // The hover's surface is the pin's own window's business now: the preview is down
+            // and stands in no window until a hover after the pin closes makes one again.
+            forget_layered_surface(pending.hwnd);
         }
     }
 }
@@ -69,6 +72,10 @@ pub(super) fn poll_deferred_preview_hide(now: Instant) -> bool {
     if let Some(pending) = due {
         if pending.hwnd != 0 {
             let _ = unsafe { ShowWindow(HWND(pending.hwnd as *mut _), SW_HIDE) };
+            // The pin stands in its own window now (the hide is scheduled only for one), so the
+            // hover's layered surface is not the pixels of anything on screen (see
+            // `show_pinned_window` and `forget_layered_surface`).
+            forget_layered_surface(pending.hwnd);
         }
         return true;
     }
@@ -144,7 +151,12 @@ pub(super) unsafe fn take_the_hover_down(
     // it. A document's window is its own, so nothing else here takes it down.
     cancel_deferred_preview_hide();
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-    if !pin_owns_the_window {
+    if pin_owns_the_window {
+        // A pin standing in its own window has just hidden the hover's: the surface under it
+        // would otherwise be kept until the five-second idle release, which never runs while a
+        // pin is on screen.
+        forget_layered_surface(hwnd.0 as isize);
+    } else {
         unsafe { pin_real_window::hide_real_pin_window() };
     }
     clear_pointer_hold();
@@ -2985,6 +2997,7 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
             schedule_deferred_preview_hide(HWND(preview as *mut _), below);
         } else {
             cancel_deferred_preview_hide();
+            forget_layered_surface(preview);
         }
     } else if preview == hwnd.0 as isize {
         cancel_deferred_preview_hide();

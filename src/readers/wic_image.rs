@@ -67,9 +67,9 @@ use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory2, GUID_ContainerFormatIco, GUID_WICPixelFormat32bppBGRA, IWICBitmap,
     IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapScaler, IWICBitmapSource,
-    IWICBitmapSourceTransform, IWICFormatConverter, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
-    WICBitmapTransformRotate0, WICDecodeMetadataCacheOnDemand,
+    IWICBitmapSourceTransform, IWICColorContext, IWICFormatConverter, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICBitmapTransformRotate0, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -201,14 +201,26 @@ pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) ->
     let factory = factory()?;
 
     unsafe {
-        let bitmap = factory
-            .CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, pixels)
-            .ok()?;
         let source = factory.CreateColorContext().ok()?;
         source.InitializeFromMemory(profile).ok()?;
         let destination = factory.CreateColorContext().ok()?;
         // 1 is sRGB in the EXIF colour-space tag, which is what this call names.
         destination.InitializeFromExifColorSpace(1).ok()?;
+
+        // Most photographs and screenshots carry an sRGB profile, and asking WIC to convert
+        // sRGB to sRGB is a full-frame bitmap copy, a full-frame converted buffer and the
+        // converter's own copy of the source beside the frame already in hand — three times the
+        // picture for bytes that are the same ones (the 24 MP 100% measurement: ~275 MB of
+        // private memory for a 91.6 MB frame). The colour transform is per-colour, so a small
+        // 32×32×32 RGB lattice through the same transformer tells an identity profile from one
+        // that changes anything: an identity transform keeps the pixels already decoded.
+        if Some(true) == transforms_identically(&factory, &source, &destination) {
+            return None;
+        }
+
+        let bitmap = factory
+            .CreateBitmapFromMemory(width, height, &GUID_WICPixelFormat32bppBGRA, stride, pixels)
+            .ok()?;
         let transform = factory.CreateColorTransformer().ok()?;
         transform
             .Initialize(
@@ -224,6 +236,56 @@ pub(crate) fn to_srgb(pixels: &[u8], width: u32, height: u32, profile: &[u8]) ->
             .CopyPixels(std::ptr::null(), stride, &mut converted)
             .ok()?;
         Some(converted)
+    }
+}
+
+/// Whether the colour transform from `source` to `destination` leaves a 32×32×32 lattice of
+/// BGRA colours bit-for-bit as it found them. `None` is a transform the colour engine would not
+/// build or run — which is a conversion to try the full road for, not an identity to assume.
+///
+/// Safety: the contexts come from the factory of this thread's apartment, like every other WIC
+/// call here.
+unsafe fn transforms_identically(
+    factory: &IWICImagingFactory,
+    source: &IWICColorContext,
+    destination: &IWICColorContext,
+) -> Option<bool> {
+    const STEPS: u32 = 32;
+    const WIDTH: u32 = 1024;
+    const HEIGHT: u32 = 32;
+    const STRIDE: u32 = WIDTH * 4;
+
+    let mut colours = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    for r in 0..STEPS {
+        for g in 0..STEPS {
+            for b in 0..STEPS {
+                let level = |step: u32| (step * 255 / (STEPS - 1)) as u8;
+                colours.extend_from_slice(&[level(b), level(g), level(r), 255]);
+            }
+        }
+    }
+    debug_assert_eq!(colours.len(), (WIDTH * HEIGHT * 4) as usize);
+
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromMemory(
+                WIDTH,
+                HEIGHT,
+                &GUID_WICPixelFormat32bppBGRA,
+                STRIDE,
+                &colours,
+            )
+            .ok()?;
+        let transform = factory.CreateColorTransformer().ok()?;
+        transform
+            .Initialize(&bitmap, source, destination, &GUID_WICPixelFormat32bppBGRA)
+            .ok()?;
+
+        let mut converted = vec![0u8; colours.len()];
+        transform
+            .CopyPixels(std::ptr::null(), STRIDE, &mut converted)
+            .ok()?;
+        Some(converted == colours)
     }
 }
 
@@ -1086,6 +1148,60 @@ mod tests {
             .expect("the measuring thread");
 
         assert!(made, "a factory is made on a fresh thread");
+    }
+
+    /// **An sRGB profile is no conversion at all**, and the lattice probe says so without
+    /// creating a full-frame WIC bitmap or a second frame: the bytes stay the ones the decode
+    /// already produced. The colour engine itself is asked, so this is the machine's own
+    /// sRGB profile through its own transform rather than a name compared against a string.
+    #[test]
+    fn an_srgb_profile_is_the_identity_transform() {
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return;
+        };
+        let profile_path = PathBuf::from(root)
+            .join("System32")
+            .join("spool")
+            .join("drivers")
+            .join("color")
+            .join("sRGB Color Space Profile.icm");
+        let Ok(profile) = std::fs::read(&profile_path) else {
+            return;
+        };
+
+        let Some(factory) = factory() else {
+            return;
+        };
+        let (width, height) = (64u32, 17u32);
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                pixels.extend_from_slice(&[
+                    (x * 4) as u8,
+                    (y * 15) as u8,
+                    ((x + y) * 3) as u8,
+                    255,
+                ]);
+            }
+        }
+
+        let identity = unsafe {
+            let source = factory.CreateColorContext().expect("source context");
+            source.InitializeFromMemory(&profile).expect("profile");
+            let destination = factory.CreateColorContext().expect("destination context");
+            destination.InitializeFromExifColorSpace(1).expect("sRGB");
+            transforms_identically(&factory, &source, &destination)
+        };
+        assert_eq!(
+            identity,
+            Some(true),
+            "the machine's sRGB profile transforms every lattice colour to itself"
+        );
+        assert_eq!(
+            to_srgb(&pixels, width, height, &profile),
+            None,
+            "and the conversion keeps the pixels it was given"
+        );
     }
 
     #[test]
