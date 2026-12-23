@@ -526,7 +526,7 @@ mod tests {
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
             blue: [64, 120, 242],
-            caption: [202, 18, 67],
+            caption: [1, 132, 188],
             number: [152, 104, 1],
             value: [228, 86, 73],
             dark: false,
@@ -568,7 +568,7 @@ mod tests {
 
     /// The two inks the info panel writes captioned facts in are different colors and both read
     /// against the panel's page on both bundled themes: One Dark Pro keeps its own numbers' ink
-    /// and label blue, Atom One Light uses its dark red for captions and its red-orange for
+    /// and label blue, Atom One Light uses its cyan-blue for captions and its red-orange for
     /// values, and any ink under the contrast floor is pulled just far enough to clear it.
     #[test]
     fn the_info_panel_inks_are_distinct_and_readable_on_both_bundled_themes() {
@@ -592,7 +592,7 @@ mod tests {
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
             blue: [64, 120, 242],
-            caption: [202, 18, 67],
+            caption: [1, 132, 188],
             number: [152, 104, 1],
             value: [228, 86, 73],
             dark: false,
@@ -610,8 +610,8 @@ mod tests {
         );
         assert_eq!(
             light.info_caption_ink(),
-            [202, 18, 67],
-            "Atom One Light's caption is the palette's dark red #CA1243 as it is"
+            [1, 132, 188],
+            "Atom One Light's caption is the palette's cyan-blue #0184BC as it is"
         );
         assert_eq!(
             light.info_value_ink(),
@@ -664,7 +664,7 @@ mod tests {
             value,
             dark: false,
         };
-        let base = palette([202, 18, 67], [228, 86, 73]);
+        let base = palette([1, 132, 188], [228, 86, 73]);
         paint_info_panel(&surface, &base, &layout, 96);
         let base_pixels = surface.pixels().to_vec();
 
@@ -686,7 +686,7 @@ mod tests {
         };
 
         let caption_columns = changed_columns(&palette([20, 40, 180], [228, 86, 73]));
-        let value_columns = changed_columns(&palette([202, 18, 67], [20, 140, 40]));
+        let value_columns = changed_columns(&palette([1, 132, 188], [20, 140, 40]));
         assert!(
             !caption_columns.is_empty(),
             "the caption name is painted in the caption ink"
@@ -731,7 +731,7 @@ mod tests {
             surface.pixels().to_vec()
         };
 
-        let base = palette([202, 18, 67], [228, 86, 73], [152, 104, 1]);
+        let base = palette([1, 132, 188], [228, 86, 73], [152, 104, 1]);
         let captioned = paint(&base, true);
         assert_ne!(
             captioned,
@@ -740,7 +740,7 @@ mod tests {
         );
         assert_ne!(
             captioned,
-            paint(&palette([202, 18, 67], [20, 140, 40], [152, 104, 1]), true),
+            paint(&palette([1, 132, 188], [20, 140, 40], [152, 104, 1]), true),
             "and its values in the value ink"
         );
 
@@ -752,12 +752,12 @@ mod tests {
         );
         assert_eq!(
             bar,
-            paint(&palette([202, 18, 67], [20, 140, 40], [152, 104, 1]), false),
+            paint(&palette([1, 132, 188], [20, 140, 40], [152, 104, 1]), false),
             "and the info panel's value ink"
         );
         assert_ne!(
             bar,
-            paint(&palette([202, 18, 67], [228, 86, 73], [20, 140, 40]), false),
+            paint(&palette([1, 132, 188], [228, 86, 73], [20, 140, 40]), false),
             "they are all drawn in the numbers' ink"
         );
     }
