@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Bilah Judul (Transparan)",
   "tray.information.none": "Tidak Ada",
   "tray.information.info_panel": "Panel Info",
+  "tray.information.info_panel_persist_in_pin_mode": "Bertahan di Mode Pin",
   "tray.information.info_panel_position": "Posisi",
   "tray.information.info_panel_position_best": "Terbaik",
   "tray.information.info_panel_position_top": "Atas",

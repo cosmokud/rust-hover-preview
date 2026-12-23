@@ -216,6 +216,11 @@ impl AppConfig {
         );
         ini.set(
             CONFIG_SECTION,
+            "hover_info_panel_persist_in_pin_mode",
+            Some(self.hover_info_panel_persist_in_pin_mode.to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
             "hover_chrome_transparency",
             Some(sanitize_hover_chrome_transparency(self.hover_chrome_transparency).to_string()),
         );
@@ -1060,6 +1065,11 @@ impl AppConfig {
             if let Some(mode) = InfoPanelMode::from_str(&value) {
                 self.hover_info_panel_vertical = mode;
             }
+        }
+        if let Ok(Some(value)) =
+            ini.getboolcoerce(CONFIG_SECTION, "hover_info_panel_persist_in_pin_mode")
+        {
+            self.hover_info_panel_persist_in_pin_mode = value;
         }
         if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "hover_chrome_transparency") {
             if let Ok(value) = u32::try_from(value) {

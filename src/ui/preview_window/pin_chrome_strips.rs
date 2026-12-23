@@ -1051,6 +1051,9 @@ unsafe fn set_the_strip_at(
 /// surfaces do not have, and a strip shown carrying what it last had is kept off the screen until
 /// the paint after the box change repaints it (see `set_the_strip_at`).
 pub(super) unsafe fn sync_the_chrome_strips() {
+    // The persistent `Info Panel` of Pin Mode follows the pin on every road its chrome is synced,
+    // including a painted update that has just changed the file the pin is showing.
+    pin_info_panel::sync();
     // The strips stand where the chrome is painted before anything is carried into them, so a
     // resize answers them on the paint it is painted on rather than on the place after it.
     place_the_chrome_strips();

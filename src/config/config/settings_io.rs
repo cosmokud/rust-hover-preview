@@ -216,6 +216,7 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
             "hover_chrome_transparency",
             "hover_info_mode",
             "hover_info_panel_horizontal",
+            "hover_info_panel_persist_in_pin_mode",
             "hover_info_panel_position",
             "hover_info_panel_vertical",
             "pin_info_mode",

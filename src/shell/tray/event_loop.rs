@@ -35,7 +35,8 @@ use super::commands::{
     set_webview_idle, set_webview_pdf_idle, set_zoom_background, toggle_arke_previews,
     toggle_browse_dialog_preview, toggle_by_the_toggle_key, toggle_bypass_placement,
     toggle_check_for_updates, toggle_custom_preview_enabled, toggle_elevate_hand_offs,
-    toggle_everything_previews, toggle_gpui_app_previews, toggle_loop, toggle_metadata,
+    toggle_everything_previews, toggle_gpui_app_previews,
+    toggle_hover_info_panel_persist_in_pin_mode, toggle_loop, toggle_metadata,
     toggle_normalize_video_volume, toggle_normalize_volume, toggle_pdf_autofocus,
     toggle_pdf_full_mode, toggle_pin_always_on_top,
     toggle_pin_always_on_top_affect_detached_window, toggle_pin_camera_follows,
@@ -74,10 +75,11 @@ use super::ids::{
     ID_TRAY_GENERAL_DISK_CACHE_BASE, ID_TRAY_GPUI_APP_PREVIEWS, ID_TRAY_HOVER_CHROME_BAR,
     ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
     ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE,
-    ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE, ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE,
-    ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_HTML_BACKGROUND_BASE,
-    ID_TRAY_IMAGE_BACKGROUND_BASE, ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE,
-    ID_TRAY_IMAGE_SHUFFLE, ID_TRAY_INSTALL_BASE, ID_TRAY_LANGUAGE_BASE, ID_TRAY_LANGUAGE_MERGE,
+    ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE, ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE,
+    ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, ID_TRAY_HOVER_INFO_STANDARD,
+    ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_HTML_BACKGROUND_BASE, ID_TRAY_IMAGE_BACKGROUND_BASE,
+    ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE, ID_TRAY_IMAGE_SHUFFLE,
+    ID_TRAY_INSTALL_BASE, ID_TRAY_LANGUAGE_BASE, ID_TRAY_LANGUAGE_MERGE,
     ID_TRAY_LANGUAGE_OPEN_FOLDER, ID_TRAY_LANGUAGE_SYSTEM, ID_TRAY_LANGUAGE_USE_BUILTIN,
     ID_TRAY_MARKDOWN_RENDERED, ID_TRAY_MARKDOWN_SOURCE, ID_TRAY_METADATA_C2PA,
     ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
@@ -418,6 +420,9 @@ unsafe extern "system" fn tray_window_proc(
                         set_hover_chrome_bar(HoverChromeBar::ChromeBarTransparent)
                     }
                     ID_TRAY_HOVER_CHROME_BAR_NONE => set_hover_chrome_bar(HoverChromeBar::None),
+                    ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE => {
+                        toggle_hover_info_panel_persist_in_pin_mode()
+                    }
                     cmd if (ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE
                         ..ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE
                             + InfoPanelPosition::ALL.len() as u16)

@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Pasek tytułu (przezroczysty)",
   "tray.information.none": "Brak",
   "tray.information.info_panel": "Panel informacji",
+  "tray.information.info_panel_persist_in_pin_mode": "Utrzymuj w trybie pinezki",
   "tray.information.info_panel_position": "Pozycja",
   "tray.information.info_panel_position_best": "Najlepsza",
   "tray.information.info_panel_position_top": "Góra",

@@ -705,6 +705,11 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(0);
             }
 
+            // A minimize, a restore or the Shell putting the window down answers the panel's
+            // visibility here as well as on the move: a hidden or minimized pin keeps no panel
+            // on the desktop, and one coming back beside it brings the panel back.
+            pin_info_panel::sync();
+
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOVE | WM_WINDOWPOSCHANGED => {
@@ -714,6 +719,7 @@ pub(super) unsafe extern "system" fn window_proc(
             // and a pin that cannot show its popup hides it rather than leaving it on the desktop (see
             // `follow_the_pin`).
             pin_chrome_strips::follow_the_pin(hwnd);
+            pin_info_panel::follow_pin();
             if pinned() {
                 unsafe { pin_film_host::sync_film_host_from_pin(hwnd) };
             }

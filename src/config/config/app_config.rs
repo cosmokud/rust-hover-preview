@@ -40,7 +40,8 @@ use super::setting_types::{
     DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
     DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HOVER_CHROME_BAR,
-    DEFAULT_HOVER_CHROME_TRANSPARENCY, DEFAULT_HOVER_INFO_MODE, DEFAULT_HTML_BACKGROUND,
+    DEFAULT_HOVER_CHROME_TRANSPARENCY, DEFAULT_HOVER_INFO_MODE,
+    DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE, DEFAULT_HTML_BACKGROUND,
     DEFAULT_IMAGE_BACKGROUND, DEFAULT_INFO_PANEL_HORIZONTAL, DEFAULT_INFO_PANEL_POSITION,
     DEFAULT_INFO_PANEL_VERTICAL, DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
     DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
@@ -267,6 +268,10 @@ pub struct AppConfig {
     /// How the hover info panel arranges its facts when it sits on the left or right of the
     /// preview (see `DEFAULT_INFO_PANEL_VERTICAL` and `Information -> Info Panel -> Columns`).
     pub hover_info_panel_vertical: InfoPanelMode,
+    /// Whether the hover info panel persists in Pin Mode, staying beside the pinned preview and
+    /// following its updates when it is on (see `DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE`
+    /// and `Information -> Info Panel -> Persist in Pin Mode`). Off where the app starts.
+    pub hover_info_panel_persist_in_pin_mode: bool,
     /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone (see
     /// `DEFAULT_HOVER_CHROME_TRANSPARENCY`). Hand-edited in `config.ini`.
     pub hover_chrome_transparency: u32,
@@ -1116,6 +1121,7 @@ impl Default for AppConfig {
             hover_info_panel_position: DEFAULT_INFO_PANEL_POSITION,
             hover_info_panel_horizontal: DEFAULT_INFO_PANEL_HORIZONTAL,
             hover_info_panel_vertical: DEFAULT_INFO_PANEL_VERTICAL,
+            hover_info_panel_persist_in_pin_mode: DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE,
             hover_chrome_transparency: DEFAULT_HOVER_CHROME_TRANSPARENCY,
             pin_shortcuts_mode: DEFAULT_PIN_SHORTCUTS_MODE,
             pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,

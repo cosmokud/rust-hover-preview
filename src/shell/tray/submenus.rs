@@ -21,20 +21,21 @@ use super::ids::{
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE,
     ID_TRAY_HOVER_CHROME_BAR, ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
     ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE,
-    ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE, ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE,
-    ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_INSTALL_BASE,
-    ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
-    ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
-    ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
-    ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
-    ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL, ID_TRAY_PIN_NAV_AUDIO_CATEGORY,
-    ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY, ID_TRAY_PIN_NAV_OTHERS_ALL,
-    ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL, ID_TRAY_PIN_NAV_VIDEO_CATEGORY,
-    ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE,
-    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP, ID_TRAY_PIN_SHORTCUTS_IN_FOCUS_ONLY,
-    ID_TRAY_PIN_SHORTCUTS_PRIORITIZE, ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK,
-    OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES,
-    TICK_CHOICES_MS, TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
+    ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE, ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE,
+    ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, ID_TRAY_HOVER_INFO_STANDARD,
+    ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF,
+    ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC, ID_TRAY_METADATA_MAKER_NOTES,
+    ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE, ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE,
+    ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU, ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD,
+    ID_TRAY_PIN_INFO_VERBOSE, ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE, ID_TRAY_PIN_NAV_AUDIO_ALL,
+    ID_TRAY_PIN_NAV_AUDIO_CATEGORY, ID_TRAY_PIN_NAV_IMAGE_ALL, ID_TRAY_PIN_NAV_IMAGE_CATEGORY,
+    ID_TRAY_PIN_NAV_OTHERS_ALL, ID_TRAY_PIN_NAV_OTHERS_CATEGORY, ID_TRAY_PIN_NAV_VIDEO_ALL,
+    ID_TRAY_PIN_NAV_VIDEO_CATEGORY, ID_TRAY_PIN_SHORTCUTS_EXPLORER_ONLY,
+    ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE, ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP,
+    ID_TRAY_PIN_SHORTCUTS_IN_FOCUS_ONLY, ID_TRAY_PIN_SHORTCUTS_PRIORITIZE,
+    ID_TRAY_VIDEO_ENGINE_BASE, ID_TRAY_VIDEO_ENGINE_FALLBACK, OFFICE_FALLBACK_CHOICES,
+    OFFICE_PATH_ENGINES, OFFICE_PATH_ITEMS, PIN_END_OF_FILE_CHOICES, TICK_CHOICES_MS,
+    TIMING_DELAY_CHOICES_MS, VIDEO_ENGINE_CHOICES, ZOOM_BACKGROUND_CHOICES,
 };
 
 use crate::app::dialogs;
@@ -684,15 +685,17 @@ pub(super) fn info_panel_mode_at(index: u16) -> Option<InfoPanelMode> {
 /// preview wears a chrome bar of its own (an opaque or translucent bar), an `Info Panel` beside
 /// or around it, or nothing at all (the default). The chrome styles and the panel are one
 /// choice: whichever row is picked, the rest are unchecked (see `HoverInfoMode`, `HoverChromeBar`
-/// and `InfoPanelStyle`). The `Info Panel` submenu holds its `Position` (`Best`, `Top`, `Bottom`,
-/// `Left`, `Right`) above its `Columns`, whose `Horizontal` and `Vertical` halves each list the
-/// panel arrangements (`Single Line`, `One Column` … `Five Columns`).
+/// and `InfoPanelStyle`). The `Info Panel` submenu holds its `Persist in Pin Mode` switch at the
+/// top, then `Position` (`Best`, `Top`, `Bottom`, `Left`, `Right`) above its `Columns`, whose
+/// `Horizontal` and `Vertical` halves each list the panel arrangements (`Single Line`,
+/// `One Column` … `Five Columns`).
 pub(super) fn append_information_menu(
     parent: HMENU,
     pin_info_mode: PinInfoMode,
     hover_info_mode: HoverInfoMode,
     chrome_bar: HoverChromeBar,
     info_panel: InfoPanelStyle,
+    persist_in_pin_mode: bool,
 ) {
     let Some(info_guard) = MenuGuard::new() else {
         return;
@@ -783,6 +786,18 @@ pub(super) fn append_information_menu(
         return;
     };
     let panel = panel_guard.handle();
+
+    append_labeled_item(
+        panel,
+        MF_STRING
+            | if persist_in_pin_mode {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            },
+        ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE,
+        &crate::lang::tr!("tray.information.info_panel_persist_in_pin_mode"),
+    );
 
     let Some(position_guard) = MenuGuard::new() else {
         return;

@@ -1904,6 +1904,7 @@ pub(super) unsafe fn hide_pinned_windows() {
     // bar over a window nobody can see, and one that takes no press.
     pin_chrome_strips::hide_the_caption_popup();
     pin_chrome_strips::hide_the_tooltip_popup();
+    pin_info_panel::hide();
 
     hide_pinned_siblings();
 }

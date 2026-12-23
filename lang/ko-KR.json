@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "제목 표시줄 (투명)",
   "tray.information.none": "없음",
   "tray.information.info_panel": "정보 패널",
+  "tray.information.info_panel_persist_in_pin_mode": "핀 모드에서 유지",
   "tray.information.info_panel_position": "위치",
   "tray.information.info_panel_position_best": "최적",
   "tray.information.info_panel_position_top": "위",

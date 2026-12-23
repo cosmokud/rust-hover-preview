@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Панель заголовка (прозрачная)",
   "tray.information.none": "Нет",
   "tray.information.info_panel": "Панель информации",
+  "tray.information.info_panel_persist_in_pin_mode": "Сохранять в режиме закрепления",
   "tray.information.info_panel_position": "Позиция",
   "tray.information.info_panel_position_best": "Лучшая",
   "tray.information.info_panel_position_top": "Сверху",

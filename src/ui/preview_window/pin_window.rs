@@ -822,6 +822,7 @@ pub(super) fn end_pin(reason: Reason, window: &dyn PinWindow) -> PinHide {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .end(reason);
+    super::pin_info_panel::hide();
 
     if ended.was_up {
         super::requests::note_the_shown_hover(None);

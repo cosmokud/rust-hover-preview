@@ -24,7 +24,7 @@ use crate::app::seam::{
     PreviewMessage,
 };
 use crate::app::startup;
-use crate::config::config::{PreviewType, ToggleKeyTarget};
+use crate::config::config::{HoverChromeBar, PreviewType, ToggleKeyTarget};
 use crate::config::{commit_config, publish_config_change};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -632,6 +632,25 @@ pub(in super::super) fn toggle_pin_pause_audio() {
     commit_config(|config| {
         config.pin_pause_audio = !config.pin_pause_audio;
     });
+}
+
+/// Whether a hover preview's `Info Panel` persists in Pin Mode (see
+/// `Information -> Info Panel -> Persist in Pin Mode`).
+///
+/// Turning it on also turns the hover's `Info Panel` on, the way picking a `Position` or a
+/// `Columns` mode does, so the switch has a panel to persist. The pinned preview's panel is
+/// written by the viewer's `Refresh` paint, which reads the setting again.
+pub(in super::super) fn toggle_hover_info_panel_persist_in_pin_mode() {
+    publish_config_change(
+        |config| {
+            config.hover_info_panel_persist_in_pin_mode =
+                !config.hover_info_panel_persist_in_pin_mode;
+            if config.hover_info_panel_persist_in_pin_mode {
+                config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+            }
+        },
+        &[PreviewMessage::Refresh],
+    );
 }
 
 /// Whether a plain right-click on a pin navigates and `Ctrl`+right-click asks for its menu,

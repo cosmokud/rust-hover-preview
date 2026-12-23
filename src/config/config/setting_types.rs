@@ -1600,6 +1600,11 @@ impl Default for InfoPanelStyle {
     }
 }
 
+/// Whether a hover preview's `Info Panel` stays in Pin Mode: off where the app starts, so pinning
+/// a preview takes its hover chrome down as it always has; on, the panel persists around the
+/// pinned preview and follows its updates (see `Information -> Info Panel -> Persist in Pin Mode`).
+pub const DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE: bool = false;
+
 /// What a hover preview is drawn with around its file name: an opaque title bar that takes
 /// room from the preview on top of it, a translucent chrome bar over the preview, an info panel
 /// carrying the file's name and facts beside or around it, or nothing at all (the default).

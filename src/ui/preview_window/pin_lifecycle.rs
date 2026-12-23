@@ -144,6 +144,7 @@ pub(super) unsafe fn take_the_hover_down(
     // it. A document's window is its own, so nothing else here takes it down.
     cancel_deferred_preview_hide();
     hover_chrome::clear();
+    pin_info_panel::hide();
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     if !pin_owns_the_window {
         unsafe { pin_real_window::hide_real_pin_window() };
@@ -2992,6 +2993,9 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
     }
 
     show_pin_taskbar();
+    // The persistent `Info Panel` of Pin Mode appears with the pin it belongs to, beside the
+    // window that has just been shown and laid out.
+    pin_info_panel::sync();
 
     // What the hand's blink would be measured as, where the trace is asked for: the whole road from the
     // box being read to the pin being on the screen, and whether this take-up is the one that made the

@@ -6715,6 +6715,10 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
         config.hover_info_mode,
         config.hover_chrome_bar,
         crate::config::config::sanitize_hover_chrome_transparency(config.hover_chrome_transparency),
+        config.hover_info_panel_persist_in_pin_mode,
+        config.hover_info_panel_position,
+        config.hover_info_panel_horizontal,
+        config.hover_info_panel_vertical,
     );
     let before_scales = (
         HoverScales::of(&config),
@@ -6732,6 +6736,10 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
         config.hover_info_mode,
         config.hover_chrome_bar,
         crate::config::config::sanitize_hover_chrome_transparency(config.hover_chrome_transparency),
+        config.hover_info_panel_persist_in_pin_mode,
+        config.hover_info_panel_position,
+        config.hover_info_panel_horizontal,
+        config.hover_info_panel_vertical,
     );
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
@@ -6821,6 +6829,13 @@ unsafe fn apply_config_reload_diff(
         if let Some(show) = session.current_show().clone() {
             *latest_preview_msg = Some(show);
         }
+    }
+    // A pin keeps its own caption's chrome, but a persisted `Info Panel` follows the settings a
+    // hover presents with — its `Position`, its `Columns`, whether it persists at all and its
+    // verbosity — so a change to any of them asks the standing pin to paint again and refresh
+    // what facts the panel is owed.
+    if diff.hover_presentation_changed && pinned() && latest_preview_msg.is_none() {
+        *latest_preview_msg = Some(PreviewMessage::Refresh);
     }
     // A language that moved is every label this process draws: the pinned window's chrome, its
     // menus and cards and the hover's own chrome are painted again from the new words, which is the

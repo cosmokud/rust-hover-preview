@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "標題列（透明）",
   "tray.information.none": "無",
   "tray.information.info_panel": "資訊面板",
+  "tray.information.info_panel_persist_in_pin_mode": "在釘選模式中保留",
   "tray.information.info_panel_position": "位置",
   "tray.information.info_panel_position_best": "最佳",
   "tray.information.info_panel_position_top": "頂部",

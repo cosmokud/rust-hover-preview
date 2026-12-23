@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Başlık çubuğu (saydam)",
   "tray.information.none": "Hiçbiri",
   "tray.information.info_panel": "Bilgi Paneli",
+  "tray.information.info_panel_persist_in_pin_mode": "Sabitleme Modunda Kal",
   "tray.information.info_panel_position": "Konum",
   "tray.information.info_panel_position_best": "En İyi",
   "tray.information.info_panel_position_top": "Üst",

@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Titelleiste (transparent)",
   "tray.information.none": "Keine",
   "tray.information.info_panel": "Info-Panel",
+  "tray.information.info_panel_persist_in_pin_mode": "Im Pin-Modus bleiben",
   "tray.information.info_panel_position": "Position",
   "tray.information.info_panel_position_best": "Beste",
   "tray.information.info_panel_position_top": "Oben",

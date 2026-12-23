@@ -1774,6 +1774,7 @@ pub(super) unsafe fn populate_context_menu(
             horizontal: snap.hover_info_panel_horizontal,
             vertical: snap.hover_info_panel_vertical,
         },
+        snap.hover_info_panel_persist_in_pin_mode,
     );
 
     // Add the "Background" submenu: what a preview is drawn over, which is a question

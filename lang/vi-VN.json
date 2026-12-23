@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Thanh tiêu đề (trong suốt)",
   "tray.information.none": "Không có",
   "tray.information.info_panel": "Bảng thông tin",
+  "tray.information.info_panel_persist_in_pin_mode": "Duy trì ở Chế độ Ghim",
   "tray.information.info_panel_position": "Vị trí",
   "tray.information.info_panel_position_best": "Tốt nhất",
   "tray.information.info_panel_position_top": "Trên",

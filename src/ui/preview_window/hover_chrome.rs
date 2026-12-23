@@ -44,14 +44,14 @@ pub(super) enum InfoPanelSide {
 }
 
 impl InfoPanelSide {
-    fn horizontal(self) -> bool {
+    pub(super) fn horizontal(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
     }
 
     /// The side's place in the layout's preference order: the outer side first on each axis, so
     /// a panel with room to the right of the preview goes right and one with room below goes
     /// below.
-    fn rank(self) -> u8 {
+    pub(super) fn rank(self) -> u8 {
         match self {
             Self::Right => 4,
             Self::Left => 3,
@@ -154,7 +154,7 @@ struct InfoPanelLayoutKey {
 /// input it was measured from stands: a film plays at the frame cadence and its panel has no
 /// business asking GDI for every line's width sixty times a second. The layout planner asks
 /// this for each candidate side as well, so one hover measures a side's panel once.
-fn cached_info_panel_layout_for(
+pub(super) fn cached_info_panel_layout_for(
     requested_width: i32,
     dpi: u32,
     title: &str,
@@ -454,7 +454,7 @@ impl InfoPanelCandidate {
     }
 }
 
-fn clamp_axis(value: i32, low: i32, high: i32) -> i32 {
+pub(super) fn clamp_axis(value: i32, low: i32, high: i32) -> i32 {
     if high < low {
         low
     } else {
@@ -491,7 +491,7 @@ fn available_box(
 
 /// The arrangement `side` uses from the configuration: the horizontal (top/bottom) side reads
 /// the horizontal setting and the vertical (left/right) side the vertical one.
-fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) -> InfoPanelMode {
+pub(super) fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) -> InfoPanelMode {
     if side.horizontal() {
         context.style.horizontal
     } else {
@@ -500,7 +500,7 @@ fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) -> InfoPanelM
 }
 
 /// The mode with `columns` columns, for a panel narrowed from its configured column count.
-fn mode_with_columns(columns: usize) -> InfoPanelMode {
+pub(super) fn mode_with_columns(columns: usize) -> InfoPanelMode {
     match columns.clamp(1, 5) {
         1 => InfoPanelMode::OneColumn,
         2 => InfoPanelMode::TwoColumns,
@@ -529,7 +529,7 @@ fn info_panel_size(
 
 /// The panel's size on `side` for a preview `preview_w` wide at an explicit `mode`, which the
 /// fixed vertical sides narrow from the configured column count to fit beside the preview.
-fn info_panel_size_for_mode(
+pub(super) fn info_panel_size_for_mode(
     side: InfoPanelSide,
     preview_w: i32,
     max_width: i32,

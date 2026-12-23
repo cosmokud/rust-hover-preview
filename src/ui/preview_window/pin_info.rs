@@ -55,16 +55,32 @@ pub(super) struct PinInfo {
     extended: Vec<String>,
     /// Whether the verbose facts have been read for this pin (or found not to be there).
     verbose_done: bool,
+    /// Whether the `More Verbose` metadata rows have been read for this pin.
+    extended_done: bool,
 }
 
 /// The facts for a file about to be shown in a pin: `hover` is the hover facts the file was
 /// resolved with where a caller has them, `kind` the media the pin is showing it as, and `verbose`
 /// whether the mode in force asks for the verbose facts now.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn capture_pin_info(
     path: &Path,
     hover: Option<&HoverFacts>,
     kind: Option<MediaType>,
     verbose: bool,
+) -> PinInfo {
+    capture_pin_info_for_panel(path, hover, kind, verbose, None)
+}
+
+/// The facts for a file about to be shown in a pin, also preparing what a persistent `Info Panel`
+/// asks for under `panel`: the hover verbosity's verbose facts and the `More Verbose` metadata
+/// rows are read here when either is asked for, so the panel never opens the file on its paint.
+pub(super) fn capture_pin_info_for_panel(
+    path: &Path,
+    hover: Option<&HoverFacts>,
+    kind: Option<MediaType>,
+    verbose: bool,
+    panel: Option<HoverInfoMode>,
 ) -> PinInfo {
     let facts = hover.and_then(|hover| hover.probe.facts());
     let directory = std::fs::metadata(path).ok();
@@ -96,8 +112,11 @@ pub(super) fn capture_pin_info(
         ..PinInfo::default()
     };
 
-    if verbose {
+    if verbose || panel.is_some_and(|mode| mode != HoverInfoMode::Standard) {
         info.capture_verbose(path);
+    }
+    if panel == Some(HoverInfoMode::ExtremelyDetailed) {
+        info.capture_extended(path);
     }
 
     info
@@ -160,6 +179,14 @@ pub(super) fn current_pin_info_mode() -> PinInfoMode {
 /// Whether the mode in force asks for the verbose facts at capture.
 pub(super) fn verbose_mode_wanted() -> bool {
     current_pin_info_mode() == PinInfoMode::Verbose
+}
+
+/// The hover `Info Panel` verbosity that the persistent panel in Pin Mode shows, or `None` when
+/// no panel is to be drawn there.
+pub(super) fn current_pin_info_panel_mode() -> Option<HoverInfoMode> {
+    let config = CONFIG.lock().ok()?;
+    (config.hover_info_panel_persist_in_pin_mode && config.hover_chrome_bar.is_info_panel())
+        .then_some(config.hover_info_mode)
 }
 
 /// The `kind.*` key the tray's `Preview Types` submenu names a category by, which is what a
@@ -303,6 +330,10 @@ impl PinInfo {
     /// Read the metadata rows the hover's `More Verbose` verbosity says after the verbose
     /// facts, for the families the configuration has enabled.
     fn capture_extended(&mut self, path: &Path) {
+        if self.extended_done {
+            return;
+        }
+        self.extended_done = true;
         let settings = metadata::Settings::current();
         let facts = metadata::compact_facts(path);
         self.extended = facts
@@ -317,6 +348,21 @@ impl PinInfo {
     /// what they would be read from.
     pub(super) fn owes_verbose(&self) -> bool {
         !self.verbose_done && self.group != VerboseGroup::None
+    }
+
+    /// Whether the `More Verbose` metadata rows have not been read yet.
+    pub(super) fn owes_extended(&self) -> bool {
+        !self.extended_done
+    }
+
+    /// Read what the persisted `Info Panel` needs for `mode`, once per kind of fact.
+    pub(super) fn capture_for_panel(&mut self, path: &Path, mode: HoverInfoMode) {
+        if mode != HoverInfoMode::Standard {
+            self.capture_verbose(path);
+        }
+        if mode == HoverInfoMode::ExtremelyDetailed {
+            self.capture_extended(path);
+        }
     }
 
     /// What the caption says after the file's name under `mode`, in the order a person reads it:
@@ -564,20 +610,31 @@ fn bitrate_label(size: u64, seconds: f64) -> Option<String> {
 /// strip, so a caption whose mode was just moved to `Verbose` says the verbose facts on its next
 /// repaint rather than only after its file is shown again.
 pub(super) fn refresh_pin_info() {
-    if current_pin_info_mode() != PinInfoMode::Verbose {
+    let caption_verbose = current_pin_info_mode() == PinInfoMode::Verbose;
+    let panel_mode = current_pin_info_panel_mode();
+    if !caption_verbose && panel_mode.is_none() {
         return;
     }
 
     let Some((path, mut info)) = pin_state().and_then(|pinned| {
         let pin = pinned.pin()?;
-        pin.info
-            .owes_verbose()
-            .then(|| (pin.path.clone(), pin.info.clone()))
+        let caption_owes = caption_verbose && pin.info.owes_verbose();
+        let panel_owes = panel_mode.is_some_and(|mode| match mode {
+            HoverInfoMode::Standard => false,
+            HoverInfoMode::Verbose => pin.info.owes_verbose(),
+            HoverInfoMode::ExtremelyDetailed => pin.info.owes_verbose() || pin.info.owes_extended(),
+        });
+        (caption_owes || panel_owes).then(|| (pin.path.clone(), pin.info.clone()))
     }) else {
         return;
     };
 
-    info.capture_verbose(&path);
+    if caption_verbose {
+        info.capture_verbose(&path);
+    }
+    if let Some(mode) = panel_mode {
+        info.capture_for_panel(&path, mode);
+    }
 
     if let Some(mut pinned) = pin_state() {
         if let Some(pin) = pinned.pin_mut() {
@@ -850,6 +907,29 @@ mod capture_tests {
         lazy.capture_verbose(&path);
         assert!(!lazy.owes_verbose());
         assert_eq!(lazy.detail_in(PinInfoMode::Verbose), verbose);
+
+        // The persistent Pin Mode Info Panel reads its facts at the hover verbosity: a verbose
+        // panel captures the verbose facts even when the pin caption stays standard, and a later
+        // refresh reads them for a pin captured before the panel was turned on.
+        let for_panel = capture_pin_info_for_panel(
+            &path,
+            None,
+            Some(MediaType::StaticImage),
+            false,
+            Some(HoverInfoMode::Verbose),
+        );
+        assert!(for_panel
+            .detail_items_info_panel(HoverInfoMode::Verbose)
+            .iter()
+            .any(|item| item == "Pixel Format: 8-bit RGBA"));
+        let mut lazy_panel =
+            capture_pin_info_for_panel(&path, None, Some(MediaType::StaticImage), false, None);
+        assert!(lazy_panel.owes_verbose());
+        lazy_panel.capture_for_panel(&path, HoverInfoMode::Verbose);
+        assert!(lazy_panel
+            .detail_items_info_panel(HoverInfoMode::Verbose)
+            .iter()
+            .any(|item| item == "Pixel Format: 8-bit RGBA"));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&folder);

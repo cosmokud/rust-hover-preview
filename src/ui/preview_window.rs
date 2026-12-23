@@ -138,6 +138,7 @@ mod pin_film_thumbnail;
 mod pin_geometry;
 mod pin_index;
 mod pin_info;
+mod pin_info_panel;
 mod pin_input;
 mod pin_install;
 mod pin_lifecycle;
@@ -463,6 +464,7 @@ pub(crate) fn release_idle_surfaces() -> bool {
     crate::text::pin_chrome::release_scratch_measure_surface();
     crate::text::pin_chrome::release_caption_surface();
     hover_chrome::release_surface();
+    pin_info_panel::release_surface();
     true
 }
 

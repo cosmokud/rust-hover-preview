@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "Barra de título (transparente)",
   "tray.information.none": "Nenhum",
   "tray.information.info_panel": "Painel de informações",
+  "tray.information.info_panel_persist_in_pin_mode": "Persistir no modo fixado",
   "tray.information.info_panel_position": "Posição",
   "tray.information.info_panel_position_best": "Melhor",
   "tray.information.info_panel_position_top": "Topo",

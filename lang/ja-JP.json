@@ -296,6 +296,7 @@
   "tray.information.chrome_bar_transparent": "タイトルバー (透明)",
   "tray.information.none": "なし",
   "tray.information.info_panel": "情報パネル",
+  "tray.information.info_panel_persist_in_pin_mode": "ピンモードで維持",
   "tray.information.info_panel_position": "位置",
   "tray.information.info_panel_position_best": "最適",
   "tray.information.info_panel_position_top": "上",

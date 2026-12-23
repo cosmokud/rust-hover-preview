@@ -4388,10 +4388,11 @@ fn only_the_engine_in_force_carries_a_bullet() {
 /// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome says after the
 /// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
 /// `Chrome Bar (Transparent)`, the `Info Panel` submenu and `None`, marked as the default.
-/// `Info Panel` holds `Position` (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above
-/// `Columns`, whose `Horizontal` and `Vertical` halves each list `Single Line`, `One Column`,
-/// `Two Columns`, `Three Columns`, `Four Columns` and `Five Columns`. `Hover Preview`'s top
-/// verbosity is `More Verbose`. `Pin Mode` itself no longer carries an `Info` row.
+/// `Info Panel` holds `Persist in Pin Mode` (unchecked by default) above `Position`
+/// (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above `Columns`, whose `Horizontal` and
+/// `Vertical` halves each list `Single Line`, `One Column`, `Two Columns`, `Three Columns`,
+/// `Four Columns` and `Five Columns`. `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
+/// itself no longer carries an `Info` row.
 #[test]
 fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -4480,6 +4481,11 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         DEFAULT_INFO_PANEL_VERTICAL
     );
     assert_eq!(defaults.hover_info_panel_vertical, InfoPanelMode::OneColumn);
+    assert_eq!(
+        defaults.hover_info_panel_persist_in_pin_mode,
+        DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE
+    );
+    assert!(!defaults.hover_info_panel_persist_in_pin_mode);
 
     assert_eq!(
         pin_info_mode_label(PinInfoMode::FilenameOnly),
@@ -4601,8 +4607,20 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     let panel = submenu_named(info, "Info Panel").expect("Information has Info Panel");
     assert_eq!(
         rows_of(panel),
-        vec![Some("Position".to_string()), Some("Columns".to_string())],
-        "Info Panel has Position above Columns"
+        vec![
+            Some("Persist in Pin Mode".to_string()),
+            Some("Position".to_string()),
+            Some("Columns".to_string()),
+        ],
+        "Info Panel has Persist in Pin Mode above Position above Columns"
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(panel, 0) },
+        ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE as u32
+    );
+    assert!(
+        unsafe { GetMenuState(panel, 0, MF_BYPOSITION) } & MFS_CHECKED.0 == 0,
+        "Persist in Pin Mode starts unchecked"
     );
     let position_menu = submenu_named(panel, "Position").expect("Info Panel has Position");
     assert_eq!(
@@ -4725,6 +4743,7 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     panel_config.hover_info_panel_position = InfoPanelPosition::Bottom;
     panel_config.hover_info_panel_horizontal = InfoPanelMode::TwoColumns;
     panel_config.hover_info_panel_vertical = InfoPanelMode::ThreeColumns;
+    panel_config.hover_info_panel_persist_in_pin_mode = true;
     let panel_menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(panel_menu, &panel_config).is_some() });
     let panel_info = submenu_named(panel_menu, "Information").expect("Information submenu");
@@ -4737,6 +4756,10 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         );
     }
     let panel_sub = submenu_named(panel_info, "Info Panel").expect("Info Panel");
+    assert!(
+        unsafe { GetMenuState(panel_sub, 0, MF_BYPOSITION) } & MFS_CHECKED.0 != 0,
+        "Persist in Pin Mode is checked when the setting is on"
+    );
     let panel_position = submenu_named(panel_sub, "Position").expect("Position");
     assert_radio(
         panel_position,
@@ -4762,4 +4785,55 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         "Info Panel vertical columns",
     );
     let _ = unsafe { DestroyMenu(panel_menu) };
+}
+
+/// Turning `Persist in Pin Mode` on also turns the hover `Info Panel` on, so the switch has a
+/// panel to persist; turning it off leaves the chrome style alone. The setting is written to
+/// the configuration and a `Refresh` follows the `ConfigChanged` for the viewer's paint.
+#[test]
+fn persist_in_pin_mode_toggles_and_turns_the_info_panel_on() {
+    use crate::app::seam::{self, PreviewMessage};
+    use std::sync::mpsc::channel;
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    crate::config::commit_config(|config| {
+        config.hover_info_panel_persist_in_pin_mode = false;
+        config.hover_chrome_bar = HoverChromeBar::None;
+    });
+
+    let (tx, rx) = channel();
+    let prev_sender = seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx);
+
+    commands::toggle_hover_info_panel_persist_in_pin_mode();
+
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(msgs
+        .iter()
+        .any(|message| matches!(message, PreviewMessage::ConfigChanged)));
+    assert!(msgs
+        .iter()
+        .any(|message| matches!(message, PreviewMessage::Refresh)));
+    {
+        let config = crate::config::snapshot();
+        assert!(config.hover_info_panel_persist_in_pin_mode);
+        assert_eq!(config.hover_chrome_bar, HoverChromeBar::InfoPanel);
+    }
+
+    commands::toggle_hover_info_panel_persist_in_pin_mode();
+    {
+        let config = crate::config::snapshot();
+        assert!(!config.hover_info_panel_persist_in_pin_mode);
+        assert_eq!(
+            config.hover_chrome_bar,
+            HoverChromeBar::InfoPanel,
+            "turning persistence off leaves the panel style as it was"
+        );
+    }
+
+    *seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = prev_sender;
 }

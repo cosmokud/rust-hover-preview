@@ -2172,6 +2172,19 @@ fn reads_hover_information_from_its_own_keys() {
         );
     }
 
+    ini.set(
+        CONFIG_SECTION,
+        "hover_info_panel_persist_in_pin_mode",
+        Some("true".to_string()),
+    );
+    assert!(read_file(&mut ini).hover_info_panel_persist_in_pin_mode);
+    ini.set(
+        CONFIG_SECTION,
+        "hover_info_panel_persist_in_pin_mode",
+        Some("false".to_string()),
+    );
+    assert!(!read_file(&mut ini).hover_info_panel_persist_in_pin_mode);
+
     // A file written under the earlier `Preview Footer` name opens as the same panel on both
     // sides, rather than falling back to `None`.
     let mut legacy_ini = Ini::new();
@@ -2242,6 +2255,10 @@ fn reads_hover_information_from_its_own_keys() {
         config.hover_info_panel_vertical,
         DEFAULT_INFO_PANEL_VERTICAL
     );
+    assert_eq!(
+        config.hover_info_panel_persist_in_pin_mode,
+        DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE
+    );
 
     let mut older = Ini::new();
     older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
@@ -2274,6 +2291,7 @@ fn the_hover_information_settings_survive_a_write_and_a_read() {
         hover_info_panel_position: InfoPanelPosition::Bottom,
         hover_info_panel_horizontal: InfoPanelMode::TwoColumns,
         hover_info_panel_vertical: InfoPanelMode::ThreeColumns,
+        hover_info_panel_persist_in_pin_mode: true,
         hover_chrome_transparency: 60,
         ..AppConfig::default()
     };
@@ -2284,6 +2302,7 @@ fn the_hover_information_settings_survive_a_write_and_a_read() {
     assert!(written.contains("hover_info_panel_position=bottom"));
     assert!(written.contains("hover_info_panel_horizontal=two_columns"));
     assert!(written.contains("hover_info_panel_vertical=three_columns"));
+    assert!(written.contains("hover_info_panel_persist_in_pin_mode=true"));
     assert!(written.contains("hover_chrome_transparency=60"));
     assert!(
         written
@@ -2329,6 +2348,7 @@ fn the_hover_information_settings_survive_a_write_and_a_read() {
         config.hover_info_panel_vertical,
         InfoPanelMode::ThreeColumns
     );
+    assert!(config.hover_info_panel_persist_in_pin_mode);
     assert_eq!(config.hover_chrome_transparency, 60);
 }
 
