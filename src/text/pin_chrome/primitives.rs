@@ -46,6 +46,11 @@ pub(crate) struct ChromePalette {
     /// same thing in one color rather than two near neighbours (see `caption::paint_button` and
     /// `audio_preview::build_page`).
     pub(crate) number: [u8; 3],
+    /// The ink an info panel writes a fact's value in (`Image`, `6.0 MB`, `1920 × 1080` ...):
+    /// the numbers' ink on a dark theme (One Dark Pro's `#D19A66`) and the palette's red-orange
+    /// on a light one (Atom One Light's `#E45649`, the color its variables are written in), so
+    /// that a value stands apart from the dark-red caption before it (see `info_value_ink`).
+    pub(crate) value: [u8; 3],
     /// Whether the theme is a dark one, which decides which way a hairline is shaded.
     pub(crate) dark: bool,
 }
@@ -85,6 +90,14 @@ impl ChromePalette {
                     .foreground,
             )
         };
+        // The info panel's value ink: the numbers' ink on a dark theme and the palette's
+        // red-orange (the `variable` color, `#E45649` on Atom One Light) on a light one, which
+        // reads as orange beside the dark-red captions.
+        let value = if dark {
+            number
+        } else {
+            text_paint::rgb(theme.style_for_scopes(&["variable"]).foreground)
+        };
 
         Some(Self {
             background,
@@ -93,25 +106,26 @@ impl ChromePalette {
             blue,
             caption,
             number,
+            value,
             dark,
         })
     }
 
-    /// The ink an info panel writes a fact's value in (`Size: 6.0 MB`): the theme's own numbers'
-    /// ink, pulled away from the panel's page until it reads at `INFO_PANEL_INK_CONTRAST`. A
-    /// theme whose numbers' ink already reads that well keeps the color it has (One Dark Pro's
-    /// `#D19A66` does); Atom One Light's `#986801` is darkened just enough to read on `#FAFAFA`.
+    /// The ink an info panel writes a fact's value in (`Size: 6.0 MB`): the palette's value
+    /// color, pulled away from the panel's page only if it falls under `INFO_PANEL_VALUE_CONTRAST`.
+    /// Both bundled themes keep their own color: One Dark Pro's orange `#D19A66` and Atom One
+    /// Light's red-orange `#E45649` both read well enough on their pages.
     pub(crate) fn info_value_ink(&self) -> [u8; 3] {
-        text_paint::readable_contrast(self.number, self.background, INFO_PANEL_INK_CONTRAST)
+        text_paint::readable_contrast(self.value, self.background, INFO_PANEL_VALUE_CONTRAST)
     }
 
     /// The ink an info panel writes a fact's caption name in (`Kind`, `Size`, `Resolution` ...):
     /// the palette's caption color, kept apart from the value's ink and pulled away from the
-    /// panel's page until it reads at `INFO_PANEL_INK_CONTRAST`. One Dark Pro's `#61AFEF` reads
-    /// as it is; Atom One Light's dark red `#CA1243` is pulled just far enough to clear the floor
-    /// on `#FAFAFA`.
+    /// panel's page only if it falls under `INFO_PANEL_CAPTION_CONTRAST`. Both bundled themes
+    /// keep their own color: One Dark Pro's label blue `#61AFEF` and Atom One Light's dark red
+    /// `#CA1243` both read well enough on their pages.
     pub(crate) fn info_caption_ink(&self) -> [u8; 3] {
-        text_paint::readable_contrast(self.caption, self.background, INFO_PANEL_INK_CONTRAST)
+        text_paint::readable_contrast(self.caption, self.background, INFO_PANEL_CAPTION_CONTRAST)
     }
 
     /// A color blended toward the opposite end of the theme, for the surface a pointer is
@@ -154,11 +168,17 @@ impl ChromePalette {
 /// amount rather than by a handful of near neighbours.
 const FADED_INK: f32 = 0.45;
 
-/// The WCAG contrast an info panel's caption names and values keep against its own page: above
-/// AA (4.5:1) and under the bundled dark theme's own inks (`#D19A66` at 5.68 and `#61AFEF` at
-/// 5.92), so a dark theme keeps its colors as they are and a light theme's weaker inks are
-/// pulled just far enough to read.
-pub(crate) const INFO_PANEL_INK_CONTRAST: f32 = 5.5;
+/// The WCAG contrast an info panel's caption names keep against its own page: above AA
+/// (4.5:1), which both bundled themes' caption colors clear as they are (`#61AFEF` on One Dark
+/// Pro at 5.92, `#CA1243` on Atom One Light at 5.47). A lighter custom theme's caption is pulled
+/// just far enough to clear the floor.
+pub(crate) const INFO_PANEL_CAPTION_CONTRAST: f32 = 5.0;
+
+/// The WCAG contrast an info panel's values keep against its own page: the AA floor for large
+/// text (3.0:1), which both bundled themes' value colors clear as they are (`#D19A66` on One
+/// Dark Pro at 5.68, `#E45649` on Atom One Light at 3.51). A faint custom theme's value is
+/// pulled just far enough to clear the floor.
+pub(crate) const INFO_PANEL_VALUE_CONTRAST: f32 = 3.0;
 
 /// How far a mark that is already saying a state of the window's own is moved toward white while the
 /// pointer is on it or a press is held in it (see `ChromePalette::lit`).

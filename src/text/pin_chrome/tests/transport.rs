@@ -972,6 +972,7 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
             blue: [97, 175, 239],
             caption: [97, 175, 239],
             number: [209, 154, 102],
+            value: [209, 154, 102],
             dark: true,
         };
         let surface = DibSurface::create(width as u32, height as u32)
@@ -1069,6 +1070,7 @@ fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
         blue: [97, 175, 239],
         caption: [97, 175, 239],
         number: [209, 154, 102],
+        value: [209, 154, 102],
         dark: true,
     };
     let (width, height, dpi) = (600, 30, 96);
