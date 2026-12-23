@@ -6426,12 +6426,15 @@ pub fn run_preview_window() {
                 render_layered_preview(hwnd);
             }
 
-            // Ctrl+C over a text preview copies what is selected in it. The key
-            // is polled rather than waited for: a preview the user has not pressed
-            // is a window nobody is in, so it would never receive the keystroke as
-            // a message. Selecting everything is the menu's `Select All`, not a key
-            // of its own.
-            if text_preview_copy_requested() {
+            // Ctrl+C over a text preview copies what is selected in it, and over the persistent
+            // Info Panel copies the panel's selection. The panel is asked first because its
+            // selection is the most recent thing the reader made, and the key's just-pressed bit
+            // is read once. The key is polled rather than waited for: a preview the user has not
+            // pressed is a window nobody is in, so it would never receive the keystroke as a
+            // message. Selecting everything is the menu's `Select All`, not a key of its own.
+            if pin_info_panel::copy_requested() {
+                pin_info_panel::copy_selection();
+            } else if text_preview_copy_requested() {
                 copy_text_preview(hwnd);
             }
 

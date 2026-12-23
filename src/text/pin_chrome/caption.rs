@@ -1029,7 +1029,7 @@ pub(crate) fn hover_bar_natural_width(title: &str, detail: &str, dpi: u32) -> i3
     (title_width + detail_width + padding * 2).max(1)
 }
 
-fn hover_bar_text_layout(
+pub(super) fn hover_bar_text_layout(
     width: i32,
     height: i32,
     dpi: u32,

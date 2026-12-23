@@ -59,6 +59,147 @@ pub(crate) struct InfoPanelLayout {
     pub(crate) column_widths: Vec<i32>,
 }
 
+/// One run of the info panel's text as a pointer selection sees it: its characters, the origin
+/// its glyphs were drawn from, the cell they occupy and the column each character boundary falls
+/// at, relative to `x`. It is built from the same layout the panel paints from so a press, a
+/// drag and the highlight laid over the glyphs all agree about where the text is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InfoPanelTextLine {
+    pub(crate) text: String,
+    /// The left edge its glyphs were drawn from (the layout's left inset plus the one-pixel origin
+    /// offset the painter gives every run).
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    /// One entry per character boundary, from 0 to the run's measured width.
+    pub(crate) offsets: Vec<i32>,
+}
+
+/// The text lines of a columns-mode info panel layout, in the order they were placed, with the
+/// character-boundary columns a selection and a hit-test measure against.
+pub(crate) fn info_panel_text_lines(layout: &InfoPanelLayout, dpi: u32) -> Vec<InfoPanelTextLine> {
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+    let style = caption_style([0, 0, 0]);
+    let measurer = GdiTextMeasurer;
+    layout
+        .lines
+        .iter()
+        .filter(|line| !line.text.is_empty())
+        .map(|line| {
+            let offsets = measurer.measure_run(&style, &line.text, dpi_scale);
+            let measured = offsets.last().copied().unwrap_or(0);
+            InfoPanelTextLine {
+                text: line.text.clone(),
+                x: line.x + 1,
+                y: line.y,
+                width: line.width.max(measured).max(1),
+                height: cell.max(1),
+                offsets,
+            }
+        })
+        .collect()
+}
+
+/// The single-line info panel's drawn runs as one text line, in the order the bar writes them
+/// (name, separator, facts), with the boundary columns taken from each run's own origin so the
+/// glyphs, the highlight and a copy share one coordinate frame. A panel narrowed past every run
+/// has no text and no line at all.
+pub(crate) fn single_line_info_panel_text_lines(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    title: &str,
+    detail: &str,
+) -> Vec<InfoPanelTextLine> {
+    let layout = super::caption::hover_bar_text_layout(width, height, dpi, title, detail);
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let style = caption_style([0, 0, 0]);
+    let measurer = GdiTextMeasurer;
+    let runs = [
+        layout.title.as_ref(),
+        layout.separator.as_ref(),
+        layout.detail.as_ref(),
+    ];
+    let mut text = String::new();
+    let mut offsets: Vec<i32> = Vec::new();
+    let mut origin = 0;
+    let mut started = false;
+    for run in runs.into_iter().flatten() {
+        if run.text.is_empty() {
+            continue;
+        }
+        let run_origin = run.left + 1;
+        if !started {
+            origin = run_origin;
+            started = true;
+            offsets.push(0);
+        }
+        for offset in measurer
+            .measure_run(&style, &run.text, dpi_scale)
+            .into_iter()
+            .skip(1)
+        {
+            offsets.push(run_origin - origin + offset);
+        }
+        text.push_str(&run.text);
+    }
+    if !started {
+        return Vec::new();
+    }
+    let width = offsets.last().copied().unwrap_or(0).max(1);
+    vec![InfoPanelTextLine {
+        text,
+        x: origin,
+        y: layout.top,
+        width,
+        height: layout.cell.max(1),
+        offsets,
+    }]
+}
+
+/// Lay the selection's wash over the panel surface: the pixels inside each rectangle are blended
+/// toward the theme's accent, so the glyphs under it stay readable and the selected part of the
+/// panel stands out on both the dark and the light theme.
+pub(crate) fn paint_info_panel_selection(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    rects: &[RECT],
+) {
+    if rects.is_empty() {
+        return;
+    }
+    let width = surface.width as i32;
+    let height = surface.height as i32;
+    let length = surface.width as usize * surface.height as usize * 4;
+    let wash = text_paint::blend(palette.background, palette.accent, 0.42);
+    let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
+    for rect in rects {
+        let left = rect.left.clamp(0, width);
+        let right = rect.right.clamp(0, width);
+        let top = rect.top.clamp(0, height);
+        let bottom = rect.bottom.clamp(0, height);
+        if left >= right || top >= bottom {
+            continue;
+        }
+        for y in top..bottom {
+            for x in left..right {
+                let at = ((y as usize * surface.width as usize) + x as usize) * 4;
+                let pixel = &mut pixels[at..at + 4];
+                let blended = text_paint::blend([pixel[2], pixel[1], pixel[0]], wash, 0.68);
+                pixel[0] = blended[2];
+                pixel[1] = blended[1];
+                pixel[2] = blended[0];
+            }
+        }
+    }
+}
+
 /// Lay out an info panel at `width` and `dpi`: the file's name as a heading line, then `items`
 /// flowed into `columns` vertical columns, each as wide as its widest line. A positive `width`
 /// is the room the panel is asked to fit across (the preview's own width for a top/bottom
@@ -760,5 +901,50 @@ mod tests {
             paint(&palette([1, 132, 188], [228, 86, 73], [20, 140, 40]), false),
             "they are all drawn in the numbers' ink"
         );
+    }
+
+    /// The selection wash touches only the pixels inside the rectangles it is handed: the panel's
+    /// face outside them is unchanged, and the selected pixels are visibly different from both
+    /// the page's background and the glyph ink.
+    #[test]
+    fn the_selection_wash_changes_only_the_selected_pixels() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let layout = info_panel_layout_with(&fake, 200, 96, "sample.png", &items(), 2);
+        let surface =
+            DibSurface::create(layout.width as u32, layout.height as u32).expect("a surface");
+        let palette = ChromePalette {
+            background: [250, 250, 250],
+            foreground: [56, 58, 66],
+            accent: [1, 132, 188],
+            blue: [64, 120, 242],
+            caption: [1, 132, 188],
+            number: [152, 104, 1],
+            value: [228, 86, 73],
+            dark: false,
+        };
+        paint_info_panel(&surface, &palette, &layout, 96);
+        let before = surface.pixels().to_vec();
+        let rect = RECT {
+            left: 2,
+            top: 2,
+            right: 10,
+            bottom: 8,
+        };
+        paint_info_panel_selection(&surface, &palette, &[rect]);
+        let after = surface.pixels().to_vec();
+        let inside = (2 * layout.width as usize + 2) * 4;
+        assert_ne!(
+            &before[inside..inside + 4],
+            &after[inside..inside + 4],
+            "a pixel inside the selection is covered by the wash"
+        );
+        let outside =
+            ((layout.height as usize - 1) * layout.width as usize + layout.width as usize - 1) * 4;
+        assert_eq!(
+            &before[outside..outside + 4],
+            &after[outside..outside + 4],
+            "a pixel outside the selection is untouched"
+        );
+        assert_eq!(after[3], 255, "the panel stays opaque under the wash");
     }
 }

@@ -53,7 +53,10 @@ pub(crate) use find_bar::{
     count_text as find_bar_count_text, find_bar_layout, find_bar_surface_size, paint_find_bar,
     query_index_at, FindBar, FindBarPaint, FindBarPart,
 };
-pub(crate) use info_panel::{info_panel_layout, paint_info_panel, InfoPanelLayout};
+pub(crate) use info_panel::{
+    info_panel_layout, info_panel_text_lines, paint_info_panel, paint_info_panel_selection,
+    single_line_info_panel_text_lines, InfoPanelLayout, InfoPanelTextLine,
+};
 pub(crate) use menu::{
     menu_flyout_from_menu, menu_flyout_gap_holds, menu_popup_from_point, menu_popup_shifted,
     menu_row_at, paint_menu_popup, paint_menu_popup_at, MenuArrow, MenuMark, MenuPopup, MenuRow,

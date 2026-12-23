@@ -776,6 +776,10 @@ pub(super) unsafe extern "system" fn window_proc(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = message_point(lparam);
+            // A press on the pin's own window leaves the persistent Info Panel's text selection
+            // behind: the hand is on the pin now, and a later Ctrl+C belongs to what the pin holds
+            // (see `pin_info_panel::clear_selection`).
+            pin_info_panel::clear_selection();
             // The point on the screen the press landed at, which is what the card's menu is
             // asked in: its panels are drawn in a window of their own over the screen rather
             // than inside this one (see `pin_menu_window`).
