@@ -143,7 +143,7 @@ pub(super) unsafe fn take_the_hover_down(
     // The hover's own window, its held pointer and the document the engine is playing all go with
     // it. A document's window is its own, so nothing else here takes it down.
     cancel_deferred_preview_hide();
-    hover_chrome::clear();
+    hover_chrome::dismiss_hover();
     // The persistent `Info Panel` belongs to the pin standing in its own window: a hide queued
     // for the hover is not the pin's end, so the panel stays on the screen with it rather than
     // being taken down and painted back up a tick later (see the late-hide road in the tests).

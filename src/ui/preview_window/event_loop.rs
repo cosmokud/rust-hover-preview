@@ -5288,7 +5288,7 @@ pub fn run_preview_window() {
                     PreviewMessage::Hide => {
                         crate::app::afk::note_activity();
                         note_the_shown_hover(None);
-                        hover_chrome::clear();
+                        hover_chrome::dismiss_hover();
                         // A custom preview is a window of this hover's as much as this one is,
                         // and it goes with it (see `custom_preview`).
                         custom_preview::hide();
@@ -5375,12 +5375,12 @@ pub fn run_preview_window() {
                         rect,
                         arriving,
                     } => {
-                        hover_chrome::clear();
                         // **A custom preview's pin is the program itself.** A file a preset
                         // claims is not this app's to draw, so the key starts the program the
                         // way the listing would and this preview goes: the user asked for the
                         // file, not for a picture of it (see `custom_preview::open_fully`).
                         if custom_preview::open_fully(&path) {
+                            hover_chrome::clear();
                             // No take-up follows for a preset's file, so a mode noted for one
                             // (a repin's) is given back here rather than left for the next pin
                             // (see `clear_the_next_pins_document_mode`).
@@ -5400,6 +5400,7 @@ pub fn run_preview_window() {
                         // pin standing because there is nothing to stand in yet, so refusing it there
                         // was the pin key doing nothing at all (see `the_pin_takes_the_file_up`).
                         if !the_pin_takes_the_file_up(arriving) {
+                            hover_chrome::clear();
                             note_pin_trace!(
                                 "pin install dropped: {} was installed with no pin standing",
                                 pin_trace::path_name(&path)
@@ -5408,6 +5409,11 @@ pub fn run_preview_window() {
                             clear_the_next_pins_document_mode();
                             continue;
                         }
+                        // The hover's chrome goes with the pin, except a persisted `Info Panel`:
+                        // its strip stands in until the pin's own panel is shown, so the panel's
+                        // place never drops to the desktop in the handover (see
+                        // `hover_chrome::hand_over_to_pin`).
+                        hover_chrome::hand_over_to_pin();
 
                         // **A take-up in flight is a pin to the hover's own dismissals**: no pin is
                         // up until the window it builds is, so every hide the hook posts while this

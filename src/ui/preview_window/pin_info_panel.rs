@@ -1056,6 +1056,9 @@ pub(super) fn sync() {
         };
         INFO_PANEL_SHOWN_AT.with(|cell| cell.set(Some(wanted)));
     }
+    // The pin's own panel is on screen: the hover's Info Panel strip that stood in for it during
+    // the handover can go now without a frame of desktop showing where the panel stands.
+    hover_chrome::finish_handover();
 }
 
 /// Follow the pin's own motion: the popup is a top-level window owned by the pin, so a move

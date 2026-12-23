@@ -28,7 +28,7 @@
 use super::*;
 use crate::config::config::{HoverChromeBar, InfoPanelMode, InfoPanelPosition, InfoPanelStyle};
 use crate::text::pin_chrome::{self, ChromePalette};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use windows::core::w;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -97,6 +97,9 @@ struct HoverChromeState {
 
 static HOVER_CHROME_STATE: Mutex<Option<HoverChromeState>> = Mutex::new(None);
 static HOVER_CHROME_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Whether the strip on screen is a hover `Info Panel` kept as a stand-in while a pin being
+/// taken up gets its own persistent panel on screen (see `hand_over_to_pin`).
+static INFO_PANEL_HANDOVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The GDI surface the bar's name and facts are painted into, kept between hovers.
@@ -302,16 +305,96 @@ pub(super) fn bar_height(dpi: u32) -> i32 {
 /// Take the hover's chrome down and forget the file it said, called when a hover is going away
 /// or a pin takes the screen.
 pub(super) fn clear() {
+    INFO_PANEL_HANDOVER.store(false, Ordering::SeqCst);
     if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
         *held = None;
     }
     unsafe { hide_strip() };
 }
 
+/// Whether a hover chrome style is an `Info Panel` the pin keeps in Pin Mode (`persist` is
+/// `Information -> Info Panel -> Persist in Pin Mode` and `bar` the configured chrome bar).
+fn is_persisted_info_panel(style: HoverChromeBar, persist: bool, bar: HoverChromeBar) -> bool {
+    style == HoverChromeBar::InfoPanel && persist && bar == HoverChromeBar::InfoPanel
+}
+
+/// Whether a hover `Info Panel` is the panel the pin keeps in Pin Mode, so the strip on screen is
+/// the same panel the pin's own persistent popup is about to show in its place.
+fn pin_keeps_this_info_panel(state: &HoverChromeState) -> bool {
+    CONFIG.lock().ok().is_some_and(|config| {
+        is_persisted_info_panel(
+            state.style,
+            config.hover_info_panel_persist_in_pin_mode,
+            config.hover_chrome_bar,
+        )
+    })
+}
+
+/// Whether the strip window is on screen right now.
+fn strip_is_on_screen() -> bool {
+    let raw = HOVER_CHROME_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut _);
+        IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool()
+    }
+}
+
+/// Hand the hover's `Info Panel` over to the pin being taken up: keep the strip on screen as the
+/// stand-in for the pin's own persistent panel rather than taking it down before that panel is
+/// painted, and take it down as usual when the hover has no panel the pin keeps.
+///
+/// **A strip hidden before the pin's panel is up is the desktop showing through the panel's
+/// place for as long as the take-up and the pin's first paint take.** The pin's own panel is
+/// shown in the same turn (see `pin_info_panel::sync` and `finish_handover`), so the strip can
+/// stand in until then without either panel leaving a hole.
+pub(super) fn hand_over_to_pin() {
+    let handover = HOVER_CHROME_STATE
+        .lock()
+        .ok()
+        .is_some_and(|held| held.as_ref().is_some_and(pin_keeps_this_info_panel));
+    if handover && strip_is_on_screen() {
+        INFO_PANEL_HANDOVER.store(true, Ordering::SeqCst);
+        return;
+    }
+    clear();
+}
+
+/// Whether a pending handover keeps the hover's strip on screen: the hover panel is still the one
+/// the pin keeps, and a pin is up or being taken up for its own panel to arrive beside.
+fn handover_waits_for_the_pin_panel(
+    pending: bool,
+    still_wanted: bool,
+    pin_up_or_taking_up: bool,
+) -> bool {
+    pending && still_wanted && pin_up_or_taking_up
+}
+
+/// The pin's own persistent `Info Panel` is on screen: let the hover's stand-in go.
+pub(super) fn finish_handover() {
+    if INFO_PANEL_HANDOVER.swap(false, Ordering::SeqCst) {
+        clear();
+    }
+}
+
+/// Take the hover's chrome down with the hover, except while the strip is standing in for a pin's
+/// own panel that is still on its way (see `hand_over_to_pin`).
+pub(super) fn dismiss_hover() {
+    if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
+        return;
+    }
+    clear();
+}
+
 /// Hide the strip from a thread that does not own it — the Explorer hook's `hide_preview` runs
 /// on its own thread and posts the preview window's hide; the strip's hide is posted the same
 /// way so it never blocks that thread.
 pub(super) fn hide_from_any_thread() {
+    if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
+        return;
+    }
     if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
         *held = None;
     }
@@ -326,6 +409,7 @@ pub(super) fn hide_from_any_thread() {
 /// Answers the info panel's own context when the hover wears one, which the layout reserves room
 /// for and a pending load keeps to place the panel again as the pointer moves.
 pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<HoverInfoPanelContext> {
+    INFO_PANEL_HANDOVER.store(false, Ordering::SeqCst);
     let title = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -837,7 +921,29 @@ pub(super) fn is_opaque_bar(style: HoverChromeBar) -> bool {
 /// leaves nothing of the strip on screen.
 pub(super) unsafe fn sync() {
     if pinned() || pin_window::pin_take_up_in_flight() || custom_preview::has_live_preview() {
+        if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
+            let still_wanted = HOVER_CHROME_STATE
+                .lock()
+                .ok()
+                .is_some_and(|held| held.as_ref().is_some_and(pin_keeps_this_info_panel));
+            if handover_waits_for_the_pin_panel(
+                true,
+                still_wanted,
+                pinned() || pin_window::pin_take_up_in_flight(),
+            ) {
+                // The hover's panel stands in until the pin's own panel is painted and shown;
+                // hiding it now is the desktop showing through the panel's place.
+                return;
+            }
+            clear();
+            return;
+        }
         hide_strip();
+        return;
+    }
+    if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
+        // The pin ended before its own panel stood: the stand-in goes with the hover.
+        clear();
         return;
     }
     let state = HOVER_CHROME_STATE.lock().ok().and_then(|held| held.clone());
@@ -1624,5 +1730,136 @@ mod tests {
             planned()
         );
         assert!(!is_opaque_bar(HoverChromeBar::InfoPanel));
+    }
+
+    static HANDOVER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Stand a hover `Info Panel`'s chrome state where a handover test can take it away, with no
+    /// strip window on screen (the state machine decides whether it would be hidden).
+    fn stand_info_panel_chrome() {
+        if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
+            *held = Some(HoverChromeState {
+                title: "sample.png".to_string(),
+                detail: "Kind: Image".to_string(),
+                items: vec!["Kind: Image".to_string()],
+                style: HoverChromeBar::InfoPanel,
+                info_panel: InfoPanelStyle::default(),
+                panel_side: None,
+                panel_mode: None,
+                transparency: 25,
+                dpi: 96,
+            });
+        }
+        INFO_PANEL_HANDOVER.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_hover_dismissal_keeps_the_info_panel_while_the_pin_handover_is_pending() {
+        let _serial = HANDOVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stand_info_panel_chrome();
+        INFO_PANEL_HANDOVER.store(true, Ordering::SeqCst);
+
+        dismiss_hover();
+        assert!(
+            INFO_PANEL_HANDOVER.load(Ordering::SeqCst),
+            "a late hide of the hover does not take the stand-in panel down"
+        );
+        assert!(
+            HOVER_CHROME_STATE
+                .lock()
+                .ok()
+                .is_some_and(|held| held.is_some()),
+            "the strip's state is still there to hand over"
+        );
+
+        finish_handover();
+        assert!(!INFO_PANEL_HANDOVER.load(Ordering::SeqCst));
+        assert!(
+            HOVER_CHROME_STATE
+                .lock()
+                .ok()
+                .is_some_and(|held| held.is_none()),
+            "once the pin's own panel is shown the stand-in is cleared"
+        );
+    }
+
+    #[test]
+    fn a_hover_dismissal_clears_the_strip_when_no_handover_is_pending() {
+        let _serial = HANDOVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stand_info_panel_chrome();
+
+        dismiss_hover();
+        assert!(!INFO_PANEL_HANDOVER.load(Ordering::SeqCst));
+        assert!(
+            HOVER_CHROME_STATE
+                .lock()
+                .ok()
+                .is_some_and(|held| held.is_none()),
+            "without a handover the hover's chrome goes as it always did"
+        );
+    }
+
+    #[test]
+    fn a_hand_over_without_a_strip_on_screen_takes_the_chrome_down_as_usual() {
+        let _serial = HANDOVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stand_info_panel_chrome();
+
+        hand_over_to_pin();
+        assert!(!INFO_PANEL_HANDOVER.load(Ordering::SeqCst));
+        assert!(
+            HOVER_CHROME_STATE
+                .lock()
+                .ok()
+                .is_some_and(|held| held.is_none()),
+            "there is no strip on screen to stand in"
+        );
+    }
+
+    #[test]
+    fn only_a_persisted_info_panel_is_kept_for_the_pin() {
+        use crate::config::config::HoverChromeBar;
+        assert!(is_persisted_info_panel(
+            HoverChromeBar::InfoPanel,
+            true,
+            HoverChromeBar::InfoPanel
+        ));
+        assert!(!is_persisted_info_panel(
+            HoverChromeBar::InfoPanel,
+            false,
+            HoverChromeBar::InfoPanel
+        ));
+        assert!(!is_persisted_info_panel(
+            HoverChromeBar::InfoPanel,
+            true,
+            HoverChromeBar::ChromeBar
+        ));
+        assert!(!is_persisted_info_panel(
+            HoverChromeBar::ChromeBar,
+            true,
+            HoverChromeBar::InfoPanel
+        ));
+    }
+
+    #[test]
+    fn a_handover_keeps_the_hover_strip_only_until_the_pin_panel_can_take_over() {
+        assert!(handover_waits_for_the_pin_panel(true, true, true));
+        assert!(
+            !handover_waits_for_the_pin_panel(false, true, true),
+            "no handover leaves the strip to its usual hide"
+        );
+        assert!(
+            !handover_waits_for_the_pin_panel(true, false, true),
+            "a panel the pin no longer keeps has no stand-in"
+        );
+        assert!(
+            !handover_waits_for_the_pin_panel(true, true, false),
+            "a pin that has ended leaves no panel to hand over to"
+        );
     }
 }
