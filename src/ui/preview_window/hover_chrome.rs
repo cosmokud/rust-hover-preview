@@ -26,7 +26,7 @@
 //! no hover is on screen.
 
 use super::*;
-use crate::config::config::{HoverChromeBar, InfoPanelPosition, InfoPanelStyle};
+use crate::config::config::{HoverChromeBar, InfoPanelMode, InfoPanelPosition, InfoPanelStyle};
 use crate::text::pin_chrome::{self, ChromePalette};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
@@ -87,6 +87,10 @@ struct HoverChromeState {
     /// The side `apply_info_panel_layout` resolved for this hover, which `sync` paints the panel
     /// against.
     panel_side: Option<InfoPanelSide>,
+    /// The panel arrangement `apply_info_panel_layout` settled on for that side: the configured
+    /// mode when it fits, or fewer columns or the single line when the border left no room for
+    /// the configured one. `sync` paints what the layout reserved room for.
+    panel_mode: Option<InfoPanelMode>,
     transparency: u32,
     dpi: u32,
 }
@@ -206,6 +210,7 @@ struct HoverChromePainted {
     style: HoverChromeBar,
     info_panel: InfoPanelStyle,
     panel_side: Option<InfoPanelSide>,
+    panel_mode: Option<InfoPanelMode>,
     background: [u8; 3],
     foreground: [u8; 3],
     accent: [u8; 3],
@@ -225,6 +230,7 @@ impl HoverChromePainted {
         height: i32,
         state: &HoverChromeState,
         panel_side: Option<InfoPanelSide>,
+        panel_mode: Option<InfoPanelMode>,
         opacity: u8,
         palette: &ChromePalette,
     ) -> Self {
@@ -241,6 +247,7 @@ impl HoverChromePainted {
             style: state.style,
             info_panel: state.info_panel,
             panel_side,
+            panel_mode,
             background: palette.background,
             foreground: palette.foreground,
             accent: palette.accent,
@@ -257,6 +264,7 @@ impl HoverChromePainted {
         rect: (i32, i32, i32, i32),
         state: &HoverChromeState,
         panel_side: Option<InfoPanelSide>,
+        panel_mode: Option<InfoPanelMode>,
         opacity: u8,
         palette: &ChromePalette,
     ) -> bool {
@@ -273,6 +281,7 @@ impl HoverChromePainted {
             && self.style == state.style
             && self.info_panel == state.info_panel
             && self.panel_side == panel_side
+            && self.panel_mode == panel_mode
             && self.background == palette.background
             && self.foreground == palette.foreground
             && self.accent == palette.accent
@@ -350,6 +359,7 @@ pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<Hover
         style,
         info_panel,
         panel_side: None,
+        panel_mode: None,
         transparency: hover.hover_chrome_transparency.min(100),
         dpi,
     };
@@ -397,6 +407,9 @@ pub(super) fn apply_bar_layout(
 #[cfg_attr(not(test), allow(dead_code))]
 struct InfoPanelCandidate {
     side: InfoPanelSide,
+    /// The arrangement the panel was laid out in for this side, which can be fewer columns than
+    /// configured when the side border had no room for them.
+    mode: InfoPanelMode,
     layout: PreviewLayout,
     panel_x: i32,
     panel_y: i32,
@@ -476,6 +489,27 @@ fn available_box(
     }
 }
 
+/// The arrangement `side` uses from the configuration: the horizontal (top/bottom) side reads
+/// the horizontal setting and the vertical (left/right) side the vertical one.
+fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) -> InfoPanelMode {
+    if side.horizontal() {
+        context.style.horizontal
+    } else {
+        context.style.vertical
+    }
+}
+
+/// The mode with `columns` columns, for a panel narrowed from its configured column count.
+fn mode_with_columns(columns: usize) -> InfoPanelMode {
+    match columns.clamp(1, 5) {
+        1 => InfoPanelMode::OneColumn,
+        2 => InfoPanelMode::TwoColumns,
+        3 => InfoPanelMode::ThreeColumns,
+        4 => InfoPanelMode::FourColumns,
+        _ => InfoPanelMode::FiveColumns,
+    }
+}
+
 /// The panel's size on `side` for a preview `preview_w` wide: the horizontal (top/bottom) panel
 /// spans the preview's width, the vertical (left/right) one takes its natural width.
 fn info_panel_size(
@@ -484,12 +518,25 @@ fn info_panel_size(
     max_width: i32,
     context: &HoverInfoPanelContext,
 ) -> (i32, i32) {
+    info_panel_size_for_mode(
+        side,
+        preview_w,
+        max_width,
+        context,
+        side_mode(side, context),
+    )
+}
+
+/// The panel's size on `side` for a preview `preview_w` wide at an explicit `mode`, which the
+/// fixed vertical sides narrow from the configured column count to fit beside the preview.
+fn info_panel_size_for_mode(
+    side: InfoPanelSide,
+    preview_w: i32,
+    max_width: i32,
+    context: &HoverInfoPanelContext,
+    mode: InfoPanelMode,
+) -> (i32, i32) {
     let horizontal = side.horizontal();
-    let mode = if horizontal {
-        context.style.horizontal
-    } else {
-        context.style.vertical
-    };
     match mode.columns() {
         Some(columns) => {
             let requested = if horizontal { preview_w.max(1) } else { 0 };
@@ -584,6 +631,117 @@ fn plan_info_panel_side(
     };
     InfoPanelCandidate {
         side,
+        mode: side_mode(side, context),
+        layout: PreviewLayout {
+            pos_x,
+            pos_y,
+            max_width: base.max_width.min(preview_w as u32),
+            max_height: base.max_height.min(preview_h as u32),
+            preview_w: preview_w as u32,
+            preview_h: preview_h as u32,
+        },
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        preserved: preview_w == base_w
+            && preview_h == base_h
+            && pos_x == base.pos_x
+            && pos_y == base.pos_y,
+    }
+}
+
+/// Plan a fixed vertical side (`Left` or `Right`). The border on that side may not leave room
+/// for the configured panel beside the preview: when it does not, the configured column mode is
+/// narrowed one column at a time (down to a single column) until the panel fits beside the
+/// preview without the preview having to give up its place — a preview pushed off its own place
+/// there can land over the pointer and make a hover blink between shown and hidden. If even a
+/// single column (or the single line, which has no columns to narrow) does not fit, the preview
+/// is made smaller while keeping the edge away from the panel where it was, so the panel fits on
+/// the border and the preview stays a subset of the box it was planned in.
+fn plan_fixed_vertical_info_panel_side(
+    base: PreviewLayout,
+    bounds: ScreenBounds,
+    context: &HoverInfoPanelContext,
+    side: InfoPanelSide,
+) -> InfoPanelCandidate {
+    let base_w = base.preview_w.max(1) as i32;
+    let base_h = base.preview_h.max(1) as i32;
+    let max_width = bounds.width().max(1);
+    let border_space = match side {
+        InfoPanelSide::Right => bounds.right - (base.pos_x + base_w),
+        InfoPanelSide::Left => base.pos_x - bounds.left,
+        _ => 0,
+    };
+
+    let configured = side_mode(side, context);
+    let (mode, panel_w, panel_h) = match configured.columns() {
+        Some(configured_columns) => {
+            let mut columns = configured_columns.clamp(1, 5);
+            loop {
+                let mode = mode_with_columns(columns);
+                let (panel_w, panel_h) =
+                    info_panel_size_for_mode(side, base_w, max_width, context, mode);
+                if border_space >= panel_w || columns == 1 {
+                    break (mode, panel_w, panel_h);
+                }
+                columns -= 1;
+            }
+        }
+        None => {
+            let (panel_w, panel_h) =
+                info_panel_size_for_mode(side, base_w, max_width, context, configured);
+            (configured, panel_w, panel_h)
+        }
+    };
+
+    let (preview_w, preview_h, pos_x, pos_y) = if border_space >= panel_w {
+        (base_w, base_h, base.pos_x, base.pos_y)
+    } else {
+        let max_preview_w = match side {
+            InfoPanelSide::Right => bounds.right - panel_w - base.pos_x,
+            InfoPanelSide::Left => base.pos_x + base_w - (bounds.left + panel_w),
+            _ => base_w,
+        };
+        if max_preview_w >= base_w {
+            (base_w, base_h, base.pos_x, base.pos_y)
+        } else if max_preview_w >= 1 {
+            let preview_w = max_preview_w;
+            let scale = (preview_w as f64 / base_w as f64).min(1.0);
+            let preview_h = ((base_h as f64 * scale).round() as i32).clamp(1, base_h);
+            let pos_x = match side {
+                InfoPanelSide::Left => base.pos_x + base_w - preview_w,
+                _ => base.pos_x,
+            };
+            (preview_w, preview_h, pos_x, base.pos_y)
+        } else {
+            // The preview starts so close to the border that not even a sliver fits beside it
+            // where it stood: shrink it to a single pixel and set it hard against the panel, so
+            // the panel still lands inside the display and beside the preview rather than over
+            // it.
+            let preview_w = 1;
+            let pos_x = match side {
+                InfoPanelSide::Left => bounds.left + panel_w,
+                _ => bounds.right - panel_w - preview_w,
+            };
+            (preview_w, 1, pos_x, base.pos_y)
+        }
+    };
+
+    let (panel_x, panel_y) = match side {
+        InfoPanelSide::Right => (
+            clamp_axis(pos_x + preview_w, bounds.left, bounds.right - panel_w),
+            clamp_axis(pos_y, bounds.top, bounds.bottom - panel_h),
+        ),
+        InfoPanelSide::Left => (
+            clamp_axis(pos_x - panel_w, bounds.left, bounds.right - panel_w),
+            clamp_axis(pos_y, bounds.top, bounds.bottom - panel_h),
+        ),
+        _ => (pos_x, pos_y),
+    };
+    InfoPanelCandidate {
+        side,
+        mode,
         layout: PreviewLayout {
             pos_x,
             pos_y,
@@ -619,6 +777,9 @@ fn resolve_info_panel(
         InfoPanelPosition::Right => Some(InfoPanelSide::Right),
     };
     if let Some(side) = fixed {
+        if !side.horizontal() {
+            return plan_fixed_vertical_info_panel_side(base, bounds, context, side);
+        }
         return plan_info_panel_side(base, bounds, context, side);
     }
     let sides = [
@@ -659,6 +820,7 @@ pub(super) fn apply_info_panel_layout(
                 && state.dpi == context.dpi
             {
                 state.panel_side = Some(candidate.side);
+                state.panel_mode = Some(candidate.mode);
             }
         }
     }
@@ -700,6 +862,7 @@ pub(super) unsafe fn sync() {
     let bar_h = bar_height(state.dpi);
     let bounds = work_area_at(media_x + media_w / 2, media_y + media_h / 2);
     let mut panel_side: Option<InfoPanelSide> = None;
+    let mut panel_mode: Option<InfoPanelMode> = None;
     let mut panel_layout: Option<pin_chrome::InfoPanelLayout> = None;
     let (width, height, x, y, opacity) = match state.style {
         HoverChromeBar::ChromeBar => (
@@ -734,11 +897,11 @@ pub(super) unsafe fn sync() {
                 resolve_info_panel(media, bounds, &context).side
             });
             let horizontal = side.horizontal();
-            let mode = if horizontal {
+            let mode = state.panel_mode.unwrap_or(if horizontal {
                 state.info_panel.horizontal
             } else {
                 state.info_panel.vertical
-            };
+            });
             let (panel_w, panel_h, layout) = match mode.columns() {
                 Some(columns) => {
                     let requested = if horizontal { media_w.max(1) } else { 0 };
@@ -769,6 +932,7 @@ pub(super) unsafe fn sync() {
             let panel_x = clamp_axis(panel_x, bounds.left, bounds.right - panel_w);
             let panel_y = clamp_axis(panel_y, bounds.top, bounds.bottom - panel_h);
             panel_side = Some(side);
+            panel_mode = Some(mode);
             panel_layout = layout;
             (panel_w, panel_h, panel_x, panel_y, 255u8)
         }
@@ -788,7 +952,14 @@ pub(super) unsafe fn sync() {
     };
     let up_to_date = HOVER_CHROME_PAINTED.with(|cell| {
         cell.borrow().as_ref().is_some_and(|last| {
-            last.matches((x, y, width, height), &state, panel_side, opacity, &palette)
+            last.matches(
+                (x, y, width, height),
+                &state,
+                panel_side,
+                panel_mode,
+                opacity,
+                &palette,
+            )
         })
     });
     let visible = IsWindowVisible(strip).as_bool();
@@ -871,7 +1042,7 @@ pub(super) unsafe fn sync() {
         );
         HOVER_CHROME_PAINTED.with(|cell| {
             *cell.borrow_mut() = Some(HoverChromePainted::of(
-                x, y, width, height, &state, panel_side, opacity, &palette,
+                x, y, width, height, &state, panel_side, panel_mode, opacity, &palette,
             ));
         });
     }
@@ -1199,6 +1370,212 @@ mod tests {
             let candidate = resolve_info_panel(base, screen(), &context);
             assert_eq!(candidate.side, side, "{position:?}");
             assert!(candidate.preserved, "{position:?}");
+        }
+    }
+
+    fn columns_panel_context(
+        position: InfoPanelPosition,
+        vertical: InfoPanelMode,
+    ) -> HoverInfoPanelContext {
+        let items: Vec<String> = (1..=10)
+            .map(|index| format!("Fact {index}: {}", "x".repeat(6 + index * 4)))
+            .collect();
+        let mut context = panel_context(position, InfoPanelMode::SingleLine, vertical);
+        context.detail = items.join(" · ");
+        context.items = items;
+        context
+    }
+
+    fn panel_width_at_columns(context: &HoverInfoPanelContext, columns: usize) -> i32 {
+        cached_info_panel_layout_for(0, context.dpi, &context.title, &context.items, columns)
+            .width
+            .max(1)
+    }
+
+    /// A fixed side with no room beside the preview for its configured columns narrows the
+    /// columns until the panel fits, leaving the preview where the pointer placement put it
+    /// rather than pushing it onto the pointer.
+    #[test]
+    fn a_fixed_vertical_panel_narrows_its_columns_to_fit_the_border() {
+        for position in [InfoPanelPosition::Right, InfoPanelPosition::Left] {
+            let context = columns_panel_context(position, InfoPanelMode::FiveColumns);
+            let widths: Vec<i32> = (1..=5)
+                .map(|columns| panel_width_at_columns(&context, columns))
+                .collect();
+            assert!(
+                widths[4] > widths[1],
+                "five columns ({}) must be wider than two ({})",
+                widths[4],
+                widths[1]
+            );
+            let border_space = widths[1];
+            let base = match position {
+                InfoPanelPosition::Right => preview(1920 - border_space - 500, 300, 500, 400),
+                _ => preview(border_space, 300, 500, 400),
+            };
+            let expected_columns = (1..=5)
+                .rev()
+                .find(|&columns| widths[columns - 1] <= border_space)
+                .unwrap();
+            assert!(expected_columns < 5, "the border asks for fewer than five");
+            let candidate = resolve_info_panel(base, screen(), &context);
+            let expected_side = match position {
+                InfoPanelPosition::Right => InfoPanelSide::Right,
+                _ => InfoPanelSide::Left,
+            };
+            assert_eq!(candidate.side, expected_side, "{position:?}");
+            assert_eq!(candidate.mode, mode_with_columns(expected_columns));
+            assert_eq!(candidate.panel_w, widths[expected_columns - 1]);
+            assert!(candidate.preserved, "the preview keeps its place");
+            assert_eq!(candidate.layout, base);
+            assert_eq!(
+                candidate.panel_x,
+                match position {
+                    InfoPanelPosition::Right => base.pos_x + base.preview_w as i32,
+                    _ => base.pos_x - candidate.panel_w,
+                }
+            );
+        }
+    }
+
+    /// Even one column can be wider than the border beside a preview, so the preview itself is
+    /// made smaller — keeping the edge away from the panel where it stood — until the panel
+    /// fits, rather than moving the preview across the pointer.
+    #[test]
+    fn a_fixed_vertical_panel_shrinks_the_preview_when_one_column_still_does_not_fit() {
+        for position in [InfoPanelPosition::Right, InfoPanelPosition::Left] {
+            let mut context = panel_context(
+                position,
+                InfoPanelMode::SingleLine,
+                InfoPanelMode::FiveColumns,
+            );
+            context.items = vec!["Kind: Image".to_string()];
+            context.detail = context.items.join(" · ");
+            let panel_w = panel_width_at_columns(&context, 1);
+            assert!(
+                panel_w < 320,
+                "the one column panel must leave room to shrink"
+            );
+            let base = match position {
+                InfoPanelPosition::Right => preview(1600, 200, 300, 300),
+                _ => preview(20, 200, 300, 300),
+            };
+            let candidate = resolve_info_panel(base, screen(), &context);
+            assert_eq!(candidate.mode, InfoPanelMode::OneColumn, "{position:?}");
+            assert!(!candidate.preserved);
+            assert_eq!(candidate.panel_w, panel_w);
+            assert!(candidate.panel_h <= base.preview_h as i32);
+            let expected_w = match position {
+                InfoPanelPosition::Right => 1920 - panel_w - base.pos_x,
+                _ => base.pos_x + base.preview_w as i32 - panel_w,
+            };
+            assert_eq!(candidate.layout.preview_w as i32, expected_w);
+            assert!(candidate.layout.preview_w < base.preview_w);
+            assert!(candidate.layout.preview_h < base.preview_h);
+            match position {
+                InfoPanelPosition::Right => {
+                    assert_eq!(candidate.layout.pos_x, base.pos_x);
+                    assert_eq!(
+                        candidate.panel_x,
+                        candidate.layout.pos_x + candidate.layout.preview_w as i32
+                    );
+                }
+                _ => {
+                    assert_eq!(
+                        candidate.layout.pos_x + candidate.layout.preview_w as i32,
+                        base.pos_x + base.preview_w as i32
+                    );
+                    assert_eq!(
+                        candidate.panel_x + candidate.panel_w,
+                        candidate.layout.pos_x
+                    );
+                }
+            }
+            match position {
+                InfoPanelPosition::Right => assert_eq!(candidate.panel_x + candidate.panel_w, 1920),
+                _ => assert_eq!(candidate.panel_x, 0),
+            }
+        }
+    }
+
+    /// The single line has no columns to narrow, so a border too narrow for it takes the same
+    /// preview shrink directly.
+    #[test]
+    fn a_fixed_single_line_vertical_panel_shrinks_the_preview_to_fit_the_border() {
+        let mut context = panel_context(
+            InfoPanelPosition::Right,
+            InfoPanelMode::SingleLine,
+            InfoPanelMode::SingleLine,
+        );
+        context.items = vec!["Kind: Image".to_string()];
+        context.detail = context.items.join(" · ");
+        let single_w =
+            cached_single_line_width(&context.title, &context.detail, context.dpi).clamp(1, 1920);
+        let base = preview(1600, 200, 300, 300);
+        let candidate = resolve_info_panel(base, screen(), &context);
+        assert_eq!(candidate.mode, InfoPanelMode::SingleLine);
+        assert_eq!(candidate.panel_w, single_w);
+        assert!(!candidate.preserved);
+        assert!(candidate.layout.preview_w < base.preview_w);
+        assert_eq!(candidate.layout.pos_x, base.pos_x);
+        assert!(candidate.panel_x + candidate.panel_w <= 1920);
+    }
+
+    /// The bug these narrowings fix: a preview planned to the right of the cursor on the right
+    /// border, or the left border's mirror, must not be pushed across the cursor by the panel's
+    /// reservation — that preview is dismissed on touch and re-shown forever.
+    #[test]
+    fn a_fixed_vertical_panel_never_pushes_the_preview_over_the_cursor() {
+        use crate::config::config::PreviewScale;
+        let bounds = screen();
+        let gap = logical_px(96, POINTER_STANDOFF_PIXELS);
+        let cases = [
+            (
+                InfoPanelPosition::Right,
+                InfoPanelMode::FiveColumns,
+                700,
+                500,
+            ),
+            (
+                InfoPanelPosition::Left,
+                InfoPanelMode::FiveColumns,
+                700,
+                500,
+            ),
+            (
+                InfoPanelPosition::Right,
+                InfoPanelMode::SingleLine,
+                700,
+                500,
+            ),
+            (InfoPanelPosition::Left, InfoPanelMode::SingleLine, 100, 500),
+        ];
+        for (position, vertical, cursor_x, cursor_y) in cases {
+            let placement = HoverPlacement {
+                orig_dims: (600, 400),
+                avoid: None,
+                follow_cursor: false,
+                bypass_placement: false,
+                preview_scale: PreviewScale::FitToScreen,
+                at_the_pointer_corner: false,
+            };
+            let base = compute_mouse_layout(cursor_x, cursor_y, placement, bounds, 96)
+                .expect("a base layout");
+            let context = panel_context(position, InfoPanelMode::SingleLine, vertical);
+            let layout = apply_info_panel_layout(base, bounds, Some(&context));
+            let (left, top) = (layout.pos_x, layout.pos_y);
+            let (right, bottom) = (
+                layout.pos_x + layout.preview_w as i32,
+                layout.pos_y + layout.preview_h as i32,
+            );
+            let clear = left >= cursor_x + gap
+                || right <= cursor_x - gap
+                || top >= cursor_y + gap
+                || bottom <= cursor_y - gap;
+            assert!(
+                clear,
+                "{position:?}/{vertical:?}: preview ({left},{top},{right},{bottom}) covers cursor ({cursor_x},{cursor_y})"
+            );
         }
     }
 
