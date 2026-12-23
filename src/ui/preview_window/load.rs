@@ -169,10 +169,12 @@ fn sized_picture(
         None => img,
     };
 
-    // Turned before it is resized, so the resample happens along the picture's own rows.
-    let img = oriented_image(img, orientation);
-
-    let (orig_width, orig_height) = img.dimensions();
+    // The shape it is drawn at is the stored shape with the orientation's turn applied; the
+    // 8-bit road resamples through that turn in one pass, without a native-size rotated copy.
+    // A picture whose samples are 16-bit or float is turned and resampled the old way.
+    let (stored_width, stored_height) = img.dimensions();
+    let (orig_width, orig_height) =
+        crate::formats::metadata::oriented_size(stored_width, stored_height, orientation);
     let (width, height) = match cache_key {
         Some(key) => (key.width, key.height),
         None => scale_dimensions(
@@ -188,7 +190,13 @@ fn sized_picture(
     // `Rgba32FImage` of `source_width × target_height` that put a 24 MP preview's peak at 209 MB
     // for an 11.9 MB frame; the result is already the BGRA the frame is composed in (see
     // `picture_resize`).
-    let bgra = resize_picture_to_bgra(&img, width, height);
+    let bgra = match resize_picture_oriented_to_bgra(&img, orientation, width, height) {
+        Some(bgra) => bgra,
+        None => {
+            let oriented = oriented_image(img, orientation);
+            resize_picture_to_bgra(&oriented, width, height)
+        }
+    };
     Some((bgra, width, height))
 }
 

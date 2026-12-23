@@ -149,36 +149,257 @@ fn resample_triangle<const CHANNELS: usize, const MODE: u8>(
         }
 
         let row_out = &mut out[y * out_row..(y + 1) * out_row];
-        for (x, column_span) in columns.iter().enumerate() {
-            let mut t0 = 0.0f32;
-            let mut t1 = 0.0f32;
-            let mut t2 = 0.0f32;
-            let mut t3 = 0.0f32;
-            for (index, &weight) in column_span.weights.iter().enumerate() {
-                let at = (column_span.first as usize + index) * 4;
-                t0 += row_buffer[at] * weight;
-                t1 += row_buffer[at + 1] * weight;
-                t2 += row_buffer[at + 2] * weight;
-                t3 += row_buffer[at + 3] * weight;
-            }
-            let [a, b, c, d] = [
-                clamp_round(t0),
-                clamp_round(t1),
-                clamp_round(t2),
-                clamp_round(t3),
-            ];
+        write_sampled_row::<MODE>(&row_buffer, &columns, row_out);
+    }
 
-            let pixel = match MODE {
-                OUT_BGRA_RGB => [c, b, a, 255],
-                OUT_BGRA_RGBA => [c, b, a, d],
-                OUT_BGRA_LUMA => [a, a, a, 255],
-                OUT_BGRA_LUMA_ALPHA => [a, a, a, b],
-                _ => [a, b, c, d],
-            };
-            row_out[x * 4..x * 4 + 4].copy_from_slice(&pixel);
+    out
+}
+
+/// The channels of one destination pixel as `MODE` writes them, from the four f32 channels the
+/// two passes accumulated; the mapping every mode applies is the one `image`'s pixels and
+/// `into_rgba8` apply to the same channels.
+#[inline(always)]
+fn output_pixel<const MODE: u8>([a, b, c, d]: [u8; 4]) -> [u8; 4] {
+    match MODE {
+        OUT_BGRA_RGB => [c, b, a, 255],
+        OUT_BGRA_RGBA => [c, b, a, d],
+        OUT_BGRA_LUMA => [a, a, a, 255],
+        OUT_BGRA_LUMA_ALPHA => [a, a, a, b],
+        _ => [a, b, c, d],
+    }
+}
+
+/// The horizontal pass of one destination row: the row buffer holds one `(f32 × 4)` value per
+/// oriented source column, and `columns` says which of them each destination pixel takes.
+fn write_sampled_row<const MODE: u8>(row_buffer: &[f32], columns: &[Span], row_out: &mut [u8]) {
+    for (x, column_span) in columns.iter().enumerate() {
+        let mut t0 = 0.0f32;
+        let mut t1 = 0.0f32;
+        let mut t2 = 0.0f32;
+        let mut t3 = 0.0f32;
+        for (index, &weight) in column_span.weights.iter().enumerate() {
+            let at = (column_span.first as usize + index) * 4;
+            t0 += row_buffer[at] * weight;
+            t1 += row_buffer[at + 1] * weight;
+            t2 += row_buffer[at + 2] * weight;
+            t3 += row_buffer[at + 3] * weight;
+        }
+        let pixel = output_pixel::<MODE>([
+            clamp_round(t0),
+            clamp_round(t1),
+            clamp_round(t2),
+            clamp_round(t3),
+        ]);
+        row_out[x * 4..x * 4 + 4].copy_from_slice(&pixel);
+    }
+}
+
+/// Where an oriented pixel `(xo, yo)` came from in the stored picture of `width × height`:
+/// the EXIF orientation's inverse mapping, the one `image`'s `fliph`/`flipv`/`rotate90`/
+/// `rotate180`/`rotate270` apply in `oriented_image`.
+#[inline(always)]
+fn oriented_to_stored(xo: u32, yo: u32, width: u32, height: u32, orientation: u8) -> (u32, u32) {
+    match orientation {
+        2 => (width - 1 - xo, yo),
+        3 => (width - 1 - xo, height - 1 - yo),
+        4 => (xo, height - 1 - yo),
+        5 => (yo, xo),
+        6 => (yo, height - 1 - xo),
+        7 => (width - 1 - yo, height - 1 - xo),
+        8 => (width - 1 - yo, xo),
+        _ => (xo, yo),
+    }
+}
+
+/// One stored row added into the oriented row buffer with `weight`, the stored columns mapped by
+/// a horizontal flip where the orientation asks for one. The additions into any one column happen
+/// in the caller's increasing source-row order, just as `image`'s `vertical_sample` adds them one
+/// column at a time.
+fn add_oriented_row<const CHANNELS: usize>(
+    row_buffer: &mut [f32],
+    row: &[u8],
+    width: u32,
+    weight: f32,
+    flip_x: bool,
+) {
+    let width = width as usize;
+    let at = |xo: usize| if flip_x { width - 1 - xo } else { xo };
+    match CHANNELS {
+        1 => {
+            for xo in 0..width {
+                row_buffer[xo * 4] += row[at(xo)] as f32 * weight;
+            }
+        }
+        2 => {
+            for xo in 0..width {
+                let sample = at(xo) * 2;
+                let into = xo * 4;
+                row_buffer[into] += row[sample] as f32 * weight;
+                row_buffer[into + 1] += row[sample + 1] as f32 * weight;
+            }
+        }
+        3 => {
+            for xo in 0..width {
+                let sample = at(xo) * 3;
+                let into = xo * 4;
+                row_buffer[into] += row[sample] as f32 * weight;
+                row_buffer[into + 1] += row[sample + 1] as f32 * weight;
+                row_buffer[into + 2] += row[sample + 2] as f32 * weight;
+            }
+        }
+        _ => {
+            for xo in 0..width {
+                let sample = at(xo) * 4;
+                let into = xo * 4;
+                row_buffer[into] += row[sample] as f32 * weight;
+                row_buffer[into + 1] += row[sample + 1] as f32 * weight;
+                row_buffer[into + 2] += row[sample + 2] as f32 * weight;
+                row_buffer[into + 3] += row[sample + 3] as f32 * weight;
+            }
+        }
+    }
+}
+
+/// An oriented picture resampled in one streaming pass: the Triangle filter of
+/// `resample_triangle`, with the stored picture's pixels read through the orientation's inverse
+/// map instead of through a full-size rotated copy. The oriented row is the vertical pass's
+/// buffer, so the peak is the stored decode plus the BGRA frame — no rotated native picture.
+fn resample_oriented_triangle<const CHANNELS: usize, const MODE: u8>(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    orientation: u8,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    if width == 0 || height == 0 || source_width == 0 || source_height == 0 {
+        return Vec::new();
+    }
+
+    let transposed = (5..=8).contains(&orientation);
+    let (oriented_width, oriented_height) = if transposed {
+        (source_height, source_width)
+    } else {
+        (source_width, source_height)
+    };
+    if width == oriented_width && height == oriented_height {
+        return copy_oriented_to_bgra::<CHANNELS, MODE>(
+            source,
+            source_width,
+            source_height,
+            orientation,
+            oriented_width,
+            oriented_height,
+        );
+    }
+
+    let rows = spans(oriented_height, height);
+    let columns = spans(oriented_width, width);
+    let stride = source_width as usize * CHANNELS;
+    let mut row_buffer = vec![0.0f32; oriented_width as usize * 4];
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let out_row = width as usize * 4;
+
+    if !transposed {
+        let flip_x = matches!(orientation, 2 | 3);
+        let flip_y = matches!(orientation, 3 | 4);
+        for (y, row_span) in rows.iter().enumerate() {
+            row_buffer.fill(0.0);
+            for (index, &weight) in row_span.weights.iter().enumerate() {
+                let yo = row_span.first + index as u32;
+                let sy = if flip_y { source_height - 1 - yo } else { yo };
+                let row = &source[sy as usize * stride..][..stride];
+                add_oriented_row::<CHANNELS>(&mut row_buffer, row, oriented_width, weight, flip_x);
+            }
+            write_sampled_row::<MODE>(
+                &row_buffer,
+                &columns,
+                &mut out[y * out_row..(y + 1) * out_row],
+            );
+        }
+    } else {
+        // The oriented rows are stored columns: the vertical pass walks one stored row per
+        // oriented column and adds the span's few adjacent columns in increasing order, so each
+        // stored row is read once in cache order and every channel is summed in the crate's own
+        // i-increasing order.
+        let flip_sx = matches!(orientation, 7 | 8);
+        let flip_sy = matches!(orientation, 6 | 7);
+        for (y, row_span) in rows.iter().enumerate() {
+            row_buffer.fill(0.0);
+            for xo in 0..oriented_width {
+                let sy = if flip_sy { source_height - 1 - xo } else { xo };
+                let row = &source[sy as usize * stride..][..stride];
+                let mut t0 = 0.0f32;
+                let mut t1 = 0.0f32;
+                let mut t2 = 0.0f32;
+                let mut t3 = 0.0f32;
+                for (index, &weight) in row_span.weights.iter().enumerate() {
+                    let yo = row_span.first + index as u32;
+                    let sx = if flip_sx { source_width - 1 - yo } else { yo };
+                    let sample = &row[sx as usize * CHANNELS..];
+                    match CHANNELS {
+                        1 => t0 += sample[0] as f32 * weight,
+                        2 => {
+                            t0 += sample[0] as f32 * weight;
+                            t1 += sample[1] as f32 * weight;
+                        }
+                        3 => {
+                            t0 += sample[0] as f32 * weight;
+                            t1 += sample[1] as f32 * weight;
+                            t2 += sample[2] as f32 * weight;
+                        }
+                        _ => {
+                            t0 += sample[0] as f32 * weight;
+                            t1 += sample[1] as f32 * weight;
+                            t2 += sample[2] as f32 * weight;
+                            t3 += sample[3] as f32 * weight;
+                        }
+                    }
+                }
+                let at = xo as usize * 4;
+                row_buffer[at] = t0;
+                row_buffer[at + 1] = t1;
+                row_buffer[at + 2] = t2;
+                row_buffer[at + 3] = t3;
+            }
+            write_sampled_row::<MODE>(
+                &row_buffer,
+                &columns,
+                &mut out[y * out_row..(y + 1) * out_row],
+            );
         }
     }
 
+    out
+}
+
+/// An oriented picture whose box is its own size: every pixel copied through the orientation into
+/// the BGRA frame with no float pass at all (the answer `into_rgba8` and the BGRA swap gave the
+/// rotated picture). `width` and `height` are the oriented dimensions.
+fn copy_oriented_to_bgra<const CHANNELS: usize, const MODE: u8>(
+    source: &[u8],
+    source_width: u32,
+    source_height: u32,
+    orientation: u8,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    for yo in 0..height {
+        for xo in 0..width {
+            let (sx, sy) = oriented_to_stored(xo, yo, source_width, source_height, orientation);
+            let sample = &source[(sy as usize * source_width as usize + sx as usize) * CHANNELS..];
+            let channels = match CHANNELS {
+                1 => [sample[0], 0, 0, 0],
+                2 => [sample[0], sample[1], 0, 0],
+                3 => [sample[0], sample[1], sample[2], 0],
+                _ => [sample[0], sample[1], sample[2], sample[3]],
+            };
+            let pixel = output_pixel::<MODE>(channels);
+            let at = (yo as usize * width as usize + xo as usize) * 4;
+            out[at..at + 4].copy_from_slice(&pixel);
+        }
+    }
     out
 }
 
@@ -274,6 +495,61 @@ pub(crate) fn resize_picture_to_bgra(
             rgba
         }
     }
+}
+
+/// The BGRA frame an 8-bit picture becomes when turned the way `orientation` says and resampled
+/// to `width × height` in one pass, without the native-size rotated copy `oriented_image` makes.
+///
+/// `None` is a picture variant this does not handle natively (a 16-bit or float picture), which the
+/// caller turns and resamples the old way; an orientation outside the EXIF table is the identity.
+pub(crate) fn resize_picture_oriented_to_bgra(
+    image: &image::DynamicImage,
+    orientation: u8,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    use image::DynamicImage;
+
+    if orientation <= 1 || orientation > 8 {
+        return Some(resize_picture_to_bgra(image, width, height));
+    }
+
+    let buffer = match image {
+        DynamicImage::ImageRgb8(buffer) => resample_oriented_triangle::<3, OUT_BGRA_RGB>(
+            buffer.as_raw(),
+            buffer.width(),
+            buffer.height(),
+            orientation,
+            width,
+            height,
+        ),
+        DynamicImage::ImageRgba8(buffer) => resample_oriented_triangle::<4, OUT_BGRA_RGBA>(
+            buffer.as_raw(),
+            buffer.width(),
+            buffer.height(),
+            orientation,
+            width,
+            height,
+        ),
+        DynamicImage::ImageLuma8(buffer) => resample_oriented_triangle::<1, OUT_BGRA_LUMA>(
+            buffer.as_raw(),
+            buffer.width(),
+            buffer.height(),
+            orientation,
+            width,
+            height,
+        ),
+        DynamicImage::ImageLumaA8(buffer) => resample_oriented_triangle::<2, OUT_BGRA_LUMA_ALPHA>(
+            buffer.as_raw(),
+            buffer.width(),
+            buffer.height(),
+            orientation,
+            width,
+            height,
+        ),
+        _ => return None,
+    };
+    Some(buffer)
 }
 
 /// An RGBA picture resampled to `width × height` with the same Triangle filter and arithmetic
@@ -442,6 +718,63 @@ mod tests {
                 before,
                 "BGRA {source_width}x{source_height} -> {width}x{height}"
             );
+        }
+    }
+
+    /// The picture `oriented_image` would have turned, turned by the crate's own operations so the
+    /// parity test compares against exactly the bytes the old road composed.
+    fn the_crates_oriented(image: &image::DynamicImage, orientation: u8) -> image::DynamicImage {
+        match orientation {
+            2 => image.fliph(),
+            3 => image.rotate180(),
+            4 => image.flipv(),
+            5 => image.rotate90().fliph(),
+            6 => image.rotate90(),
+            7 => image.rotate90().flipv(),
+            8 => image.rotate270(),
+            _ => image.clone(),
+        }
+    }
+
+    #[test]
+    fn the_streaming_oriented_resample_is_the_crates_own_bytes_for_all_eight_orientations() {
+        let (source_width, source_height) = (13u32, 9u32);
+        for orientation in 1..=8u8 {
+            let transposed = (5..=8).contains(&orientation);
+            let (oriented_width, oriented_height) = if transposed {
+                (source_height, source_width)
+            } else {
+                (source_width, source_height)
+            };
+            let boxes = [(oriented_width, oriented_height), (5, 7), (17, 11), (1, 3)];
+            for &(width, height) in &boxes {
+                for channels in [1usize, 2, 3, 4] {
+                    let raw = samples(source_width, source_height, channels);
+                    let image = match channels {
+                        1 => image::DynamicImage::ImageLuma8(
+                            image::GrayImage::from_raw(source_width, source_height, raw).unwrap(),
+                        ),
+                        2 => image::DynamicImage::ImageLumaA8(
+                            image::GrayAlphaImage::from_raw(source_width, source_height, raw)
+                                .unwrap(),
+                        ),
+                        3 => image::DynamicImage::ImageRgb8(
+                            image::RgbImage::from_raw(source_width, source_height, raw).unwrap(),
+                        ),
+                        _ => image::DynamicImage::ImageRgba8(
+                            image::RgbaImage::from_raw(source_width, source_height, raw).unwrap(),
+                        ),
+                    };
+                    let expected =
+                        the_crates_bgra(&the_crates_oriented(&image, orientation), width, height);
+                    let got = resize_picture_oriented_to_bgra(&image, orientation, width, height)
+                        .expect("an 8-bit picture takes the fused orientation road");
+                    assert_eq!(
+                        got, expected,
+                        "orientation {orientation} channels {channels} {width}x{height}"
+                    );
+                }
+            }
         }
     }
 

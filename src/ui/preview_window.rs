@@ -365,7 +365,9 @@ pub(crate) use image_cache::trim_image_cache;
 pub(crate) use media_data::clear_video_geometry_cache;
 pub(crate) use media_types::PreviewMessage;
 pub(crate) use mpv_resident::shut_down_the_resident;
-pub(crate) use picture_resize::{resize_bgra_pixels, resize_picture_to_bgra, resize_rgba_image};
+pub(crate) use picture_resize::{
+    resize_bgra_pixels, resize_picture_oriented_to_bgra, resize_picture_to_bgra, resize_rgba_image,
+};
 pub(crate) use pin_chrome_layout::note_the_pointer_near_a_pin;
 pub(crate) use pin_drag::publish_pin_media_press;
 pub(crate) use pin_lifecycle::band_place;
