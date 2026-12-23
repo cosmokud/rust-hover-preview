@@ -212,7 +212,12 @@ impl AppConfig {
         ini.set(
             CONFIG_SECTION,
             "hover_info_panel_vertical",
-            Some(self.hover_info_panel_vertical.as_str().to_string()),
+            Some(
+                self.hover_info_panel_vertical
+                    .for_vertical()
+                    .as_str()
+                    .to_string(),
+            ),
         );
         ini.set(
             CONFIG_SECTION,
@@ -1045,10 +1050,11 @@ impl AppConfig {
                 self.hover_chrome_bar = style;
             } else if let Some(mode) = InfoPanelMode::from_str(&value) {
                 // A file written when the panel was called `Preview Footer` names its mode
-                // directly in `hover_chrome_bar`; it opens as the same panel on both sides.
+                // directly in `hover_chrome_bar`; it opens as the same panel on both sides, the
+                // vertical side taking its column form since it no longer lists `Single Line`.
                 self.hover_chrome_bar = HoverChromeBar::InfoPanel;
                 self.hover_info_panel_horizontal = mode;
-                self.hover_info_panel_vertical = mode;
+                self.hover_info_panel_vertical = mode.for_vertical();
             }
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_panel_position") {
@@ -1063,7 +1069,7 @@ impl AppConfig {
         }
         if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_panel_vertical") {
             if let Some(mode) = InfoPanelMode::from_str(&value) {
-                self.hover_info_panel_vertical = mode;
+                self.hover_info_panel_vertical = mode.for_vertical();
             }
         }
         if let Ok(Some(value)) =

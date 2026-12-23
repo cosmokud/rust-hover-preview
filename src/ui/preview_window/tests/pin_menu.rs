@@ -678,6 +678,7 @@ fn copy_details_with_nothing_to_say_answers_nothing() {
 #[test]
 fn a_right_click_on_the_info_panel_holds_copy_details_above_the_pins_rows() {
     let _room = the_room_to_itself();
+    let _config_file = crate::config::config::ConfigFolderOfItsOwn::take();
     let _config = InfoPanelPutBack::put(crate::config::config::HoverInfoMode::Standard);
     let _put_back = PutBack(take_pin_for_a_test());
     let _kind = MediaKindPutBack::put(MediaType::StaticImage);

@@ -2471,6 +2471,7 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
                 "AUDIO_SCALE_CHOICES" => AUDIO_SCALE_CHOICES.len() as u16,
                 "InfoPanelPosition::ALL" => InfoPanelPosition::ALL.len() as u16,
                 "InfoPanelMode::ALL" => InfoPanelMode::ALL.len() as u16,
+                "InfoPanelMode::VERTICAL" => InfoPanelMode::VERTICAL.len() as u16,
                 _ => return None,
             });
         }
@@ -4389,9 +4390,10 @@ fn only_the_engine_in_force_carries_a_bullet() {
 /// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
 /// `Chrome Bar (Transparent)`, the `Info Panel` submenu and `None`, marked as the default.
 /// `Info Panel` holds `Persist in Pin Mode` (unchecked by default) above `Position`
-/// (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above `Columns`, whose `Horizontal` and
-/// `Vertical` halves each list `Single Line`, `One Column`, `Two Columns`, `Three Columns`,
-/// `Four Columns` and `Five Columns`. `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
+/// (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above `Columns`, whose `Horizontal` half
+/// lists `Single Line`, `One Column`, `Two Columns`, `Three Columns`, `Four Columns` and
+/// `Five Columns`, and whose `Vertical` half lists only `One Column` … `Five Columns`.
+/// `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
 /// itself no longer carries an `Info` row.
 #[test]
 fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
@@ -4448,8 +4450,8 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         }
     }
 
-    fn mode_ids(base: u16) -> Vec<u16> {
-        (0..6u16).map(|index| base + index).collect()
+    fn mode_ids(base: u16, count: u16) -> Vec<u16> {
+        (0..count).map(|index| base + index).collect()
     }
 
     let defaults = crate::config::config::AppConfig::default();
@@ -4548,9 +4550,24 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         None
     );
     for (index, mode) in InfoPanelMode::ALL.iter().copied().enumerate() {
-        assert_eq!(info_panel_mode_at(index as u16), Some(mode));
+        assert_eq!(info_panel_mode_at(true, index as u16), Some(mode));
     }
-    assert_eq!(info_panel_mode_at(InfoPanelMode::ALL.len() as u16), None);
+    assert_eq!(
+        info_panel_mode_at(true, InfoPanelMode::ALL.len() as u16),
+        None
+    );
+    for (index, mode) in InfoPanelMode::VERTICAL.iter().copied().enumerate() {
+        assert_eq!(info_panel_mode_at(false, index as u16), Some(mode));
+    }
+    assert_eq!(
+        info_panel_mode_at(false, InfoPanelMode::VERTICAL.len() as u16),
+        None
+    );
+    assert_eq!(
+        info_panel_mode_at(false, 0),
+        Some(InfoPanelMode::OneColumn),
+        "the vertical submenu opens on one column now that Single Line is gone"
+    );
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -4661,7 +4678,7 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     );
     assert_radio(
         horizontal,
-        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE),
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE, 6),
         0,
         "Info Panel horizontal columns",
     );
@@ -4669,18 +4686,18 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     assert_eq!(
         rows_of(vertical),
         vec![
-            Some("Single Line".to_string()),
             Some("One Column".to_string()),
             Some("Two Columns".to_string()),
             Some("Three Columns".to_string()),
             Some("Four Columns".to_string()),
             Some("Five Columns".to_string()),
-        ]
+        ],
+        "the vertical side lists only the column arrangements"
     );
     assert_radio(
         vertical,
-        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE),
-        1,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, 5),
+        0,
         "Info Panel vertical columns",
     );
 
@@ -4773,15 +4790,15 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     let panel_horizontal = submenu_named(panel_columns, "Horizontal").expect("Horizontal");
     assert_radio(
         panel_horizontal,
-        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE),
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE, 6),
         2,
         "Info Panel horizontal columns",
     );
     let panel_vertical = submenu_named(panel_columns, "Vertical").expect("Vertical");
     assert_radio(
         panel_vertical,
-        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE),
-        3,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, 5),
+        2,
         "Info Panel vertical columns",
     );
     let _ = unsafe { DestroyMenu(panel_menu) };

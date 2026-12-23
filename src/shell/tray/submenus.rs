@@ -674,10 +674,13 @@ pub(super) fn info_panel_position_at(index: u16) -> Option<InfoPanelPosition> {
     InfoPanelPosition::ALL.get(index as usize).copied()
 }
 
-/// The `Info Panel -> Columns` mode a row index stands for (see
+/// The `Info Panel -> Columns` mode a row index stands for on one side, `horizontal` for the
+/// top/bottom half and vertical for the left/right half (see
 /// `ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE` and `ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE`).
-pub(super) fn info_panel_mode_at(index: u16) -> Option<InfoPanelMode> {
-    InfoPanelMode::ALL.get(index as usize).copied()
+pub(super) fn info_panel_mode_at(horizontal: bool, index: u16) -> Option<InfoPanelMode> {
+    InfoPanelMode::offered(horizontal)
+        .get(index as usize)
+        .copied()
 }
 
 /// The `Information` submenu: `Verbosity` — whose `Hover Preview` and `Pin Mode` halves say how
@@ -687,8 +690,8 @@ pub(super) fn info_panel_mode_at(index: u16) -> Option<InfoPanelMode> {
 /// choice: whichever row is picked, the rest are unchecked (see `HoverInfoMode`, `HoverChromeBar`
 /// and `InfoPanelStyle`). The `Info Panel` submenu holds its `Persist in Pin Mode` switch at the
 /// top, then `Position` (`Best`, `Top`, `Bottom`, `Left`, `Right`) above its `Columns`, whose
-/// `Horizontal` and `Vertical` halves each list the panel arrangements (`Single Line`,
-/// `One Column` … `Five Columns`).
+/// `Horizontal` half lists the panel arrangements (`Single Line`, `One Column` … `Five Columns`)
+/// and whose `Vertical` half lists only the columns (`One Column` … `Five Columns`).
 pub(super) fn append_information_menu(
     parent: HMENU,
     pin_info_mode: PinInfoMode,
@@ -851,7 +854,8 @@ pub(super) fn append_information_menu(
         } else {
             ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
         };
-        for (index, choice) in InfoPanelMode::ALL.iter().copied().enumerate() {
+        let offered = InfoPanelMode::offered(horizontal);
+        for (index, choice) in offered.iter().copied().enumerate() {
             append_labeled_item(
                 mode_menu,
                 MF_STRING,
@@ -859,7 +863,12 @@ pub(super) fn append_information_menu(
                 &info_panel_mode_label(choice),
             );
         }
-        let active_mode = InfoPanelMode::ALL
+        let active = if horizontal {
+            active
+        } else {
+            active.for_vertical()
+        };
+        let active_mode = offered
             .iter()
             .position(|choice| *choice == active)
             .unwrap_or(0) as u16;
@@ -867,7 +876,7 @@ pub(super) fn append_information_menu(
             CheckMenuRadioItem(
                 mode_menu,
                 base as u32,
-                (base + InfoPanelMode::ALL.len() as u16 - 1) as u32,
+                (base + offered.len() as u16 - 1) as u32,
                 (base + active_mode) as u32,
                 MF_BYCOMMAND.0,
             )

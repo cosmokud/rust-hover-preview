@@ -440,18 +440,18 @@ unsafe extern "system" fn tray_window_proc(
                         .contains(&cmd) =>
                     {
                         if let Some(mode) =
-                            info_panel_mode_at(cmd - ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE)
+                            info_panel_mode_at(true, cmd - ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE)
                         {
                             set_hover_info_panel_mode(true, mode);
                         }
                     }
                     cmd if (ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
                         ..ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
-                            + InfoPanelMode::ALL.len() as u16)
+                            + InfoPanelMode::VERTICAL.len() as u16)
                         .contains(&cmd) =>
                     {
                         if let Some(mode) =
-                            info_panel_mode_at(cmd - ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE)
+                            info_panel_mode_at(false, cmd - ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE)
                         {
                             set_hover_info_panel_mode(false, mode);
                         }

@@ -1449,7 +1449,7 @@ pub enum InfoPanelMode {
 }
 
 impl InfoPanelMode {
-    /// The modes in the order the tray lists them.
+    /// The modes in the order the tray lists them on the horizontal (top/bottom) side.
     pub const ALL: [InfoPanelMode; 6] = [
         Self::SingleLine,
         Self::OneColumn,
@@ -1458,6 +1458,35 @@ impl InfoPanelMode {
         Self::FourColumns,
         Self::FiveColumns,
     ];
+
+    /// The modes the vertical (left/right) side offers: every column arrangement. `Single Line`
+    /// is the horizontal side's own line across the preview's width, so it is not listed there.
+    pub const VERTICAL: [InfoPanelMode; 5] = [
+        Self::OneColumn,
+        Self::TwoColumns,
+        Self::ThreeColumns,
+        Self::FourColumns,
+        Self::FiveColumns,
+    ];
+
+    /// The modes the tray lists on one side: `horizontal` picks every mode, vertical only the
+    /// column arrangements.
+    pub fn offered(horizontal: bool) -> &'static [InfoPanelMode] {
+        if horizontal {
+            &Self::ALL
+        } else {
+            &Self::VERTICAL
+        }
+    }
+
+    /// The mode as the vertical side offers it: a vertical setting naming `Single Line` settles
+    /// to one column, the first arrangement the vertical side lists.
+    pub fn for_vertical(self) -> Self {
+        match self {
+            Self::SingleLine => Self::OneColumn,
+            mode => mode,
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {

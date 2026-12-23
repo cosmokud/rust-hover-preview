@@ -1001,7 +1001,7 @@ pub(in super::super) fn set_hover_info_panel_mode(horizontal: bool, mode: InfoPa
             if horizontal {
                 config.hover_info_panel_horizontal = mode;
             } else {
-                config.hover_info_panel_vertical = mode;
+                config.hover_info_panel_vertical = mode.for_vertical();
             }
         },
         &[PreviewMessage::Refresh],

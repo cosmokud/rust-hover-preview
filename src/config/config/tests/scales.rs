@@ -2145,6 +2145,8 @@ fn reads_hover_information_from_its_own_keys() {
             "{} read back as its horizontal mode",
             mode.as_str()
         );
+    }
+    for mode in InfoPanelMode::VERTICAL {
         ini.set(
             CONFIG_SECTION,
             "hover_info_panel_vertical",
@@ -2157,6 +2159,16 @@ fn reads_hover_information_from_its_own_keys() {
             mode.as_str()
         );
     }
+    ini.set(
+        CONFIG_SECTION,
+        "hover_info_panel_vertical",
+        Some("single_line".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).hover_info_panel_vertical,
+        InfoPanelMode::OneColumn,
+        "the vertical side no longer lists Single Line, so it settles to one column"
+    );
 
     for position in InfoPanelPosition::ALL {
         ini.set(
@@ -2202,6 +2214,21 @@ fn reads_hover_information_from_its_own_keys() {
     assert_eq!(
         legacy.hover_info_panel_vertical,
         InfoPanelMode::ThreeColumns
+    );
+    legacy_ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_bar",
+        Some("preview_footer_single_line".to_string()),
+    );
+    let legacy_single = read_file(&mut legacy_ini);
+    assert_eq!(
+        legacy_single.hover_info_panel_horizontal,
+        InfoPanelMode::SingleLine
+    );
+    assert_eq!(
+        legacy_single.hover_info_panel_vertical,
+        InfoPanelMode::OneColumn,
+        "the legacy single line settles to the vertical side's first arrangement"
     );
 
     ini.set(
@@ -2380,8 +2407,10 @@ fn the_pin_info_setting_survives_a_write_and_a_read() {
 /// `Preview Footer` spellings still name their modes.
 #[test]
 fn every_info_panel_mode_and_position_survives_a_write_and_a_read() {
+    assert!(!InfoPanelMode::VERTICAL.contains(&InfoPanelMode::SingleLine));
     for mode in InfoPanelMode::ALL {
         assert_eq!(InfoPanelMode::from_str(mode.as_str()), Some(mode));
+        let vertical = mode.for_vertical();
         let config = AppConfig {
             hover_chrome_bar: HoverChromeBar::InfoPanel,
             hover_info_panel_horizontal: mode,
@@ -2395,16 +2424,16 @@ fn every_info_panel_mode_and_position_survives_a_write_and_a_read() {
             mode.as_str()
         );
         assert!(
-            written.contains(&format!("hover_info_panel_vertical={}", mode.as_str())),
+            written.contains(&format!("hover_info_panel_vertical={}", vertical.as_str())),
             "the written file names {} vertically",
-            mode.as_str()
+            vertical.as_str()
         );
         let mut ini = Ini::new();
         ini.read(written).expect("a written file reads back");
         let read = read_file(&mut ini);
         assert_eq!(read.hover_chrome_bar, HoverChromeBar::InfoPanel);
         assert_eq!(read.hover_info_panel_horizontal, mode);
-        assert_eq!(read.hover_info_panel_vertical, mode);
+        assert_eq!(read.hover_info_panel_vertical, vertical);
     }
 
     for position in InfoPanelPosition::ALL {
