@@ -1354,7 +1354,7 @@ pub const DEFAULT_PIN_OPEN_KEY: &str = "enter";
 ///
 /// How much a pinned window's caption says after the file's name: nothing but the name, the
 /// facts a file list would show, or those and the facts read out of the file itself (see
-/// `Pin Mode -> Info`).
+/// `Information -> Verbosity -> Pin Mode`).
 ///
 /// It is the caption's own business rather than the file's: the same file pinned says its name
 /// and its size, or its name alone, at the user's taste — and the mode is read on every paint of
@@ -1394,6 +1394,308 @@ impl PinInfoMode {
 /// otherwise: the standard set of facts, so a caption says what the file is and how large it is
 /// without being asked.
 pub const DEFAULT_PIN_INFO_MODE: PinInfoMode = PinInfoMode::Standard;
+
+/// How much a hover preview's chrome bar or footer says after the file's name: the standard
+/// set of facts, the verbose set, or the verbose set with everything the file states about
+/// itself (see `Information -> Verbosity -> Hover Preview`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverInfoMode {
+    /// The file's kind, size, a film's length and the picture's or film's own shape.
+    Standard,
+    /// The same, and what more the file states: aspect ratio, film codec and pace, picture
+    /// pixel format, an EXIF summary, and the modified date.
+    Verbose,
+    /// The same, and the file's creation and access dates plus the metadata rows of every
+    /// enabled metadata family. Shown as `More Verbose` in the tray.
+    ExtremelyDetailed,
+}
+
+impl HoverInfoMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Verbose => "verbose",
+            Self::ExtremelyDetailed => "extremely_detailed",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no mode.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" | "default" | "normal" => Some(Self::Standard),
+            "verbose" | "full" | "detailed" => Some(Self::Verbose),
+            "extremely_detailed" | "extremely detailed" | "extremely-detailed" | "extreme"
+            | "max" => Some(Self::ExtremelyDetailed),
+            _ => None,
+        }
+    }
+}
+
+/// What a hover preview shows in its chrome bar unless the configuration says otherwise:
+/// the standard set of facts.
+pub const DEFAULT_HOVER_INFO_MODE: HoverInfoMode = HoverInfoMode::Standard;
+
+/// How a hover preview's `Info Panel` arranges the file's details beside or around the
+/// preview: one line separated by ` · `, or one to five columns (see `Information -> Info Panel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InfoPanelMode {
+    /// One line: the file's name and facts on a single line, written like the chrome bar.
+    SingleLine,
+    OneColumn,
+    TwoColumns,
+    ThreeColumns,
+    FourColumns,
+    FiveColumns,
+}
+
+impl InfoPanelMode {
+    /// The modes in the order the tray lists them on the horizontal (top/bottom) side.
+    pub const ALL: [InfoPanelMode; 6] = [
+        Self::SingleLine,
+        Self::OneColumn,
+        Self::TwoColumns,
+        Self::ThreeColumns,
+        Self::FourColumns,
+        Self::FiveColumns,
+    ];
+
+    /// The modes the vertical (left/right) side offers: every column arrangement. `Single Line`
+    /// is the horizontal side's own line across the preview's width, so it is not listed there.
+    pub const VERTICAL: [InfoPanelMode; 5] = [
+        Self::OneColumn,
+        Self::TwoColumns,
+        Self::ThreeColumns,
+        Self::FourColumns,
+        Self::FiveColumns,
+    ];
+
+    /// The modes the tray lists on one side: `horizontal` picks every mode, vertical only the
+    /// column arrangements.
+    pub fn offered(horizontal: bool) -> &'static [InfoPanelMode] {
+        if horizontal {
+            &Self::ALL
+        } else {
+            &Self::VERTICAL
+        }
+    }
+
+    /// The mode as the vertical side offers it: a vertical setting naming `Single Line` settles
+    /// to one column, the first arrangement the vertical side lists.
+    pub fn for_vertical(self) -> Self {
+        match self {
+            Self::SingleLine => Self::OneColumn,
+            mode => mode,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleLine => "single_line",
+            Self::OneColumn => "one_column",
+            Self::TwoColumns => "two_columns",
+            Self::ThreeColumns => "three_columns",
+            Self::FourColumns => "four_columns",
+            Self::FiveColumns => "five_columns",
+        }
+    }
+
+    /// How many columns the columns mode flows its facts into; `None` for the single line.
+    pub fn columns(self) -> Option<usize> {
+        match self {
+            Self::SingleLine => None,
+            Self::OneColumn => Some(1),
+            Self::TwoColumns => Some(2),
+            Self::ThreeColumns => Some(3),
+            Self::FourColumns => Some(4),
+            Self::FiveColumns => Some(5),
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no panel mode. The
+    /// `preview_footer_*` spellings are the earlier `Preview Footer` names, kept readable so a
+    /// file written before the panel was renamed still opens on the mode it chose.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "single_line"
+            | "single-line"
+            | "single line"
+            | "preview_footer_single_line"
+            | "footer_single_line"
+            | "line" => Some(Self::SingleLine),
+            "one_column"
+            | "one-column"
+            | "one column"
+            | "1_column"
+            | "1 column"
+            | "preview_footer_one_column"
+            | "footer_one_column" => Some(Self::OneColumn),
+            "two_columns"
+            | "two-columns"
+            | "two columns"
+            | "2_columns"
+            | "preview_footer_two_columns"
+            | "footer_two_columns" => Some(Self::TwoColumns),
+            "three_columns"
+            | "three-columns"
+            | "three columns"
+            | "3_columns"
+            | "preview_footer_three_columns"
+            | "footer_three_columns" => Some(Self::ThreeColumns),
+            "four_columns"
+            | "four-columns"
+            | "four columns"
+            | "4_columns"
+            | "preview_footer_four_columns"
+            | "footer_four_columns" => Some(Self::FourColumns),
+            "five_columns"
+            | "five-columns"
+            | "five columns"
+            | "5_columns"
+            | "preview_footer_five_columns"
+            | "footer_five_columns" => Some(Self::FiveColumns),
+            _ => None,
+        }
+    }
+}
+
+/// Where a hover preview's `Info Panel` is placed relative to the preview
+/// (see `Information -> Info Panel -> Position`). `Best` lets the layout pick the side that
+/// leaves the preview the most room; the other four name the side outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InfoPanelPosition {
+    Best,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl InfoPanelPosition {
+    /// The positions in the order the tray lists them.
+    pub const ALL: [InfoPanelPosition; 5] =
+        [Self::Best, Self::Top, Self::Bottom, Self::Left, Self::Right];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no position.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "best" | "default" | "auto" => Some(Self::Best),
+            "top" | "above" => Some(Self::Top),
+            "bottom" | "below" => Some(Self::Bottom),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Where an `Info Panel` goes unless the configuration says otherwise: the layout's own best
+/// side.
+pub const DEFAULT_INFO_PANEL_POSITION: InfoPanelPosition = InfoPanelPosition::Best;
+
+/// How the facts are arranged on the horizontal (top/bottom) side of the preview unless the
+/// configuration says otherwise: one line across the preview's width.
+pub const DEFAULT_INFO_PANEL_HORIZONTAL: InfoPanelMode = InfoPanelMode::SingleLine;
+
+/// How the facts are arranged on the vertical (left/right) side of the preview unless the
+/// configuration says otherwise: one column beside the preview.
+pub const DEFAULT_INFO_PANEL_VERTICAL: InfoPanelMode = InfoPanelMode::OneColumn;
+
+/// The whole `Info Panel` configuration: where the panel goes and how its facts are arranged on
+/// the horizontal (top/bottom) and vertical (left/right) sides of the preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InfoPanelStyle {
+    pub position: InfoPanelPosition,
+    pub horizontal: InfoPanelMode,
+    pub vertical: InfoPanelMode,
+}
+
+impl Default for InfoPanelStyle {
+    fn default() -> Self {
+        Self {
+            position: DEFAULT_INFO_PANEL_POSITION,
+            horizontal: DEFAULT_INFO_PANEL_HORIZONTAL,
+            vertical: DEFAULT_INFO_PANEL_VERTICAL,
+        }
+    }
+}
+
+/// Whether a hover preview's `Info Panel` stays in Pin Mode: off where the app starts, so pinning
+/// a preview takes its hover chrome down as it always has; on, the panel persists around the
+/// pinned preview and follows its updates (see `Information -> Info Panel -> Persist in Pin Mode`).
+pub const DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE: bool = false;
+
+/// What a hover preview is drawn with around its file name: an opaque title bar that takes
+/// room from the preview on top of it, a translucent chrome bar over the preview, an info panel
+/// carrying the file's name and facts beside or around it, or nothing at all (the default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverChromeBar {
+    /// A normal opaque title bar above the preview, without command buttons; the preview's
+    /// pixels are laid out below it, inside the same overall box.
+    ChromeBar,
+    /// A translucent version of the pin's own chrome bar, without command buttons, drawn over
+    /// the top of the preview without shrinking it. Its transparency is `hover_chrome_transparency`.
+    ChromeBarTransparent,
+    /// An info panel beside or around the preview carrying the file's name and details (see
+    /// `InfoPanelStyle`).
+    InfoPanel,
+    /// No chrome at all on hover previews.
+    None,
+}
+
+impl HoverChromeBar {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChromeBar => "chrome_bar",
+            Self::ChromeBarTransparent => "chrome_bar_transparent",
+            Self::InfoPanel => "info_panel",
+            Self::None => "none",
+        }
+    }
+
+    /// Whether this chrome style is the info panel.
+    pub fn is_info_panel(self) -> bool {
+        matches!(self, Self::InfoPanel)
+    }
+
+    /// The way a `config.ini` value names, or `None` for one that names no style.
+    pub(super) fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "chrome_bar" | "chrome bar" | "bar" | "opaque" | "normal" => Some(Self::ChromeBar),
+            "chrome_bar_transparent"
+            | "chrome bar (transparent)"
+            | "chrome bar transparent"
+            | "transparent"
+            | "translucent" => Some(Self::ChromeBarTransparent),
+            "info_panel" | "info panel" | "preview_footer" | "preview footer" => {
+                Some(Self::InfoPanel)
+            }
+            "none" | "off" | "disabled" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
+/// What a hover preview wears unless the configuration says otherwise: no chrome at all.
+pub const DEFAULT_HOVER_CHROME_BAR: HoverChromeBar = HoverChromeBar::None;
+
+/// How see-through the translucent hover chrome bar is at a fresh installation: a quarter of
+/// the way transparent, so the preview behind it shows while the name stays readable.
+pub const DEFAULT_HOVER_CHROME_TRANSPARENCY: u32 = 25;
+
+/// Bound a hand-edited transparency to a share of the whole: `0` is solid and `100` is gone.
+pub fn sanitize_hover_chrome_transparency(value: u32) -> u32 {
+    value.min(100)
+}
 
 /// A pin is a window the user put there, and a caption's minimize is how it is put away for a
 /// while. There are two places it can go, and they are two different things to want: `Bubble`

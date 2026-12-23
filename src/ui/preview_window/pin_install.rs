@@ -743,7 +743,13 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     // take-up, so the pin's facts are written here beside its path.
     let media_type = media.media_type;
     let hover = HoverFacts::read(&path);
-    let info = capture_pin_info(&path, Some(&hover), Some(media_type), verbose_mode_wanted());
+    let info = capture_pin_info_for_panel(
+        &path,
+        Some(&hover),
+        Some(media_type),
+        verbose_mode_wanted(),
+        current_pin_info_panel_mode(),
+    );
 
     if let Some(mut state) = pin_state() {
         if let Some(held) = state.walk_mut() {
@@ -1479,7 +1485,13 @@ pub(super) fn take_up_pinned_window_with_facts(
     // The facts the caption says after the name, gathered once here from what the hover and the
     // layout already read: a take-up runs for every file a walk lands on, so nothing here may open
     // the file again for the standard set (see `PinInfo`).
-    let info = capture_pin_info(path, Some(hover.as_ref()), kind, verbose_mode_wanted());
+    let info = capture_pin_info_for_panel(
+        path,
+        Some(hover.as_ref()),
+        kind,
+        verbose_mode_wanted(),
+        current_pin_info_panel_mode(),
+    );
 
     PinnedPreview {
         path: path.to_path_buf(),

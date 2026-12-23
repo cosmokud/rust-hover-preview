@@ -476,6 +476,7 @@ fn clearing_the_compact_facts_gives_the_caption_memo_back() {
         CompactFacts {
             exif: Some("held".to_string()),
             pixel_format: None,
+            extended: Vec::new(),
         },
     );
     assert!(COMPACT_FACTS

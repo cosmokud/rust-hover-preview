@@ -190,8 +190,9 @@ pub(super) fn screen_pixels(area: RECT) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// How many windows keep a surface of their own: the preview — pinned or not — the bubble,
-/// the card's menu, and the three strips a hosted film's pin carries over it.
-pub(super) const LAYERED_SURFACE_WINDOWS: usize = 6;
+/// the card's menu, the three strips a hosted film's pin carries over it, and the hover
+/// preview's chrome bar.
+pub(super) const LAYERED_SURFACE_WINDOWS: usize = 7;
 
 /// DIB bits for a `width` x `height` frame in one window's own surface, reusing what
 /// that window already has when the size is unchanged. `None` means the surface could

@@ -39,9 +39,10 @@ use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_document_cache_mb,
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_image_disk_cache_mb,
     sanitize_others_cache_mb, sanitize_text_font_scale_percent, sanitize_tick_ms, AudioSeek,
-    AvoidMode, MarkdownMode, OfficeEngine, PinInfoMode, PinMinimizeTo, PinNavFileTypes,
-    PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, PreviewType,
-    TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
+    AvoidMode, HoverChromeBar, HoverInfoMode, InfoPanelMode, InfoPanelPosition, MarkdownMode,
+    OfficeEngine, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
+    PinShortcutsMode, PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget,
+    TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
 use crate::engines::cli_office_render;
@@ -935,7 +936,7 @@ pub(in super::super) fn set_pin_minimize_to(target: PinMinimizeTo) {
     });
 }
 
-/// How much a pinned window's caption says after the file's name (see `Pin Mode → Info`).
+/// How much a pinned window's caption says after the file's name (see `Information → Verbosity → Pin Mode`).
 ///
 /// The mode is read on every paint of the caption strip, so a pin already up needs no rebuild:
 /// `Refresh` asks it to repaint, which formats its facts the new way on the next compose.
@@ -943,6 +944,65 @@ pub(in super::super) fn set_pin_info_mode(mode: PinInfoMode) {
     publish_config_change(
         |config| {
             config.pin_info_mode = mode;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// How much a hover preview's chrome bar says after the file's name (see
+/// `Information -> Verbosity -> Hover Preview`).
+///
+/// The mode is read when the hover is captured and on a config reload, and the viewer's
+/// `ConfigChanged` reload replays the hover on screen so its bar says the new facts.
+pub(in super::super) fn set_hover_info_mode(mode: HoverInfoMode) {
+    publish_config_change(
+        |config| {
+            config.hover_info_mode = mode;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// What chrome a hover preview wears (see `Information -> Chrome Bar`): an opaque title bar
+/// above the preview, the translucent bar over it, or none.
+///
+/// Changing between the opaque bar and the other two changes the layout, so the viewer replays
+/// the hover on screen through its `ConfigChanged` reload; a `Refresh` repaints a bar left in
+/// place.
+pub(in super::super) fn set_hover_chrome_bar(bar: HoverChromeBar) {
+    publish_config_change(
+        |config| {
+            config.hover_chrome_bar = bar;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// Where the hover info panel goes relative to the preview (see
+/// `Information -> Info Panel -> Position`). Selecting a position also turns the panel on, so a
+/// hover wears it at that side.
+pub(in super::super) fn set_hover_info_panel_position(position: InfoPanelPosition) {
+    publish_config_change(
+        |config| {
+            config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+            config.hover_info_panel_position = position;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// How the hover info panel arranges its facts on one side of the preview (see
+/// `Information -> Info Panel -> Columns -> Horizontal/Vertical`). Selecting a mode also turns
+/// the panel on, so a hover wears it with that arrangement.
+pub(in super::super) fn set_hover_info_panel_mode(horizontal: bool, mode: InfoPanelMode) {
+    publish_config_change(
+        |config| {
+            config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+            if horizontal {
+                config.hover_info_panel_horizontal = mode;
+            } else {
+                config.hover_info_panel_vertical = mode.for_vertical();
+            }
         },
         &[PreviewMessage::Refresh],
     );

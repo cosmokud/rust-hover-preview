@@ -311,6 +311,7 @@ pub(super) unsafe fn real_pin_window_at(window: ScreenRegion) -> Option<HWND> {
 /// hovers. A window that is kept holds its class, its styles and its place, and a pin taken up again
 /// is the same window rather than one made and shown in a frame.
 pub(super) unsafe fn hide_real_pin_window() {
+    super::pin_info_panel::hide();
     if let Some(hwnd) = real_pin_window() {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }

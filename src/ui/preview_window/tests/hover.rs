@@ -841,6 +841,8 @@ fn an_engine_answer_names_the_hover_before_the_one_waiting_on_it() {
         spinner_pos: (0, 0),
         spinner_side: office_preview::WAITING_BOX,
         placement: None,
+        hover_chrome_bar: HoverChromeBar::None,
+        hover_info_panel: None,
         upgrade: false,
         awaiting_engine,
     };
@@ -920,6 +922,8 @@ fn a_pending_preview_follows_the_pointer() {
         spinner_pos: (0, 0),
         spinner_side: 0,
         placement,
+        hover_chrome_bar: HoverChromeBar::None,
+        hover_info_panel: None,
         upgrade: false,
         awaiting_engine: false,
     };

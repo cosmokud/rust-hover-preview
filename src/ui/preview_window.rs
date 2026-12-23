@@ -109,6 +109,7 @@ mod f3d_load;
 mod f3d_player;
 mod ffplay_window;
 mod film_surface;
+mod hover_chrome;
 mod hover_facts;
 mod hover_film_host;
 mod hover_session;
@@ -138,6 +139,7 @@ mod pin_film_thumbnail;
 mod pin_geometry;
 mod pin_index;
 mod pin_info;
+mod pin_info_panel;
 mod pin_input;
 mod pin_install;
 mod pin_lifecycle;
@@ -183,15 +185,18 @@ use crate::app::engine_processes;
 use crate::config::config::{
     frame_bytes_within_budget, image_decode_limits, read_within_budget, sanitize_animated_fps_max,
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_spinner_delay_ms,
-    sanitize_webp_playback_fps, AppConfig, AudioSeek, MarkdownMode, OfficeEngine, PinEndOfFile,
-    PinMinimizeTo, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewScale, PreviewType,
-    TextTheme, TransparentBackground, VideoEngine, DEFAULT_ANIMATED_FPS_MAX,
-    DEFAULT_ANIMATED_SCALE_PERCENT, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE,
-    DEFAULT_AUDIO_SCALE_PERCENT, DEFAULT_AUDIO_SEEK, DEFAULT_BEAT_HZ, DEFAULT_DDS_BACKGROUND,
-    DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE,
-    DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
-    DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND, DEFAULT_IMAGE_CACHE_MB, DEFAULT_MODEL_SCALE,
-    DEFAULT_NORMALIZE_VIDEO_VOLUME, DEFAULT_NORMALIZE_VOLUME, DEFAULT_PIN_ALWAYS_ON_TOP,
+    sanitize_webp_playback_fps, AppConfig, AudioSeek, HoverChromeBar, HoverInfoMode,
+    InfoPanelStyle, MarkdownMode, OfficeEngine, PinEndOfFile, PinMinimizeTo, PinOutOfFocus,
+    PinScalingMode, PinShortcutsMode, PreviewScale, PreviewType, TextTheme, TransparentBackground,
+    VideoEngine, DEFAULT_ANIMATED_FPS_MAX, DEFAULT_ANIMATED_SCALE_PERCENT, DEFAULT_AUDIO_LOOP,
+    DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SCALE_PERCENT, DEFAULT_AUDIO_SEEK, DEFAULT_BEAT_HZ,
+    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
+    DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE,
+    DEFAULT_GENERAL_DISK_CACHE_MB, DEFAULT_HOVER_CHROME_BAR, DEFAULT_HOVER_CHROME_TRANSPARENCY,
+    DEFAULT_HOVER_INFO_MODE, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
+    DEFAULT_IMAGE_CACHE_MB, DEFAULT_INFO_PANEL_HORIZONTAL, DEFAULT_INFO_PANEL_POSITION,
+    DEFAULT_INFO_PANEL_VERTICAL, DEFAULT_MODEL_SCALE, DEFAULT_NORMALIZE_VIDEO_VOLUME,
+    DEFAULT_NORMALIZE_VOLUME, DEFAULT_PIN_ALWAYS_ON_TOP,
     DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
     DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_MINIMIZE_TO,
     DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_END_OF_FILE,
@@ -357,6 +362,12 @@ use pin_window::{
 pub(crate) use dimensions::monitor_dpi_from_point;
 pub(crate) use event_loop::run_preview_window;
 pub(crate) use ffplay_window::kill_stray_video_process;
+/// Take the hover's chrome bar down from any thread, used by the Explorer hook's
+/// `hide_preview` so the bar does not outlive the preview it belongs to.
+pub(crate) fn hide_hover_chrome() {
+    hover_chrome::hide_from_any_thread();
+}
+
 pub(crate) use hover_facts::clear_measured_boxes;
 pub(crate) use hover_facts::cursor_preview_hover;
 pub(crate) use hover_facts::PreviewCursorHover;
@@ -457,6 +468,8 @@ pub(crate) fn release_idle_surfaces() -> bool {
     crate::text::text_paint::release_measure_surface();
     crate::text::pin_chrome::release_scratch_measure_surface();
     crate::text::pin_chrome::release_caption_surface();
+    hover_chrome::release_surface();
+    pin_info_panel::release_surface();
     true
 }
 

@@ -109,8 +109,8 @@ pub(super) enum PinMenuHandOff {
 
 /// Which page a right-click asks a pinned window's own menu for: the rows its chrome holds, those
 /// same rows without the settings among them where the hand is out on the media, or — over the
-/// text of a pinned page — those rows under the page's own two commands, so the text can be
-/// selected and copied without the window's menu being a page away.
+/// text of a pinned page or the persistent `Info Panel` — those rows under the surface's own
+/// commands, so the text or the details can be copied without the window's menu being a page away.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum PinMenuPage {
     /// The window's own rows, settings and all, which is what a right-click on the title bar asks
@@ -126,6 +126,9 @@ pub(super) enum PinMenuPage {
     Body,
     /// A pinned page's text, whose own `Select All` and `Copy` stand above the window's rows.
     Text,
+    /// The persistent `Info Panel` beside the pin, whose own `Copy Details` stands above the
+    /// window's rows (see `info_panel_menu_rows`).
+    InfoPanel,
 }
 
 impl PinMenuPage {
@@ -141,6 +144,7 @@ impl PinMenuPage {
                 PinMenuPage::Text
             }
             (PinMenuPage::CaptionText, _) => PinMenuPage::CaptionText,
+            (PinMenuPage::InfoPanel, _) => PinMenuPage::InfoPanel,
             (PinMenuPage::Chrome, _) => PinMenuPage::Chrome,
             _ => PinMenuPage::Body,
         }
@@ -149,7 +153,10 @@ impl PinMenuPage {
     /// Whether the page holds the rows that write a setting, which only the panel opened from the
     /// window's chrome does (see `bubble_menu_rows`).
     fn settings(self) -> bool {
-        matches!(self, PinMenuPage::Chrome | PinMenuPage::CaptionText)
+        matches!(
+            self,
+            PinMenuPage::Chrome | PinMenuPage::CaptionText | PinMenuPage::InfoPanel
+        )
     }
 
     /// How many of the panel's rows are the page's own, above the rows the pin shares with the
@@ -159,6 +166,7 @@ impl PinMenuPage {
             PinMenuPage::Chrome | PinMenuPage::Body => 0,
             PinMenuPage::CaptionText => CAPTION_COPY_ROWS.len(),
             PinMenuPage::Text => TEXT_MENU_ROWS.len(),
+            PinMenuPage::InfoPanel => INFO_PANEL_MENU_ROWS.len(),
         }
     }
 }
@@ -296,43 +304,58 @@ unsafe fn text_menu_row_press(hwnd: HWND, row: TextMenuRow) -> bool {
     false
 }
 
-/// The rows a pinned window's caption offers above its own rows when the right-click landed on the
-/// written line — the file's name or the facts after it. The first three put a piece of that line
-/// on the clipboard, and the rule marks them off from the window's own rows (see
-/// `PinMenuPage::CaptionText`).
+/// The rows a pinned window's own menu puts above its own rows for a copy of what is written on
+/// it: the caption's written line holds the file's path, name and details, while the persistent
+/// `Info Panel` holds the details alone. The rule marks them off from the window's own rows (see
+/// `PinMenuPage::CaptionText` and `PinMenuPage::InfoPanel`).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CaptionCopyRow {
+enum CopyMenuRow {
     CopyPath,
     CopyFilename,
     CopyDetails,
     Separator,
 }
 
-const CAPTION_COPY_ROWS: [CaptionCopyRow; 4] = [
-    CaptionCopyRow::CopyPath,
-    CaptionCopyRow::CopyFilename,
-    CaptionCopyRow::CopyDetails,
-    CaptionCopyRow::Separator,
+const CAPTION_COPY_ROWS: [CopyMenuRow; 4] = [
+    CopyMenuRow::CopyPath,
+    CopyMenuRow::CopyFilename,
+    CopyMenuRow::CopyDetails,
+    CopyMenuRow::Separator,
 ];
 
-impl CaptionCopyRow {
+/// The rows the persistent `Info Panel`'s right-click menu puts above the pin's own rows.
+const INFO_PANEL_MENU_ROWS: [CopyMenuRow; 2] = [CopyMenuRow::CopyDetails, CopyMenuRow::Separator];
+
+impl CopyMenuRow {
     fn label(self) -> String {
         match self {
-            CaptionCopyRow::CopyPath => crate::lang::tr!("pin.menu.copy_path"),
-            CaptionCopyRow::CopyFilename => crate::lang::tr!("pin.menu.copy_filename"),
-            CaptionCopyRow::CopyDetails => crate::lang::tr!("pin.menu.copy_details"),
-            CaptionCopyRow::Separator => String::new(),
+            CopyMenuRow::CopyPath => crate::lang::tr!("pin.menu.copy_path"),
+            CopyMenuRow::CopyFilename => crate::lang::tr!("pin.menu.copy_filename"),
+            CopyMenuRow::CopyDetails => crate::lang::tr!("pin.menu.copy_details"),
+            CopyMenuRow::Separator => String::new(),
         }
     }
 
     fn mark(self) -> pin_chrome::MenuMark {
         match self {
-            CaptionCopyRow::Separator => pin_chrome::MenuMark::Separator,
-            CaptionCopyRow::CopyPath
-            | CaptionCopyRow::CopyFilename
-            | CaptionCopyRow::CopyDetails => pin_chrome::MenuMark::None,
+            CopyMenuRow::Separator => pin_chrome::MenuMark::Separator,
+            CopyMenuRow::CopyPath | CopyMenuRow::CopyFilename | CopyMenuRow::CopyDetails => {
+                pin_chrome::MenuMark::None
+            }
         }
     }
+}
+
+/// One page's copy rows as the panel draws them, with `Copy Details` faded where there is nothing
+/// to copy — the way every other disabled row is drawn (see `pin_chrome::MenuRow::disabled`).
+fn copy_menu_rows(rows: &[CopyMenuRow], detail: &str) -> Vec<pin_chrome::MenuRow> {
+    rows.iter()
+        .map(|row| pin_chrome::MenuRow {
+            label: row.label(),
+            mark: row.mark(),
+            disabled: matches!(row, CopyMenuRow::CopyDetails) && detail.is_empty(),
+        })
+        .collect()
 }
 
 /// The rows a right-click on the caption's written line puts above the window's own rows: what
@@ -342,14 +365,14 @@ impl CaptionCopyRow {
 /// other disabled row does (see `pin_chrome::MenuRow::disabled`).
 fn caption_copy_menu_rows(pin: &PinnedPreview) -> Vec<pin_chrome::MenuRow> {
     let detail = pin.info.detail_in(current_pin_info_mode());
-    CAPTION_COPY_ROWS
-        .iter()
-        .map(|row| pin_chrome::MenuRow {
-            label: row.label(),
-            mark: row.mark(),
-            disabled: matches!(row, CaptionCopyRow::CopyDetails) && detail.is_empty(),
-        })
-        .collect()
+    copy_menu_rows(&CAPTION_COPY_ROWS, &detail)
+}
+
+/// The rows a right-click on the persistent `Info Panel` puts above the pin's own rows: the whole
+/// of the file's details the panel stands for, faded where there are none to copy.
+fn info_panel_menu_rows(pin: &PinnedPreview) -> Vec<pin_chrome::MenuRow> {
+    let detail = pin_info_panel::details_for(pin);
+    copy_menu_rows(&INFO_PANEL_MENU_ROWS, &detail)
 }
 
 /// The file's path as Explorer's own `Copy as path` writes it: the Shell's verbatim prefix off
@@ -358,19 +381,36 @@ pub(super) fn caption_copy_path(path: &Path) -> String {
     format!("\"{}\"", plain_path(path))
 }
 
+/// Put a file's details on the clipboard, answering whether there was anything to copy: the one
+/// road both the caption menu's `Copy Details` row and the persistent `Info Panel`'s own menu
+/// command take.
+pub(super) unsafe fn copy_details_text(hwnd: HWND, details: &str) -> bool {
+    if details.is_empty() {
+        return false;
+    }
+    let _ = unsafe { write_clipboard_text(hwnd, details) };
+    true
+}
+
+/// What a press on a `Copy Details` row does with `details`: a copy answers and closes the menu
+/// the way a command row does, while there being nothing to copy leaves the panel standing.
+unsafe fn copy_details_row_press(hwnd: HWND, details: &str) -> bool {
+    !unsafe { copy_details_text(hwnd, details) }
+}
+
 /// What a press on one of the caption's copy rows does, answering whether the panel stays up:
 /// a copy answers and closes the menu the way a command row does, a rule stays, and a faded
 /// `Copy Details` is a press on nothing and leaves the panel standing.
-unsafe fn caption_copy_row_press(hwnd: HWND, row: CaptionCopyRow) -> bool {
+unsafe fn caption_copy_row_press(hwnd: HWND, row: CopyMenuRow) -> bool {
     match row {
-        CaptionCopyRow::Separator => return true,
-        CaptionCopyRow::CopyPath => {
+        CopyMenuRow::Separator => return true,
+        CopyMenuRow::CopyPath => {
             if let Some(path) = open_pinned_row() {
                 let text = caption_copy_path(&path);
                 let _ = unsafe { write_clipboard_text(hwnd, &text) };
             }
         }
-        CaptionCopyRow::CopyFilename => {
+        CopyMenuRow::CopyFilename => {
             if let Some(path) = open_pinned_row() {
                 if let Some(name) = path.file_name() {
                     let text = name.to_string_lossy().into_owned();
@@ -378,18 +418,28 @@ unsafe fn caption_copy_row_press(hwnd: HWND, row: CaptionCopyRow) -> bool {
                 }
             }
         }
-        CaptionCopyRow::CopyDetails => {
+        CopyMenuRow::CopyDetails => {
             let info_mode = current_pin_info_mode();
             let detail = pin_state()
                 .and_then(|pinned| pinned.pin().map(|pin| pin.info.detail_in(info_mode)))
                 .unwrap_or_default();
-            if detail.is_empty() {
-                return true;
-            }
-            let _ = unsafe { write_clipboard_text(hwnd, &detail) };
+            return unsafe { copy_details_row_press(hwnd, &detail) };
         }
     }
     false
+}
+
+/// What a press on one of the persistent `Info Panel`'s own rows does, answering whether the
+/// panel stays up: `Copy Details` copies the whole of the file's details, and the rule stays like
+/// every rule does.
+unsafe fn info_panel_menu_row_press(hwnd: HWND, row: CopyMenuRow) -> bool {
+    match row {
+        CopyMenuRow::CopyDetails => {
+            let detail = pin_info_panel::panel_details_text();
+            unsafe { copy_details_row_press(hwnd, &detail) }
+        }
+        _ => true,
+    }
 }
 
 /// How long the pointer rests on a row that opens a flyout before it opens:
@@ -827,43 +877,50 @@ fn pinned_menu_paint(pin: &PinnedPreview) -> PinMenuPaint {
     // the pin, the playback of the file in it, and the settings it plays by — while every other
     // kind holds the rows a bubble's menu holds, which is the same menu under the same press, less
     // the settings on a panel the right-click opened out on the media (see
-    // `bubble_menu_chrome_rows`).
+    // `bubble_menu_chrome_rows`). The persistent `Info Panel`'s own page stands above whichever
+    // rows the pin holds, the way the caption's and the page's commands do.
     let card = pin_shows_an_audio_card(pin);
+    let kind = current_media_type();
+    let page = pin.menu.page.over(kind);
     // Whether this process is a window of its own, which is the one thing the rows are told rather
     // than read: a hand-off row is a road a pin has and a window of its own has spent (see
     // `menu_rows` and `bubble_menu_chrome_rows`).
     let detached = crate::app::detach::is_detached();
-    let rows = match card {
-        true => menu_rows(detached),
+    let rows = if card {
+        let mut rows = if page == PinMenuPage::InfoPanel {
+            info_panel_menu_rows(pin)
+        } else {
+            Vec::new()
+        };
+        rows.extend(menu_rows(detached));
+        rows
+    } else {
         // A right-click in the text of a pinned page holds the page's own two commands above the
         // rows the pin shares with the bubble (see `PinMenuPage::Text`).
-        false => {
-            let kind = current_media_type();
-            let page = pin.menu.page.over(kind);
-            let mut rows = match page {
-                PinMenuPage::Text => text_menu_rows(),
-                PinMenuPage::CaptionText => caption_copy_menu_rows(pin),
-                PinMenuPage::Chrome | PinMenuPage::Body => Vec::new(),
-            };
-            rows.extend(bubble_menu_chrome_rows(
-                kind,
-                pin_media_is_playing(pin),
-                // The window's own menu is a pin still standing in it, so it holds the way out
-                // into the bubble a bubble's own menu has none of, and the maximize its caption
-                // carries (see `bubble_menu_rows`).
-                true,
-                // The settings are the chrome's rows: a right-click out on the media asks for
-                // the file rather than for the window it is drawn in (see `PinMenuPage`).
-                page.settings(),
-                // A window that is maximized is one the row offers to put back, the way the
-                // caption's own maximize button does (see `pin_restore_box`).
-                pin.restore.is_some(),
-                // Whether this process is a window of its own, which is what the hand-off row says
-                // of itself here as well (see `bubble_menu_chrome_rows`).
-                detached,
-            ));
-            rows
-        }
+        let mut rows = match page {
+            PinMenuPage::Text => text_menu_rows(),
+            PinMenuPage::CaptionText => caption_copy_menu_rows(pin),
+            PinMenuPage::InfoPanel => info_panel_menu_rows(pin),
+            PinMenuPage::Chrome | PinMenuPage::Body => Vec::new(),
+        };
+        rows.extend(bubble_menu_chrome_rows(
+            kind,
+            pin_media_is_playing(pin),
+            // The window's own menu is a pin still standing in it, so it holds the way out
+            // into the bubble a bubble's own menu has none of, and the maximize its caption
+            // carries (see `bubble_menu_rows`).
+            true,
+            // The settings are the chrome's rows: a right-click out on the media asks for
+            // the file rather than for the window it is drawn in (see `PinMenuPage`).
+            page.settings(),
+            // A window that is maximized is one the row offers to put back, the way the
+            // caption's own maximize button does (see `pin_restore_box`).
+            pin.restore.is_some(),
+            // Whether this process is a window of its own, which is what the hand-off row says
+            // of itself here as well (see `bubble_menu_chrome_rows`).
+            detached,
+        ));
+        rows
     };
     // The End of File row's flyout where it is up, else Hover Seek, else Pin Mode Seek:
     // only one flyout is ever up, so the one that is up is the panel's, and all hang off
@@ -882,6 +939,11 @@ fn pinned_menu_paint(pin: &PinnedPreview) -> PinMenuPaint {
     // Which row of the main menu the flyout hangs from: the row the hand opened it from,
     // which is the named door that flyout hangs from, wherever the panel now holds it (see
     // `row_of`).
+    let own_rows = if card && page == PinMenuPage::InfoPanel {
+        INFO_PANEL_MENU_ROWS.len()
+    } else {
+        0
+    };
     let hang_row = row_of(if pin.menu.end_of_file {
         PinMenuRow::EndOfFile
     } else if pin.menu.hover_seek {
@@ -889,6 +951,7 @@ fn pinned_menu_paint(pin: &PinnedPreview) -> PinMenuPaint {
     } else {
         PinMenuRow::PinModeSeek
     })
+    .map(|row| row + own_rows)
     .unwrap_or(0);
     // The panel is placed on the screen rather than inside the card: the window it is drawn
     // in is one of its own over the display's work area, so the room a panel is held
@@ -997,10 +1060,20 @@ pub(super) fn refresh_pin_menu(
     // rather than a rest, and a rule is nothing at all (see `pinned_menu_press`). The rows
     // counted here are the rows a hand counts, which for this
     // panel is every row of it.
-    let on_end_of_file = row_of(PinMenuRow::EndOfFile).is_some_and(|row| hover_main == Some(row));
-    let on_hover_seek = row_of(PinMenuRow::HoverSeek).is_some_and(|row| hover_main == Some(row));
-    let on_pin_mode_seek =
-        row_of(PinMenuRow::PinModeSeek).is_some_and(|row| hover_main == Some(row));
+    let own_rows = if pin_shows_an_audio_card(pin) && pin.menu.page == PinMenuPage::InfoPanel {
+        INFO_PANEL_MENU_ROWS.len()
+    } else {
+        0
+    };
+    let on_end_of_file = row_of(PinMenuRow::EndOfFile)
+        .map(|row| row + own_rows)
+        .is_some_and(|row| hover_main == Some(row));
+    let on_hover_seek = row_of(PinMenuRow::HoverSeek)
+        .map(|row| row + own_rows)
+        .is_some_and(|row| hover_main == Some(row));
+    let on_pin_mode_seek = row_of(PinMenuRow::PinModeSeek)
+        .map(|row| row + own_rows)
+        .is_some_and(|row| hover_main == Some(row));
     // And the row the flyout that is up hangs from, which is the row the crossing between
     // the two panels is measured at (see `pinned_menu_paint`).
     let hang_row = if pin.menu.end_of_file {
@@ -1011,7 +1084,8 @@ pub(super) fn refresh_pin_menu(
         row_of(PinMenuRow::PinModeSeek)
     } else {
         None
-    };
+    }
+    .map(|row| row + own_rows);
 
     // The timers: each starts when the pointer comes onto its row and is
     // cleared the moment it leaves, so a crossing opens nothing.
@@ -1113,17 +1187,30 @@ pub(super) unsafe fn pinned_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
     // Which menu the pin's own is, asked of the pin's own three facts rather than of the media's
     // kind, because those are what the rows were built from at the paint (see
     // `pin_shows_an_audio_card`).
-    let card = pin_state()
-        .and_then(|pinned| pinned.pin().map(pin_shows_an_audio_card))
-        .unwrap_or(false);
+    let (card, page) = pin_state()
+        .and_then(|pinned| {
+            pinned
+                .pin()
+                .map(|pin| (pin_shows_an_audio_card(pin), pin.menu.page))
+        })
+        .unwrap_or_default();
+    let page = page.over(current_media_type());
+    let pressed_row = pin_chrome::menu_row_at(&paint.popup, x, y);
     let on_menu_panel = point_in_panel(&paint.popup.panel, x, y)
         || paint
             .flyout
             .as_ref()
             .is_some_and(|f| point_in_panel(&f.popup.panel, x, y));
-    let stays_up = match card {
-        true => card_menu_press(hwnd, &paint, x, y),
-        false => shared_menu_press(hwnd, &paint, x, y),
+    let pressed_info_row = (page == PinMenuPage::InfoPanel)
+        .then(|| pressed_row.and_then(|index| INFO_PANEL_MENU_ROWS.get(index)))
+        .flatten()
+        .copied();
+    let stays_up = match pressed_info_row {
+        Some(row) => unsafe { info_panel_menu_row_press(hwnd, row) },
+        None => match card {
+            true => card_menu_press(hwnd, &paint, x, y),
+            false => shared_menu_press(hwnd, &paint, x, y),
+        },
     };
 
     if on_menu_panel {
@@ -1258,7 +1345,13 @@ unsafe fn card_menu_press(hwnd: HWND, paint: &PinMenuPaint, x: i32, y: i32) -> b
     // rows are what a press is answered against, and the pad around them
     // and everywhere outside both panels is not a row (see
     // `pin_chrome::menu_row_at`).
+    let own_rows = pin_state()
+        .and_then(|pinned| pinned.pin().map(|pin| pin.menu.page))
+        .unwrap_or_default()
+        .over(current_media_type())
+        .own_rows();
     let pressed = pin_chrome::menu_row_at(&paint.popup, x, y)
+        .and_then(|index| index.checked_sub(own_rows))
         .and_then(|index| PIN_MENU_ROWS.get(index).copied());
 
     match pressed {

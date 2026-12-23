@@ -4989,6 +4989,8 @@ pub fn run_preview_window() {
                 let mut show_layout: Option<PreviewLayout> = None;
                 let mut show_spinner_layout: Option<PreviewLayout> = None;
                 let mut show_placement: Option<HoverPlacement> = None;
+                let mut show_chrome_bar = HoverChromeBar::None;
+                let mut show_info_panel: Option<hover_chrome::HoverInfoPanelContext> = None;
                 let mut show_is_video: bool = false;
                 // Whether this hover is a model an installed f3d draws, which is the same kind of
                 // answer `show_is_video` is: a hover shown through a player's own window rather
@@ -5047,6 +5049,7 @@ pub fn run_preview_window() {
                                 avoid,
                             },
                         ) {
+                            hover_chrome::clear();
                             publish_current_preview_hover();
                             continue;
                         }
@@ -5133,6 +5136,19 @@ pub fn run_preview_window() {
                                 if let Some(size) = text_size {
                                     placement.orig_dims = size;
                                 }
+                                let layout = hover_chrome::apply_bar_layout(
+                                    layout,
+                                    hover.hover_chrome_bar,
+                                    dpi,
+                                );
+                                let info_panel = hover_chrome::prepare(&path, &hover, dpi);
+                                let layout = hover_chrome::apply_info_panel_layout(
+                                    layout,
+                                    bounds,
+                                    info_panel.as_ref(),
+                                );
+                                show_chrome_bar = hover.hover_chrome_bar;
+                                show_info_panel = info_panel;
                                 show_is_video = is_video;
                                 show_video_probe = probing;
                                 show_measure_probe = measuring;
@@ -5179,6 +5195,7 @@ pub fn run_preview_window() {
                                 columns,
                             },
                         ) {
+                            hover_chrome::clear();
                             publish_current_preview_hover();
                             continue;
                         }
@@ -5225,6 +5242,19 @@ pub fn run_preview_window() {
                                         )
                                     },
                                 );
+                                let layout = hover_chrome::apply_bar_layout(
+                                    layout,
+                                    hover.hover_chrome_bar,
+                                    dpi,
+                                );
+                                let info_panel = hover_chrome::prepare(&path, &hover, dpi);
+                                let layout = hover_chrome::apply_info_panel_layout(
+                                    layout,
+                                    bounds,
+                                    info_panel.as_ref(),
+                                );
+                                show_chrome_bar = hover.hover_chrome_bar;
+                                show_info_panel = info_panel;
                                 show_is_video = is_video;
                                 show_video_probe = video_probe_due(&hover);
                                 show_measure_probe = measure_waiting(&path);
@@ -5258,6 +5288,7 @@ pub fn run_preview_window() {
                     PreviewMessage::Hide => {
                         crate::app::afk::note_activity();
                         note_the_shown_hover(None);
+                        hover_chrome::dismiss_hover();
                         // A custom preview is a window of this hover's as much as this one is,
                         // and it goes with it (see `custom_preview`).
                         custom_preview::hide();
@@ -5349,6 +5380,7 @@ pub fn run_preview_window() {
                         // way the listing would and this preview goes: the user asked for the
                         // file, not for a picture of it (see `custom_preview::open_fully`).
                         if custom_preview::open_fully(&path) {
+                            hover_chrome::clear();
                             // No take-up follows for a preset's file, so a mode noted for one
                             // (a repin's) is given back here rather than left for the next pin
                             // (see `clear_the_next_pins_document_mode`).
@@ -5368,6 +5400,7 @@ pub fn run_preview_window() {
                         // pin standing because there is nothing to stand in yet, so refusing it there
                         // was the pin key doing nothing at all (see `the_pin_takes_the_file_up`).
                         if !the_pin_takes_the_file_up(arriving) {
+                            hover_chrome::clear();
                             note_pin_trace!(
                                 "pin install dropped: {} was installed with no pin standing",
                                 pin_trace::path_name(&path)
@@ -5376,6 +5409,11 @@ pub fn run_preview_window() {
                             clear_the_next_pins_document_mode();
                             continue;
                         }
+                        // The hover's chrome goes with the pin, except a persisted `Info Panel`:
+                        // its strip stands in until the pin's own panel is shown, so the panel's
+                        // place never drops to the desktop in the handover (see
+                        // `hover_chrome::hand_over_to_pin`).
+                        hover_chrome::hand_over_to_pin();
 
                         // **A take-up in flight is a pin to the hover's own dismissals**: no pin is
                         // up until the window it builds is, so every hide the hook posts while this
@@ -5995,8 +6033,13 @@ pub fn run_preview_window() {
                     // is sized to is the frame that comes back. Every other
                     // format is loaded against the free space it may be
                     // scaled within.
-                    let (load_width, load_height, load_preview_scale) =
-                        hover_load_target(&layout, preview_scale, painted, show_bypass_placement);
+                    let (load_width, load_height, load_preview_scale) = hover_load_target(
+                        &layout,
+                        preview_scale,
+                        painted,
+                        show_bypass_placement,
+                        show_chrome_bar,
+                    );
 
                     // Which road a video takes is the route, and it is asked at the fork below
                     // rather than here: this branch is the wait for its probe, and the probe is
@@ -6080,6 +6123,8 @@ pub fn run_preview_window() {
                             spinner_pos: (spinner_x, spinner_y),
                             spinner_side,
                             placement: show_placement,
+                            hover_chrome_bar: show_chrome_bar,
+                            hover_info_panel: show_info_panel.clone(),
                             upgrade,
                             // The probe a video waits on is marked as an engine's wait is:
                             // what it is waiting for is outside this side, and what is read
@@ -6236,6 +6281,8 @@ pub fn run_preview_window() {
                                         spinner_pos: (spinner_x, spinner_y),
                                         spinner_side,
                                         placement: show_placement,
+                                        hover_chrome_bar: show_chrome_bar,
+                                        hover_info_panel: show_info_panel.clone(),
                                         upgrade: false,
                                         awaiting_engine: false,
                                     });
@@ -6336,6 +6383,8 @@ pub fn run_preview_window() {
                             spinner_pos: (spinner_x, spinner_y),
                             spinner_side,
                             placement: show_placement,
+                            hover_chrome_bar: show_chrome_bar,
+                            hover_info_panel: show_info_panel.clone(),
                             upgrade: upgrading,
                             awaiting_engine: false,
                         });
@@ -6357,6 +6406,7 @@ pub fn run_preview_window() {
                 } else if show_requested {
                     // A newer hover target could not produce a layout/path. Treat it
                     // like a hide so stale async loads cannot resurrect old previews.
+                    hover_chrome::clear();
                     current_generation += 1;
                     pending_load = None;
                     clear_load_request(&load_request_slot);
@@ -6384,12 +6434,15 @@ pub fn run_preview_window() {
                 render_layered_preview(hwnd);
             }
 
-            // Ctrl+C over a text preview copies what is selected in it. The key
-            // is polled rather than waited for: a preview the user has not pressed
-            // is a window nobody is in, so it would never receive the keystroke as
-            // a message. Selecting everything is the menu's `Select All`, not a key
-            // of its own.
-            if text_preview_copy_requested() {
+            // Ctrl+C over a text preview copies what is selected in it, and over the persistent
+            // Info Panel copies the panel's selection. The panel is asked first because its
+            // selection is the most recent thing the reader made, and the key's just-pressed bit
+            // is read once. The key is polled rather than waited for: a preview the user has not
+            // pressed is a window nobody is in, so it would never receive the keystroke as a
+            // message. Selecting everything is the menu's `Select All`, not a key of its own.
+            if pin_info_panel::copy_requested() {
+                pin_info_panel::copy_selection();
+            } else if text_preview_copy_requested() {
                 copy_text_preview(hwnd);
             }
 
@@ -6484,6 +6537,10 @@ pub fn run_preview_window() {
 
             // Fire any 1-frame deferred hover-preview hide whose deadline has elapsed.
             pin_lifecycle::poll_deferred_preview_hide(Instant::now());
+
+            // Keep a hover's chrome bar on whatever window the hover is showing in, and take it
+            // down when the hover goes or a pin takes the screen.
+            hover_chrome::sync();
 
             if !session.is_showing() && pending_load.is_none() {
                 // Nothing is on screen, which is where this thread used to spend
@@ -6660,6 +6717,9 @@ struct ConfigReloadDiff {
     /// screen was made under the old answer and the cache key carries the new one, so the
     /// hover is replayed rather than left as it is (see `formats::metadata`).
     metadata_changed: bool,
+    /// Whether a hover's chrome bar or its verbosity moved: what the bar says and whether the
+    /// opaque bar reserves rows changes the hover's layout, so the hover on screen is replayed.
+    hover_presentation_changed: bool,
     /// Whether the `language` setting moved: `lang::sync_to` has re-resolved it out of this
     /// process's own snapshot, and what is on screen is drawn again so the words it holds are the
     /// new language's — a detached window's own process reads the setting only from here.
@@ -6688,6 +6748,15 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
     let before_text_font = config.text_font_scale_percent;
     let before_topmost = pin_always_on_top_for(&config);
     let before_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
+    let before_hover_presentation = (
+        config.hover_info_mode,
+        config.hover_chrome_bar,
+        crate::config::config::sanitize_hover_chrome_transparency(config.hover_chrome_transparency),
+        config.hover_info_panel_persist_in_pin_mode,
+        config.hover_info_panel_position,
+        config.hover_info_panel_horizontal,
+        config.hover_info_panel_vertical,
+    );
     let before_scales = (
         HoverScales::of(&config),
         config.text_scale,
@@ -6700,6 +6769,15 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
     let after_text_font = config.text_font_scale_percent;
     let after_topmost = pin_always_on_top_for(&config);
     let after_metadata = crate::formats::metadata::Settings::of(&config).pixel_key();
+    let after_hover_presentation = (
+        config.hover_info_mode,
+        config.hover_chrome_bar,
+        crate::config::config::sanitize_hover_chrome_transparency(config.hover_chrome_transparency),
+        config.hover_info_panel_persist_in_pin_mode,
+        config.hover_info_panel_position,
+        config.hover_info_panel_horizontal,
+        config.hover_info_panel_vertical,
+    );
     let after_hover_scales = HoverScales::of(&config);
     let after_scales = (after_hover_scales, config.text_scale, config.audio_scale);
     // The language is resolved again out of the snapshot this process holds — the tray's own store
@@ -6715,6 +6793,7 @@ fn reload_config_under(config: &Mutex<crate::config::config::AppConfig>) -> Conf
         pin_always_on_top_changed: after_topmost != before_topmost,
         scales_changed: after_scales != before_scales,
         metadata_changed: after_metadata != before_metadata,
+        hover_presentation_changed: after_hover_presentation != before_hover_presentation,
         language_changed,
         after_scales: after_hover_scales,
     }
@@ -6774,6 +6853,26 @@ unsafe fn apply_config_reload_diff(
         if latest_preview_msg.is_none() {
             *latest_preview_msg = Some(replay);
         }
+    }
+    // A hover whose chrome bar or verbosity moved is replayed so its bar (and the media box an
+    // opaque `Chrome Bar` takes its rows from) is built against the new setting — and a language
+    // or metadata family switch reaches a bar already on screen the same way, since its facts
+    // name the translated kind and the enabled metadata rows. A pin keeps its own chrome, whose
+    // `pin_info_mode` is refreshed on the `Refresh` road instead.
+    if (diff.hover_presentation_changed || diff.language_changed || diff.metadata_changed)
+        && !pinned()
+        && latest_preview_msg.is_none()
+    {
+        if let Some(show) = session.current_show().clone() {
+            *latest_preview_msg = Some(show);
+        }
+    }
+    // A pin keeps its own caption's chrome, but a persisted `Info Panel` follows the settings a
+    // hover presents with — its `Position`, its `Columns`, whether it persists at all and its
+    // verbosity — so a change to any of them asks the standing pin to paint again and refresh
+    // what facts the panel is owed.
+    if diff.hover_presentation_changed && pinned() && latest_preview_msg.is_none() {
+        *latest_preview_msg = Some(PreviewMessage::Refresh);
     }
     // A language that moved is every label this process draws: the pinned window's chrome, its
     // menus and cards and the hover's own chrome are painted again from the new words, which is the

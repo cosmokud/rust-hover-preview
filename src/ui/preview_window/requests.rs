@@ -256,6 +256,7 @@ pub fn show_preview(path: &Path, x: i32, y: i32, avoid: Option<((i32, i32, i32, 
     }
     pin_lifecycle::cancel_deferred_preview_hide();
     crate::app::afk::note_activity();
+    super::hide_hover_chrome();
 
     // The window this hover puts up is the film its subtitle copy belongs to, so the copy of
     // any *other* film is dropped: the pass reads the whole film, and only the film being shown

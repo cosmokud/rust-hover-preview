@@ -229,6 +229,28 @@ mod tests {
         // Valid and invalid scopes both resolve without panicking.
         let _ = light.style_for_scopes(&["source.rust", "keyword.control.rust"]);
         let _ = dark.style_for_scopes(&["not a valid scope!!!"]);
+
+        // The info panel takes its caption and value inks from the theme on a light theme:
+        // Atom One Light's cyan-blue `#0184BC` support-function color for captions and its
+        // red-orange `#E45649` variable color for values.
+        assert_eq!(
+            crate::text::text_paint::rgb(light.style_for_scopes(&["support.function"]).foreground),
+            [1, 132, 188],
+            "Atom One Light's support-function color is the cyan-blue the panel captions use"
+        );
+        assert_eq!(
+            crate::text::text_paint::rgb(light.style_for_scopes(&["variable"]).foreground),
+            [228, 86, 73],
+            "Atom One Light's variable color is the red-orange the panel values use"
+        );
+        assert_eq!(
+            crate::text::text_paint::rgb(
+                dark.style_for_scopes(&["variable.interpolation"])
+                    .foreground
+            ),
+            [224, 108, 117],
+            "One Dark Pro's interpolation color is its red"
+        );
     }
 
     #[test]

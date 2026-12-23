@@ -19,6 +19,7 @@
 //! bar rather than on this (`CaptionStrip`). What a button says is not drawn here at all: a tooltip
 //! is a panel over the media below the strip, and the window owns where it goes (see `bubble`).
 
+use super::info_panel::paint_captioned_fact;
 use super::lucide::{self, LucideIcon};
 use super::page_marks::READ_ONLY_PILL_GAP_PIXELS;
 use super::primitives::{
@@ -225,7 +226,7 @@ pub(crate) enum CaptionButton {
 pub(crate) struct Caption<'a> {
     pub(crate) title: &'a str,
     /// What the caption says after the file's name — its kind, its size, its length and shape and
-    /// the rest the `Pin Mode → Info` mode names — or nothing where the mode is `Filename Only`
+    /// the rest the `Information → Verbosity → Pin Mode` mode names — or nothing where the mode is `Filename Only`
     /// or the file has nothing more to say. Drawn in the strip's numbers' ink after a `·`
     /// separator, cut with an ellipsis where it will not fit whole; a name too long for the strip
     /// keeps the name and leaves the facts for the name's tooltip (see `caption_text_layout`).
@@ -1003,6 +1004,240 @@ fn fit_text_with(
     })
 }
 
+/// Lay out a hover chrome bar's written line: the name first at the strip's left padding, then
+/// the facts after it, with the same fitting and separator as a pin caption — but over the full
+/// width, because a hover's bar carries no command buttons, read-only pill or loading arc.
+/// The width a hover chrome bar needs to show `title` and `detail` whole at `dpi`: the two runs
+/// with their separator and the bar's padding, which is what a vertical single-line info panel
+/// is sized to. A bar with no title draws nothing else, so only its padding is needed.
+pub(crate) fn hover_bar_natural_width(title: &str, detail: &str, dpi: u32) -> i32 {
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
+    if title.is_empty() {
+        return (padding * 2).max(1);
+    }
+    let measurer = &GdiTextMeasurer;
+    let style = caption_style([0, 0, 0]);
+    let title_width = measurer.measure_width(&style, title, dpi_scale);
+    let detail_width = if detail.is_empty() {
+        0
+    } else {
+        measurer.measure_width(&style, TITLE_DETAIL_SEPARATOR, dpi_scale)
+            + measurer.measure_width(&style, detail, dpi_scale)
+    };
+    (title_width + detail_width + padding * 2).max(1)
+}
+
+pub(super) fn hover_bar_text_layout(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    title: &str,
+    detail: &str,
+) -> CaptionTextLayout {
+    let measurer = &GdiTextMeasurer;
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let mut layout = CaptionTextLayout {
+        height,
+        line_present: !title.is_empty() || !detail.is_empty(),
+        ..CaptionTextLayout::default()
+    };
+
+    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
+    let left = padding;
+    let right = width - padding;
+    layout.left = left;
+    layout.right = right;
+    layout.name_right = right;
+
+    let cell = text_paint::scaled(
+        text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
+        scale,
+    );
+    layout.cell = cell;
+    layout.top = ((height - cell) / 2).max(0);
+
+    if right <= left || title.is_empty() {
+        layout.detail_complete = detail.is_empty();
+        return layout;
+    }
+
+    let style = caption_style([0, 0, 0]);
+    let available = right - left;
+    let full_title_width = measurer.measure_width(&style, title, dpi_scale);
+    if full_title_width > available {
+        let fitted = fit_text_with(measurer, dpi_scale, &style, title, available);
+        if fitted.is_empty() {
+            layout.detail_complete = detail.is_empty();
+            return layout;
+        }
+        let fitted_width = measurer.measure_width(&style, &fitted, dpi_scale);
+        layout.title = Some(CaptionTextRun {
+            text: fitted,
+            left,
+            width: fitted_width,
+        });
+        layout.detail_complete = detail.is_empty();
+        return layout;
+    }
+
+    layout.title = Some(CaptionTextRun {
+        text: title.to_string(),
+        left,
+        width: full_title_width,
+    });
+    if detail.is_empty() {
+        layout.detail_complete = true;
+        return layout;
+    }
+
+    let separator_width = measurer.measure_width(&style, TITLE_DETAIL_SEPARATOR, dpi_scale);
+    let separator_left = left + full_title_width;
+    let detail_left = separator_left + separator_width;
+    let remaining = right - detail_left;
+    if remaining <= 0 {
+        layout.detail_complete = false;
+        return layout;
+    }
+
+    let full_detail_width = measurer.measure_width(&style, detail, dpi_scale);
+    let (fitted_detail, fitted_width, whole) = if full_detail_width <= remaining {
+        (detail.to_string(), full_detail_width, true)
+    } else {
+        let fitted = fit_text_with(measurer, dpi_scale, &style, detail, remaining);
+        if fitted.is_empty() {
+            layout.detail_complete = false;
+            return layout;
+        }
+        let fitted_width = measurer.measure_width(&style, &fitted, dpi_scale);
+        (fitted, fitted_width, false)
+    };
+
+    layout.separator = Some(CaptionTextRun {
+        text: TITLE_DETAIL_SEPARATOR.to_string(),
+        left: separator_left,
+        width: separator_width,
+    });
+    layout.detail = Some(CaptionTextRun {
+        text: fitted_detail,
+        left: detail_left,
+        width: fitted_width,
+    });
+    layout.detail_complete = whole;
+    layout
+}
+
+/// Paint the chrome bar a hovered preview wears: a title bar carrying the file's name and,
+/// under the hover's own verbosity, its facts — with no command buttons. `opacity` is the bar's
+/// overall alpha as a byte: `255` draws the opaque `Chrome Bar`, a lower value the translucent
+/// one whose transparency `hover_chrome_transparency` names. The painted pixels are sealed opaque
+/// first and then scaled premultiplied by `opacity`, so the whole strip — text included — fades
+/// together over whatever preview stands behind it.
+pub(crate) fn paint_hover_chrome(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    title: &str,
+    detail: &str,
+    dpi: u32,
+    opacity: u8,
+) {
+    paint_hover_bar(
+        surface,
+        palette,
+        title,
+        detail,
+        dpi,
+        opacity,
+        DetailInk::Plain,
+    );
+}
+
+/// Paint a single-line Info Panel: the same strip as `paint_hover_chrome`, with its captioned
+/// facts inked as caption names and values rather than as one run.
+pub(crate) fn paint_hover_info_panel(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    title: &str,
+    detail: &str,
+    dpi: u32,
+) {
+    paint_hover_bar(
+        surface,
+        palette,
+        title,
+        detail,
+        dpi,
+        255,
+        DetailInk::Captioned,
+    );
+}
+
+/// Whether the facts after a name are bare values or captioned facts whose caption names have
+/// an ink of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailInk {
+    /// A pin caption's or a bare chrome bar's facts, in the theme's numbers' ink.
+    Plain,
+    /// An info panel's captioned facts: each caption name in the caption ink and its value in
+    /// the values' ink (see `ChromePalette::info_caption_ink` and `info_value_ink`).
+    Captioned,
+}
+
+fn paint_hover_bar(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    title: &str,
+    detail: &str,
+    dpi: u32,
+    opacity: u8,
+    detail_ink: DetailInk,
+) {
+    let length = surface.width as usize * surface.height as usize * 4;
+    let width = surface.width as i32;
+    let height = surface.height as i32;
+    let scale = super::primitives::DpiScale::from_dpi(dpi).factor();
+
+    text_paint::fill_rect(
+        surface,
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        palette.background,
+    );
+
+    let hairline = palette.hover(0.18);
+    text_paint::fill_rect(
+        surface,
+        RECT {
+            left: 0,
+            top: height - 1,
+            right: width,
+            bottom: height,
+        },
+        hairline,
+    );
+
+    let layout = hover_bar_text_layout(width, height, dpi, title, detail);
+    paint_title_in(surface, palette, &layout, scale, detail_ink);
+
+    let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    if opacity < 255 {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            for channel in pixel.iter_mut() {
+                *channel = (((*channel as u32 * opacity as u32) + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Paint a caption into a surface the size of the strip: the bar, the three buttons with
 /// whatever state the pointer has put them in, and the name of what is pinned.
 pub(crate) fn paint_caption(
@@ -1465,12 +1700,26 @@ fn paint_title(
     layout: &CaptionTextLayout,
     scale: f32,
 ) {
+    paint_title_in(surface, palette, layout, scale, DetailInk::Plain);
+}
+
+fn paint_title_in(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    layout: &CaptionTextLayout,
+    scale: f32,
+    detail_ink: DetailInk,
+) {
     if layout.right <= layout.left || (layout.title.is_none() && layout.detail.is_none()) {
         return;
     }
 
     let style = caption_style(palette.foreground);
-    let detail_style = caption_style(palette.number);
+    let value_ink = match detail_ink {
+        DetailInk::Plain => palette.number,
+        DetailInk::Captioned => palette.info_value_ink(),
+    };
+    let detail_style = caption_style(value_ink);
     let rect = RECT {
         left: layout.left,
         top: layout.top,
@@ -1499,23 +1748,67 @@ fn paint_title(
                 ..rect
             },
             &detail_style,
-            palette.number,
+            value_ink,
             palette.background,
         );
     }
     if let Some(detail) = &layout.detail {
-        painter.draw(
-            &detail.text,
-            detail.left + 1,
-            RECT {
-                left: detail.left,
-                right: layout.right,
-                ..rect
-            },
-            &detail_style,
-            palette.number,
-            palette.background,
-        );
+        let detail_rect = RECT {
+            left: detail.left,
+            right: layout.right,
+            ..rect
+        };
+        match detail_ink {
+            DetailInk::Plain => painter.draw(
+                &detail.text,
+                detail.left + 1,
+                detail_rect,
+                &detail_style,
+                value_ink,
+                palette.background,
+            ),
+            DetailInk::Captioned => {
+                let measurer = &GdiTextMeasurer;
+                let dpi_scale = DpiScale::from_factor(scale);
+                let mut x = detail.left;
+                for (index, segment) in detail.text.split(TITLE_DETAIL_SEPARATOR).enumerate() {
+                    if index > 0 {
+                        let width = measurer.measure_width(
+                            &detail_style,
+                            TITLE_DETAIL_SEPARATOR,
+                            dpi_scale,
+                        );
+                        painter.draw(
+                            TITLE_DETAIL_SEPARATOR,
+                            x + 1,
+                            RECT {
+                                left: x,
+                                right: layout.right,
+                                ..rect
+                            },
+                            &detail_style,
+                            value_ink,
+                            palette.background,
+                        );
+                        x += width;
+                    }
+                    x = paint_captioned_fact(
+                        &mut painter,
+                        measurer,
+                        palette,
+                        &detail_style,
+                        dpi_scale,
+                        segment,
+                        x,
+                        RECT {
+                            left: x,
+                            right: layout.right,
+                            ..rect
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 

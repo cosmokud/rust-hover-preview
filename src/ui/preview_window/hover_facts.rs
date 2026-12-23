@@ -468,6 +468,13 @@ pub(super) struct HoverFacts {
     pub(super) scales: HoverScales,
     pub(super) follow_cursor: bool,
     pub(super) bypass_placement: bool,
+    /// The chrome bar a hover preview wears, and how much it says after the file's name.
+    pub(super) hover_chrome_bar: HoverChromeBar,
+    pub(super) hover_info_mode: HoverInfoMode,
+    /// Where the hover info panel goes and how its facts are arranged on each side.
+    pub(super) hover_info_panel: InfoPanelStyle,
+    /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone.
+    pub(super) hover_chrome_transparency: u32,
 }
 
 /// Whether the file's own bytes name one of this app's kinds *other* than `kind`.
@@ -506,6 +513,14 @@ impl HoverFacts {
                 scales: current_hover_scales(),
                 follow_cursor: true,
                 bypass_placement: false,
+                hover_chrome_bar: DEFAULT_HOVER_CHROME_BAR,
+                hover_info_mode: DEFAULT_HOVER_INFO_MODE,
+                hover_info_panel: InfoPanelStyle {
+                    position: DEFAULT_INFO_PANEL_POSITION,
+                    horizontal: DEFAULT_INFO_PANEL_HORIZONTAL,
+                    vertical: DEFAULT_INFO_PANEL_VERTICAL,
+                },
+                hover_chrome_transparency: DEFAULT_HOVER_CHROME_TRANSPARENCY,
             };
         };
 
@@ -529,6 +544,16 @@ impl HoverFacts {
         let scales = HoverScales::of(&config);
         let follow_cursor = config.follow_cursor;
         let bypass_placement = config.bypass_placement;
+        let hover_chrome_bar = config.hover_chrome_bar;
+        let hover_info_mode = config.hover_info_mode;
+        let hover_info_panel = InfoPanelStyle {
+            position: config.hover_info_panel_position,
+            horizontal: config.hover_info_panel_horizontal,
+            vertical: config.hover_info_panel_vertical,
+        };
+        let hover_chrome_transparency = crate::config::config::sanitize_hover_chrome_transparency(
+            config.hover_chrome_transparency,
+        );
         drop(config);
 
         // And last, with the guard gone: which of this app's own readers does the work. That is
@@ -560,6 +585,10 @@ impl HoverFacts {
             scales,
             follow_cursor,
             bypass_placement,
+            hover_chrome_bar,
+            hover_info_mode,
+            hover_info_panel,
+            hover_chrome_transparency,
         }
     }
 

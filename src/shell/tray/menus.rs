@@ -61,9 +61,9 @@ use super::ids::{
 use super::submenus::{
     animated_webp_budget_label, append_afk_timer_menu, append_audio_scale_menu, append_avoid_menu,
     append_background_menu, append_bitmap_scale_menu, append_codecs_menu,
-    append_document_scale_menu, append_engine_idle_menu, append_labeled_item, append_loop_item,
-    append_metadata_menu, append_office_engine_menu, append_pin_info_menu, append_pin_mode_menu,
-    append_pin_nav_menu, append_pin_qol_menu, append_pin_seek_menu_renamed,
+    append_document_scale_menu, append_engine_idle_menu, append_information_menu,
+    append_labeled_item, append_loop_item, append_metadata_menu, append_office_engine_menu,
+    append_pin_mode_menu, append_pin_nav_menu, append_pin_qol_menu, append_pin_seek_menu_renamed,
     append_pin_shortcuts_menu, append_playlist_menu, append_seek_menu_renamed, append_shuffle_item,
     append_tick_menu, append_translated_submenu, append_video_engine_menu, cache_size_label,
     decode_budget_label, default_label, enable_preview_label, pin_minimize_label,
@@ -77,10 +77,10 @@ use crate::app::seam::{send_preview, PreviewMessage};
 use crate::app::updates;
 use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_others_cache_mb,
-    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinOutOfFocus, PinScalingMode,
-    PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine,
-    DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME,
-    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
+    sanitize_text_font_scale_percent, InfoPanelStyle, MarkdownMode, PinMinimizeTo, PinOutOfFocus,
+    PinScalingMode, PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode,
+    VideoEngine, DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE,
+    DEFAULT_AUDIO_VOLUME, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
     DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
     DEFAULT_HOVER_DELAY_MS, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
@@ -663,11 +663,6 @@ pub(super) unsafe fn populate_context_menu(
     // asked for with `Ctrl`+right-click and a plain right-click navigates instead (see
     // `append_pin_qol_menu`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
-
-    // The `Info` submenu below `QoL`: how much a pinned window's caption says after the file's
-    // name — nothing but the name, the standard set of facts, or the verbose set (see
-    // `append_pin_info_menu` and `PinInfoMode`).
-    append_pin_info_menu(pin_menu, snap.pin_info_mode);
 
     // The row names no key: the pin key is named on **Preview Mode → Pin Mode Only** instead
     // (see `pin_only_mode_label`).
@@ -1763,6 +1758,23 @@ pub(super) unsafe fn populate_context_menu(
         MF_STRING,
         scaling_menu_guard,
         &crate::lang::tr!("tray.scaling"),
+    );
+
+    // Add the "Information" submenu, between `Scaling` and `Background`: what each preview's
+    // chrome says after the file's name (`Verbosity`, with a `Hover Preview` half and the pin's
+    // old `Info` half now `Pin Mode`), then what chrome a hover preview wears (see
+    // `append_information_menu` and `HoverChromeBar`).
+    append_information_menu(
+        menu,
+        snap.pin_info_mode,
+        snap.hover_info_mode,
+        snap.hover_chrome_bar,
+        InfoPanelStyle {
+            position: snap.hover_info_panel_position,
+            horizontal: snap.hover_info_panel_horizontal,
+            vertical: snap.hover_info_panel_vertical,
+        },
+        snap.hover_info_panel_persist_in_pin_mode,
     );
 
     // Add the "Background" submenu: what a preview is drawn over, which is a question

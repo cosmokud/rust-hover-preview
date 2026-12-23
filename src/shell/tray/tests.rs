@@ -2469,6 +2469,9 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
                 "DOCUMENT_SCALE_CHOICES" => DOCUMENT_SCALE_CHOICES.len() as u16,
                 "BITMAP_SCALE_CHOICES" => BITMAP_SCALE_CHOICES.len() as u16,
                 "AUDIO_SCALE_CHOICES" => AUDIO_SCALE_CHOICES.len() as u16,
+                "InfoPanelPosition::ALL" => InfoPanelPosition::ALL.len() as u16,
+                "InfoPanelMode::ALL" => InfoPanelMode::ALL.len() as u16,
+                "InfoPanelMode::VERTICAL" => InfoPanelMode::VERTICAL.len() as u16,
                 _ => return None,
             });
         }
@@ -4382,11 +4385,18 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let _ = std::fs::remove_file(&picked);
 }
 
-/// `Pin Mode → Info` says how much a pinned window's caption says after the file's name: three
-/// answers in one radio group, with `Standard` marked as the one the app starts at, and the
-/// submenu hung under `Pin Mode` below `QoL`.
+/// `Information` sits between `Scaling` and `Background`, and holds `Verbosity` — whose
+/// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome says after the
+/// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
+/// `Chrome Bar (Transparent)`, the `Info Panel` submenu and `None`, marked as the default.
+/// `Info Panel` holds `Persist in Pin Mode` (unchecked by default) above `Position`
+/// (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above `Columns`, whose `Horizontal` half
+/// lists `Single Line`, `One Column`, `Two Columns`, `Three Columns`, `Four Columns` and
+/// `Five Columns`, and whose `Vertical` half lists only `One Column` … `Five Columns`.
+/// `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
+/// itself no longer carries an `Info` row.
 #[test]
-fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
+fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID, GetMenuState,
         GetMenuStringW, GetSubMenu, HMENU, MFS_CHECKED, MF_BYPOSITION,
@@ -4424,9 +4434,61 @@ fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
         rows
     }
 
+    fn assert_radio(menu: HMENU, ids: &[u16], checked_at: usize, what: &str) {
+        for (position, id) in ids.iter().enumerate() {
+            assert_eq!(
+                unsafe { GetMenuItemID(menu, position as i32) },
+                *id as u32,
+                "{what} row {position} has its own id"
+            );
+            let state = unsafe { GetMenuState(menu, position as u32, MF_BYPOSITION) };
+            assert_eq!(
+                state & MFS_CHECKED.0 != 0,
+                position == checked_at,
+                "only the answer at {checked_at} is radio-marked for {what} at {position}"
+            );
+        }
+    }
+
+    fn mode_ids(base: u16, count: u16) -> Vec<u16> {
+        (0..count).map(|index| base + index).collect()
+    }
+
     let defaults = crate::config::config::AppConfig::default();
     assert_eq!(defaults.pin_info_mode, DEFAULT_PIN_INFO_MODE);
     assert_eq!(defaults.pin_info_mode, PinInfoMode::Standard);
+    assert_eq!(defaults.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
+    assert_eq!(defaults.hover_info_mode, HoverInfoMode::Standard);
+    assert_eq!(defaults.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
+    assert_eq!(defaults.hover_chrome_bar, HoverChromeBar::None);
+    assert_eq!(
+        defaults.hover_chrome_transparency,
+        DEFAULT_HOVER_CHROME_TRANSPARENCY
+    );
+    assert_eq!(
+        defaults.hover_info_panel_position,
+        DEFAULT_INFO_PANEL_POSITION
+    );
+    assert_eq!(defaults.hover_info_panel_position, InfoPanelPosition::Best);
+    assert_eq!(
+        defaults.hover_info_panel_horizontal,
+        DEFAULT_INFO_PANEL_HORIZONTAL
+    );
+    assert_eq!(
+        defaults.hover_info_panel_horizontal,
+        InfoPanelMode::SingleLine
+    );
+    assert_eq!(
+        defaults.hover_info_panel_vertical,
+        DEFAULT_INFO_PANEL_VERTICAL
+    );
+    assert_eq!(defaults.hover_info_panel_vertical, InfoPanelMode::OneColumn);
+    assert_eq!(
+        defaults.hover_info_panel_persist_in_pin_mode,
+        DEFAULT_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE
+    );
+    assert!(!defaults.hover_info_panel_persist_in_pin_mode);
+
     assert_eq!(
         pin_info_mode_label(PinInfoMode::FilenameOnly),
         "Filename Only"
@@ -4436,52 +4498,359 @@ fn the_pin_mode_info_submenu_says_how_much_a_caption_says() {
         "Standard (Default)"
     );
     assert_eq!(pin_info_mode_label(PinInfoMode::Verbose), "Verbose");
-    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD);
-    assert_ne!(ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE);
-    assert_ne!(ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_VERBOSE);
+    assert_eq!(
+        hover_info_mode_label(HoverInfoMode::Standard),
+        "Standard (Default)"
+    );
+    assert_eq!(hover_info_mode_label(HoverInfoMode::Verbose), "Verbose");
+    assert_eq!(
+        hover_info_mode_label(HoverInfoMode::ExtremelyDetailed),
+        "More Verbose"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::ChromeBar),
+        "Chrome Bar"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::ChromeBarTransparent),
+        "Chrome Bar (Transparent)"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::InfoPanel),
+        "Info Panel"
+    );
+    assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::None),
+        "None (Default)"
+    );
+    for (mode, label) in [
+        (InfoPanelMode::SingleLine, "Single Line"),
+        (InfoPanelMode::OneColumn, "One Column"),
+        (InfoPanelMode::TwoColumns, "Two Columns"),
+        (InfoPanelMode::ThreeColumns, "Three Columns"),
+        (InfoPanelMode::FourColumns, "Four Columns"),
+        (InfoPanelMode::FiveColumns, "Five Columns"),
+    ] {
+        assert_eq!(info_panel_mode_label(mode), label);
+    }
+    for (position, label) in [
+        (InfoPanelPosition::Best, "Best (Default)"),
+        (InfoPanelPosition::Top, "Top"),
+        (InfoPanelPosition::Bottom, "Bottom"),
+        (InfoPanelPosition::Left, "Left"),
+        (InfoPanelPosition::Right, "Right"),
+    ] {
+        assert_eq!(info_panel_position_label(position), label);
+    }
+    for (index, position) in InfoPanelPosition::ALL.iter().copied().enumerate() {
+        assert_eq!(info_panel_position_at(index as u16), Some(position));
+    }
+    assert_eq!(
+        info_panel_position_at(InfoPanelPosition::ALL.len() as u16),
+        None
+    );
+    for (index, mode) in InfoPanelMode::ALL.iter().copied().enumerate() {
+        assert_eq!(info_panel_mode_at(true, index as u16), Some(mode));
+    }
+    assert_eq!(
+        info_panel_mode_at(true, InfoPanelMode::ALL.len() as u16),
+        None
+    );
+    for (index, mode) in InfoPanelMode::VERTICAL.iter().copied().enumerate() {
+        assert_eq!(info_panel_mode_at(false, index as u16), Some(mode));
+    }
+    assert_eq!(
+        info_panel_mode_at(false, InfoPanelMode::VERTICAL.len() as u16),
+        None
+    );
+    assert_eq!(
+        info_panel_mode_at(false, 0),
+        Some(InfoPanelMode::OneColumn),
+        "the vertical submenu opens on one column now that Single Line is gone"
+    );
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &defaults).is_some() });
-    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
-    let info = submenu_named(pin_menu, "Info").expect("Pin Mode has an Info submenu");
-    let qol = position_of(pin_menu, "QoL").expect("Pin Mode has a QoL row");
-    let info_row = position_of(pin_menu, "Info").expect("Pin Mode has an Info row");
+
+    let scaling = position_of(menu, "Scaling").expect("the tray has a Scaling row");
+    let information = position_of(menu, "Information").expect("the tray has an Information row");
+    let background = position_of(menu, "Background").expect("the tray has a Background row");
     assert!(
-        info_row > qol,
-        "Info sits below QoL in Pin Mode (QoL at {qol}, Info at {info_row})"
+        scaling < information && information < background,
+        "Information sits above Background and below Scaling (Scaling at {scaling}, Information at {information}, Background at {background})"
     );
 
+    let pin_menu = submenu_named(menu, "Pin Mode").expect("the tray has a Pin Mode submenu");
+    assert!(
+        submenu_named(pin_menu, "Info").is_none() && position_of(pin_menu, "Info").is_none(),
+        "Pin Mode no longer carries an Info row"
+    );
+
+    let info = submenu_named(menu, "Information").expect("the tray has an Information submenu");
     assert_eq!(
         rows_of(info),
+        vec![
+            Some("Verbosity".to_string()),
+            None,
+            Some("Chrome Bar".to_string()),
+            Some("Chrome Bar (Transparent)".to_string()),
+            Some("Info Panel".to_string()),
+            Some("None (Default)".to_string()),
+        ],
+        "Verbosity, a rule, the two chrome bars, the Info Panel submenu and None"
+    );
+    for position in 2..6u32 {
+        let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
+        assert_eq!(
+            state & MFS_CHECKED.0 != 0,
+            position == 5,
+            "only None is radio-marked at {position}"
+        );
+    }
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 2) },
+        ID_TRAY_HOVER_CHROME_BAR as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 3) },
+        ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT as u32
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(info, 5) },
+        ID_TRAY_HOVER_CHROME_BAR_NONE as u32
+    );
+
+    let panel = submenu_named(info, "Info Panel").expect("Information has Info Panel");
+    assert_eq!(
+        rows_of(panel),
+        vec![
+            Some("Persist in Pin Mode".to_string()),
+            Some("Position".to_string()),
+            Some("Columns".to_string()),
+        ],
+        "Info Panel has Persist in Pin Mode above Position above Columns"
+    );
+    assert_eq!(
+        unsafe { GetMenuItemID(panel, 0) },
+        ID_TRAY_HOVER_INFO_PANEL_PERSIST_IN_PIN_MODE as u32
+    );
+    assert!(
+        unsafe { GetMenuState(panel, 0, MF_BYPOSITION) } & MFS_CHECKED.0 == 0,
+        "Persist in Pin Mode starts unchecked"
+    );
+    let position_menu = submenu_named(panel, "Position").expect("Info Panel has Position");
+    assert_eq!(
+        rows_of(position_menu),
+        vec![
+            Some("Best (Default)".to_string()),
+            Some("Top".to_string()),
+            Some("Bottom".to_string()),
+            Some("Left".to_string()),
+            Some("Right".to_string()),
+        ]
+    );
+    assert_radio(
+        position_menu,
+        &(0..5u16)
+            .map(|index| ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + index)
+            .collect::<Vec<_>>(),
+        0,
+        "Info Panel position",
+    );
+
+    let columns = submenu_named(panel, "Columns").expect("Info Panel has Columns");
+    assert_eq!(
+        rows_of(columns),
+        vec![Some("Horizontal".to_string()), Some("Vertical".to_string()),]
+    );
+    let horizontal = submenu_named(columns, "Horizontal").expect("Columns has Horizontal");
+    assert_eq!(
+        rows_of(horizontal),
+        vec![
+            Some("Single Line".to_string()),
+            Some("One Column".to_string()),
+            Some("Two Columns".to_string()),
+            Some("Three Columns".to_string()),
+            Some("Four Columns".to_string()),
+            Some("Five Columns".to_string()),
+        ]
+    );
+    assert_radio(
+        horizontal,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE, 6),
+        0,
+        "Info Panel horizontal columns",
+    );
+    let vertical = submenu_named(columns, "Vertical").expect("Columns has Vertical");
+    assert_eq!(
+        rows_of(vertical),
+        vec![
+            Some("One Column".to_string()),
+            Some("Two Columns".to_string()),
+            Some("Three Columns".to_string()),
+            Some("Four Columns".to_string()),
+            Some("Five Columns".to_string()),
+        ],
+        "the vertical side lists only the column arrangements"
+    );
+    assert_radio(
+        vertical,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, 5),
+        0,
+        "Info Panel vertical columns",
+    );
+
+    let verbosity = submenu_named(info, "Verbosity").expect("Information has a Verbosity submenu");
+    assert_eq!(
+        rows_of(verbosity),
+        vec![
+            Some("Hover Preview".to_string()),
+            Some("Pin Mode".to_string()),
+        ],
+        "Verbosity has a Hover Preview half and a Pin Mode half"
+    );
+
+    let hover = submenu_named(verbosity, "Hover Preview").expect("Verbosity has Hover Preview");
+    assert_eq!(
+        rows_of(hover),
+        vec![
+            Some("Standard (Default)".to_string()),
+            Some("Verbose".to_string()),
+            Some("More Verbose".to_string()),
+        ]
+    );
+    assert_radio(
+        hover,
+        &[
+            ID_TRAY_HOVER_INFO_STANDARD,
+            ID_TRAY_HOVER_INFO_VERBOSE,
+            ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED,
+        ],
+        0,
+        "Hover Preview verbosity",
+    );
+
+    let pin_info = submenu_named(verbosity, "Pin Mode").expect("Verbosity has Pin Mode");
+    assert_eq!(
+        rows_of(pin_info),
         vec![
             Some("Filename Only".to_string()),
             Some("Standard (Default)".to_string()),
             Some("Verbose".to_string()),
         ]
     );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 0) },
-        ID_TRAY_PIN_INFO_FILENAME_ONLY as u32
+    assert_radio(
+        pin_info,
+        &[
+            ID_TRAY_PIN_INFO_FILENAME_ONLY,
+            ID_TRAY_PIN_INFO_STANDARD,
+            ID_TRAY_PIN_INFO_VERBOSE,
+        ],
+        1,
+        "Pin Mode verbosity",
     );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 1) },
-        ID_TRAY_PIN_INFO_STANDARD as u32
-    );
-    assert_eq!(
-        unsafe { GetMenuItemID(info, 2) },
-        ID_TRAY_PIN_INFO_VERBOSE as u32
-    );
-    for position in 0..3u32 {
-        let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
+
+    let _ = unsafe { DestroyMenu(menu) };
+
+    // The info panel marks its own top-level row and its position and column rows, and leaves
+    // the bar rows and None unchecked — the panel and the bars are one choice.
+    let mut panel_config = defaults.clone();
+    panel_config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+    panel_config.hover_info_panel_position = InfoPanelPosition::Bottom;
+    panel_config.hover_info_panel_horizontal = InfoPanelMode::TwoColumns;
+    panel_config.hover_info_panel_vertical = InfoPanelMode::ThreeColumns;
+    panel_config.hover_info_panel_persist_in_pin_mode = true;
+    let panel_menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(panel_menu, &panel_config).is_some() });
+    let panel_info = submenu_named(panel_menu, "Information").expect("Information submenu");
+    for position in 2..6u32 {
+        let state = unsafe { GetMenuState(panel_info, position, MF_BYPOSITION) };
         assert_eq!(
             state & MFS_CHECKED.0 != 0,
-            position == 1,
-            "only Standard is radio-marked at position {position}"
+            position == 4,
+            "only Info Panel is marked at {position} when the panel is on"
+        );
+    }
+    let panel_sub = submenu_named(panel_info, "Info Panel").expect("Info Panel");
+    assert!(
+        unsafe { GetMenuState(panel_sub, 0, MF_BYPOSITION) } & MFS_CHECKED.0 != 0,
+        "Persist in Pin Mode is checked when the setting is on"
+    );
+    let panel_position = submenu_named(panel_sub, "Position").expect("Position");
+    assert_radio(
+        panel_position,
+        &(0..5u16)
+            .map(|index| ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + index)
+            .collect::<Vec<_>>(),
+        2,
+        "Info Panel position",
+    );
+    let panel_columns = submenu_named(panel_sub, "Columns").expect("Columns");
+    let panel_horizontal = submenu_named(panel_columns, "Horizontal").expect("Horizontal");
+    assert_radio(
+        panel_horizontal,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE, 6),
+        2,
+        "Info Panel horizontal columns",
+    );
+    let panel_vertical = submenu_named(panel_columns, "Vertical").expect("Vertical");
+    assert_radio(
+        panel_vertical,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE, 5),
+        2,
+        "Info Panel vertical columns",
+    );
+    let _ = unsafe { DestroyMenu(panel_menu) };
+}
+
+/// Turning `Persist in Pin Mode` on also turns the hover `Info Panel` on, so the switch has a
+/// panel to persist; turning it off leaves the chrome style alone. The setting is written to
+/// the configuration and a `Refresh` follows the `ConfigChanged` for the viewer's paint.
+#[test]
+fn persist_in_pin_mode_toggles_and_turns_the_info_panel_on() {
+    use crate::app::seam::{self, PreviewMessage};
+    use std::sync::mpsc::channel;
+
+    let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
+    crate::config::commit_config(|config| {
+        config.hover_info_panel_persist_in_pin_mode = false;
+        config.hover_chrome_bar = HoverChromeBar::None;
+    });
+
+    let (tx, rx) = channel();
+    let prev_sender = seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(tx);
+
+    commands::toggle_hover_info_panel_persist_in_pin_mode();
+
+    let msgs: Vec<PreviewMessage> = rx.try_iter().collect();
+    assert!(msgs
+        .iter()
+        .any(|message| matches!(message, PreviewMessage::ConfigChanged)));
+    assert!(msgs
+        .iter()
+        .any(|message| matches!(message, PreviewMessage::Refresh)));
+    {
+        let config = crate::config::snapshot();
+        assert!(config.hover_info_panel_persist_in_pin_mode);
+        assert_eq!(config.hover_chrome_bar, HoverChromeBar::InfoPanel);
+    }
+
+    commands::toggle_hover_info_panel_persist_in_pin_mode();
+    {
+        let config = crate::config::snapshot();
+        assert!(!config.hover_info_panel_persist_in_pin_mode);
+        assert_eq!(
+            config.hover_chrome_bar,
+            HoverChromeBar::InfoPanel,
+            "turning persistence off leaves the panel style as it was"
         );
     }
 
-    let _ = unsafe { DestroyMenu(info) };
-    let _ = unsafe { DestroyMenu(pin_menu) };
-    let _ = unsafe { DestroyMenu(menu) };
+    *seam::PREVIEW_SENDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = prev_sender;
 }
