@@ -337,8 +337,7 @@ pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<Hover
     } else {
         let info = pin_info::capture_hover_info(path, hover, hover.hover_info_mode);
         if style == HoverChromeBar::InfoPanel {
-            let items = info.detail_items_info_panel(hover.hover_info_mode);
-            let detail = items.join(" · ");
+            let (items, detail) = info.info_panel_facts_in(hover.hover_info_mode);
             (detail, items)
         } else {
             let detail = info.detail_in_hover(hover.hover_info_mode);

@@ -358,6 +358,17 @@ pub(super) fn caption_copy_path(path: &Path) -> String {
     format!("\"{}\"", plain_path(path))
 }
 
+/// Put a file's details on the clipboard, answering whether there was anything to copy: the one
+/// road both the caption menu's `Copy Details` row and the persistent `Info Panel`'s own menu
+/// command take.
+pub(super) unsafe fn copy_details_text(hwnd: HWND, details: &str) -> bool {
+    if details.is_empty() {
+        return false;
+    }
+    let _ = unsafe { write_clipboard_text(hwnd, details) };
+    true
+}
+
 /// What a press on one of the caption's copy rows does, answering whether the panel stays up:
 /// a copy answers and closes the menu the way a command row does, a rule stays, and a faded
 /// `Copy Details` is a press on nothing and leaves the panel standing.
@@ -383,10 +394,9 @@ unsafe fn caption_copy_row_press(hwnd: HWND, row: CaptionCopyRow) -> bool {
             let detail = pin_state()
                 .and_then(|pinned| pinned.pin().map(|pin| pin.info.detail_in(info_mode)))
                 .unwrap_or_default();
-            if detail.is_empty() {
+            if !unsafe { copy_details_text(hwnd, &detail) } {
                 return true;
             }
-            let _ = unsafe { write_clipboard_text(hwnd, &detail) };
         }
     }
     false

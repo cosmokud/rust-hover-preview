@@ -632,6 +632,13 @@ fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows(
     );
 }
 
+/// An empty `Copy Details` has nothing to put on the clipboard and answers nothing, through the
+/// one copy road the caption's row and the persistent Info Panel's menu command share.
+#[test]
+fn copy_details_with_nothing_to_say_answers_nothing() {
+    assert!(!unsafe { copy_details_text(HWND(0x1000 as *mut _), "") });
+}
+
 /// `Copy Path` writes the path the way Explorer's own `Copy as path` does: the Shell's verbatim
 /// prefix off and the path in double quotes, so a pasted name holding spaces stays one name.
 #[test]

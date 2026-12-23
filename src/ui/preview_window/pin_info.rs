@@ -437,6 +437,15 @@ impl PinInfo {
         self.hover_facts(mode, true)
     }
 
+    /// The persistent `Info Panel`'s captioned facts under `mode` and the one-line details string
+    /// they join into: the panel's single-line form and its `Copy Details` command both write
+    /// this same string, and it is the whole of the file's facts whatever the panel's width clips.
+    pub(super) fn info_panel_facts_in(&self, mode: HoverInfoMode) -> (Vec<String>, String) {
+        let items = self.detail_items_info_panel(mode);
+        let detail = items.join(" · ");
+        (items, detail)
+    }
+
     fn hover_facts(&self, mode: HoverInfoMode, captions: bool) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
         let mut push = |label: Option<String>, value: String| match (captions, label) {
@@ -784,10 +793,12 @@ mod tests {
             vec!["Image".to_string(), size.clone(), "1920 × 1080".to_string()],
             "the chrome bar keeps the bare values"
         );
+        let (items, detail) = info.info_panel_facts_in(HoverInfoMode::Standard);
+        assert_eq!(items, info.detail_items_info_panel(HoverInfoMode::Standard));
         assert_eq!(
-            info.detail_items_info_panel(HoverInfoMode::Standard)
-                .join(" · "),
-            format!("Kind: Image · Size: {size} · Resolution: 1920 × 1080")
+            detail,
+            format!("Kind: Image · Size: {size} · Resolution: 1920 × 1080"),
+            "the panel's Copy Details text joins the same facts the panel lists"
         );
 
         let film = PinInfo {
@@ -802,6 +813,11 @@ mod tests {
             ..PinInfo::default()
         };
         let verbose = film.detail_items_info_panel(HoverInfoMode::Verbose);
+        assert_eq!(
+            film.info_panel_facts_in(HoverInfoMode::Verbose).1,
+            verbose.join(" · "),
+            "the whole verbose set is in the panel's Copy Details text"
+        );
         for expected in [
             "Kind: Video",
             "Size: 1.4 GB",

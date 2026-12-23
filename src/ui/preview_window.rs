@@ -50,6 +50,8 @@
 //! - `pointer` - what the pointer's own questions are answered from.
 //! - `text_selection` - a selection made in a text preview.
 //! - `text_find` - the find bar over a pinned page of text.
+//! - `context_menu` - the shell's own popup menu for a right-click that asks for a short list of
+//!   commands.
 //! - `message_utils` - the small helpers this window and the Explorer hook share.
 //! - `window_proc` - the window procedure, and the keys it answers.
 //! - `layout` - where a preview is put.
@@ -96,6 +98,7 @@ mod audio_guard;
 mod audio_meter;
 mod audio_session;
 mod bubble_stream;
+mod context_menu;
 // A window handed to a process of its own: what that process opens with, and the pin's road out to
 // one (see `crate::app::detach`).
 mod custom_preview;
@@ -633,6 +636,7 @@ pub(crate) use video_probe::forget_video_geometry;
 // The parts, in one namespace (see the note above).
 use animated::*;
 use audio_engine::*;
+use context_menu::*;
 use dimensions::*;
 use engine_render::*;
 use ffplay_window::*;

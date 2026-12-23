@@ -16,7 +16,8 @@
 //! the text rather than starting a window move; `Ctrl`+`C` copies what is selected. A press on
 //! the panel that is not on text is a press on the pin's background: it clears the selection and
 //! begins the same move drag a press on the pin's media begins, so the preview and the panel travel
-//! together.
+//! together. A right-click opens the shell's own menu with a `Copy Details` row, which puts every
+//! fact the panel says about the file on the clipboard, whether or not any of it is selected.
 
 use super::*;
 use crate::config::config::{
@@ -38,11 +39,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, GWLP_HWNDPARENT,
     GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, ULW_ALPHA, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-    WS_VISIBLE,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 
 const INFO_PANEL_CLASS: PCWSTR = w!("RustHoverPreviewPinInfoPanel");
+
+/// The one command the panel's right-click menu carries.
+const ID_INFO_PANEL_COPY_DETAILS: usize = 1;
 
 static INFO_PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static INFO_PANEL_OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -598,6 +602,38 @@ unsafe fn panel_left_press(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+/// What the panel's `Copy Details` row puts on the clipboard: every captioned fact the panel says
+/// about the file it stands beside, at the hover verbosity the panel is in. It is read off the
+/// standing pin rather than the painted lines so a single-line panel clipped by its width still
+/// copies every fact whole.
+fn panel_details_text() -> String {
+    let Some((_, _, info_mode)) = current_panel_config() else {
+        return String::new();
+    };
+    pin_state()
+        .and_then(|pinned| {
+            pinned
+                .pin()
+                .map(|pin| pin.info.info_panel_facts_in(info_mode).1)
+        })
+        .unwrap_or_default()
+}
+
+/// Open the panel's right-click menu at a point in its own coordinates and answer the command
+/// chosen: the one row copies the whole of the file's details through the caption's own copy road.
+unsafe fn show_panel_menu(hwnd: HWND, x: i32, y: i32) {
+    let details = panel_details_text();
+    let label = crate::lang::tr!("pin.menu.copy_details");
+    let entries = [PopupMenuEntry {
+        id: ID_INFO_PANEL_COPY_DETAILS,
+        label: &label,
+        enabled: !details.is_empty(),
+    }];
+    if unsafe { show_popup_menu(hwnd, x, y, &entries) } == Some(ID_INFO_PANEL_COPY_DETAILS) {
+        let _ = unsafe { copy_details_text(hwnd, &details) };
+    }
+}
+
 /// Extend the panel's selection while the panel holds the pointer for it. The point may be well
 /// outside the panel — or away from its text — and it still walks the nearest text place rather
 /// than ending the drag or becoming a window move.
@@ -657,6 +693,11 @@ unsafe extern "system" fn info_panel_proc(
         }
         WM_CAPTURECHANGED => {
             INFO_PANEL_SELECTING.with(|cell| cell.set(false));
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = message_point(lparam);
+            unsafe { show_panel_menu(hwnd, x, y) };
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -803,20 +844,19 @@ pub(super) fn sync() {
         hide();
         return;
     };
-    let Some((title, items, dpi)) = pin_state().and_then(|pinned| {
+    let Some((title, items, detail, dpi)) = pin_state().and_then(|pinned| {
         let pin = pinned.pin()?;
         let title = pin
             .path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let items = pin.info.detail_items_info_panel(info_mode);
-        Some((title, items, pin.dpi))
+        let (items, detail) = pin.info.info_panel_facts_in(info_mode);
+        Some((title, items, detail, pin.dpi))
     }) else {
         hide();
         return;
     };
-    let detail = items.join(" · ");
     let context = hover_chrome::HoverInfoPanelContext {
         title: title.clone(),
         detail: detail.clone(),
