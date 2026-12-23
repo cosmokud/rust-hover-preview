@@ -39,6 +39,39 @@ impl Drop for MenuSettings {
     }
 }
 
+/// The two settings the persistent `Info Panel`'s own menu page reads — whether it persists and
+/// the hover verbosity it is in — put where a test asks and put back when the guard is dropped.
+struct InfoPanelPutBack {
+    persist: bool,
+    bar: crate::config::config::HoverChromeBar,
+    mode: crate::config::config::HoverInfoMode,
+}
+
+impl InfoPanelPutBack {
+    fn put(mode: crate::config::config::HoverInfoMode) -> Self {
+        let mut config = CONFIG.lock().expect("the configuration");
+        let was = Self {
+            persist: config.hover_info_panel_persist_in_pin_mode,
+            bar: config.hover_chrome_bar,
+            mode: config.hover_info_mode,
+        };
+        config.hover_info_panel_persist_in_pin_mode = true;
+        config.hover_chrome_bar = crate::config::config::HoverChromeBar::InfoPanel;
+        config.hover_info_mode = mode;
+        was
+    }
+}
+
+impl Drop for InfoPanelPutBack {
+    fn drop(&mut self) {
+        if let Ok(mut config) = CONFIG.lock() {
+            config.hover_info_panel_persist_in_pin_mode = self.persist;
+            config.hover_chrome_bar = self.bar;
+            config.hover_info_mode = self.mode;
+        }
+    }
+}
+
 /// `Document → Pin Mode → Full Mode`, put where a test asks and put back when the guard is
 /// dropped: whether a pinned document is handed whole to Chromium's viewer or stays the
 /// one page this app draws itself (see `pdf_viewer::chromium_draws`).
@@ -637,6 +670,63 @@ fn a_right_click_on_the_caption_text_holds_the_copy_rows_above_the_windows_rows(
 #[test]
 fn copy_details_with_nothing_to_say_answers_nothing() {
     assert!(!unsafe { copy_details_text(HWND(0x1000 as *mut _), "") });
+}
+
+/// A right-click on the persistent `Info Panel` opens the pin's own themed menu on its page:
+/// `Copy Details` stands above a rule and the pin's own rows, offered when the panel has facts
+/// to copy, drawn and answered by the same menu the pin window's own right-clicks use.
+#[test]
+fn a_right_click_on_the_info_panel_holds_copy_details_above_the_pins_rows() {
+    let _room = the_room_to_itself();
+    let _config = InfoPanelPutBack::put(crate::config::config::HoverInfoMode::Standard);
+    let _put_back = PutBack(take_pin_for_a_test());
+    let _kind = MediaKindPutBack::put(MediaType::StaticImage);
+    let mut pin = a_picture_whose_menu_fits_the_screen();
+    pin.info = capture_pin_info(
+        Path::new("sample.png"),
+        None,
+        Some(MediaType::StaticImage),
+        false,
+    );
+    stand_pin(Some(pin));
+
+    unsafe { open_pin_menu(HWND(0x1000 as *mut _), 20, 20, PinMenuPage::InfoPanel) };
+    let Some(paint) = pinned_menu_geometry() else {
+        panic!("the info panel's menu is up")
+    };
+    let labels: Vec<&str> = paint.rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Copy Details",
+            "",
+            "Next File",
+            "Previous File",
+            "",
+            "Maximize",
+            "",
+            "Minimize to Bubble",
+            "Minimize to Taskbar",
+            "",
+            "Detach Window",
+            "To Bubble",
+            "To Taskbar",
+            "Close",
+        ],
+        "the panel's own command stands above its rule and the pin window's rows"
+    );
+    assert!(
+        matches!(paint.rows[1].mark, pin_chrome::MenuMark::Separator),
+        "the rule stands between the panel's row and the pin's"
+    );
+    assert!(
+        !paint.rows[0].disabled,
+        "the picture's facts are there for the panel to copy"
+    );
+    assert!(
+        paint.flyout.is_none(),
+        "no row of it opens a panel beside it"
+    );
 }
 
 /// `Copy Path` writes the path the way Explorer's own `Copy as path` does: the Shell's verbatim

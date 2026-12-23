@@ -493,25 +493,46 @@ pub(super) unsafe fn show_found_in_text_preview(
 
 /// Show the preview's context menu at a point in window coordinates and act on
 /// what it returns.
+///
+/// The menu is asked for its command rather than posting one, so it needs no
+/// message loop of its own and the preview never has to take focus to be worked
+/// with.
 pub(super) unsafe fn show_text_preview_menu(hwnd: HWND, x: i32, y: i32) {
-    let select_all = crate::lang::tr!("pin.menu.select_all");
-    let copy = crate::lang::tr!("pin.menu.copy");
-    let entries = [
-        PopupMenuEntry {
-            id: ID_TEXT_PREVIEW_SELECT_ALL,
-            label: &select_all,
-            enabled: true,
-        },
-        PopupMenuEntry {
-            id: ID_TEXT_PREVIEW_COPY,
-            label: &copy,
-            enabled: true,
-        },
-    ];
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
 
-    match unsafe { show_popup_menu(hwnd, x, y, &entries) } {
-        Some(ID_TEXT_PREVIEW_SELECT_ALL) => select_all_text_preview(hwnd),
-        Some(ID_TEXT_PREVIEW_COPY) => {
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        ID_TEXT_PREVIEW_SELECT_ALL,
+        w!("Select All"),
+    );
+    let _ = AppendMenuW(menu, MF_STRING, ID_TEXT_PREVIEW_COPY, w!("Copy"));
+
+    let mut point = POINT { x, y };
+    let _ = ClientToScreen(hwnd, &mut point);
+
+    // A menu belongs to the window in front of it, and this one is never in front:
+    // asking for the foreground is what lets the menu see the click that chooses
+    // from it.
+    let _ = SetForegroundWindow(hwnd);
+
+    let command = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+        point.x,
+        point.y,
+        0,
+        hwnd,
+        None,
+    );
+
+    let _ = DestroyMenu(menu);
+
+    match command.0 as usize {
+        ID_TEXT_PREVIEW_SELECT_ALL => select_all_text_preview(hwnd),
+        ID_TEXT_PREVIEW_COPY => {
             copy_text_preview(hwnd);
         }
         _ => {}

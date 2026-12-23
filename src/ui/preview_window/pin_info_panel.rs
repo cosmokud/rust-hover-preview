@@ -16,8 +16,9 @@
 //! the text rather than starting a window move; `Ctrl`+`C` copies what is selected. A press on
 //! the panel that is not on text is a press on the pin's background: it clears the selection and
 //! begins the same move drag a press on the pin's media begins, so the preview and the panel travel
-//! together. A right-click opens the shell's own menu with a `Copy Details` row, which puts every
-//! fact the panel says about the file on the clipboard, whether or not any of it is selected.
+//! together. A right-click opens the pin's own themed menu on its `Info Panel` page: a
+//! `Copy Details` row above the pin's rows, which puts every fact the panel says about the file
+//! on the clipboard, whether or not any of it is selected.
 
 use super::*;
 use crate::config::config::{
@@ -39,14 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, GWLP_HWNDPARENT,
     GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, ULW_ALPHA, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_POPUP, WS_VISIBLE,
 };
 
 const INFO_PANEL_CLASS: PCWSTR = w!("RustHoverPreviewPinInfoPanel");
-
-/// The one command the panel's right-click menu carries.
-const ID_INFO_PANEL_COPY_DETAILS: usize = 1;
 
 static INFO_PANEL_HWND: AtomicIsize = AtomicIsize::new(0);
 static INFO_PANEL_OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -64,6 +62,19 @@ thread_local! {
     static INFO_PANEL_SELECTION: RefCell<Option<PanelTextSelection>> = const { RefCell::new(None) };
     /// Whether the panel itself holds the pointer for a selection drag.
     static INFO_PANEL_SELECTING: Cell<bool> = const { Cell::new(false) };
+    /// Where the panel window was last placed and which band it was put in, so an unchanged panel
+    /// is not repositioned or re-shown on every sync a pin paint or move asks for.
+    static INFO_PANEL_SHOWN_AT: Cell<Option<PanelPlacement>> = const { Cell::new(None) };
+}
+
+/// Where the panel window was last put and whether it was put in the topmost band.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PanelPlacement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    topmost: bool,
 }
 
 /// Where the pin's persistent `Info Panel` goes for the pin window, its media box and the
@@ -602,36 +613,36 @@ unsafe fn panel_left_press(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// What the panel's `Copy Details` row puts on the clipboard: every captioned fact the panel says
-/// about the file it stands beside, at the hover verbosity the panel is in. It is read off the
-/// standing pin rather than the painted lines so a single-line panel clipped by its width still
-/// copies every fact whole.
-fn panel_details_text() -> String {
-    let Some((_, _, info_mode)) = current_panel_config() else {
-        return String::new();
-    };
-    pin_state()
-        .and_then(|pinned| {
-            pinned
-                .pin()
-                .map(|pin| pin.info.info_panel_facts_in(info_mode).1)
-        })
+/// What the panel's `Copy Details` row puts on the clipboard for `pin`: every captioned fact the
+/// panel says about the file it stands beside, at the hover verbosity the panel is in, or empty
+/// when the persistent panel is not asked for. It is read off the pin rather than the painted
+/// lines so a single-line panel clipped by its width still copies every fact whole, and the pin
+/// is handed in so the menu's paint can ask without taking the pin's lock again.
+pub(super) fn details_for(pin: &PinnedPreview) -> String {
+    current_pin_info_panel_mode()
+        .map(|mode| pin.info.info_panel_facts_in(mode).1)
         .unwrap_or_default()
 }
 
-/// Open the panel's right-click menu at a point in its own coordinates and answer the command
-/// chosen: the one row copies the whole of the file's details through the caption's own copy road.
+/// The whole of the standing pin's details, read where no pin is in hand.
+pub(super) fn panel_details_text() -> String {
+    pin_state()
+        .and_then(|pinned| pinned.pin().map(details_for))
+        .unwrap_or_default()
+}
+
+/// Open the pin's own themed right-click menu at the point a right-click landed on the panel:
+/// the panel's page stands above the pin's rows, drawn and answered by the same road as every
+/// other right-click menu a pinned window opens (see `pin_menu::open_pin_menu`).
 unsafe fn show_panel_menu(hwnd: HWND, x: i32, y: i32) {
-    let details = panel_details_text();
-    let label = crate::lang::tr!("pin.menu.copy_details");
-    let entries = [PopupMenuEntry {
-        id: ID_INFO_PANEL_COPY_DETAILS,
-        label: &label,
-        enabled: !details.is_empty(),
-    }];
-    if unsafe { show_popup_menu(hwnd, x, y, &entries) } == Some(ID_INFO_PANEL_COPY_DETAILS) {
-        let _ = unsafe { copy_details_text(hwnd, &details) };
+    let owner = panel_owner()
+        .filter(|owner| unsafe { IsWindow(*owner) }.as_bool())
+        .unwrap_or_else(pinned_window);
+    if owner.0.is_null() || !unsafe { IsWindow(owner) }.as_bool() {
+        return;
     }
+    let (screen_x, screen_y) = client_to_screen(hwnd, x, y);
+    unsafe { open_pin_menu(owner, screen_x, screen_y, PinMenuPage::InfoPanel) };
 }
 
 /// Extend the panel's selection while the panel holds the pointer for it. The point may be well
@@ -695,7 +706,7 @@ unsafe extern "system" fn info_panel_proc(
             INFO_PANEL_SELECTING.with(|cell| cell.set(false));
             return LRESULT(0);
         }
-        WM_RBUTTONUP => {
+        WM_RBUTTONDOWN => {
             let (x, y) = message_point(lparam);
             unsafe { show_panel_menu(hwnd, x, y) };
             return LRESULT(0);
@@ -738,6 +749,7 @@ unsafe fn ensure_panel(owner: HWND) -> Option<HWND> {
         INFO_PANEL_TEXT.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        INFO_PANEL_SHOWN_AT.with(|cell| cell.set(None));
         forget_selection();
     }
 
@@ -788,6 +800,7 @@ pub(super) fn hide() {
     INFO_PANEL_TEXT.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    INFO_PANEL_SHOWN_AT.with(|cell| cell.set(None));
     forget_selection();
     let raw = INFO_PANEL_HWND.load(Ordering::SeqCst);
     if raw == 0 {
@@ -1011,22 +1024,38 @@ pub(super) fn sync() {
         });
     }
 
-    let band = if pin_always_on_top() {
-        HWND_TOPMOST
-    } else {
-        HWND_NOTOPMOST
+    let wanted = PanelPlacement {
+        x: plan.x,
+        y: plan.y,
+        width: plan.width.max(1),
+        height: plan.height.max(1),
+        topmost: pin_always_on_top(),
     };
-    let _ = unsafe {
-        SetWindowPos(
-            strip,
-            band,
-            plan.x,
-            plan.y,
-            plan.width.max(1),
-            plan.height.max(1),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    };
+    let shown_at = INFO_PANEL_SHOWN_AT.with(|cell| cell.get());
+    if !visible || shown_at != Some(wanted) {
+        let band = if wanted.topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let flags = if visible {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        };
+        let _ = unsafe {
+            SetWindowPos(
+                strip,
+                band,
+                wanted.x,
+                wanted.y,
+                wanted.width,
+                wanted.height,
+                flags,
+            )
+        };
+        INFO_PANEL_SHOWN_AT.with(|cell| cell.set(Some(wanted)));
+    }
 }
 
 /// Follow the pin's own motion: the popup is a top-level window owned by the pin, so a move
