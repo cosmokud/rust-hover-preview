@@ -211,6 +211,7 @@ struct HoverChromePainted {
     accent: [u8; 3],
     number: [u8; 3],
     blue: [u8; 3],
+    caption: [u8; 3],
     dark: bool,
 }
 
@@ -244,6 +245,7 @@ impl HoverChromePainted {
             accent: palette.accent,
             number: palette.number,
             blue: palette.blue,
+            caption: palette.caption,
             dark: palette.dark,
         }
     }
@@ -274,6 +276,7 @@ impl HoverChromePainted {
             && self.accent == palette.accent
             && self.number == palette.number
             && self.blue == palette.blue
+            && self.caption == palette.caption
             && self.dark == palette.dark
     }
 }

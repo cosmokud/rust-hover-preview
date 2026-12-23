@@ -35,6 +35,11 @@ pub(crate) struct ChromePalette {
     /// Atom One Light - which is a mark rather than a figure, and the blue a name of a function is
     /// written in is the one the bundled themes call their own (`#61AFEF` and `#4078F2`).
     pub(crate) blue: [u8; 3],
+    /// The ink an info panel writes a fact's caption name in (`Kind`, `Size`, `Resolution` ...):
+    /// the theme's label blue on a dark theme (One Dark Pro's `#61AFEF`) and its dark red on a
+    /// light one (Atom One Light's `#CA1243`, the color its interpolations are written in), so
+    /// that captions stand apart from the values on either side (see `info_caption_ink`).
+    pub(crate) caption: [u8; 3],
     /// The ink a state of the window's own is read in rather than a choice it still offers — that it
     /// is kept on top, that it is a window of its own — and the one a sound's card and a playlist row
     /// both read the format of a file in, so that a caption's button and that card's button say the
@@ -67,14 +72,28 @@ impl ChromePalette {
             text_paint::rgb(theme.style_for_scopes(&["constant.numeric"]).foreground),
             background,
         );
+        let dark = text_paint::luminance(background) <= 0.5;
+        // The info panel's caption ink: the theme's label blue on a dark theme and its dark red
+        // (the interpolation color, `#CA1243` on Atom One Light) on a light one, so captions are
+        // kept apart from the orange values on both sides.
+        let caption = if dark {
+            blue
+        } else {
+            text_paint::rgb(
+                theme
+                    .style_for_scopes(&["variable.interpolation"])
+                    .foreground,
+            )
+        };
 
         Some(Self {
             background,
             foreground,
             accent,
             blue,
+            caption,
             number,
-            dark: text_paint::luminance(background) <= 0.5,
+            dark,
         })
     }
 
@@ -87,11 +106,12 @@ impl ChromePalette {
     }
 
     /// The ink an info panel writes a fact's caption name in (`Kind`, `Size`, `Resolution` ...):
-    /// the theme's own label blue, kept apart from the value's ink and pulled away from the
+    /// the palette's caption color, kept apart from the value's ink and pulled away from the
     /// panel's page until it reads at `INFO_PANEL_INK_CONTRAST`. One Dark Pro's `#61AFEF` reads
-    /// as it is; Atom One Light's `#4078F2` is deepened until it clears the floor on `#FAFAFA`.
+    /// as it is; Atom One Light's dark red `#CA1243` is pulled just far enough to clear the floor
+    /// on `#FAFAFA`.
     pub(crate) fn info_caption_ink(&self) -> [u8; 3] {
-        text_paint::readable_contrast(self.blue, self.background, INFO_PANEL_INK_CONTRAST)
+        text_paint::readable_contrast(self.caption, self.background, INFO_PANEL_INK_CONTRAST)
     }
 
     /// A color blended toward the opposite end of the theme, for the surface a pointer is

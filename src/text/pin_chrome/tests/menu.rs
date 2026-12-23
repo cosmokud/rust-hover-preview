@@ -453,6 +453,7 @@ fn both_panels_stay_painted_inside_a_window_narrower_than_they_are() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -549,6 +550,7 @@ fn a_row_the_window_is_not_offering_is_faded_and_washed_by_nothing() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1421,6 +1423,7 @@ fn a_check_row_carries_a_check_alone_and_a_choice_its_disc() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1576,6 +1579,7 @@ fn the_row_under_the_pointer_is_washed() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1652,6 +1656,7 @@ fn a_door_row_carries_the_arrow_and_a_row_that_answers_carries_none() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1761,6 +1766,7 @@ fn the_flyout_s_panel_is_not_painted_while_the_flyout_is_down() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1830,6 +1836,7 @@ fn a_menu_is_painted_as_a_panel_of_the_theme_over_what_is_behind_it() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1906,6 +1913,7 @@ fn a_panel_sized_surface_paints_the_same_menu_as_a_whole_window_one() {
         foreground: [198, 202, 210],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };

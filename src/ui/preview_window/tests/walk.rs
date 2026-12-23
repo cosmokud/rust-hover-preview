@@ -178,6 +178,7 @@ fn a_failed_file_with_nowhere_to_step_to_is_left_standing_as_the_mark() {
         foreground: [240, 240, 240],
         accent: [0, 0, 0],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };

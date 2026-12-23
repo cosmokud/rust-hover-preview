@@ -9,6 +9,7 @@ fn palette() -> ChromePalette {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     }

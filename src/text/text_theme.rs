@@ -229,6 +229,26 @@ mod tests {
         // Valid and invalid scopes both resolve without panicking.
         let _ = light.style_for_scopes(&["source.rust", "keyword.control.rust"]);
         let _ = dark.style_for_scopes(&["not a valid scope!!!"]);
+
+        // The info panel takes its caption ink from the interpolation color on a light theme:
+        // Atom One Light's dark red, which is #CA1243.
+        assert_eq!(
+            crate::text::text_paint::rgb(
+                light
+                    .style_for_scopes(&["variable.interpolation"])
+                    .foreground
+            ),
+            [202, 18, 67],
+            "Atom One Light's interpolation color is its dark red"
+        );
+        assert_eq!(
+            crate::text::text_paint::rgb(
+                dark.style_for_scopes(&["variable.interpolation"])
+                    .foreground
+            ),
+            [224, 108, 117],
+            "One Dark Pro's interpolation color is its red"
+        );
     }
 
     #[test]

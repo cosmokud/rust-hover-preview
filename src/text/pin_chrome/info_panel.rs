@@ -516,6 +516,7 @@ mod tests {
             foreground: [171, 178, 191],
             accent: [86, 182, 194],
             blue: [97, 175, 239],
+            caption: [97, 175, 239],
             number: [209, 154, 102],
             dark: true,
         };
@@ -524,6 +525,7 @@ mod tests {
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
             blue: [64, 120, 242],
+            caption: [202, 18, 67],
             number: [152, 104, 1],
             dark: false,
         };
@@ -564,8 +566,8 @@ mod tests {
 
     /// The two inks the info panel writes captioned facts in are different colors and both read
     /// against the panel's page on both bundled themes: One Dark Pro keeps its own numbers' ink
-    /// and label blue, and Atom One Light's too-dim ones are pulled to the contrast floor rather
-    /// than left as they were.
+    /// and label blue, Atom One Light uses its dark red for captions and its orange for values,
+    /// and any ink under the contrast floor is pulled just far enough to clear it.
     #[test]
     fn the_info_panel_inks_are_distinct_and_readable_on_both_bundled_themes() {
         use crate::text::pin_chrome::primitives::INFO_PANEL_INK_CONTRAST;
@@ -576,6 +578,7 @@ mod tests {
             foreground: [171, 178, 191],
             accent: [86, 182, 194],
             blue: [97, 175, 239],
+            caption: [97, 175, 239],
             number: [209, 154, 102],
             dark: true,
         };
@@ -584,6 +587,7 @@ mod tests {
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
             blue: [64, 120, 242],
+            caption: [202, 18, 67],
             number: [152, 104, 1],
             dark: false,
         };
@@ -601,12 +605,16 @@ mod tests {
         assert_ne!(
             light.info_value_ink(),
             light.number,
-            "Atom One Light's #986801 is too dim on #FAFAFA and is deepened"
+            "Atom One Light's orange #986801 is too dim on #FAFAFA and is deepened"
         );
         assert_ne!(
             light.info_caption_ink(),
             light.blue,
-            "and its #4078F2 label blue is too dim and is deepened too"
+            "Atom One Light's caption is its dark red, not its label blue"
+        );
+        assert!(
+            light.info_caption_ink()[0] > light.info_caption_ink()[2],
+            "the light caption stays red rather than turning blue"
         );
 
         for palette in [&dark, &light] {
@@ -629,7 +637,7 @@ mod tests {
         }
     }
 
-    /// A fact line is painted as two runs: changing the palette's label blue moves only the
+    /// A fact line is painted as two runs: changing the palette's caption ink moves only the
     /// caption name's pixels (`Kind: `) and changing its numbers' ink moves only the value's
     /// (`Image`), so caption and value are visibly separate colors on the panel.
     #[test]
@@ -639,15 +647,16 @@ mod tests {
         let layout = info_panel_layout_with(&fake, 200, 96, "sample.png", &items, 1);
         let surface =
             DibSurface::create(layout.width as u32, layout.height as u32).expect("a surface");
-        let palette = |blue: [u8; 3], number: [u8; 3]| ChromePalette {
+        let palette = |caption: [u8; 3], number: [u8; 3]| ChromePalette {
             background: [250, 250, 250],
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
-            blue,
+            blue: [64, 120, 242],
+            caption,
             number,
             dark: false,
         };
-        let base = palette([64, 120, 242], [152, 104, 1]);
+        let base = palette([202, 18, 67], [152, 104, 1]);
         paint_info_panel(&surface, &base, &layout, 96);
         let base_pixels = surface.pixels().to_vec();
 
@@ -669,10 +678,10 @@ mod tests {
         };
 
         let caption_columns = changed_columns(&palette([20, 40, 180], [152, 104, 1]));
-        let value_columns = changed_columns(&palette([64, 120, 242], [20, 140, 40]));
+        let value_columns = changed_columns(&palette([202, 18, 67], [20, 140, 40]));
         assert!(
             !caption_columns.is_empty(),
-            "the caption name is painted in the label blue"
+            "the caption name is painted in the caption ink"
         );
         assert!(
             !value_columns.is_empty(),
@@ -685,7 +694,7 @@ mod tests {
     }
 
     /// The single-line Info Panel inks its captioned facts the way the columns panel does: the
-    /// label blue moves only the captions and the numbers' ink only the values, while a bare
+    /// caption ink moves only the captions and the numbers' ink only the values, while a bare
     /// Chrome Bar's facts stay a single numbers'-ink run.
     #[test]
     fn the_single_line_info_panel_separates_caption_names_from_their_values() {
@@ -694,11 +703,12 @@ mod tests {
         let width = 700u32;
         let height = 30u32;
         let detail = "Kind: Image · Size: 6.0 MB · Resolution: 1920 × 1080";
-        let palette = |blue: [u8; 3], number: [u8; 3]| ChromePalette {
+        let palette = |caption: [u8; 3], number: [u8; 3]| ChromePalette {
             background: [250, 250, 250],
             foreground: [56, 58, 66],
             accent: [1, 132, 188],
-            blue,
+            blue: [64, 120, 242],
+            caption,
             number,
             dark: false,
         };
@@ -712,16 +722,16 @@ mod tests {
             surface.pixels().to_vec()
         };
 
-        let base = palette([64, 120, 242], [152, 104, 1]);
+        let base = palette([202, 18, 67], [152, 104, 1]);
         let captioned = paint(&base, true);
         assert_ne!(
             captioned,
             paint(&palette([20, 40, 180], [152, 104, 1]), true),
-            "the info panel's captions are painted in the label blue"
+            "the info panel's captions are painted in the caption ink"
         );
         assert_ne!(
             captioned,
-            paint(&palette([64, 120, 242], [20, 140, 40]), true),
+            paint(&palette([202, 18, 67], [20, 140, 40]), true),
             "and its values in the numbers' ink"
         );
 
@@ -729,11 +739,11 @@ mod tests {
         assert_eq!(
             bar,
             paint(&palette([20, 40, 180], [152, 104, 1]), false),
-            "a bare chrome bar's facts ignore the label blue"
+            "a bare chrome bar's facts ignore the caption ink"
         );
         assert_ne!(
             bar,
-            paint(&palette([64, 120, 242], [20, 140, 40]), false),
+            paint(&palette([202, 18, 67], [20, 140, 40]), false),
             "and are all drawn in the numbers' ink"
         );
     }

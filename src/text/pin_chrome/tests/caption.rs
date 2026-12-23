@@ -95,6 +95,7 @@ fn a_real_font_cuts_the_name_where_the_measured_width_runs_out() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -327,6 +328,7 @@ fn full_mode_is_highlighted_like_always_on_top() {
         foreground: [171, 178, 191],
         accent: [97, 175, 239],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -505,6 +507,7 @@ fn a_caption_too_narrow_for_close_still_paints_its_bar() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -566,6 +569,7 @@ fn a_name_is_not_said_beside_buttons_a_caption_has_given_up() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -630,6 +634,7 @@ fn a_loading_arc_stands_left_of_the_name_and_pushes_it_right() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -761,6 +766,7 @@ fn a_caption_is_opaque_everywhere_it_is_painted() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -820,6 +826,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -828,6 +835,7 @@ fn a_caption_is_repainted_when_anything_it_is_drawn_from_changes() {
         foreground: [220, 220, 220],
         accent: [10, 140, 240],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1587,6 +1595,7 @@ fn a_window_s_own_states_are_said_in_the_ink_they_are_read_in() {
         foreground: [171, 178, 191],
         accent: [97, 175, 239],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -1798,6 +1807,7 @@ fn a_page_says_it_is_read_only_and_a_caption_for_another_kind_does_not() {
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -1872,6 +1882,7 @@ fn a_name_stops_at_the_pill_and_is_only_given_up_where_the_pill_takes_its_room()
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -1966,6 +1977,7 @@ fn the_pills_ring_closes_at_the_end_the_words_stop_at() {
         foreground: [220, 220, 220],
         accent: [80, 170, 240],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
@@ -2021,6 +2033,7 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: false,
     };
@@ -2029,6 +2042,7 @@ fn the_details_follow_the_whole_name_after_a_separator_and_are_cut_with_an_ellip
         foreground: [30, 30, 30],
         accent: [10, 90, 200],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [40, 160, 90],
         dark: false,
     };

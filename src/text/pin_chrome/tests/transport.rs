@@ -970,6 +970,7 @@ fn the_pace_is_written_in_blue_with_no_panel_of_its_own_behind_it() {
             foreground: [240, 240, 240],
             accent: [86, 182, 194],
             blue: [97, 175, 239],
+            caption: [97, 175, 239],
             number: [209, 154, 102],
             dark: true,
         };
@@ -1066,6 +1067,7 @@ fn the_frames_under_a_hand_are_written_over_the_track_until_the_hand_lets_go() {
         foreground: [240, 240, 240],
         accent: [86, 182, 194],
         blue: [97, 175, 239],
+        caption: [97, 175, 239],
         number: [209, 154, 102],
         dark: true,
     };
