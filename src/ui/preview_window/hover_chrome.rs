@@ -210,6 +210,7 @@ struct HoverChromePainted {
     foreground: [u8; 3],
     accent: [u8; 3],
     number: [u8; 3],
+    blue: [u8; 3],
     dark: bool,
 }
 
@@ -242,6 +243,7 @@ impl HoverChromePainted {
             foreground: palette.foreground,
             accent: palette.accent,
             number: palette.number,
+            blue: palette.blue,
             dark: palette.dark,
         }
     }
@@ -271,6 +273,7 @@ impl HoverChromePainted {
             && self.foreground == palette.foreground
             && self.accent == palette.accent
             && self.number == palette.number
+            && self.blue == palette.blue
             && self.dark == palette.dark
     }
 }
@@ -805,6 +808,14 @@ pub(super) unsafe fn sync() {
             };
             if let Some(layout) = panel_layout.as_ref() {
                 pin_chrome::paint_info_panel(surface, &palette, layout, state.dpi);
+            } else if state.style == HoverChromeBar::InfoPanel {
+                pin_chrome::paint_hover_info_panel(
+                    surface,
+                    &palette,
+                    &state.title,
+                    &state.detail,
+                    state.dpi,
+                );
             } else {
                 pin_chrome::paint_hover_chrome(
                     surface,

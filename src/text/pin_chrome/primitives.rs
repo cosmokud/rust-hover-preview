@@ -78,6 +78,22 @@ impl ChromePalette {
         })
     }
 
+    /// The ink an info panel writes a fact's value in (`Size: 6.0 MB`): the theme's own numbers'
+    /// ink, pulled away from the panel's page until it reads at `INFO_PANEL_INK_CONTRAST`. A
+    /// theme whose numbers' ink already reads that well keeps the color it has (One Dark Pro's
+    /// `#D19A66` does); Atom One Light's `#986801` is darkened just enough to read on `#FAFAFA`.
+    pub(crate) fn info_value_ink(&self) -> [u8; 3] {
+        text_paint::readable_contrast(self.number, self.background, INFO_PANEL_INK_CONTRAST)
+    }
+
+    /// The ink an info panel writes a fact's caption name in (`Kind`, `Size`, `Resolution` ...):
+    /// the theme's own label blue, kept apart from the value's ink and pulled away from the
+    /// panel's page until it reads at `INFO_PANEL_INK_CONTRAST`. One Dark Pro's `#61AFEF` reads
+    /// as it is; Atom One Light's `#4078F2` is deepened until it clears the floor on `#FAFAFA`.
+    pub(crate) fn info_caption_ink(&self) -> [u8; 3] {
+        text_paint::readable_contrast(self.blue, self.background, INFO_PANEL_INK_CONTRAST)
+    }
+
     /// A color blended toward the opposite end of the theme, for the surface a pointer is
     /// over: a caption button lights up, and the rest of the caption stays where it is.
     pub(crate) fn hover(&self, amount: f32) -> [u8; 3] {
@@ -117,6 +133,12 @@ impl ChromePalette {
 /// the pin is not kept on top, so that everything a pin is showing and not offering is faded by one
 /// amount rather than by a handful of near neighbours.
 const FADED_INK: f32 = 0.45;
+
+/// The WCAG contrast an info panel's caption names and values keep against its own page: above
+/// AA (4.5:1) and under the bundled dark theme's own inks (`#D19A66` at 5.68 and `#61AFEF` at
+/// 5.92), so a dark theme keeps its colors as they are and a light theme's weaker inks are
+/// pulled just far enough to read.
+pub(crate) const INFO_PANEL_INK_CONTRAST: f32 = 5.5;
 
 /// How far a mark that is already saying a state of the window's own is moved toward white while the
 /// pointer is on it or a press is held in it (see `ChromePalette::lit`).

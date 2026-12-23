@@ -106,6 +106,54 @@ pub(crate) fn readable(color: [u8; 3], background: [u8; 3]) -> [u8; 3] {
     result
 }
 
+/// The WCAG relative luminance of a color: each sRGB channel linearised and weighted.
+fn relative_luminance(color: [u8; 3]) -> f32 {
+    fn channel(value: u8) -> f32 {
+        let value = value as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+/// The WCAG contrast ratio between two colors, from 1.0 for the same color to 21.0 for black on
+/// white. It is what a person reads text against a page by, so the chrome chooses its inks with
+/// it rather than with `luminance`'s plain average (see `readable_contrast`).
+pub(crate) fn contrast_ratio(one: [u8; 3], other: [u8; 3]) -> f32 {
+    let (a, b) = (relative_luminance(one), relative_luminance(other));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Pull a color away from the page until its WCAG contrast against it reaches `minimum`,
+/// blending toward black on a light page and toward white on a dark one. A color that already
+/// reads at that contrast is returned unchanged, so a theme's own well-chosen ink keeps its hue.
+pub(crate) fn readable_contrast(color: [u8; 3], background: [u8; 3], minimum: f32) -> [u8; 3] {
+    if contrast_ratio(color, background) >= minimum {
+        return color;
+    }
+    let toward = if luminance(background) > 0.5 {
+        [0, 0, 0]
+    } else {
+        [255, 255, 255]
+    };
+
+    // The contrast rises as the color approaches the target, so a binary search finds the least
+    // blend that clears the floor rather than a fixed step that overshoots it.
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0;
+        if contrast_ratio(blend(color, toward, middle), background) >= minimum {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    blend(color, toward, high)
+}
+
 /// How one run of text is drawn: its color, its decorations, its size level and
 /// the face it is set in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1029,6 +1077,28 @@ mod tests {
 
         let on_dark = readable([20, 20, 20], [10, 10, 10]);
         assert!((luminance(on_dark) - luminance([10, 10, 10])).abs() >= 0.45);
+    }
+
+    #[test]
+    fn contrast_ratio_and_readable_contrast_meet_the_wcag_floor() {
+        assert!((contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio([50, 60, 70], [50, 60, 70]) - 1.0).abs() < 1e-6);
+
+        // Atom One Light's numbers' ink is under the floor on its own page and is pulled toward
+        // black until it clears it, keeping its own hue rather than turning into plain black.
+        let page = [250, 250, 250];
+        let number = [152, 104, 1];
+        assert!(contrast_ratio(number, page) < 5.5);
+        let readable = readable_contrast(number, page, 5.5);
+        assert!(contrast_ratio(readable, page) >= 5.5 - 1e-3);
+        assert_ne!(readable, number);
+        assert_ne!(readable, [0, 0, 0], "the hue is kept rather than blackened");
+
+        // One Dark Pro's numbers' ink already clears the floor and is returned as it is.
+        let dark_page = [40, 44, 52];
+        let dark_number = [209, 154, 102];
+        assert!(contrast_ratio(dark_number, dark_page) >= 5.5);
+        assert_eq!(readable_contrast(dark_number, dark_page, 5.5), dark_number);
     }
 
     /// A page of text's font size is a share of the display's own height rather than of

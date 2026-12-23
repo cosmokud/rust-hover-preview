@@ -46,7 +46,8 @@ pub(crate) use bubble::{
 pub(crate) use caption::{
     button_at, button_boxes, button_strip, caption_fits, caption_text_layout, caption_tooltip_text,
     hover_bar_natural_width, measure_caption_text, paint_caption, paint_hover_chrome,
-    release_caption_surface, Caption, CaptionButton, CaptionTextLayout, CaptionTextPart,
+    paint_hover_info_panel, release_caption_surface, Caption, CaptionButton, CaptionTextLayout,
+    CaptionTextPart,
 };
 pub(crate) use find_bar::{
     count_text as find_bar_count_text, find_bar_layout, find_bar_surface_size, paint_find_bar,

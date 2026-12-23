@@ -4,8 +4,10 @@
 //! The panel is drawn from the same `ChromePalette` as the pin caption and the hover chrome bar,
 //! so it follows the configured text theme — One Dark Pro on the dark side and Atom One Light on
 //! the light one: the bar's own background, a hairline against the preview, the file's name in
-//! the foreground ink and its facts in the numbers' ink. It carries the file's name as a heading
-//! and the hover's verbosity-dependent facts under it, each fact captioned with what it is.
+//! the foreground ink, each fact's caption name in the theme's label blue and its value in the
+//! numbers' ink, both pulled to a readable contrast against the panel's page. It carries the
+//! file's name as a heading and the hover's verbosity-dependent facts under it, each fact
+//! captioned with what it is.
 //!
 //! The columns modes flow the facts into one to five vertical columns. A column is as wide as
 //! its widest line — the columns never share the window's width equally — and when the next
@@ -195,11 +197,62 @@ fn info_panel_layout_with(
     }
 }
 
+/// Split a captioned fact into its caption name and its value: `Kind: Image` is `Kind: ` and
+/// `Image`. A line with no caption separator is all value.
+fn caption_split(text: &str) -> (&str, &str) {
+    match text.find(": ") {
+        Some(index) => text.split_at(index + 2),
+        None => ("", text),
+    }
+}
+
+/// Paint one captioned fact at `left` inside `rect`: the caption name (with its colon) in the
+/// panel's caption ink and the value in the values' ink, returning the column the next run would
+/// start at. A fact with no caption separator is painted whole in the value ink.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_captioned_fact(
+    painter: &mut text_paint::RunPainter,
+    measurer: &impl TextMeasurer,
+    palette: &ChromePalette,
+    style: &text_paint::TextStyle,
+    dpi_scale: DpiScale,
+    text: &str,
+    left: i32,
+    rect: RECT,
+) -> i32 {
+    let (caption, value) = caption_split(text);
+    let mut x = left;
+    for (piece, ink) in [
+        (caption, palette.info_caption_ink()),
+        (value, palette.info_value_ink()),
+    ] {
+        if piece.is_empty() {
+            continue;
+        }
+        let width = measurer.measure_width(style, piece, dpi_scale);
+        painter.draw(
+            piece,
+            x + 1,
+            RECT {
+                left: x,
+                right: rect.right,
+                ..rect
+            },
+            style,
+            ink,
+            palette.background,
+        );
+        x += width;
+    }
+    x
+}
+
 /// Paint a laid-out info panel into a surface of exactly `layout.width` by `layout.height`
 /// in the chrome theme's palette. The background covers the whole surface (the whole preview
 /// width and then some only where a column is wider than the window), the heading is drawn in
-/// the foreground ink and the facts in the numbers' ink, and the pixels are sealed opaque after
-/// GDI has drawn so the layered strip carries the bar whole.
+/// the foreground ink, each fact's caption name in the caption ink and its value in the values'
+/// ink, and the pixels are sealed opaque after GDI has drawn so the layered strip carries the bar
+/// whole.
 pub(crate) fn paint_info_panel(
     surface: &DibSurface,
     palette: &ChromePalette,
@@ -243,13 +296,15 @@ pub(crate) fn paint_info_panel(
         hairline,
     );
 
-    let scale = DpiScale::from_dpi(dpi).factor();
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
     let heading_style = caption_style(palette.foreground);
-    let detail_style = caption_style(palette.number);
+    let detail_style = caption_style(palette.info_value_ink());
     let cell = text_paint::scaled(
         text_paint::LEVEL_FONT_PIXELS[text_paint::BODY_LEVEL as usize],
         scale,
     );
+    let measurer = GdiTextMeasurer;
 
     let mut painter = text_paint::RunPainter::new(surface, scale);
     for line in &layout.lines {
@@ -264,23 +319,33 @@ pub(crate) fn paint_info_panel(
         if right <= line.x || bottom <= line.y {
             continue;
         }
-        let (style, ink) = match line.heading {
-            true => (&heading_style, palette.foreground),
-            false => (&detail_style, palette.number),
+        let text_rect = RECT {
+            left: line.x,
+            top: line.y,
+            right,
+            bottom,
         };
-        painter.draw(
-            &line.text,
-            line.x + 1,
-            RECT {
-                left: line.x,
-                top: line.y,
-                right,
-                bottom,
-            },
-            style,
-            ink,
-            palette.background,
-        );
+        if line.heading {
+            painter.draw(
+                &line.text,
+                line.x + 1,
+                text_rect,
+                &heading_style,
+                palette.foreground,
+                palette.background,
+            );
+        } else {
+            paint_captioned_fact(
+                &mut painter,
+                &measurer,
+                palette,
+                &detail_style,
+                dpi_scale,
+                &line.text,
+                line.x,
+                text_rect,
+            );
+        }
     }
     drop(painter);
 
@@ -495,5 +560,181 @@ mod tests {
             "the light panel's face is its palette's background (BGRA)"
         );
         assert_ne!(dark_pixels, light_pixels);
+    }
+
+    /// The two inks the info panel writes captioned facts in are different colors and both read
+    /// against the panel's page on both bundled themes: One Dark Pro keeps its own numbers' ink
+    /// and label blue, and Atom One Light's too-dim ones are pulled to the contrast floor rather
+    /// than left as they were.
+    #[test]
+    fn the_info_panel_inks_are_distinct_and_readable_on_both_bundled_themes() {
+        use crate::text::pin_chrome::primitives::INFO_PANEL_INK_CONTRAST;
+        use crate::text::text_paint::contrast_ratio;
+
+        let dark = ChromePalette {
+            background: [40, 44, 52],
+            foreground: [171, 178, 191],
+            accent: [86, 182, 194],
+            blue: [97, 175, 239],
+            number: [209, 154, 102],
+            dark: true,
+        };
+        let light = ChromePalette {
+            background: [250, 250, 250],
+            foreground: [56, 58, 66],
+            accent: [1, 132, 188],
+            blue: [64, 120, 242],
+            number: [152, 104, 1],
+            dark: false,
+        };
+
+        assert_eq!(
+            dark.info_value_ink(),
+            dark.number,
+            "One Dark Pro's numbers' ink already reads on its page"
+        );
+        assert_eq!(
+            dark.info_caption_ink(),
+            dark.blue,
+            "and so does its own label blue"
+        );
+        assert_ne!(
+            light.info_value_ink(),
+            light.number,
+            "Atom One Light's #986801 is too dim on #FAFAFA and is deepened"
+        );
+        assert_ne!(
+            light.info_caption_ink(),
+            light.blue,
+            "and its #4078F2 label blue is too dim and is deepened too"
+        );
+
+        for palette in [&dark, &light] {
+            let caption = palette.info_caption_ink();
+            let value = palette.info_value_ink();
+            assert_ne!(
+                caption, value,
+                "a caption name and its value are never one color"
+            );
+            assert!(
+                contrast_ratio(caption, palette.background) >= INFO_PANEL_INK_CONTRAST - 1e-2,
+                "the caption ink {caption:?} does not read on {:?}",
+                palette.background
+            );
+            assert!(
+                contrast_ratio(value, palette.background) >= INFO_PANEL_INK_CONTRAST - 1e-2,
+                "the value ink {value:?} does not read on {:?}",
+                palette.background
+            );
+        }
+    }
+
+    /// A fact line is painted as two runs: changing the palette's label blue moves only the
+    /// caption name's pixels (`Kind: `) and changing its numbers' ink moves only the value's
+    /// (`Image`), so caption and value are visibly separate colors on the panel.
+    #[test]
+    fn the_info_panel_paints_caption_names_and_values_in_separate_inks() {
+        let fake = FixedWidthMeasurer::new(8.0);
+        let items = vec!["Kind: Image".to_string()];
+        let layout = info_panel_layout_with(&fake, 200, 96, "sample.png", &items, 1);
+        let surface =
+            DibSurface::create(layout.width as u32, layout.height as u32).expect("a surface");
+        let palette = |blue: [u8; 3], number: [u8; 3]| ChromePalette {
+            background: [250, 250, 250],
+            foreground: [56, 58, 66],
+            accent: [1, 132, 188],
+            blue,
+            number,
+            dark: false,
+        };
+        let base = palette([64, 120, 242], [152, 104, 1]);
+        paint_info_panel(&surface, &base, &layout, 96);
+        let base_pixels = surface.pixels().to_vec();
+
+        let changed_columns = |other: &ChromePalette| {
+            paint_info_panel(&surface, other, &layout, 96);
+            let pixels = surface.pixels();
+            let mut columns: Vec<usize> = base_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(pixels.as_chunks::<4>().0.iter())
+                .enumerate()
+                .filter(|(_, (before, after))| before != after)
+                .map(|(index, _)| index % layout.width as usize)
+                .collect();
+            columns.sort_unstable();
+            columns.dedup();
+            columns
+        };
+
+        let caption_columns = changed_columns(&palette([20, 40, 180], [152, 104, 1]));
+        let value_columns = changed_columns(&palette([64, 120, 242], [20, 140, 40]));
+        assert!(
+            !caption_columns.is_empty(),
+            "the caption name is painted in the label blue"
+        );
+        assert!(
+            !value_columns.is_empty(),
+            "the value is painted in the numbers' ink"
+        );
+        assert!(
+            caption_columns.iter().max() < value_columns.iter().min(),
+            "the caption {caption_columns:?} and value {value_columns:?} overlap"
+        );
+    }
+
+    /// The single-line Info Panel inks its captioned facts the way the columns panel does: the
+    /// label blue moves only the captions and the numbers' ink only the values, while a bare
+    /// Chrome Bar's facts stay a single numbers'-ink run.
+    #[test]
+    fn the_single_line_info_panel_separates_caption_names_from_their_values() {
+        use crate::text::pin_chrome::{paint_hover_chrome, paint_hover_info_panel};
+
+        let width = 700u32;
+        let height = 30u32;
+        let detail = "Kind: Image · Size: 6.0 MB · Resolution: 1920 × 1080";
+        let palette = |blue: [u8; 3], number: [u8; 3]| ChromePalette {
+            background: [250, 250, 250],
+            foreground: [56, 58, 66],
+            accent: [1, 132, 188],
+            blue,
+            number,
+            dark: false,
+        };
+        let surface = DibSurface::create(width, height).expect("a surface");
+        let paint = |palette: &ChromePalette, captioned: bool| {
+            if captioned {
+                paint_hover_info_panel(&surface, palette, "sample.png", detail, 96);
+            } else {
+                paint_hover_chrome(&surface, palette, "sample.png", detail, 96, 255);
+            }
+            surface.pixels().to_vec()
+        };
+
+        let base = palette([64, 120, 242], [152, 104, 1]);
+        let captioned = paint(&base, true);
+        assert_ne!(
+            captioned,
+            paint(&palette([20, 40, 180], [152, 104, 1]), true),
+            "the info panel's captions are painted in the label blue"
+        );
+        assert_ne!(
+            captioned,
+            paint(&palette([64, 120, 242], [20, 140, 40]), true),
+            "and its values in the numbers' ink"
+        );
+
+        let bar = paint(&base, false);
+        assert_eq!(
+            bar,
+            paint(&palette([20, 40, 180], [152, 104, 1]), false),
+            "a bare chrome bar's facts ignore the label blue"
+        );
+        assert_ne!(
+            bar,
+            paint(&palette([64, 120, 242], [20, 140, 40]), false),
+            "and are all drawn in the numbers' ink"
+        );
     }
 }

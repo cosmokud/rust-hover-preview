@@ -19,6 +19,7 @@
 //! bar rather than on this (`CaptionStrip`). What a button says is not drawn here at all: a tooltip
 //! is a panel over the media below the strip, and the window owns where it goes (see `bubble`).
 
+use super::info_panel::paint_captioned_fact;
 use super::lucide::{self, LucideIcon};
 use super::page_marks::READ_ONLY_PILL_GAP_PIXELS;
 use super::primitives::{
@@ -1142,6 +1143,57 @@ pub(crate) fn paint_hover_chrome(
     dpi: u32,
     opacity: u8,
 ) {
+    paint_hover_bar(
+        surface,
+        palette,
+        title,
+        detail,
+        dpi,
+        opacity,
+        DetailInk::Plain,
+    );
+}
+
+/// Paint a single-line Info Panel: the same strip as `paint_hover_chrome`, with its captioned
+/// facts inked as caption names and values rather than as one run.
+pub(crate) fn paint_hover_info_panel(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    title: &str,
+    detail: &str,
+    dpi: u32,
+) {
+    paint_hover_bar(
+        surface,
+        palette,
+        title,
+        detail,
+        dpi,
+        255,
+        DetailInk::Captioned,
+    );
+}
+
+/// Whether the facts after a name are bare values or captioned facts whose caption names have
+/// an ink of their own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailInk {
+    /// A pin caption's or a bare chrome bar's facts, in the theme's numbers' ink.
+    Plain,
+    /// An info panel's captioned facts: each caption name in the caption ink and its value in
+    /// the values' ink (see `ChromePalette::info_caption_ink` and `info_value_ink`).
+    Captioned,
+}
+
+fn paint_hover_bar(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    title: &str,
+    detail: &str,
+    dpi: u32,
+    opacity: u8,
+    detail_ink: DetailInk,
+) {
     let length = surface.width as usize * surface.height as usize * 4;
     let width = surface.width as i32;
     let height = surface.height as i32;
@@ -1171,7 +1223,7 @@ pub(crate) fn paint_hover_chrome(
     );
 
     let layout = hover_bar_text_layout(width, height, dpi, title, detail);
-    paint_title(surface, palette, &layout, scale);
+    paint_title_in(surface, palette, &layout, scale, detail_ink);
 
     let pixels = unsafe { std::slice::from_raw_parts_mut(surface_pixels(surface), length) };
     for pixel in pixels.as_chunks_mut::<4>().0 {
@@ -1648,12 +1700,26 @@ fn paint_title(
     layout: &CaptionTextLayout,
     scale: f32,
 ) {
+    paint_title_in(surface, palette, layout, scale, DetailInk::Plain);
+}
+
+fn paint_title_in(
+    surface: &DibSurface,
+    palette: &ChromePalette,
+    layout: &CaptionTextLayout,
+    scale: f32,
+    detail_ink: DetailInk,
+) {
     if layout.right <= layout.left || (layout.title.is_none() && layout.detail.is_none()) {
         return;
     }
 
     let style = caption_style(palette.foreground);
-    let detail_style = caption_style(palette.number);
+    let value_ink = match detail_ink {
+        DetailInk::Plain => palette.number,
+        DetailInk::Captioned => palette.info_value_ink(),
+    };
+    let detail_style = caption_style(value_ink);
     let rect = RECT {
         left: layout.left,
         top: layout.top,
@@ -1682,23 +1748,67 @@ fn paint_title(
                 ..rect
             },
             &detail_style,
-            palette.number,
+            value_ink,
             palette.background,
         );
     }
     if let Some(detail) = &layout.detail {
-        painter.draw(
-            &detail.text,
-            detail.left + 1,
-            RECT {
-                left: detail.left,
-                right: layout.right,
-                ..rect
-            },
-            &detail_style,
-            palette.number,
-            palette.background,
-        );
+        let detail_rect = RECT {
+            left: detail.left,
+            right: layout.right,
+            ..rect
+        };
+        match detail_ink {
+            DetailInk::Plain => painter.draw(
+                &detail.text,
+                detail.left + 1,
+                detail_rect,
+                &detail_style,
+                value_ink,
+                palette.background,
+            ),
+            DetailInk::Captioned => {
+                let measurer = &GdiTextMeasurer;
+                let dpi_scale = DpiScale::from_factor(scale);
+                let mut x = detail.left;
+                for (index, segment) in detail.text.split(TITLE_DETAIL_SEPARATOR).enumerate() {
+                    if index > 0 {
+                        let width = measurer.measure_width(
+                            &detail_style,
+                            TITLE_DETAIL_SEPARATOR,
+                            dpi_scale,
+                        );
+                        painter.draw(
+                            TITLE_DETAIL_SEPARATOR,
+                            x + 1,
+                            RECT {
+                                left: x,
+                                right: layout.right,
+                                ..rect
+                            },
+                            &detail_style,
+                            value_ink,
+                            palette.background,
+                        );
+                        x += width;
+                    }
+                    x = paint_captioned_fact(
+                        &mut painter,
+                        measurer,
+                        palette,
+                        &detail_style,
+                        dpi_scale,
+                        segment,
+                        x,
+                        RECT {
+                            left: x,
+                            right: layout.right,
+                            ..rect
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
