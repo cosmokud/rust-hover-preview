@@ -4990,6 +4990,7 @@ pub fn run_preview_window() {
                 let mut show_spinner_layout: Option<PreviewLayout> = None;
                 let mut show_placement: Option<HoverPlacement> = None;
                 let mut show_chrome_bar = HoverChromeBar::None;
+                let mut show_info_panel: Option<hover_chrome::HoverInfoPanelContext> = None;
                 let mut show_is_video: bool = false;
                 // Whether this hover is a model an installed f3d draws, which is the same kind of
                 // answer `show_is_video` is: a hover shown through a player's own window rather
@@ -5140,8 +5141,14 @@ pub fn run_preview_window() {
                                     hover.hover_chrome_bar,
                                     dpi,
                                 );
-                                hover_chrome::prepare(&path, &hover, dpi);
+                                let info_panel = hover_chrome::prepare(&path, &hover, dpi);
+                                let layout = hover_chrome::apply_info_panel_layout(
+                                    layout,
+                                    bounds,
+                                    info_panel.as_ref(),
+                                );
                                 show_chrome_bar = hover.hover_chrome_bar;
+                                show_info_panel = info_panel;
                                 show_is_video = is_video;
                                 show_video_probe = probing;
                                 show_measure_probe = measuring;
@@ -5240,8 +5247,14 @@ pub fn run_preview_window() {
                                     hover.hover_chrome_bar,
                                     dpi,
                                 );
-                                hover_chrome::prepare(&path, &hover, dpi);
+                                let info_panel = hover_chrome::prepare(&path, &hover, dpi);
+                                let layout = hover_chrome::apply_info_panel_layout(
+                                    layout,
+                                    bounds,
+                                    info_panel.as_ref(),
+                                );
                                 show_chrome_bar = hover.hover_chrome_bar;
+                                show_info_panel = info_panel;
                                 show_is_video = is_video;
                                 show_video_probe = video_probe_due(&hover);
                                 show_measure_probe = measure_waiting(&path);
@@ -6105,6 +6118,7 @@ pub fn run_preview_window() {
                             spinner_side,
                             placement: show_placement,
                             hover_chrome_bar: show_chrome_bar,
+                            hover_info_panel: show_info_panel.clone(),
                             upgrade,
                             // The probe a video waits on is marked as an engine's wait is:
                             // what it is waiting for is outside this side, and what is read
@@ -6260,6 +6274,7 @@ pub fn run_preview_window() {
                                         spinner_side,
                                         placement: show_placement,
                                         hover_chrome_bar: show_chrome_bar,
+                                        hover_info_panel: show_info_panel.clone(),
                                         upgrade: false,
                                         awaiting_engine: false,
                                     });
@@ -6361,6 +6376,7 @@ pub fn run_preview_window() {
                             spinner_side,
                             placement: show_placement,
                             hover_chrome_bar: show_chrome_bar,
+                            hover_info_panel: show_info_panel.clone(),
                             upgrade: upgrading,
                             awaiting_engine: false,
                         });

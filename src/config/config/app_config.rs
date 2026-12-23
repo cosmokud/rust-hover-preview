@@ -32,16 +32,17 @@ use super::defaults::{
     DEFAULT_WORDCRAFT_PATH,
 };
 use super::setting_types::{
-    AudioSeek, AvoidMode, BeatHz, EngineIdle, HoverChromeBar, HoverInfoMode, MarkdownMode,
-    OfficeEngine, OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes,
-    PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, TextTheme,
-    ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine, DEFAULT_AUDIO_LOOP,
-    DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_BEAT_HZ,
-    DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
+    AudioSeek, AvoidMode, BeatHz, EngineIdle, HoverChromeBar, HoverInfoMode, InfoPanelMode,
+    InfoPanelPosition, MarkdownMode, OfficeEngine, OfficeFallback, PinEndOfFile, PinInfoMode,
+    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode,
+    PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode, VideoEngine,
+    DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
+    DEFAULT_BEAT_HZ, DEFAULT_BYPASS_PLACEMENT, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND,
     DEFAULT_DESIGN_SCALE, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_HOVER_CHROME_BAR,
     DEFAULT_HOVER_CHROME_TRANSPARENCY, DEFAULT_HOVER_INFO_MODE, DEFAULT_HTML_BACKGROUND,
-    DEFAULT_IMAGE_BACKGROUND, DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
+    DEFAULT_IMAGE_BACKGROUND, DEFAULT_INFO_PANEL_HORIZONTAL, DEFAULT_INFO_PANEL_POSITION,
+    DEFAULT_INFO_PANEL_VERTICAL, DEFAULT_MODEL_SCALE, DEFAULT_PIN_ALWAYS_ON_TOP,
     DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW, DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU,
     DEFAULT_PIN_DOUBLE_CLICK_CENTER, DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE, DEFAULT_PIN_INFO_MODE,
     DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
@@ -254,9 +255,18 @@ pub struct AppConfig {
     /// `Information -> Verbosity -> Hover Preview`).
     pub hover_info_mode: HoverInfoMode,
     /// What chrome a hovered preview wears: an opaque title bar above the preview, a translucent
-    /// bar over it, a preview footer underneath it (single line or 2–5 columns), or none (see
-    /// `DEFAULT_HOVER_CHROME_BAR` and `Information -> Preview Footer`).
+    /// bar over it, an info panel beside or around it, or none (see `DEFAULT_HOVER_CHROME_BAR`
+    /// and `Information -> Info Panel`).
     pub hover_chrome_bar: HoverChromeBar,
+    /// Where the hover info panel is placed relative to the preview (see
+    /// `DEFAULT_INFO_PANEL_POSITION` and `Information -> Info Panel -> Position`).
+    pub hover_info_panel_position: InfoPanelPosition,
+    /// How the hover info panel arranges its facts when it sits on the top or bottom of the
+    /// preview (see `DEFAULT_INFO_PANEL_HORIZONTAL` and `Information -> Info Panel -> Columns`).
+    pub hover_info_panel_horizontal: InfoPanelMode,
+    /// How the hover info panel arranges its facts when it sits on the left or right of the
+    /// preview (see `DEFAULT_INFO_PANEL_VERTICAL` and `Information -> Info Panel -> Columns`).
+    pub hover_info_panel_vertical: InfoPanelMode,
     /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone (see
     /// `DEFAULT_HOVER_CHROME_TRANSPARENCY`). Hand-edited in `config.ini`.
     pub hover_chrome_transparency: u32,
@@ -1103,6 +1113,9 @@ impl Default for AppConfig {
             pin_info_mode: DEFAULT_PIN_INFO_MODE,
             hover_info_mode: DEFAULT_HOVER_INFO_MODE,
             hover_chrome_bar: DEFAULT_HOVER_CHROME_BAR,
+            hover_info_panel_position: DEFAULT_INFO_PANEL_POSITION,
+            hover_info_panel_horizontal: DEFAULT_INFO_PANEL_HORIZONTAL,
+            hover_info_panel_vertical: DEFAULT_INFO_PANEL_VERTICAL,
             hover_chrome_transparency: DEFAULT_HOVER_CHROME_TRANSPARENCY,
             pin_shortcuts_mode: DEFAULT_PIN_SHORTCUTS_MODE,
             pin_shortcuts_global_mode: DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE,

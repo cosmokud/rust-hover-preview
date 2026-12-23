@@ -20,9 +20,10 @@ use super::commands::{
     set_design_background, set_design_scale, set_document_cache_mb, set_document_scale,
     set_ebook_scale, set_f3d_idle, set_ffmpeg_path, set_follow_cursor, set_font_background,
     set_font_scale, set_general_disk_cache_mb, set_hover_chrome_bar, set_hover_delay,
-    set_hover_info_mode, set_html_background, set_image_background, set_image_cache_mb,
-    set_image_disk_cache_mb, set_language_from_menu, set_language_system, set_markdown_mode,
-    set_model_scale, set_mpv_engine_idle, set_mpv_path, set_office_engine, set_office_engine_idle,
+    set_hover_info_mode, set_hover_info_panel_mode, set_hover_info_panel_position,
+    set_html_background, set_image_background, set_image_cache_mb, set_image_disk_cache_mb,
+    set_language_from_menu, set_language_system, set_markdown_mode, set_model_scale,
+    set_mpv_engine_idle, set_mpv_path, set_office_engine, set_office_engine_idle,
     set_office_engine_path, set_office_fallback, set_others_cache_mb, set_pin_end_of_file,
     set_pin_info_mode, set_pin_minimize_to, set_pin_mode_audio_seek, set_pin_nav_audio,
     set_pin_nav_image, set_pin_nav_others, set_pin_nav_video, set_pin_out_of_focus,
@@ -72,10 +73,9 @@ use super::ids::{
     ID_TRAY_FONT_80, ID_TRAY_FONT_90, ID_TRAY_FONT_BACKGROUND_BASE, ID_TRAY_FONT_SCALE_BASE,
     ID_TRAY_GENERAL_DISK_CACHE_BASE, ID_TRAY_GPUI_APP_PREVIEWS, ID_TRAY_HOVER_CHROME_BAR,
     ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
-    ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS, ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE, ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS, ID_TRAY_HTML_BACKGROUND_BASE,
+    ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE,
+    ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE, ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE,
+    ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_HTML_BACKGROUND_BASE,
     ID_TRAY_IMAGE_BACKGROUND_BASE, ID_TRAY_IMAGE_CACHE_BASE, ID_TRAY_IMAGE_DISK_CACHE_BASE,
     ID_TRAY_IMAGE_SHUFFLE, ID_TRAY_INSTALL_BASE, ID_TRAY_LANGUAGE_BASE, ID_TRAY_LANGUAGE_MERGE,
     ID_TRAY_LANGUAGE_OPEN_FOLDER, ID_TRAY_LANGUAGE_SYSTEM, ID_TRAY_LANGUAGE_USE_BUILTIN,
@@ -126,13 +126,16 @@ use super::ids::{
     WM_TRAY_INSTALL_FINISHED, WM_TRAY_LEAVE, WM_TRAY_UPDATE_INSTALLED, ZOOM_BACKGROUND_CHOICES,
 };
 use super::menus::show_context_menu;
-use super::submenus::{install_engine, open_codec_page, video_path_row_offset};
+use super::submenus::{
+    info_panel_mode_at, info_panel_position_at, install_engine, open_codec_page,
+    video_path_row_offset,
+};
 
 use crate::app::{dialogs, updates, winget};
 use crate::config::config::{
-    HoverChromeBar, HoverFooterMode, HoverInfoMode, MarkdownMode, OfficeEngine, PinInfoMode,
-    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PreviewMode, PreviewType,
-    TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
+    HoverChromeBar, HoverInfoMode, InfoPanelMode, InfoPanelPosition, MarkdownMode, OfficeEngine,
+    PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PreviewMode,
+    PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VOLUME_CHOICES,
 };
 use crate::shell::explorer_hook;
 use crate::{StartupTrace, RUNNING};
@@ -414,22 +417,40 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT => {
                         set_hover_chrome_bar(HoverChromeBar::ChromeBarTransparent)
                     }
-                    ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE => set_hover_chrome_bar(
-                        HoverChromeBar::PreviewFooter(HoverFooterMode::SingleLine),
-                    ),
-                    ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS => set_hover_chrome_bar(
-                        HoverChromeBar::PreviewFooter(HoverFooterMode::TwoColumns),
-                    ),
-                    ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS => set_hover_chrome_bar(
-                        HoverChromeBar::PreviewFooter(HoverFooterMode::ThreeColumns),
-                    ),
-                    ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS => set_hover_chrome_bar(
-                        HoverChromeBar::PreviewFooter(HoverFooterMode::FourColumns),
-                    ),
-                    ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS => set_hover_chrome_bar(
-                        HoverChromeBar::PreviewFooter(HoverFooterMode::FiveColumns),
-                    ),
                     ID_TRAY_HOVER_CHROME_BAR_NONE => set_hover_chrome_bar(HoverChromeBar::None),
+                    cmd if (ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE
+                        ..ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE
+                            + InfoPanelPosition::ALL.len() as u16)
+                        .contains(&cmd) =>
+                    {
+                        if let Some(position) =
+                            info_panel_position_at(cmd - ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE)
+                        {
+                            set_hover_info_panel_position(position);
+                        }
+                    }
+                    cmd if (ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE
+                        ..ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE
+                            + InfoPanelMode::ALL.len() as u16)
+                        .contains(&cmd) =>
+                    {
+                        if let Some(mode) =
+                            info_panel_mode_at(cmd - ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE)
+                        {
+                            set_hover_info_panel_mode(true, mode);
+                        }
+                    }
+                    cmd if (ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
+                        ..ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
+                            + InfoPanelMode::ALL.len() as u16)
+                        .contains(&cmd) =>
+                    {
+                        if let Some(mode) =
+                            info_panel_mode_at(cmd - ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE)
+                        {
+                            set_hover_info_panel_mode(false, mode);
+                        }
+                    }
                     ID_TRAY_PIN_SHORTCUTS_GLOBAL_MODE => {
                         set_pin_shortcuts_global_mode();
                     }

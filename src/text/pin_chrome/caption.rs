@@ -1006,6 +1006,28 @@ fn fit_text_with(
 /// Lay out a hover chrome bar's written line: the name first at the strip's left padding, then
 /// the facts after it, with the same fitting and separator as a pin caption — but over the full
 /// width, because a hover's bar carries no command buttons, read-only pill or loading arc.
+/// The width a hover chrome bar needs to show `title` and `detail` whole at `dpi`: the two runs
+/// with their separator and the bar's padding, which is what a vertical single-line info panel
+/// is sized to. A bar with no title draws nothing else, so only its padding is needed.
+pub(crate) fn hover_bar_natural_width(title: &str, detail: &str, dpi: u32) -> i32 {
+    let dpi_scale = DpiScale::from_dpi(dpi);
+    let scale = dpi_scale.factor();
+    let padding = text_paint::scaled(TITLE_PADDING_PIXELS as i32, scale);
+    if title.is_empty() {
+        return (padding * 2).max(1);
+    }
+    let measurer = &GdiTextMeasurer;
+    let style = caption_style([0, 0, 0]);
+    let title_width = measurer.measure_width(&style, title, dpi_scale);
+    let detail_width = if detail.is_empty() {
+        0
+    } else {
+        measurer.measure_width(&style, TITLE_DETAIL_SEPARATOR, dpi_scale)
+            + measurer.measure_width(&style, detail, dpi_scale)
+    };
+    (title_width + detail_width + padding * 2).max(1)
+}
+
 fn hover_bar_text_layout(
     width: i32,
     height: i32,

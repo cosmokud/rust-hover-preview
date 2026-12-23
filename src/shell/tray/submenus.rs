@@ -20,11 +20,10 @@ use super::ids::{
     ID_TRAY_ARTCRAFT_ENABLED, ID_TRAY_ARTCRAFT_PATH_BASE, ID_TRAY_AUDIO_SEEK_BASE,
     ID_TRAY_CODEC_BASE, ID_TRAY_ENGINE_OFFICE_MS, ID_TRAY_FFMPEG_PATH_BASE,
     ID_TRAY_HOVER_CHROME_BAR, ID_TRAY_HOVER_CHROME_BAR_NONE, ID_TRAY_HOVER_CHROME_BAR_TRANSPARENT,
-    ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS, ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE, ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
-    ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS, ID_TRAY_INSTALL_BASE, ID_TRAY_METADATA_C2PA,
-    ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
+    ID_TRAY_HOVER_INFO_EXTREMELY_DETAILED, ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE,
+    ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE, ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE,
+    ID_TRAY_HOVER_INFO_STANDARD, ID_TRAY_HOVER_INFO_VERBOSE, ID_TRAY_INSTALL_BASE,
+    ID_TRAY_METADATA_C2PA, ID_TRAY_METADATA_EXIF, ID_TRAY_METADATA_ICC, ID_TRAY_METADATA_IPTC,
     ID_TRAY_METADATA_MAKER_NOTES, ID_TRAY_METADATA_XMP, ID_TRAY_MPV_BASE,
     ID_TRAY_OFFICE_FALLBACK_BASE, ID_TRAY_OFFICE_PATH_BASE, ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU,
     ID_TRAY_PIN_INFO_FILENAME_ONLY, ID_TRAY_PIN_INFO_STANDARD, ID_TRAY_PIN_INFO_VERBOSE,
@@ -41,16 +40,18 @@ use super::ids::{
 use crate::app::dialogs;
 use crate::app::winget;
 use crate::config::config::{
-    AppConfig, AudioSeek, AvoidMode, EngineIdle, HoverChromeBar, HoverFooterMode, HoverInfoMode,
-    OfficeEngine, OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes,
-    PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, ToggleKeyTarget,
-    TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_WEBP_BUDGET_MB,
-    DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE, DEFAULT_DECODE_BUDGET_GB, DEFAULT_HOVER_CHROME_BAR,
-    DEFAULT_HOVER_INFO_MODE, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE, DEFAULT_PIN_MINIMIZE_TO,
-    DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS, DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN,
-    DEFAULT_PIN_MODE_AUDIO_SEEK, DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE,
-    DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO, DEFAULT_PIN_OUT_OF_FOCUS,
-    DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE, DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
+    AppConfig, AudioSeek, AvoidMode, EngineIdle, HoverChromeBar, HoverInfoMode, InfoPanelMode,
+    InfoPanelPosition, InfoPanelStyle, OfficeEngine, OfficeFallback, PinEndOfFile, PinInfoMode,
+    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode,
+    PreviewScale, ToggleKeyTarget, TransparentBackground, VideoEngine, DEFAULT_AFK_TIMER_SECS,
+    DEFAULT_ANIMATED_WEBP_BUDGET_MB, DEFAULT_AUDIO_SEEK, DEFAULT_AVOID_MODE,
+    DEFAULT_DECODE_BUDGET_GB, DEFAULT_HOVER_CHROME_BAR, DEFAULT_HOVER_INFO_MODE,
+    DEFAULT_INFO_PANEL_POSITION, DEFAULT_OFFICE_ENGINE, DEFAULT_PIN_INFO_MODE,
+    DEFAULT_PIN_MINIMIZE_TO, DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS,
+    DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN, DEFAULT_PIN_MODE_AUDIO_SEEK,
+    DEFAULT_PIN_NAV_AUDIO, DEFAULT_PIN_NAV_IMAGE, DEFAULT_PIN_NAV_OTHERS, DEFAULT_PIN_NAV_VIDEO,
+    DEFAULT_PIN_OUT_OF_FOCUS, DEFAULT_PIN_SCALING_MODE, DEFAULT_PIN_SHORTCUTS_MODE,
+    DEFAULT_TICK_MS, DEFAULT_VIDEO_ENGINE,
 };
 use crate::engines::cli_office_render;
 use crate::engines::libreoffice_render;
@@ -609,8 +610,8 @@ pub(super) fn hover_info_mode_label(mode: HoverInfoMode) -> String {
 }
 
 /// What one hover chrome style row is called, with the answer the app starts at marked as the
-/// default (see `default_label` and `HoverChromeBar`). The footer rows are listed in their own
-/// submenu instead, so a footer style answers the submenu's own label here.
+/// default (see `default_label` and `HoverChromeBar`). The info panel's own settings are listed
+/// in its submenu instead, so the panel style answers the submenu's own label here.
 pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
     match bar {
         HoverChromeBar::ChromeBar => default_label(
@@ -621,9 +622,7 @@ pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
             &crate::lang::tr!("tray.information.chrome_bar_transparent"),
             bar == DEFAULT_HOVER_CHROME_BAR,
         ),
-        HoverChromeBar::PreviewFooter(_) => {
-            crate::lang::tr!("tray.information.preview_footer")
-        }
+        HoverChromeBar::InfoPanel => crate::lang::tr!("tray.information.info_panel"),
         HoverChromeBar::None => default_label(
             &crate::lang::tr!("tray.information.none"),
             bar == DEFAULT_HOVER_CHROME_BAR,
@@ -631,40 +630,69 @@ pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
     }
 }
 
-/// What one `Preview Footer` row is called (see `HoverFooterMode`). None of the footer modes is
+/// What one `Info Panel` arrangement row is called (see `InfoPanelMode`). None of the modes is
 /// the app's starting answer — the default is `None`, which is a top-level row of `Information`
-/// rather than a footer mode — so none carries the default mark.
-pub(super) fn hover_footer_mode_label(mode: HoverFooterMode) -> String {
+/// rather than a panel mode — so none carries the default mark.
+pub(super) fn info_panel_mode_label(mode: InfoPanelMode) -> String {
     match mode {
-        HoverFooterMode::SingleLine => {
-            crate::lang::tr!("tray.information.preview_footer_single_line")
+        InfoPanelMode::SingleLine => {
+            crate::lang::tr!("tray.information.info_panel_single_line")
         }
-        HoverFooterMode::TwoColumns => {
-            crate::lang::tr!("tray.information.preview_footer_two_columns")
+        InfoPanelMode::OneColumn => crate::lang::tr!("tray.information.info_panel_one_column"),
+        InfoPanelMode::TwoColumns => crate::lang::tr!("tray.information.info_panel_two_columns"),
+        InfoPanelMode::ThreeColumns => {
+            crate::lang::tr!("tray.information.info_panel_three_columns")
         }
-        HoverFooterMode::ThreeColumns => {
-            crate::lang::tr!("tray.information.preview_footer_three_columns")
-        }
-        HoverFooterMode::FourColumns => {
-            crate::lang::tr!("tray.information.preview_footer_four_columns")
-        }
-        HoverFooterMode::FiveColumns => {
-            crate::lang::tr!("tray.information.preview_footer_five_columns")
-        }
+        InfoPanelMode::FourColumns => crate::lang::tr!("tray.information.info_panel_four_columns"),
+        InfoPanelMode::FiveColumns => crate::lang::tr!("tray.information.info_panel_five_columns"),
     }
 }
 
+/// What one `Info Panel -> Position` row is called, with `Best` marked as the default (see
+/// `default_label` and `InfoPanelPosition`).
+pub(super) fn info_panel_position_label(position: InfoPanelPosition) -> String {
+    let label = match position {
+        InfoPanelPosition::Best => {
+            crate::lang::tr!("tray.information.info_panel_position_best")
+        }
+        InfoPanelPosition::Top => crate::lang::tr!("tray.information.info_panel_position_top"),
+        InfoPanelPosition::Bottom => {
+            crate::lang::tr!("tray.information.info_panel_position_bottom")
+        }
+        InfoPanelPosition::Left => crate::lang::tr!("tray.information.info_panel_position_left"),
+        InfoPanelPosition::Right => {
+            crate::lang::tr!("tray.information.info_panel_position_right")
+        }
+    };
+    default_label(&label, position == DEFAULT_INFO_PANEL_POSITION)
+}
+
+/// The `Info Panel -> Position` choice a row index stands for (see
+/// `ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE`).
+pub(super) fn info_panel_position_at(index: u16) -> Option<InfoPanelPosition> {
+    InfoPanelPosition::ALL.get(index as usize).copied()
+}
+
+/// The `Info Panel -> Columns` mode a row index stands for (see
+/// `ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE` and `ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE`).
+pub(super) fn info_panel_mode_at(index: u16) -> Option<InfoPanelMode> {
+    InfoPanelMode::ALL.get(index as usize).copied()
+}
+
 /// The `Information` submenu: `Verbosity` — whose `Hover Preview` and `Pin Mode` halves say how
-/// much each preview's chrome bar says after the file's name — then a rule, then whether a hover
-/// preview wears a chrome bar of its own (an opaque or translucent bar), a `Preview Footer`
-/// beneath it (single line or two to five columns), or nothing at all (the default). The chrome
-/// styles and the footer modes are one choice: whichever row is picked, the rest are unchecked
-/// (see `HoverInfoMode` and `HoverChromeBar`).
+/// much each preview's chrome says after the file's name — then a rule, then whether a hover
+/// preview wears a chrome bar of its own (an opaque or translucent bar), an `Info Panel` beside
+/// or around it, or nothing at all (the default). The chrome styles and the panel are one
+/// choice: whichever row is picked, the rest are unchecked (see `HoverInfoMode`, `HoverChromeBar`
+/// and `InfoPanelStyle`). The `Info Panel` submenu holds its `Position` (`Best`, `Top`, `Bottom`,
+/// `Left`, `Right`) above its `Columns`, whose `Horizontal` and `Vertical` halves each list the
+/// panel arrangements (`Single Line`, `One Column` … `Five Columns`).
 pub(super) fn append_information_menu(
     parent: HMENU,
     pin_info_mode: PinInfoMode,
     hover_info_mode: HoverInfoMode,
     chrome_bar: HoverChromeBar,
+    info_panel: InfoPanelStyle,
 ) {
     let Some(info_guard) = MenuGuard::new() else {
         return;
@@ -731,10 +759,10 @@ pub(super) fn append_information_menu(
 
     let _ = unsafe { AppendMenuW(info, MF_SEPARATOR, 0, PCWSTR::null()) };
 
-    // The two bar rows above the footer submenu and `None` below it. Their check marks are set
-    // one by one (rather than with one `CheckMenuRadioItem` range) because the footer is a popup
+    // The two bar rows above the info panel submenu and `None` below it. Their check marks are set
+    // one by one (rather than with one `CheckMenuRadioItem` range) because the panel is a popup
     // row of its own between them and carries no command id of its own: a bar style marks its
-    // own row, while a footer style leaves all three unmarked and marks the footer row instead.
+    // own row, while the panel leaves all three unmarked and marks the panel row instead.
     for (choice, id) in [
         (HoverChromeBar::ChromeBar, ID_TRAY_HOVER_CHROME_BAR),
         (
@@ -751,71 +779,106 @@ pub(super) fn append_information_menu(
         append_labeled_item(info, flags, id, &hover_chrome_bar_label(choice));
     }
 
-    let Some(footer_guard) = MenuGuard::new() else {
+    let Some(panel_guard) = MenuGuard::new() else {
         return;
     };
-    let footer = footer_guard.handle();
-    for (choice, id) in [
-        (
-            HoverFooterMode::SingleLine,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
-        ),
-        (
-            HoverFooterMode::TwoColumns,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
-        ),
-        (
-            HoverFooterMode::ThreeColumns,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
-        ),
-        (
-            HoverFooterMode::FourColumns,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
-        ),
-        (
-            HoverFooterMode::FiveColumns,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
-        ),
-    ] {
-        append_labeled_item(footer, MF_STRING, id, &hover_footer_mode_label(choice));
+    let panel = panel_guard.handle();
+
+    let Some(position_guard) = MenuGuard::new() else {
+        return;
+    };
+    let position_menu = position_guard.handle();
+    for (index, choice) in InfoPanelPosition::ALL.iter().copied().enumerate() {
+        append_labeled_item(
+            position_menu,
+            MF_STRING,
+            ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + index as u16,
+            &info_panel_position_label(choice),
+        );
     }
-    if let Some(active) = chrome_bar.footer_mode() {
+    let active_position = InfoPanelPosition::ALL
+        .iter()
+        .position(|choice| *choice == info_panel.position)
+        .unwrap_or(0) as u16;
+    let _ = unsafe {
+        CheckMenuRadioItem(
+            position_menu,
+            ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE as u32,
+            (ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + InfoPanelPosition::ALL.len() as u16 - 1)
+                as u32,
+            (ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + active_position) as u32,
+            MF_BYCOMMAND.0,
+        )
+    };
+    let _ = append_translated_submenu(
+        panel,
+        MF_STRING,
+        position_guard,
+        &crate::lang::tr!("tray.information.info_panel_position"),
+    );
+
+    let Some(columns_guard) = MenuGuard::new() else {
+        return;
+    };
+    let columns = columns_guard.handle();
+    let horizontal_label = crate::lang::tr!("tray.information.info_panel_horizontal");
+    let vertical_label = crate::lang::tr!("tray.information.info_panel_vertical");
+    for (label, horizontal, active) in [
+        (horizontal_label, true, info_panel.horizontal),
+        (vertical_label, false, info_panel.vertical),
+    ] {
+        let Some(mode_guard) = MenuGuard::new() else {
+            return;
+        };
+        let mode_menu = mode_guard.handle();
+        let base = if horizontal {
+            ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE
+        } else {
+            ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE
+        };
+        for (index, choice) in InfoPanelMode::ALL.iter().copied().enumerate() {
+            append_labeled_item(
+                mode_menu,
+                MF_STRING,
+                base + index as u16,
+                &info_panel_mode_label(choice),
+            );
+        }
+        let active_mode = InfoPanelMode::ALL
+            .iter()
+            .position(|choice| *choice == active)
+            .unwrap_or(0) as u16;
         let _ = unsafe {
             CheckMenuRadioItem(
-                footer,
-                ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE as u32,
-                ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS as u32,
-                match active {
-                    HoverFooterMode::SingleLine => ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE as u32,
-                    HoverFooterMode::TwoColumns => ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS as u32,
-                    HoverFooterMode::ThreeColumns => {
-                        ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS as u32
-                    }
-                    HoverFooterMode::FourColumns => {
-                        ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS as u32
-                    }
-                    HoverFooterMode::FiveColumns => {
-                        ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS as u32
-                    }
-                },
+                mode_menu,
+                base as u32,
+                (base + InfoPanelMode::ALL.len() as u16 - 1) as u32,
+                (base + active_mode) as u32,
                 MF_BYCOMMAND.0,
             )
         };
+        let _ = append_translated_submenu(columns, MF_STRING, mode_guard, &label);
     }
+    let _ = append_translated_submenu(
+        panel,
+        MF_STRING,
+        columns_guard,
+        &crate::lang::tr!("tray.information.info_panel_columns"),
+    );
     let _ = append_translated_submenu(
         info,
         MF_STRING,
-        footer_guard,
-        &crate::lang::tr!("tray.information.preview_footer"),
+        panel_guard,
+        &crate::lang::tr!("tray.information.info_panel"),
     );
-    let footer_index = unsafe { GetMenuItemCount(info) - 1 };
-    if footer_index >= 0 {
-        let check = if chrome_bar.footer_mode().is_some() {
+    let panel_index = unsafe { GetMenuItemCount(info) - 1 };
+    if panel_index >= 0 {
+        let check = if chrome_bar == HoverChromeBar::InfoPanel {
             MF_CHECKED
         } else {
             MF_UNCHECKED
         };
-        let _ = unsafe { CheckMenuItem(info, footer_index as u32, (MF_BYPOSITION | check).0) };
+        let _ = unsafe { CheckMenuItem(info, panel_index as u32, (MF_BYPOSITION | check).0) };
     }
 
     let none_flags = MF_STRING

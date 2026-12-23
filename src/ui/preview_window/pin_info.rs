@@ -374,25 +374,53 @@ impl PinInfo {
         parts.join(" · ")
     }
 
-    /// The individual facts the hover chrome bar or preview footer says after the file's name
-    /// under `mode` (see `HoverInfoMode`): the standard facts, the verbose facts, or those plus
-    /// the file's creation and access dates and the metadata rows of every enabled family.
+    /// The individual facts the hover chrome bar says after the file's name under `mode`
+    /// (see `HoverInfoMode`): the standard facts, the verbose facts, or those plus the file's
+    /// creation and access dates and the metadata rows of every enabled family.
     ///
-    /// One fact per entry, which is what lets the footer's columns put each fact on a line of
-    /// its own while the single line and the chrome bar join the same entries with ` · `.
+    /// One fact per entry, which is what lets the single line and the chrome bar join the same
+    /// entries with ` · `.
     pub(super) fn detail_items_hover(&self, mode: HoverInfoMode) -> Vec<String> {
+        self.hover_facts(mode, false)
+    }
+
+    /// The individual facts the `Info Panel` says after the file's name under `mode`, each
+    /// captioned with what it is: `Kind: Image`, `Size: 6.0 MB`, `Resolution: 1920 × 1080`.
+    /// The captions belong to the panel alone; the chrome bar keeps the bare values.
+    pub(super) fn detail_items_info_panel(&self, mode: HoverInfoMode) -> Vec<String> {
+        self.hover_facts(mode, true)
+    }
+
+    fn hover_facts(&self, mode: HoverInfoMode, captions: bool) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
+        let mut push = |label: Option<String>, value: String| match (captions, label) {
+            (true, Some(label)) => parts.push(format!("{label}: {value}")),
+            _ => parts.push(value),
+        };
+
         if let Some(key) = self.kind {
-            parts.push(crate::lang::translate(crate::lang::checked(key)));
+            push(
+                Some(crate::lang::tr!("tray.info_panel.kind")),
+                crate::lang::translate(crate::lang::checked(key)),
+            );
         }
         if let Some(size) = self.size {
-            parts.push(metadata::human_bytes(size));
+            push(
+                Some(crate::lang::tr!("tray.info_panel.size")),
+                metadata::human_bytes(size),
+            );
         }
         if let Some(seconds) = self.duration {
-            parts.push(clock_label(seconds));
+            push(
+                Some(crate::lang::tr!("tray.info_panel.duration")),
+                clock_label(seconds),
+            );
         }
         if let Some((width, height)) = self.resolution {
-            parts.push(format!("{width} × {height}"));
+            push(
+                Some(crate::lang::tr!("tray.info_panel.resolution")),
+                format!("{width} × {height}"),
+            );
         }
 
         if mode == HoverInfoMode::Standard {
@@ -400,29 +428,41 @@ impl PinInfo {
         }
 
         if let Some(aspect) = self.aspect_ratio() {
-            parts.push(aspect);
+            push(
+                Some(crate::lang::tr!("tray.info_panel.aspect_ratio")),
+                aspect,
+            );
         }
         if let Some(codec) = &self.video_codec {
-            parts.push(codec.clone());
+            push(
+                Some(crate::lang::tr!("tray.info_panel.codec")),
+                codec.clone(),
+            );
         }
         if let Some(fps) = self.video_fps {
-            parts.push(fps_label(fps));
+            push(
+                Some(crate::lang::tr!("tray.info_panel.frame_rate")),
+                fps_label(fps),
+            );
         }
         if let (Some(size), Some(seconds)) = (self.size, self.duration) {
             if let Some(rate) = bitrate_label(size, seconds) {
-                parts.push(rate);
+                push(Some(crate::lang::tr!("tray.info_panel.bitrate")), rate);
             }
         }
         if let Some(format) = &self.pixel_format {
-            parts.push(format.clone());
+            push(
+                Some(crate::lang::tr!("tray.info_panel.pixel_format")),
+                format.clone(),
+            );
         }
         if let Some(exif) = &self.exif {
-            parts.push(exif.clone());
+            push(Some(crate::lang::tr!("tray.info_panel.exif")), exif.clone());
         }
         if let Some(modified) = self.modified {
             let date = metadata::human_date(modified);
             if !date.is_empty() {
-                parts.push(date);
+                push(Some(crate::lang::tr!("tray.info_panel.modified")), date);
             }
         }
 
@@ -430,11 +470,18 @@ impl PinInfo {
             return parts;
         }
 
-        for (label, time) in [("Created", self.created), ("Accessed", self.accessed)] {
+        for (label, time) in [
+            (crate::lang::tr!("tray.info_panel.created"), self.created),
+            (crate::lang::tr!("tray.info_panel.accessed"), self.accessed),
+        ] {
             if let Some(time) = time {
                 let date = metadata::human_date(time);
                 if !date.is_empty() {
-                    parts.push(format!("{label} {date}"));
+                    if captions {
+                        parts.push(format!("{label}: {date}"));
+                    } else {
+                        parts.push(format!("{label} {date}"));
+                    }
                 }
             }
         }
@@ -656,6 +703,96 @@ mod tests {
         assert!(extreme.contains("Created 2024-10-04"), "{extreme}");
         assert!(extreme.contains("Accessed 2024-10-05"), "{extreme}");
         assert!(extreme.contains("EXIF Lens: 50mm"), "{extreme}");
+    }
+
+    #[test]
+    fn info_panel_facts_carry_captions_where_the_chrome_bar_keeps_the_bare_values() {
+        let info = PinInfo {
+            kind: Some("kind.image"),
+            size: Some(6_000_000),
+            resolution: Some((1920, 1080)),
+            ..info()
+        };
+        let size = metadata::human_bytes(6_000_000);
+        assert_eq!(
+            info.detail_items_info_panel(HoverInfoMode::Standard),
+            vec![
+                "Kind: Image".to_string(),
+                format!("Size: {size}"),
+                "Resolution: 1920 × 1080".to_string(),
+            ]
+        );
+        assert_eq!(
+            info.detail_items_hover(HoverInfoMode::Standard),
+            vec!["Image".to_string(), size.clone(), "1920 × 1080".to_string()],
+            "the chrome bar keeps the bare values"
+        );
+        assert_eq!(
+            info.detail_items_info_panel(HoverInfoMode::Standard)
+                .join(" · "),
+            format!("Kind: Image · Size: {size} · Resolution: 1920 × 1080")
+        );
+
+        let film = PinInfo {
+            kind: Some("kind.video"),
+            size: Some(1_500_000_000),
+            resolution: Some((1920, 1080)),
+            duration: Some(6127.0),
+            group: VerboseGroup::Video,
+            video_codec: Some("H.264".to_string()),
+            video_fps: Some(23.976),
+            verbose_done: true,
+            ..PinInfo::default()
+        };
+        let verbose = film.detail_items_info_panel(HoverInfoMode::Verbose);
+        for expected in [
+            "Kind: Video",
+            "Size: 1.4 GB",
+            "Duration: 1:42:07",
+            "Resolution: 1920 × 1080",
+            "Aspect Ratio: 16:9",
+            "Codec: H.264",
+            "Frame Rate: 23.98 fps",
+            "Bitrate: 2.0 Mbps",
+        ] {
+            assert!(
+                verbose.iter().any(|item| item == expected),
+                "expected `{expected}` in {verbose:?}"
+            );
+        }
+
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_741_392_000);
+        let extreme = PinInfo {
+            kind: Some("kind.image"),
+            size: Some(2048),
+            resolution: Some((16, 9)),
+            modified: Some(modified),
+            created: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_728_000_000)),
+            accessed: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_728_086_400)),
+            group: VerboseGroup::Picture,
+            pixel_format: Some("8-bit RGBA".to_string()),
+            exif: Some("Camera ISO 100".to_string()),
+            extended: vec!["EXIF Lens: 50mm".to_string()],
+            ..PinInfo::default()
+        };
+        let detailed = extreme.detail_items_info_panel(HoverInfoMode::ExtremelyDetailed);
+        for expected in [
+            "Kind: Image",
+            "Size: 2.0 KB",
+            "Resolution: 16 × 9",
+            "Aspect Ratio: 16:9",
+            "Pixel Format: 8-bit RGBA",
+            "EXIF: Camera ISO 100",
+            "Modified: 2025-03-08",
+            "Created: 2024-10-04",
+            "Accessed: 2024-10-05",
+            "EXIF Lens: 50mm",
+        ] {
+            assert!(
+                detailed.iter().any(|item| item == expected),
+                "expected `{expected}` in {detailed:?}"
+            );
+        }
     }
 
     #[test]

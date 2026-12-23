@@ -2469,6 +2469,8 @@ fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
                 "DOCUMENT_SCALE_CHOICES" => DOCUMENT_SCALE_CHOICES.len() as u16,
                 "BITMAP_SCALE_CHOICES" => BITMAP_SCALE_CHOICES.len() as u16,
                 "AUDIO_SCALE_CHOICES" => AUDIO_SCALE_CHOICES.len() as u16,
+                "InfoPanelPosition::ALL" => InfoPanelPosition::ALL.len() as u16,
+                "InfoPanelMode::ALL" => InfoPanelMode::ALL.len() as u16,
                 _ => return None,
             });
         }
@@ -4383,11 +4385,13 @@ fn only_the_engine_in_force_carries_a_bullet() {
 }
 
 /// `Information` sits between `Scaling` and `Background`, and holds `Verbosity` — whose
-/// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome bar says after the
+/// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome says after the
 /// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
-/// `Chrome Bar (Transparent)`, the `Preview Footer` submenu (single line and 2-5 columns), and
-/// `None`, marked as the default. `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
-/// itself no longer carries an `Info` row.
+/// `Chrome Bar (Transparent)`, the `Info Panel` submenu and `None`, marked as the default.
+/// `Info Panel` holds `Position` (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above
+/// `Columns`, whose `Horizontal` and `Vertical` halves each list `Single Line`, `One Column`,
+/// `Two Columns`, `Three Columns`, `Four Columns` and `Five Columns`. `Hover Preview`'s top
+/// verbosity is `More Verbose`. `Pin Mode` itself no longer carries an `Info` row.
 #[test]
 fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -4443,19 +4447,8 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         }
     }
 
-    fn assert_radio_unchecked(menu: HMENU, ids: &[u16], what: &str) {
-        for (position, id) in ids.iter().enumerate() {
-            assert_eq!(
-                unsafe { GetMenuItemID(menu, position as i32) },
-                *id as u32,
-                "{what} row {position} has its own id"
-            );
-            let state = unsafe { GetMenuState(menu, position as u32, MF_BYPOSITION) };
-            assert!(
-                state & MFS_CHECKED.0 == 0,
-                "{what} row {position} is unchecked while the default is in force"
-            );
-        }
+    fn mode_ids(base: u16) -> Vec<u16> {
+        (0..6u16).map(|index| base + index).collect()
     }
 
     let defaults = crate::config::config::AppConfig::default();
@@ -4469,6 +4462,24 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         defaults.hover_chrome_transparency,
         DEFAULT_HOVER_CHROME_TRANSPARENCY
     );
+    assert_eq!(
+        defaults.hover_info_panel_position,
+        DEFAULT_INFO_PANEL_POSITION
+    );
+    assert_eq!(defaults.hover_info_panel_position, InfoPanelPosition::Best);
+    assert_eq!(
+        defaults.hover_info_panel_horizontal,
+        DEFAULT_INFO_PANEL_HORIZONTAL
+    );
+    assert_eq!(
+        defaults.hover_info_panel_horizontal,
+        InfoPanelMode::SingleLine
+    );
+    assert_eq!(
+        defaults.hover_info_panel_vertical,
+        DEFAULT_INFO_PANEL_VERTICAL
+    );
+    assert_eq!(defaults.hover_info_panel_vertical, InfoPanelMode::OneColumn);
 
     assert_eq!(
         pin_info_mode_label(PinInfoMode::FilenameOnly),
@@ -4497,18 +4508,43 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         "Chrome Bar (Transparent)"
     );
     assert_eq!(
+        hover_chrome_bar_label(HoverChromeBar::InfoPanel),
+        "Info Panel"
+    );
+    assert_eq!(
         hover_chrome_bar_label(HoverChromeBar::None),
         "None (Default)"
     );
     for (mode, label) in [
-        (HoverFooterMode::SingleLine, "Single Line"),
-        (HoverFooterMode::TwoColumns, "Two Columns"),
-        (HoverFooterMode::ThreeColumns, "Three Columns"),
-        (HoverFooterMode::FourColumns, "Four Columns"),
-        (HoverFooterMode::FiveColumns, "Five Columns"),
+        (InfoPanelMode::SingleLine, "Single Line"),
+        (InfoPanelMode::OneColumn, "One Column"),
+        (InfoPanelMode::TwoColumns, "Two Columns"),
+        (InfoPanelMode::ThreeColumns, "Three Columns"),
+        (InfoPanelMode::FourColumns, "Four Columns"),
+        (InfoPanelMode::FiveColumns, "Five Columns"),
     ] {
-        assert_eq!(hover_footer_mode_label(mode), label);
+        assert_eq!(info_panel_mode_label(mode), label);
     }
+    for (position, label) in [
+        (InfoPanelPosition::Best, "Best (Default)"),
+        (InfoPanelPosition::Top, "Top"),
+        (InfoPanelPosition::Bottom, "Bottom"),
+        (InfoPanelPosition::Left, "Left"),
+        (InfoPanelPosition::Right, "Right"),
+    ] {
+        assert_eq!(info_panel_position_label(position), label);
+    }
+    for (index, position) in InfoPanelPosition::ALL.iter().copied().enumerate() {
+        assert_eq!(info_panel_position_at(index as u16), Some(position));
+    }
+    assert_eq!(
+        info_panel_position_at(InfoPanelPosition::ALL.len() as u16),
+        None
+    );
+    for (index, mode) in InfoPanelMode::ALL.iter().copied().enumerate() {
+        assert_eq!(info_panel_mode_at(index as u16), Some(mode));
+    }
+    assert_eq!(info_panel_mode_at(InfoPanelMode::ALL.len() as u16), None);
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
     let menu = unsafe { CreatePopupMenu().unwrap() };
@@ -4536,10 +4572,10 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
             None,
             Some("Chrome Bar".to_string()),
             Some("Chrome Bar (Transparent)".to_string()),
-            Some("Preview Footer".to_string()),
+            Some("Info Panel".to_string()),
             Some("None (Default)".to_string()),
         ],
-        "Verbosity, a rule, the two chrome bars, the Preview Footer submenu and None"
+        "Verbosity, a rule, the two chrome bars, the Info Panel submenu and None"
     );
     for position in 2..6u32 {
         let state = unsafe { GetMenuState(info, position, MF_BYPOSITION) };
@@ -4562,27 +4598,72 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
         ID_TRAY_HOVER_CHROME_BAR_NONE as u32
     );
 
-    let footer = submenu_named(info, "Preview Footer").expect("Information has Preview Footer");
+    let panel = submenu_named(info, "Info Panel").expect("Information has Info Panel");
     assert_eq!(
-        rows_of(footer),
+        rows_of(panel),
+        vec![Some("Position".to_string()), Some("Columns".to_string())],
+        "Info Panel has Position above Columns"
+    );
+    let position_menu = submenu_named(panel, "Position").expect("Info Panel has Position");
+    assert_eq!(
+        rows_of(position_menu),
+        vec![
+            Some("Best (Default)".to_string()),
+            Some("Top".to_string()),
+            Some("Bottom".to_string()),
+            Some("Left".to_string()),
+            Some("Right".to_string()),
+        ]
+    );
+    assert_radio(
+        position_menu,
+        &(0..5u16)
+            .map(|index| ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + index)
+            .collect::<Vec<_>>(),
+        0,
+        "Info Panel position",
+    );
+
+    let columns = submenu_named(panel, "Columns").expect("Info Panel has Columns");
+    assert_eq!(
+        rows_of(columns),
+        vec![Some("Horizontal".to_string()), Some("Vertical".to_string()),]
+    );
+    let horizontal = submenu_named(columns, "Horizontal").expect("Columns has Horizontal");
+    assert_eq!(
+        rows_of(horizontal),
         vec![
             Some("Single Line".to_string()),
+            Some("One Column".to_string()),
             Some("Two Columns".to_string()),
             Some("Three Columns".to_string()),
             Some("Four Columns".to_string()),
             Some("Five Columns".to_string()),
         ]
     );
-    assert_radio_unchecked(
-        footer,
-        &[
-            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
-        ],
-        "Preview Footer",
+    assert_radio(
+        horizontal,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE),
+        0,
+        "Info Panel horizontal columns",
+    );
+    let vertical = submenu_named(columns, "Vertical").expect("Columns has Vertical");
+    assert_eq!(
+        rows_of(vertical),
+        vec![
+            Some("Single Line".to_string()),
+            Some("One Column".to_string()),
+            Some("Two Columns".to_string()),
+            Some("Three Columns".to_string()),
+            Some("Four Columns".to_string()),
+            Some("Five Columns".to_string()),
+        ]
+    );
+    assert_radio(
+        vertical,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE),
+        1,
+        "Info Panel vertical columns",
     );
 
     let verbosity = submenu_named(info, "Verbosity").expect("Information has a Verbosity submenu");
@@ -4636,33 +4717,49 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     );
 
     let _ = unsafe { DestroyMenu(menu) };
-    // A footer mode marks the Preview Footer row and its own column row, and leaves the bar rows
-    // and None unchecked - the footer and the bars are one choice.
-    let mut footer_config = defaults.clone();
-    footer_config.hover_chrome_bar = HoverChromeBar::PreviewFooter(HoverFooterMode::ThreeColumns);
-    let footer_menu = unsafe { CreatePopupMenu().unwrap() };
-    assert!(unsafe { menus::populate_context_menu(footer_menu, &footer_config).is_some() });
-    let footer_info = submenu_named(footer_menu, "Information").expect("Information submenu");
+
+    // The info panel marks its own top-level row and its position and column rows, and leaves
+    // the bar rows and None unchecked — the panel and the bars are one choice.
+    let mut panel_config = defaults.clone();
+    panel_config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+    panel_config.hover_info_panel_position = InfoPanelPosition::Bottom;
+    panel_config.hover_info_panel_horizontal = InfoPanelMode::TwoColumns;
+    panel_config.hover_info_panel_vertical = InfoPanelMode::ThreeColumns;
+    let panel_menu = unsafe { CreatePopupMenu().unwrap() };
+    assert!(unsafe { menus::populate_context_menu(panel_menu, &panel_config).is_some() });
+    let panel_info = submenu_named(panel_menu, "Information").expect("Information submenu");
     for position in 2..6u32 {
-        let state = unsafe { GetMenuState(footer_info, position, MF_BYPOSITION) };
+        let state = unsafe { GetMenuState(panel_info, position, MF_BYPOSITION) };
         assert_eq!(
             state & MFS_CHECKED.0 != 0,
             position == 4,
-            "only Preview Footer is marked at {position} when a footer mode is on"
+            "only Info Panel is marked at {position} when the panel is on"
         );
     }
-    let footer_sub = submenu_named(footer_info, "Preview Footer").expect("Preview Footer");
+    let panel_sub = submenu_named(panel_info, "Info Panel").expect("Info Panel");
+    let panel_position = submenu_named(panel_sub, "Position").expect("Position");
     assert_radio(
-        footer_sub,
-        &[
-            ID_TRAY_HOVER_PREVIEW_FOOTER_SINGLE_LINE,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_TWO_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_THREE_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FOUR_COLUMNS,
-            ID_TRAY_HOVER_PREVIEW_FOOTER_FIVE_COLUMNS,
-        ],
+        panel_position,
+        &(0..5u16)
+            .map(|index| ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE + index)
+            .collect::<Vec<_>>(),
         2,
-        "Preview Footer",
+        "Info Panel position",
     );
-    let _ = unsafe { DestroyMenu(footer_menu) };
+    let panel_columns = submenu_named(panel_sub, "Columns").expect("Columns");
+    let panel_horizontal = submenu_named(panel_columns, "Horizontal").expect("Horizontal");
+    assert_radio(
+        panel_horizontal,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE),
+        2,
+        "Info Panel horizontal columns",
+    );
+    let panel_vertical = submenu_named(panel_columns, "Vertical").expect("Vertical");
+    assert_radio(
+        panel_vertical,
+        &mode_ids(ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE),
+        3,
+        "Info Panel vertical columns",
+    );
+    let _ = unsafe { DestroyMenu(panel_menu) };
 }

@@ -24,10 +24,10 @@ use super::migrate;
 use super::setting_types::{
     sanitize_afk_timer_secs, sanitize_dds_background, sanitize_hover_chrome_transparency,
     sanitize_html_background, sanitize_zoom_background, AudioSeek, AvoidMode, BeatHz, EngineIdle,
-    HoverChromeBar, HoverInfoMode, MarkdownMode, OfficeEngine, OfficeFallback, PinEndOfFile,
-    PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode,
-    PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget, TransparentBackground, TriggerKeyMode,
-    VideoEngine,
+    HoverChromeBar, HoverInfoMode, InfoPanelMode, InfoPanelPosition, MarkdownMode, OfficeEngine,
+    OfficeFallback, PinEndOfFile, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus,
+    PinScalingMode, PinShortcutsMode, PreviewMode, PreviewScale, TextTheme, ToggleKeyTarget,
+    TransparentBackground, TriggerKeyMode, VideoEngine,
 };
 
 impl AppConfig {
@@ -198,6 +198,21 @@ impl AppConfig {
             CONFIG_SECTION,
             "hover_chrome_bar",
             Some(self.hover_chrome_bar.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_panel_position",
+            Some(self.hover_info_panel_position.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_panel_horizontal",
+            Some(self.hover_info_panel_horizontal.as_str().to_string()),
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_panel_vertical",
+            Some(self.hover_info_panel_vertical.as_str().to_string()),
         );
         ini.set(
             CONFIG_SECTION,
@@ -1023,6 +1038,27 @@ impl AppConfig {
         if let Some(value) = ini.get(CONFIG_SECTION, "hover_chrome_bar") {
             if let Some(style) = HoverChromeBar::from_str(&value) {
                 self.hover_chrome_bar = style;
+            } else if let Some(mode) = InfoPanelMode::from_str(&value) {
+                // A file written when the panel was called `Preview Footer` names its mode
+                // directly in `hover_chrome_bar`; it opens as the same panel on both sides.
+                self.hover_chrome_bar = HoverChromeBar::InfoPanel;
+                self.hover_info_panel_horizontal = mode;
+                self.hover_info_panel_vertical = mode;
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_panel_position") {
+            if let Some(position) = InfoPanelPosition::from_str(&value) {
+                self.hover_info_panel_position = position;
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_panel_horizontal") {
+            if let Some(mode) = InfoPanelMode::from_str(&value) {
+                self.hover_info_panel_horizontal = mode;
+            }
+        }
+        if let Some(value) = ini.get(CONFIG_SECTION, "hover_info_panel_vertical") {
+            if let Some(mode) = InfoPanelMode::from_str(&value) {
+                self.hover_info_panel_vertical = mode;
             }
         }
         if let Ok(Some(value)) = ini.getuint(CONFIG_SECTION, "hover_chrome_transparency") {

@@ -2080,13 +2080,17 @@ fn reads_how_much_a_pin_caption_says_from_its_own_key() {
 }
 
 /// How much a hover's chrome bar says and what chrome it wears are settings of their own,
-/// read from their own keys: `hover_info_mode`, `hover_chrome_bar` and the hand-edited
-/// `hover_chrome_transparency`. A file written before they existed starts at them.
+/// read from their own keys: `hover_info_mode`, `hover_chrome_bar`, the info panel's position
+/// and per-orientation modes, and the hand-edited `hover_chrome_transparency`. A file written
+/// before they existed starts at them.
 #[test]
 fn reads_hover_information_from_its_own_keys() {
     assert_eq!(DEFAULT_HOVER_INFO_MODE, HoverInfoMode::Standard);
     assert_eq!(DEFAULT_HOVER_CHROME_BAR, HoverChromeBar::None);
     assert_eq!(DEFAULT_HOVER_CHROME_TRANSPARENCY, 25);
+    assert_eq!(DEFAULT_INFO_PANEL_POSITION, InfoPanelPosition::Best);
+    assert_eq!(DEFAULT_INFO_PANEL_HORIZONTAL, InfoPanelMode::SingleLine);
+    assert_eq!(DEFAULT_INFO_PANEL_VERTICAL, InfoPanelMode::OneColumn);
 
     let mut ini = Ini::new();
     ini.set(
@@ -2119,19 +2123,73 @@ fn reads_hover_information_from_its_own_keys() {
     ini.set(CONFIG_SECTION, "hover_chrome_bar", Some("none".to_string()));
     assert_eq!(read_file(&mut ini).hover_chrome_bar, HoverChromeBar::None);
 
-    for mode in HoverFooterMode::ALL {
+    ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_bar",
+        Some("info_panel".to_string()),
+    );
+    assert_eq!(
+        read_file(&mut ini).hover_chrome_bar,
+        HoverChromeBar::InfoPanel
+    );
+
+    for mode in InfoPanelMode::ALL {
         ini.set(
             CONFIG_SECTION,
-            "hover_chrome_bar",
+            "hover_info_panel_horizontal",
             Some(mode.as_str().to_string()),
         );
         assert_eq!(
-            read_file(&mut ini).hover_chrome_bar,
-            HoverChromeBar::PreviewFooter(mode),
-            "{} read back as its footer mode",
+            read_file(&mut ini).hover_info_panel_horizontal,
+            mode,
+            "{} read back as its horizontal mode",
+            mode.as_str()
+        );
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_panel_vertical",
+            Some(mode.as_str().to_string()),
+        );
+        assert_eq!(
+            read_file(&mut ini).hover_info_panel_vertical,
+            mode,
+            "{} read back as its vertical mode",
             mode.as_str()
         );
     }
+
+    for position in InfoPanelPosition::ALL {
+        ini.set(
+            CONFIG_SECTION,
+            "hover_info_panel_position",
+            Some(position.as_str().to_string()),
+        );
+        assert_eq!(
+            read_file(&mut ini).hover_info_panel_position,
+            position,
+            "{} read back as its position",
+            position.as_str()
+        );
+    }
+
+    // A file written under the earlier `Preview Footer` name opens as the same panel on both
+    // sides, rather than falling back to `None`.
+    let mut legacy_ini = Ini::new();
+    legacy_ini.set(
+        CONFIG_SECTION,
+        "hover_chrome_bar",
+        Some("preview_footer_three_columns".to_string()),
+    );
+    let legacy = read_file(&mut legacy_ini);
+    assert_eq!(legacy.hover_chrome_bar, HoverChromeBar::InfoPanel);
+    assert_eq!(
+        legacy.hover_info_panel_horizontal,
+        InfoPanelMode::ThreeColumns
+    );
+    assert_eq!(
+        legacy.hover_info_panel_vertical,
+        InfoPanelMode::ThreeColumns
+    );
 
     ini.set(
         CONFIG_SECTION,
@@ -2154,9 +2212,36 @@ fn reads_hover_information_from_its_own_keys() {
     let mut unknown = Ini::new();
     unknown.set(CONFIG_SECTION, "hover_info_mode", Some("loud".to_string()));
     unknown.set(CONFIG_SECTION, "hover_chrome_bar", Some("huge".to_string()));
+    unknown.set(
+        CONFIG_SECTION,
+        "hover_info_panel_position",
+        Some("diagonal".to_string()),
+    );
+    unknown.set(
+        CONFIG_SECTION,
+        "hover_info_panel_horizontal",
+        Some("many".to_string()),
+    );
+    unknown.set(
+        CONFIG_SECTION,
+        "hover_info_panel_vertical",
+        Some("many".to_string()),
+    );
     let config = read_file(&mut unknown);
     assert_eq!(config.hover_info_mode, DEFAULT_HOVER_INFO_MODE);
     assert_eq!(config.hover_chrome_bar, DEFAULT_HOVER_CHROME_BAR);
+    assert_eq!(
+        config.hover_info_panel_position,
+        DEFAULT_INFO_PANEL_POSITION
+    );
+    assert_eq!(
+        config.hover_info_panel_horizontal,
+        DEFAULT_INFO_PANEL_HORIZONTAL
+    );
+    assert_eq!(
+        config.hover_info_panel_vertical,
+        DEFAULT_INFO_PANEL_VERTICAL
+    );
 
     let mut older = Ini::new();
     older.set(CONFIG_SECTION, "pin_key", Some("space".to_string()));
@@ -2167,20 +2252,38 @@ fn reads_hover_information_from_its_own_keys() {
         config.hover_chrome_transparency,
         DEFAULT_HOVER_CHROME_TRANSPARENCY
     );
+    assert_eq!(
+        config.hover_info_panel_position,
+        DEFAULT_INFO_PANEL_POSITION
+    );
+    assert_eq!(
+        config.hover_info_panel_horizontal,
+        DEFAULT_INFO_PANEL_HORIZONTAL
+    );
+    assert_eq!(
+        config.hover_info_panel_vertical,
+        DEFAULT_INFO_PANEL_VERTICAL
+    );
 }
 
 #[test]
 fn the_hover_information_settings_survive_a_write_and_a_read() {
     let config = AppConfig {
         hover_info_mode: HoverInfoMode::ExtremelyDetailed,
-        hover_chrome_bar: HoverChromeBar::ChromeBar,
+        hover_chrome_bar: HoverChromeBar::InfoPanel,
+        hover_info_panel_position: InfoPanelPosition::Bottom,
+        hover_info_panel_horizontal: InfoPanelMode::TwoColumns,
+        hover_info_panel_vertical: InfoPanelMode::ThreeColumns,
         hover_chrome_transparency: 60,
         ..AppConfig::default()
     };
 
     let written = ordered_text(&config.to_ini());
     assert!(written.contains("hover_info_mode=extremely_detailed"));
-    assert!(written.contains("hover_chrome_bar=chrome_bar"));
+    assert!(written.contains("hover_chrome_bar=info_panel"));
+    assert!(written.contains("hover_info_panel_position=bottom"));
+    assert!(written.contains("hover_info_panel_horizontal=two_columns"));
+    assert!(written.contains("hover_info_panel_vertical=three_columns"));
     assert!(written.contains("hover_chrome_transparency=60"));
     assert!(
         written
@@ -2216,7 +2319,16 @@ fn the_hover_information_settings_survive_a_write_and_a_read() {
         .expect("a file this app wrote is one it can read");
     let config = read_file(&mut read_back);
     assert_eq!(config.hover_info_mode, HoverInfoMode::ExtremelyDetailed);
-    assert_eq!(config.hover_chrome_bar, HoverChromeBar::ChromeBar);
+    assert_eq!(config.hover_chrome_bar, HoverChromeBar::InfoPanel);
+    assert_eq!(config.hover_info_panel_position, InfoPanelPosition::Bottom);
+    assert_eq!(
+        config.hover_info_panel_horizontal,
+        InfoPanelMode::TwoColumns
+    );
+    assert_eq!(
+        config.hover_info_panel_vertical,
+        InfoPanelMode::ThreeColumns
+    );
     assert_eq!(config.hover_chrome_transparency, 60);
 }
 
@@ -2244,33 +2356,74 @@ fn the_pin_info_setting_survives_a_write_and_a_read() {
     );
 }
 
-/// Every `Preview Footer` mode is a value of `hover_chrome_bar` of its own, and a file this app
-/// wrote with one reads back as the same mode rather than falling back to `None`.
+/// Every `Info Panel` mode and position survives a write and a read, and the earlier
+/// `Preview Footer` spellings still name their modes.
 #[test]
-fn every_preview_footer_mode_survives_a_write_and_a_read() {
-    for mode in HoverFooterMode::ALL {
-        let chrome = HoverChromeBar::PreviewFooter(mode);
-        assert_eq!(chrome.as_str(), mode.as_str());
-        assert_eq!(HoverChromeBar::from_str(chrome.as_str()), Some(chrome));
-        assert_eq!(chrome.footer_mode(), Some(mode));
-        assert_eq!(HoverFooterMode::from_str(mode.as_str()), Some(mode));
-
+fn every_info_panel_mode_and_position_survives_a_write_and_a_read() {
+    for mode in InfoPanelMode::ALL {
+        assert_eq!(InfoPanelMode::from_str(mode.as_str()), Some(mode));
         let config = AppConfig {
-            hover_chrome_bar: chrome,
+            hover_chrome_bar: HoverChromeBar::InfoPanel,
+            hover_info_panel_horizontal: mode,
+            hover_info_panel_vertical: mode,
             ..AppConfig::default()
         };
         let written = ordered_text(&config.to_ini());
         assert!(
-            written.contains(&format!("hover_chrome_bar={}", mode.as_str())),
-            "the written file names {}",
+            written.contains(&format!("hover_info_panel_horizontal={}", mode.as_str())),
+            "the written file names {} horizontally",
+            mode.as_str()
+        );
+        assert!(
+            written.contains(&format!("hover_info_panel_vertical={}", mode.as_str())),
+            "the written file names {} vertically",
             mode.as_str()
         );
         let mut ini = Ini::new();
         ini.read(written).expect("a written file reads back");
-        assert_eq!(read_file(&mut ini).hover_chrome_bar, chrome);
+        let read = read_file(&mut ini);
+        assert_eq!(read.hover_chrome_bar, HoverChromeBar::InfoPanel);
+        assert_eq!(read.hover_info_panel_horizontal, mode);
+        assert_eq!(read.hover_info_panel_vertical, mode);
     }
 
-    assert_eq!(HoverChromeBar::ChromeBar.footer_mode(), None);
-    assert_eq!(HoverChromeBar::ChromeBarTransparent.footer_mode(), None);
-    assert_eq!(HoverChromeBar::None.footer_mode(), None);
+    for position in InfoPanelPosition::ALL {
+        assert_eq!(
+            InfoPanelPosition::from_str(position.as_str()),
+            Some(position)
+        );
+        let config = AppConfig {
+            hover_chrome_bar: HoverChromeBar::InfoPanel,
+            hover_info_panel_position: position,
+            ..AppConfig::default()
+        };
+        let written = ordered_text(&config.to_ini());
+        assert!(
+            written.contains(&format!("hover_info_panel_position={}", position.as_str())),
+            "the written file names {}",
+            position.as_str()
+        );
+        let mut ini = Ini::new();
+        ini.read(written).expect("a written file reads back");
+        assert_eq!(read_file(&mut ini).hover_info_panel_position, position);
+    }
+
+    // The earlier `Preview Footer` spellings still name their modes, and the chrome style
+    // writes its own new name.
+    for (legacy, mode) in [
+        ("preview_footer_single_line", InfoPanelMode::SingleLine),
+        ("preview_footer_two_columns", InfoPanelMode::TwoColumns),
+        ("preview_footer_five_columns", InfoPanelMode::FiveColumns),
+    ] {
+        assert_eq!(InfoPanelMode::from_str(legacy), Some(mode));
+    }
+    assert_eq!(HoverChromeBar::InfoPanel.as_str(), "info_panel");
+    assert_eq!(
+        HoverChromeBar::from_str("info_panel"),
+        Some(HoverChromeBar::InfoPanel)
+    );
+    assert!(HoverChromeBar::InfoPanel.is_info_panel());
+    assert!(!HoverChromeBar::ChromeBar.is_info_panel());
+    assert!(!HoverChromeBar::ChromeBarTransparent.is_info_panel());
+    assert!(!HoverChromeBar::None.is_info_panel());
 }

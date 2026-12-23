@@ -77,10 +77,10 @@ use crate::app::seam::{send_preview, PreviewMessage};
 use crate::app::updates;
 use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_others_cache_mb,
-    sanitize_text_font_scale_percent, MarkdownMode, PinMinimizeTo, PinOutOfFocus, PinScalingMode,
-    PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine,
-    DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE, DEFAULT_AUDIO_VOLUME,
-    DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
+    sanitize_text_font_scale_percent, InfoPanelStyle, MarkdownMode, PinMinimizeTo, PinOutOfFocus,
+    PinScalingMode, PreviewMode, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode,
+    VideoEngine, DEFAULT_ANIMATED_SCALE, DEFAULT_AUDIO_LOOP, DEFAULT_AUDIO_SCALE,
+    DEFAULT_AUDIO_VOLUME, DEFAULT_DDS_BACKGROUND, DEFAULT_DESIGN_BACKGROUND, DEFAULT_DESIGN_SCALE,
     DEFAULT_DOCUMENT_CACHE_MB, DEFAULT_DOCUMENT_SCALE, DEFAULT_EBOOK_SCALE, DEFAULT_FOLLOW_CURSOR,
     DEFAULT_FONT_BACKGROUND, DEFAULT_FONT_SCALE, DEFAULT_GENERAL_DISK_CACHE_MB,
     DEFAULT_HOVER_DELAY_MS, DEFAULT_HTML_BACKGROUND, DEFAULT_IMAGE_BACKGROUND,
@@ -1769,6 +1769,11 @@ pub(super) unsafe fn populate_context_menu(
         snap.pin_info_mode,
         snap.hover_info_mode,
         snap.hover_chrome_bar,
+        InfoPanelStyle {
+            position: snap.hover_info_panel_position,
+            horizontal: snap.hover_info_panel_horizontal,
+            vertical: snap.hover_info_panel_vertical,
+        },
     );
 
     // Add the "Background" submenu: what a preview is drawn over, which is a question

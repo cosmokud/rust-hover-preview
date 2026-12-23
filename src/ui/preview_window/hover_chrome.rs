@@ -1,10 +1,10 @@
-//! The chrome bar a hovered preview wears (see `Information -> Chrome Bar`).
+//! The chrome a hovered preview wears (see `Information -> Chrome Bar` and `Info Panel`).
 //!
 //! It is a small layered window of its own, carried above the hover's picture the way a pin's
 //! caption is carried above its band (see `pin_chrome_strips`): the hover's media may be the
 //! layered preview window, a top-level host carrying a player's picture, or the browser window a
-//! page is drawn in, and one strip above all three keeps the bar in one place whichever kind the
-//! hover turned out to be. Its pixels are painted by `pin_chrome::paint_hover_chrome` from the
+//! page is drawn in, and one strip above all three keeps the chrome in one place whichever kind
+//! the hover turned out to be. Its pixels are painted by `pin_chrome::paint_hover_chrome` from the
 //! same palette and title layout as a pin's caption, with no command buttons — a hover is not a
 //! window the user is working in.
 //!
@@ -12,36 +12,81 @@
 //! above the preview: `apply_bar_layout` shrinks the media into the box left below it, so the
 //! strip never overlaps a pixel of the file. `ChromeBarTransparent` draws the same bar
 //! translucent over the top of the preview without changing the layout, its transparency read
-//! from `hover_chrome_transparency`. `PreviewFooter` draws a themed footer underneath the
-//! preview carrying the file's name and facts: one line written like the bar, or two to five
-//! columns of facts (see `pin_chrome::hover_footer_columns_layout`). The footer sits below the
-//! preview in open room and is moved up over the preview's own bottom rows when the preview is
-//! hugging the bottom of the display, so its pixels are never lost past the screen edge; wrapped
-//! columns may still run past the display. `None` draws no chrome at all, which is the default.
+//! from `hover_chrome_transparency`. `InfoPanel` draws a themed panel beside or around the
+//! preview carrying the file's name and captioned facts: its `Position` names the side (or
+//! `Best` lets the layout pick the side that leaves the preview the most room), its `Columns`
+//! setting chooses the layout for the horizontal (top/bottom) and vertical (left/right) sides,
+//! and `apply_info_panel_layout` reserves the panel's room in the preview's box so the preview
+//! is scaled into what is left rather than covered. `None` draws no chrome at all, which is the
+//! default.
 //!
-//! The bar follows the window the hover is actually showing: `sync` asks which of the preview
+//! The strip follows the window the hover is actually showing: `sync` asks which of the preview
 //! window, the hover film host or the browser is visible and places the strip against that
 //! window's client box. Pinning takes the hover's chrome down, and the strip is hidden whenever
 //! no hover is on screen.
 
 use super::*;
-use crate::config::config::HoverChromeBar;
+use crate::config::config::{HoverChromeBar, InfoPanelPosition, InfoPanelStyle};
 use crate::text::pin_chrome::{self, ChromePalette};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Mutex;
 use windows::core::w;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+/// Which side of the preview an info panel was placed on. The horizontal sides use the
+/// `Info Panel -> Columns -> Horizontal` setting, the vertical sides the `Vertical` one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum InfoPanelSide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl InfoPanelSide {
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    /// The side's place in the layout's preference order: the outer side first on each axis, so
+    /// a panel with room to the right of the preview goes right and one with room below goes
+    /// below.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Right => 4,
+            Self::Left => 3,
+            Self::Bottom => 2,
+            Self::Top => 1,
+        }
+    }
+}
+
+/// What the info panel needs to lay itself out: captured with the hover alongside the chrome
+/// state so a pending load following the pointer can place the panel again without reading the
+/// file or the configuration.
+#[derive(Clone)]
+pub(super) struct HoverInfoPanelContext {
+    pub(super) title: String,
+    pub(super) detail: String,
+    pub(super) items: Vec<String>,
+    pub(super) style: InfoPanelStyle,
+    pub(super) dpi: u32,
+}
+
 /// The bits of one hover's chrome that are captured when the hover begins: the file's name, the
-/// facts its verbosity asks for, and how the bar is drawn.
+/// facts its verbosity asks for, and how the chrome is drawn.
 #[derive(Clone)]
 struct HoverChromeState {
     title: String,
     detail: String,
-    /// The facts one by one, which is what the columns footer flows into its columns; `detail`
-    /// is the same facts joined with ` · ` for the bar and the single-line footer.
+    /// The facts one by one, which is what the columns panel flows into its columns; `detail`
+    /// is the same facts joined with ` · ` for the bar and the single-line panel.
     items: Vec<String>,
     style: HoverChromeBar,
+    info_panel: InfoPanelStyle,
+    /// The side `apply_info_panel_layout` resolved for this hover, which `sync` paints the panel
+    /// against.
+    panel_side: Option<InfoPanelSide>,
     transparency: u32,
     dpi: u32,
 }
@@ -55,53 +100,96 @@ thread_local! {
     /// What the strip's layered surface was last painted from, so an animated hover's frame
     /// cadence does not re-measure and re-draw the title sixty times a second.
     static HOVER_CHROME_PAINTED: RefCell<Option<HoverChromePainted>> = const { RefCell::new(None) };
-    /// The footer's columns layout and what it was measured from, so an animated hover does not
-    /// re-measure every line of its footer on every frame cadence.
-    static HOVER_FOOTER_LAYOUT: RefCell<Option<(HoverFooterLayoutKey, pin_chrome::HoverFooterLayout)>> =
+    /// The info panel's columns layout and what it was measured from, so an animated hover does
+    /// not re-measure every line of its panel on every frame cadence.
+    static INFO_PANEL_LAYOUT: RefCell<Option<(InfoPanelLayoutKey, pin_chrome::InfoPanelLayout)>> =
+        const { RefCell::new(None) };
+    /// The natural width of a single-line info panel and what it was measured from.
+    static INFO_PANEL_SINGLE_LINE: RefCell<Option<(SingleLineWidthKey, i32)>> =
         const { RefCell::new(None) };
 }
 
 #[derive(PartialEq, Eq)]
-struct HoverFooterLayoutKey {
-    width: i32,
+struct SingleLineWidthKey {
+    title: String,
+    detail: String,
+    dpi: u32,
+}
+
+/// The natural width of a single-line info panel, measured once per title/facts/dpi so an
+/// animated hover does not ask GDI for it on every frame cadence.
+fn cached_single_line_width(title: &str, detail: &str, dpi: u32) -> i32 {
+    let key = SingleLineWidthKey {
+        title: title.to_string(),
+        detail: detail.to_string(),
+        dpi,
+    };
+    INFO_PANEL_SINGLE_LINE.with(|cell| {
+        let mut held = cell.borrow_mut();
+        if let Some((cached, width)) = held.as_ref() {
+            if *cached == key {
+                return *width;
+            }
+        }
+        let width = pin_chrome::hover_bar_natural_width(title, detail, dpi);
+        *held = Some((key, width));
+        width
+    })
+}
+
+#[derive(PartialEq, Eq)]
+struct InfoPanelLayoutKey {
+    requested_width: i32,
     dpi: u32,
     columns: usize,
     title: String,
     items: Vec<String>,
 }
 
-/// The columns footer layout for this hover at this width, measured the first time and kept
-/// while every input it was measured from stands: a film plays at the frame cadence and its
-/// footer has no business asking GDI for every line's width sixty times a second.
-fn cached_hover_footer_layout(
-    media_w: i32,
-    state: &HoverChromeState,
+/// The columns panel layout for these inputs, measured the first time and kept while every
+/// input it was measured from stands: a film plays at the frame cadence and its panel has no
+/// business asking GDI for every line's width sixty times a second. The layout planner asks
+/// this for each candidate side as well, so one hover measures a side's panel once.
+fn cached_info_panel_layout_for(
+    requested_width: i32,
+    dpi: u32,
+    title: &str,
+    items: &[String],
     columns: usize,
-) -> pin_chrome::HoverFooterLayout {
-    let key = HoverFooterLayoutKey {
-        width: media_w,
-        dpi: state.dpi,
+) -> pin_chrome::InfoPanelLayout {
+    let key = InfoPanelLayoutKey {
+        requested_width,
+        dpi,
         columns,
-        title: state.title.clone(),
-        items: state.items.clone(),
+        title: title.to_string(),
+        items: items.to_vec(),
     };
-    HOVER_FOOTER_LAYOUT.with(|cell| {
+    INFO_PANEL_LAYOUT.with(|cell| {
         let mut held = cell.borrow_mut();
         if let Some((cached, layout)) = held.as_ref() {
             if *cached == key {
                 return layout.clone();
             }
         }
-        let layout = pin_chrome::hover_footer_columns_layout(
-            media_w,
-            state.dpi,
-            &state.title,
-            &state.items,
-            columns,
-        );
+        let layout = pin_chrome::info_panel_layout(requested_width, dpi, title, items, columns);
         *held = Some((key, layout.clone()));
         layout
     })
+}
+
+/// The columns panel layout for this hover at this width.
+fn cached_info_panel_layout(
+    requested_width: i32,
+    state: &HoverChromeState,
+    columns: usize,
+) -> pin_chrome::InfoPanelLayout {
+    cached_info_panel_layout_for(
+        requested_width,
+        state.dpi,
+        &state.title,
+        &state.items,
+        columns,
+    )
 }
 
 #[derive(PartialEq, Eq)]
@@ -116,6 +204,8 @@ struct HoverChromePainted {
     detail: String,
     items: Vec<String>,
     style: HoverChromeBar,
+    info_panel: InfoPanelStyle,
+    panel_side: Option<InfoPanelSide>,
     background: [u8; 3],
     foreground: [u8; 3],
     accent: [u8; 3],
@@ -124,12 +214,14 @@ struct HoverChromePainted {
 }
 
 impl HoverChromePainted {
+    #[allow(clippy::too_many_arguments)]
     fn of(
         x: i32,
         y: i32,
         width: i32,
         height: i32,
         state: &HoverChromeState,
+        panel_side: Option<InfoPanelSide>,
         opacity: u8,
         palette: &ChromePalette,
     ) -> Self {
@@ -144,6 +236,8 @@ impl HoverChromePainted {
             detail: state.detail.clone(),
             items: state.items.clone(),
             style: state.style,
+            info_panel: state.info_panel,
+            panel_side,
             background: palette.background,
             foreground: palette.foreground,
             accent: palette.accent,
@@ -156,6 +250,7 @@ impl HoverChromePainted {
         &self,
         rect: (i32, i32, i32, i32),
         state: &HoverChromeState,
+        panel_side: Option<InfoPanelSide>,
         opacity: u8,
         palette: &ChromePalette,
     ) -> bool {
@@ -170,6 +265,8 @@ impl HoverChromePainted {
             && self.detail == state.detail
             && self.items == state.items
             && self.style == state.style
+            && self.info_panel == state.info_panel
+            && self.panel_side == panel_side
             && self.background == palette.background
             && self.foreground == palette.foreground
             && self.accent == palette.accent
@@ -206,33 +303,51 @@ pub(super) fn hide_from_any_thread() {
     }
 }
 
-/// Capture what this hover's chrome bar says before the load begins. Called on the preview loop
+/// Capture what this hover's chrome says before the load begins. Called on the preview loop
 /// where the hover's `HoverFacts` are in hand, so the strip never opens a file on the paint path.
-pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) {
+/// Answers the info panel's own context when the hover wears one, which the layout reserves room
+/// for and a pending load keeps to place the panel again as the pointer moves.
+pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<HoverInfoPanelContext> {
     let title = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
     let style = hover.hover_chrome_bar;
+    let info_panel = hover.hover_info_panel;
     let (detail, items) = if style == HoverChromeBar::None {
         (String::new(), Vec::new())
     } else {
         let info = pin_info::capture_hover_info(path, hover, hover.hover_info_mode);
-        let detail = info.detail_in_hover(hover.hover_info_mode);
-        let items = info.detail_items_hover(hover.hover_info_mode);
-        (detail, items)
+        if style == HoverChromeBar::InfoPanel {
+            let items = info.detail_items_info_panel(hover.hover_info_mode);
+            let detail = items.join(" · ");
+            (detail, items)
+        } else {
+            let detail = info.detail_in_hover(hover.hover_info_mode);
+            (detail, Vec::new())
+        }
     };
+    let context = (style == HoverChromeBar::InfoPanel).then(|| HoverInfoPanelContext {
+        title: title.clone(),
+        detail: detail.clone(),
+        items: items.clone(),
+        style: info_panel,
+        dpi,
+    });
     let state = HoverChromeState {
         title,
         detail,
         items,
         style,
+        info_panel,
+        panel_side: None,
         transparency: hover.hover_chrome_transparency.min(100),
         dpi,
     };
     if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
         *held = Some(state);
     }
+    context
 }
 
 /// Fit a hover's planned layout around the opaque chrome bar: the bar takes the top `bar_height`
@@ -268,13 +383,286 @@ pub(super) fn apply_bar_layout(
     }
 }
 
+/// A candidate placement of the info panel: the preview box it leaves and the panel's own box.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct InfoPanelCandidate {
+    side: InfoPanelSide,
+    layout: PreviewLayout,
+    panel_x: i32,
+    panel_y: i32,
+    panel_w: i32,
+    panel_h: i32,
+    /// Whether the preview kept the exact size and place it had before the panel was reserved.
+    preserved: bool,
+}
+
+impl InfoPanelCandidate {
+    fn area(&self) -> i64 {
+        self.layout.preview_w as i64 * self.layout.preview_h as i64
+    }
+
+    /// Whether this side's panel orientation matches the preview's own shape: a portrait
+    /// preview leaves its room to the sides, a landscape one above and below.
+    fn matches_aspect(&self, base: PreviewLayout) -> bool {
+        let portrait = base.preview_h >= base.preview_w;
+        if portrait {
+            !self.side.horizontal()
+        } else {
+            self.side.horizontal()
+        }
+    }
+
+    /// A candidate is better when it leaves the preview where it was; then when it leaves it
+    /// more pixels; ties go to the orientation that suits the preview's shape, then to the outer
+    /// side (`Right` over `Left`, `Bottom` over `Top`) so a preview with room on both sides keeps
+    /// the panel on the right/bottom.
+    fn better_than(&self, other: &Self, base: PreviewLayout) -> bool {
+        (
+            self.preserved,
+            self.area(),
+            self.matches_aspect(base),
+            self.side.rank(),
+        ) > (
+            other.preserved,
+            other.area(),
+            other.matches_aspect(base),
+            other.side.rank(),
+        )
+    }
+}
+
+fn clamp_axis(value: i32, low: i32, high: i32) -> i32 {
+    if high < low {
+        low
+    } else {
+        value.clamp(low, high)
+    }
+}
+
+/// The box left for the preview once the panel's strip is taken off `side` of the display.
+fn available_box(
+    bounds: ScreenBounds,
+    side: InfoPanelSide,
+    panel_w: i32,
+    panel_h: i32,
+) -> ScreenBounds {
+    match side {
+        InfoPanelSide::Right => ScreenBounds {
+            right: bounds.right - panel_w,
+            ..bounds
+        },
+        InfoPanelSide::Left => ScreenBounds {
+            left: bounds.left + panel_w,
+            ..bounds
+        },
+        InfoPanelSide::Bottom => ScreenBounds {
+            bottom: bounds.bottom - panel_h,
+            ..bounds
+        },
+        InfoPanelSide::Top => ScreenBounds {
+            top: bounds.top + panel_h,
+            ..bounds
+        },
+    }
+}
+
+/// The panel's size on `side` for a preview `preview_w` wide: the horizontal (top/bottom) panel
+/// spans the preview's width, the vertical (left/right) one takes its natural width.
+fn info_panel_size(
+    side: InfoPanelSide,
+    preview_w: i32,
+    max_width: i32,
+    context: &HoverInfoPanelContext,
+) -> (i32, i32) {
+    let horizontal = side.horizontal();
+    let mode = if horizontal {
+        context.style.horizontal
+    } else {
+        context.style.vertical
+    };
+    match mode.columns() {
+        Some(columns) => {
+            let requested = if horizontal { preview_w.max(1) } else { 0 };
+            let layout = cached_info_panel_layout_for(
+                requested,
+                context.dpi,
+                &context.title,
+                &context.items,
+                columns,
+            );
+            (layout.width.max(1), layout.height.max(1))
+        }
+        None => {
+            let bar_h = bar_height(context.dpi).max(1);
+            if horizontal {
+                (preview_w.max(1), bar_h)
+            } else {
+                let natural =
+                    cached_single_line_width(&context.title, &context.detail, context.dpi)
+                        .min(max_width.max(1));
+                (natural.max(1), bar_h)
+            }
+        }
+    }
+}
+
+/// Plan one side: fit the preview into the room left beside the panel's strip (never enlarging
+/// it, keeping its aspect and as much of its place on the display as fits), and set the panel
+/// against the preview's edge on that side.
+fn plan_info_panel_side(
+    base: PreviewLayout,
+    bounds: ScreenBounds,
+    context: &HoverInfoPanelContext,
+    side: InfoPanelSide,
+) -> InfoPanelCandidate {
+    let base_w = base.preview_w.max(1) as i32;
+    let base_h = base.preview_h.max(1) as i32;
+    let max_width = bounds.width().max(1);
+    let mut preview_w = base_w;
+    // A horizontal panel spans the preview's width, so shrinking the preview can re-wrap the
+    // panel and change its height. Three passes settle that; the final pass below measures the
+    // panel at the settled width.
+    for _ in 0..3 {
+        let (panel_w, panel_h) = info_panel_size(side, preview_w, max_width, context);
+        let avail = available_box(bounds, side, panel_w, panel_h);
+        let avail_w = (avail.right - avail.left).max(1);
+        let avail_h = (avail.bottom - avail.top).max(1);
+        let scale = (avail_w as f64 / base_w as f64)
+            .min(avail_h as f64 / base_h as f64)
+            .min(1.0);
+        preview_w = ((base_w as f64 * scale).round() as i32).clamp(1, avail_w);
+    }
+    let (panel_w, panel_h) = info_panel_size(side, preview_w, max_width, context);
+    let avail = available_box(bounds, side, panel_w, panel_h);
+    let avail_w = (avail.right - avail.left).max(1);
+    let avail_h = (avail.bottom - avail.top).max(1);
+    let scale = (avail_w as f64 / base_w as f64)
+        .min(avail_h as f64 / base_h as f64)
+        .min(1.0);
+    let preview_w = ((base_w as f64 * scale).round() as i32).clamp(1, avail_w);
+    let preview_h = ((base_h as f64 * scale).round() as i32).clamp(1, avail_h);
+
+    let center_x = base.pos_x + base_w / 2;
+    let center_y = base.pos_y + base_h / 2;
+    let pos_x = clamp_axis(
+        center_x - preview_w / 2,
+        avail.left,
+        avail.right - preview_w,
+    );
+    let pos_y = clamp_axis(
+        center_y - preview_h / 2,
+        avail.top,
+        avail.bottom - preview_h,
+    );
+    let (panel_x, panel_y) = match side {
+        InfoPanelSide::Right => (
+            pos_x + preview_w,
+            clamp_axis(pos_y, bounds.top, bounds.bottom - panel_h),
+        ),
+        InfoPanelSide::Left => (
+            pos_x - panel_w,
+            clamp_axis(pos_y, bounds.top, bounds.bottom - panel_h),
+        ),
+        InfoPanelSide::Bottom => (
+            clamp_axis(pos_x, bounds.left, bounds.right - panel_w),
+            pos_y + preview_h,
+        ),
+        InfoPanelSide::Top => (
+            clamp_axis(pos_x, bounds.left, bounds.right - panel_w),
+            pos_y - panel_h,
+        ),
+    };
+    InfoPanelCandidate {
+        side,
+        layout: PreviewLayout {
+            pos_x,
+            pos_y,
+            max_width: base.max_width.min(preview_w as u32),
+            max_height: base.max_height.min(preview_h as u32),
+            preview_w: preview_w as u32,
+            preview_h: preview_h as u32,
+        },
+        panel_x,
+        panel_y,
+        panel_w,
+        panel_h,
+        preserved: preview_w == base_w
+            && preview_h == base_h
+            && pos_x == base.pos_x
+            && pos_y == base.pos_y,
+    }
+}
+
+/// The side the info panel takes for this preview box: the configured one, or for `Best` the
+/// candidate leaving the preview the most pixels (ties to the orientation that suits the
+/// preview's shape, then to the outer side).
+fn resolve_info_panel(
+    base: PreviewLayout,
+    bounds: ScreenBounds,
+    context: &HoverInfoPanelContext,
+) -> InfoPanelCandidate {
+    let fixed = match context.style.position {
+        InfoPanelPosition::Best => None,
+        InfoPanelPosition::Top => Some(InfoPanelSide::Top),
+        InfoPanelPosition::Bottom => Some(InfoPanelSide::Bottom),
+        InfoPanelPosition::Left => Some(InfoPanelSide::Left),
+        InfoPanelPosition::Right => Some(InfoPanelSide::Right),
+    };
+    if let Some(side) = fixed {
+        return plan_info_panel_side(base, bounds, context, side);
+    }
+    let sides = [
+        InfoPanelSide::Right,
+        InfoPanelSide::Left,
+        InfoPanelSide::Bottom,
+        InfoPanelSide::Top,
+    ];
+    let mut best = plan_info_panel_side(base, bounds, context, sides[0]);
+    for side in &sides[1..] {
+        let candidate = plan_info_panel_side(base, bounds, context, *side);
+        if candidate.better_than(&best, base) {
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Reserve the info panel's room in a hover's planned layout: the preview is fitted into the
+/// room left beside the panel's strip, so the panel never covers the file's pixels and the
+/// preview keeps as much of the display as the chosen side leaves it. A hover that wears no
+/// panel is left as it was. The resolved side is remembered for `sync`, which paints the panel
+/// against the preview that actually landed.
+pub(super) fn apply_info_panel_layout(
+    layout: PreviewLayout,
+    bounds: ScreenBounds,
+    panel: Option<&HoverInfoPanelContext>,
+) -> PreviewLayout {
+    let Some(context) = panel else {
+        return layout;
+    };
+    let candidate = resolve_info_panel(layout, bounds, context);
+    if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
+        if let Some(state) = held.as_mut() {
+            if state.style == HoverChromeBar::InfoPanel
+                && state.title == context.title
+                && state.items == context.items
+                && state.dpi == context.dpi
+            {
+                state.panel_side = Some(candidate.side);
+            }
+        }
+    }
+    candidate.layout
+}
+
 /// Whether a preview layout was adjusted for the opaque bar, which is what makes the loader
 /// target the adjusted media box directly rather than re-applying its scale share to the room.
 pub(super) fn is_opaque_bar(style: HoverChromeBar) -> bool {
     style == HoverChromeBar::ChromeBar
 }
 
-/// Paint and place the hover's chrome bar over whatever window the hover is showing in. Called
+/// Paint and place the hover's chrome over whatever window the hover is showing in. Called
 /// once per preview loop tick after the windows have been placed; a hidden or pinned preview
 /// leaves nothing of the strip on screen.
 pub(super) unsafe fn sync() {
@@ -301,33 +689,79 @@ pub(super) unsafe fn sync() {
     }
 
     let bar_h = bar_height(state.dpi);
-    let footer_layout = match state.style {
-        HoverChromeBar::PreviewFooter(mode) => mode
-            .columns()
-            .map(|columns| cached_hover_footer_layout(media_w, &state, columns)),
-        _ => None,
-    };
-    let (width, height) = match &footer_layout {
-        Some(layout) => (layout.width.max(1), layout.height.max(1)),
-        None => (media_w.max(1), bar_h.max(1)),
-    };
-    let (x, y, opacity) = match state.style {
-        HoverChromeBar::ChromeBar => (media_x, media_y - bar_h, 255u8),
+    let bounds = work_area_at(media_x + media_w / 2, media_y + media_h / 2);
+    let mut panel_side: Option<InfoPanelSide> = None;
+    let mut panel_layout: Option<pin_chrome::InfoPanelLayout> = None;
+    let (width, height, x, y, opacity) = match state.style {
+        HoverChromeBar::ChromeBar => (
+            media_w.max(1),
+            bar_h.max(1),
+            media_x,
+            media_y - bar_h,
+            255u8,
+        ),
         HoverChromeBar::ChromeBarTransparent => {
             let transparent = state.transparency.min(100);
             let opacity = (((100 - transparent) * 255 + 50) / 100).min(255) as u8;
-            (media_x, media_y, opacity)
+            (media_w.max(1), bar_h.max(1), media_x, media_y, opacity)
         }
-        HoverChromeBar::PreviewFooter(_) => {
-            // Under the preview in the room below it; when the preview hugs the bottom of the
-            // display the footer moves up over the preview's own bottom rows rather than being
-            // cut off past the screen edge. A footer taller than the whole display still keeps
-            // its top at the work area's top, so its last wrapped columns may run past the
-            // screen as intended.
-            let bounds = work_area_at(media_x + media_w / 2, media_y + media_h / 2);
-            let desired_y = media_y + media_h;
-            let lowest_top = (bounds.bottom - height).max(bounds.top);
-            (media_x, desired_y.min(lowest_top), 255u8)
+        HoverChromeBar::InfoPanel => {
+            let context = HoverInfoPanelContext {
+                title: state.title.clone(),
+                detail: state.detail.clone(),
+                items: state.items.clone(),
+                style: state.info_panel,
+                dpi: state.dpi,
+            };
+            let side = state.panel_side.unwrap_or_else(|| {
+                let media = PreviewLayout {
+                    pos_x: media_x,
+                    pos_y: media_y,
+                    max_width: media_w.max(1) as u32,
+                    max_height: media_h.max(1) as u32,
+                    preview_w: media_w.max(1) as u32,
+                    preview_h: media_h.max(1) as u32,
+                };
+                resolve_info_panel(media, bounds, &context).side
+            });
+            let horizontal = side.horizontal();
+            let mode = if horizontal {
+                state.info_panel.horizontal
+            } else {
+                state.info_panel.vertical
+            };
+            let (panel_w, panel_h, layout) = match mode.columns() {
+                Some(columns) => {
+                    let requested = if horizontal { media_w.max(1) } else { 0 };
+                    let layout = cached_info_panel_layout(requested, &state, columns);
+                    (layout.width.max(1), layout.height.max(1), Some(layout))
+                }
+                None => {
+                    let width = if horizontal {
+                        media_w.max(1)
+                    } else {
+                        cached_single_line_width(&state.title, &state.detail, state.dpi)
+                            .min(bounds.width().max(1))
+                            .max(1)
+                    };
+                    (width, bar_h.max(1), None)
+                }
+            };
+            let panel_x = match side {
+                InfoPanelSide::Right => media_x + media_w,
+                InfoPanelSide::Left => media_x - panel_w,
+                InfoPanelSide::Bottom | InfoPanelSide::Top => media_x,
+            };
+            let panel_y = match side {
+                InfoPanelSide::Bottom => media_y + media_h,
+                InfoPanelSide::Top => media_y - panel_h,
+                InfoPanelSide::Left | InfoPanelSide::Right => media_y,
+            };
+            let panel_x = clamp_axis(panel_x, bounds.left, bounds.right - panel_w);
+            let panel_y = clamp_axis(panel_y, bounds.top, bounds.bottom - panel_h);
+            panel_side = Some(side);
+            panel_layout = layout;
+            (panel_w, panel_h, panel_x, panel_y, 255u8)
         }
         HoverChromeBar::None => return,
     };
@@ -344,9 +778,9 @@ pub(super) unsafe fn sync() {
         return;
     };
     let up_to_date = HOVER_CHROME_PAINTED.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|last| last.matches((x, y, width, height), &state, opacity, &palette))
+        cell.borrow().as_ref().is_some_and(|last| {
+            last.matches((x, y, width, height), &state, panel_side, opacity, &palette)
+        })
     });
     let visible = IsWindowVisible(strip).as_bool();
     if !up_to_date || !visible {
@@ -369,8 +803,8 @@ pub(super) unsafe fn sync() {
             let Some(surface) = held.as_ref() else {
                 return false;
             };
-            if let Some(layout) = footer_layout.as_ref() {
-                pin_chrome::paint_hover_footer_columns(surface, &palette, layout, state.dpi);
+            if let Some(layout) = panel_layout.as_ref() {
+                pin_chrome::paint_info_panel(surface, &palette, layout, state.dpi);
             } else {
                 pin_chrome::paint_hover_chrome(
                     surface,
@@ -420,7 +854,7 @@ pub(super) unsafe fn sync() {
         );
         HOVER_CHROME_PAINTED.with(|cell| {
             *cell.borrow_mut() = Some(HoverChromePainted::of(
-                x, y, width, height, &state, opacity, &palette,
+                x, y, width, height, &state, panel_side, opacity, &palette,
             ));
         });
     }
@@ -580,7 +1014,12 @@ pub(super) fn release_surface() {
             *held = None;
         }
     });
-    HOVER_FOOTER_LAYOUT.with(|cell| {
+    INFO_PANEL_LAYOUT.with(|cell| {
+        if let Ok(mut held) = cell.try_borrow_mut() {
+            *held = None;
+        }
+    });
+    INFO_PANEL_SINGLE_LINE.with(|cell| {
         if let Ok(mut held) = cell.try_borrow_mut() {
             *held = None;
         }
@@ -617,6 +1056,166 @@ mod tests {
         );
     }
 
+    fn panel_context(
+        position: InfoPanelPosition,
+        horizontal: crate::config::config::InfoPanelMode,
+        vertical: crate::config::config::InfoPanelMode,
+    ) -> HoverInfoPanelContext {
+        HoverInfoPanelContext {
+            title: "sample.png".to_string(),
+            detail: "Kind: Image · Size: 6.0 MB · Resolution: 1920 × 1080".to_string(),
+            items: vec![
+                "Kind: Image".to_string(),
+                "Size: 6.0 MB".to_string(),
+                "Resolution: 1920 × 1080".to_string(),
+            ],
+            style: InfoPanelStyle {
+                position,
+                horizontal,
+                vertical,
+            },
+            dpi: 96,
+        }
+    }
+
+    fn screen() -> ScreenBounds {
+        ScreenBounds {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }
+    }
+
+    fn preview(pos_x: i32, pos_y: i32, width: u32, height: u32) -> PreviewLayout {
+        PreviewLayout {
+            pos_x,
+            pos_y,
+            max_width: width,
+            max_height: height,
+            preview_w: width,
+            preview_h: height,
+        }
+    }
+
+    /// A portrait preview that already fills the display's height leaves its room to the sides,
+    /// and with room on both sides the panel takes the right one.
+    #[test]
+    fn best_position_puts_a_vertical_previews_panel_on_the_right_when_there_is_room() {
+        use crate::config::config::InfoPanelMode;
+        let base = preview(800, 0, 300, 1080);
+        let context = panel_context(
+            InfoPanelPosition::Best,
+            InfoPanelMode::SingleLine,
+            InfoPanelMode::OneColumn,
+        );
+        let candidate = resolve_info_panel(base, screen(), &context);
+        assert_eq!(candidate.side, InfoPanelSide::Right);
+        assert!(
+            candidate.preserved,
+            "the preview keeps its full size and place"
+        );
+        assert_eq!(candidate.layout.preview_w, 300);
+        assert_eq!(candidate.layout.preview_h, 1080);
+        assert_eq!(candidate.panel_x, candidate.layout.pos_x + 300);
+        assert!(candidate.panel_x + candidate.panel_w <= 1920);
+        assert!(candidate.panel_y + candidate.panel_h <= 1080);
+    }
+
+    /// When the preview already stands on the right with no room past it, the panel takes the
+    /// left side rather than pushing the preview off the place its position algorithm gave it.
+    #[test]
+    fn best_position_falls_back_to_the_left_when_the_right_has_no_room() {
+        use crate::config::config::InfoPanelMode;
+        let base = preview(1600, 0, 300, 1080);
+        let context = panel_context(
+            InfoPanelPosition::Best,
+            InfoPanelMode::SingleLine,
+            InfoPanelMode::OneColumn,
+        );
+        let candidate = resolve_info_panel(base, screen(), &context);
+        assert_eq!(candidate.side, InfoPanelSide::Left);
+        assert!(candidate.preserved);
+        assert_eq!(
+            candidate.panel_x,
+            candidate.layout.pos_x - candidate.panel_w
+        );
+        assert!(candidate.panel_x >= 0);
+    }
+
+    /// A landscape preview spanning the display's width leaves its room above and below, and
+    /// the panel takes the bottom one.
+    #[test]
+    fn best_position_puts_a_landscape_previews_panel_below_when_there_is_room() {
+        use crate::config::config::InfoPanelMode;
+        let base = preview(0, 140, 1920, 800);
+        let context = panel_context(
+            InfoPanelPosition::Best,
+            InfoPanelMode::SingleLine,
+            InfoPanelMode::OneColumn,
+        );
+        let candidate = resolve_info_panel(base, screen(), &context);
+        assert_eq!(candidate.side, InfoPanelSide::Bottom);
+        assert!(candidate.preserved);
+        assert_eq!(candidate.layout.preview_w, 1920);
+        assert_eq!(candidate.layout.preview_h, 800);
+        assert_eq!(candidate.panel_y, candidate.layout.pos_y + 800);
+        assert!(candidate.panel_y + candidate.panel_h <= 1080);
+    }
+
+    /// The four fixed positions name their side outright.
+    #[test]
+    fn a_fixed_position_places_the_panel_on_the_side_it_names() {
+        use crate::config::config::InfoPanelMode;
+        let base = preview(800, 300, 400, 300);
+        for (position, side) in [
+            (InfoPanelPosition::Top, InfoPanelSide::Top),
+            (InfoPanelPosition::Bottom, InfoPanelSide::Bottom),
+            (InfoPanelPosition::Left, InfoPanelSide::Left),
+            (InfoPanelPosition::Right, InfoPanelSide::Right),
+        ] {
+            let context = panel_context(
+                position,
+                InfoPanelMode::SingleLine,
+                InfoPanelMode::OneColumn,
+            );
+            let candidate = resolve_info_panel(base, screen(), &context);
+            assert_eq!(candidate.side, side, "{position:?}");
+            assert!(candidate.preserved, "{position:?}");
+        }
+    }
+
+    /// A preview filling the display has no room beside the panel without giving some up, so
+    /// the panel's strip is reserved and the preview is scaled into what is left.
+    #[test]
+    fn a_preview_filling_the_display_gives_room_to_the_panel_rather_than_overlapping_it() {
+        use crate::config::config::InfoPanelMode;
+        let base = preview(0, 0, 1920, 1080);
+        let context = panel_context(
+            InfoPanelPosition::Right,
+            InfoPanelMode::SingleLine,
+            InfoPanelMode::OneColumn,
+        );
+        let candidate = resolve_info_panel(base, screen(), &context);
+        assert_eq!(candidate.side, InfoPanelSide::Right);
+        assert!(!candidate.preserved);
+        assert!(candidate.layout.preview_w < 1920);
+        assert!(candidate.layout.preview_h <= 1080);
+        assert_eq!(
+            candidate.panel_x,
+            candidate.layout.pos_x + candidate.layout.preview_w as i32
+        );
+        assert!(candidate.panel_x + candidate.panel_w <= 1920);
+        assert!(candidate.panel_y + candidate.panel_h <= 1080);
+    }
+
+    /// A hover wearing no info panel is left alone by the layout step.
+    #[test]
+    fn apply_info_panel_layout_leaves_layouts_without_a_panel_alone() {
+        let base = preview(800, 0, 300, 1080);
+        assert_eq!(apply_info_panel_layout(base, screen(), None), base);
+    }
+
     #[test]
     fn the_transparent_bar_and_none_leave_the_layout_alone() {
         assert_eq!(
@@ -627,10 +1226,10 @@ mod tests {
             apply_bar_layout(planned(), HoverChromeBar::None, 96),
             planned()
         );
-        for mode in crate::config::config::HoverFooterMode::ALL {
-            let footer = HoverChromeBar::PreviewFooter(mode);
-            assert_eq!(apply_bar_layout(planned(), footer, 96), planned());
-            assert!(!is_opaque_bar(footer));
-        }
+        assert_eq!(
+            apply_bar_layout(planned(), HoverChromeBar::InfoPanel, 96),
+            planned()
+        );
+        assert!(!is_opaque_bar(HoverChromeBar::InfoPanel));
     }
 }

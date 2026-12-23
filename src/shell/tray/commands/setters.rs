@@ -39,10 +39,10 @@ use crate::config::config::{
     sanitize_animated_webp_budget_mb, sanitize_decode_budget_gb, sanitize_document_cache_mb,
     sanitize_general_disk_cache_mb, sanitize_image_cache_mb, sanitize_image_disk_cache_mb,
     sanitize_others_cache_mb, sanitize_text_font_scale_percent, sanitize_tick_ms, AudioSeek,
-    AvoidMode, HoverChromeBar, HoverInfoMode, MarkdownMode, OfficeEngine, PinInfoMode,
-    PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode, PinShortcutsMode, PreviewMode,
-    PreviewScale, PreviewType, TextTheme, ToggleKeyTarget, TriggerKeyMode, VideoEngine,
-    VOLUME_CHOICES,
+    AvoidMode, HoverChromeBar, HoverInfoMode, InfoPanelMode, InfoPanelPosition, MarkdownMode,
+    OfficeEngine, PinInfoMode, PinMinimizeTo, PinNavFileTypes, PinOutOfFocus, PinScalingMode,
+    PinShortcutsMode, PreviewMode, PreviewScale, PreviewType, TextTheme, ToggleKeyTarget,
+    TriggerKeyMode, VideoEngine, VOLUME_CHOICES,
 };
 use crate::config::{commit_config, publish_config_change, snapshot};
 use crate::engines::cli_office_render;
@@ -973,6 +973,36 @@ pub(in super::super) fn set_hover_chrome_bar(bar: HoverChromeBar) {
     publish_config_change(
         |config| {
             config.hover_chrome_bar = bar;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// Where the hover info panel goes relative to the preview (see
+/// `Information -> Info Panel -> Position`). Selecting a position also turns the panel on, so a
+/// hover wears it at that side.
+pub(in super::super) fn set_hover_info_panel_position(position: InfoPanelPosition) {
+    publish_config_change(
+        |config| {
+            config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+            config.hover_info_panel_position = position;
+        },
+        &[PreviewMessage::Refresh],
+    );
+}
+
+/// How the hover info panel arranges its facts on one side of the preview (see
+/// `Information -> Info Panel -> Columns -> Horizontal/Vertical`). Selecting a mode also turns
+/// the panel on, so a hover wears it with that arrangement.
+pub(in super::super) fn set_hover_info_panel_mode(horizontal: bool, mode: InfoPanelMode) {
+    publish_config_change(
+        |config| {
+            config.hover_chrome_bar = HoverChromeBar::InfoPanel;
+            if horizontal {
+                config.hover_info_panel_horizontal = mode;
+            } else {
+                config.hover_info_panel_vertical = mode;
+            }
         },
         &[PreviewMessage::Refresh],
     );

@@ -30,7 +30,7 @@
 mod bubble;
 mod caption;
 mod find_bar;
-mod footer;
+mod info_panel;
 mod lucide;
 mod menu;
 mod page_marks;
@@ -45,16 +45,14 @@ pub(crate) use bubble::{
 };
 pub(crate) use caption::{
     button_at, button_boxes, button_strip, caption_fits, caption_text_layout, caption_tooltip_text,
-    measure_caption_text, paint_caption, paint_hover_chrome, release_caption_surface, Caption,
-    CaptionButton, CaptionTextLayout, CaptionTextPart,
+    hover_bar_natural_width, measure_caption_text, paint_caption, paint_hover_chrome,
+    release_caption_surface, Caption, CaptionButton, CaptionTextLayout, CaptionTextPart,
 };
 pub(crate) use find_bar::{
     count_text as find_bar_count_text, find_bar_layout, find_bar_surface_size, paint_find_bar,
     query_index_at, FindBar, FindBarPaint, FindBarPart,
 };
-pub(crate) use footer::{
-    hover_footer_columns_layout, paint_hover_footer_columns, HoverFooterLayout,
-};
+pub(crate) use info_panel::{info_panel_layout, paint_info_panel, InfoPanelLayout};
 pub(crate) use menu::{
     menu_flyout_from_menu, menu_flyout_gap_holds, menu_popup_from_point, menu_popup_shifted,
     menu_row_at, paint_menu_popup, paint_menu_popup_at, MenuArrow, MenuMark, MenuPopup, MenuRow,

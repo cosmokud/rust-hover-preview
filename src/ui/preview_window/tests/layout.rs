@@ -630,6 +630,7 @@ fn puts_the_spinner_up_once_the_load_has_run_for_the_delay() {
         spinner_side: office_preview::WAITING_BOX,
         placement: None,
         hover_chrome_bar: HoverChromeBar::None,
+        hover_info_panel: None,
         upgrade,
         awaiting_engine: false,
     };
