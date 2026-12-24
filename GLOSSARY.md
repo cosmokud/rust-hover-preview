@@ -80,6 +80,16 @@ _Avoid_: Cached probe, file metadata copy, layout facts
 A hover-sizing mode that measures a preview against the whole work area and drops `Position` and `Avoid` from placement, landing in the largest pointer-free half of the display; pins and the pre-preview spinner are unaffected.
 _Avoid_: Free placement, ignore-avoid mode, full-screen sizing
 
+### Information Chrome
+
+**Hover Chrome**:
+The optional strip a hover preview wears — an opaque or translucent chrome bar, or an Info Panel — painted in its own click-through layered popup and fitted around the preview's planned box rather than inside the preview's window.
+_Avoid_: Hover header, footer strip, preview toolbar
+
+**Info Panel**:
+The themed panel that says a file's name and verbosity-dependent facts with captions beside or around a hover preview, and — with Persist in Pin Mode — beside a pinned window whose text can be selected, copied and dragged by.
+_Avoid_: Footer, metadata sheet, details sidebar
+
 ### Explorer Sensing & Low-Latency Input
 
 **Hook Session**:
