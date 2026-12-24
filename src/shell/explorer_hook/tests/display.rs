@@ -119,7 +119,7 @@ fn primary_display() -> Option<RECT> {
 #[test]
 fn a_window_beside_the_one_in_front_leaves_explorer_reachable() {
     assert_eq!(
-        explorer_state_from_counts(&counts(1, 1, 1, primary_display()), false, false),
+        explorer_state_from_counts(&counts(1, 1, 1, primary_display()), false, false, false),
         ExplorerState::VisibleNotFocused
     );
 }
@@ -130,7 +130,7 @@ fn a_window_beside_the_one_in_front_leaves_explorer_reachable() {
 #[test]
 fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
     assert_eq!(
-        explorer_state_from_counts(&counts(1, 1, 1, None), true, false),
+        explorer_state_from_counts(&counts(1, 1, 1, None), true, false, false),
         ExplorerState::ActiveFocus,
         "a pin in front of a listing is that listing in use"
     );
@@ -141,7 +141,7 @@ fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
     let active = explorer_pace(ExplorerState::ActiveFocus, 15);
     assert_eq!(
         explorer_pace(
-            explorer_state_from_counts(&counts(1, 1, 1, None), true, false),
+            explorer_state_from_counts(&counts(1, 1, 1, None), true, false, false),
             15
         ),
         active,
@@ -154,14 +154,14 @@ fn a_pin_over_a_reachable_listening_is_the_active_arrangement() {
         counts(2, 2, 0, primary_display()),
     ] {
         assert_eq!(
-            explorer_state_from_counts(&counts, true, false),
-            explorer_state_from_counts(&counts, false, false),
+            explorer_state_from_counts(&counts, true, false, false),
+            explorer_state_from_counts(&counts, false, false, false),
             "minimized, or behind a window that covers it, a pin changes nothing"
         );
     }
 }
 
-/// **The table a Common Item Dialog walks**, which is the whole of what the third argument of
+/// **The table a Common Item Dialog walks**, which is the whole of what the listing argument of
 /// `explorer_state_from_counts` is: a dialog in front is a listing in use whichever of the two holds
 /// the keyboard, and every other arrangement is the one it was.
 ///
@@ -181,7 +181,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
     // A dialog in front, no pin, no folder window open: the row the pointer has to be read on, and the
     // case the `#32770` was invisible to.
     assert_eq!(
-        explorer_state_from_counts(&counts(0, 0, 0, None), false, true),
+        explorer_state_from_counts(&counts(0, 0, 0, None), false, true, false),
         ExplorerState::ActiveFocus,
         "a dialog is a listing with or without a folder window behind it"
     );
@@ -189,7 +189,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
     // And with a pin up, which is the arrangement a pick in the dialog leaves: the pin is over a listing
     // the user is working in, exactly as it is over a folder view.
     assert_eq!(
-        explorer_state_from_counts(&counts(0, 0, 0, None), true, true),
+        explorer_state_from_counts(&counts(0, 0, 0, None), true, true, false),
         ExplorerState::ActiveFocus,
         "a pin over a dialog is the pin over a listing it followed"
     );
@@ -197,7 +197,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
     // A dialog in front of a folder window which a maximized window would otherwise have been read as
     // covered: the dialog is what the user is in, and that is the row, not the covered one.
     assert_eq!(
-        explorer_state_from_counts(&counts(2, 2, 0, None), false, true),
+        explorer_state_from_counts(&counts(2, 2, 0, None), false, true, false),
         ExplorerState::ActiveFocus,
         "no window covers anything while the listing itself is in front"
     );
@@ -224,7 +224,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
         ),
     ] {
         assert_eq!(
-            explorer_state_from_counts(&counts, false, false),
+            explorer_state_from_counts(&counts, false, false, false),
             expected,
             "a window that is no listing leaves the rows as they were"
         );
@@ -235,11 +235,60 @@ fn a_dialog_in_front_is_the_active_arrangement() {
     let active = explorer_pace(ExplorerState::ActiveFocus, 15);
     assert_eq!(
         explorer_pace(
-            explorer_state_from_counts(&counts(0, 0, 0, None), false, true),
+            explorer_state_from_counts(&counts(0, 0, 0, None), false, true, false),
             15
         ),
         active,
         "a dialog is paced like a folder window, and not like a program nobody is in"
+    );
+}
+
+/// **A window of this app's own in front asks where the pointer is instead of counting Explorer
+/// windows.** A detached window takes the foreground without being a listing, and every listing
+/// that is not Explorer's own — Arke, rustyfiles, Everything, Q-Dir — is in none of the counts.
+/// Reading those counts while a detached window holds the foreground made a closed or minimized
+/// File Explorer answer `NoExplorerWindows`/`AllMinimized`, which sleeps without ever reading the
+/// pointer: a hover in one of those listings did nothing at all until a File Explorer window was
+/// opened. The pointer row is the one that keeps asking; a pin's own window keeps the active row.
+#[test]
+fn a_window_of_ours_in_front_asks_where_the_pointer_is() {
+    for counts in [
+        counts(0, 0, 0, None),
+        counts(2, 0, 0, primary_display()),
+        counts(2, 2, 0, primary_display()),
+        counts(1, 1, 1, None),
+    ] {
+        assert_eq!(
+            explorer_state_from_counts(&counts, false, false, true),
+            ExplorerState::VisibleNotFocused,
+            "a detached window in front is a window the pointer may leave for a listing behind it"
+        );
+    }
+
+    assert_eq!(
+        explorer_state_from_counts(&counts(0, 0, 0, None), true, false, true),
+        ExplorerState::ActiveFocus,
+        "a pin's own window in front is still the active arrangement"
+    );
+    assert_eq!(
+        explorer_state_from_counts(&counts(0, 0, 0, None), false, true, true),
+        ExplorerState::ActiveFocus,
+        "and a listing in front is read as the listing, whichever else answers"
+    );
+    assert_eq!(
+        explorer_state_from_counts(&counts(0, 0, 0, None), false, false, false),
+        ExplorerState::NoExplorerWindows,
+        "another program in front leaves the rows as they were"
+    );
+
+    let pointer_row = explorer_pace(
+        explorer_state_from_counts(&counts(0, 0, 0, None), false, false, true),
+        15,
+    );
+    assert_eq!(
+        pointer_row,
+        explorer_pace(ExplorerState::VisibleNotFocused, 15),
+        "the row is the medium pointer check, not a deep sleep that never reads the pointer"
     );
 }
 
@@ -248,7 +297,7 @@ fn a_dialog_in_front_is_the_active_arrangement() {
 #[test]
 fn every_window_behind_the_one_in_front_is_hidden() {
     assert_eq!(
-        explorer_state_from_counts(&counts(2, 2, 0, primary_display()), false, false),
+        explorer_state_from_counts(&counts(2, 2, 0, primary_display()), false, false, false),
         ExplorerState::HiddenByForeground
     );
 }
@@ -290,7 +339,7 @@ fn the_desktop_in_front_hides_no_listing() {
     // And what the gate does with the region: the desktop's own rectangle, read as a window's, is the
     // answer the state went hidden on.
     assert_eq!(
-        explorer_state_from_counts(&counts(1, 1, 0, the_desktop_in_front()), false, false),
+        explorer_state_from_counts(&counts(1, 1, 0, the_desktop_in_front()), false, false, false),
         ExplorerState::HiddenByForeground,
         "a region over every listing is hidden, which is what the desktop's box must never be read as"
     );
@@ -301,7 +350,7 @@ fn the_desktop_in_front_hides_no_listing() {
 #[test]
 fn a_window_that_hides_nothing_leaves_explorer_visible() {
     assert_eq!(
-        explorer_state_from_counts(&counts(1, 1, 1, None), false, false),
+        explorer_state_from_counts(&counts(1, 1, 1, None), false, false, false),
         ExplorerState::VisibleNotFocused
     );
 }
@@ -311,7 +360,7 @@ fn a_window_that_hides_nothing_leaves_explorer_visible() {
 #[test]
 fn no_window_is_answered_before_the_window_in_front() {
     assert_eq!(
-        explorer_state_from_counts(&counts(0, 0, 0, primary_display()), false, false),
+        explorer_state_from_counts(&counts(0, 0, 0, primary_display()), false, false, false),
         ExplorerState::NoExplorerWindows
     );
 }
@@ -320,7 +369,7 @@ fn no_window_is_answered_before_the_window_in_front() {
 #[test]
 fn every_window_minimized_is_answered_as_minimized() {
     assert_eq!(
-        explorer_state_from_counts(&counts(2, 0, 0, primary_display()), false, false),
+        explorer_state_from_counts(&counts(2, 0, 0, primary_display()), false, false, false),
         ExplorerState::AllMinimized
     );
 }

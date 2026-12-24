@@ -317,6 +317,17 @@ pub(super) fn get_explorer_state() -> ExplorerState {
     // `is_explorer_window` and `explorer_state_from_counts`).
     let foreground_is_a_listing = !foreground.is_invalid() && is_explorer_window(foreground);
 
+    // **A window of this app's own in front is no program standing over the listing.** A pin's
+    // own window, or the window a pin was detached into, holds the foreground because the user is
+    // working in this app; the pointer may still be over a supported listing behind it — one of
+    // Explorer's own windows, or a listing the walk below does not count at all (Arke, rustyfiles,
+    // Everything, Q-Dir). Handed to the rule rather than folded into the listing answer, because a
+    // window of ours is not a listing either: it asks the pointer row instead of letting the
+    // absence of an Explorer window put the pointer to sleep (see `explorer_state_from_counts`).
+    let foreground_is_ours = !foreground.is_invalid()
+        && (is_our_own_window(foreground)
+            || crate::app::seam::the_pin_of_the_window(foreground.0 as u64).is_some());
+
     // Everything past here is about the Explorer windows themselves: how many there
     // are, and whether the window in front leaves any of them out from behind itself.
     let counts = get_explorer_window_counts(foreground_cover_rect(foreground));
@@ -324,6 +335,7 @@ pub(super) fn get_explorer_state() -> ExplorerState {
         &counts,
         crate::app::seam::the_pin_is_up(),
         foreground_is_a_listing,
+        foreground_is_ours,
     )
 }
 
@@ -821,8 +833,9 @@ pub(super) fn window_is_gone(window: Option<HWND>) -> bool {
 /// `pin_up` is handed in rather than read here so that the one answer a pin changes is
 /// a decision this function makes rather than a fact it goes and looks up — it is the whole
 /// of what `PinUpdateWatch` depends on, and a rule that can only be tested by putting a window
-/// on somebody's screen is a rule that goes untested. `foreground_is_a_listing` is handed in for the
-/// same reason: it is read once, beside the walk that fills `counts`.
+/// on somebody's screen is a rule that goes untested. `foreground_is_a_listing` and
+/// `foreground_is_ours` are handed in for the same reason: they are read once, beside the walk that
+/// fills `counts`.
 ///
 /// **A listing in front is answered before the counts at all**, and it is the row the pointer is read
 /// on: Explorer's folder window, or a Common Item Dialog some other program put up. Neither number
@@ -830,18 +843,37 @@ pub(super) fn window_is_gone(window: Option<HWND>) -> bool {
 /// counts would say there is nothing to look at while the user is picking a file (see
 /// `a_listing_is_previewed` and `get_explorer_state`).
 ///
-/// A foreground that is no listing leaves the rows it had, because what it is instead is not something
-/// this loop can act on: where Explorer is reachable beside it the pointer may still cross to that
-/// window, so the row stays `VisibleNotFocused`, and `HiddenByForeground` is already the row that asks
-/// nothing of the pointer — a modal dialog of another program's covers nothing (see
-/// `foreground_cover_rect`), so the state it reaches is the one the pointer can still be right in.
+/// **A window of this app's own in front is answered before the counts as well, on the pointer row.**
+/// A pin's own window or the window a pin was detached into holds the foreground without being a
+/// listing, and the pointer can still be over a supported listing behind it — one the counts do not
+/// know about at all when it is Arke, rustyfiles, Everything or Q-Dir. Read as any other program in
+/// front, a minimized or closed Explorer left the state at `NoExplorerWindows`/`AllMinimized`, which
+/// sleeps without ever asking where the pointer is, and a hover in one of those listings simply did
+/// not happen until a File Explorer window was opened. A pin's own window stays the active
+/// arrangement it has always been; a detached window asks where the pointer is before any hover.
+///
+/// A foreground that is no listing and none of ours leaves the rows it had, because what it is
+/// instead is not something this loop can act on: where Explorer is reachable beside it the pointer
+/// may still cross to that window, so the row stays `VisibleNotFocused`, and `HiddenByForeground` is
+/// already the row that asks nothing of the pointer — a modal dialog of another program's covers
+/// nothing (see `foreground_cover_rect`), so the state it reaches is the one the pointer can still
+/// be right in.
 pub(super) fn explorer_state_from_counts(
     counts: &ExplorerWindowCounts,
     pin_up: bool,
     foreground_is_a_listing: bool,
+    foreground_is_ours: bool,
 ) -> ExplorerState {
     if foreground_is_a_listing {
         return ExplorerState::ActiveFocus;
+    }
+
+    if foreground_is_ours {
+        return if pin_up {
+            ExplorerState::ActiveFocus
+        } else {
+            ExplorerState::VisibleNotFocused
+        };
     }
 
     if counts.total == 0 {

@@ -2,6 +2,10 @@
 
 ## [0.6.16] - Unreleased
 
+### Fixed
+
+- **A focused detached window no longer stops hover previews in third-party file explorers.** `explorer_state_from_counts` takes a foreground-window-is-ours fact: a window of this app's own in front — a pin's own or the window a pin detached into — is answered on the pointer row instead of letting the walk over Explorer's windows answer `NoExplorerWindows`/`AllMinimized`/`HiddenByForeground` whenever File Explorer is closed, minimized or covered. Hovering a file in Arke, rustyfiles, Everything or Q-Dir behind a detached window therefore works without a File Explorer window open.
+
 ## [0.6.15] - 2026-12-24
 
 ### Added
