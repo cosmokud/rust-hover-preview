@@ -3,6 +3,7 @@
 
 use crate::formats::lists;
 use crate::readers::tone_map::Curve;
+use std::path::Path;
 
 use super::defaults::{
     DEFAULT_AFK_TIMER_SECS, DEFAULT_ANIMATED_FPS_MAX, DEFAULT_ANIMATED_SCALE_PERCENT,
@@ -992,6 +993,12 @@ pub struct AppConfig {
     pub solo_pin_mode: bool,
     /// Master switch for custom preview presets; false bypasses all presets so built-in previewers handle files.
     pub custom_preview_enabled: bool,
+    /// Extensions this app never previews, as `excluded_extensions` in `config.ini`: a global
+    /// deny list that outranks every kind's `extensions` list, every custom preview preset and
+    /// the file's own content. A bare entry matches the last extension (or `.gitignore`-like
+    /// dot name); an entry containing a dot matches the end of the whole file name, so `tar.gz`
+    /// is one entry. Already normalized for lookup.
+    pub excluded_extensions: Vec<String>,
     /// Extensions previewed as images, already normalized for lookup.
     /// The user's own previews: one external program per extension, written as
     /// `[custom:<name>]` sections beside the lists and read back the same way (see
@@ -1242,6 +1249,7 @@ impl Default for AppConfig {
             pdf_full_mode: DEFAULT_PDF_FULL_MODE,
             solo_pin_mode: DEFAULT_SOLO_PIN_MODE,
             custom_preview_enabled: DEFAULT_CUSTOM_PREVIEW_ENABLED,
+            excluded_extensions: Vec::new(),
             custom_presets: Vec::new(),
             image_extensions: Vec::new(),
             video_extensions: Vec::new(),
@@ -1266,6 +1274,18 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Whether `path` is one the user excluded from every preview with
+    /// `excluded_extensions`: the one answer every gate, list and engine asks before it
+    /// decides a file has a preview.
+    ///
+    /// It is matched the way the archive list is — a bare extension against the file's last
+    /// extension, and a dotted entry against the tail of the whole file name — so `zip`
+    /// excludes `archive.zip` and `tar.gz` excludes `sources.tar.gz`.
+    pub fn excludes(&self, path: &Path) -> bool {
+        !self.excluded_extensions.is_empty()
+            && crate::formats::archive_formats::claims_in(path, &self.excluded_extensions)
+    }
+
     /// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode` when
     /// the mode or the older `pin_shortcuts_global_mode` switch says so, and the mode itself
     /// otherwise — `Explorer Only` or `In-Focus Only`. The menu and the press both read this

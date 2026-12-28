@@ -497,6 +497,12 @@ pub(super) fn is_media_file_with_facts(path: &Path, facts: &crate::formats::head
         return false;
     };
 
+    // **The user's global exclusion list outranks everything below** — every kind's list, every
+    // custom preview preset and the file's own bytes: a name it holds is never worth a hover.
+    if config.excludes(path) {
+        return false;
+    }
+
     // **A custom preview is the user's own answer and outranks everything below.** A file a
     // preset claims is previewed by that preset's program whatever its content says and
     // whatever list would have claimed the name — so it is a file worth a hover, and the

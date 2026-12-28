@@ -114,6 +114,9 @@ pub(super) struct CachedHookConfig {
     snapshot: HookConfigSnapshot,
     custom_preview_enabled: bool,
     custom_presets: Vec<(crate::config::config::CustomPreset, bool)>,
+    /// The user's global exclusion list, cached beside the presets: a name it holds has no
+    /// custom preview either.
+    excluded_extensions: Vec<String>,
 }
 
 impl CachedHookConfig {
@@ -127,6 +130,7 @@ impl CachedHookConfig {
             snapshot: HookConfigSnapshot::from_config(&cfg),
             custom_preview_enabled: cfg.custom_preview_enabled,
             custom_presets,
+            excluded_extensions: cfg.excluded_extensions,
         }
     }
 
@@ -138,6 +142,7 @@ impl CachedHookConfig {
             self.snapshot = HookConfigSnapshot::from_config(&cfg);
             self.custom_preview_enabled = cfg.custom_preview_enabled;
             self.custom_presets = cache_custom_presets(&cfg);
+            self.excluded_extensions = cfg.excluded_extensions;
             self.generation = generation;
         }
         self.snapshot
@@ -148,6 +153,7 @@ impl CachedHookConfig {
     /// fallback to built-in previews stays completely untouched.
     pub(super) fn is_custom_preview(&self, path: &Path) -> bool {
         self.custom_preview_enabled
+            && !crate::formats::archive_formats::claims_in(path, &self.excluded_extensions)
             && self
                 .custom_presets
                 .iter()
@@ -964,11 +970,64 @@ mod tests {
         // `cmd.exe` resolves on PATH -> treated as custom preview.
         assert!(cached.is_custom_preview(&custom));
 
+        // The user's global exclusion list outranks the preset that claims the same name.
+        crate::config::commit_config(|cfg| {
+            cfg.excluded_extensions = vec!["xyzcustom".into()];
+        });
+        let _ = cached.current();
+        assert!(
+            !cached.is_custom_preview(&custom),
+            "an excluded extension has no custom preview whatever a preset claims"
+        );
+        crate::config::commit_config(|cfg| {
+            cfg.excluded_extensions.clear();
+        });
+        let _ = cached.current();
+        assert!(cached.is_custom_preview(&custom));
+
         // Fixing the `.png` preset executable advances config_generation and updates cached result.
         crate::config::commit_config(|cfg| {
             cfg.custom_presets[0].exe = "cmd.exe".into();
         });
         let _ = cached.current();
         assert!(cached.is_custom_preview(&png));
+    }
+
+    /// **The hover gate asks the exclusion list before every list and the file's own bytes:**
+    /// a `.zip` the `[archive]` list carries is previewable normally and is not worth a hover
+    /// once `excluded_extensions` names it.
+    #[test]
+    fn a_name_the_exclusion_list_holds_is_not_previewable_by_the_hook() {
+        let folder = crate::config::config::ConfigFolderOfItsOwn::take();
+        let initial = crate::config::snapshot();
+        let dir =
+            std::env::temp_dir().join(format!("rhp-hook-exclusion-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let zip = dir.join("archive.zip");
+        std::fs::write(&zip, b"PK\x03\x04").expect("a zip name");
+
+        crate::config::commit_config(|cfg| {
+            cfg.archive_preview_enabled = true;
+            cfg.excluded_extensions.clear();
+        });
+        assert!(
+            super::super::probe_trace::is_media_file(&zip),
+            "the archive list previews a .zip normally"
+        );
+
+        crate::config::commit_config(|cfg| {
+            cfg.excluded_extensions = vec!["zip".into()];
+        });
+        assert!(
+            !super::super::probe_trace::is_media_file(&zip),
+            "the exclusion list outranks the archive list at the hook gate"
+        );
+
+        crate::config::commit_config(|cfg| {
+            cfg.excluded_extensions = initial.excluded_extensions;
+            cfg.archive_preview_enabled = initial.archive_preview_enabled;
+        });
+        drop(folder);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

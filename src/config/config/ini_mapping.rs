@@ -845,6 +845,14 @@ impl AppConfig {
             "custom_preview_enabled",
             Some(self.custom_preview_enabled.to_string()),
         );
+        ini.set(
+            CONFIG_SECTION,
+            "excluded_extensions",
+            Some(
+                lists::sanitize_archive_extension_list(&self.excluded_extensions.join(","))
+                    .join(","),
+            ),
+        );
         // Every list the configuration holds is one row of the table to write (see
         // `formats::lists`), and every custom preview is a section of its own beside them
         // (see `custom_presets`).
@@ -1873,6 +1881,17 @@ impl AppConfig {
         }
         if let Ok(Some(value)) = ini.getboolcoerce(CONFIG_SECTION, "custom_preview_enabled") {
             self.custom_preview_enabled = value;
+        }
+        // The global exclusion list: a key missing from a file written before it existed is
+        // the empty list (nothing excluded), and an empty value is the same list written
+        // out, so an old file is brought up to a file with the key by `differs`. The older
+        // `exclude_extensions` spelling of a hand edit is read too, and the rewrite puts the
+        // key's own name back in its place.
+        if let Some(value) = ini
+            .get(CONFIG_SECTION, "excluded_extensions")
+            .or_else(|| ini.get(CONFIG_SECTION, "exclude_extensions"))
+        {
+            self.excluded_extensions = lists::sanitize_archive_extension_list(&value);
         }
         // Every list the configuration holds is read out of the file by the table, one row
         // each (see `formats::lists`).

@@ -1257,3 +1257,73 @@ fn secret_files_are_not_previewed_when_enabled_and_previewed_when_disabled() {
     assert!(named_as(env_local, &config, PreviewType::Text));
     assert_eq!(kind_of(env_local, &config), Some(PreviewType::Text));
 }
+
+/// **A global exclusion outranks every kind's list, every preset and the file's own bytes.**
+/// A `.zip` named by `excluded_extensions` is neither the archive list's nor a preset's, and
+/// nothing routes it at all, while a name the list does not carry still routes as before.
+#[test]
+fn excluded_extensions_outrank_lists_custom_presets_and_content() {
+    let zip = Path::new(r"C:\downloads\release.zip");
+    let png = Path::new(r"C:\pictures\photo.png");
+    assert_eq!(
+        kind_of(zip, &AppConfig::default()),
+        Some(PreviewType::Archives)
+    );
+
+    let mut preset = crate::config::config::CustomPreset::named("ArchiveViewer");
+    preset.exe = "cmd.exe".into();
+    preset.set_extensions_text("zip");
+    let with_preset = AppConfig {
+        custom_presets: vec![preset],
+        custom_preview_enabled: true,
+        ..AppConfig::default()
+    };
+    assert!(
+        custom_preset_for(zip, &with_preset).is_some(),
+        "the preset claims the archive name before any exclusion"
+    );
+
+    let config = AppConfig {
+        excluded_extensions: vec!["zip".into()],
+        ..with_preset
+    };
+
+    assert_eq!(kind_of(zip, &config), None, "the archive list does not win");
+    assert_eq!(kind_of_with_facts(zip, &config, None), None);
+    assert_eq!(kind_of_name(zip, &config), None);
+    assert!(!named_as(zip, &config, PreviewType::Archives));
+    assert!(!previewed_as(zip, &config, PreviewType::Archives));
+    assert!(
+        custom_preset_for(zip, &config).is_none(),
+        "the custom preset does not win either"
+    );
+    assert!(!is_custom_preview(zip, &config));
+    assert!(
+        custom_preset_that_draws(zip, &config, |exe| Some(exe.to_string())).is_none(),
+        "even with its program resolved, an excluded name has no custom preview"
+    );
+    assert_eq!(
+        crate::formats::content_type::of(zip, &config),
+        crate::formats::content_type::Content::Foreign,
+        "the content answer is empty for an excluded name"
+    );
+
+    assert_eq!(
+        kind_of(png, &config),
+        Some(PreviewType::Images),
+        "a name the exclusion list does not carry still routes"
+    );
+    assert!(named_as(png, &config, PreviewType::Images));
+
+    // A dotted entry matches the end of the whole file name, as the archive list reads one.
+    let dotted = AppConfig {
+        excluded_extensions: vec!["tar.gz".into()],
+        ..AppConfig::default()
+    };
+    assert_eq!(kind_of(Path::new("sources.tar.gz"), &dotted), None);
+    assert_eq!(
+        kind_of(zip, &dotted),
+        Some(PreviewType::Archives),
+        "and a dotted entry leaves another archive name alone"
+    );
+}

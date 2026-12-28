@@ -27,7 +27,7 @@ use std::path::Path;
 pub fn is_font_file(path: &Path) -> bool {
     CONFIG
         .lock()
-        .map(|config| lists::FONT.claims(path, &config))
+        .map(|config| !config.excludes(path) && lists::FONT.claims(path, &config))
         .unwrap_or(false)
 }
 

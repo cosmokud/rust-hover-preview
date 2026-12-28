@@ -221,10 +221,12 @@ spinner_delay_ms=250
   - A name two sections hold belongs to the earlier kind, so the kind decides which switch applies to it.
   - A name the text lists hold is still refused while `text_dont_preview_secrets` is on, the lists being a question about names and that setting a question about what the name holds.
 - Which engine plays a sound is the machine's answer rather than a setting: the media engine Windows has is asked first and an installed FFmpeg second.
+- `excluded_extensions`: extensions that are **never previewed**, comma-separated and without leading dots, written by hand under its own `; Exclusions` heading in `config.ini` (default empty). It outranks everything else: every kind's `extensions` list, every custom preview preset, and the file's own content — a `.zip` named here is not previewed however the `[archive]` list or a preset spells it. An entry with a dot matches the end of the whole file name (`tar.gz`), the way the archive list's names are read.
 
 ### Custom previews
 
 - `custom_preview_enabled`: `true` (default) lets the presets below claim files. Off, every preset is left written and nothing is previewed by one.
+- A preset claims nothing whose extension is named by `excluded_extensions` above: the exclusion list is the user's global veto over presets and lists alike.
 - `custom_preset_order`: the order the presets are listed in, top first — and therefore the precedence between two presets that claim one extension. Written by the editor; a preset missing from it is listed after the ones it names.
 - Each preset is a section of its own, `[custom:<name>]`:
 

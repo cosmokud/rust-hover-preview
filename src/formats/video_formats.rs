@@ -62,6 +62,10 @@ fn list_claims_video_name(extension: &str, extensions: &[String]) -> bool {
 /// inside a kind's list question: a caller holding the configuration's lock must not ask it (see
 /// `routing::named_as`, which is what `preview_window` asks instead).
 pub fn matches_any_video_list(path: &Path, config: &AppConfig) -> bool {
+    if config.excludes(path) {
+        return false;
+    }
+
     // The name is read once for both lists: a lookup is an allocation, and this is the question
     // every caller without an answer of its own asks (see `lookup_extension`).
     let Some(extension) = crate::formats::text_formats::lookup_extension(path) else {
@@ -163,11 +167,12 @@ pub fn is_video_file(path: &Path) -> bool {
         return false;
     };
 
+    let excluded = config.excludes(path);
     let video = config.video_extensions.clone();
     let ffmpeg = config.ffmpeg_extensions.clone();
     drop(config);
 
-    matches_any_video_list_in(path, &video, &ffmpeg)
+    !excluded && matches_any_video_list_in(path, &video, &ffmpeg)
 }
 
 fn looks_like_mpegts(path: &Path) -> bool {

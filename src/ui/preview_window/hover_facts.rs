@@ -534,9 +534,12 @@ impl HoverFacts {
 
         // And the three answers this side has that routing does not: which of the lists' names the
         // file carries, which gates the tray has thrown, and the scales a hover is laid out by.
-        let audio_named = crate::formats::lists::AUDIO.claims(path, &config);
-        let archive_named = crate::formats::lists::ARCHIVE.claims(path, &config);
-        let peazip_named = crate::formats::lists::PEAZIP.claims(path, &config);
+        // A name the user excluded carries none of the three: the lists still say what they
+        // say, but the exclusion outranks them everywhere a preview is decided.
+        let excluded = config.excludes(path);
+        let audio_named = !excluded && crate::formats::lists::AUDIO.claims(path, &config);
+        let archive_named = !excluded && crate::formats::lists::ARCHIVE.claims(path, &config);
+        let peazip_named = !excluded && crate::formats::lists::PEAZIP.claims(path, &config);
         let video_enabled = PreviewType::Videos.enabled_in(&config);
         let model_enabled = PreviewType::Models.enabled_in(&config);
         let audio_enabled = PreviewType::Audio.enabled_in(&config);

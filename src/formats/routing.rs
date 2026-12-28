@@ -327,6 +327,18 @@ pub fn resolve(
     config: &AppConfig,
     probe: &crate::formats::content_type::Probe,
 ) -> Route {
+    // The user's exclusion list is asked before every other answer: a file it names has no
+    // route at all, whatever kind their bytes or their name would have given it.
+    if config.excludes(path) {
+        return Route {
+            content: crate::formats::content_type::Content::Foreign,
+            named: None,
+            page: Page::Comic,
+            drawing: drawing_of(path),
+            drawn_by: DrawnBy::Nothing,
+        };
+    }
+
     let content = crate::formats::content_type::answer(probe, config);
     let named = kind_of_with_facts(path, config, probe.facts());
 
@@ -451,17 +463,21 @@ fn drawn_by_of(
 /// `fs::metadata` for the same file. A caller that wants the whole of a file's route asks
 /// [`resolve`], which is this question and the four beside it read together.
 pub fn kind_of(path: &Path, config: &AppConfig) -> Option<PreviewType> {
+    if config.excludes(path) {
+        return None;
+    }
     claims(path, config, Asked::File, None)
 }
 
 /// The custom preview that claims `path`, where the user made one: the one answer that outranks
-/// every list below it.
+/// every list below it — except the user's own `excluded_extensions`, which outranks even this.
 ///
 /// A preset is the user naming a program for an extension, and it takes precedence over every
 /// kind this app ships — `[archive]`, `[audio]`, `[magick]`, `[ffmpeg]` and the rest — because a
 /// name in a preset is a name the user has said how to preview. Two presets naming one extension
 /// are settled by where they sit in the list: the top one wins. The claim is the extension alone
-/// and never the file's bytes: nothing here opens the file, so the hook may ask it.
+/// and never the file's bytes: nothing here opens the file, so the hook may ask it. An extension
+/// the global exclusion list names is claimed by no preset either (see `preset_for`).
 ///
 /// It is asked before [`kind_of`] by every side that decides what a file is (see
 /// `custom_preview`), and it is a plain read of the configuration handed in rather than a lock,
@@ -521,6 +537,9 @@ pub fn kind_of_with_facts(
     config: &AppConfig,
     facts: Option<&crate::formats::head::Facts>,
 ) -> Option<PreviewType> {
+    if config.excludes(path) {
+        return None;
+    }
     claims(path, config, Asked::File, facts)
 }
 
@@ -531,6 +550,20 @@ pub fn kind_of_with_facts(
 /// into a kind. A name asked this way is asked of the lists alone, because the read that would
 /// settle it has already been made on the file it came from.
 pub fn kind_of_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
+    if config.excludes(path) {
+        return None;
+    }
+    claims(path, config, Asked::Name, None)
+}
+
+/// The kind a name the file's own bytes answered with belongs to, asked without the user's
+/// exclusion list.
+///
+/// `content_type` asks this of a synthetic `content.<signature-name>` path: the exclusion list
+/// names the extensions of files the user pointed at, not the formats a file's bytes turn out
+/// to hold — a `.bin` whose bytes are a PNG is not a `.png` the user excluded. Every caller
+/// holding a real path asks [`kind_of_name`] instead.
+pub(crate) fn kind_of_content_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
     claims(path, config, Asked::Name, None)
 }
 
@@ -552,6 +585,10 @@ pub fn kind_of_name(path: &Path, config: &AppConfig) -> Option<PreviewType> {
 /// packets — a `File::open` — and a caller that is holding the configuration's lock must not ask
 /// this of a video. Every other kind's row is a comparison in memory.
 pub fn named_as(path: &Path, config: &AppConfig, kind: PreviewType) -> bool {
+    if config.excludes(path) {
+        return false;
+    }
+
     match kind {
         // The two video lists together, because which of them carries a name is which engine
         // plays it and not what the file is (see `video_formats::matches_any_video_list`).

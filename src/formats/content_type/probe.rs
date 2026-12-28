@@ -202,6 +202,11 @@ fn needs_the_window(head: &crate::formats::head::Head) -> bool {
 /// lock taken twice hangs the thread that asked, and this question is asked from the hook, the
 /// loader, the layout and the engines' own request sides.
 pub fn of(path: &Path, config: &AppConfig) -> Content {
+    // A name the user excluded from preview is answered before the file is opened at all:
+    // the exclusion outranks both the bytes and every list.
+    if config.excludes(path) {
+        return Content::Foreign;
+    }
     answer(&Probe::read(path), config)
 }
 
@@ -236,6 +241,12 @@ pub(crate) fn of_reaching_config(path: &Path) -> Content {
 /// is holding it over a cache lookup and a set of list comparisons rather than over a
 /// `File::open`.
 pub fn answer(probe: &Probe, config: &AppConfig) -> Content {
+    // The user's exclusion list outranks the content answer, the audio probe and the cached
+    // answer alike: a name it holds is never previewed, whatever the file's bytes say.
+    if config.excludes(probe.path()) {
+        return Content::Foreign;
+    }
+
     let key = probe.facts.as_ref().map_or_else(
         || crate::formats::head::key(&probe.path),
         |facts| facts.key().clone(),
@@ -255,6 +266,9 @@ pub fn of_with_facts(
     facts: &crate::formats::head::Facts,
     config: &AppConfig,
 ) -> Content {
+    if config.excludes(path) {
+        return Content::Foreign;
+    }
     answered(facts.key().clone(), &Probe::borrowed(path, facts), config)
 }
 
@@ -630,7 +644,7 @@ fn kind_claiming(names: &[&str], config: &AppConfig) -> Option<PreviewType> {
     names.iter().find_map(|name| {
         let named = PathBuf::from(format!("content.{name}"));
 
-        crate::formats::routing::kind_of_name(&named, config)
+        crate::formats::routing::kind_of_content_name(&named, config)
     })
 }
 

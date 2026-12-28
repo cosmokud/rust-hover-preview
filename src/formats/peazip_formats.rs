@@ -191,7 +191,8 @@ pub fn is_peazip_file(path: &Path) -> bool {
     CONFIG
         .lock()
         .map(|config| {
-            lists::PEAZIP.claims(path, &config)
+            !config.excludes(path)
+                && lists::PEAZIP.claims(path, &config)
                 && !crate::formats::archive_formats::claims_in(
                     path,
                     lists::ARCHIVE.entries(&config),

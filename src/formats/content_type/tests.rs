@@ -90,3 +90,44 @@ fn of_reaching_config_snapshots_config_and_classifies_without_holding_lock() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The global exclusion list answers before the file is opened: a name it carries is never
+/// previewed, whatever the file's own bytes say it is, and a name it does not carry still has
+/// its bytes override the extension as before.
+#[test]
+fn an_excluded_name_is_foreign_whatever_its_bytes_say() {
+    let dir = std::env::temp_dir().join("rhp-probe-exclusion-test");
+    let _ = std::fs::create_dir_all(&dir);
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+    // A PNG under a document's name: the bytes outrank the name, so it is a picture normally.
+    let renamed = dir.join("picture.docx");
+    std::fs::write(&renamed, png_bytes).expect("write png");
+    assert_eq!(
+        of(&renamed, &AppConfig::default()),
+        Content::Kind(PreviewType::Images),
+        "without an exclusion the file's bytes say what it is"
+    );
+
+    // Excluding the name it carries outranks those bytes.
+    let excluded_docx = AppConfig {
+        excluded_extensions: vec!["docx".into()],
+        ..AppConfig::default()
+    };
+    assert_eq!(of(&renamed, &excluded_docx), Content::Foreign);
+
+    // And excluding `png` excludes a `.png` name, not a `.bin` whose bytes happen to be a PNG:
+    // the list names extensions of files, not formats a file's content answers with.
+    let bin = dir.join("picture.bin");
+    std::fs::write(&bin, png_bytes).expect("write png");
+    let excluded_png = AppConfig {
+        excluded_extensions: vec!["png".into()],
+        ..AppConfig::default()
+    };
+    assert_eq!(of(&bin, &excluded_png), Content::Kind(PreviewType::Images));
+    let named = dir.join("picture.png");
+    std::fs::write(&named, png_bytes).expect("write png");
+    assert_eq!(of(&named, &excluded_png), Content::Foreign);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

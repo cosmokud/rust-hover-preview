@@ -118,7 +118,7 @@ fn named(path: &Path, extension: &str) -> bool {
 pub fn is_pdf_file(path: &Path) -> bool {
     CONFIG
         .lock()
-        .map(|config| is_pdf_file_in(path, &config.ebook_extensions))
+        .map(|config| !config.excludes(path) && is_pdf_file_in(path, &config.ebook_extensions))
         .unwrap_or(false)
 }
 

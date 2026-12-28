@@ -326,6 +326,12 @@ pub(super) const SETTING_GROUPS: &[(&str, &[&str])] = &[
         "Custom Preview",
         &["custom_preset_order", "custom_preview_enabled"],
     ),
+    // One global deny list for the whole app rather than a kind's own list: a name written
+    // here is never previewed, whatever section's `extensions` carries it, whatever custom
+    // preset claims it, and whatever the file's own bytes say. A hand-edited setting only —
+    // the tray has no row for it — kept in a group of its own below the menus so it reads
+    // as the one override it is.
+    ("Exclusions", &["excluded_extensions"]),
 ];
 
 /// One run of keys as the file writes them: the key, the value when it has one, and the
@@ -966,6 +972,7 @@ impl AppConfig {
     pub fn reset_to_recommended(&mut self) {
         let taken = lists::held(self);
         let presets = self.custom_presets.clone();
+        let excluded_extensions = self.excluded_extensions.clone();
         let is_first_run = self.is_first_run;
         // **The elevated start is carried across for a reason of its own.** `run_as_administrator`
         // is the one setting here whose off state is a scheduled task's removal, and a removal is a
@@ -980,8 +987,9 @@ impl AppConfig {
         lists::put(self, taken);
         // A custom preview is the user's own program rather than a setting of this app's, so a
         // reset of the settings leaves the presets exactly as they were — the same reason the
-        // extension lists are carried across.
+        // extension lists and the global exclusion list are carried across.
         self.custom_presets = presets;
+        self.excluded_extensions = excluded_extensions;
     }
 
     /// Every extension list back at the built-in one, with every other setting left alone.
@@ -1017,10 +1025,10 @@ impl AppConfig {
         }
 
         apart.sort();
-        // The one setting a reset cannot put back is not one it offers to: the row names what a
-        // reset would change, and a key it will leave exactly as it is is not one of them (see
-        // `reset_to_recommended`).
-        apart.retain(|(key, ..)| key != "run_as_administrator");
+        // The settings a reset leaves exactly as they are are not ones it offers to change: the
+        // row names what a reset would change, and a key it will leave alone is not one of them
+        // (see `reset_to_recommended`).
+        apart.retain(|(key, ..)| key != "run_as_administrator" && key != "excluded_extensions");
         apart
     }
 

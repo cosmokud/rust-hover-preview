@@ -128,7 +128,7 @@ impl OfficeEngine {
         fallback: OfficeFallback,
         path: &Path,
     ) -> Option<Self> {
-        if !crate::formats::lists::OFFICE.claims(path, config) {
+        if config.excludes(path) || !crate::formats::lists::OFFICE.claims(path, config) {
             return None;
         }
 

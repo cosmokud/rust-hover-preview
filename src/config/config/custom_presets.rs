@@ -1276,7 +1276,7 @@ pub fn read_all(ini: &Ini, config: &mut AppConfig) {
 /// hook callback may ask it (see `routing::custom_preset_for`). A preset with no program or no
 /// extension claims nothing: a half-filled tab is one the window keeps and no file is routed by.
 pub fn preset_for<'a>(config: &'a AppConfig, path: &Path) -> Option<&'a CustomPreset> {
-    if !config.custom_preview_enabled {
+    if !config.custom_preview_enabled || config.excludes(path) {
         return None;
     }
     config

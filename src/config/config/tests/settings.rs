@@ -1039,3 +1039,101 @@ fn custom_preview_enabled_defaults_true_round_trips_and_resets() {
     cfg.reset_to_recommended();
     assert!(cfg.custom_preview_enabled);
 }
+
+/// The global exclusion list is one hand-edited setting under a heading of its own, read and
+/// written through the archive list's rule so a dotted compound name works there too.
+#[test]
+fn excluded_extensions_is_a_global_sanitised_list_under_its_own_heading() {
+    let config = AppConfig::default();
+    assert!(config.excluded_extensions.is_empty());
+    assert_eq!(
+        config
+            .to_ini()
+            .get(CONFIG_SECTION, "excluded_extensions")
+            .as_deref(),
+        Some("")
+    );
+
+    let mut ini = Ini::new();
+    ini.set(
+        CONFIG_SECTION,
+        "excluded_extensions",
+        Some(" .ZIP , zip,,tar.gz,not an extension!,docx".to_string()),
+    );
+    let config = read_file(&mut ini);
+    assert_eq!(config.excluded_extensions, vec!["zip", "tar.gz", "docx"]);
+    assert_eq!(
+        config
+            .to_ini()
+            .get(CONFIG_SECTION, "excluded_extensions")
+            .as_deref(),
+        Some("zip,tar.gz,docx")
+    );
+    assert!(config.excludes(std::path::Path::new(r"C:\downloads\release.ZIP")));
+    assert!(config.excludes(std::path::Path::new(r"C:\downloads\sources.tar.gz")));
+    assert!(!config.excludes(std::path::Path::new(r"C:\downloads\report.pdf")));
+
+    // The user's own spelling is accepted on read, and the key the app writes is its own.
+    let mut alias = Ini::new();
+    alias.set(CONFIG_SECTION, "exclude_extensions", Some("zip".into()));
+    let config = read_file(&mut alias);
+    assert_eq!(config.excluded_extensions, vec!["zip"]);
+    assert_eq!(
+        config
+            .to_ini()
+            .get(CONFIG_SECTION, "excluded_extensions")
+            .as_deref(),
+        Some("zip")
+    );
+    assert!(config
+        .to_ini()
+        .get(CONFIG_SECTION, "exclude_extensions")
+        .is_none());
+
+    // A file written before the key existed keeps the empty default; the key is one the app
+    // writes, so the file is one to write out again with it.
+    let mut older = written_file();
+    older.set(CONFIG_SECTION, "excluded_extensions", None);
+    let older_config = read_file(&mut older);
+    assert!(older_config.excluded_extensions.is_empty());
+    assert!(
+        older_config.differs(&older),
+        "a file without the key does not say what the app is using"
+    );
+
+    // The list is the user's own, like the extension lists and the presets, so a settings
+    // reset carries it across rather than clearing it and the reset dialog does not offer it.
+    let mut preserved = AppConfig {
+        excluded_extensions: vec!["zip".into()],
+        ..AppConfig::default()
+    };
+    assert!(!preserved
+        .settings_apart_from_recommended()
+        .iter()
+        .any(|(key, ..)| key == "excluded_extensions"));
+    preserved.reset_to_recommended();
+    assert_eq!(preserved.excluded_extensions, vec!["zip"]);
+
+    let written = ordered_text(&AppConfig::default().to_ini());
+    let custom = written
+        .find("; Custom Preview\n")
+        .expect("the custom preview heading");
+    let exclusions = written
+        .find("; Exclusions\n")
+        .expect("the exclusion list has its own heading");
+    let archive = written.find("\n[archive]\n").expect("the archive list");
+    let audio = written.find("\n[audio]\n").expect("the audio list");
+    assert!(
+        custom < exclusions && exclusions < archive && archive < audio,
+        "Exclusions follows Custom Preview and stands before the list sections, [audio] included"
+    );
+    let group = &written[exclusions..archive];
+    assert_eq!(
+        group
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with(';'))
+            .collect::<Vec<_>>(),
+        vec!["excluded_extensions="],
+        "the heading holds the one key and nothing else"
+    );
+}
