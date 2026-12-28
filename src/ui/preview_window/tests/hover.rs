@@ -845,6 +845,7 @@ fn an_engine_answer_names_the_hover_before_the_one_waiting_on_it() {
         hover_info_panel: None,
         upgrade: false,
         awaiting_engine,
+        engine_drawn: false,
     };
 
     let waiting = load(page.clone(), true);
@@ -926,6 +927,7 @@ fn a_pending_preview_follows_the_pointer() {
         hover_info_panel: None,
         upgrade: false,
         awaiting_engine: false,
+        engine_drawn: false,
     };
     let placement = HoverPlacement {
         orig_dims: (800, 600),

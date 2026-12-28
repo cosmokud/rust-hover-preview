@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use super::api::{
-    draws, drop_placement, owed, showing_path, wake_engine_thread, wanted, Area, Placement, Wanted,
-    ENGINE, PLACED, PLACE_ASKED, WANTED, WANTED_GENERATION,
+    draws, drop_placement, note_document_failed, owed, showing_path, wake_engine_thread, wanted,
+    Area, Placement, Wanted, ENGINE, PLACED, PLACE_ASKED, WANTED, WANTED_GENERATION,
 };
 use super::engine::{begin_shutting_down, shutting_down, trace, Command, Engine};
 use super::environment::{file_url, user_data_folder};
@@ -372,12 +372,16 @@ pub(crate) fn show(path: &Path, area: Area, background: TransparentBackground) {
             "show({}): not a document the engine draws",
             path.display()
         ));
+        // The hover waiting on this is already on its spinner: an engine that cannot draw
+        // the document is an answer it has to be told, or the spinner would never come down.
+        note_document_failed();
         return;
     }
 
     let generation = {
         let Ok(mut wanted) = WANTED.lock() else {
             trace("show: the wanted cell is poisoned");
+            note_document_failed();
             return;
         };
 
@@ -403,6 +407,7 @@ pub(crate) fn show(path: &Path, area: Area, background: TransparentBackground) {
 
     let Ok(mut engine) = ENGINE.lock() else {
         trace("show: the engine's lock is poisoned");
+        note_document_failed();
         return;
     };
 
@@ -433,6 +438,15 @@ pub(crate) fn show(path: &Path, area: Area, background: TransparentBackground) {
             "show({}): the engine's thread is gone: {error}",
             path.display()
         ));
+
+        // A sender whose thread has ended — a panic in a browser callback, say — is not one a
+        // later document can be drawn by: every show sent to it would fail the same way for the
+        // rest of the run, with the hover left on its spinner. Let the dead engine go so the
+        // next show begins another thread, and tell the wait this document is not coming.
+        *engine = None;
+
+        note_document_failed();
+        return;
     }
 
     // A navigation the engine is in the middle of is waiting for a page that is no longer
@@ -697,21 +711,38 @@ pub(crate) fn clear_want_for_test() {
     WANTED_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Let the engine go, window, browser process and thread together. Called when the app
-/// ends.
-pub(crate) fn shutdown() {
-    begin_shutting_down();
-    let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
+/// Let the kept browser, its window and its thread go, with no want or placement left behind
+/// for the engine that is about to begin: the one road both a final shutdown and a resume from
+/// sleep take.
+///
+/// The want is cleared and its generation advanced before the thread is sent its shutdown, so a
+/// navigation or suspend wait the thread is in the middle of ends at once rather than being
+/// waited out until its own timeout (see `wait_for_navigation`).
+fn close_the_engine() {
+    if let Ok(mut wanted) = WANTED.lock() {
+        *wanted = None;
+    }
+    WANTED_GENERATION.fetch_add(1, Ordering::AcqRel);
 
     // A placement published for a window this call is about to destroy belongs to nothing, and
     // the flag has to go back with it — the thread that would have taken it up is joined below
     // and the next engine begins with no placement owed (see `drop_placement`).
     drop_placement();
 
+    let engine = ENGINE.lock().ok().and_then(|mut engine| engine.take());
+
     if let Some(engine) = engine {
         let _ = engine.sender.send(Command::Shutdown);
+        wake_engine_thread();
         let _ = engine.thread.join();
     }
+}
+
+/// Let the engine go, window, browser process and thread together, for good. Called when the
+/// app ends, and the latch keeps a late show from beginning another browser behind it.
+pub(crate) fn shutdown() {
+    begin_shutting_down();
+    close_the_engine();
 
     // The engine thread ends its browser as it goes. What this is for is the browser
     // that is still there anyway — the runtime's process is not one this app gets to
@@ -721,6 +752,18 @@ pub(crate) fn shutdown() {
     // past this app's own.
     engine_processes::end_our_browsers();
     super::environment::remove_profile_for_pid(std::process::id());
+}
+
+/// Let the kept browser go without ending the engine for the rest of the run: the next document
+/// asked for begins a fresh thread and browser.
+///
+/// This is what a resume from sleep asks for. The browser does not survive a suspend in any state
+/// worth keeping, so it is dropped like a shutdown's — but the run goes on and a rendered HTML
+/// page, an SVG or a font specimen hovered afterwards must still be drawn (see
+/// `RESUME_FROM_SLEEP`).
+pub(crate) fn release() {
+    close_the_engine();
+    engine_processes::end_our_browsers();
 }
 
 #[cfg(test)]
@@ -763,5 +806,30 @@ mod shutdown_latch_tests {
 
         super::super::engine::reset_shutdown_latch_for_test();
         assert!(!shutting_down());
+    }
+
+    /// A resume from sleep releases the kept browser without latching the engine shut for the
+    /// rest of the run: the next rendered HTML page is allowed to begin a new engine thread.
+    #[test]
+    fn a_release_does_not_latch_the_engine_shut_for_the_rest_of_the_run() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        super::super::clear_want_for_test();
+        super::super::engine::reset_shutdown_latch_for_test();
+
+        release();
+
+        assert!(
+            !shutting_down(),
+            "a resume release leaves the engine able to begin another browser"
+        );
+        assert!(
+            ENGINE.lock().ok().is_some_and(|engine| engine.is_none()),
+            "the kept engine is let go"
+        );
+
+        let started = super::super::engine::Engine::start()
+            .expect("a fresh engine thread can be begun after a resume release");
+        let _ = started.sender.send(Command::Shutdown);
+        let _ = started.thread.join();
     }
 }

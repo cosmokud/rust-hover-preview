@@ -633,6 +633,7 @@ fn puts_the_spinner_up_once_the_load_has_run_for_the_delay() {
         hover_info_panel: None,
         upgrade,
         awaiting_engine: false,
+        engine_drawn: false,
     };
     let default_delay = Duration::from_millis(DEFAULT_SPINNER_DELAY_MS);
 

@@ -526,8 +526,11 @@ pub fn run_preview_window() {
 
                 // A browser engine is a process that does not survive a suspend in any
                 // state worth keeping, so it is let go with everything else and begun
-                // again when the next document asks for it.
-                webview_preview::shutdown();
+                // again when the next document asks for it. This is a release rather than
+                // a shutdown: the latch a shutdown sets would leave every rendered HTML,
+                // SVG and font hover after the resume waiting on a spinner for an engine
+                // that may no longer be begun.
+                webview_preview::release();
 
                 // Re-assert layered window style after DWM restart.
                 // DWM is reinitialized during resume and the layered window's
@@ -2615,10 +2618,17 @@ pub fn run_preview_window() {
                         // here is the handover: the engine is told where the wait has
                         // ended up, and the wait stays armed for the document to land on.
                         Some(media) if media.media_type.is_engine() => {
-                            let pending = pending_load.take();
+                            let mut pending = pending_load.take();
                             pending_load_cancel = None;
 
-                            if let Some(pl) = pending.as_ref() {
+                            if let Some(pl) = pending.as_mut() {
+                                // The wait is on the browser engine from here, and stays so
+                                // through the failure notice that ends it when the engine
+                                // stands down — which is read against the wait rather than
+                                // the path, since the stand-down makes the path answer "not
+                                // the engine's" (see `take_failure_notice`).
+                                pl.engine_drawn = true;
+
                                 webview_preview::show(
                                     &pl.path,
                                     webview_preview::Area {
@@ -4269,7 +4279,7 @@ pub fn run_preview_window() {
             if latest_preview_msg.is_none() && webview_preview::take_failure_notice() {
                 let waiting_on_the_engine = pending_load
                     .as_ref()
-                    .is_some_and(|pl| engine_kind_of(&pl.path).is_some());
+                    .is_some_and(|pl| pl.engine_drawn || engine_kind_of(&pl.path).is_some());
 
                 if waiting_on_the_engine && !webview_preview::is_showing() {
                     pending_load = None;
@@ -6133,6 +6143,7 @@ pub fn run_preview_window() {
                             // not marked — what it waits for is a read that finishes
                             // (see `measured_off_the_tick`).
                             awaiting_engine: show_video_probe,
+                            engine_drawn: false,
                         });
                         // The probe a hover is waiting on is the one this message asked for: a
                         // measured box started its own thread where it was measured, so what is
@@ -6285,6 +6296,7 @@ pub fn run_preview_window() {
                                         hover_info_panel: show_info_panel.clone(),
                                         upgrade: false,
                                         awaiting_engine: false,
+                                        engine_drawn: false,
                                     });
                                 } else if let Ok(mut current) = CURRENT_MEDIA.lock() {
                                     // A player that would not start is no preview:
@@ -6387,6 +6399,7 @@ pub fn run_preview_window() {
                             hover_info_panel: show_info_panel.clone(),
                             upgrade: upgrading,
                             awaiting_engine: false,
+                            engine_drawn: false,
                         });
 
                         queue_load_request(

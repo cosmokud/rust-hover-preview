@@ -785,6 +785,13 @@ pub(super) struct PendingLoad {
     /// given a bound of its own (`VIDEO_PROBE_TIMEOUT_SECS`), so the cap behind this is
     /// the second line rather than the first.
     pub(super) awaiting_engine: bool,
+    /// Whether what this wait is for is drawn by the browser engine's own window rather
+    /// than by this app: an SVG document, a font specimen or a rendered HTML page. The
+    /// failure notice that ends the wait when the engine stands down cannot be read off
+    /// the path at that moment, because standing down is what makes the path answer "not
+    /// the engine's" (see `webview_preview::can_draw`), so the wait remembers what it is
+    /// waiting for.
+    pub(super) engine_drawn: bool,
 }
 
 impl PendingLoad {
