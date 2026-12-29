@@ -1,6 +1,6 @@
 # Bundled theme assets
 
-Both files in this directory are TextMate themes (`.tmTheme`) generated from the VS Code themes named below. Only the color definitions were carried over; the conversion moved each theme's `colors` and `tokenColors` entries into the `settings` array a `.tmTheme` uses, and nothing else was changed.
+This folder holds two TextMate themes (`.tmTheme`) built into the app. Both come from VS Code themes. The conversion moved each theme's `colors` and `tokenColors` entries into the `settings` array a `.tmTheme` uses, and changed nothing else. The copyright and the MIT license stay with the original authors. Both are MIT-licensed, so keep the copyright and permission notice when you redistribute them. Both themes are also listed in [THIRD-PARTY.md](../../THIRD-PARTY.md).
 
 ## Atom One Light — `atom-one-light.tmTheme`
 
@@ -13,5 +13,3 @@ Both files in this directory are TextMate themes (`.tmTheme`) generated from the
 - Source: https://github.com/Binaryify/OneDark-Pro (`themes/OneDark-Pro.json`, v3.20.2)
 - Author: zhuangtongfa (Binaryify)
 - License: MIT
-
-Both themes are distributed under the MIT license, which permits use, modification and redistribution provided the copyright notice and permission notice are retained. Copyright remains with the respective authors.

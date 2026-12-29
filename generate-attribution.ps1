@@ -3,30 +3,38 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
-# LICENSES/ and THIRD-PARTY.md are generated from the dependency tree rather than kept
-# by hand, so this is what refreshes them: run it after anything changes Cargo.lock and
-# commit what it writes.
+# LICENSES/, NOTICES/ and THIRD-PARTY.md are generated from the Cargo dependency
+# tree using the rules in tribute.toml. Run this script after Cargo.lock changes,
+# then commit the files it updates. To only check them, run `cargo tribute --check`.
+
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    Write-Host "cargo was not found. Install Rust from https://rustup.rs and run this script again."
+    exit 1
+}
+
 if (-not (Get-Command cargo-tribute -ErrorAction SilentlyContinue)) {
-    Write-Host "cargo-tribute not found. Installing with cargo..."
+    Write-Host "cargo-tribute was not found. Installing it with cargo..."
     cargo install cargo-tribute --locked
     if ($LASTEXITCODE -ne 0) {
+        Write-Host "Could not install cargo-tribute."
         exit $LASTEXITCODE
     }
 }
 
-Write-Host "Generating third-party attribution..."
-cargo tribute
+Write-Host "Updating third-party attribution..."
+cargo tribute --locked
 if ($LASTEXITCODE -ne 0) {
+    Write-Host "cargo tribute failed with exit code $LASTEXITCODE."
     exit $LASTEXITCODE
 }
 
-$changed = git status --short -- LICENSES THIRD-PARTY.md
+$changed = git status --short -- LICENSES NOTICES THIRD-PARTY.md
 
 if ($changed) {
     Write-Host ""
-    Write-Host "Changed, and to be committed:"
-    $changed | ForEach-Object { Write-Host (" " + $_) }
+    Write-Host "These generated files changed. Commit them:"
+    $changed | ForEach-Object { Write-Host ("  " + $_) }
 }
 else {
-    Write-Host "Already current; nothing to commit."
+    Write-Host "Attribution is already current. Nothing to commit."
 }

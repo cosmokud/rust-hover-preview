@@ -211,6 +211,8 @@ Text: [`LICENSES/MIT.txt`](LICENSES/MIT.txt)
 - [zune-core 0.5.3](https://github.com/etemesi254/zune-image) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
 - [zune-inflate 0.2.54](https://crates.io/crates/zune-inflate) -- `MIT OR Apache-2.0 OR Zlib`
 - [zune-jpeg 0.5.15](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) -- `MIT OR Apache-2.0 OR Zlib` -- Copyright (c) zune-image developers
+- [Atom One Light theme (bundled in assets/themes)](https://github.com/akamud/vscode-theme-onelight) -- Copyright (c) Mahmoud Ali
+- [One Dark Pro theme (bundled in assets/themes)](https://github.com/Binaryify/OneDark-Pro) -- Copyright (c) zhuangtongfa (Binaryify)
 
 ## MPL-2.0
 

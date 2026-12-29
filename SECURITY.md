@@ -2,26 +2,26 @@
 
 ## Supported versions
 
-Only the latest release is supported with security updates. If you are on an older version, please update to the latest release first.
+Security updates go to the latest release only. If you use an older version, update to the latest release first.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| Latest release | :white_check_mark: |
-| Older releases | :x:                |
+| Version | Supported |
+| --- | --- |
+| Latest release | Yes |
+| Older releases | No |
 
 ## Reporting a vulnerability
 
-**Please do not report security vulnerabilities through public GitHub issues.**
+**Do not report security vulnerabilities in a public GitHub issue.**
 
-Instead, open a [private security advisory](https://github.com/cosmokud/rust-hover-preview/security/advisories/new) or contact the maintainers through a GitHub issue asking for a private contact channel, without including details of the vulnerability.
+Open a [private security advisory](https://github.com/cosmokud/rust-hover-preview/security/advisories/new). Or open a GitHub issue that asks the maintainers for a private contact channel, without any details of the vulnerability.
 
-Include as much of the following as you can:
+Include as much of this as you can:
 
-- A description of the vulnerability and what it affects.
-- Steps to reproduce the issue.
+- What the vulnerability is and what it affects.
+- Steps to reproduce it.
 - The app version and your Windows version.
-- Any logs, screenshots, or proof-of-concept details that help.
+- Logs, screenshots, or proof-of-concept details that help.
 
-You will receive a response acknowledging your report. If the issue is confirmed, a fix will be prepared and released as soon as possible. Please do not disclose the issue publicly until a fix is available.
+You will get a reply that confirms we received your report. If we confirm the issue, we will prepare and release a fix as soon as possible. Do not disclose the issue publicly until a fix is available.
 
 Thank you for helping keep this project and its users safe.

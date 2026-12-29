@@ -13,3 +13,9 @@
 # line. Same reason as the rule above, and the same fix - say the line ending out
 # rather than leaving it to whichever machine is cloning.
 .githooks/* text eol=lf
+
+# Third-party attribution is generated with LF by `cargo tribute`. Keep it LF
+# on every platform, so a fresh run leaves no files looking modified.
+/THIRD-PARTY.md text eol=lf
+/LICENSES/* text eol=lf
+/NOTICES/* text eol=lf

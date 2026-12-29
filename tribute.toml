@@ -65,6 +65,23 @@ limitations and free of charge, but may not be used to develop a RAR-compatible
 archiver or to recreate the RAR compression algorithm, which is proprietary.
 """
 
+# The two syntax themes in assets/themes are copied from VS Code themes, not from
+# crates. Only their colour definitions were converted to the .tmTheme format;
+# the MIT licence and the copyright stay with their authors.
+[[extra]]
+name = "Atom One Light theme (bundled in assets/themes)"
+expression = "MIT"
+url = "https://github.com/akamud/vscode-theme-onelight"
+copyright = "Copyright (c) Mahmoud Ali"
+notes = "Converted from themes/OneLight.json of the VS Code theme; only colour definitions were carried over."
+
+[[extra]]
+name = "One Dark Pro theme (bundled in assets/themes)"
+expression = "MIT"
+url = "https://github.com/Binaryify/OneDark-Pro"
+copyright = "Copyright (c) zhuangtongfa (Binaryify)"
+notes = "Converted from themes/OneDark-Pro.json (v3.20.2); only colour definitions were carried over."
+
 [[license-text]]
 id = "LicenseRef-UnRAR"
 file = "LICENSES/LicenseRef-UnRAR.txt"
