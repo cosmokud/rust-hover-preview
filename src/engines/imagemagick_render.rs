@@ -383,6 +383,17 @@ pub(crate) fn clear_developed_sizes() {
     }
 }
 
+/// Give the refused marks back, which is what a resume from sleep asks for: a conversion that
+/// was in flight when the machine slept can have been failed by the suspend rather than by the
+/// file, and a refusal remembered for the run would deny that one file/version its preview until
+/// the app restarted. The next hover asks the engine again; a file it genuinely cannot draw is
+/// refused again once.
+pub(crate) fn clear_refused() {
+    if let Ok(mut refused) = REFUSED.lock() {
+        refused.clear();
+    }
+}
+
 /// The files the engine would not draw, by file and version.
 ///
 /// It is what keeps a name the list was wrong about — one whose format the engine reads

@@ -1104,12 +1104,17 @@ pub(super) unsafe extern "system" fn window_proc(
                     // System resumed from sleep — DWM has restarted and the
                     // layered window's composition surface was destroyed.
                     // Reset the preview so the next hover creates everything fresh.
+                    // A custom preview's program and host are a window and a DWM thumbnail
+                    // registration of the same compositor, so they are let go with the hover
+                    // rather than reused across the resume (see `custom_preview`).
+                    custom_preview::hide();
                     reset_preview_after_display_change(hwnd);
                     RESUME_FROM_SLEEP.store(true, Ordering::Release);
                 }
                 PBT_APMSUSPEND | PBT_APMSTANDBY => {
                     // System is going to sleep. Clean up video playback and
                     // background decoding to avoid resource leaks.
+                    custom_preview::hide();
                     reset_preview_after_display_change(hwnd);
                 }
                 _ => {}
@@ -1119,8 +1124,11 @@ pub(super) unsafe extern "system" fn window_proc(
             // taken down every surface and every session the pin was a window onto, and what it
             // holds is not something a resume can put back. The hook is told, and the loop takes
             // the pin down on its next tick, which is the same path its close button takes.
+            // **A detached window is asked for its own close rather than through the tray's
+            // ask**, which a window of its own deliberately spends without acting on it — else
+            // the reset above would leave it standing hidden with no media behind it.
             if pinned() {
-                request_pin_end();
+                close_asked_of_the_window();
             }
             LRESULT(0)
         }

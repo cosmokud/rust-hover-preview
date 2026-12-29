@@ -280,6 +280,10 @@ enum Command {
     /// teardown ask for, so the browser a Full Mode pin started stays warm under
     /// `webview_pdf_idle` (see `close_all`).
     CloseAll,
+    /// Let go of every viewer **and** the browser environment, without ending the thread for the
+    /// rest of the run: what a resume from sleep asks for, since the browser does not survive a
+    /// suspend in any state worth keeping (see `release`).
+    Release,
     /// Look at the kept environment's TTL clock again after a configuration change: the wait is
     /// a deadline rather than a poll, so a setting that moved has to wake the thread to re-arm it.
     Wake,
@@ -500,6 +504,10 @@ pub(crate) fn open(path: &Path, owner: isize, area: Area, full: bool) -> bool {
     });
 
     if !taken {
+        // The viewer thread is gone: a channel with nobody at its end is no engine a later open
+        // can reach, so it is let go here and the next open begins another thread.
+        engine.take();
+
         if let Ok(mut asked) = ASKED.lock() {
             let_go_of_the_ask(&mut asked, path, owner);
         }
@@ -823,6 +831,38 @@ pub(crate) fn close_all() {
 
     if let Some(engine) = engine.as_ref() {
         let _ = engine.sender.send(Command::CloseAll);
+    }
+}
+
+/// Let go of the kept browser environment and every standing viewer **without latching the engine
+/// shut for the rest of the run**: the next PDF pinned begins a fresh environment on the viewer
+/// thread, which stays alive for the rest of the run.
+///
+/// This is what a resume from sleep asks for. The browser does not survive a suspend in any state
+/// worth keeping, and the hover engine's own resume release ends every browser child of this
+/// process (`webview_preview::release` -> `end_our_browsers`) — a PDF viewer that kept its
+/// environment across that would hold a browser that is already gone and fail every controller it
+/// tried to make on it until its TTL ran out (for good under `Indefinite`). The asks are cleared
+/// too so a pin that still stands re-asks and begins a viewer on the fresh environment.
+pub(crate) fn release() {
+    if let Ok(mut asked) = ASKED.lock() {
+        asked.clear();
+    }
+
+    let sender = match ENGINE.lock() {
+        Ok(engine) => engine.as_ref().map(|engine| engine.sender.clone()),
+        Err(_) => return,
+    };
+
+    if let Some(sender) = sender {
+        if sender.send(Command::Release).is_err() {
+            // The viewer thread is gone (a panic in a browser callback, say): a channel with
+            // nobody at its end cannot draw a later document, so the dead engine goes and the
+            // next `open` begins another thread rather than failing for the rest of the run.
+            if let Ok(mut engine) = ENGINE.lock() {
+                *engine = None;
+            }
+        }
     }
 }
 
@@ -1767,6 +1807,24 @@ fn viewer_thread(commands: Receiver<Command>) {
                     host.close();
                 }
             }
+            Ok(Command::Release) => {
+                for host in hosts.iter_mut() {
+                    host.close();
+                }
+                hosts.clear();
+                environment = None;
+                warm_since = None;
+                let_go_of_the_browsers(&mut browser_pids);
+                // A box or a standing place left from the environment that has gone belongs to
+                // no viewer the next one will make: the next open publishes its own.
+                PLACE_ASKED.store(false, Ordering::Release);
+                if let Ok(mut boxes) = PLACED_BOXES.lock() {
+                    boxes.clear();
+                }
+                if let Ok(mut standing) = STANDING_BOXES.lock() {
+                    standing.clear();
+                }
+            }
             Ok(Command::Open {
                 path,
                 owner,
@@ -1839,6 +1897,15 @@ fn viewer_thread(commands: Receiver<Command>) {
                         if let Ok(mut asked) = ASKED.lock() {
                             let_go_of_the_ask(&mut asked, &path, owner);
                         }
+                        // **And an environment that could not make a viewer is let go with it.**
+                        // The usual cause is a browser that has died (a suspend, a crash), and an
+                        // environment over a dead browser refuses every controller asked of it:
+                        // keeping it would leave the placement road asking again into the same
+                        // nothing until the TTL ran out. Dropping it makes the next ask begin a
+                        // fresh browser.
+                        environment = None;
+                        warm_since = None;
+                        let_go_of_the_browsers(&mut browser_pids);
                     }
 
                     if let Some(host) = host {
@@ -3202,5 +3269,27 @@ mod tests {
 
         reset_shutdown_latch_for_test();
         assert!(!shutting_down());
+    }
+
+    /// A resume release clears the asks and leaves the engine able to begin again: it must not
+    /// latch the run shut the way `shutdown` does.
+    #[test]
+    fn a_release_clears_the_asks_without_latching_shutdown() {
+        let _room = crate::ui::preview_window::tests::the_room_to_itself();
+        let owner = 0xC1061;
+
+        reset_shutdown_latch_for_test();
+        if let Ok(mut asked) = ASKED.lock() {
+            asked.push((PathBuf::from("released.pdf"), owner));
+        }
+
+        release();
+
+        assert!(ASKED.lock().expect("the asks").is_empty());
+        assert!(!shutting_down());
+        assert!(
+            ENGINE.lock().ok().is_some_and(|engine| engine.is_none()),
+            "no viewer thread is begun by a release from nothing"
+        );
     }
 }

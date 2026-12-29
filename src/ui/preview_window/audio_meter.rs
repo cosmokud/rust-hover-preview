@@ -59,7 +59,16 @@ thread_local! {
     /// finished starting) is found by the next bubble rather than by the next run of the app. The
     /// cost of that is the walk itself, which is the case this arrangement is least often in.
     static METER: RefCell<Option<IAudioMeterInformation>> = const { RefCell::new(None) };
+    /// Until when a meter whose endpoint invalidated is left alone before another walk of the
+    /// device tree is made: a meter that answered an error is dropped rather than kept for the
+    /// rest of the run, but a device that stays gone is not walked thirty times a second either.
+    static METER_BACKOFF_UNTIL: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
+
+/// How long an endpoint-bound meter or capture that has refused is left alone before the next
+/// attempt: short enough that a device or service that came back after a resume is found by the
+/// next bubble, long enough that a machine without one is not walking the device tree per repaint.
+const ENDPOINT_RETRY: Duration = Duration::from_secs(2);
 
 /// The peak the sound on screen is being heard at, 0.0..=1.0, or nothing where the machine cannot
 /// be asked.
@@ -71,16 +80,48 @@ thread_local! {
 pub(super) fn output_peak() -> Option<f32> {
     METER.with(|slot| {
         let mut slot = slot.borrow_mut();
+        let backing_off =
+            METER_BACKOFF_UNTIL.with(|until| until.get().is_some_and(|at| Instant::now() < at));
 
         if slot.is_none() {
+            if backing_off {
+                return None;
+            }
             *slot = open_meter();
         }
 
         // Safety: the meter is this thread's own — opened here and never handed to another thread
         // — and `GetPeakValue` reads one number out of it and writes nothing anywhere.
         let peak = unsafe { slot.as_ref()?.GetPeakValue() };
+        if peak.is_err() {
+            // An endpoint invalidated by a resume or a device change does not start answering
+            // again: the dead meter goes and a fresh one is opened after a short backoff.
+            *slot = None;
+            METER_BACKOFF_UNTIL.with(|until| until.set(Some(Instant::now() + ENDPOINT_RETRY)));
+            return None;
+        }
         peak.ok()
     })
+}
+
+/// Forget the endpoint-bound objects this thread has opened: the mixer meter and the process
+/// capture are both made on the default output endpoint, and a resume from sleep can leave that
+/// endpoint invalidated. Clearing them here makes the next bubble open them again, exactly as its
+/// first ask did; a failure is still answered by the next ask rather than latched into the run.
+///
+/// Called on the preview loop's thread on resume, the thread these slots belong to.
+pub(super) fn release_endpoints() {
+    METER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+    METER_BACKOFF_UNTIL.with(|until| until.set(None));
+    CAPTURE.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
 }
 
 /// Open the meter on this machine's default output endpoint.
@@ -469,51 +510,69 @@ pub(super) fn output_beat(band: u32) -> Option<f32> {
     })
 }
 
-/// Ask this thread's capture, opening it on the first ask and never asking for one again, and
-/// answer with what it has to say.
+/// Ask this thread's capture, opening it on the first ask, and answer with what it has to say.
 ///
 /// Nothing where the machine will not have a capture at all, and nothing where the ask itself
-/// refuses: a stream that will not start is the same answer as a machine that never had one.
+/// refuses: a stream that will not start is the same answer as a machine that never had one. A
+/// refusal is remembered only for `ENDPOINT_RETRY`, because the usual cause after a sleep is an
+/// endpoint the suspend invalidated rather than a Windows without process loopback; asking again
+/// thirty times a second would be an activation and a device walk per repaint, while asking again
+/// after the pause finds a device that came back.
 fn capture_reading<T>(ask: impl FnOnce(&mut Bands) -> Option<T>) -> Option<T> {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
 
+        if matches!(
+            slot.as_ref(),
+            Some(Reading::Refused(at)) if at.elapsed() >= ENDPOINT_RETRY
+        ) {
+            *slot = None;
+        }
+
         if slot.is_none() {
             *slot = Some(match open_capture() {
                 Some(capture) => Reading::Bands(capture),
-                // Kept rather than tried again on the next ask: this is not a device that may be
-                // plugged in later, it is a Windows that does not have process loopback at all.
-                None => Reading::Refused,
+                None => Reading::Refused(Instant::now()),
             });
         }
 
-        match slot.as_mut()? {
+        let answer = match slot.as_mut()? {
             Reading::Bands(capture) => ask(capture),
-            Reading::Refused => None,
+            Reading::Refused(_) => return None,
+        };
+
+        // A stream that will not start is no stream to answer from again: it goes the same way as
+        // a refused open and is tried afresh after the backoff (see `Reading::Refused`).
+        if answer.is_none() && matches!(slot.as_ref(), Some(Reading::Bands(_))) {
+            *slot = Some(Reading::Refused(Instant::now()));
+            return None;
         }
+
+        answer
     })
 }
 
 thread_local! {
-    /// The capture the thread the bubble is drawn on has, opened on the first ask and never asked
-    /// for again (see `Reading`).
+    /// The capture the thread the bubble is drawn on has, opened on the first ask and re-opened
+    /// after a refusal's backoff (see `Reading`).
     static CAPTURE: RefCell<Option<Reading>> = const { RefCell::new(None) };
 }
 
 /// What this thread has to say about the capture: the stream it has opened, or that the machine
 /// has refused one.
 ///
-/// The refusal is remembered for the life of the thread, which is the opposite of what the meter
-/// above does with its own slot — and the two failures are not the same kind. An endpoint missing
-/// today can be plugged in by tomorrow: the walk that finds it is worth repeating and costs
-/// nothing. A capture of this process's own sound is either something this Windows does at all or
-/// something it has never heard of (see `open_capture`), so asking again thirty times a second
-/// would be an activation and a device walk per repaint, for the same nothing.
+/// The refusal is remembered for `ENDPOINT_RETRY`, which is the opposite of what the meter above
+/// does with its own slot — and the two failures are not the same kind. An endpoint missing today
+/// can be plugged in by tomorrow: the walk that finds it is worth repeating and costs nothing. A
+/// capture of this process's own sound is either something this Windows does at all or something
+/// it has never heard of (see `open_capture`), so asking again thirty times a second would be an
+/// activation and a device walk per repaint for the same nothing — but asking again after a pause
+/// is how a resume or a device change finds one.
 enum Reading {
     /// The stream, and the window the bands are read from (see `Bands`).
     Bands(Bands),
-    /// The machine will not have it, and will not have it the next time either.
-    Refused,
+    /// The machine refused one at this instant; the next attempt is after `ENDPOINT_RETRY`.
+    Refused(Instant),
 }
 
 /// A running capture of this app's own sound, and the window the bands are read from.
