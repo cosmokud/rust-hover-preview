@@ -62,6 +62,9 @@ See [README.md](README.md) for app usage, [docs/tray.md](docs/tray.md) for the t
 If a check fails, fix it before opening a pull request. `rust-toolchain.toml` pins the toolchain, so cargo, rustfmt and clippy answer the same on every machine as they do in CI. `ci.yml` runs on every push and pull request and is those three less the suite — the path gate, the formatter and the linter; `cargo test` runs in `manual-ci.yml`, started by hand from the Actions tab.
 
 `pwsh -File scripts/verify.ps1` runs the checks in one command: `-Fast` for the compile-and-targets loop, `-Pure` for a session with no desktop, `-Filter <name>` for one test, and `-NoTest` for a change the suite has nothing to say about.
+
+To start a release cycle, `pwsh -File scripts/bump-version.ps1` bumps the patch version in `Cargo.toml` and `Cargo.lock` and opens a `## [X.Y.Z] - Unreleased` section in `CHANGELOG.md`; `-Version X.Y.Z` sets another version. The deploy workflow checks the tag against those three files. The script is not interactive, keeps each file's line endings, and writes nothing until all its checks pass.
+
 4. Write a clear commit message in the present tense, for example `Fix preview placement on second monitor` rather than `Fixed...`.
 5. Push your branch and open a pull request against `main`.
 

@@ -13,7 +13,7 @@ To show a preview, the app must read the file you hover or focus in Explorer. Th
 - **Archives:** only the archive's own table of contents is read (capped at 20,000 entries, 64 MB of `.tar.gz` stream, 300 characters per name). Nothing is unpacked. Password-locked tables are shown as locked, never cracked.
 - **Office documents:** the first page is rendered by your installed Microsoft Office, driven locally through COM automation. Documents open read-only, never added to recent files, with macros force-disabled and pop-up dialogs suppressed (Office's own settings are restored afterwards). A document that refuses — password, repair dialog, Protected View — is left alone and not retried for 2 minutes.
 
-Files stored only online (OneDrive, SharePoint, Dropbox placeholders) are **skipped on purpose**: the app checks file attributes, not content, so a hover never starts a download or costs metered data.
+Files stored only online (for example, OneDrive, SharePoint, Dropbox, Google Drive or MEGA placeholders) are **skipped on purpose**: the app checks the Windows cloud file attributes (`FILE_ATTRIBUTE_OFFLINE`, `FILE_ATTRIBUTE_RECALL_ON_OPEN` and `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`), not content, so a hover never opens a placeholder, starts a download, or costs metered data. Files whose content is already on your PC — including files in a cloud folder that you downloaded or keep offline — preview normally. Detection is attribute-only: a provider that exposes online-only files without these attributes is not identified as a placeholder.
 
 Password-protected PDFs are skipped. Encrypted archives are listed as encrypted. Nothing bypasses a password, and no password is ever stored.
 

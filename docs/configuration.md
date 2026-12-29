@@ -185,6 +185,9 @@ wordcraft_path=
 hdr_exposure=0
 hdr_tone_map=reinhard
 spinner_delay_ms=250
+
+; Exclusions
+excluded_extensions=
 ```
 
 ## Here's what this .INI does:
@@ -204,6 +207,8 @@ spinner_delay_ms=250
 
 ### Where previews happen
 
+- Desktop icons need no switch of their own: with the app's preview gates on (`preview_enabled`, **Preview Mode**, **Trigger Key**), a desktop icon previews and pins like a file in a folder. Only while `View → Show desktop icons` is on; with the icons hidden there is no list to read a row from and the desktop is no listing at all.
+
 - `browse_dialog_preview_enabled`: whether a preview is made in a standard Windows Open/Save browse dialog — the Common Item Dialog another program draws for itself. Default `true`; off, a dialog is no listing and behaves as it did before one was. Written by **Preview Settings → General → Enable in Browse Dialogs**.
 - `everything_previews`: whether a preview is made in voidtools Everything's result window, hovered or walked with the keyboard. Default `true`; a search spans folders, so a row whose columns show no folder path answers nothing. Written by **Preview Settings → General → Enable in Everything**.
 - `q_dir_previews`: whether a preview is made in Q-Dir's four panes, each read from its own list and the folder its address box shows, with the keyboard's pane taken from the focus Q-Dir gives it. Default `true`. Written by **Preview Settings → General → Enable in Q-Dir**.
@@ -221,7 +226,7 @@ spinner_delay_ms=250
   - A name two sections hold belongs to the earlier kind, so the kind decides which switch applies to it.
   - A name the text lists hold is still refused while `text_dont_preview_secrets` is on, the lists being a question about names and that setting a question about what the name holds.
 - Which engine plays a sound is the machine's answer rather than a setting: the media engine Windows has is asked first and an installed FFmpeg second.
-- `excluded_extensions`: extensions that are **never previewed**, comma-separated and without leading dots, written by hand under its own `; Exclusions` heading in `config.ini` (default empty). It outranks everything else: every kind's `extensions` list, every custom preview preset, and the file's own content — a `.zip` named here is not previewed however the `[archive]` list or a preset spells it. An entry with a dot matches the end of the whole file name (`tar.gz`), the way the archive list's names are read.
+- `excluded_extensions`: extensions that are **never previewed**, comma-separated and without leading dots, written by hand under its own `; Exclusions` heading in `config.ini` (default empty, no tray row). It outranks everything else: every kind's `extensions` list, every custom preview preset, and the file's own content — a `.zip` named here is not previewed however the `[archive]` list or a preset spells it, and an excluded file is answered as foreign before it is opened or probed. Entries are read like the archive list (`archive_formats::claims_in`): an entry with a dot matches the end of the whole file name (`tar.gz`), case is folded, a leading dot is accepted, entries that are not extensions are dropped and duplicates are removed. The hand-typed alias `exclude_extensions` is accepted on read and rewritten as `excluded_extensions`; an older `config.ini` without the key is rewritten with it empty. **Reset Settings** keeps the list as written, and its dialog does not offer it.
 
 ### Custom previews
 

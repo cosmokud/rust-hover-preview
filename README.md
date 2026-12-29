@@ -40,7 +40,7 @@
 
 ## Overview
 
-Rust Hover Preview is a free, open-source Windows 11 File Explorer preview utility inspired by **QTTabBar** and **QuickLook** — and a lightweight native alternative to **PowerToys Peek**. Hover over any file in **Windows 11 File Explorer**, **Open/Save Browse Dialogs**, **voidtools Everything** search results, **rustyfiles**, **Arke**, or other GPUI applications (or navigate with the keyboard) for an instant preview without opening a separate app, or press `Space` or middle-click to pin it into its own movable, resizable window.
+Rust Hover Preview is a free, open-source Windows 11 File Explorer preview utility inspired by **QTTabBar** and **QuickLook** — and a lightweight native alternative to **PowerToys Peek**. Hover over a file in File Explorer (or navigate with the keyboard) for an instant preview without opening a separate app, or press `Space` or middle-click to pin it into its own movable, resizable window.
 
 Built in native Rust with no Electron overhead and no code injection into File Explorer, it stays light on idle CPU, runs per-user with no admin rights required, and configures cleanly from the system tray menu or a plain `config.ini`.
 
@@ -48,14 +48,14 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ## Features
 
-- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, **Desktop icons**, Open/Save **Browse Dialogs**, **voidtools Everything** search results, **Q-Dir** panes, **rustyfiles**, **Arke**. Hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays.
-- **Pin previews with Space or middle-click:** Turn any preview into a movable, resizable window of its own — always on top by default, with a taskbar button either way, **Minimize to Bubble** or **Minimize to Taskbar** (live preview + media buttons), **Detach Window** to keep multiple previews open (each with its own Always on Top and volume), folder navigation, a caption that can say the file's own details after its name (**Information → Verbosity → Pin Mode**), **Full Mode** for documents (whole Word, Excel and PowerPoint documents included), and interactive PDF/text/audio controls, with a pinned archive worked in as a searchable page of text.
+- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, **Desktop icons**, Open/Save **Browse Dialogs**, and **voidtools Everything** search results. Hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays. Also works on other supported file managers — see [Where Previews Work](#where-previews-work) for the full list.
+- **Pin previews with Space or middle-click, like QuickLook:** Turn any preview into a movable, resizable window of its own — always on top by default, with a taskbar button either way, **Minimize to Bubble** or **Minimize to Taskbar** (live preview + media buttons), **Detach Window** to keep multiple previews open (each with its own Always on Top and volume), folder navigation, an optional caption via **Tray → Information**, **Full Mode** for documents (whole Word, Excel and PowerPoint documents included), and interactive PDF/text/audio controls, with a pinned archive worked in as a searchable page of text.
 - **Broad format coverage out of the box:** Previews images, videos, audio, ebooks, PDFs, Office documents, design files (PSD, AI, Figma, Sketch, XD), syntax-highlighted text and code, archives, camera RAW, vector drawings (SVG, EPS, WMF/EMF), fonts, and 3D models.
 - **Flexible scaling & placement:** Independent sizing (fit-to-screen, percentage-based, or 25%–400% native scale) across all 11 file categories, **Best Position** vs **Follow Cursor** with filename avoidance, and **Bypass Placement** to size against the whole screen.
 - **Lightweight native tray app & plain `config.ini`:** System tray controls alongside a hand-editable `config.ini`; DPI-aware, single-instance, sleep/resume resilient, and light on idle CPU.
-- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, ONLYOFFICE, the ArtCraft trio (WordCraft, GridCraft, DeckCraft), Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled.
+- **Plugs into what you already have:** Built-in decoders and Windows codecs cover everyday formats; ImageMagick, FFmpeg, mpv, LibreOffice, ONLYOFFICE, the ArtCraft trio (WordCraft, GridCraft, DeckCraft), Microsoft Office, WebView2, PeaZip, Calibre, f3d, and the Windows PDF engine extend support where installed — nothing bundled. See [Preview Engines](#preview-engines) for what each one adds.
 - **Custom preview with your own programs:** Open `Tray → Custom Preview → Edit` to map any file extension to a program of your choice — with your own arguments and path spelling, how far it may walk into the program's processes, which of its windows is the picture, and an optional forced placement — preview that window live on hover with its own scaling and volume, and open or promote it cleanly when pinned.
-- **Privacy-first & safe by default:** Local-first with zero telemetry, skips OneDrive/SharePoint/Dropbox online-only placeholders without downloading, and blocks `.env`, SSH keys, and other secret files by default — see [Privacy](#privacy).
+- **Privacy-first & safe by default:** Local-first with zero telemetry, skips online-only cloud placeholders marked by Windows' cloud attributes (OneDrive, SharePoint, Dropbox, Google Drive, MEGA and others) without downloading, and blocks `.env`, SSH keys, and other secret files by default — see [Privacy](#privacy).
 
 ## Supported Formats
 
@@ -69,7 +69,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ### Videos
 
-For video, **mpv is highly recommended**: it carries its own decoders, decodes on the graphics card, and draws embedded tracks and sidecar `.srt` subtitles itself. The media engine Windows ships only decodes what Windows ships — video codecs such as HEVC, VP9 and AV1 come as separate Store extensions, and **Windows 11 24H2 and later removed the AC-3/E-AC-3 audio decoders** — so a video whose audio track is one Windows lacks previews on the native engine as the **picture alone, silently**, when no fallback player is installed. With mpv installed, the default engine plays such a video through mpv and keeps its sound; with only FFmpeg's player installed, the media engine's failure is handed to FFmpeg's player, which also decodes AC-3/E-AC-3 and keeps its sound.
+For video, **mpv is highly recommended** — see [Optional: Enable Video Preview with mpv](#optional-enable-video-preview-with-mpv).
 
 | Engine                                                                                                                                                           | `config.ini`           | Default extensions                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -116,8 +116,6 @@ A secret or credential file is never previewed while **Don't Preview Secret File
 | Microsoft Office; [ONLYOFFICE or the ArtCraft trio](#optional-enable-onlyoffice-or-artcraft-for-office-documents) where picked in the tray; falling back to [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice) where none is | `[office]`   | doc, docm, docx, dot, dotm, dotx, pot, potm, potx, pps, ppsm, ppsx, ppt, pptm, pptx, xls, xlsb, xlsm, xlsx, xlt, xltm, xltx                                                                                                                                                                                                                                                                                                     |
 | [LibreOffice](#optional-enable-coreldraw-and-other-documents-libreoffice)                                                          | `[libre]`    | 123, 602, abw, cdr, cgm, cmx, cwk, dbf, dif, dxf, fodg, fodp, fodt, gnm, gnumeric, hwp, key, lwp, mcw, met, mw, numbers, odb, odc, odf, odg, odm, odp, ods, odt, oth, otg, otm, otp, ots, ott, pages, pcd, pct, pcx, pdb, pm6, pmd, psw, pub, ras, sda, sdc, sdd, sdw, slk, stc, std, sti, stw, svm, sxd, sxg, sxi, sxm, sxw, vdx, vsd, vsdm, vsdx, vstx, wb2, wk1, wk3, wk4, wks, wpg, wq1, wq2, wpd, wps, wri, xlw, zabw, zmf |
 
-A pinned document opens whole in Full Mode's Chromium viewer where its engine can convert it whole: Microsoft Office exports the whole Word, Excel or PowerPoint document for a pin (Excel through its print pipeline, so a machine with no printer keeps the first page), while its hover stays the condensed first page.
-
 ### Vector
 
 | Engine                                                                                                    | `config.ini` | Default extensions                                         |
@@ -141,6 +139,42 @@ A pinned document opens whole in Full Mode's Chromium viewer where its engine ca
 | Engine                                                                              | `config.ini` | Default extensions                                                                                                                                                                                                                                                                                                                            |
 | ----------------------------------------------------------------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [f3d](#optional-enable-3d-models-f3d), which draws a scene into a window of its own | `[f3d]`      | 210, 3ds, 3mf, abc, amf, bin, bpf, brep, cdf, csd, dae, dxf, ex2, exo, fbx, fcstd, glb, gltf, gml, ifc, iges, igs, las, laz, mdl, mha, mhd, nc, ncdf, nhdr, nrrd, obj, off, p21, pic, ply, pts, ptx, qi, sbet, slpk, splat, spz, step, stl, stp, stpnc, usd, usda, usdc, usdz, vdb, vrml, vti, vtk, vtkhdf, vtm, vtp, vtr, vts, vtu, wrl, xbf |
+
+## Where Previews Work
+
+Previews work in these places. Each named switch is under **Preview Settings → General** in the tray.
+
+| Place | How it works | Switch (default) |
+| :--- | :--- | :--- |
+| **Windows 11 File Explorer** | Pointer hover, keyboard focus and selection, type-ahead, `Update Preview` follow | Follows **Preview Mode**; no separate switch |
+| **Desktop icons** | Desktop icon list; only while `View → Show desktop icons` is on | Follows **Preview Mode**; no separate switch |
+| **Open / Save dialogs** | Standard Windows Open/Save dialog | **Enable in Browse Dialogs** (on) |
+| **voidtools Everything** | Result list rows | **Enable in Everything** (on) |
+| **Q-Dir** | Each pane's own file list | **Enable in Q-Dir** (on) |
+| **rustyfiles** | UI Automation; active pane only | **Enable in rustyfiles** (on) |
+| **Arke** | UI Automation, with Arke's own API as fallback | **Enable in Arke** (on) |
+| **Other GPUI apps** | UI Automation where the app shows a file path (for example, Zed) | **Enable in GPUI App** (off) |
+
+## Preview Engines
+
+Previews use built-in decoders first, then a locally installed engine where one is available. Nothing extra is bundled with the app.
+
+| Engine | What it adds | Where it comes from |
+| :--- | :--- | :--- |
+| **Built-in decoders** | Common images, text and code, archive tables of contents, and comic containers | Built into the app |
+| **Windows codecs** | Everyday video and audio; optional Store extensions add more codecs, HEIF/AVIF/JPEG XL/WebP images, and camera RAW | Windows, plus optional Microsoft Store extensions |
+| **ImageMagick** | Camera RAW and extra picture formats (`[magick]`) | Optional install |
+| **FFmpeg** | Extra video and audio formats Windows does not decode, and the fallback video player (`[ffmpeg]`) | Optional install |
+| **mpv** | Recommended video player with hardware decoding and built-in subtitle support | Optional install |
+| **LibreOffice** | CorelDRAW and other extra document formats, and Office fallback (`[libre]`) | Optional install |
+| **ONLYOFFICE** | Office documents when picked in the tray | Optional install |
+| **ArtCraft trio** (WordCraft, GridCraft, DeckCraft) | Word-processing documents, workbooks, and presentations when picked in the tray | Optional install |
+| **Microsoft Office** | Word, Excel, and PowerPoint previews; Full Mode export for pinned documents (`[office]`) | Installed Microsoft Office |
+| **WebView2** | SVG, font specimens, HTML pages when **Render HTML** is on, and the interactive pinned PDF viewer | Windows / WebView2 runtime |
+| **PeaZip** | Niche archive listings (`[peazip]`) | Optional install |
+| **Calibre** | Ebook conversion to PDF before preview (`[calibre]`) | Optional install |
+| **f3d** | 3D models in a window of its own (`[f3d]`) | Optional install |
+| **Windows PDF engine** | PDF first-page hover previews; pinned PDFs use WebView2 | Windows |
 
 ## Installation
 
@@ -345,7 +379,7 @@ See [docs/tray.md](docs/tray.md) for every row in the tray menu and what each on
 
 ## Configuration
 
-See [docs/configuration.md](docs/configuration.md) for every `config.ini` setting, the file's default contents, and the names that are gone.
+See [docs/configuration.md](docs/configuration.md) for every `config.ini` setting, the file's default contents, and the names that are gone. For example, `excluded_extensions` under `; Exclusions` in `[settings]` is a hand-edited list of extensions that are never previewed, whatever any other list, preset or the file's content says.
 
 ## Languages
 
@@ -373,9 +407,9 @@ Run Rust Hover Preview in the system tray and hover over any file—or move thro
 
 Yes. Rust Hover Preview works in **voidtools Everything** search results, standard Windows **Open / Save As** dialogs, **rustyfiles** and **Arke** out of the box with both mouse hover and keyboard navigation, and either can be toggled in the tray menu. **Enable in GPUI App** (off by default) lets the same reader try any other GPUI application — the Zed editor and programs built on the same UI framework — wherever it exposes a file path to UI Automation.
 
-### How do I preview unsupported file formats in Windows File Explorer?
+### How do I preview unsupported file formats, add or remove formats, and exclude formats?
 
-Open **Tray → Custom Preview → Edit** and map any file extension to a Windows program you already have installed. Rust Hover Preview renders that app's window live on hover (using a lightweight helper hook on the target app to prevent window flashing, with non-hook fallback modes available) and opens or promotes it cleanly when pinned.
+To preview an unsupported format, open **Tray → Custom Preview → Edit** and map its extension to a program you already have installed. To add or remove formats, open **Tray → System → Edit Config.ini** and edit the `extensions=` line in the type's section (`[image]`, `[video]`, `[audio]`, and so on). To exclude formats from previews, edit `excluded_extensions=` under `; Exclusions` in `[settings]`. Lists are comma-separated without dots. Save the file; changes apply without a restart.
 
 ### Can I pin a file preview on top or view multiple previews side by side?
 
@@ -383,11 +417,11 @@ Yes. Press `Space` or middle-click to pin a preview into a window of its own (al
 
 ### Can I prevent accidental hover previews or pause them temporarily?
 
-Press `F7` anywhere to throw the switch **Preview Mode** and **Toggle Key** name — previews, pins, or both — or set **Preview Mode** itself (Both, Hover Preview + Promotion, Hover Preview Only, Pin Mode Only) just below **Pin Mode** in the tray. Enable **Trigger Key (`Alt`)** under **Preview Mode** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames.
+Press `F7` anywhere to throw the switch **Preview Mode** and **Toggle Key** name — previews, pins, or both — or set **Preview Mode** itself (Both, Hover Preview + Promotion, Hover Preview Only, Pin Mode Only) just below **Pin Mode** in the tray. Enable **Trigger Key (`Alt`)** under **Preview Mode** so previews only appear while holding `Alt` (or stay hidden while holding it). You can also add a **Hover Delay** or set **Placement** to avoid covering filenames, or list extensions you never want previewed in `excluded_extensions` in `config.ini` (see [What can preview](docs/configuration.md#what-can-preview)).
 
-### Does it require administrator privileges or download OneDrive cloud files?
+### Does it require administrator privileges or download cloud files?
 
-No. It installs and runs for your account only — no administrator rights needed, nothing is injected into Explorer, and files that exist only in the cloud (OneDrive, SharePoint, Dropbox) are skipped rather than downloaded; secret files like `.env` and SSH keys are blocked by default too. If you ever want it to start as an administrator, that's an optional tray setting (**Run as Administrator**); even then, files still open in your normal programs as you, not as an administrator.
+No. It installs and runs for your account only — no administrator rights needed, nothing is injected into Explorer, and files that exist only in the cloud (placeholders marked with Windows' cloud attributes, such as OneDrive, SharePoint, Dropbox, Google Drive and MEGA) are skipped rather than downloaded; secret files like `.env` and SSH keys are blocked by default too. If you ever want it to start as an administrator, that's an optional tray setting (**Run as Administrator**); even then, files still open in your normal programs as you, not as an administrator.
 
 ## Build from Source
 
@@ -414,7 +448,7 @@ See [TODO.md](TODO.md) for planned work, known bugs, and other issues.
 
 ## Privacy
 
-Rust Hover Preview is local-first: previews work without an internet connection, and the only network request is an update check, which runs at startup, on every opening of the tray menu and once per `update_check_hours` hours (six by default, the one period both update switches share), never while `Check for Updates` is switched off — or, where you have turned `Silent Auto-Update` on, the installer of the release a check finds, run without asking but only while the app is idle: nothing pinned, no preview on screen and no menu or dialog open, so nothing of yours is ever closed by it. There is no telemetry, analytics, ads, accounts, or crash reporting; it reads only the item you hover or focus in Explorer, locally and only for enabled preview types, and cloud-only placeholders are skipped on purpose while password-protected files are never bypassed. Settings and themes live under `%APPDATA%\rust-hover-preview`; optional previews use locally installed mpv, FFmpeg, LibreOffice, or ImageMagick when available, plus Microsoft Office, Windows' own media engine, and the Windows PDF engine; caches are bounded by `config.ini` — decoded images stay in memory, while the page an engine drew for a document is kept as a file under the temp folder, where Windows is free to clear it. See [PRIVACY.md](PRIVACY.md) for full details.
+Rust Hover Preview is local-first: previews work without an internet connection, and the only network request is an update check, which runs at startup, on every opening of the tray menu and once per `update_check_hours` hours (six by default, the one period both update switches share), never while `Check for Updates` is switched off — or, where you have turned `Silent Auto-Update` on, the installer of the release a check finds, run without asking but only while the app is idle: nothing pinned, no preview on screen and no menu or dialog open, so nothing of yours is ever closed by it. There is no telemetry, analytics, ads, accounts, or crash reporting; it reads only the item you hover or focus in Explorer, locally and only for enabled preview types, and cloud-only placeholders are skipped on purpose, while files whose content is already on your PC preview normally, and password-protected files are never bypassed. Settings and themes live under `%APPDATA%\rust-hover-preview`; optional previews use locally installed mpv, FFmpeg, LibreOffice, or ImageMagick when available, plus Microsoft Office, Windows' own media engine, and the Windows PDF engine; caches are bounded by `config.ini` — decoded images stay in memory, while the page an engine drew for a document is kept as a file under the temp folder, where Windows is free to clear it. See [PRIVACY.md](PRIVACY.md) for full details.
 
 ## Security
 
