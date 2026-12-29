@@ -106,6 +106,14 @@ const PROCESS_GONE_WAIT: Duration = Duration::from_secs(2);
 /// How often the wait above looks.
 const PROCESS_GONE_POLL: Duration = Duration::from_millis(25);
 
+/// How long a browser tree that has been asked to end is given to actually leave, shared by
+/// the whole tree. `terminate_verified` only requests the end, and a WebView2 profile folder a
+/// browser is still unloading is one the next environment cannot be created over: without a
+/// moment's wait, a hover landing just after a resume let the browser go can fail to start an
+/// environment and leave the engine stood down for `ENGINE_RETRY_AFTER`. Waiting is bounded and
+/// short: a browser that ignores a terminate is not one a longer wait here would help.
+const BROWSER_GONE_WAIT: Duration = Duration::from_millis(500);
+
 // ------------------------------------------------------------------- the job
 
 /// The job every process adopted here is put in, or nothing when one could not be
@@ -904,8 +912,19 @@ fn end_browser_tree(parent: u32) {
         }
     }
 
-    for node in order {
+    for node in &order {
         terminate_verified(node.pid, BROWSER_IMAGE, Some(node.created));
+    }
+
+    // A terminate is a request: give the tree its bounded moment to leave so the profile folder
+    // it was holding is free before the next browser is asked to start over it.
+    let deadline = Instant::now() + BROWSER_GONE_WAIT;
+    for node in &order {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        wait_until_gone(node.pid, Some(node.created), left);
     }
 }
 

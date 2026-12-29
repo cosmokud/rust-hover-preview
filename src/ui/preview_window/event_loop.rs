@@ -532,6 +532,24 @@ pub fn run_preview_window() {
                 // that may no longer be begun.
                 webview_preview::release();
 
+                // The PDF viewer's kept WebView2 environment is a browser child of this same
+                // process, so the hover engine's release above has just ended it too. Left
+                // holding that environment, the PDF viewer would try to make controllers over a
+                // dead browser until its TTL ran out (for good under `Indefinite`): it is let go
+                // of here as well, and the next PDF pin begins a fresh one.
+                crate::engines::pdf_viewer::release();
+
+                // A model kept warm across hovers is a host, a DWM thumbnail registration and a
+                // player that was trusted to still be drawing. A resume can take the GPU device
+                // and the compositor's registrations with it, so it is let go and the next hover
+                // of that model begins a fresh viewer.
+                hover_film_host::release_the_warm_model();
+
+                // The bubble's meter and its process capture were opened on the default output
+                // endpoint before the machine slept; an endpoint that was invalidated with the
+                // suspend must be opened again rather than answered from for the rest of the run.
+                audio_meter::release_endpoints();
+
                 // Re-assert layered window style after DWM restart.
                 // DWM is reinitialized during resume and the layered window's
                 // per-pixel alpha composition surface may need a fresh anchor.

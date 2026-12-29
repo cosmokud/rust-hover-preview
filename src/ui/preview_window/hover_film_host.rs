@@ -531,9 +531,31 @@ pub(super) fn tick_the_warm_model() {
         }
         slot.take()
     };
-    let Some(mut warm) = let_go else {
+    let Some(warm) = let_go else {
         return;
     };
+    let_go_of_the_warm_model(warm);
+}
+
+/// Let go of the model kept warm, if any, without waiting for its TTL: what a resume from sleep
+/// asks for.
+///
+/// **A kept model's picture is a DWM thumbnail registration and a latched "drew" answer**, both
+/// true of the desktop before the machine slept and not something to trust after it — a resumed
+/// compositor and a graphics device that came back do not owe that host or that latch anything.
+/// The player is ended and the host destroyed here; the next hover of the model cold-launches a
+/// viewer, which is the same road a player that ended on its own takes (see `tick_the_warm_model`).
+pub(super) fn release_the_warm_model() {
+    let warm = WARM_MODEL.lock().ok().and_then(|mut slot| slot.take());
+    let Some(warm) = warm else {
+        return;
+    };
+    let_go_of_the_warm_model(warm);
+}
+
+/// End a kept model's player, forget what remembered it, and take its host down with it: the
+/// shared tail of the TTL pass and the resume release (see `tick_the_warm_model`).
+fn let_go_of_the_warm_model(mut warm: WarmModel) {
     note_pin_trace!("warm model let go pid {}", warm.pid);
     let _ = warm.player.kill();
     // The record is forgotten only once the player is confirmed gone: a pid left in the record for
