@@ -69,7 +69,7 @@ pub(crate) fn the_away_flush_is_owed(
 /// for what the predicate takes because the tick has always spoken of the empty screen: passing
 /// it straight through as `something_is_on_screen` inverted the rule, and a process with nothing
 /// on screen then owed nothing while a process drawing a window flushed (see
-/// `the_flush_is_owed_with_nothing_showing` in the tests).
+/// `the_flush_is_owed_when_nothing_is_on_screen_and_not_while_a_window_is_up` in the tests).
 ///
 /// The setting is read from the configuration each time rather than captured, the way every budget
 /// and idle time here is: a row clicked while the machine is away is honoured on the next tick

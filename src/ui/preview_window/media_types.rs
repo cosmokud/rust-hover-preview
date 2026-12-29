@@ -877,7 +877,7 @@ pub(super) fn show_path(show: &PreviewMessage) -> Option<&PathBuf> {
     }
 }
 
-/// The file a pin request is about, if this message is one. A pin is no show: asking for its
+/// The file a pin command is about, if this message is one. A pin is no show: asking for its
 /// file through `show_path` answers nothing, and a check that did so would never promote.
 pub(super) fn pin_request_path(request: &PreviewMessage) -> Option<&PathBuf> {
     match request {

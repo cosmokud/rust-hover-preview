@@ -1188,7 +1188,6 @@ pub fn run_tray(trace: &mut StartupTrace) {
             return;
         };
 
-        // Register window class
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -1200,7 +1199,8 @@ pub fn run_tray(trace: &mut StartupTrace) {
 
         RegisterClassExW(&wc);
 
-        // Register TaskbarCreated message to detect Explorer restarts
+        // `TaskbarCreated` is a registered (not fixed) message ID; Explorer broadcasts it when it
+        // restarts, and the tray window proc re-adds the icon when it sees that ID.
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Release,

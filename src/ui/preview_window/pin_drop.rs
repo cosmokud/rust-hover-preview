@@ -153,7 +153,7 @@ unsafe fn read_dropped_file(drop: HDROP) -> Option<PathBuf> {
 ///
 /// Asked once per window and asked again on every road that makes one, which is what makes it a call
 /// rather than a style written at creation: a window is made once and kept, and a window of the pin's
-/// own is made, hidden, and taken up again (see `pin_real_window_at` and `pin_bubble_window`).
+/// own is made, hidden, and taken up again (see `real_pin_window_at` and `pin_bubble_window`).
 ///
 /// A window that does not say it takes files is a window the Shell refuses the drop at — no cursor
 /// change over it, no message to it, and the drop going to whatever is behind it — which is the whole of

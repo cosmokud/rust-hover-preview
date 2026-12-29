@@ -34,7 +34,8 @@ pub fn run_preview_window() {
 
     let (tx, rx): (Sender<PreviewMessage>, Receiver<PreviewMessage>) = channel();
 
-    // Store sender for other threads to use
+    // Published for every other thread that asks the loop for something (tray commands, hooks,
+    // engine callbacks): they post a `PreviewMessage` here and the loop's `rx` is the one reader.
     if let Ok(mut sender) = PREVIEW_SENDER.lock() {
         *sender = Some(tx);
     }
@@ -42,7 +43,6 @@ pub fn run_preview_window() {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap();
 
-        // Register window class
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -128,7 +128,6 @@ pub fn run_preview_window() {
 
         RegisterClassExW(&menu_class);
 
-        // Create the preview window
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             PREVIEW_CLASS,
@@ -145,7 +144,6 @@ pub fn run_preview_window() {
         )
         .unwrap();
 
-        // Store HWND as isize
         PREVIEW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
         // Track current video path to avoid restarting
@@ -5121,7 +5119,7 @@ pub fn run_preview_window() {
                         // A document with no page rendered for it yet has nothing to
                         // measure but the wait, so its preview is laid out as the
                         // spinner's own box (see `office_preview::measure` and the
-                        // `libre` arm of `get_media_dimensions`) and that box is placed
+                        // `libre` arm of `get_media_dimensions_of`) and that box is placed
                         // at the pointer's own corner rather than a preview's way out
                         // beside it: the page it waits for is laid out again by the replay
                         // that arrives with it, so until then the hover is the wait for the

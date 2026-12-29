@@ -522,7 +522,7 @@ fn same_rect(a: &RECT, b: &RECT) -> bool {
 }
 
 /// Whether a listbox's accessible name is the folder it shows: Arke names its file list after the
-/// folder shown (`path_label`), so an item in the list is in that folder's pane and not in the other
+/// folder shown, so an item in the list is in that folder's pane and not in the other
 /// side of a split tab.
 fn list_name_matches_folder(list_name: &str, folder: &Path) -> bool {
     let label = list_name.trim();

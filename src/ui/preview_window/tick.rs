@@ -352,7 +352,7 @@ pub(super) fn spawn_pin_watchdog() {
             }
 
             // The whole of what a road out of a pin does, state and window, from whichever
-            // end is taking it. The state list was made one list by `end_pin_state_guards`;
+            // end is taking it. The state list was made one list by `end_pin_state`;
             // the window work beside it was still written out by hand here, and *this* copy
             // was the one that drifted — it kept the keyboard the pin had claimed, kept the
             // window focusable, and left the walk a caption button had queued to be answered

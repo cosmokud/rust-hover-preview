@@ -278,9 +278,10 @@ pub(super) const EXPLAINED: &[i32] = &[
 
 /// What a combo says about itself, and about one of its values.
 ///
-/// `index` is the value a control's own box shows — one sender, one sentence — and `edit_hint` is what
-/// a run under a combo's list says instead: the same words, read from the same place, so the box and
-/// the list never disagree about what a value is.
+/// `index` is the value a control's own box shows — one sender, one sentence — and `row` is what a
+/// row under a combo's list says instead: the value's own sentence, or the control's whole sentence
+/// when the list has no row selected. Both read the same `Wording` from `editor`, so the box and the
+/// list never disagree about what a value is.
 pub(super) fn combo(id: i32, index: Option<usize>) -> Option<String> {
     let wording = editor(id)?;
     Some(row(&wording, index).to_string())

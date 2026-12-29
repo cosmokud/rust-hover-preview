@@ -1028,7 +1028,7 @@ pub(super) fn pin_hides_chrome(
 ///
 /// The rules the text preview's own region follows are all of this one's: the hook runs inside a
 /// procedure every wheel message on the desktop waits for, so a lock that cannot be taken at once
-/// means the wheel is not ours to take either (see `text_scroll_keep_alive_try`). What it answers is
+/// means the wheel is not ours to take either (see `app::seam::TEXT_SCROLL_REGION`). What it answers is
 /// the *window's* box, which for the kinds this is about is the media's own — the chrome of a
 /// picture is drawn over it rather than in bands around it (see `pin_overlay_chrome`).
 ///
@@ -1325,10 +1325,8 @@ pub(super) unsafe fn ask_default_app_name(path: &Path) -> String {
 /// `what` is the question rather than an argument to be checked here: `ASSOCSTR`'s strings
 /// are the Shell's own vocabulary for "which part of this association do you want", from
 /// the executable to the icon index to a verb and its command line, and asking one of them
-/// is asking the same registry the same way. Two of them are asked here rather than one —
-/// the name a button is written with, and the handler a dialog's answer is read out of (see
-/// `ask_default_handler`) — and the two are not a list to be kept in step, because each is
-/// the only one of its kind and neither is a special case of the other.
+/// is asking the same registry the same way. The only caller today is `ask_default_app_name`
+/// (`ASSOCSTR_FRIENDLYAPPNAME`); `what` stays a parameter because the call is the Shell's.
 ///
 /// Nothing when there is nothing: a file nothing is filed against, a format the machine has
 /// no program for, and a path the Shell will not take are all one answer, and `None` is

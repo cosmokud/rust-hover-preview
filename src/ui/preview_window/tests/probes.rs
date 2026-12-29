@@ -178,13 +178,6 @@ pub(super) fn send_pointer_to(x: i32, y: i32) {
     }
 }
 
-/// Take a step of `(dx, dy)` with a drag that is going, without moving the pointer: a step is
-/// `(where the cursor is) - (the drag's own anchor)`, and the cursor is the one end of that a
-/// stand-in window cannot answer for — `apply_pin_drag` reads `GetCursorPos` itself
-/// (see `PinWindow::pointer`). So the anchor is put a step's travel behind wherever the cursor
-/// really is, the callers' own `apply_pin_drag` measures the step from there, and the hand's
-/// pointer stays where the user's hand left it — which is what a plain `cargo test` owes the
-/// desktop (see `a_border_stroke` in the edges' own tests).
 /// The window the pointer is held by, as a stand-in for the machine's own capture.
 ///
 /// A test window is a stand-in and not a window, so `GetCapture` answers about a desktop the
@@ -229,6 +222,13 @@ pub(in crate::ui::preview_window) fn the_button_is_pressed_now(published: bool) 
     }
 }
 
+/// Take a step of `(dx, dy)` with a drag that is going, without moving the pointer: a step is
+/// `(where the cursor is) - (the drag's own anchor)`, and the cursor is the one end of that a
+/// stand-in window cannot answer for — `apply_pin_drag` reads `GetCursorPos` itself
+/// (see `PinWindow::pointer`). So the anchor is put a step's travel behind wherever the cursor
+/// really is, the callers' own `apply_pin_drag` measures the step from there, and the hand's
+/// pointer stays where the user's hand left it — which is what a plain `cargo test` owes the
+/// desktop (see `a_border_stroke` in the edges' own tests).
 pub(super) fn step_the_pin_drag_by(dx: i32, dy: i32) {
     let at = cursor_screen_point().expect("the pointer is somewhere on the desktop");
     let mut anchored = false;

@@ -16,7 +16,7 @@
 //! disturb.
 //!
 //! Nothing here paints, and nothing here knows what a key is: a move is named (`Motion`), and the
-//! page's key table turns a key into one (see `pin_caret`). That is what lets every move be asked
+//! page's key table turns a key into one (see `text_caret::command_move`). That is what lets every move be asked
 //! of a document in a test with no window behind it.
 
 use super::document::Place;

@@ -4963,7 +4963,7 @@ fn chrome_now(window: HWND, window_mode: CustomWindowMode) -> (i32, i32, i32, i3
 /// smaller ask with that, a shape of its own rather than the box's. Composed into the box as it
 /// stands the picture was letterboxed in the host's background, and grown to the size it took the
 /// hover was the window's shape rather than the file's. So the window is asked for the box's shape
-/// at the smallest size that clears the least it will take (see `the_size_it_took`), and it is
+/// at the smallest size that clears the least it will take (see `the_ask_for`), and it is
 /// composed into the box at exactly that shape (see `the_picture_in`): the hover is the size the
 /// setting says it is and the program's picture fills it, the window being off every display where
 /// it stands.

@@ -3,7 +3,7 @@
 //! `image::imageops::resize` builds a `Rgba32FImage` of `source_width × target_height` — sixteen
 //! bytes a pixel, so a 24-megapixel photograph scaled to a 2160×1440 preview allocates 131.8 MB of
 //! floats to produce an 11.9 MB frame, and a 108-megapixel one 263.7 MB beside its 309 MB decode
-//! (see `research-image-ram.md`). What is kept here is the same Triangle filter, the same weights,
+//! (measured). What is kept here is the same Triangle filter, the same weights,
 //! the same two passes in the same order and the same f32 accumulation and rounding, walked one
 //! target row at a time: the vertical pass of a row is held in one `source_width × 4` f32 row
 //! buffer (96 KB for a 6000-pixel-wide photograph) and the horizontal pass writes straight into

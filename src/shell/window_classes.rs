@@ -1253,7 +1253,7 @@ mod tests {
     }
 
     /// **The class of a dialog is not the setting, and the setting is what decides whether a preview
-    /// is made in one.** `listing_class_matches` keeps answering for a `#32770` file dialog whatever the
+    /// is made in one.** `file_dialog_class_matches` keeps answering for a `#32770` file dialog whatever the
     /// switch says — it is asked from a `WH_MOUSE_LL` callback, which may take no lock, and Explorer's
     /// own reading of the desktop must not change under a setting — so the gate is `a_listing_is_previewed`,
     /// which reads the published fact beside the class (see `app::seam::BROWSE_DIALOG_PREVIEWS`).

@@ -1298,7 +1298,7 @@ struct PagePutBack {
 
 impl PagePutBack {
     /// A real page written into the temp folder and loaded the way a pin loads one, because where a
-    /// page can be scrolled to is its own document's answer (see `page_lines`).
+    /// page can be scrolled to is its own document's answer (see `scrollable_lines`).
     fn put(text: &str, name: &str, width: u32, height: u32) -> Self {
         let media = CURRENT_MEDIA.lock().ok().and_then(|mut media| media.take());
         let holding = TEXT_PREVIEW_HOLDING.swap(true, Ordering::AcqRel);
@@ -1788,7 +1788,7 @@ fn a_cold_pin_is_the_load_the_wait_or_nothing_by_what_the_file_owes() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A pin request names its file where a show names its, and the two are not interchangeable.**
+/// **A pin command names its file where a show names its, and the two are not interchangeable.**
 /// The cold press's promotion check compares the request `pin_what_is_on_screen` hands back
 /// against the file the press named, and that request is a `Pin`: asked through `show_path` it
 /// answers nothing, the promotion never fires, and the synthetic hover stands frameless where

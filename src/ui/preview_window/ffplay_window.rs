@@ -947,7 +947,7 @@ const A_FILMS_WINDOW_CLASS: &str = "mpv";
 /// **Measured on the ffplay this app launches (9.0.2, SDL2)**: the window exists hidden at 640x480
 /// 50–70ms into the launch, is styled while hidden at 195–285ms, and is shown by the player at
 /// 250–340ms as a 2560x1440 window. `STARTUPINFO`'s `SW_HIDE` is ignored by it, so hiding it has to be
-/// this app's call rather than the launch's (see `hide_the_ffplays_window_before_the_show`).
+/// this app's call rather than the launch's (see `style_the_window_before_the_show`).
 const SDL_FILMS_WINDOW_CLASS: &str = "SDL_app";
 
 /// The class a *film's* window wears for the player this app last began: **mpv's for mpv and SDL's for

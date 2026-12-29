@@ -58,7 +58,7 @@ pub(super) fn focused_row(resolver: &mut ItemResolver, frame: isize) -> Option<L
 /// Whether the Everything frame's keyboard focus is in its result list — the rows — rather than
 /// its search box or another control of its own chrome. Asked only where a row is read for the
 /// `In-Focus Only` question, which must not take a caret in the search box for an item focused
-/// in the listing (see `a_listing_item_is_focused`).
+/// in the listing (see `listing_item_focused`).
 pub(super) fn the_keyboard_is_in_the_list(frame: isize) -> bool {
     let frame = HWND(frame as *mut core::ffi::c_void);
     let Some(list) = the_list_in(frame) else {

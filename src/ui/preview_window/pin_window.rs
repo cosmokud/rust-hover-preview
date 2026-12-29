@@ -1,6 +1,6 @@
 //! The pin's lifecycle in one value, and the window a road out of it acts on.
 //!
-//! The pin's *state* had one teardown before this (`end_pin_state_guards`); its *window* work
+//! The pin's *state* had one teardown before this (`end_pin_state`); its *window* work
 //! had two, written out by hand at each end, and the watchdog's was the copy that drifted. That
 //! copy kept the pin's pointer and its keyboard, so a pin the watchdog killed for being hung
 //! left a desktop nothing could be clicked on — the same defect ADR 4 records for the state

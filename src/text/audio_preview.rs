@@ -18,7 +18,7 @@
 //! them — the name under the mark, and the facts line over the bar (see [`NameScroll`],
 //! `Card::name_offset` and `Card::facts_offset`). A painted preview of this app's is otherwise
 //! drawn once and held, so the preview loop is what asks for the card again while a sound is
-//! playing (see `repaint_audio_card`).
+//! playing (see `MediaData::refresh_audio_card`).
 //!
 //! The card carries its own controls when it is the card a pinned window is showing: the three
 //! buttons at the left of its bar row, the bar itself, the volume button at the bar's right, and

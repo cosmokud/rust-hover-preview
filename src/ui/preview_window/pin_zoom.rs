@@ -393,7 +393,7 @@ pub(super) fn home_share(overhang: f32, window: f32) -> f32 {
 /// The swing a bounce has the image at by the time `at` of it has passed, as a factor on the offset the
 /// image is being brought home from:
 /// - Phase 1: for `at < move_duration`, smoothly glides from offset (1.0) to center (0.0).
-/// - Phase 2: if gated on, swings subtly past center to `-power` and snaps back to 0.0 over `bounce_speed`.
+/// - Phase 2: if gated on, swings subtly past center to `-power` and snaps back to 0.0 over `pin_zoom_bounce_speed_seconds()`.
 fn bounce_swing(at: f32) -> f32 {
     let move_duration = pin_zoom_bounce_seconds();
     if at <= 0.0 || move_duration <= 0.0 {

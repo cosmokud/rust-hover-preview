@@ -1902,10 +1902,10 @@ fn a_page_is_a_picture_the_wheel_zooms_and_a_card_or_an_engines_window_is_not() 
 
 /// A page of text that fits the box it is drawn in is still a page a reader can resize: `Ctrl` and a
 /// wheel over a pin is the page's own size, and a page with no scroll left to give Explorer is the
-/// one a reader most has a reason to enlarge (see `text_size_keep_alive_try`).
+/// one a reader most has a reason to enlarge (see `TEXT_SIZE_REGION`).
 ///
 /// A page that *does* scroll is reached by the scroll's own region, which is the branch the page's
-/// own tests cover (see `text_scroll_keep_alive_try`); what is asked here is only that the second
+/// own tests cover (see `TEXT_SCROLL_REGION`); what is asked here is only that the second
 /// region answers for a pin whose page has nothing to scroll, and that it answers for a page rather
 /// than for whatever a pin happens to show.
 #[test]
@@ -1998,7 +1998,7 @@ const NOWHERE: i32 = -32000;
 /// `take_up_pinned_window`). `publish_pointer_hold` asked whether the handle it was handed was on
 /// screen, and for the whole life of the pin that window was not: every `POINTER_HOLD_HEARTBEAT_MS`
 /// withdrew the hold — `TEXT_PREVIEW_SCROLLABLE`, the regions and `TEXT_PREVIEW_HOLDING` with it — so
-/// `text_scroll_keep_alive_try` answered nothing and the wheel hook left every notch to Explorer. The
+/// `TEXT_SCROLL_REGION` answered nothing and the wheel hook left every notch to Explorer. The
 /// page never moved under a wheel and a `Ctrl` and a wheel never resized it, while the scrollbar still
 /// dragged, because a drag is a mouse message to the pin's own window and asks no region at all.
 #[test]

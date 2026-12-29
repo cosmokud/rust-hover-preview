@@ -284,7 +284,7 @@ impl CustomPictureWindow {
     }
 
     /// Whether the choice prefers the window made last; the ranking asks this (see
-    /// `select_best_candidate_by`).
+    /// `select_best_candidate`).
     pub fn prefers_the_newest(self) -> bool {
         self == Self::NewestComparable
     }

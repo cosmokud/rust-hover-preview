@@ -1638,7 +1638,7 @@ pub(crate) enum PreviewMessage {
     PinWalkAgain,
     /// The tray's `Restore Pin Mode` row was clicked: the pin that is up is to be brought back over
     /// everything, whatever state it is in — put away as its bubble, minimized into the taskbar, or
-    /// left standing behind the program the user moved on to (see `restore_pinned_preview`).
+    /// left standing behind the program the user moved on to (see `restore_the_pin_from_the_tray`).
     ///
     /// It is a message rather than a call because the pin is the preview thread's: the window it
     /// stands in, the rank it is owed and the caret it is given are all that thread's to ask, and a
@@ -4404,7 +4404,7 @@ pub(crate) fn requeue_one_preview_toggle_press() {
 /// activation Explorer dispatches for a middle press lands after this app's raise as often as before it,
 /// so the band a raise gives back is held for the hand rather than for a duration (see
 /// `pin_lifecycle::A_PRESS_BAND_IS_HELD_FOR`). The run's rather than a window's, because a hand is one
-/// hand and the hook that counts an edge reads it back twice a message (see `the_pin_key_down`).
+/// hand and the hook that counts an edge reads it back twice a message (see `the_pin_key_is_down`).
 pub(crate) static PIN_MAIN_DOWN: RunFact<AtomicU32> = RunFact::of(|facts| &facts.pin_main_down);
 
 /// Whether a key of the pin's own is down right now — a mouse button it is bound to included (see

@@ -1016,7 +1016,7 @@ pub(super) unsafe fn render_pinned_preview_at(hwnd: HWND, x: i32, y: i32) -> boo
 
     // **Whether the surface reached the window**, which is what a caller that is about to show it
     // needs: a window shown without one is the desktop through an empty frame (see
-    // `show_pinned_window` and `the_pin_paint_is_owed`).
+    // `show_pinned_window` and `the_pin_owes_a_paint`).
     let painted = match layered_surface_dc(hwnd.0 as isize) {
         Some(mem_dc) => UpdateLayeredWindow(
             hwnd,

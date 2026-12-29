@@ -227,8 +227,8 @@ fn oriented_image(img: image::DynamicImage, orientation: u8) -> image::DynamicIm
 /// which is what a machine without the engine is answered with, and what a document the
 /// engine cannot read is answered with as well: the planar merged picture Photoshop writes
 /// at the end of a file, decoded by `psd_image`, and the picture a project container, a
-/// CorelDRAW document or a PostScript one holds, read by `project_image`, `cdr_image` and
-/// `eps_image`. Which of those is asked is settled by the file's own header rather than by
+/// CorelDRAW document or a PostScript one holds, read by `project_image` and `eps_image`. Which
+/// of those is asked is settled by the file's own header rather than by
 /// its name, and each hands back the picture decoded into the box the layout planned rather
 /// than at the size it is — which for a layered document can be enormous, and is why the
 /// box is what is asked for rather than the size.

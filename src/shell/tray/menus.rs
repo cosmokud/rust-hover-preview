@@ -162,7 +162,6 @@ unsafe fn try_show_context_menu(hwnd: HWND) -> Option<()> {
 
     populate_context_menu(menu, &snap)?;
 
-    // Get cursor position and show menu
     let mut pt = windows::Win32::Foundation::POINT::default();
     let _ = GetCursorPos(&mut pt);
 

@@ -380,7 +380,7 @@ pub(super) fn stand_the_pending_source_since(since: Option<Instant>) {
 /// anyway, see `make_the_source_invisible`, whose frame-change-and-ask-again is the other half of that
 /// same fact). What is left is where the window is: begun at `OFF_THE_SCREEN` it is on no display's
 /// screen at any moment of its life before this app moves it, and the move is the last step of the
-/// adoption rather than its first (see `bring_the_parked_source_to_its_box`).
+/// adoption rather than its first (see `adopt_the_source`).
 ///
 /// **The size is untouched by this, on purpose.** The film is born at its own size because that is the
 /// picture it is (see `the_box_a_source_is_born_at`), and a film drawn smaller than it is a film drawn
@@ -409,7 +409,7 @@ static SOURCE: AtomicIsize = AtomicIsize::new(0);
 /// replaced from the one this registration was taken with.
 static SOURCE_PROCESS: AtomicU32 = AtomicU32::new(0);
 /// The host whose client area the thumbnail is drawn in, as a number read without the lock by the
-/// host's own erase (see `the_host_shows_a_thumbnail`); settled with the registration below.
+/// host's own erase; settled with the registration below.
 static REGISTERED_HOST: AtomicIsize = AtomicIsize::new(0);
 
 /// The registration, and the box it was last told the picture goes in.

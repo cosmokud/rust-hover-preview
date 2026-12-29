@@ -42,8 +42,8 @@
 ///
 /// `svg` and `svgz` are not entries of this list, though they were while the kind they are under
 /// was called SVG: what draws one is a browser rather than a decoder, so they are entries of the
-/// vector list and are gated — and sized, and drawn over — by that kind; see `vector_formats` and
-/// `svg_preview`.
+/// vector list and are gated — and sized, and drawn over — by that kind; see `DEFAULT_VECTOR_EXTENSIONS`
+/// and `svg_preview`.
 pub const DEFAULT_IMAGE_EXTENSIONS: &str =
     "3fr,apng,ari,arq,arw,avci,avcs,avif,avifs,bmp,cr2,cr3,crw,cur,dcr,dds,dib,dng,erf,exr,\
 exif,ff,fff,gif,hdr,heic,heics,heif,heifs,hif,ico,icon,iiq,jfif,jpe,jpeg,jpg,jxl,jxr,k25,kdc,\

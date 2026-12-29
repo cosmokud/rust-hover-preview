@@ -546,7 +546,7 @@ const READ_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// The most of one reply line that is looked at: mpv writes a reply as one line and a scalar property
 /// is a short one, so a line that does not fit in this is not a reply this app asked for (see
-/// `read_reply`).
+/// `the_answer_to`).
 const REPLY_BYTES: usize = 512;
 
 /// Ask a running mpv where one of its properties stands, and read the one line it answers with.

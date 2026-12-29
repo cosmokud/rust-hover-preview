@@ -4108,7 +4108,7 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
 }
 
 /// An engine this machine has not got cannot be picked: its row is greyed, as the video
-/// engine rows are (see `the_video_engine_rows_are_greyed_where_the_player_is_not_here`).
+/// engine rows are (see `the_video_engine_rows_are_ids_of_their_own`).
 ///
 /// The expectations are this machine's own answers — what is installed here is not
 /// something a test can decide — and the rule asserted is the wiring: the Microsoft Office

@@ -1299,7 +1299,7 @@ pub(super) fn append_playlist_menu(
 /// File` row calls `Jump`, a caption's next press, a forward key — is a random file of the
 /// same kind rather than the one beside it, carrying its check. A hover has no next file,
 /// so the row is the pin's own, and a step back is the file before it either way (see
-/// `set_pin_shuffle`).
+/// `toggle_pin_shuffle`).
 pub(super) fn append_shuffle_item(menu: HMENU, shuffle_id: u16, shuffle: bool, default: bool) {
     append_labeled_item(
         menu,

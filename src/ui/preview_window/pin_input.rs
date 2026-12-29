@@ -405,7 +405,7 @@ pub(super) fn pinned_transport_geometry() -> Option<PinnedTransportBar> {
 
 /// The same bar asked of a pin a reader already has in hand: the readers that paint a menu are
 /// already under the state's lock, and one lock asked twice on one thread is a hang (see
-/// `pin_right_click_opens_menu`).
+/// `pin_right_click_page`).
 pub(super) fn pinned_transport_bar_of(pin: &PinnedPreview) -> Option<PinnedTransportBar> {
     if pin.collapsed || !pin.transport_bar {
         return None;

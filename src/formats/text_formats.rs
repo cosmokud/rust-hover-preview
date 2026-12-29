@@ -11,7 +11,7 @@
 //! the name the lists are written with, which is what makes `gitignore` in the extension list mean
 //! `.gitignore`. And a repository is recognized by files with no extension at all, which is the
 //! second list rather than a first one: `lookup_name` reads a whole file name, and the text gate
-//! asks both (`matches_text_lists`).
+//! asks both (see `routing::named_as`).
 //!
 //! The two rules that are not the shared one are the two that are not about extensions: the text
 //! extension list admits a `#` for `C#`, and the name list admits a dot inside a name. Both live in

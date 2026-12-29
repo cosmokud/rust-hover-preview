@@ -991,7 +991,7 @@ pub struct AppConfig {
     /// is moved by it, and a standing document pin's right-click menu still turns that pin over
     /// by itself.
     pub solo_pin_mode: bool,
-    /// Master switch for custom preview presets; false bypasses all presets so built-in previewers handle files.
+    /// Global switch for custom preview presets: false bypasses every preset so built-in previewers handle all files.
     pub custom_preview_enabled: bool,
     /// Extensions this app never previews, as `excluded_extensions` in `config.ini`: a global
     /// deny list that outranks every kind's `extensions` list, every custom preview preset and

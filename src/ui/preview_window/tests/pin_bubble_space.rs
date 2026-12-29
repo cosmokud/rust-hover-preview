@@ -3259,7 +3259,7 @@ fn the_shells_show_desktop_minimizes_a_pin_that_is_a_window_of_its_own() {
 /// the pin was away is a take-up at the box *that* file's kind asks for, so the window came back at
 /// the box of the file before it while the document standing in its band was placed at the new one:
 /// the WebView2 viewer is a window of its own and it moved, and the chrome around it did not. So the
-/// take-up writes the box into the placement as well (see `give_the_window_the_box_it_will_come_back_at`).
+/// take-up writes the box into the placement as well (see `show_pinned_window`).
 #[test]
 fn a_pin_the_shell_minimized_comes_back_at_the_box_of_the_file_it_is_showing() {
     let _room = the_room_to_itself();

@@ -224,7 +224,7 @@ pub(super) fn fill_band_hit_testable(out: &mut [u8], width: u32, origin_y: u32, 
 /// It is `fill_band_hit_testable`'s claim confined to what is *nothing*: a row of a band is not
 /// always the pin's to claim whole, because a pixel a picture painted is the picture's — so what is
 /// written here is only ever the pixel whose coverage is zero, and a pixel with any coverage at all
-/// is a pixel Windows already hit-tests as this window's (see `claim_the_holes_under_the_strips`).
+/// is a pixel Windows already hit-tests as this window's (see `claim_the_holes`).
 pub(super) fn claim_the_holes(out: &mut [u8], width: u32, origin_y: u32, height: u32) {
     let stride = width as usize * 4;
     if stride == 0 {
@@ -693,7 +693,7 @@ impl MediaData {
             })
     }
 
-    /// Pull newly decoded frames from the shared buffer, then give back the
+    /// Pull newly decoded frames from the decoder's frame queue, then give back the
     /// frames that have already been played.
     ///
     /// Frames are only taken while the retained window has room: the decoder

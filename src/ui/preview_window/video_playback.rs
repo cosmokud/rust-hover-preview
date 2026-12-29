@@ -975,7 +975,7 @@ fn start_video_playback_where(
     // anyway). What it can do is choose where the window is born: begun at `OFF_THE_SCREEN`, the
     // window its player shows is a window of no display's, and the one move later puts it on the box
     // the one placement names — after the source has been adopted and has drawn (see
-    // `pin_film_thumbnail::bring_the_parked_source_to_its_box`).
+    // `pin_film_thumbnail::adopt_the_source`).
     //
     // **The film is still born at its own size, and that is deliberate** (see
     // `pin_film_thumbnail::the_box_a_source_is_born_at`): the picture is never pixelated by being
@@ -2106,7 +2106,7 @@ pub(super) fn settle_pinned_mpv_ontop() {
 
     // **A film in the pin's own host has no band of the desktop's to be told about.** Its window is a
     // child of the pin's, so the pin is the order it stands in and the flag `--ontop` would hold is
-    // not a window the user can see over anything (see `mpv_launch_host`).
+    // not a window the user can see over anything (see `pin_film_host::the_pinned_player_was_begun_in_the_host`).
     if pin_film_host::the_pinned_player_was_begun_in_the_host() {
         return;
     }
@@ -2119,30 +2119,6 @@ pub(super) fn settle_pinned_mpv_ontop() {
     let _ = mpv_ipc::set_ontop(pid, pin_holds_the_front());
 }
 
-/// Put the ffplay window where it belongs and on top of everything, re-discovering and re-asserting
-/// its style by pid so that a window ffplay recreated is styled again rather than inherited.
-///
-/// **A player's window is raised here — and the pin is put back over it with it**, for every film
-/// this app shows, mpv's included (see `place_player_window`, which is where both of those happen).
-///
-/// **This is the one place a player's window is raised, and the volume popup and the pin's
-/// chrome are guarded here rather than by their callers.** That is the whole of the
-/// arrangement: what either one floats over is the media, and the media of a video FFmpeg
-/// plays *is* this window — a popup is drawn over the band, and a strip of the pin's chrome
-/// stands over it in a window of its own, so a raise while either is up puts the film over the
-/// thing the user is looking at. The
-/// tick was guarding the popup here,
-/// which covered the periodic re-assertion and nothing else — a seek, a resize settling and the
-/// first appearance of a pinned player all raise the window from their own call sites, and those are
-/// exactly the moments a popup is most likely to be open, because all three of them are things a
-/// pinned window does while it is being looked at. Guarding here rather than in four places is what
-/// makes it true rather than nearly true.
-///
-/// **What a hold-off refuses is the raise, and never the band.** A player's window that is not on
-/// screen is owed the band whatever is up over it — the band's rows are this app's own transparent
-/// pixels, painted for that window to show through (see `film_band_is_hit_testable`), so one left
-/// hidden is a hole with the desktop standing in it. A window that is not being drawn is not carried
-/// over a strip the pin is showing by being put back (see `put_a_player_that_is_not_on_screen_back`).
 /// What the last pass wrote about the film's window, and the answer it wrote: the raise road is asked
 /// on every tick, and an answer that has not moved is the heartbeat a normal session's trace does not
 /// need (938 of a 114 s run's lines were this family and `host visible`). A line is written where the
@@ -2174,6 +2150,29 @@ fn trace_the_raised_film_with(window: isize, answer: &'static str, line: impl Fn
     note_pin_trace!("{}", said);
 }
 
+/// Put the ffplay window where it belongs and on top of everything, re-discovering and re-asserting
+/// its style by pid so that a window ffplay recreated is styled again rather than inherited.
+///
+/// **A player's window is raised here — and the pin is put back over it with it**, for every film
+/// this app shows, mpv's included (see `place_player_window`, which is where both of those happen).
+///
+/// **This is the one place a player's window is raised, and the volume popup and the pin's
+/// chrome are guarded here rather than by their callers.** That is the whole of the
+/// arrangement: what either one floats over is the media, and the media of a video FFmpeg
+/// plays *is* this window — a popup is drawn over the band, and a strip of the pin's chrome
+/// stands over it in a window of its own, so a raise while either is up puts the film over the
+/// thing the user is looking at. The tick was guarding the popup here, which covered the periodic
+/// re-assertion and nothing else — a seek, a resize settling and the first appearance of a pinned
+/// player all raise the window from their own call sites, and those are exactly the moments a popup
+/// is most likely to be open, because all three of them are things a pinned window does while it is
+/// being looked at. Guarding here rather than in four places is what makes it true rather than nearly
+/// true.
+///
+/// **What a hold-off refuses is the raise, and never the band.** A player's window that is not on
+/// screen is owed the band whatever is up over it — the band's rows are this app's own transparent
+/// pixels, painted for that window to show through (see `film_band_is_hit_testable`), so one left
+/// hidden is a hole with the desktop standing in it. A window that is not being drawn is not carried
+/// over a strip the pin is showing by being put back (see `put_a_player_that_is_not_on_screen_back`).
 pub(super) fn ensure_video_window_topmost(x: i32, y: i32, width: i32, height: i32) -> bool {
     // A collapsed pin has no band on screen, so nothing of the *pin's* is placed — not even the
     // hidden window a hold-off would otherwise put back: that place is a chrome-less film over

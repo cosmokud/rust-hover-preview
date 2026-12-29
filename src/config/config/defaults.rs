@@ -249,7 +249,7 @@ pub fn sanitize_update_check_hours(value: u64) -> u64 {
 /// user choosing a file in one is looking at the same file a folder view shows. Off, it is no
 /// listing at all and the app behaves exactly as it did before the dialog was one — the class the
 /// hook reads stays a dialog's class, and it is the preview that is not made there (see
-/// `listing_class_matches` and `a_listing_is_previewed`).
+/// `file_dialog_class_matches` and `a_listing_is_previewed`).
 pub const DEFAULT_BROWSE_DIALOG_PREVIEW_ENABLED: bool = true;
 /// Whether a preview is made where **voidtools Everything** is showing its results, hovered or walked
 /// with the keyboard.
@@ -364,7 +364,7 @@ pub const DEFAULT_PDF_FULL_MODE: bool = true;
 /// run. Neither answer touches a pin already standing, and a standing document pin's own
 /// right-click menu still swaps that pin into the other mode.
 pub const DEFAULT_SOLO_PIN_MODE: bool = false;
-/// Master switch for user-defined custom preview presets; false routes all files to built-in previewers.
+/// Global switch for custom preview presets: false routes all files to built-in previewers.
 pub const DEFAULT_CUSTOM_PREVIEW_ENABLED: bool = true;
 /// How long the pointer rests on a file before a preview is put up for it, in
 /// milliseconds.

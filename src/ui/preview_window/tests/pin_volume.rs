@@ -1592,7 +1592,7 @@ fn a_wheel_burst_and_a_release_begin_no_player() {
 
 /// The box a wheel notch over the volume control is answered by is published, not resolved: the
 /// wheel hook asks it while `PIN_STATE` is held by the preview thread, which is half of the notches
-/// of a turned wheel falling through to Explorer (see `pin_volume_keep_alive_try` and
+/// of a turned wheel falling through to Explorer (see `publish_pin_volume_region` and
 /// `PIN_VOLUME_REGION`).
 #[test]
 fn a_wheel_notch_is_answered_by_the_volume_box_while_the_pin_state_is_held() {

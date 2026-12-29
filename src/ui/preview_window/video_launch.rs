@@ -41,7 +41,7 @@
 //! Subtitles are a per-frame cost, not a per-start one.
 //!
 //! - The loop's rewind. FFmpeg's player has no key that goes to the beginning of a file, so a loop
-//!   this app gives cannot be given by posting one (see `rewind_launch`).
+//!   this app gives cannot be given by posting one (see `rewind_due`).
 
 use super::media_types::DerivedSubtitles;
 use super::subtitles_wanted;

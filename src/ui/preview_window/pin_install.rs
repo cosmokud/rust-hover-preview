@@ -2719,7 +2719,7 @@ pub(super) fn a_cold_pins_shape(
 /// in that room and centred on it, exactly as the `keeps-its-box` arm of a swap does (see
 /// `pin_update_content`); every other file is fitted into the room by `pin_update_box`.
 ///
-/// The chrome is asked of the file's own kind (see `a_cold_pins_kind`), which is the whole of what makes a
+/// The chrome is asked of the file's own kind (see `a_cold_pins_kind_of`), which is the whole of what makes a
 /// film's box a band short and a picture's not: a take-up's own chrome is read off `CURRENT_MEDIA`, which is
 /// the stand-in this box is measured for.
 #[cfg(test)]

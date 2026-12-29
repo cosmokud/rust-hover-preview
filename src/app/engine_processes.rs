@@ -493,7 +493,7 @@ fn test_folder() -> PathBuf {
 ///
 /// **It is the thread's rather than the process's, and that is the whole of what it is for.** A
 /// test that asks whether the folder holds a file — and one does, because the file's absence is
-/// what proves a record was not written (see `a_record_is_written_once_and_a_forget_is_not_a_write`)
+/// what proves a record was not written (see `state_files_are_rewritten_and_removed_as_records_come_and_go`)
 /// — is asking about a folder no other test may write into. Names for this folder lived in the
 /// environment, which is one value for every thread in the process: a test running beside this one
 /// that records a player of its own (the preview window's swap tests do, through

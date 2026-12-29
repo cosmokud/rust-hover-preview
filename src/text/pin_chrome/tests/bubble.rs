@@ -110,7 +110,7 @@ fn draws_the_bubbles_faces() {
         // scale (`logical_px`).
         let side = (44.0 * dpi as f32 / 96.0).round() as u32;
         // A picture with something in it to lose: a shade per column, which is a picture shown
-        // smaller than it was drawn if anything is (see `picture_pixel`).
+        // smaller than it was drawn if anything is (see `pixel`).
         let picture = (0..side * side)
             .flat_map(|index| {
                 let shade = ((index % side) * 255 / side) as u8;

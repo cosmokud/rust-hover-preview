@@ -90,7 +90,7 @@ pub(crate) enum Outcome {
     /// It is the ordinary answer of an unelevated run whose machine already holds an entry that
     /// asks for elevation — an exe marked *Run this program as an administrator* in its
     /// compatibility properties, or a `run_as_administrator` a file asked for — and what the caller
-    /// does about it is hand the write to an elevated copy of this app (see `the_elevated_helper`).
+    /// does about it is hand the write to an elevated copy of this app (see `raise_to_elevation`).
     NeedsElevation,
     /// The row was asked for an elevated start and the machine refused the task for a reason of its
     /// own: a policy, a broken Task Scheduler, a service that is not running.

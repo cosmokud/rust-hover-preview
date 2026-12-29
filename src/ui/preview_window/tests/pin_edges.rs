@@ -1209,7 +1209,7 @@ fn an_engine_drawn_file_is_given_the_box_its_own_preview_takes() {
 /// specimen at `By Screen 50%` whose bound is its own box is left at that box rather than folded in
 /// half once more (see `pin_update_box`).
 ///
-/// That halving is what was reported: a `ttf` whose hover box was 1080 by 720 came out of a swap
+/// That halving is what was reported: a `ttf` whose measured box was 1080 by 720 came out of a swap
 /// into a pin of the same size as 540 by 360, because the share its kind names was applied on top
 /// of a box that was already the share's own.
 #[test]
