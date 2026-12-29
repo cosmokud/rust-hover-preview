@@ -1,328 +1,319 @@
 # System Tray Menu
 
+`(Default)` marks the value a fresh install uses. The check or radio mark shows the current value.
 
-A setting marked `(Default)` is what an untouched setting would be. The check or radio mark shows what is set now.
+## Enable Preview
 
-- **Enable Preview** — Turn the toggle key's switch on or off: the gate(s) **Preview Mode** and **Toggle Key** name — the hover gate in **Hover Preview Only** / **Hover Preview + Promotion**, the pin gate in **Pin Mode Only**, and whatever target **Both Mode** names. The row names the shortcut that throws the same switch wherever it is pressed — `Enable Preview (F7)` unless `toggle_key` names another key.
-- **Pin Mode** — Everything about pinning, in one place. The pin key is named on **Preview Mode → Pin Mode Only** instead; where `pin_key` holds no alternative that row is plain **Pin Mode Only**.
-  - The pin key (**Mouse3, Space** by default, set by `pin_key`) —
-    - Pressing the key while a preview is up turns it into a window of its own: captioned, movable, resizable, always on top unless **Always on Top** is off, and still there when the pointer leaves.
-    - The caption carries **Previous**, **Next**, **Open With**, and **Open With...**, and, on a document, **Full Mode** between **Next** and **Open With**.
-      - **Previous** / **Next** — Step the pin through the sibling files in the folder it was taken up in, in the order the listing is showing them; step over any one that will not open rather than stopping there.
-      - **Open With** — Opens the file in whatever program Windows has registered for it.
-      - **Open With...** — Asks you to pick one from the list Windows keeps of the programs that could.
-      - **Full Mode** (a document pin only) — Swaps this pin into the other mode where it stands, exactly as the **Preview Mode** / **Full Mode** row at the top of its own right-click menu does, and writes nothing: the setting is left as it stands. It is marked with Lucide's `file-text` and drawn in the same ink and persistent wash as **Always on Top** while the pin holds the document whole in the viewer, faded while it stands as the single page, and names the mode a press switches to while the pointer rests on it (**Preview Mode** while whole, **Full Mode** while the page).
-      - The hand-off buttons name themselves while the pointer rests on them; **Open With** names the program it would use.
-    - A **right-click** on a pinned window opens the pin's own menu (under **Pin Mode → QoL → Plain Right Click Navigates**, a plain right-click navigates instead and the menu is asked for with `Ctrl`+right-click) — the panel a collapsed pin's bubble opens: the hold, **Next File**, **Previous File**, **Pause on Minimize** where the kind plays something, the two picks of where a minimize sends the pin, **To Bubble** / **To Taskbar** to put it away at once, then **Close**. A standing document pin's menu opens instead on **Preview Mode** while **Full Mode** holds the document in the PDF viewer, and on **Full Mode** while it stands as the single page — over a rule, above the walk, from the caption and from the frame alike — and pressing it swaps this pin's mode — leaving this setting exactly as it stands — by ending the pin — closing its window entirely when leaving the whole mode, so the pin that follows stands in a fresh one — and taking the file up again through a hover of it; the menu closes with the press, and the pin comes back in the other mode; a collapsed pin's bubble menu carries no such row, and neither does a pin of another kind; a detached window carries the row live too, through its own process's repin, and nothing of the window changes but itself. A pin's menu carries **Details...** at its foot: a card with the file's general facts (name, folder, size, modified time, type, resolution) and then one section per enabled metadata family the file actually carries — selectable, scrollable text that closes on Escape, Enter or its button. A pinned page carries **Select All**, **Copy**, **Find** and **Find Next** above them, and a sound's card keeps its own menu. A film's title bar is the way to it, since the player's own band takes the clicks in the picture.
-    - A caption the hand has narrowed past the point of saying the file's name leaves the name out, and one narrowed past ten pixels leaves the strip out altogether — a row of window buttons over the top of somebody's picture is not what the strip is for. Both come back as the window is widened.
-    - Its edges resize it; what that does depends on what is inside.
-      - A picture, video, or rendered page keeps its own shape; a document or specimen the browser draws is laid out at its own page box too, so a file picked after it is fitted into that same size.
-      - A document or listing is laid out to whatever box it is given.
-      - A sound's card keeps the size **Audio** names, and a video `ffplay` has is not resized at all.
-    - A picture's caption and bar are drawn over the media rather than in bands around it, and fade in as the pointer arrives; only the strip under the pointer is shown. A document or specimen the browser draws counts as one of these; a page of HTML with **Render HTML** on runs in front of the pin, so its caption keeps its bands.
-    - A wheel over a pinned picture zooms it: the window grows about the picture's middle to the size its scale's fit names, then the picture grows inside the window that has stopped, about the cursor. A wheel back out takes it down the way it came, and a picture the hand has carried off its window comes home over the last of the zoom with a small swing past its place. A film is not zoomed — its picture belongs to its player.
-    - A pinned video carries a transport bar of its own: play/pause, a draggable seek bar, the two clocks, and a volume button.
-      - The wheel over that volume button or the panel it opens turns the level `5%` a notch, and the level glides there rather than jumping.
-      - FFmpeg's player gets the same bar: a seek is a relaunch, and a level is written to that player's Windows mixer session, so the film plays on while the knob turns.
-    - A pinned sound's card carries four buttons of its own: **Previous**, **Play/Pause**, **Next**, and **Volume**.
-      - `Space` holds a sound where it stood and sets it going again from there.
-      - The mark beside the name is a dot the ripples of a beat travel out from: the bass under the sound sends them, and a pause brings them home. Which band they follow is `beat_hz` in `config.ini` — `off`, or a top of band between `20 Hz` and `16 kHz` (`250 Hz` by default). The dot is centred on the name line's own ink, and `audio_mark_offset_y` shifts it up or down from there in pixels (`0` by default, `-100` to `100`).
-      - A click on a sound's bar takes the file to that second.
-      - A **Playlist** band grows under the card from the top row of the card's own menu: the rows of the folder's sounds, in the walk's order, each with its name, what the file says about itself and how long it plays. `Up`/`Down` step the highlight and `Return` plays the row it is on; a press picks a row and a double press shows it; the wheel steps three rows; both ends of the band set its height, and the state and the height are remembered for the rest of the run.
-      - A right-click on the card opens the card's own menu in a panel of its own over the screen: the whole of what a pin does — the two ways out, the file's own playback, then **Shuffle**, **End of File**, **Hover Seek**, and **Pin Mode Seek**.
-        - Below a rule after **Pin Mode Seek**, the card offers **Open in Default App** and **Open With...**, which hand the file over and end the pin the way the card's own two buttons do, and **Open Path**, which opens Windows Explorer on the folder the file is in with the file picked out and scrolled into view, and leaves the card standing and playing. Explorer decides where that window goes: the selection the Shell is asked for carries no display hint, unlike the two hand-offs above it.
-        - A right-click that lands on a row of the playlist band semi-highlights that row, and those three rows are about the file it is the row of rather than about the sound that is playing; a right-click anywhere else names no row and they go back to the file in the card. The mark goes away with the menu.
-    - A pinned text preview comes up in full mode, so it scrolls and its text can be selected and copied.
-      - The caret's keys are the page's only once a press inside it has given it the focus: `Up`/`Down` move it a line, `Left`/`Right` a character, `Page Up`/`Page Down` a screenful, `Home`/`End` the line's two ends, `Ctrl`+`Home`/`Ctrl`+`End` the document's, and `Ctrl` with an arrow moves a word. `Shift` grows the selection and a bare move collapses it.
-      - Until then the page is drawn without a caret and those same keys step the folder, as they do over a picture. A press on the caption gives the focus up again — its walk, its buttons and the empty drag area, and nothing else — without losing the caret, its column or the selection, so a page pressed into again comes back where it was left.
-      - `Ctrl+A` selects all of it; `Ctrl+C` copies what is selected; `F3` takes the page to the next place what is selected appears. Those read the page rather than move a caret in it, and are the page's either way.
-      - `Ctrl` and a wheel steps the page's own text size through the sizes **Text → Font Size** offers; the size rides across a resize and the next file of a walk, and closing the pin gives it up.
-      - A press begins a selection, `Shift` grows it, and a second press takes the word under the pointer; a drag carried past the page's edge scrolls it three lines a tick, a wrapped line copies whole, and **Select All** means the page rather than the screenful.
-      - A page of code keeps a column of line numbers down its left.
-    - A pinned video's transport bar carries a volume of its own, set on the pin; it does not change **Volume → Video** unless that half's **Remember Level** is on. A detached window's volume belongs to that window alone: its knob never writes **Volume → Video** or **Volume → Audio**, and a level moved in the tray or on a normal pin does not reach it.
-    - **Maximize** fits the window to the screen.
-    - **Detach** — **Detach Window** hands the pin to a process of its own, where no Explorer watch of this app's is running: the same file stays on screen and a click, a hover or a key in the listing never reaches it, while everything a pin does — its caption, its buttons, the menus, the bubble and the taskbar button — works there too, `Engine` timers aside. Its own **Detach Window** is drawn faded and answers nothing. As many can stand as you like, all under this app's one taskbar button; closing the app closes every one, and closing one leaves the rest alone. Each detached window has its own volume, independent of the settings and of every other window; a normal pin's volume still changes the setting and the next normal pin as it always did.
-    - A **double-click** puts the window back to the size its kind's scaling setting names and in the middle of the screen it stands on (both halves are switches in `config.ini`: `pin_double_click_reset_size` and `pin_double_click_center`, both on).
-    - **Minimize** puts the window away, either into a round bubble on the desktop that can be dragged anywhere and clicked to bring the window back (a film's bubble keeps showing the film, and holds the frame it stopped on when it is paused; a right-click on the bubble opens its own menu: the same playback rows, then **Pause on Minimize** where the kind behind it plays something, then the ways out; **Play** there gives back a park the collapse made, without waiting for the window), or into the app's own taskbar button — see **Minimize** under **Pin Mode** below.
-    - Clicking the window gives it the keyboard; then the arrow keys step it and `Escape` closes it.
-    - The pin key puts a pin up; pressed again while one is up it closes it, the same close `Escape` and the close button ask for, and a collapsed bubble is brought back instead. How far that second press reaches is **Pin Mode → Shortcuts**' business.
-    - The key is named on **Preview Mode → Pin Mode Only** and can be changed in `config.ini` (`pin_key`).
-  - **Always on Top** (`Enable`) — On by default: a pin stays above every other window. Off, the pin is an ordinary window that other programs can cover — it keeps the place your own clicks gave it. Every pin wears this app's own taskbar button while it is up either way. The mark left of the window buttons is the same switch, and the wheel over such a pin is the pin's only while the pin is the window you are in.
-    - **Shared Across Windows** (off by default) — Whether the switch also reaches a detached window. Off, a window of its own keeps the answer it was detached with, and its own caption mark moves only itself; on, the setting reaches every window of the app. Written `pin_always_on_top_affect_detached_window`.
-  - **Shortcuts** (`Shortcuts (Space, Mouse3)` by default) — The pin key's reach and precedence.
-    - **Global Mode** / **Explorer Only** / **In-Focus Only** (Default) — Where the pin key may answer a pin that does not hold the keyboard. **In-Focus Only** answers a pin that itself holds the keyboard (clicked or dragged into focus), a focused bubble, or a pin following an item focused in the file view of a supported listing in front (**Update Preview → Follow Selection**) — on mouse clicks and keyboard picks alike, so pressing the pin key after selecting another item closes the pin, while a press or focus in the listing's chrome (toolbar buttons, navigation pane, address or search bar, title bar) or in an empty folder does not; **Explorer Only** gives it only while Windows Explorer or another supported file listing (Everything, Q-Dir, a browse dialog where those are enabled) is in the foreground; **Global Mode** lets it answer from wherever you are working. Raising a pin from a hovered file in a foreground listing still works under **In-Focus Only** and **Explorer Only** alike, every mode applies in **Pin Mode Only** and **Both Mode** alike, and a detached window is never reached by any of them.
-    - A rule separates them from **Prioritize Shortcuts** (off by default), which makes the pin key win over a Space shortcut the file on screen has — a video's or a sound's play/pause, or a Chromium document page's own Space scroll. The find bar's and the playlist band's search fields keep typing a space either way.
-    - **Affect Always On Top** — On by default: whether the mode in force also reaches a pin whose **Always on Top** row is on. The three modes share the row; unticked, such a pin is answered only while it holds the keyboard.
-  - **Out of Focus** — What a pin that is up does when it loses focus.
-    - **Nothing** (Default) — The pin stays where it was put, as it always has.
-    - **Close** — The pin is taken down on the tick the foreground moves off it, or on the first mouse press outside every window of it, even if the pin was never clicked into. A pin taken up with the hand still in the listing never held the foreground, so a click on another item or toolbar in Explorer, another program or the desktop closes it too; a key-driven pick in the listing still reaches **Update Preview**. A pin taken up by the pin key is not closed by the press that made it, and a pin collapsed into a bubble or the taskbar, and a detached window, are never closed by it.
-    - **Affect Always On Top** (off by default, greyed unless **Close** is chosen) — Whether **Close** also reaches a pin whose **Always on Top** row is on. The two answers share the row.
-  - **Update Preview** — Whether a pin that is up is shown the file you pick next.
-    - **Follow Selection** — On by default.
-      - A file you click, or one the keyboard selects, is shown where the window already stands, rather than as a second preview beside it.
-      - A file named this way that cannot be shown leaves the window on the file it already had.
-      - Stepping over a file that will not open belongs to the caption's own **Previous** and **Next**, which you pressed.
-      - A sound's card is drawn at the size its **Audio** setting names, in the middle of that box; it follows **System → Theme**, and no longer **Font Size**.
-      - The keyboard half follows Explorer, so it pauses while a pinned window holds the keyboard; click back into the listing and it carries on.
-    - **Move to Top** — On by default (`pin_update_move_to_top`).
-      - A file an update shows also puts the pin at the top of its own band without taking the keyboard from the listing; greyed while **Follow Selection** is off.
-    - **On Hover** — Off by default.
-      - On, the pointer's own hover is one of the ways a pin is told about a file, the way a Quick Look window follows a listing.
-      - Greyed while **Follow Selection** is off.
-  - **Minimize** — Where a window put away by its **Minimize** button goes, and what it does with what it was playing while it is away.
-    - **To Bubble** (Default) — The window collapses into the round bubble on the desktop, which normally leaves no taskbar button; a bubble the desktop's Show Desktop minimizes is stood in for in the taskbar until it is restored.
-    - **To Taskbar** — The window leaves the screen and the app appears in the taskbar as its own button, named for the pinned file and wearing this app's icon; its hover holds the pin — the live picture while the window is up, the frame it went down on once it is away, and **Previous**, **Play/Pause** and **Next** for a film or a sound. Clicking the button brings the pinned window back where it stood, and a right-click closes the window. Every pin wears this button while it is up as well, whatever **Always on Top** says, and a bubble the desktop's Show Desktop minimizes is stood in for here until it is restored.
-    - A window is away either way, so previews stay held back until it is brought back, whichever place the setting names.
-    - What a window put away holds where it is is **Pause on Minimize** at the top of each kind's own **Pin Mode** — one under **Preview Settings → Video**, one under **Preview Settings → Audio** — because what should go quiet while a pin is away is a question about one kind of file.
-  - **Scaling** — What a pin's window does with its size when it swaps files, rather than when it is taken up.
-    - **Until Resized** (Default) — The window keeps the bound it has, so a window pulled to a size stays that size however many files it walks.
-    - **Use Scaling Settings** — The bound is dropped and every swap is laid out afresh at the size the incoming file's kind's scaling setting names.
-  - **Navigation** — What **Previous** and **Next** on the caption step through: four anchors — **Image**, **Video**, **Audio**, **Others**, in that order — each with **All Files** / **Same Category**. The walk is anchored on the first file pinned, so a picture walks pictures while a document walks end to end.
-    - The walk is the pin's own: one playlist spawned when the pin is taken up and stepped along, so a **Previous** is the file the walk came from and the **Next** after it is the file it was interrupted on. A file picked in the listing inside that folder carries the playlist on; one anywhere else starts fresh.
-    - Image, Video and Audio start at **Same Category**, Others at **All Files**.
-    - Both work with **Update Preview** off; they are a thing you pressed, and no setting asks for them.
-    - The arrow keys step the same way, and are asked for by nothing at all — but only once you have clicked the pinned window, which gives it the keyboard. Until you do, the arrows belong to whatever is in front. A pinned page keeps them until a press inside it gives it its caret; from then on they are the caret's, and a press on its caption gives them back to the folder.
-    - `Space` in a pinned sound pauses and resumes it, on the same terms.
-    - `Escape` in a pinned window closes it.
-    - **All Files** — Every file this build can preview, in the folder the pin was taken up in and not any subfolder of it, in the order the Explorer listing is showing them. A video sits beside a sound.
-    - **Same Category** — Only the files of the walk's anchor category: image, video, audio, or the anchor's own kind for Others.
-      - A camera raw is a picture and a book is a document, because that is what you call them.
-      - A kind switched off under **Preview Types**, or one with no engine installed on the machine, is not a step either way.
-      - A file this build *could* preview but that will not open is a step the window steps over rather than one it stops on.
-  - **QoL** — Small tastes for a pin's own hand, under **Navigation**.
-    - **Plain Right Click Navigates** — Off by default: a right-click on a pinned window opens its menu, as it always has. On, a plain right-click navigates instead — the left ninth of the frame walks to the previous file, the right ninth to the next, and the middle toggles between maximized and the box before it — and the menu is asked for with `Ctrl`+right-click. The caption and a title bar always ask for the menu, and so does a sound's whole card, the text of a pinned page or archive listing, and the band of a document handed whole to the PDF viewer; a seek bar keeps its own press, and a 3D model's picture stays the model viewer's. Written `pin_ctrl_right_click_menu`.
-- **Preview Mode** — What this run shows at all, the gate in front of the toggle key's two gates. Changing the mode turns both gates back on.
-  - **Both Mode** (Default) — Hovers and pins, both gates standing under it.
-  - **Hover Preview + Promotion** — Hovers exactly as in **Hover Preview Only**, but the pin key still promotes one: pressed while a hover preview is alive (settled, or still loading — then the moment it settles) it turns that hover into the pin, custom previews included. Pressed with nothing on screen it pins nothing; there is no cold pin in this mode.
-  - **Hover Preview Only** — No pin is taken up, whatever the pin gate holds.
-  - **Pin Mode Only (Space, Mouse3)** — Hovers are never raised by the pointer, whatever the hover gate holds; the pin key names the file under the pointer and pins it. A press with nothing on screen loads the hover that file would have had behind the pin and promotes it the moment it settles, as in every other mode that takes a cold pin, with the cold road kept only as the fallback for a file no hover settles on.
-  - **Trigger Key (Alt)** — The key is named in the item.
-    - **Enable Trigger Key** — Whether the key is watched.
-    - **Affect Pin Mode** — Off by default, and off at the start.
-      - A pinned window is one you put there, so the key that holds back hovers is not read while one is up.
-      - On, holding it brings the pin down along with the previews it stops.
-      - It speaks for **Hold to Disable Preview**.
-    - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the key does.
-  - **Toggle Key (F7)** — What one press of the key turns on and off under the mode: a gate after the mode, kept in the file until pressed again. Greyed while any mode but **Both Mode** stands, there being only the one gate under it to flip — in **Hover Preview + Promotion** the hover gate, so a pin already standing (or detached) stays up through it, but nothing can be promoted while hovers are off, there being no hover anywhere to promote.
-    - **Toggle Both Modes** — Both gates turn together: on, unless both are already on.
-    - **Toggle Hover Preview Only** (Default) — Only the hover gate turns; a pin the mode allows stands through it. Choosing this target under **Both Mode** restores a pin gate that was turned off under another target, which this target could not turn back on and no row would show.
-    - **Toggle Pin Mode Only** — Only the pin gate turns.
-- **Preview Types** — Choose which file kinds can preview: Image, Video, Audio, Text, Ebook, Archive, Document, Vector, Font, Design.
-  - A switch is a switch over behaviour, not over files: the lists deciding which files are previewed are untouched, so switching a kind off and back on restores what was configured.
-  - One switch covers both the original file and the engine-drawn preview.
-    - Camera raw uses **Images**.
-    - A LibreOffice document uses **Document**.
-    - A PeaZip archive uses **Archives**.
-    - A Calibre book uses **Ebook**, as do the app-drawn PDF and comic pages.
-- **Preview Settings** — What each kind's previews are like, below **Preview Types**: one half per kind that has settings beyond whether it previews at all, named for the kind and nothing else. What a film and a sound are heard *at* is the **Volume** submenu below **Background**, since the level is the one question both kinds answer the same way.
-  - **General** — The one question about *where* a preview is made rather than about a kind of file, which is why it hangs above the kinds instead of inside one of them.
-    - **Enable in Browse Dialogs** — On by default: a preview is made where a browse dialog is showing — the Common Item Dialog every program draws for itself, like Chrome's or Notepad's `Ctrl`+`O`, a `Save As`, a folder pick. Off, a dialog is no listing at all and previews behave exactly as they did before one was. Written `browse_dialog_preview_enabled`.
-    - **Enable in Everything** — On by default: a preview is made where voidtools Everything is showing its results, whether the row is hovered or walked with the keyboard, and a row pinned there is the file that row names. A search spans folders, so a row whose columns show no folder path answers nothing. Off, Everything's window is no listing at all and previews behave exactly as they did before one was. Written `everything_previews`.
-    - **Enable in Q-Dir** — On by default: a preview is made in each of Q-Dir's four panes, hovering or walking with the keyboard. A pane's rows are read from its own list and joined to the folder its address box shows, and the keyboard's pane is the one Q-Dir gives the focus to. Off, Q-Dir's windows are no listing and previews behave exactly as they did before one was. Written `q_dir_previews`.
-    - **Enable in rustyfiles** — On by default: a preview is made in rustyfiles, hovered or walked with the keyboard, its rows read through UI Automation. Rows are joined to the active pane's address bar, so a dual-pane window answers only for the active pane; a row whose keyboard selection only its file-list pane exposes is read from that pane's Selection pattern. Off, rustyfiles' windows are no listing and previews behave as they did before one was. Written `rustyfiles_previews`.
-    - **Enable in Arke** — On by default: Arke windows are read through UI Automation, with Arke's own integration API as the fallback where its breadcrumbs cannot be joined (off the hover thread, cached, and rested after silence); a search pane answers for its selected item under the pointer. Off, Arke's windows are no listing and previews behave as they did before one was. Written `arke_previews`.
-    - **Enable in GPUI App** — Off by default: the same UI Automation reader for any other GPUI window — the Zed editor and other programs drawn with GPUI. It is off because the window class is every GPUI window's; a window that exposes no file path answers nothing. Written `gpui_app_previews`.
-  - **Video** — What a film's previews are like: whether a hovered one goes round, and what a *pinned* one does.
-    - **Subtitles** — Whether a film's own subtitle tracks are probed for and copied out at all, which is what **General (Disk)** holds between hovers; `0` there draws a film without them.
-      - Where the engine that will play is mpv the row reads **Subtitles (MPV)** and is not about a copy at all: mpv finds a film's own tracks and the `.srt` beside it and draws them itself, so nothing is extracted and the pinned `T` key does nothing on that route.
-    - **Loop** — On by default: a hovered film goes round at the end of its file. Off, it stops there.
-    - **Pin Mode** — What a *pinned* film does.
-      - **Pause on Minimize** — On by default: a film put away by the **Minimize** button is held where it stood and started again at the second it stopped at when the window comes back, rather than playing on behind a bubble nobody can see.
-      - **Shuffle** — Off by default: whether a forward step of the walk takes a random film of the anchor's kind rather than the one beside it. A step back is the file the walk came from.
-      - **End of File** — What a pinned film does at the end of its file: **Loop** (default), **Pause** (the file left where it ended, the bar and the play button standing there), or **Jump** — the walk's next file, which the **Shuffle** row decides between the file beside it and a random one of the same kind.
-  - **Audio** — The same questions for a sound, and the two places a sound starts: where a hovered one does and where a *pinned* one does.
-  - **Loop** — On by default: a hovered sound goes round at the end of its file. Off, it stops there.
-  - **Seek** — Where in a file a hovered sound starts playing.
-    - **Remember** (`default`) — Picks it up where the last hover left it.
-    - **From the Start** — Always begins at the beginning.
-    - **From the Middle** — Drops it half way in.
-    - **Random** — Anywhere at all.
-    - The remembered positions are kept in a small file under `%TEMP%\rust-hover-preview\audio`, so they survive a restart; nothing is remembered while another mode is chosen.
-    - A video is always played from its beginning.
-  - **Pin Mode** — What a *pinned* sound does.
-    - **Pause on Minimize** — On by default: the sound a pin put away was playing is held where it stood and started again at the second it stopped at when the window comes back.
-    - **Shuffle** and **End of File** — the same two rows as a film's, asked of a sound: a forward step takes a random sound rather than the one beside it, and a file that ends goes round, holds where it stopped, or steps on to the next.
-    - **Seek** — Where in a file a *pinned* sound starts playing: **From the Start** (default), **Remember**, **From the Middle**, or **Random**.
-    - **Playlist** — What the band under a pinned sound's card answers.
-      - **Always Open Playlist** — Off by default: on, a sound taken up pinned comes up with the band under it already open, as if the hand had pressed the card's **Playlist** row. It opens at the height the hand last left it, and a band the hand puts away stays away until the card is taken up again — on another sound, or on the file the walk lands on.
-      - **Camera Follows on Seek** — On by default: a **Next**, a **Previous** or the file an end of file goes on to puts the band's camera on the row it landed on, at the middle of the list and at the nearer end where the list runs out. Off, the band keeps the scroll the hand left it at. A row the band is already showing is not scrolled for either way.
-  - **Text** — What a text preview is painted with: the font size, how Markdown is shown, whether a page of HTML runs, and which files count as text at all.
-    - **Font Size** — `400%` at the top down to `70%` at the bottom. It is a share of the display's own pixel height rather than of its DPI: `125%` takes the same fraction of the screen on a 1440p monitor and on a 4K one, so the 4K display draws the same percentage in more pixels rather than a smaller page. `100%` is anchored at a 1080-pixel-tall screen. Archive listings follow the same size.
-    - **Markdown** — Rendered or Source.
-    - **Render HTML** — Off by default.
-      - On, a `.htm` or `.html` file is previewed as the page it holds rather than as its markup, run by the browser engine.
-      - A page is the one thing previewed as a page rather than as a picture, so it is the one thing that runs, and a page that draws itself with script has nothing to show without a run.
-      - What it may still do is bounded: the frame it is shown in cannot open forms or popups or navigate, and nothing a page links to is fetched.
-      - SVG documents and font specimens, which a browser is handed as an image, are still drawn rather than run.
-      - A running page can be pointed at, clicked into and typed into; a document, a specimen and every other preview still cannot.
-    - Without the engine on the machine it stays a text preview.
-    - **Preview All Extensionless** — Off by default: on, a file with no extension at all (`README`, `notes`, a script a repository left bare) is previewed as text. A bare name says nothing about what is in it — a note, a binary or a key — which is why it is off.
-      - The names list — `LICENSE`, `Makefile`, `.gitignore` and the rest — is read either way.
-      - A folder is never previewed as text, whatever its name looks like.
-    - **Don't Preview Secret Files** — On by default: a secret or credential file is not previewed at all rather than shown as the text it is. `.env` and its variants, `id_rsa`/`id_ed25519`/`credentials` and their suffixed copies, key, certificate, keystore, VPN and password-database extensions, and anything under `~/.ssh`, `~/.aws`, `~/.gcp`, `~/.kube`, `~/.docker` or a coding agent's credential folder.
-      - Public keys (`*.pub`) and the `.env.example`/`.sample`/`.template`/`.tpl`/`.defaults` templates are still previewed, since those are the ones a repository means to be read.
-  - **Image** — **Apply Metadata**, and **Pin Mode**, and the whole of it: **Shuffle**, whether a *pinned* picture's walk takes the next file at random, and **Zoom Background**, the backdrop the band a zoom leaves behind the picture is filled with.
-    - **Apply Metadata** — Six switches, one per metadata family: **EXIF** (`default` on), **IPTC**, **XMP**, **C2PA**, **ICC Color Profile** and **MakerNotes** (the five off by default). A family is read, listed on a pin's **Details...** card and applied to the picture only while its row is checked; the rows are the same six whatever the file is, so the menu never changes shape under the hand. What a family can do to the pixels is short: EXIF's orientation (1–8) turns the picture the way the camera meant it — from XMP where EXIF is off — and an embedded ICC profile is converted to sRGB. Exposure compensation and XMP develop settings are deliberately not applied: already baked into a rendered picture, or a raw developer's recipe for one. The image cache is keyed on the families that can change a pixel, so switching one re-decodes rather than handing back the old frame. Written `metadata_exif`, `metadata_iptc`, `metadata_xmp`, `metadata_c2pa`, `metadata_icc` and `metadata_maker_notes`.
-    - A picture has no level, no end of file and nowhere in it to start, and a hover has no next file, so the shuffle is the one thing a picture answers.
-    - **Pin Mode → Zoom Background** — **Black** (default), **White** or **Checkerboard**: the backdrops that fill the band a hand carries a zoomed picture off its window leaves behind it. The see-through one is not offered, since the band is the window's rather than the file's. Written as `zoom_background`. A picture with a transparent pixel in it keeps what **Background → Image** asks for instead — see-through included — so one meant to show the desktop through it keeps doing so at any size, zoom or not.
-  - **Document** — Settings for pinned documents handed to the PDF viewer.
-    - **Pin Mode** — What a *pinned* document does: **Full Mode**, a rule, then **Get Focused** and **Full Mode in Solo Pin Mode**.
-      - **Full Mode** — On by default: a pinned document opens in WebView2's full Chromium PDF viewer, allowing continuous scrolling, page search, zooming, and text selection inside the pin's frame. A document or book an engine converted whole — LibreOffice, ONLYOFFICE, the ArtCraft trio or Calibre — opens the same way from its cached PDF, waiting behind the hover's first page until the whole conversion lands; a Microsoft Office pin stays the single page its tier exports. Off, a pinned document is rendered as the single page this app draws itself, with no browser and no second window. In a solo pin mode the fresh pin starts as that single page instead unless **Full Mode in Solo Pin Mode** is on (see below). A standing document pin's own right-click menus — caption and frame alike — carry a swap for that pin alone at their top, named **Preview Mode** while the pin holds its document whole and **Full Mode** while it stands as the page; pressing it swaps this pin alone into the other mode — this row left exactly as it stands — by ending the pin — closing its window entirely when leaving the whole mode, so the pin that follows stands in a fresh one — and taking the file up again through a hover of it, and the menu closes with the press. A detached window's own menus and caption carry the same live swap, run by the window's own process with no other window touched. A pin switched whole commissions the whole conversion it is owed however this row stands, and one switched back to the page is owed none — the row is only the mode a pin starts in. Changing the row while pins are open applies only to the next pin taken up: a standing pin and a detached window keep the mode they were taken up in, and their viewer stays open.
-      - **Get Focused** — On by default (greyed out when **Full Mode** is off): puts keyboard focus into the PDF viewer on reveal and resume so arrow keys, `Ctrl`+`F`, and page navigation go straight to the document — bringing the pin in front of Explorer first when a document that was still converting when it was pinned reveals behind it. Off, keeps the keyboard in the pin so arrow keys walk the folder listing while wheel scrolling still scrolls the document.
-      - **Full Mode in Solo Pin Mode** — Off by default (greyed out when **Full Mode** is off): whether a fresh document pin opened in a solo pin mode starts in **Full Mode**. A solo pin mode is any gate combination where hover previews cannot be raised and only a hand-invoked pin is available — **Pin Mode Only** with its pin gate standing, or **Both Mode** with **Enable Preview** off and the pin gate standing (**Hover Preview + Promotion** with hovers off is not one: it has no cold pin). Off, the new default, the pin key opens the document as the single fast page this app draws itself; on, the previous behaviour, **Full Mode** decides it as it does in every other run. The row is only where a fresh pin's mode starts: a standing pin and a detached window keep their mode, and the pin's own right-click menu still switches that pin into Full Mode however this row stands. Written `solo_pin_mode`.
-- **Timing**
-  - **Prioritize Keyboard** — On by default.
-    - The file under a pointer that has not been moved does not preview of its own while the keyboard is driving Explorer, so pressing a key onto a file with no preview of its own behaves like pressing one onto a file that has a preview.
-    - The pointer takes the screen back when it is moved, when the wheel is turned, or when a folder change hands it over.
-    - Off, the pointer's own hover always wins.
-  - **Hover Delay** — How long the pointer rests before a preview opens: `0 ms` at the top down to `1000 ms` at the bottom. Default `0 ms`.
-  - **Rehover Delay** — Wait before the same file can preview again. Default `200 ms`.
-  - **Settling Delay** — How still the pointer must be before previewing what it is on.
-    - Default `0 ms` means a new file can preview while the hand is still moving.
-    - Keyboard previews ignore this.
-- **Placement**
-  - **Position** — Follow Cursor or Best Position. Default **Best Position**.
-  - **Avoid** — Nothing, Filename (`default`), Filename Column, or Details.
-    - Keeps a preview off the item it is about.
-    - Keyboard previews have no cursor, so **Nothing** acts like **Filename**.
-- **Scaling**
-  - **Bypass Placement** — off by default. On, a hover preview is sized against the whole work area and lands in the largest half of the screen clear of the pointer, ignoring **Position** and **Avoid** — so `By Screen 75%` is 75% of the screen rather than 75% of a quadrant of it. A keyboard hover is centred in the work area at its full share; a pin is untouched.
-  - **Image** — **Fit to Screen**, a share of the display's fitted size (`75%`, `50%`, `25%`, `10%`), or a share of the image's own size (`400%`–`25%`). The two groups are listed under **By Screen** and **By Own Size**. Default `100%`.
-  - **Video** — Same shares for a video, and every one of the **By Screen** shares is of the display's fitted room — **Fit to Screen** included, so a film smaller than the screen fills it, as a pinned window and a maximize already do. Default `100%`.
-  - **Animated** — Same shares for an animated GIF, WebP, or PNG — and for an animated JPEG XL, which plays through the same machinery.
-    - A still GIF or PNG uses **Image**.
-    - Default `100%`.
-  - **Audio** — `25%`, `20%`, `15%`, `10%` (`default`), `7%`, or `5%` of the display, for a sound's card — the whole card scales with the share: font, height and width, the way Windows scaling sizes a window.
-    - The card at any share is the `10%` card uniformly smaller or larger (~188×50 at `5%` to ~936×250 at `25%` on a 3440×1440 display), its seek bar stretching with the width, its height what its content measures at the share's font.
-    - Built at the share's own font (the default text size, `125%`, at the `10%` anchor), so **Font Size** does not resize it; a pinned sound's card is the same size as the hover's.
-  - **Vector** — Fit to Screen (`default`), or `75%`, `50%`, `25%`, `10%` of the display.
-  - **Text** — Same display shares for a text preview — a plain text file, code, or Markdown.
-    - It caps how much of the screen the preview box may take when it opens; a short file still gets the small box its own text needs.
-    - Default **Fit to Screen**.
-  - **Ebook** — Fit to Screen (`default`), or the same display shares for a PDF page, a comic's first page, and a Calibre-converted book.
-  - **Document** — Same display shares for a document drawn as a page, whether by its own Office app or by LibreOffice.
-    - A workbook's fallback bitmap is never enlarged.
-  - **Font** — Same shares for a font specimen. Default `50%`.
-  - **Design** — Same display shares for design documents: Photoshop, Illustrator, Krita, OpenRaster, Procreate. Default **Fit to Screen**.
-  - **3D** — Same display shares for the models an installed f3d draws: meshes, CAD exchange files, point clouds and scientific datasets. Default **Fit to Screen**.
-    - A scene has no size of its own, so the share is of the display rather than of the file; it applies to the next hover and the next pin, not to a preview already up.
-- **Information**
-  - **Verbosity** — How much a hover preview's chrome bar or `Info Panel` and a pinned window's caption say after the file's name.
-    - **Hover Preview** — **Standard** (Default) gives the file's category, size, a film's length and its pixel shape; **Verbose** adds the aspect ratio, a film's codec, pace and average bit rate, a picture's bit depth, pixel format and EXIF line, and the modified date; **More Verbose** adds the file's created and accessed dates and the metadata rows of every enabled `Metadata` family. Written `hover_info_mode`.
-    - **Pin Mode** — The same answers for a pinned window's caption, moved here from **Pin Mode → Info**. **Filename Only** is the name alone; **Standard** (Default) adds the file's category, its size, a film's length and its pixel shape, after a `·`; **Verbose** adds the aspect ratio, a film's codec, pace and average bit rate, a picture's bit depth, pixel format and EXIF line, and the modified date last. Hovering the facts shows their whole wording in a tooltip, and right-clicking the name or the facts puts **Copy Path**, **Copy Filename** and **Copy Details** above the window's own menu rows. Written `pin_info_mode`.
-  - **Chrome Bar** — A normal opaque title bar above the hover preview, without command buttons. It takes its own rows on top of the preview rather than overlapping it, so the preview's media is laid out below it and the total preview pixels are reduced by the bar's height.
-  - **Chrome Bar (Transparent)** — The pin mode chrome bar without command buttons, translucent, drawn over the top of the hover preview without reducing the preview's pixels. Its transparency is `hover_chrome_transparency` in `config.ini` (`0` solid to `100` fully transparent, default `25`).
-  - **Info Panel** — A themed panel beside or around the hover preview showing the file's name and the facts `Information → Verbosity → Hover Preview` asks for, each captioned with what it is (`Kind: Image`, `Size: 6.0 MB`, `Resolution: 1920 × 1080`), painted in the configured text theme (One Dark Pro or Atom One Light). Each caption name and its value are inked in different theme colors — the label blue for captions and the numbers' ink for the value on One Dark Pro; the cyan-blue for captions and the red-orange for the value on Atom One Light — each held to a readable contrast against the panel on either theme. Its room is reserved in the preview's box, so the preview is scaled alongside the panel rather than covered by it.
-    - **Persist in Pin Mode** — Off by default. On, the `Info Panel` stays beside the pinned preview when the hover is pinned, and is updated when Pin Mode shows another file (**Pin Mode → Update Preview**, **Follow Selection** or a walk), following the tray's **Position** and **Columns** settings as they change. Its text can be selected by clicking and dragging (the drag keeps selecting even if the pointer leaves the text), and **Ctrl+C** copies the selection. Right-clicking the panel opens the pin's own menu with **Copy Details** above the pin's rows, copying every fact the panel shows about the file whether or not any of it is selected. Clicking and dragging the panel away from its text moves the pinned preview and the panel together. Turning it on also turns the hover's `Info Panel` on. Written `hover_info_panel_persist_in_pin_mode`.
-    - **Position** — Where the panel goes relative to the preview: **Best** (Default) picks the side that lets the preview keep the most pixels — a portrait preview gets the panel on the left or right, a landscape one above or below, and with room on both sides the panel takes the right or bottom side (a preview on the right with no room past it gets the panel on its left instead); **Top**, **Bottom**, **Left** and **Right** name the side outright. On a fixed **Left** or **Right** side, when the border has no room for the configured column count the panel narrows one column at a time down to a single column; if one column still does not fit, the preview is made smaller to leave the panel its room rather than being pushed over the pointer. Selecting a position also turns the hover `Info Panel` on. Written `hover_info_panel_position`.
-    - **Columns** — The arrangement used on each orientation: **Horizontal** applies when the panel sits above or below the preview and lists **Single Line** and the five column arrangements, **Vertical** when it sits to its left or right and lists only **One Column** through **Five Columns**. Selecting a column arrangement also turns the hover `Info Panel` on. Written `hover_info_panel_horizontal` and `hover_info_panel_vertical`.
-      - **Single Line** — The name and facts on one line separated by ` · `, like the chrome bar (the default on the horizontal side).
-      - **One Column** — The name as a heading and the facts stacked one per line under it (the default on the vertical side).
-      - **Two Columns**, **Three Columns**, **Four Columns**, **Five Columns** — The name as a heading and the facts flowed into that many vertical columns under it. Each column is as wide as its widest line; on a top or bottom panel a column that does not fit the preview's width wraps to a new row below, and wrapped rows may run past the screen; a side panel takes its natural width and does not wrap.
-  - **None** (Default) — The app's previous behaviour: no chrome at all on hover previews.
-- **Background**
-  - **Image** — Transparent, Black, White, or Checkerboard. Default **Checkerboard**.
-  - **Vector** — Same backdrops for an SVG document or metafile. Default **Checkerboard**.
-  - **HTML** — White, Black, or Checkerboard for a page of HTML. Default **White**.
-    - The see-through backdrop is not offered: a page is drawn on a page, whether it runs or not, and the backdrop is behind the page rather than behind what it paints.
-  - **Font** — Same backdrops for a font specimen. Default **White**.
-  - **DDS** — Black or White for `.dds` textures. Default **White**.
-    - The two see-through backdrops are not offered.
-  - **Design** — Same as picture backdrops for a design document. Default **Checkerboard**.
-- **Volume** — What a film and a sound are heard at: one menu with a **Video** half and an **Audio** half, below **Background** and above **Performance**. Each half carries **Normalize (Expensive)** (loudness measured and brought to `-14 LUFS`; greyed without FFmpeg) and **Remember Level** above its levels.
-  - **Video** — `100%` down to `0%`, loudest first. A film's soundtrack starts at `0%`, so a hover never makes a sound the pointer did not ask for.
-  - **Audio** — The same levels; a sound file starts at `10%`, and a sound at `0%` still shows its card, silently.
-- **Performance**
-  - **Disk Cache** — What a preview's own files may cost between hovers: `Document`, `Image`, and `General`, each `128 GB` down to `0 MB`, and a size that is a whole gigabyte is named in it (`4 GB`, `128 GB`).
-    - **`Document`** = engine-drawn pages kept as temp files.
-    - **`Image`** = the pictures ImageMagick developed, kept as temp files.
-    - **`General`** = the subtitle tracks a film's embedded ones are copied into, and the track facts a sound was read for, kept as temp files; `0` draws a film without its subtitles and reads every sound again.
-  - **Memory** — What a preview may cost in RAM between hovers.
-    - **`Respect Away Timer`** — checked by default: the moment **Engine → Away Timer** runs out is the one every cache here is given back at as well as the engines it has always let go — the decoded frames, the held runs of an animated picture, the parsed pages, the archive listings and the picture the image converter develops. It fires once per away period, and nothing that is on screen is taken by it: a pin that is up (or minimized, or a bubble, or a window of its own) keeps what it is drawing and flushes when it goes, provided the user is still away.
-      - Off, the away timer bounds the engines alone, which is what the app did before the row existed.
-    - **`Decode Budget`** — `16 GB` down to `512 MB`; default `1 GB`. A file past it gets no preview.
-    - **`Image`** — decoded frames kept in memory, `16 GB` down to `0 MB`.
-    - **`Animated Image`** — the room a pinned picture's held run of frames is given — an animated GIF as much as a WebP — `8 GB` down to `64 MB`.
-    - **`Others`** — the caches that are not stacks of frames, held under one total: a parsed page of text, an archive's listing, and the picture ImageMagick develops for a preview too large for the frame cache. `16 GB` down to `0 MB`, default **`128 MB`**; what is over the budget goes least-recently-used first, and `0` holds none of them between hovers.
-  - **Explorer Poll** — How often the app checks Explorer while a folder window is focused: `15 ms` (`default`), `31`, `47`, `63`, or `78 ms`.
-    - Lower answers a move sooner; higher is lighter on CPU and Explorer.
-  - **Hardware Acceleration (MPV Only)** — checked by default: a film mpv plays is decoded on the graphics card through mpv's own `--hwdec=auto`, whose safe list and software fallback are that player's business.
-    - It is mpv's switch and nobody else's: FFmpeg's player is given no decode device, and the bubble's own frame reader decodes on a core.
-    - A machine with no `mpv.exe` has no player for the switch to act on, so the row is greyed and unchecked there and a `config.ini` that says on is read as off.
-- **Engine**
-  - **Away Timer** — How long the app may go without a hover, preview or pin before an engine set to **Until Away** is let go: `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute` (`default`), `30 seconds`, `15 seconds`. It is the first row of the submenu, above the engines it bounds.
-    - The clock starts at your last hover, preview or pin, not at the last time an Explorer window was reachable. A user sitting still in Explorer keeps engines warm; a window left alone runs the timer out.
-    - It is also a per-engine cap: an engine kept `Until Away` is let go once it has itself been idle that long, even while you are working, so hovering unrelated files does not keep one warm forever.
-  - **Video Engine** — Which engine plays a video.
-    - **Best** (`default`) — The machine's own answer: mpv for every video where it is installed, and otherwise the media engine for a film at or under 3.2 megapixels and FFmpeg's player for a larger one or one it could not measure.
-    - **MPV** — mpv alone. Its row opens a submenu of paths, like the Office engines': every `mpv.exe` detected on the machine (beside the app, on the `PATH`, `MPV Player` under Program Files, SVP 4's own `mpv64`), `Not detected` where there is none, and `(…)` or a picked `mpv.exe`, shortened from the front. The bullet for the engine in force sits on the path row in use; choosing a path row also selects **MPV**.
-    - **FFmpeg** — `ffplay` alone. Its row opens the same submenu: every detected installation written as its `ffplay.exe` (beside the app, on the `PATH`, and the `bin` folders of a `winget` `Gyan.FFmpeg` install), `Not detected` where there is none, and `(…)` or a picked folder. The picker takes any of `ffmpeg.exe`, `ffplay.exe` or `ffprobe.exe` in the folder and keeps all three programs taken from there; a folder that does not hold all three is reported and nothing is changed. Choosing a path row also selects **FFmpeg**.
-    - **Native** — The media engine alone.
-    - **Native (FFmpeg above 3.2MP)** — That size rule stated plainly.
-    - A **Fallback** switch at the top (`default` on) lets a chosen engine that cannot play a given file fall through to the engines it may: **MPV** reaches both of the others, while **Native** and **FFmpeg** still only reach each other. Off, the engine you chose stands alone.
-    - **Native (FFmpeg above 3.2MP)** is greyed out where `ffplay` is not installed, a picked FFmpeg folder counting where it holds one. The **MPV** and **FFmpeg** parent rows are never greyed: inside them a `Not detected` row is greyed where nothing was detected, and the `(…)` row never is, so a program can always be pointed at an engine detection cannot see.
-    - A choice is read where a preview begins, so a film already playing or a document already drawn keeps the engine it was built under; a change reaches the next hover, or a pin's next file.
-  - **Office Engine** — Which engine draws Office documents.
-    - **Microsoft Office** (`default`) — Uses the format's own app and falls back to LibreOffice. Greyed out where no Office application is registered.
-    - **LibreOffice** — Draws every Office document. Its row opens a submenu of two paths, like ONLYOFFICE's: the `soffice.exe` found in either `Program Files` (or the portable copy beside a portable `config.ini`), `Not detected` where there is none, and `(…)` or the picked path, shortened from the front. The bullet for the engine in force sits on Microsoft Office here, or on the active path row inside LibreOffice's or ONLYOFFICE's submenu, or on ArtCraft's **Enabled** row below; a popup parent row carries none. Choosing either path row also selects that engine. A detected row where the machine has no such program is greyed out, and a named **Fallback** engine that is not installed is greyed out too; the `(…)` row is never greyed, so a program can always be pointed at an engine detection cannot see.
-    - **ONLYOFFICE** — Draws every Office document through Document Builder, whole, hover and pin alike (there is no page selection to ask it for); its row opens the same two path items as LibreOffice's, and choosing either also selects ONLYOFFICE.
-    - **ArtCraft** — The WordCraft / GridCraft / DeckCraft trio as one choice: a word-processing document is asked of WordCraft, a workbook of GridCraft and a presentation of DeckCraft, each member reading only its own family. Its row opens a submenu whose **Enabled** row carries the bullet while ArtCraft is the engine in force — choosing another engine is the only way the bullet leaves it — greyed where none of the three programs is here, the pickers below it staying reachable either way. Below a rule, the WordCraft, DeckCraft and GridCraft submenus only pick which `.exe` that member runs (detected, or `(…)`/picked); picking a path there never makes the trio the engine. An old WordCraft-only choice is read as ArtCraft.
-    - **Fallback** — What is asked when the chosen engine cannot read a document: **Best** (`default`) walks Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, GridCraft and DeckCraft and takes the first installed engine that reads the file; a named engine (Microsoft Office, LibreOffice, ONLYOFFICE or ArtCraft) is that engine alone, greyed where it is not installed — ArtCraft being the trio as one choice, asked of the member for the document's family, greyed where none of its three programs is here. An old WordCraft-only fallback is read as ArtCraft.
-    - A choice naming an engine that has been uninstalled is put back to the first engine that is installed — Microsoft Office, then LibreOffice, then the converters — at the next start and every read of `config.ini`, the way a video choice naming a missing player goes back to **Best**; documents keep previewing through what is here rather than waiting on what is not.
-  - **Office Engine TTL** — How long an Office application stays warm: Microsoft Office and LibreOffice alike. The nine answers are Microsoft Office's old list: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
-    - **Until Away** is kept while you are working with the app, then let go by **Away Timer** (or once the engine itself has stood idle that long); a time is that long after the engine's last page. Microsoft Office and LibreOffice are both kept by this one setting (`office_engine_idle`): a family's Office app, and the engine that draws CorelDRAW and nearby formats alike.
-    - A kept LibreOffice converts the next document faster: `1.2 s` cold vs `0.2 s`, but uses a few hundred MB.
-    - `Never (0 seconds)` means one engine per document.
-  - **WebView2 TTL** — How long the SVG browser stays warm: the same nine answers, `Indefinitely` at the top and **Until Away** (`default`) at the bottom.
-    - Greyed out if WebView2 is missing.
-  - **WebView2 PDF TTL** — How long the WebView2 environment a pinned PDF is drawn by stays warm after the last Full Mode pin's viewer closes: the same nine answers, `Indefinitely` at the top and **Until Away** (`default`) at the bottom.
-    - Only the browser environment is kept — a pin's viewer window and controller close with the pin — so the next Full Mode pin begins without launching a browser while it is still warm; `Until Away` follows **Away Timer** (or the environment's own standby time reaching it), a time counts from the last viewer closing, and `Never (0 seconds)` lets it go at once.
-    - Greyed out if WebView2 is missing.
-  - **MPV TTL** — How long the player is kept between films: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, **Until Away** (`default`).
-    - One mpv is kept warm between hovers and every film is loaded into it; this is what ends it — **Until Away** while you are working with the app (or the player has stood by that long), a time that long after its last film, **Indefinitely** until the app exits, and **Never (0 seconds)** the moment a film ends. A pin that takes that player over keeps it for as long as the pin is up (`video_engine_idle`).
-    - Greyed out where `mpv` is not installed.
-  - No `ImageMagick TTL`, `PeaZip TTL`, or `Calibre TTL`: those tools run once and exit, so idle time cannot bound them. A second hover is a cache hit.
-- **Components** — What this machine has: Videos, Audio, Images, Engines.
-  - A missing one carries a cross, and where the README names a page for it, picking the row offers to open that page — the app opens a page rather than downloading anything itself.
-  - **Install** is there only where `winget` is: one row per missing engine the app can install itself (mpv, FFmpeg, LibreOffice, WordCraft, GridCraft, DeckCraft, ImageMagick, PeaZip, Calibre, f3d). Picking one asks once, then opens a console window showing `winget install` run without administrator rights; the row reads `… — installing…` until it is done, one install at a time, and a failure is reported with the code `winget` left while the window stays up saying why. Where the first attempt fails, the window updates winget's sources and tries the same install once more. Nothing is removed and nothing is retried interactively, and only the machine-wide packages (LibreOffice, Calibre, ImageMagick, PeaZip) raise a UAC prompt of their own. Office has no row here: winget's only Office package installs for every user and needs a tenant licence, so it is not what its row's reader wants, and Office stays the page Microsoft sells it from.
-- **Custom Preview** — Your own programs as previewers, one preset per program. A file an enabled preset claims is not decoded by the app at all: the program is started with the file, kept off the desktop, and its window is composed into the hover; the pin key opens that program properly instead of pinning a picture of it. Presets beat every list the app ships, and where two of them claim one extension the one higher in the list wins.
-  - **Enable** — The master switch. Off, every preset is left written but nothing is previewed by one; files go to the built-in previewers as before.
-  - **Edit** — Opens the `Custom Preview Editor`. A preset is a name, the extensions it claims, a program, the `Arguments` it is started with, a `Path Method`, a `Capture Method`, a `Promotion`, a `Placement`, a `Window` (`Normal` or `Borderless`), a `Scaling` share (`Follow Tray`, `Fit to Screen`, `Screen 100%`/`75%`/`50%`, or a percentage), and a volume the program is played at.
-    - The list is dragged into an order, and the top preset wins an extension two of them name.
-    - `Arguments` is the command line the program is given, before the file: spaces split it, double quotes and single quotes group, and three words stand where the file goes — `{file}` in the `Path Method`'s spelling, `{path}` for the plain Windows path and `{url}` for a `file://` URL, so one line may carry both. Any may be written anywhere in it or more than once; with none of the three the file is appended at the end. A field pasted as one wrapped run of flags is unwrapped, but only when the first word inside the quotes is a flag — a quoted path whose name holds ` - ` stays one argument.
-    - `Path Method` is how the file is spelled where `Arguments` stands it: `Plain Path` (`E:\Videos\a b.mkv`, the default and what every preset did before), `File URL` (`file:///E:/Videos/a%20b.mkv` — the one VLC, mpv's URL handling and most stream-taking programs want), `Forward Slashes` (`E:/Videos/a b.mkv`, nothing escaped), `Short Path (8.3)` (`E:\VIDEO~1\A~1.MKV`, and the plain path where the volume keeps no short names), or `File URL (Literal)` (the URL with `%20` left as a space). A previewer that answers that it cannot open the stream is usually one handed a path where it wanted a URL.
-    - `Capture Method` is how the program's window is kept out of sight while it is previewed: `In-Process Hook` (the default, and the technique that never shows it at all), `Invisible Layered`, `Behind Host`, `Off-Screen (DWM)`, `Off-Screen Staged`, `Direct Window`. A machine missing the hook DLL falls back to `Invisible Layered`, and the row says `(.dll is missing)` where it would otherwise say `(Default)`.
-    - `Promotion` is what the pin key does: `Direct Promotion` (the preview window itself is let go and raised, no relaunch, no flash) or `Open as New Process` (a fresh, untouched process on the file).
-    - `Placement` is how the program's window is held at the hover's box: `Tray -> Placement` (the window is placed once, as every preview has always been), `Tray -> Placement + Forced` (it is moved back when it drifts, and shifted clear of the pointer), or `Tray -> Placement + Hook` (the program is refused a size, a move, a maximize and a minimize from inside, and the window is re-snapped; this needs the hook DLL and reads `(.dll is missing)` without it). **A new preset is given `+ Hook` wherever the DLL is present**, and the `(Default)` mark follows it there; a preset already written as `Tray -> Placement` keeps its choice.
-    - `Window` is `Normal` (the program's own frame, caption and all, kept inside the hover) or `Borderless` (the frame is stripped and only the client is drawn). **The hover is the file's box plus whatever frame the program draws around its client** — so the picture fills the box exactly and a player draws no black bars down its sides — which is what `Normal` composes; `Borderless` has no frame to grow by and is the box as it stands.
-    - A preview ends when the pointer leaves it, and the file is not previewed again from that spot until the hand moves — so a program that appears under the pointer cannot spawn-close-respawn in a loop.
-    - A preset's volume is forced on the program's Windows mixer session; off, the mixer keeps it.
-    - Deleting the selected preset asks first, naming the preset, its extensions and its program — the section leaves `config.ini` and cannot be brought back from the window.
-    - There is no **Save**: a field is written when you leave it, and the tray, the hover and every pinned window pick the change up at once.
-    - Each preset is a `[custom:<name>]` section of `config.ini`; the list's order is `custom_preset_order` in `[settings]`.
-- **System (vX.Y.Z)**
-  - **Check for Updates** — Whether the app asks GitHub for a newer release on its own: at startup, on every opening of this menu, and once per `update_check_hours` hours (`config.ini`, 6 by default — `24` is a day) from a timer of the app's own, so a long session checks without a menu ever being opened. On by default. Where one is found, the **Update Available** row appears above this submenu on the menu's next opening; where none is, nothing happens. Turning it on asks at once.
-  - **Silent Auto-Update** — Whether an update a check finds is installed without asking: the same download and the same silent installer the **Auto** answer runs, and the app ends itself so the installer can replace it and start it again. Off by default, and greyed while **Check for Updates** is off. It installs only **while the app is idle** — nothing pinned, no detached window, no preview or spinner of the hover's on screen, no page an engine is drawing, no menu or dialog of the app's open — so nothing of yours is ever closed by it; what a check finds while any of those is up waits, and lands as soon as the screen is empty. Turning this on while an update is already on offer installs it at once, or waits for the pin if one is up. A silent install that fails says nothing at all and leaves **Update Available** where it was, for a hand click. A portable run has no installer to run — one would put the app under `%LOCALAPPDATA%` and leave the folder it was started from holding the older version — so there the row reads **Update Available (v… ) — Download the Portable Zip**, both answers open the release page, and nothing is ever installed silently.
-  - **Run at Startup** — Add or remove the Windows startup entry.
-    - The checkmark is drawn from the machine, not from `config.ini`: the entry has to be there **and** enabled. An entry that is present but switched off — in Task Manager, or in **Settings → Apps → Startup** — reads **Run at Startup (turned off in Windows)**, and clicking the row writes the entry again and puts Windows' own switch back on in one go; a write the machine refuses is reported rather than leaving a checkmark that flips back.
-    - `run_at_startup=true` in `config.ini` is an instruction as well as a record: at every start **and at every opening of this menu**, an entry that a cleaner removed, one Windows has been told not to run, or one that is missing or left pointing at another copy, is written again from the setting. It is three registry reads when nothing is wrong, and the file is brought back into step with what the machine holds in the same pass, so the row and `config.ini` never disagree about the machine. Only `run_at_startup=false` (what the row itself writes when it is turned off) leaves the entry alone.
-    - On every start, an entry that names another copy of the app — a portable copy, an older version, a path that has moved — is pointed back at the one you are running.
-    - The value written is the path in quotes, in the account of the user at the desktop even where the app was started elevated as another administrator: an elevated app writes the entry under that account's own key in `HKEY_USERS` rather than into a hive no logon will read.
-    - Where the copy carries *Run this program as an administrator* (`RUNASADMIN` on the file's compatibility tab) the entry is the **task** described below instead of the `Run` value, and the row says `(elevated, via Task Scheduler)`: that mark is the same request a `Run` value can never satisfy, so it is honoured rather than warned about.
-  - **Run as Administrator** — whether this app runs **as administrator**: at a logon, and every time it is started by hand. Off by default.
-    - A `Run` value is never elevated — Windows runs one with the logged-on token and raises no UAC prompt for it — so turning this on moves the startup from `HKCU\…\Run` to a **scheduled task** (`\RustHoverPreview`): a logon trigger for the account at the desktop, *Run with highest privileges*, `IgnoreNew`, no time limit, no battery conditions. At every logon Windows then starts this copy elevated, with no prompt. The row's checkmark is drawn from that task — there, enabled, at the highest run level, and naming this copy — so a task disabled in Task Scheduler or in **Settings → Apps → Startup** reads as off and the startup row says `(task turned off in Windows)`.
-    - The row also puts *Run this program as an administrator* on the file itself (the `RUNASADMIN` compatibility flag), which is the half a logon never goes through: a double-click, a shortcut, a file association or a `Start → Run` line begins the executable and never touches the task, and that flag is what makes Windows raise the prompt for one of them. So with the row on, starting the app by hand asks for administrator rights — and the mark is only written once the task is in place, because Windows starts no `Run` value whose file carries it. Any other layer the file carries (a compatibility mode, a DPI fix) is left as it was.
-    - Registering the task is the tray's one UAC prompt. The elevated copy it starts writes the task and exits; this copy then starts that task and leaves, so the tray icon that comes back is the elevated one, started the same way the next logon will start it. Answering No to the prompt leaves the machine exactly as it was.
-    - The choice is kept in `config.ini` even while **Run at Startup** is off: no task is written then and no prompt is raised, and the task is registered when startup is turned on. The mark on the file is written at once even so, because it is about every launch rather than about a logon.
-    - Turning it off is the mirror of turning it on: the *Run this program as an administrator* mark is taken off the exe first (a `RUNASADMIN` layer is the same request, and Windows starts no `Run` value whose exe carries it — only that one word is removed, any other layer the file carries is left), the task is removed and the ordinary `Run` entry is written in its place — `Run at Startup` is still on, so a logon still starts the app, only unelevated — and the tray **restarts itself unelevated** through that entry, with the Shell's own token. The restart is waited on rather than assumed: the tray leaves only once the new copy holds the app's single-instance name, and a copy that does not come leaves this one standing with a box saying the change is saved and the app could not restart itself — `Exit`, then the app again, is the same thing. A mark that could not be taken off is reported instead, because under it a `Run` value starts nothing at all. If you would rather not have the token put down, the next logon is ordinary in any case.
-    - `Reset to Recommended Settings` leaves this row alone: removing the task is the same machine write, and a reset raises no prompt.
-  - **Elevate Hand-Offs (Warning)** — on an elevated run, whether the programs this app *hands a file over to* are started with this app's own administrator token. Off by default, and greyed unless the app is elevated or one of the two rows above asks for it.
-    - Off, `Open in Default App`, `Open With...`, `Open Path`, `Edit Config.ini`, the release and engine pages, `winget` (and an update's installer) are started **as you**: this app starts them with the Shell's own account, which is the account at the desk, so nothing inherits the administrator's token. That is what keeps a browser, an editor or `winget` from running as administrator, and what makes an installed engine land in *your* profile rather than in an administrator's.
-    - On, they inherit the elevated token. That is only right for a program of your own that will not work otherwise, which is what the warning is for.
-    - **Turning it on asks first**, in a box that says what changes: which hand-offs are affected, that a browser, an editor or a player opened from here then runs as administrator and that `winget` installs for the administrator's account, that the preview engines are unaffected, and that nothing is restarted — the next program opened takes the new setting. The second button is the default one, so Enter or a stray space leaves the setting off. Turning it off asks nothing, because nothing is handed over by the safe answer.
-    - The **preview engines** — mpv, FFplay, LibreOffice, ONLYOFFICE, WordCraft, GridCraft, DeckCraft, ImageMagick, calibre, PeaZip, f3d — run elevated with the app at either setting: a preview is a window this app composes and a hook it injects, and neither can reach across a token boundary. A file dragged onto an elevated pin still works, because the pin opts `WM_DROPFILES` back in.
-  - **Language** — Windows' own language (**System Default**), or any language the build carries or the `lang` folder beside `config.ini` holds, each listed in its own script beside its code. A language whose folder file lacks keys says how many, and two rows about that file follow where they apply: **Add Missing Keys to File (N)** appends what it lacks without replacing anything it holds, and **Use Built-in Translation** sets the file aside (`<locale>.json.bak`) so the built-in translation answers again. Switching to a language seeds `<locale>.json` in the folder for that language only, the first time it is picked — with only this build's own translation for it, or `_name` alone for a language no build carries — leaving the files seeded for other languages beside it and never writing over a file already there. **Open Language Folder** opens the folder, seeding the language in force's file if it has none. The folder is read once at start; a language picked here applies at once. See [translations.md](translations.md).
-  - **Theme** — Atom One Light, One Dark Pro, or any `.tmTheme` in `%APPDATA%\rust-hover-preview\theme`. The look is the app's own rather than a text preview's, so it sits beside the rows about the app.
-  - **Edit Config.ini** — Open the configuration file in its default editor.
-- **Exit** — Close the app.
+Turns the toggle key's switch on or off. The switch controls the gate selected by **Preview Mode** and **Toggle Key**: the hover gate in hover modes, the pin gate in Pin Mode Only, or the chosen target in Both Mode. The row shows the shortcut that does the same from anywhere, such as `Enable Preview (F7)`.
 
+## Pin Mode
+
+Everything about pinned previews is here. The pin key is shown on **Preview Mode → Pin Mode Only**, and is `Mouse3, Space` by default.
+
+### Pin key and pinned window
+
+- Press the pin key on a preview to turn it into its own window. The window has a caption, can be moved and resized, stays on top unless Always on Top is off, and stays open when the pointer leaves.
+- The caption has **Previous**, **Next**, **Open With**, and **Open With...**. Document pins also have **Full Mode** between **Next** and **Open With**.
+  - **Previous** and **Next** step through files in the folder where the pin started, in Explorer's order. Files that cannot open are skipped.
+  - **Open With** opens the file in its registered Windows app. **Open With...** lets you pick another app.
+  - **Full Mode** switches this pin between the single-page preview and the full PDF viewer. It does not change the tray setting. The button label and highlight show which mode is active and which mode a click will switch to.
+- Right-click opens the pin's menu: close, **Next File**, **Previous File**, **Pause on Minimize** for media, **To Bubble**, **To Taskbar**, and **Close**. Document pins have a **Preview Mode** or **Full Mode** row at the top to switch only that pin. The menu also has **Details...** at the bottom: a card with general file facts and sections for enabled metadata. Text pages add **Select All**, **Copy**, **Find**, and **Find Next**. Sound cards have their own menu.
+- Resize the window by dragging its edges. Pictures, videos, and rendered pages keep their shape. Documents and listings fit the new box. A sound card keeps the **Audio** size, and a video in FFmpeg's player does not resize.
+- For pictures, the caption and controls are drawn over the picture and fade in when the pointer enters over the active strip. Browser-drawn pages and specimens behave like pictures. HTML with **Render HTML** runs in front, so its caption keeps its bands.
+- Scroll over a pinned picture to zoom it. The window grows around the picture, then the picture zooms around the cursor. Scrolling out reverses the zoom with a small bounce, and an off-center picture returns with a swing.
+- A pinned video has a transport bar: play/pause, seek bar, two clocks, and volume. The volume changes in `5%` steps and glides to the new level. For FFmpeg playback, seeking restarts the player at the new position, and volume uses its Windows mixer.
+- A pinned sound card has **Previous**, **Play/Pause**, **Next**, and **Volume**, plus **Playlist**:
+  - `Space` pauses and resumes from the same position. Click the progress bar to seek.
+  - The beat mark beside the name follows the bass band set by `beat_hz`, and `audio_mark_offset_y` moves it.
+  - The **Playlist** band lists the folder's sounds in walk order with names and track details. `Up`/`Down` move the highlight; `Return` plays the highlighted row. Mouse wheel moves three rows, and the band can be resized. State and height are kept for the run.
+  - Right-clicking the sound card opens a menu with playback controls, **Shuffle**, **End of File**, **Hover Seek**, and **Pin Mode Seek**. Below a rule are **Open in Default App**, **Open With...**, and **Open Path**. The first two close the pin. **Open Path** opens the folder with the file selected and leaves the card playing. If you right-click a playlist row, these file actions apply to that row.
+- A pinned text preview opens in full mode. Click inside it to give it the caret, then use arrows, `Page Up`/`Page Down`, `Home`/`End`, and `Ctrl`+arrows. `Shift` extends the selection. `Ctrl+A` selects all, `Ctrl+C` copies, and `F3` finds the next match. `Ctrl`+wheel changes text size. Click the caption to return the arrow keys to the folder; the caret and selection stay where they were.
+- A pinned video's own volume belongs to that pin. It only changes **Volume → Video** when **Remember Level** is on. A detached window always has its own volume and never changes tray settings.
+- **Maximize** fits the window to the screen.
+- **Detach Window** moves the pin into its own process. The file stays on screen, and clicks, hovers, or keys in the folder do not reach it. All pin features still work, except engine idle timers. You can open as many detached windows as you like under the app's one taskbar button. Closing the app closes all of them; closing one leaves the rest open. Its own Detach row is disabled.
+- Double-click resets the window to its kind's scaling size and centers it on its screen. Both halves can be turned off in `config.ini`.
+- **Minimize** sends the pin to the desktop bubble or the taskbar button, as set under **Minimize**. A film bubble keeps showing the film, or its paused frame. Right-click the bubble for playback controls, **Pause on Minimize**, and close options. Clicking the bubble restores the pin.
+- Click a pin to give it the keyboard. Arrow keys then step files, and `Escape` closes it. The pin key closes it too, or restores a collapsed bubble. **Pin Mode → Shortcuts** controls where this works when the pin does not have focus.
+
+### Always on Top
+
+- **Enable** — On by default. Keeps pins above other windows. Off makes them normal windows that can be covered. The caption's pin mark changes the same setting. Every pin also gets the app's taskbar button while open.
+- **Shared Across Windows** — Off by default. When on, Always on Top applies to detached windows too. When off, each detached window keeps its own setting.
+
+### Shortcuts
+
+Where the pin key can act on a pin that does not have focus:
+
+- **Global Mode** — From any app.
+- **Explorer Only** — While Explorer or another supported file list is in front.
+- **In-Focus Only** (default) — Only when the pin has focus, its bubble has focus, or it follows the selected item in a supported file list.
+- **Prioritize Shortcuts** — Off by default. Makes the pin key win over Space shortcuts in the preview, such as play/pause or PDF scrolling. Search fields keep typing spaces.
+- **Affect Always On Top** — On by default. Whether the shortcut mode also reaches always-on-top pins that do not have focus.
+
+Detached windows are never reached by these shortcut modes.
+
+### Out of Focus
+
+What a normal pin does when it loses focus:
+
+- **Nothing** (default) — Stay where it is.
+- **Close** — Close when focus moves away or when you click outside the pin. This includes clicking in Explorer after pinning from a hover. It never closes on the pin key press that created it, nor for a bubble, taskbar-minimized pin, or detached window.
+- **Affect Always On Top** — Off by default and disabled unless **Close** is selected. When on, out-of-focus closing also applies to always-on-top pins.
+
+### Update Preview
+
+- **Follow Selection** — On by default. Clicking or selecting another file in the folder updates the open pin in place instead of opening a second preview. Files that cannot be shown leave the current file in place. Keyboard following pauses while the pin has focus. A sound card updates to the new file.
+- **Move to Top** — On by default. Brings the pin to the front of its window band without taking focus from the folder. Disabled when Follow Selection is off.
+- **On Hover** — Off by default. Also updates the pin from pointer hover. Disabled when Follow Selection is off.
+
+### Minimize
+
+- **To Bubble** (default) — Collapses the window into a draggable round bubble on the desktop, with no taskbar button normally. A bubble hidden by Show Desktop is shown in the taskbar until restored.
+- **To Taskbar** — Hides the window and shows the app's own taskbar button, named for the pinned file. Its hover preview shows the pin, with **Previous**, **Play/Pause**, and **Next** for video and audio. Click restores the pin; right-click closes it. Every pin also shows this taskbar button while open.
+- While a pin is minimized either way, new hover previews are held back until it is restored.
+- **Pause on Minimize** is under **Preview Settings → Video** and **Preview Settings → Audio**, because it applies separately to video and audio.
+
+### Scaling
+
+- **Until Resized** (default) — Keep the window size you gave it when it switches files.
+- **Use Scaling Settings** — Fit the window again for each new file using that kind's scaling setting.
+
+### Navigation
+
+Sets what **Previous** and **Next** step through. There are four anchors: **Image**, **Video**, **Audio**, and **Others**. Each can use **All Files** or **Same Category**.
+
+- The walk is based on the first file pinned. Image, Video, and Audio default to **Same Category**. Others defaults to **All Files**.
+- **All Files** includes every previewable file in the folder where the pin started, in Explorer order. A video can step to a sound.
+- **Same Category** limits the walk to the anchor's category, or the same kind for Others. Camera RAW counts as an image; a book counts as a document.
+- The walk does not enter subfolders, wraps at both ends, skips files that cannot open, and does not repeat files endlessly. A file picked elsewhere starts a new walk.
+- **Previous** and **Next** work even when **Update Preview** is off.
+- Arrow keys step the same way after you click the pin. On a pinned text page, a click inside gives arrows to the caret; click the caption to return them to the folder. `Space` pauses or resumes a sound, and `Escape` closes the pin.
+
+### QoL
+
+- **Plain Right Click Navigates** — Off by default. When on, a plain right-click navigates the pin: left ninth goes to the previous file, right ninth to the next, and the middle toggles maximize. Use `Ctrl`+right-click for the menu. Captions, sound cards, text and archive pages, and Full Mode PDF pages still use right-click for the menu. Seek bars and 3D model viewers keep their own controls.
+
+## Preview Mode
+
+Controls what the app may show. Changing the mode turns both default gates back on.
+
+- **Both Mode** (default) — Hover previews and pins.
+- **Hover Preview + Promotion** — Hover previews. The pin key promotes a hover that is on screen, or one that finishes loading. With nothing on screen, the pin key does nothing.
+- **Hover Preview Only** — No pinning.
+- **Pin Mode Only** — No pointer hover previews. The pin key pins the file under the pointer, loading its preview when needed. The row shows the current pin key, such as `(Space, Mouse3)`.
+- **Trigger Key (Alt)**:
+  - **Enable Trigger Key** — Whether the trigger key is watched.
+  - **Affect Pin Mode** — Off by default. When on, holding the trigger key also closes pinned previews in disable mode.
+  - **Hold to Disable Preview** / **Hold to Enable Preview** — What holding the trigger key does.
+- **Toggle Key (F7)** — What the toggle key flips. Disabled outside Both Mode, where there is only one gate.
+  - **Toggle Both Modes** — Flip both gates together.
+  - **Toggle Hover Preview Only** (default) — Flip only the hover gate.
+  - **Toggle Pin Mode Only** — Flip only the pin gate.
+
+## Preview Types
+
+Turn each preview type on or off: **Image**, **Video**, **Audio**, **Text**, **Ebook**, **Archive**, **Document**, **Vector**, **Font**, and **Design**.
+
+- Turning a type off does not erase its extension list. Turning it back on restores those files.
+- One switch covers both built-in previews and engine-drawn previews:
+  - Camera RAW uses **Images**.
+  - Office and LibreOffice documents use **Document**.
+  - PeaZip archives use **Archive**.
+  - Calibre books, PDF pages, and comic pages use **Ebook**.
+
+## Preview Settings
+
+Settings for each preview type. The volume level is shared under **Volume** instead.
+
+### General
+
+Enables previews in other file lists:
+
+- **Enable in Browse Dialogs** — On by default. Previews in Windows Open/Save dialogs. Written `browse_dialog_preview_enabled`.
+- **Enable in Everything** — On by default. Previews in voidtools Everything results. Rows with no folder path cannot be resolved. Written `everything_previews`.
+- **Enable in Q-Dir** — On by default. Previews in all four Q-Dir panes. Written `q_dir_previews`.
+- **Enable in rustyfiles** — On by default. Previews in rustyfiles, including split windows. Written `rustyfiles_previews`.
+- **Enable in Arke** — On by default. Previews in Arke, including search panes. Written `arke_previews`.
+- **Enable in GPUI App** — Off by default. Previews in other GPUI apps, such as Zed, when they expose a file path. Written `gpui_app_previews`.
+
+### Video
+
+- **Subtitles** — Whether to read and extract embedded subtitle tracks. The **General** disk cache controls their storage; `0` disables subtitle extraction. When mpv is the active player, the row reads **Subtitles (MPV)**; mpv loads embedded tracks and nearby `.srt` files itself, so no extraction is needed and the pinned `T` key does not apply there.
+- **Loop** — On by default. Hovered videos repeat.
+- **Pin Mode**:
+  - **Pause on Minimize** — On by default. Pause when minimized and resume from the same second when restored.
+  - **Shuffle** — Off by default. Forward steps in a pinned walk pick a random file of the same kind. Back returns to the previous file.
+  - **End of File** — What a pinned video does at the end: **Loop** (default), **Pause** at the last frame, or **Jump** to the next file in the walk. **Shuffle** decides whether the next file is adjacent or random.
+
+### Audio
+
+- **Loop** — On by default. Hovered sounds repeat.
+- **Seek** — Where a hovered sound starts: **Remember** (default), **From the Start**, **From the Middle**, or **Random**. Remembered positions are kept under `%TEMP%\rust-hover-preview\audio` across restarts. Nothing is remembered in other modes. Videos always start from the beginning.
+- **Pin Mode**:
+  - **Pause on Minimize** — On by default.
+  - **Shuffle** / **End of File** — Same behavior as video, applied to sound walks.
+  - **Seek** — Where a pinned sound starts: **From the Start** (default), **Remember**, **From the Middle**, or **Random**.
+  - **Playlist**:
+    - **Always Open Playlist** — Off by default. Open the playlist band when a sound is pinned. It opens at your last height and closes when you put it away until a new sound is pinned.
+    - **Camera Follows on Seek** — On by default. Steps and next-file actions scroll the playlist to the new row. Off keeps the current scroll.
+
+### Text
+
+- **Font Size** — Text size from `70%` to `400%`, anchored at `100%` on a 1080-pixel-tall screen. The same percentage takes the same share of the screen on higher resolutions. Archive lists follow this size.
+- **Markdown** — **Rendered** or **Source**.
+- **Render HTML** — Off by default. When on, `.htm` and `.html` files run as pages in the browser engine. Forms, popups, navigation, and fetching linked content are blocked. Only HTML pages can be clicked and typed into; SVG and fonts are still drawn as images. Without the browser engine, HTML falls back to text.
+- **Preview All Extensionless** — Off by default. Preview files with no extension as text. The built-in names list (`LICENSE`, `Makefile`, `.gitignore`, and similar) always applies. Folders are never previewed as text.
+- **Don't Preview Secret Files** — On by default. Refuses secret and credential files instead of previewing them as text. Blocks `.env` variants, private keys and credential files, key and certificate stores, VPN and password database files, and credential folders such as `~/.ssh` and `~/.aws`. Public keys (`*.pub`) and template files such as `.env.example` are still previewed.
+
+### Image
+
+- **Apply Metadata** — Six switches: **EXIF** (on by default), **IPTC**, **XMP**, **C2PA**, **ICC Color Profile**, and **MakerNotes** (off by default). Enabled families are read, shown on a pin's **Details...** card, and applied to the picture. Only EXIF or XMP orientation and ICC-to-sRGB conversion change pixels. Changing EXIF, XMP, or ICC clears the relevant cached image. C2PA is shown but not called verified.
+- **Pin Mode**:
+  - **Shuffle** — Off by default. A forward step picks a random picture of the same kind.
+  - **Zoom Background** — **Black** (default), **White**, or **Checkerboard**. Fills the window when a zoomed picture is dragged away from the center. Pictures with transparent pixels keep **Background → Image** instead.
+
+### Document
+
+- **Pin Mode**:
+  - **Full Mode** — On by default. Pinned PDFs and fully converted documents open in WebView2's PDF viewer, with scrolling, search, selection, and zoom. Documents converted whole by LibreOffice, ONLYOFFICE, ArtCraft, or Calibre open from their cached PDF. Microsoft Office pins stay single-page. Off shows the same single page as hover previews. This setting only affects new pins; an open pin can switch modes from its own menu.
+  - **Get Focused** — On by default, disabled when Full Mode is off. Gives the PDF viewer keyboard focus when a pin appears or resumes. Off keeps arrow keys walking the folder while the wheel still scrolls the page.
+  - **Full Mode in Solo Pin Mode** — Off by default, disabled when Full Mode is off. In a solo pin mode (hover previews cannot open, only manual pinning), new document pins open as a single page unless this is on. A solo pin mode is Pin Mode Only with the pin gate on, or Both Mode with the hover gate off and the pin gate on.
+
+## Timing
+
+- **Prioritize Keyboard** — On by default. While you use the keyboard in Explorer, a stationary pointer does not open its own preview. Moving the pointer, scrolling the wheel, or changing folders gives control back to the pointer. Off makes pointer hover always win.
+- **Hover Delay** — How long the pointer rests before previewing. `0 ms` (default) to `1000 ms`.
+- **Rehover Delay** — Wait before the same file can preview again. Default `200 ms`.
+- **Settling Delay** — How still the pointer must be before previewing. Default `0 ms` previews new files while the pointer is moving. Keyboard previews ignore this.
+
+## Placement
+
+- **Position** — **Best Position** (default) or **Follow Cursor**.
+- **Avoid** — **Nothing**, **Filename** (default), **Filename Column**, or **Details**. Keeps the preview off the relevant part of the item. Keyboard previews have no pointer, so **Nothing** acts like **Filename**.
+
+## Scaling
+
+- **Bypass Placement** — Off by default. Sizes hover previews against the whole screen and ignores Position and Avoid. The preview still stays clear of the pointer, in the largest open half of the screen. Keyboard previews are centered in the work area at their full share. Pins are not affected.
+- **Image** — **Fit to Screen**, screen shares (`75%`, `50%`, `25%`, `10%`), or own-size shares (`400%` to `25%`). Default `100%`.
+- **Video** — Same shares. Screen shares use the display's fitted room, so a video smaller than the screen can fill it. Default `100%`.
+- **Animated** — Same shares for animated GIF, WebP, PNG, and animated JPEG XL. Still GIF and PNG use Image. Default `100%`.
+- **Audio** — `25%`, `20%`, `15%`, `10%` (default), `7%`, or `5%` of the display. The whole card scales, including text and seek bar. Text Font Size does not resize it.
+- **Vector** — **Fit to Screen** (default), or `75%`, `50%`, `25%`, `10%` of the display.
+- **Text** — Maximum box size for text, code, and Markdown: **Fit to Screen** (default) or screen shares. Short files still use a smaller box. The font size is separate.
+- **Ebook** — **Fit to Screen** (default) or screen shares for PDF pages, comic pages, and converted e-books.
+- **Document** — Screen shares for rendered document pages. A workbook fallback bitmap is never enlarged.
+- **Font** — Screen shares for font specimens. Default `50%`.
+- **Design** — Screen shares for design documents. Default **Fit to Screen**.
+- **3D** — Screen shares for f3d models. Default **Fit to Screen**. A 3D scene has no natural size, so this applies to the next hover or pin.
+
+## Information
+
+- **Verbosity** — Facts shown beside a file's name:
+  - **Hover Preview** — **Standard** (default): category, size, video length, and pixel dimensions. **Verbose** adds aspect ratio, video codec, frame rate, average bit rate, image bit depth and pixel format, EXIF line, and modified date. **More Verbose** adds created and accessed dates and metadata rows.
+  - **Pin Mode** — **Filename Only**, **Standard** (default), or **Verbose**. Hovering the caption facts shows the full text in a tooltip. Right-clicking the caption facts offers **Copy Path**, **Copy Filename**, and **Copy Details**.
+- **Chrome Bar** — Normal opaque title bar above a hover preview, without buttons. It reduces the space for the preview.
+- **Chrome Bar (Transparent)** — Translucent pin-style bar over the preview, without buttons. It does not reduce the preview. Set transparency under `hover_chrome_transparency` in `config.ini`, from `0` to `100`, default `25`.
+- **Info Panel** — A themed panel beside or around the hover preview showing the file name and hover facts with labels. Space is reserved for it, so the preview scales alongside it. Options:
+  - **Persist in Pin Mode** — Off by default. Keep the panel with the pin when pinned, updating it for new files. Its text can be selected and copied with `Ctrl+C`. Right-click it for the pin menu with **Copy Details** at the top. Dragging the panel moves the pin and panel together. Turning this on turns the hover Info Panel on.
+  - **Position** — **Best** (default), **Top**, **Bottom**, **Left**, or **Right**. Best keeps the most room for the preview. Turn the panel on automatically when you pick a side.
+  - **Columns** — **Horizontal** applies above or below the preview: **Single Line** (default), or One to Five Columns. **Vertical** applies to a side panel: One Column (default) to Five Columns. A side panel narrows columns when space is tight, then shrinks the preview instead of covering the pointer.
+- **None** (default) — No hover chrome.
+
+## Background
+
+- **Image** — **Checkerboard** (default), **Transparent**, **Black**, or **White**.
+- **Vector** — Same options for SVG and vector files. Default **Checkerboard**.
+- **HTML** — **White** (default), **Black**, or **Checkerboard**. Transparency is not offered.
+- **Font** — **White** (default), **Transparent**, **Black**, or **Checkerboard**.
+- **DDS** — **White** (default) or **Black**. Transparency is not offered.
+- **Design** — Same as image backgrounds. Default **Checkerboard**.
+
+## Volume
+
+One menu with a **Video** half and an **Audio** half. Each has **Normalize (Expensive)** and **Remember Level**, then volume levels.
+
+- **Normalize (Expensive)** — Measures loudness and brings it to `-14 LUFS`. Disabled without FFmpeg.
+- **Remember Level** — On by default. Remembers the level you set.
+- **Video** — `100%` down to `0%`, loudest first. Default `0%`, so hovered videos start silent.
+- **Audio** — The same levels. Default `10%`. A sound at `0%` still shows its card.
+
+## Performance
+
+- **Disk Cache** — Temporary file limits, from `0 MB` up to `128 GB`:
+  - **Document** — Rendered document pages. Default `256 MB`.
+  - **Image** — Pictures developed by ImageMagick. Default `512 MB`.
+  - **General** — Extracted subtitle tracks and cached sound information. Default `128 MB`. At `0`, subtitles are not extracted and sounds are read again each time.
+- **Memory** — RAM limits:
+  - **Respect Away Timer** — On by default. When the Engine Away Timer fires, memory caches are released as well. Visible pins keep their data until closed.
+  - **Decode Budget** — `512 MB` to `16 GB`, default `1 GB`. Files above the limit show no preview.
+  - **Image** — Decoded image frames in memory, `0 MB` to `16 GB`, default `128 MB`.
+  - **Animated Image** — Held frames for pinned animations, `64 MB` to `8 GB`.
+  - **Others** — Shared cache for parsed text pages, archive listings, and large ImageMagick results. `0 MB` to `16 GB`, default `128 MB`. Oldest items are removed first.
+- **Explorer Poll** — How often to check Explorer while a folder has focus: `15 ms` (default), `31`, `47`, `63`, or `78 ms`. Lower reacts faster; higher uses less CPU.
+- **Hardware Acceleration (MPV Only)** — On by default. Lets mpv decode video on the graphics card. It does not affect FFmpeg or the bubble frame reader. Without mpv, it is disabled and read as off.
+
+## Engine
+
+- **Away Timer** — How long the app can go without a hover, preview, or pin before releasing `Until Away` engines: `15 seconds`, `30 seconds`, `1 minute` (default), `5 minutes`, `10 minutes`, `30 minutes`, or `1 hour`. The clock starts from your last activity, not from the last reachable Explorer window. It is also the maximum idle time for one engine.
+- **Video Engine** — Which engine plays videos:
+  - **Best** (default) — mpv if installed. Otherwise, with FFmpeg installed, the Windows media engine for videos up to 3.2 megapixels and FFmpeg for larger or unmeasured videos. Without either, the media engine alone.
+  - **MPV** — mpv only. Its submenu lists detected `mpv.exe` copies, **Not detected** if none, and `(…)` to pick one. Choosing a path also selects MPV.
+  - **FFmpeg** — FFmpeg only. Its submenu lists detected `ffplay.exe` copies, **Not detected** if none, and `(…)` to pick a folder. The folder must contain `ffmpeg.exe`, `ffplay.exe`, and `ffprobe.exe`. Choosing a path also selects FFmpeg.
+  - **Native** — Windows media engine only.
+  - **Native (FFmpeg above 3.2MP)** — The size rule above, chosen plainly. Disabled without FFmpeg.
+  - **Fallback** — On by default. A chosen engine that cannot play a file may try the allowed others: MPV can try both, and Native and FFmpeg can try each other. Off makes the chosen engine stand alone.
+- **Office Engine** — Which engine renders Office files:
+  - **Microsoft Office** (default) — Uses the installed Office app and falls back to LibreOffice. Disabled if no Office app is registered.
+  - **LibreOffice** — Draws all Office documents. The submenu lists detected `soffice.exe` copies and `(…)` to pick one. Choosing a path selects LibreOffice.
+  - **ONLYOFFICE** — Uses ONLYOFFICE Document Builder for all Office documents. Same path submenu behavior.
+  - **ArtCraft** — Uses WordCraft for text documents, GridCraft for workbooks, and DeckCraft for presentations. **Enabled** makes ArtCraft active. Its member submenus only choose each program's `.exe`; picking one does not activate ArtCraft. Choosing another Office engine turns ArtCraft off.
+  - **Fallback** — **Best** (default) tries Microsoft Office, LibreOffice, ONLYOFFICE, WordCraft, GridCraft, and DeckCraft in order and uses the first installed engine that reads the file. A named engine is used alone. Installed status is checked; missing engines are disabled. An old WordCraft-only value is read as ArtCraft.
+- Engine idle times (TTL) all use the same choices: `Indefinitely`, `1 hour`, `30 minutes`, `10 minutes`, `5 minutes`, `1 minute`, `30 seconds`, `Never (0 seconds)`, and **Until Away** (default).
+  - **Office Engine TTL** — Keeps Microsoft Office and LibreOffice warm between previews. A warm LibreOffice renders faster, at the cost of a few hundred MB of memory. `Never (0 seconds)` starts a fresh engine for every document.
+  - **WebView2 TTL** — Keeps the browser used for SVG and fonts warm. Disabled without WebView2.
+  - **WebView2 PDF TTL** — Keeps only the browser environment used by pinned Full Mode PDFs warm after the last viewer closes. Viewer windows still close with their pins. Disabled without WebView2.
+  - **MPV TTL** — Keeps mpv warm between videos. A pin that takes over the player keeps it while open. Disabled without mpv.
+  - ImageMagick, PeaZip, and Calibre have no TTL. They run and exit on demand.
+
+## Components
+
+Shows what this machine has under **Videos**, **Audio**, **Images**, and **Engines**. Missing items show a cross; choosing one can open its download page where the README provides one.
+
+- **Install** appears only when `winget` is available. It lists missing engines the app can install: mpv, FFmpeg, LibreOffice, WordCraft, GridCraft, DeckCraft, ImageMagick, PeaZip, Calibre, and f3d.
+- Choosing an install asks once, then opens a console showing the `winget` command. Installation runs without administrator rights; installs happen one at a time. If the first attempt fails, the window refreshes winget's sources and tries once more. A failure stays visible with the exit code. System-wide packages may raise their own UAC prompt.
+- Office has no Install row. Microsoft's Office installer needs a tenant licence, so the row opens Microsoft's page instead.
+
+## Custom Preview
+
+Use your own programs as previewers, one preset per program. A file claimed by an enabled preset is handed to that program instead of the built-in previewer. The program opens in the preview box, and the pin key launches the program properly instead of pinning a picture. Presets take precedence over built-in lists; when two claim the same extension, the higher one wins.
+
+- **Enable** — Master switch. Off keeps all presets saved but hands files back to built-in previewers.
+- **Edit** — Opens the Custom Preview Editor. Each preset has a name, extensions, program, `Arguments`, `Path Method`, `Capture Method`, `Promotion`, `Placement`, `Window`, `Scaling`, and volume.
+  - Drag presets to change order.
+  - `Arguments` is the command line before the file. Spaces split arguments; single and double quotes group text. `{file}` uses the chosen Path Method, `{path}` uses the plain Windows path, and `{url}` uses a `file://` URL. They can appear anywhere and more than once. If none appears, the file is appended. A pasted run of flags wrapped in quotes is unwrapped when the first word is a flag; quoted paths are kept as one argument.
+  - `Path Method` options: **Plain Path** (default), **File URL** (`file:///...`), **Forward Slashes**, **Short Path (8.3)**, and **File URL (Literal)**. If a program says it cannot open a stream, try a URL method.
+  - `Capture Method` options: **In-Process Hook** (default when available), **Invisible Layered**, **Behind Host**, **Off-Screen (DWM)**, **Off-Screen Staged**, and **Direct Window**. Without the hook DLL, In-Process Hook falls back to Invisible Layered and shows `(.dll is missing)`.
+  - `Promotion` options: **Direct Promotion** (default; raise the live preview window without relaunching), or **Open as New Process**.
+  - `Placement` options: **Tray -> Placement** (place once), **Tray -> Placement + Forced** (move back on drift), or **Tray -> Placement + Hook** (block the program's own moves and sizes; needs the DLL). New presets use `+ Hook` when the DLL is present. Existing presets keep their choice.
+  - `Window` options: **Normal** keeps the program's frame inside the preview; **Borderless** draws only the client area. The preview allows space for the frame in Normal mode.
+  - `Scaling`: **Follow Tray**, **Fit to Screen**, **Screen 100%**, **Screen 75%**, **Screen 50%**, or a percentage.
+  - Volume: off keeps the program's mixer level; on lets the app set it.
+  - A preview ends when the pointer leaves it, and the file does not reopen until the pointer moves, so a program cannot loop open-close-open under the pointer.
+  - Delete asks first and names the preset, its extensions, and its program. Deleted presets are removed from `config.ini` and cannot be restored from the editor.
+  - There is no Save button. Leaving a field saves it, and open pins and previews pick up changes at once.
+  - In `config.ini`, presets are `[custom:<name>]` sections and order is `custom_preset_order`.
+
+## System (vX.Y.Z)
+
+- **Check for Updates** — On by default. Checks GitHub at startup, when the tray menu opens, and on a timer every `update_check_hours` hours (default `6`; `24` is once a day). When an update exists, **Update Available** appears above this submenu on the next menu open. Turning updates on checks immediately.
+- **Silent Auto-Update** — Off by default, disabled when Check for Updates is off. Downloads and installs updates without asking, then restarts the app. It only installs while the app is idle: no pins, detached windows, previews, spinners, rendering pages, menus, or dialogs. Otherwise it waits until the screen is clear. Failed silent installs leave **Update Available** in place. A portable copy has no installer, so its update row opens the release page instead.
+- **Run at Startup** — Adds or removes the Windows startup entry. The checkmark reflects Windows: the entry must exist and be enabled. If Windows has disabled it, the row reads **Run at Startup (turned off in Windows)**; clicking restores it. If `run_at_startup=true`, the app recreates missing entries and points them to the running copy. On elevated runs it uses a Task Scheduler task instead of the `Run` key.
+- **Run as Administrator** — Off by default. Turns on elevated startup via a Task Scheduler task with highest privileges, and marks the executable to ask for administrator rights on manual launch. Turning it on asks for one UAC confirmation and restarts the app elevated. Turning it off removes the task and mark and restarts the app unelevated. If automatic restart fails, exit and open the app again. **Reset to Recommended Settings** does not change this row.
+- **Elevate Hand-Offs (Warning)** — Off by default, disabled unless the app is elevated or elevated startup is on. When off, programs opened through the app run as your normal desktop account: default app, Open With, Open Path, Edit Config.ini, web pages, `winget`, and installers. When on, they inherit administrator rights. Turning it on asks for confirmation first; turning it off does not. Preview engines always run elevated with the app at either setting.
+- **Language** — Lists Windows' language (**System Default**) and every built-in or folder language, in its own script and code. A folder file with missing keys shows their count, and may offer **Add Missing Keys to File (N)** and **Use Built-in Translation**. Switching seeds a language file only for the selected language; existing files are never overwritten. **Open Language Folder** opens the folder. Edits to language files apply on restart; a tray selection applies at once. See [translations.md](translations.md).
+- **Theme** — **Atom One Light**, **One Dark Pro**, or any `.tmTheme` in `%APPDATA%\rust-hover-preview\theme`.
+- **Edit Config.ini** — Opens the configuration file in its default editor.
+
+## Exit
+
+Closes the app.

@@ -1,47 +1,52 @@
 # Translating the UI
 
-The app's words live in JSON files, not inside the program. A language can be added or changed by editing one of those files, either in the repository (baked into the build) or in the language folder beside `config.ini` (read at start, no rebuild).
+The app's text is stored in JSON files, not compiled into the program. You can edit a language in the repository, which is baked into the build, or in the language folder beside `config.ini`, which needs no rebuild.
 
 ## Where the files live
 
-| Place | What it is |
+| Location | Purpose |
 | --- | --- |
-| `lang/<locale>.json` in this repository | The languages baked into the binary. `en-US.json` is the template and the master: every key the code uses is there. |
-| `%APPDATA%\rust-hover-preview\lang\<locale>.json` | The file the app seeds for each language you switch to, for you to edit, or a language no release ships. In a portable run the folder is `rust-hover-preview\lang` beside the executable. |
+| `lang/<locale>.json` in this repository | Built-in language files. `en-US.json` is the master template and contains every key. |
+| `%APPDATA%\rust-hover-preview\lang\<locale>.json` | Editable language files used at runtime. In a portable copy, the folder is `rust-hover-preview\lang` beside the executable. |
 
-The folder is created empty on first start.
+The runtime folder starts empty.
 
-**The file for a language is written the first time you switch to it** — from the tray under **System → Language**, from a `language = <locale>` line in `config.ini` read at start, or by pressing **Open Language Folder**. The app leaves `<locale>.json` in the folder for that language and for no other: `ja-JP.json` when you go to Japanese, then `zh-CN.json` when you go to Chinese — the file seeded earlier stays where it is, and nothing is created for languages you have not used. The seeded file holds **only this build's own translation for that language** — the keys its built-in file carries, those words, and its `_name` — and never English lines: a key the file leaves out is answered by the built-in translation of that language, then by the built-in English file, so switching shows nothing different the moment the file appears. A language this build carries no translation for is seeded with `_name` alone (its code, to replace with the language's own name). To have the keys the file lacks spelled out in it, press **Add Missing Keys to File (N)** in the tray; it appends them (the built-in translation where this build has one, English otherwise) without replacing what you wrote. **A file already in the folder is never written over** — not by a switch back to that language, and not when it is one the app cannot read — so whatever you wrote is yours; **Use Built-in Translation** sets the app's copy aside (`<locale>.json.bak`) when you want the installed translation again, and the next switch to that language seeds a fresh file.
+A language file is created the first time you switch to that language, set `language = <locale>` in `config.ini`, or press **Open Language Folder**. Only the selected language gets a file. For example, switching to Japanese creates `ja-JP.json`; switching to Chinese adds `zh-CN.json` and leaves `ja-JP.json` alone.
 
-Files beginning with `_` are the app's own and are never listed as languages (an earlier build left a `_template.json` behind; it is ignored). A language file's name is its locale code in BCP 47's shape: two or three letters, then alphanumeric subtags of two to eight characters joined by hyphens (`ja-JP`, `en-US`, `zh-Hans-CN`). A `language` code with no file yet — one no release carries, such as `eo-EO` — seeds `<code>.json` with `_name` alone as a new language of the folder; it is listed and answers in English until translated.
+The first file contains only this build's built-in translation for that language and its `_name`. It never contains English fallback lines. A language with no built-in translation gets a file with only `_name` (the code, ready for you to replace with the language's own name).
+
+Existing files are never overwritten, including files that cannot be read. **Add Missing Keys to File (N)** adds missing keys, using the built-in translation where available and English otherwise, without replacing anything you wrote. **Use Built-in Translation** renames your file to `<locale>.json.bak` so the built-in copy is used again; switch back or reopen the language to create a fresh file.
+
+Files starting with `_` are internal and never listed as languages. A language file name uses a BCP 47-style locale code: two or three letters, then two- to eight-character alphanumeric subtags joined by hyphens, such as `ja-JP`, `en-US`, or `zh-Hans-CN`. A `language` code with no file and no built-in language, such as `eo-EO`, creates `<code>.json` with `_name` alone. It is listed and falls back to English until translated.
 
 ## Choosing a language
 
-**System → Language** lists Windows' own language (**System Default**) and every language the build carries or the folder holds, named in its own script from its `_name` with its code beside it. `language = system` (the default) follows Windows' UI language where a file is that language or the same primary language — Traditional Chinese system locales resolving to Traditional Chinese — and English otherwise. A code that names no file reads as English while `config.ini` keeps what was written — and seeds its `<locale>.json` in the folder (see above).
+**System → Language** lists **System Default** and every built-in or folder language, in its own script with its code.
 
-The folder is read once, at the start of the run: an edit to a file in it takes effect the next time the app starts. Picking a language in the tray applies at once, out of the languages the run already has, and seeds the chosen language's file if the folder has none for it yet.
+- `language = system` (default) follows Windows' UI language when an exact or same-primary-language file exists. For Chinese, Traditional system locales use the Traditional file and the rest use Simplified.
+- A code with no language file reads as English, but the value stays in `config.ini` and its file is created in the folder.
+- The language folder is read once at startup. Edit a file there, then restart the app to see the change.
+- Picking a language in the tray applies immediately. A fresh install with `language = system` creates no folder file; the built-in translation handles it.
 
-A fresh installation's `language = system` seeds nothing: the default is not a language the user chose, and the built-in translation of the machine's language answers straight out of the binary.
+## How missing text is filled
 
-## How a missing word is answered
+The app looks up each key in this order and uses the first text it finds:
 
-Each key is looked up through these layers and the first that has text wins:
+1. Your file in the language folder, key by key.
+2. The built-in file for that language.
+3. The built-in English file.
+4. The key name itself, so a missing word is never blank.
 
-1. your file in the language folder, for the language in force — per key, so a word you wrote beats the built-in one and everything else comes from below;
-2. the baked file of that language in this build;
-3. the baked English file;
-4. the key itself, which is never blank and names what was missed.
+This keeps older files working after updates. A key you did not translate uses the built-in translation for your language first, then English. The app never rewrites your file while reading it. Two tray rows write to it only when you click them:
 
-That is what makes an old file safe across releases: a file drafted from an older version lacks the keys a later release added, and those keys are answered by the release's own baked translation of that language — English only where the baked file does not have them either. The app never rewrites your file on a read. Two rows in the tray write to it, and only when you press them:
+- **Add Missing Keys to File (N)** appends missing keys without replacing existing values. Invalid JSON is refused with the reason.
+- **Use Built-in Translation** renames your file to `<locale>.json.bak` so the built-in translation answers again. Rename it back to restore your file.
 
-- **Add Missing Keys to File (N)** — shown when the language in force has a folder file that lacks keys. It appends what the file does not have — the built-in translation where this build has one, English otherwise — and never replaces a value the file holds. A file that is not JSON at all is refused with the reason rather than written over.
-- **Use Built-in Translation** — renames your file to `<locale>.json.bak` beside itself, so the built-in translation answers again for every key. Rename it back to take your file back.
+A file that is not valid JSON, or has a value that is not text, is ignored. Its keys fall back to the built-in language file, then English. Its entry in the Language menu says **file could not be read**. A blank string counts as missing.
 
-A file that will not parse, or holds a value that is not text, answers for nothing: its keys fall through to the baked file of the same language (English where that stops), and its row in the **Language** submenu says **file could not be read**. A blank string counts as missing.
+## The file format
 
-## The file
-
-A flat JSON object of keys to text, UTF-8 (a byte-order mark is tolerated, and so is the UTF-16 Notepad writes):
+Use a flat JSON object of keys to text, encoded as UTF-8. A byte-order mark is accepted, and so is UTF-16 saved by Notepad.
 
 ```json
 {
@@ -51,31 +56,33 @@ A flat JSON object of keys to text, UTF-8 (a byte-order mark is tolerated, and s
 }
 ```
 
-- **`_name`** — what the language is called in its own script, listed beside its code. Keys beginning with `_` are metadata and are not looked up as words.
-- **Keys** are dotted paths by surface: `tray.` (the tray menu), `kind.` (the preview-kind names), `dialog.`, `pin.` (caption buttons, the pin's own menus and its cards), `card.`, `settings.` (the Custom Preview editor), `tip.` (the editor's tooltips). **Never rename or reuse a key**: a key's spelling is its identity across releases, and a wording change is a change to the value only. Changing a key's name is how a translation is lost. A key whose string is gone from the app is dropped from the English file and is simply ignored in yours.
-- **`{name}` placeholders** are filled by the app: `{version}`, `{label}`, `{count}`, `{name}`, `{key}`, `{code}`, `{percent}`, `{reason}` and so on. A translation must carry the same placeholders as the English line — the words around them can be in any order, which is the point of them. `tests/language_files.rs` holds every baked file to that, and to carrying only keys the English file has.
-- **A partial translation is fine.** Leave a key out and this build's baked translation of that language answers, then English; nothing breaks and nothing has to be translated to ship a file. The **Add Missing Keys to File** row lists what a file lacks, and a complete file is what a release's baked translation should be.
-- **`(Default)` marks** are built from a template (`{label} (Default)`), like every other composed label: `Enable Preview ({key})`, `Toggle Key ({key})`, `Pin Mode Only ({keys})`, `System (v{version})`, `Update Available (v{version})`, the metadata families and the preview-kind names.
+- `_name` is the language name in its own script, shown beside its code. Keys starting with `_` are metadata, not UI text.
+- Keys are dotted paths grouped by area: `tray.` for the tray menu, `kind.` for preview type names, `dialog.`, `pin.` for caption controls, pin menus and cards, `card.`, `settings.` for the Custom Preview editor, and `tip.` for its tooltips. Never rename or reuse a key: the key is its identity across releases. Only change the value text. Keys removed from the app are dropped from English and ignored in your file.
+- Placeholders such as `{version}`, `{label}`, `{count}`, `{name}`, `{key}`, `{code}`, `{percent}`, and `{reason}` are filled by the app. A translation must keep the same placeholders as the English line. Word order can change freely.
+- Partial translations are fine. Missing keys fall back as described above. Release language files should be complete.
+- Labels such as `{label} (Default)`, `Enable Preview ({key})`, `Toggle Key ({key})`, `Pin Mode Only ({keys})`, `System (v{version})`, `Update Available (v{version})`, metadata family names, and preview type names are built from templates.
 
 ## Adding a language to the repository
 
-1. Copy `lang/en-US.json` to `lang/<locale>.json` and set `_name` to the language's own name (`Français`, `Deutsch`, `한국어`).
-2. Translate the values. Keep the keys and the placeholders exactly as they are; leave out what you have not translated yet.
-3. Build and test: `cargo test --test language_files` checks that the file parses, carries `_name`, only keys the English file has, and the same placeholders as English; `cargo build` bakes it in — a file that is not JSON, or holds a value that is not text, fails the build with the file named.
-4. To try it without building: drop the file into the language folder and pick it under **System → Language** after a restart (or start with `language = <locale>` in `config.ini`).
-5. Open a pull request with the file and, for a new language, a line in `README.md`'s language list if the README keeps one.
+1. Copy `lang/en-US.json` to `lang/<locale>.json`.
+2. Set `_name` to the language's own name, such as `Français`, `Deutsch`, or `한국어`.
+3. Translate the values. Keep keys and placeholders unchanged. You may leave out untranslated keys.
+4. Run `cargo test --test language_files` to check JSON syntax, `_name`, key names, and placeholders against English. Run `cargo build` to bake the file in. Invalid JSON or non-text values fail the build and name the file.
+5. To test without building, put the file in the runtime language folder and pick it under **System → Language** after a restart, or set `language = <locale>` in `config.ini`.
+6. Open a pull request with the file. For a new language, add it to the README language list if the README has one.
 
-`en-US.json` is the template the build checks every other file against — there is no second template file to drift from it. Keys are append-only: the English file's key set is what `tr!` checks at compile time, and a key added to the code must be added to `en-US.json` carrying the English text in the same change.
+`en-US.json` is the only template; every other file is checked against it. Keys are append-only. If you add a key in code, add its English text to `en-US.json` in the same change.
 
-## What is deliberately not translated
+## What is not translated
 
-- **Program, engine and format names** (mpv, FFmpeg, LibreOffice, ONLYOFFICE, WordCraft, GridCraft, DeckCraft, ImageMagick, calibre, PeaZip, f3d, EXIF/IPTC/XMP/C2PA/MakerNotes) and key names (`Space`, `Mouse3`, `Ctrl`), file paths in the Custom Preview editor's sample rows, and the metadata field names a file's details card prints from its own header.
-- **The `winget` helper script's console text**: it is a batch file written to `%TEMP%` and read in a console window, and a translated line holding `&`, `|` or `>` would change what the script does.
-- **Plural inflection**: templates avoid `N items` plural forms (they are worded to read with any number), so a translation needing one has to phrase around it.
-- **Right-to-left layout**: Arabic ships as a translation, but the GDI text path this app draws its chrome with does not mirror the layout for right-to-left reading (rows stay laid out left to right, with each label's own text shaped right to left where the font and GDI link it). Hebrew is not shipped. Full RTL mirroring needs work in the drawing first.
+- Program, engine, and format names such as mpv, FFmpeg, LibreOffice, ONLYOFFICE, WordCraft, GridCraft, DeckCraft, ImageMagick, calibre, PeaZip, f3d, EXIF, IPTC, XMP, C2PA, and MakerNotes.
+- Key names such as `Space`, `Mouse3`, and `Ctrl`, sample file paths in the Custom Preview editor, and metadata field names printed from file headers.
+- The `winget` helper script's console text. It is a batch file in `%TEMP%`; translating characters such as `&`, `|`, or `>` could change what it does.
+- Plural forms. Templates avoid `N items` wording so any count reads correctly. Phrase around plural rules if needed.
+- Right-to-left layout. Arabic is shipped, but the app does not mirror its layout for right-to-left reading. Hebrew is not shipped. Full RTL mirroring needs changes to the drawing code first.
 
-## Limits worth knowing
+## Other details
 
-- `language = system` maps Windows' UI language (`GetUserDefaultUILanguage`) to a locale code, matching exactly first and by primary language after (`de-AT` on a machine asking for `de-DE`), with Chinese split by script first — Traditional (`hant`/`tw`/`hk`/`mo`) locales take the Traditional file, the rest Simplified.
-- A language's script picks the drawing face: Yu Gothic UI for `ja`, Microsoft YaHei UI for `zh`, Malgun Gothic for `ko`, Segoe UI for everything else — where the machine has the face; otherwise Segoe UI with GDI's own font linking. Menus always use Windows' menu font.
-- A tip in the Custom Preview editor is composed when it is shown and read again when the language changes under an open window; the pinned preview's caption tooltip and the find bar's follow the next paint. Nothing needs a restart for a language picked in the tray.
+- `language = system` maps Windows' UI language first by exact match, then by primary language (`de-AT` can use `de-DE`). Chinese is selected by script first: Traditional (`hant`, `tw`, `hk`, `mo`) locales use the Traditional file; the rest use Simplified.
+- The language script selects a drawing font: Yu Gothic UI for Japanese, Microsoft YaHei UI for Chinese, Malgun Gothic for Korean, and Segoe UI for others where available; otherwise Segoe UI with Windows font linking. Menus always use Windows' menu font.
+- A language picked in the tray applies immediately. Custom Preview editor tips update while a window is open; pinned caption tooltips and the find bar update on the next paint.
