@@ -1,18 +1,26 @@
 # Changelog
 
-## [0.6.16] - 2026-12-29
+## [0.6.16] - 2026-12-30
 
 ### Added
 
 - Hover previews, pinning, and keyboard navigation now work on Windows desktop icons when desktop icons are visible.
 - New `excluded_extensions` setting in `config.ini` blocks chosen extensions from every preview, including custom previews.
 - New version-bump script keeps `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` in sync.
+- Bundled syntax themes now appear in the third-party attribution files.
+
+### Changed
+
+- Rewrote configuration, tray, translation, contributor, privacy, and security documentation in clearer language.
+- Rewrote `GLOSSARY.md` and `ARCHITECTURE.md` as an agent handoff, and pointed `AGENTS.md` to them.
+- Attribution files now keep LF line endings, and the attribution script uses locked dependencies.
 
 ### Fixed
 
 - Sleep and resume no longer break HTML, SVG, or font previews. Engines, PDF viewers, audio devices, custom previews, and pins now restart cleanly after wake.
 - Previews are no longer blocked after resume by old failed checks.
 - A focused detached window no longer disables hover previews in other supported file managers.
+- Rust comments no longer point to renamed or removed code.
 
 ## [0.6.15] - 2026-12-24
 
