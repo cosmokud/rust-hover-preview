@@ -243,6 +243,17 @@ pub fn refused(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Give the refused marks back, which is what a resume from sleep asks for: a listing that was
+/// in flight when the machine slept can have been failed by the suspend rather than by the
+/// archive, and a refusal remembered for the run would deny that one file/version its listing
+/// until the app restarted. The next hover asks the engine again; a file it genuinely cannot
+/// list is refused again once.
+pub(crate) fn clear_refused() {
+    if let Ok(mut refused) = REFUSED.lock() {
+        refused.clear();
+    }
+}
+
 /// Whether a listing for this file is already in hand, wherever it came from.
 ///
 /// It is the question the request side asks before it asks the engine for one — an archive whose
@@ -523,6 +534,12 @@ mod tests {
         refuse(&Key::of(&archive));
         assert!(refused(&archive));
         assert!(!refused(&folder.join("other.cab")));
+
+        // A resume gives the refusal back so a listing failed by the suspend is asked again.
+        clear_refused();
+        assert!(!refused(&archive));
+        refuse(&Key::of(&archive));
+        assert!(refused(&archive));
 
         // Saved again: what was known about the file it was is not what it is now.
         std::fs::write(&archive, b"a cabinet, edited and then some").expect("a written file");

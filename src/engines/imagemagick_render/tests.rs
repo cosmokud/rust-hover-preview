@@ -194,6 +194,12 @@ fn remembers_an_answer_for_the_version_of_the_file_it_was_read_from() {
     assert_eq!(dimensions(&raw), Some((1600, 1200)));
     assert!(refused(&raw));
 
+    // A resume gives the refusal back so a conversion failed by the suspend is asked again.
+    clear_refused();
+    assert!(!refused(&raw));
+    refuse(&key_of(&raw));
+    assert!(refused(&raw));
+
     assert_eq!(dimensions(&folder.join("other.nef")), None);
     assert!(!refused(&folder.join("other.nef")));
 

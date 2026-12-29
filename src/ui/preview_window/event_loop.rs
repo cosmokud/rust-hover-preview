@@ -550,6 +550,14 @@ pub fn run_preview_window() {
                 // suspend must be opened again rather than answered from for the rest of the run.
                 audio_meter::release_endpoints();
 
+                // Probe and refusal answers remembered before sleep can describe a file or an
+                // engine that failed under the suspend rather than being unplayable: give these
+                // per-file marks back so one file/version is not denied its preview for the run.
+                // Calibre's marks are on disk with a two-minute age and need none of this.
+                crate::readers::video_player::clear_playable();
+                crate::engines::imagemagick_render::clear_refused();
+                crate::engines::peazip_render::clear_refused();
+
                 // Re-assert layered window style after DWM restart.
                 // DWM is reinitialized during resume and the layered window's
                 // per-pixel alpha composition surface may need a fresh anchor.
