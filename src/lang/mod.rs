@@ -1,47 +1,37 @@
-//! The app's words, and where they come from.
+//! UI language strings: baked `lang/<locale>.json` tables plus user folder copies with a per-key
+//! fallback chain.
 //!
-//! **Two layers of one format, read once.** Every word the app shows a user is a key into a JSON
-//! file: `lang/<locale>.json` in the tree is *baked* into the binary at build time (see
-//! `build.rs::bake_languages`), and `%APPDATA%\rust-hover-preview\lang\<locale>.json` — or the
-//! `lang` folder of a portable run, beside `config.ini` — is *the folder layer*, the copy a user
-//! may edit or add without rebuilding anything. A lookup walks the layers per key and stops at the
-//! first that has the text:
+//! Layers: `lang/<locale>.json` in the tree is baked into the binary by `build.rs::bake_languages`
+//! (`include_str!` via `OUT_DIR/lang_baked.rs`). The folder layer is
+//! `<config folder>/lang/<locale>.json` — `%APPDATA%\rust-hover-preview\lang` for an installed
+//! run, or the portable run's own folder — resolved by `AppConfig::lang_dir`
+//! (`src/config/config/settings_io.rs`).
 //!
-//! 1. the folder's file for the locale in force,
-//! 2. the baked file for that locale,
-//! 3. the baked English file,
-//! 4. the key itself, which is never blank and names exactly what is missing.
+//! Lookup (`table_for` then `translate`): folder file for the resolved locale -> baked file for
+//! that locale -> baked `en-US` -> the key itself. Each layer overrides only keys it carries with
+//! non-blank string values; folder values win.
+//! WHY baked locale between folder and English: a stale folder file drafted from an older release
+//! lacks keys added later; falling straight to English would hide this build's baked translation
+//! for those keys. The chain equals merging the user's file, without a write on read (the user may
+//! hold it open in an editor; read paths write nothing).
 //!
-//! **Why the baked file sits between the folder and English.** A folder file drafted from an older
-//! release lacks every key a later release added, and a lookup that fell straight from it to
-//! English would show English for those keys even where this build's baked translation of that
-//! language has them. Read through the chain, the same file keeps every word its author wrote and
-//! still gains the release's new ones — *the same result the merge that used to be done by rewriting
-//! the file gives, without the write*. A file on disk is therefore never rewritten on a read: the
-//! user may be holding it open in an editor, and [the configuration's own rule] the config file
-//! already follows is that a read writes nothing. Three things write in the folder: **switching to
-//! a language** seeds that language's own `<locale>.json` when the folder has none for it (one file
-//! per language actually chosen, never every language at once, never over a file that is there —
-//! see [`seed_template`]), and two tray rows act on a file only when pressed: `Add Missing Keys to
-//! File`, which appends the keys the file lacks and touches nothing it holds, and `Use Built-in
-//! Translation`, which renames the file to `.json.bak`.
+//! Folder writes happen only in these calls: `seed_template` (switch via `set_language`, boot when
+//! `config.ini` names a locale outright, or `Open Language Folder` via `open_folder`; one
+//! `<locale>.json` per chosen language, existing files never overwritten); `merge_missing` (tray
+//! row `Add Missing Keys to File (N)` fills missing/blank keys in the on-disk file); `use_built_in`
+//! (tray row `Use Built-in Translation` renames `<locale>.json` to `<locale>.json.bak`).
 //!
-//! **Read once, at the start.** The folder is listed and its files parsed once in [`boot`], and
-//! what the run uses is a snapshot of that: an edit made to a file in the folder while the app is
-//! running takes effect at the next start, not at the next menu. The one thing that does change
-//! the language under a running app is the `language` setting itself, which [`set_language`]
-//! resolves again out of the snapshot already in hand — no file is read to answer it.
+//! Read once at startup: `boot` lists and parses the folder once; edits apply at the next start.
+//! `set_language` re-resolves the `language` setting from that snapshot without reading language
+//! files; `sync_to` re-syncs after external `config.ini` edits.
 //!
-//! **A folder file is the user's, so it can be wrong.** One that will not parse, or holds a value
-//! that is not a string, or an empty string, answers for nothing: the chain falls through to the
-//! baked file exactly as it would for a key the file never carried, and the language's row in the
-//! tray says the file could not be read so the mistake is visible rather than silent. Baked files
-//! are held to the other rule: one that will not parse fails the build.
+//! User files are untrusted: invalid JSON, non-string values or blank strings answer for nothing
+//! and fall through the chain; the tray row reports `file_error`. Baked files are strict:
+//! `build.rs::bake_languages` fails the build on parse errors, non-string values or missing/blank
+//! `_name`.
 //!
-//! **Every key is a compile-time fact.** `KEYS` is generated from the baked English file, and
-//! [`tr!`] and [`trf!`] pass their literal through [`checked`], a `const fn` that fails to
-//! evaluate for a key no file carries. A typo in a key is a build error, not a label that shows
-//! its own name.
+//! Compile-time keys: `KEYS` is generated from baked `lang/en-US.json`; `tr!` and `trf!` pass their
+//! literal through `checked` in a const context, so an unknown key is a build error.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,29 +45,29 @@ use once_cell::sync::Lazy;
 
 use crate::config::config::AppConfig;
 
-// The tables `build.rs::bake_languages` wrote: every baked locale's JSON text, and the keys
-// the baked English file carries (which is what `checked` compares a `tr!` key against).
+// Generated by `build.rs::bake_languages` (`OUT_DIR/lang_baked.rs`): `BAKED` (locale, JSON text),
+// `BAKED_NAMES` (locale, `_name`), `KEYS` (sorted non-`_` keys of baked en-US), all `&'static`.
 include!(concat!(env!("OUT_DIR"), "/lang_baked.rs"));
 
-/// The locale every lookup ends at: the one language a build always carries, and the one a
-/// missing translation of any other falls back to.
+/// Fallback locale every lookup ends at; the one language `build.rs` requires and always bakes.
 pub(crate) const ENGLISH: &str = "en-US";
 
-/// The `language` setting's own word for "whatever Windows itself speaks", which is what a fresh
-/// installation asks for (see `AppConfig::language`).
+/// `language` setting value meaning "follow Windows' UI language"; also the fresh-install default
+/// (`DEFAULT_LANGUAGE` in `src/config/config/defaults.rs`).
 pub(crate) const SYSTEM: &str = "system";
 
-/// The suffix a language file's name carries.
+/// Language file extension (`json`); also used for `.json.tmp` staging and `.json.bak` backups.
 const EXTENSION: &str = "json";
 
-/// The name key every language file carries: what the language is listed under, in its own script
-/// (`日本語` beside `ja-JP`), never translated.
+/// JSON key holding a language's self-name (`_name`), e.g. `日本語`; listed beside the code and
+/// never translated. Required non-blank in baked files (`build.rs`), optional in user files (falls
+/// back to baked name, then code).
 const NAME_KEY: &str = "_name";
 
-/// The locale code a `language` setting names, in the spelling an existing locale already uses
-/// (`ja-jp` → `ja-JP`) — or the setting trimmed, where no loaded locale answers to it yet (the
-/// `id-ID` a hand-edited `config.ini` names before any file exists for it). `None` for `system`
-/// and for a value that is not a locale code, which is no name a file could carry.
+/// Locale code a `language` setting names: the matching loaded locale's exact spelling
+/// (`ja-jp` -> `ja-JP`), or the trimmed setting when no loaded locale matches but it passes
+/// `is_locale_code` (a hand-edited `config.ini` naming a code with no file yet).
+/// `None` for `system`/blank and for non-locale values (no file could be named for them).
 fn chosen_code(setting: &str, locales: &[Locale]) -> Option<String> {
     if is_system(setting) {
         return None;
@@ -95,17 +85,17 @@ fn chosen_code(setting: &str, locales: &[Locale]) -> Option<String> {
     is_locale_code(wanted).then(|| wanted.to_string())
 }
 
-/// Whether a `language` setting names a locale outright rather than asking for the machine's own
-/// (see [`SYSTEM`]). The one thing [`boot`] checks before seeding: a `system` default is where a
-/// fresh installation starts rather than a language the user chose, so it seeds nothing.
+/// Whether `setting` asks for the machine's own UI language: blank or case-insensitive `system`
+/// (`SYSTEM`). `chosen_code` returns `None` for it and `boot` seeds nothing (fresh-install
+/// default, not a chosen language); the tray's `system` row seeds the locale it resolves to
+/// (`set_language`).
 fn is_system(setting: &str) -> bool {
     let setting = setting.trim();
     setting.is_empty() || setting.eq_ignore_ascii_case(SYSTEM)
 }
 
-/// Whether `key` is one the baked English file carries — evaluated at compile time by `tr!` and
-/// `trf!`, so a key that is no key is a build error rather than a label that reads as its own
-/// identifier.
+/// Compile-time key whitelist: returns `key` if it is in baked en-US `KEYS`, else panics during
+/// const evaluation (`tr!`/`trf!`), turning an unknown key into a build error.
 pub(crate) const fn checked(key: &'static str) -> &'static str {
     let mut i = 0;
     while i < KEYS.len() {
@@ -117,7 +107,7 @@ pub(crate) const fn checked(key: &'static str) -> &'static str {
     panic!("lang::tr!: the key is not in lang/en-US.json (a typo, or a string added to the code before the file)");
 }
 
-/// Byte-wise comparison of two strings that may be used in a `const` context.
+/// Byte-wise `str` equality usable in `const` context.
 const fn const_text_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
@@ -133,17 +123,17 @@ const fn const_text_eq(a: &str, b: &str) -> bool {
     true
 }
 
-/// One translated string, by the key `lang/en-US.json` writes it under. The key is checked at
-/// compile time; a key no file carries does not build.
+/// Translate one literal key (`checked` at compile time against baked `lang/en-US.json`); an
+/// unknown key is a build error, not a runtime fallback.
 macro_rules! tr {
     ($key:literal) => {
         $crate::lang::translate(const { $crate::lang::checked($key) })
     };
 }
 
-/// One translated string with its `{name}` placeholders filled: `trf!("tray.timing.delay", count
-/// => 300)` for a value written `"Hover Delay: {count} ms"`. The replaced text is the caller's
-/// and is never itself read for placeholders.
+/// Translate one literal key and fill `{name}` placeholders from `name => value` pairs:
+/// `trf!("tray.language.row", name => name, code => code)` for `"{name} ({code})"`.
+/// CONTRACT: values are inserted verbatim and never rescanned for placeholders (`fill`).
 macro_rules! trf {
     ($key:literal $(, $name:ident => $value:expr)* $(,)?) => {{
         $crate::lang::translate_with(
@@ -156,21 +146,21 @@ macro_rules! trf {
 pub(crate) use tr;
 pub(crate) use trf;
 
-/// One language this run knows: a locale code, its baked text where the build carries one, and
-/// the user's file from the folder where there is one.
+/// One known language: locale code, optional baked JSON (`BAKED`), optional folder copy.
 struct Locale {
     code: String,
-    /// The language's own `_name`, baked beside its code by `build.rs` so the language menu can
-    /// list every language without parsing every translation up front.
+    /// Baked `_name` from `BAKED_NAMES`, used by `display_name` without parsing `baked_json`.
     baked_name: Option<String>,
-    /// The baked file's JSON text, parsed into `baked` only when a table or a count needs it.
+    /// Static JSON text from generated `BAKED`, parsed lazily into `baked`.
     baked_json: Option<&'static str>,
-    /// The parsed baked table, built on first use (or pre-set by a test that builds one directly).
+    /// Lazily parsed baked table (`OnceLock`); tests may pre-set it via `with_baked_map`.
     baked: OnceLock<Option<BTreeMap<String, String>>>,
+    /// Folder copy for this locale, when a file exists (`error` set if unreadable/invalid).
     user: Option<UserCopy>,
 }
 
 impl Locale {
+    /// Build a locale from one baked `(code, json)` entry (`baked_name` looked up in `BAKED_NAMES`).
     fn from_baked(code: &str, json: &'static str) -> Self {
         Self {
             code: code.to_string(),
@@ -181,6 +171,7 @@ impl Locale {
         }
     }
 
+    /// Build a folder-only locale (no baked file).
     fn folder_only(code: String, user: Option<UserCopy>) -> Self {
         Self {
             code,
@@ -191,7 +182,8 @@ impl Locale {
         }
     }
 
-    /// The baked table of this locale, parsed the first time a lookup or a count asks for it.
+    /// Lazily parse and cache this locale's baked JSON table; parse failures cache `None`.
+    /// Under `cfg(test)` each parse records the code via `note_baked_table_parsed`.
     fn baked_map(&self) -> Option<&BTreeMap<String, String>> {
         self.baked
             .get_or_init(|| match self.baked_json {
@@ -205,6 +197,7 @@ impl Locale {
             .as_ref()
     }
 
+    /// Test constructor with a pre-set baked table (records no parse).
     #[cfg(test)]
     fn with_baked_map(
         code: &str,
@@ -224,8 +217,7 @@ impl Locale {
     }
 }
 
-/// The name `build.rs` baked beside a locale's code, or nothing where the build carries no file
-/// for it.
+/// Look up `code` in generated `BAKED_NAMES`; `None` when the build carries no file for it.
 fn baked_name_of(code: &str) -> Option<&'static str> {
     BAKED_NAMES
         .iter()
@@ -235,8 +227,8 @@ fn baked_name_of(code: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 thread_local! {
-    /// The baked tables this test thread has parsed, so a test can say that listing the languages
-    /// or switching to one parses only what it needs.
+    /// Baked tables parsed on this test thread (appended by `baked_map`), so tests can assert lazy
+    /// parsing: listing languages or switching must not parse unrelated locales.
     static PARSED_BAKED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -251,45 +243,43 @@ fn parsed_baked_codes() -> Vec<String> {
     PARSED_BAKED.with(|parsed| parsed.borrow().clone())
 }
 
-/// What the folder's file for one locale came to: the text it answers with (empty where it could
-/// not be read) and the error a parse or read left, which the tray row reports.
+/// Result of reading one folder file: parsed non-blank string entries (empty on failure) and the
+/// read/decode/parse error reported on the tray row.
 struct UserCopy {
     strings: BTreeMap<String, String>,
     error: Option<String>,
 }
 
-/// The snapshot a run uses: the languages loaded at the start, the setting in force, the locale
-/// that setting resolved to, and the merged table lookups read.
+/// Per-run language snapshot: known locales, system locale, setting, resolved locale and merged
+/// lookup table.
 struct Store {
+    /// Known locales sorted by `sort_locales` (English first, then code).
     locales: Vec<Locale>,
-    /// The machine's own UI language, read once at the start; empty where it could not be read.
+    /// Windows UI language from `os_ui_locale` at `boot`; empty if unavailable.
     system_locale: String,
-    /// The `language` setting's value: `system` or a locale code.
+    /// Raw `language` setting value last applied: `system` or a locale code (may match no locale).
     setting: String,
-    /// The locale the setting resolved to: the code whose text is in force.
+    /// Locale code in force (`resolve`); English when the setting names no loaded locale.
     resolved: String,
-    /// The effective table for `resolved`: English, then the baked locale, then the user's file,
-    /// each laid over the last.
+    /// Effective table for `resolved` from `table_for`: baked `en-US`, baked locale, user file.
     table: BTreeMap<String, String>,
 }
 
-/// The run's snapshot. The default value — what a test that never called [`boot`] reads — is the
-/// baked English file alone: no folder is listed and the machine's own language is not asked, so
-/// a test build never reaches the machine's `%APPDATA%` and never answers for whoever runs it.
-///
-/// **A test thread has the snapshot of its own.** Tests run beside each other in one process, and
-/// one that boots a language to read a Japanese label would otherwise be answered by — and answer
-/// for — every other test's labels at the same moment: a tray test would fail on whichever
-/// assertion the language test happened to be standing in. The thread's own store keeps a language
-/// test to itself, the way the folder guard keeps a test's `config.ini` to itself.
+/// Process-wide snapshot (non-test): one `RwLock<Store>` shared by all threads. Starts as
+/// `Store::default`: baked English alone — no folder listed, no OS language queried.
 #[cfg(not(test))]
 static STORE: Lazy<RwLock<Store>> = Lazy::new(|| RwLock::new(Store::default()));
 
 #[cfg(test)]
 thread_local! {
+    /// Test-thread-local snapshot: each test owns its store, so parallel tests cannot answer for
+    /// each other's booted language (same isolation idea as `ConfigFolderOfItsOwn` for config
+    /// folders). Default is baked English alone and touches no files or OS APIs, so a test that
+    /// never calls `boot` never reaches `%APPDATA%` or answers for the host machine.
     static STORE: std::cell::RefCell<Store> = std::cell::RefCell::new(Store::default());
 }
 
+/// Baked English only: `system_locale` empty, `setting = system`, `resolved = en-US`.
 impl Default for Store {
     fn default() -> Self {
         let locales: Vec<Locale> = BAKED
@@ -309,6 +299,7 @@ impl Default for Store {
 }
 
 impl Store {
+    /// Build a snapshot from loaded locales by resolving `setting` and building its table.
     fn new(locales: Vec<Locale>, system_locale: String, setting: &str) -> Self {
         let resolved = resolve(setting, &locales, &system_locale);
         let table = table_for(&resolved, &locales);
@@ -322,15 +313,15 @@ impl Store {
     }
 }
 
-/// Read the languages the build carries and the folder holds, ask Windows what language it speaks,
-/// and resolve `config.ini`'s `language` against both. Call once, at the start of a run, before
-/// anything that draws a word of the UI: the folder is read here and not again, which is what
-/// makes an edit to a language file wait for the next start.
+/// Load the language snapshot for this run: read the `language` setting from
+/// `crate::config::snapshot()`, list baked + folder locales once (`load_all`), query Windows' UI
+/// locale (`os_ui_locale`), then store the resolved locale and merged table. Call once per process
+/// before any UI text is drawn (`src/main.rs`, both tray and detached-window processes); folder
+/// edits apply at the next start.
 ///
-/// A `config.ini` that names a locale outright — `language = ja-JP`, the hand-edited road into a
-/// language — leaves that locale's file in the folder when the folder has none for it, the same
-/// file a switch in the tray seeds (see [`seed_template`]). `system`, where a fresh installation
-/// starts, seeds nothing: the default is not a language the user chose.
+/// Seed rule: if the setting names a locale outright (`chosen_code` Some, e.g. hand-edited
+/// `language = ja-JP`), `seed_template` writes `<locale>.json` when absent; `system`/blank seeds
+/// nothing (the fresh-install default is not a user-chosen language).
 pub(crate) fn boot() {
     let setting = crate::config::snapshot().language;
     let locales = load_all();
@@ -338,36 +329,35 @@ pub(crate) fn boot() {
     let store = Store::new(locales, system_locale, &setting);
     with_store_mut(|held| *held = store);
 
-    // A `config.ini` naming a locale outright seeds that locale's file — the file a hand-edit to a
-    // language is answered with, the same one a switch in the tray seeds. `system`, where a fresh
-    // installation starts, seeds nothing: the default is not a language the user chose.
+    // Seed only when `config.ini` names a locale outright (not `system`); startup write errors are
+    // ignored (best effort; the baked file still answers).
     let to_seed = with_store(|store| chosen_code(&store.setting, &store.locales));
     if let Some(code) = to_seed {
         let _ = seed_template(&code);
     }
 }
 
-/// The folder every language file of the user's lives in: `lang` beside `config.ini`, which is the
-/// roaming profile's copy or a portable run's own folder (see `AppConfig::lang_dir`).
+/// Folder holding user language files: `<config folder>/lang` via `AppConfig::lang_dir`
+/// (`src/config/config/settings_io.rs`). The config folder is the roaming-profile copy or a
+/// portable run's own folder; `cfg(test)` builds use a test folder (`ConfigFolderOfItsOwn` or
+/// process temp dir), never the real profile. `None` when unresolvable.
 pub(crate) fn dir() -> Option<PathBuf> {
     AppConfig::lang_dir()
 }
 
-/// Make sure the folder exists, so that dropping a language file into it is dropping a file into a
-/// path the app can name rather than making one.
+/// Best-effort `create_dir_all` of `dir()`; errors ignored (called at config load so a file can be
+/// dropped into an existing folder).
 pub(crate) fn ensure_folder() {
     if let Some(dir) = dir() {
         let _ = fs::create_dir_all(dir);
     }
 }
 
-/// The face a window of this app draws its own words in, for the language in force.
-///
-/// Segoe UI carries no CJK glyphs, so a Japanese, Chinese or Korean UI is given the face Windows
-/// itself draws those languages in — Yu Gothic UI, Microsoft YaHei UI, Malgun Gothic — where the
-/// machine has it; where it does not, Segoe UI stays and GDI's own font linking draws the glyphs
-/// through the fallback fonts Windows keeps for them. A Latin-script language keeps Segoe UI: it
-/// is the face every window of this app has always worn.
+/// UI font family for the resolved locale.
+/// CJK primary subtags (`preferred_face`: ja -> Yu Gothic UI, zh -> Microsoft YaHei UI, ko ->
+/// Malgun Gothic) are used when `face_available` finds the family installed; otherwise
+/// `DEFAULT_FACE` (Segoe UI), where GDI font linking supplies CJK glyphs through Windows fallback
+/// fonts. Latin-script locales always Segoe UI.
 pub(crate) fn ui_face() -> &'static str {
     let locale = resolved();
     match preferred_face(&locale) {
@@ -376,13 +366,12 @@ pub(crate) fn ui_face() -> &'static str {
     }
 }
 
-/// The face every Latin-script language is drawn in, and the one a machine without the preferred
-/// face of a CJK language falls back to.
+/// Default face for Latin-script locales and fallback when a CJK face is not installed.
 const DEFAULT_FACE: &str = "Segoe UI";
 
-/// The face a language prefers, by its primary subtag — the same pairing Windows makes for its own
-/// windows: `ja-JP` is drawn in Yu Gothic UI, `zh-Hans-CN` in Microsoft YaHei UI, `ko-KR` in
-/// Malgun Gothic. Anything else answers nothing and keeps `DEFAULT_FACE`.
+/// CJK face Windows pairs with a locale's primary subtag (split on `-`/`_`, ASCII-lowercased):
+/// `ja` -> Yu Gothic UI, `zh` -> Microsoft YaHei UI, `ko` -> Malgun Gothic; other -> `None`
+/// (caller keeps `DEFAULT_FACE`).
 fn preferred_face(locale: &str) -> Option<&'static str> {
     let primary = locale
         .split(['-', '_'])
@@ -397,9 +386,9 @@ fn preferred_face(locale: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether this machine has a face, asked of GDI once per face for the life of the run: a window's
-/// fonts are made again when it is painted, so the question is answered out of a table after the
-/// first time rather than enumerating families under every label.
+/// Whether `face` is installed, cached once per family for the process (`OnceLock<Mutex<HashMap>>`):
+/// windows recreate fonts on every paint, so GDI enumeration runs at most once per family. Poisoned
+/// lock is recovered.
 fn face_available(face: &'static str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -412,8 +401,10 @@ fn face_available(face: &'static str) -> bool {
     *table.entry(face).or_insert_with(|| face_installed(face))
 }
 
-/// Ask GDI whether a family is installed: an enumeration of `lfFaceName` that calls back once per
-/// matching face, stopped at the first — the callback's answer of zero.
+/// Enumerate installed families matching `lfFaceName` via `EnumFontFamiliesExW`; the callback
+/// returns 0 on the first hit to stop enumeration. `lfFaceName` is a fixed UTF-16 array
+/// (`LF_FACESIZE`), so names are truncated by the zip; returns false if `GetDC` fails
+/// (non-Windows stub also returns false).
 #[cfg(windows)]
 fn face_installed(face: &str) -> bool {
     use windows::Win32::Foundation::{HWND, LPARAM};
@@ -464,35 +455,34 @@ fn face_installed(_face: &str) -> bool {
     false
 }
 
-/// The locale whose text is in force right now.
+/// Locale code currently in force (`Store::resolved`).
 pub(crate) fn resolved() -> String {
     with_store(|store| store.resolved.clone())
 }
 
-/// The `language` setting's value as this run last resolved it.
+/// `language` setting value last applied to the store (raw spelling, e.g. `system` or `ja-JP`).
 pub(crate) fn setting() -> String {
     with_store(|store| store.setting.clone())
 }
 
-/// One language as the tray lists it.
+/// One language row as the tray's Language submenu lists it (`locales`).
 pub(crate) struct LocaleInfo {
-    /// The locale code as the file is named (`ja-JP`), which is also what `config.ini` writes.
+    /// Locale code / file stem (`ja-JP`); the spelling `config.ini` writes.
     pub code: String,
-    /// The name the language calls itself in its own file (`日本語`).
+    /// Display name from `display_name`: user `_name`, else baked `_name`, else code.
     pub name: String,
-    /// Whether the folder holds a file of this locale.
+    /// True when the folder has a file for this locale, even if unreadable/parse-error.
     pub has_user_file: bool,
-    /// Whether that file could not be read as a language file at all.
+    /// True when the user file failed to read/decode/parse (`UserCopy::error`).
     pub file_error: bool,
-    /// How many keys of the English file the user's file does not carry (or carries empty).
-    /// Zero when there is no file to be missing them, or when the file could not be read — the
-    /// row says that mistake instead.
+    /// Count of baked-English non-`_` keys missing or blank in the user file (`missing_count`);
+    /// 0 when there is no user file or it errored (the row shows `file_error` instead).
     pub missing: usize,
 }
 
-/// Every language the run knows: baked ones and folder ones alike, English first and the rest by
-/// code. This is the list the tray's `Language` submenu shows, and it is what the settled snapshot
-/// holds — a file dropped into the folder while the app runs appears after the next start.
+/// Every known locale (`Store::locales`), sorted by `sort_locales`: English first, then code.
+/// Source for the tray's Language submenu; a folder file added while running appears only after
+/// the next `boot`.
 pub(crate) fn locales() -> Vec<LocaleInfo> {
     with_store(|store| {
         let english = english_of(&store.locales);
@@ -513,8 +503,9 @@ pub(crate) fn locales() -> Vec<LocaleInfo> {
     })
 }
 
-/// The display name of the locale `system` resolves to, for the first row of the Language submenu —
-/// `System Default (日本語)`. The parenthetical names what the choice would actually show.
+/// Display name of the locale `system` resolves to, used in the first Language row
+/// (`tray.language.system` = `System Default ({language})`); falls back to the code if no locale
+/// entry matches.
 pub(crate) fn system_default_name() -> String {
     with_store(|store| {
         let code = resolve_system(&store.locales, &store.system_locale);
@@ -527,14 +518,16 @@ pub(crate) fn system_default_name() -> String {
     })
 }
 
-/// Resolve `setting` again out of the snapshot in hand — no file is read — and make it the locale
-/// in force. Called when the tray writes the `language` row, which is the one change to the
-/// language that applies at once: everything drawn from here on answers in the new text, and
-/// anything already on screen keeps what it composed until it is drawn again.
+/// Apply a `language` setting at once from the in-memory snapshot (no language file read): no-op
+/// when `store.setting == setting`; otherwise updates `setting`, re-resolves `resolved` and
+/// rebuilds `table`. Text drawn afterwards uses the new locale; already-composed previews keep old
+/// text until repainted (the tray setter sends `PreviewMessage::Refresh`).
 ///
-/// **The language just chosen is seeded into the folder if it has no file there yet** — one
-/// `<locale>.json` per language the user has actually switched to, left beside the ones earlier
-/// switches seeded and never overwriting a file already there (see [`seed_template`]).
+/// CONTRACT: after a real change, seeds `<locale>.json` via `seed_template` when absent — using
+/// `chosen_code(setting, ...)` for a named locale (including a code with no file yet), or the
+/// resolved locale when `setting` is `system`. Never overwrites an existing folder file.
+/// XREF: called by `src/shell/tray/commands/setters.rs::set_language` (also reset-to-defaults) and
+/// `sync_to`.
 pub(crate) fn set_language(setting: &str) {
     let moved = with_store_mut(|store| {
         if store.setting == setting {
@@ -551,8 +544,8 @@ pub(crate) fn set_language(setting: &str) {
         return;
     }
 
-    // The language just chosen: the code the setting names outright — `id-ID` included, before any
-    // file for it exists — or, under `system`, the locale the machine's own language resolved to.
+    // Seed the chosen language: a code the setting names outright, or under `system` the locale it
+    // resolved to. Write errors are ignored (best effort).
     let to_seed = with_store(|store| {
         chosen_code(&store.setting, &store.locales)
             .or_else(|| is_system(&store.setting).then(|| store.resolved.clone()))
@@ -562,17 +555,17 @@ pub(crate) fn set_language(setting: &str) {
     }
 }
 
-/// Resolve `config.ini`'s value again where it was edited outside the tray — the menu reads the
-/// file afresh on every opening, and a hand-written `language` line reaches the text here. A
-/// setting that did not move answers at once and rebuilds nothing.
+/// Re-apply the `language` setting when `config.ini` was edited outside the tray; no-op (no table
+/// rebuild) when unchanged. Called by `src/shell/tray/menus.rs` on menu open (config re-read from
+/// disk) and `src/ui/preview_window/event_loop.rs` after a config reload.
 pub(crate) fn sync_to(setting: &str) {
     if with_store(|store| store.setting != setting) {
         set_language(setting);
     }
 }
 
-/// The words for `key` in the locale in force — or the baked English text where the locale lacks
-/// it, or the key itself where even English does. The key is checked at compile time; see [`tr!`].
+/// Translate `key` from the resolved table; returns the key itself if absent (never blank).
+/// `key` is normally a compile-time checked literal (`tr!`).
 pub(crate) fn translate(key: &'static str) -> String {
     with_store(|store| {
         store
@@ -583,16 +576,16 @@ pub(crate) fn translate(key: &'static str) -> String {
     })
 }
 
-/// [`tr`] with the template's `{name}` placeholders filled from `args`. A placeholder no argument
-/// names is left as it was written, which is how a dropped value shows itself rather than
-/// vanishing; `tests/language_files.rs` holds every baked translation's placeholders to the
-/// English set, so a dropped one does not reach a release.
+/// `translate(key)` followed by `fill` with `args`. Unmatched `{name}` placeholders stay verbatim.
+/// `tests/language_files.rs::every_translation_keeps_its_placeholders` holds every baked
+/// translation's placeholder set equal to English, so a dropped placeholder fails tests.
 pub(crate) fn translate_with(key: &'static str, args: &[(&str, &str)]) -> String {
     fill(&translate(key), args)
 }
 
-/// One template with its `{name}` placeholders replaced. A single pass, and the replaced text is
-/// never read again for placeholders — a value that happens to hold braces stands as itself.
+/// Replace `{name}` placeholders in one left-to-right pass; exact-name match against `args`.
+/// CONTRACT: replacement text is appended and never rescanned; an unmatched `{name}` stays
+/// verbatim; a `{` with no following `}` copies the remainder as-is; extra args are ignored.
 pub(crate) fn fill(template: &str, args: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
@@ -624,9 +617,10 @@ pub(crate) fn fill(template: &str, args: &[(&str, &str)]) -> String {
     out
 }
 
-/// What `Open Language Folder` does: make the folder, seed the language in force's own
-/// `<locale>.json` when the folder has none for it — the same file a switch seeds — and open the
-/// folder in Explorer, for the user to translate that file or drop another in beside it.
+/// `Open Language Folder` tray action: create the folder, seed the current language's
+/// `<locale>.json` when absent (`chosen_code(setting)` else `resolved`), then open it in Explorer
+/// via `crate::app::hand_off::open`. Returns user-facing error strings; the tray reports them via
+/// `src/app/dialogs.rs::report_language_folder_failure`.
 pub(crate) fn open_folder() -> Result<(), String> {
     let dir = dir().ok_or_else(|| "the app's own folder could not be found".to_string())?;
     fs::create_dir_all(&dir)
@@ -644,26 +638,22 @@ pub(crate) fn open_folder() -> Result<(), String> {
     }
 }
 
-/// Leave the folder's file for `locale` there, if it has none yet: the file a translator edits,
-/// holding the words the UI already shows for that language so that switching to it shows nothing
-/// different the moment the file appears.
+/// Create `<dir>/<locale>.json` when absent, holding this build's baked translation for `locale`
+/// (non-`_` keys verbatim) plus `_name` (baked `_name` if non-blank, else the code spelling). A
+/// locale with no baked file gets `{"_name": "<code>"}` alone.
+/// WHY no English lines: an omitted key falls through to baked locale then baked English; writing
+/// English into the user's file would freeze untranslated text that a later baked translation
+/// should answer. `Add Missing Keys to File` (`merge_missing`) is the explicit way to add English.
 ///
-/// **Only the build's own translation is written** — the baked file's own keys and words, and its
-/// baked `_name`; a language this build carries no translation for gets `_name` alone (the code,
-/// to be replaced with the language's own name). English is never copied in: a key the file leaves
-/// out is answered by the baked file of that language, then by the baked English file (the chain
-/// above), so writing English lines here would freeze an untranslated word into the user's file
-/// where the chain already answers with this release's own text. A file that wants the English
-/// lines spelled out can have them appended by the tray's **Add Missing Keys to File** row, which
-/// writes only on an explicit press.
-///
-/// The file is written once, for the language the user switched to and for no other: the folder
-/// accumulates one file per language actually used, never every language at once.
-///
-/// **A file that is already there is never written over** — not by a switch back to a language
-/// seeded before, and not when the file on disk is one the app cannot read: what the file holds is
-/// the user's own work, whatever shape it is in. Answers `true` when a file was written, `false`
-/// when one already stood there (or there is no folder to write into).
+/// CONTRACT: case-insensitive match to an existing locale code, else trimmed `locale`;
+/// `Ok(false)` without writing when `locale` fails `is_locale_code`, there is no folder (`dir()`
+/// None), or `<code>.json` already exists (existing file never overwritten, even if unreadable).
+/// Writes pretty JSON + trailing LF sorted by key via `write_atomically` (`<code>.json.tmp` ->
+/// rename); `Ok(true)` only when a file was written.
+/// EFFECT: snapshot takes the new user copy (or pushes a folder-only locale and re-sorts),
+/// re-resolves `setting` and rebuilds `table`. Seed content equals what the chain already answered,
+/// so visible text does not change; the tray row now shows the user file (merge count, and
+/// `Use Built-in Translation` is offered whenever `has_user_file`).
 pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
     let Some(dir) = dir() else {
         return Ok(false);
@@ -711,13 +701,10 @@ pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
     text.push('\n');
     write_atomically(&path, text.as_bytes())?;
 
-    // The snapshot takes the file just written, so the language's row in the tray says the file is
-    // there now — its merge count is the keys the seeded file leaves out (nothing where the baked
-    // translation is complete) and **Use Built-in Translation** is offered. A locale that was no
-    // language at all before the seed (a code named outright in `config.ini`) joins the list as a
-    // folder language of its own, in the place the list keeps languages, and the setting is
-    // resolved again so it answers as itself. What the file holds is what the chain already
-    // answered with, so nothing on screen changes language under the user.
+    // Snapshot takes the just-written file so the tray row immediately reflects `has_user_file`,
+    // missing-key count and `Use Built-in Translation`; a folder-only code (e.g. from `config.ini`)
+    // joins the sorted list, and re-resolving makes it answer as itself. Content matches what the
+    // chain already answered, so visible language does not change.
     with_store_mut(|store| {
         match store
             .locales
@@ -750,17 +737,18 @@ pub(crate) fn seed_template(locale: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Append the keys `locale`'s user file lacks — from the folder's file as it stands on disk right
-/// now, not from the snapshot, so an edit made since the start is never written over — and never
-/// replace a value it holds. What a filled key is given is the best text this build has for it:
-/// the baked file of that language where it carries one, and the English text otherwise, so the
-/// file gains this release's built-in translation rather than its English words.
-///
-/// The file is rewritten whole, pretty-printed and key-sorted, through a temporary beside it
-/// renamed into place — the same write the app's own configuration makes, so a write cut short
-/// leaves the file that was there. Answers with how many keys were added; a file that will not
-/// parse is refused rather than written over, because its text is the user's and a merge is not
-/// the place to lose it.
+/// Fill keys missing or blank (trim-empty) in `locale`'s on-disk `<code>.json`, keeping every
+/// non-blank value the file holds.
+/// Reads the folder file fresh from disk (not the snapshot), decodes via `decode_text` (UTF-8 or
+/// UTF-16 BOM) and parses leniently (`parse_lenient`); read/decode/parse failure returns `Err` and
+/// writes nothing.
+/// Fill source per key: baked locale table over baked English (`english_of`), skipping `_` keys. A
+/// missing/blank `_name` is set to the baked `_name` else `code` (not counted in `added`).
+/// Rewrites the whole map pretty-printed, key-sorted, trailing LF, atomically (`write_atomically`,
+/// `<code>.json.tmp` -> rename). Returns the count of added non-`_` keys (missing or blank).
+/// EFFECT: snapshot's `entry.user` becomes the merged map and `table` is rebuilt (missing count
+/// drops immediately; new `_name` visible); `resolved` unchanged.
+/// Errors: unknown locale (`no language named`) or missing folder.
 pub(crate) fn merge_missing(locale: &str) -> Result<usize, String> {
     let dir = dir().ok_or_else(|| "the app's own folder could not be found".to_string())?;
     let code = with_store(|store| {
@@ -809,8 +797,7 @@ pub(crate) fn merge_missing(locale: &str) -> Result<usize, String> {
         }
     }
 
-    // The language's own name, where the file never said one: a file that is listed under its
-    // code alone is a language called `xx-XX`, which is what a fresh translation starts as.
+    // Name only when the file never gave one; listed under its code (`xx-XX`) until then.
     if merged
         .get(NAME_KEY)
         .is_none_or(|name| name.trim().is_empty())
@@ -826,9 +813,8 @@ pub(crate) fn merge_missing(locale: &str) -> Result<usize, String> {
     text.push('\n');
     write_atomically(&path, text.as_bytes())?;
 
-    // The snapshot takes what was just written, so the row's count falls to nothing now rather
-    // than at the next start — and what the file gained is what the chain already answered with,
-    // so nothing on screen changes language under the user.
+    // Snapshot takes the written map so `missing` drops to 0 now and the new `_name` shows; the
+    // added text is what the chain already answered, so visible language does not change.
     with_store_mut(|store| {
         if let Some(entry) = store.locales.iter_mut().find(|entry| entry.code == code) {
             entry.user = Some(UserCopy {
@@ -843,10 +829,12 @@ pub(crate) fn merge_missing(locale: &str) -> Result<usize, String> {
     Ok(added)
 }
 
-/// Take a locale's user file out of the way by renaming it beside itself — `<locale>.json.bak` —
-/// so the built-in translation answers again for every key, and a file the user paid for is kept
-/// rather than deleted. The snapshot forgets the override at once; the file is a plain rename, so
-/// the folder has it back by renaming it again.
+/// Rename `locale`'s folder file `<code>.json` to `<code>.json.bak` when present, and clear the
+/// snapshot override so baked text answers again immediately (`table` rebuilt). A missing file is
+/// fine (override is still cleared); the `.bak` backup is kept, never deleted.
+/// GOTCHA: `fs::rename` replaces an existing `.bak` on Windows (`MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING`).
+/// Errors on unknown locale, missing folder, or rename failure (snapshot unchanged then).
 pub(crate) fn use_built_in(locale: &str) -> Result<(), String> {
     let dir = dir().ok_or_else(|| "the app's own folder could not be found".to_string())?;
     let code = with_store(|store| {
@@ -875,9 +863,9 @@ pub(crate) fn use_built_in(locale: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Every locale as this start loads it: the baked ones first, then the folder's files folded into
-/// them — a folder file for a baked locale is that locale's user copy, and one for a locale no
-/// build carries is a language of its own (a translation added without a rebuild).
+/// Load `BAKED` locales first, then fold folder files (`folder_files`) in: a file matching a baked
+/// code (case-insensitive) becomes that locale's user copy; an unknown valid code becomes a
+/// folder-only locale. Sorted by `sort_locales`.
 fn load_all() -> Vec<Locale> {
     let mut locales: Vec<Locale> = BAKED
         .iter()
@@ -898,9 +886,8 @@ fn load_all() -> Vec<Locale> {
     locales
 }
 
-/// The order the language list is kept in: English first, then the rest by code in a case-folded
-/// order so `de-AT` sorts beside `de-DE` whatever case its region was written in, and a tie falls
-/// back to the exact spelling.
+/// Sort order for the locale list: English first (case-insensitive), then lowercased code, then
+/// exact code as tiebreaker.
 fn sort_locales(locales: &mut [Locale]) {
     locales.sort_by(|a, b| {
         let english_first = b
@@ -913,9 +900,9 @@ fn sort_locales(locales: &mut [Locale]) {
     });
 }
 
-/// The `*.json` files of the language folder, by locale code: `_`-prefixed files (the app's own —
-/// an editor's draft, a `_template.json` an earlier build left behind) are never languages, and a
-/// name that is not a locale code is left alone rather than guessed at.
+/// List regular `*.json` files directly in `dir()` whose stem is not `_`-prefixed and passes
+/// `is_locale_code`, as `(stem, path)` sorted by lowercased stem. Missing/unreadable folder yields
+/// an empty vec; extension match is ASCII case-insensitive.
 fn folder_files() -> Vec<(String, PathBuf)> {
     let Some(dir) = dir() else {
         return Vec::new();
@@ -949,10 +936,9 @@ fn folder_files() -> Vec<(String, PathBuf)> {
     files
 }
 
-/// Whether a file stem is a locale code rather than a name: two or three letters, then zero or
-/// more alphanumeric subtags of two to eight characters joined by hyphens — `ja-JP`, `en-US`,
-/// `zh-Hans-CN`. The same shape `build.rs` holds a baked file's name to, which is the shape
-/// Windows names a UI language in and the shape `language` in `config.ini` is written in.
+/// Locale-tag shape check for folder file stems: 2–3 ASCII alphabetic letters, then zero or more
+/// hyphen-separated 2–8 char ASCII alphanumeric subtags (`ja-JP`, `en-US`, `zh-Hans-CN`).
+/// INVARIANT: same rule as `build.rs::is_locale_code` (baked file names); keep both in sync.
 fn is_locale_code(code: &str) -> bool {
     let mut parts = code.split('-');
     let Some(first) = parts.next() else {
@@ -966,10 +952,8 @@ fn is_locale_code(code: &str) -> bool {
     })
 }
 
-/// One file of the folder, read the way a user's file is read: bytes decoded from UTF-8 or from
-/// the UTF-16 a Windows editor writes, then a JSON object whose string entries are kept and whose
-/// other entries are as good as absent — an empty text or a number answers for nothing, so the
-/// chain simply falls through to the baked file for that key.
+/// Read one folder file into `UserCopy`: `fs::read` -> `decode_text` -> `parse_lenient`; any
+/// failure returns empty `strings` with `error = Some(...)` (shown on the tray row).
 fn read_user_file(path: &PathBuf) -> UserCopy {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -999,9 +983,10 @@ fn read_user_file(path: &PathBuf) -> UserCopy {
     }
 }
 
-/// The bytes of a language file as text: UTF-8, with or without its byte-order mark, or the
-/// UTF-16 a Windows editor can write ("Unicode" in Notepad), whose mark says which end is which.
-/// `None` for bytes that are neither.
+/// Decode language-file bytes to text.
+/// UNIT: BOMs recognized — UTF-8 `EF BB BF`, UTF-16LE `FF FE`, UTF-16BE `FE FF`. A UTF-16 body
+/// must have even byte length and valid UTF-16 (unpaired surrogate -> `None`). No BOM: UTF-8 only
+/// (BOM-less UTF-16 later fails JSON parsing). `None` when not decodable UTF-8/UTF-16.
 fn decode_text(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8(bytes[3..].to_vec()).ok();
@@ -1035,11 +1020,11 @@ fn decode_text(bytes: &[u8]) -> Option<String> {
     String::from_utf8(bytes.to_vec()).ok()
 }
 
-/// A JSON object of `key -> text`, as a language file is: the string entries are kept where they
-/// are not blank, and anything else in the object is skipped rather than refused — a number, a
-/// nested object or a `null` in a hand-edited file is one key with nothing to say, not a file the
-/// app should stop reading. A file that is not JSON at all, or not an object, is the error the
-/// tray's row reports.
+/// Lenient runtime parser for user language files: top-level JSON object; non-blank string values
+/// are kept as-is, other JSON values (number/bool/null/array/object) and blank/whitespace strings
+/// are skipped (the key has nothing to say). Invalid JSON or non-object returns `Err(message)`
+/// (tray row error). Keys are kept verbatim including `_`-prefixed ones. Strict counterpart for
+/// baked files: `build.rs::parse_language`.
 fn parse_lenient(text: &str) -> Result<BTreeMap<String, String>, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let object = value
@@ -1057,8 +1042,9 @@ fn parse_lenient(text: &str) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
-/// The baked English table of a set of locales, which every effective table stands on and which is
-/// what "missing keys" is counted against.
+/// Baked English table (`parse_lenient` of baked `en-US` JSON), cloned; `None` if there is no baked
+/// en-US entry or its map fails to parse. Base layer of `table_for`; key set `missing_count`
+/// counts against.
 fn english_of(locales: &[Locale]) -> Option<BTreeMap<String, String>> {
     locales
         .iter()
@@ -1066,8 +1052,9 @@ fn english_of(locales: &[Locale]) -> Option<BTreeMap<String, String>> {
         .and_then(|locale| locale.baked_map().cloned())
 }
 
-/// The table a locale is answered from: baked English, baked locale, user file — laid one over the
-/// next so each later layer wins only the keys it carries.
+/// Effective table for `requested_code`: baked English base, then baked locale (skipped when the
+/// locale is English), then user file strings; each later layer overrides only keys it carries.
+/// Unknown code returns baked English alone; `translate` falls back to the key name.
 fn table_for(requested_code: &str, locales: &[Locale]) -> BTreeMap<String, String> {
     let mut table = english_of(locales).unwrap_or_default();
     let Some(locale) = locales
@@ -1087,8 +1074,7 @@ fn table_for(requested_code: &str, locales: &[Locale]) -> BTreeMap<String, Strin
     table
 }
 
-/// The name a language is listed under: its own file's `_name`, the user's copy first, then the
-/// baked one, and the code alone where neither says one.
+/// Listed name: user file `_name` if non-blank, else baked `_name`, else the locale code.
 fn display_name(locale: &Locale) -> String {
     locale
         .user
@@ -1101,9 +1087,9 @@ fn display_name(locale: &Locale) -> String {
         .unwrap_or_else(|| locale.code.clone())
 }
 
-/// How many keys of the baked English file the locale's user file does not carry — zero where
-/// there is no user file, and zero where the file could not be read at all (the row reports that
-/// instead: a count of what a file lacks would be every key of it, which says less).
+/// Count of non-`_` keys in baked English absent or blank in the locale's user file. Returns 0
+/// when there is no user file, no English table, or the user file errored (the row shows
+/// `file_error` instead of a full-key count).
 fn missing_count(locale: &Locale, english: Option<&BTreeMap<String, String>>) -> usize {
     let (Some(user), Some(english)) = (&locale.user, english) else {
         return 0;
@@ -1122,9 +1108,9 @@ fn missing_count(locale: &Locale, english: Option<&BTreeMap<String, String>>) ->
         .count()
 }
 
-/// The locale a `language` setting names: `system` (or nothing) asks the machine's own language,
-/// and a code asks for itself; a code no loaded file answers to resolves to English, while the
-/// setting keeps what it says so the tray can mark what is really in force.
+/// Resolve a `language` setting to a loaded locale code: blank or `system` -> `resolve_system`;
+/// else case-insensitive match among loaded locales (returns canonical spelling); no match ->
+/// `ENGLISH`. `Store::setting` keeps the raw setting so the tray can mark what is in force.
 fn resolve(setting: &str, locales: &[Locale], system_locale: &str) -> String {
     let wanted = setting.trim();
     if wanted.is_empty() || wanted.eq_ignore_ascii_case(SYSTEM) {
@@ -1137,8 +1123,11 @@ fn resolve(setting: &str, locales: &[Locale], system_locale: &str) -> String {
         .unwrap_or_else(|| ENGLISH.to_string())
 }
 
-/// `system`: the machine's own UI language where a loaded file is that language, else a file of
-/// the same primary language (`de-AT` on a machine read as `de-DE`), else English.
+/// Resolve `system`: exact case-insensitive match to `system_locale`, else same primary subtag
+/// (e.g. machine `de-AT` answers a loaded `de-DE` file), else `ENGLISH`. Chinese special case:
+/// machine subtags `hant`/`tw`/`hk`/`mo` select a loaded Traditional file (code contains `hant` or
+/// ends `-tw`/`-hk`/`-mo`), else a Simplified/other zh file; with no script match, the first zh
+/// locale in sorted order wins, then English.
 fn resolve_system(locales: &[Locale], system_locale: &str) -> String {
     if let Some(exact) = locales
         .iter()
@@ -1184,17 +1173,17 @@ fn resolve_system(locales: &[Locale], system_locale: &str) -> String {
     ENGLISH.to_string()
 }
 
-/// What language Windows' own UI speaks, as a locale name (`ja-JP`): the user's UI language,
-/// turned into the tag the Shell writes — the same spelling `language` in `config.ini` and a
-/// language file's name use. Empty where Windows answers nothing, which resolves like a machine
-/// whose language this app has no file for: English.
+/// Windows' UI language as a locale name (`ja-JP`), matching `language` in `config.ini` and
+/// language file stems. Empty when Windows answers nothing (resolves like a language with no file:
+/// English).
+/// GOTCHA: `LOCALE_NAME_MAX_LENGTH` is 85 in SDK headers, not exposed by the `windows` crate (it is
+/// a `#define`); `MAKELCID(langid, SORT_DEFAULT)` is `langid as u32` because `SORT_DEFAULT` is 0.
+/// `LCIDToLocaleName` returns chars written including the NUL, which is stripped; lossy decode.
 #[cfg(windows)]
 fn os_ui_locale() -> String {
     use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
 
-    // `LOCALE_NAME_MAX_LENGTH` is 85 in the SDK's headers, and no binding of the `windows` crate
-    // carries the constant: it is a `#define`, not a symbol. `MAKELCID(langid, SORT_DEFAULT)` is
-    // the langid itself, since `SORT_DEFAULT` is zero.
+    // 85 is the SDK's `LOCALE_NAME_MAX_LENGTH` `#define` (the `windows` crate exposes no binding).
     const LOCALE_NAME_MAX_LENGTH: usize = 85;
 
     let langid = unsafe { GetUserDefaultUILanguage() };
@@ -1207,19 +1196,23 @@ fn os_ui_locale() -> String {
     String::from_utf16_lossy(&buffer[..len])
 }
 
+/// Non-Windows stub: no UI locale (resolves to English).
 #[cfg(not(windows))]
 fn os_ui_locale() -> String {
     String::new()
 }
 
-/// Write a file beside itself and move it into place, the way the app's configuration writes: a
-/// write that is cut short leaves the file that was there rather than a half of the new one.
+/// Write `bytes` to `path.with_extension("json.tmp")` then `fs::rename` over `path` (same dir;
+/// Windows `MoveFileExW` replaces the destination). Same write-beside-then-rename idea as
+/// `AppConfig::save` (`src/config/config/settings_io.rs`), without `sync_all` or fallback: an error
+/// returns `Err` and may leave the `.tmp`; the old file stays intact if the rename never ran.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("{EXTENSION}.tmp"));
     fs::write(&temporary, bytes).map_err(|error| format!("{}: {error}", temporary.display()))?;
     fs::rename(&temporary, path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Non-test store read guard; poisoned lock recovered via `into_inner` (store is plain data).
 #[cfg(not(test))]
 fn read() -> std::sync::RwLockReadGuard<'static, Store> {
     STORE
@@ -1227,6 +1220,8 @@ fn read() -> std::sync::RwLockReadGuard<'static, Store> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Run `f` with shared access to the store: read lock in production, thread-local borrow under
+/// `cfg(test)`. Poisoned lock is recovered.
 fn with_store<R>(f: impl FnOnce(&Store) -> R) -> R {
     #[cfg(not(test))]
     {
@@ -1240,6 +1235,7 @@ fn with_store<R>(f: impl FnOnce(&Store) -> R) -> R {
     }
 }
 
+/// Mutable counterpart of `with_store`: write lock / `RefCell::borrow_mut`.
 fn with_store_mut<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     #[cfg(not(test))]
     {

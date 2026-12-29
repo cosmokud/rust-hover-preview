@@ -1,57 +1,49 @@
-//! The three caches under `Performance → Memory → Others`, measured in the bytes they hold rather
-//! than in the number of answers they keep.
+//! The caches under `Performance → Memory → Others`, bounded by a shared byte budget rather than
+//! entry count.
 //!
-//! **What these three have in common is that none of them is a picture.** The budgets beside this
-//! one — `Image`, `Animated Image`, and the run a pinned picture is walked into — are stacks of
-//! BGRA frames, and what one of those costs is a pixel count. What is here is a parsed text
-//! document (its own text, a line index, the lines it has drawn), an archive's listing (the names
-//! it walked and the counts beside them), and the one picture the image converter developed for a
-//! preview too large for the frame cache (the PNG the engine wrote). Each of those was bounded by
-//! a count of its own — twenty-four documents, sixteen listings, one picture — which is a ceiling
-//! that says nothing to a hand comparing what the app holds against Task Manager, and that made a
-//! sweep of a folder of logs re-parse on the way back while one scanned archive sat in the same
-//! sixteen slots as a folder of two-line text files.
+//! Unlike the frame budgets beside this one (`Image`, `Animated Image`, pinned animation walk,
+//! which cost BGRA frames), these are not frame stacks: parsed text documents (text, line index,
+//! drawn lines), archive listings (entry names plus table), the registered listing texts beside
+//! the documents (`src/text/text_preview/document.rs`), and the single PNG the ImageMagick
+//! converter holds between write and draw (`src/engines/imagemagick_render.rs::LAST`). Each
+//! `BoundedCache` still has its own count cap as a backstop (e.g. `DOC_CACHE_MAX_ENTRIES`,
+//! `LISTING_CACHE_MAX_ENTRIES`), but the user-facing limit is `others_cache_mb` converted to bytes
+//! by `crate::config::config::others_cache_limit_bytes`.
 //!
-//! So the figure is megabytes and the order is least-recently-used, and each cache is asked what
-//! its own entries cost rather than how many of them there are. `trim` below is the one place the
-//! three are held to one total, because a budget split three ways is three answers to a question
-//! the user asked once (see `others_cache_limit_bytes`).
-//!
-//! **This is not the flush the away timer makes, and the flush is not a replacement for it.** The
-//! flush gives all three back at once and for a reason of its own — nobody is at the keyboard to
-//! hover anything (see `app::away_flush`) — while this is what bounds them while somebody is.
+//! `trim` holds all of them to that single total, evicting LRU entries round-robin across caches so
+//! no one cache exhausts the budget first. `flush` empties everything at once for the away timer
+//! (`crate::app::away_flush::flush_the_caches`) and pin detach
+//! (`crate::ui::preview_window::pin_detach::detach_the_pinned_window`); `trim` is what bounds them
+//! during normal use.
 
 use crate::config::config::others_cache_limit_bytes;
 
-/// What one held entry of any of the three costs, from the parts that make it up: the text or the
-/// names it carries, the index built beside them, and whatever has been built on top of them.
+/// Estimated bytes one held entry costs: `text` (owned text or names), `index` (offset/entry
+/// table), and `built` (e.g. drawn lines).
 ///
-/// It is an estimate, and deliberately a generous one. What is being answered is "how much does
-/// this sweep of a folder leave behind", and a figure that runs a little high costs one document
-/// given back earlier rather than a budget that never bites.
+/// Estimate, not exact: callers pass capacities or lengths. Overcounting evicts one entry earlier;
+/// undercounting lets a cache sit above the budget until the next trim.
 pub(crate) fn held_bytes(text: usize, index: usize, built: usize) -> usize {
     text + index + built
 }
 
-/// The bytes a table of `entries` offsets costs, which is the index a parsed document and a
-/// listing both carry beside their own text.
+/// Byte cost of a table of `entries` `usize`-sized slots (`entries * size_of::<usize>()`); used
+/// for parsed-document line offsets and archive-listing entry tables.
 pub(crate) fn table_bytes(entries: usize) -> usize {
     entries * std::mem::size_of::<usize>()
 }
 
-/// Hold the three caches to the one budget the tray names.
+/// Hold the three cache groups to `others_cache_limit_bytes()`.
 ///
-/// This is called after an entry has been stored, so what is given back is never the answer that
-/// has just arrived: the newest entry is the most recently used by construction, and the loop
-/// below takes from the other end of each cache.
+/// Called after stores (`src/text/text_preview/document.rs` documents/listing texts,
+/// `src/readers/archive_listing.rs` listings, `src/engines/imagemagick_render.rs` developed
+/// picture) and from `trim_caches` when the budget changes. Each round drops one entry from each
+/// group; a round that frees 0 bytes ends the loop (empty caches, or limit 0 with nothing
+/// droppable). Eviction is from the LRU end, so the newest entry stays unless it alone exceeds the
+/// budget.
 ///
-/// The three are asked in turn, one entry each time round, so that a folder of large text files is
-/// bounded without first filling the archive listings beside them and a single developed picture is
-/// not held while a hundred documents are given back around it. A round that frees nothing ends the
-/// loop, which is what keeps a budget of nothing from spinning over three empty caches.
-///
-/// **No two of the three are held at once.** Each ask takes that cache's own lock and gives it
-/// back before the next is made, which is what keeps a trim from being a place two caches meet.
+/// INVARIANT: no two budget-cache locks are held at once; each `*_bytes_held`/`drop_*` call takes
+/// its own lock and releases it before the next call.
 pub(crate) fn trim() {
     let limit = others_cache_limit_bytes();
 
@@ -64,7 +56,8 @@ pub(crate) fn trim() {
     }
 }
 
-/// What the three are holding between them, each read under its own lock.
+/// Bytes held by the four tables (parsed documents, listing texts, archive listings, developed
+/// picture), each read under its own lock. The two text-preview tables form one eviction group.
 fn the_three_are_holding() -> usize {
     crate::text::text_preview::document_bytes_held()
         + crate::text::text_preview::listing_texts_bytes_held()
@@ -72,12 +65,11 @@ fn the_three_are_holding() -> usize {
         + crate::engines::imagemagick_render::developed_bytes_held()
 }
 
-/// Give one entry back from each of the three, answering what the three freed between them.
+/// Drop one entry from each group and return the total bytes freed.
 ///
-/// The text preview's two tables — the parsed documents and the listing texts registered beside
-/// them — are one group here: the larger of the two gives an entry back first, so a folder of
-/// large documents is bounded without a small listing text registered for an archive preview
-/// being given up before the document that has to read it is built.
+/// Text group: parsed documents and registered listing texts are paired; the larger table drops
+/// first, falling back to the other if it returns `None`. Then one archive listing and the
+/// developed picture (if any).
 fn drop_one_from_each() -> usize {
     let documents = crate::text::text_preview::document_bytes_held();
     let listing_texts = crate::text::text_preview::listing_texts_bytes_held();
@@ -94,11 +86,13 @@ fn drop_one_from_each() -> usize {
         + crate::engines::imagemagick_render::drop_the_developed_picture().unwrap_or(0)
 }
 
-/// Empty all three, which is what the away timer asks for (see `app::away_flush`).
+/// Empty every cache: parsed documents (also clears listing texts and syntax progress through
+/// `clear_documents`), archive listings, and the developed picture.
 ///
-/// Nothing on screen is taken by it: what a window is *drawing* is the frame it painted, and where
-/// that frame came from one of these the picture is shared rather than copied (`Arc`), so the
-/// window keeps the one it has while the cache gives its own reference back.
+/// Called by the away timer (`crate::app::away_flush::flush_the_caches`) and on pin detach
+/// (`crate::ui::preview_window::pin_detach::detach_the_pinned_window`). Nothing on screen is
+/// taken: documents/listings are shared through `Arc`, and the developed PNG is moved out by
+/// `take_developed` before drawing, so the window keeps what it already holds.
 pub(crate) fn flush() {
     crate::text::text_preview::clear_documents();
     crate::readers::archive_listing::clear_listings();
@@ -108,17 +102,13 @@ pub(crate) fn flush() {
 #[cfg(test)]
 mod tests {
 
-    /// A cache the round-robin below can be handed, which the three real ones are not: each of
-    /// them keeps its own lock, so a test of the order does not need a document to be parsed to
-    /// answer what it is asked.
+    /// Minimal cache surface for testing round-robin order without the real mutex-backed caches.
     trait OthersCache {
         fn bytes_held(&self) -> usize;
         fn drop_oldest(&mut self) -> Option<usize>;
     }
 
-    /// A stand-in for the three, holding `entries` entries of `each` bytes apiece — which is what
-    /// the round-robin above is asked about rather than the caches themselves: their own tests
-    /// hold their own locks, and a test of the order does not need a document to be parsed.
+    /// Test double: `entries` entries of `each` bytes; `drop_oldest` pops one or returns `None`.
     struct Fake {
         entries: usize,
         each: usize,
@@ -138,8 +128,8 @@ mod tests {
         }
     }
 
-    /// The loop `trim` runs, over any three caches rather than the three: what it is asked about
-    /// is the order and the ending, and neither needs a file to be parsed to be answered.
+    /// Mirrors `trim`'s round-robin over any three `OthersCache`s. Returns `true` if the total
+    /// came to `<= limit`, `false` if a round freed 0 bytes.
     fn trim_the_three(
         one: &mut dyn OthersCache,
         two: &mut dyn OthersCache,
@@ -163,8 +153,7 @@ mod tests {
         }
     }
 
-    /// **A cache over its budget gives its oldest entries back until the three of them fit, and one
-    /// under it gives nothing back.**
+    /// Under budget: nothing dropped. Over budget: oldest entries are dropped until the total fits.
     #[test]
     fn a_cache_over_its_budget_gives_the_oldest_entries_back() {
         let mut documents = Fake {
@@ -194,8 +183,7 @@ mod tests {
         );
     }
 
-    /// **The three are asked in turn**, so a sweep of one kind does not wait for another's cache to
-    /// fill: a round that is over its budget gives one entry back from each of them.
+    /// Round-robin: each over-budget round drops one entry from every cache, not only the largest.
     #[test]
     fn the_three_are_asked_in_turn() {
         let mut documents = Fake {
@@ -211,8 +199,7 @@ mod tests {
             each: 400,
         };
 
-        // A thousand bytes over the budget of two thousand: what goes is one entry from each of
-        // the three, and not the ten documents on their own.
+        // 400 bytes over the 2000-byte budget: one entry leaves each of the three caches.
         trim_the_three(&mut documents, &mut listings, &mut developed, 2000);
         assert!(documents.entries < 10, "the documents gave one back");
         assert!(listings.entries < 10, "and so did the listings");
@@ -222,8 +209,7 @@ mod tests {
         );
     }
 
-    /// **A budget of nothing empties them**, which is what makes `others_cache_mb = 0` mean "hold
-    /// nothing between hovers" rather than "hold everything until something else is stored".
+    /// Limit 0 drops every entry: `others_cache_mb = 0` means hold nothing between hovers.
     #[test]
     fn a_budget_of_nothing_empties_the_caches() {
         let mut documents = Fake {
@@ -248,9 +234,8 @@ mod tests {
         assert_eq!(developed.entries, 0);
     }
 
-    /// **Three empty caches are not a loop.** A budget of nothing over caches with nothing in them
-    /// answers on its first look — there is nothing to give back — rather than asking them again
-    /// for ever, which is what the `freed == 0` arm is for.
+    /// `freed == 0` ends the loop: empty caches at limit 0 return immediately; populated caches at
+    /// limit 0 drain to empty and return.
     #[test]
     fn a_trim_with_nothing_left_to_free_ends() {
         let mut documents = Fake {
@@ -271,8 +256,7 @@ mod tests {
             "three empty caches are already inside a budget of nothing"
         );
 
-        // And the same answer for a loop that does have to ask: a budget of nothing over caches
-        // that hold something gives everything back and ends.
+        // Populated caches at limit 0 drain fully and end.
         let mut documents = Fake {
             entries: 2,
             each: 32,

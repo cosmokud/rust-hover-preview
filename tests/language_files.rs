@@ -1,15 +1,19 @@
-//! The language files a clone carries, held to the rules the app reads them by.
+//! INVARIANT: `lang/*.json` template discipline, placeholder parity, and code<->English key
+//! agreement — the rules `build.rs::bake_languages` does not enforce at build time.
 //!
-//! `build.rs` bakes every `lang/*.json` into the binary and fails on a file that will not parse,
-//! on a value that is not text and on a missing `_name` — the things a build cannot start with.
-//! What is checked here is what the build lets through: that the English file is the template every
-//! other file is written against, that a translation carries every placeholder its English line
-//! does, and that the code and the English file name the same keys — a key the code looks up and
-//! the file never had, and a key the file keeps and the code stopped reading.
+//! `build.rs::bake_languages` already fails the build on a bad locale filename, unreadable file,
+//! invalid JSON, non-object top level, non-string value, or missing/blank `_name`. This suite
+//! covers what it lets through:
+//! - `lang/en-US.json` exists with `_name == "English"`; every locale file has a non-blank
+//!   `_name`; every non-`_` key in a non-English file exists in English (missing keys fall back
+//!   to English, extra keys are errors); locale stems that differ only by case are rejected (Windows).
+//! - Every translated value's `{name}` placeholder set equals its English line's.
+//! - Every key-shaped literal in non-test `src/` exists in `lang/en-US.json`; every non-`_` key
+//!   in `lang/en-US.json` appears as a key-shaped literal somewhere in `src/`, tests included.
 //!
-//! The scan of `src/` reads the tree the way `no_path_leaks` reads it: the files a clone receives,
-//! from `CARGO_MANIFEST_DIR`, with comments stripped so a key named in an explanation is not a key
-//! looked up.
+//! `source_literals` walks `src/` on disk from `CARGO_MANIFEST_DIR` (not git-published files,
+//! unlike `tests/no_path_leaks.rs`), stripping `//` tails so a key named in a line comment is not
+//! read as a lookup.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,9 +23,10 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every `lang/*.json`, by file stem, with its parsed object — `_`-prefixed files are not
-/// languages and none exists in the tree (the template is written into the user's folder at run
-/// time).
+/// Every non-`_` `lang/*.json` (case-insensitive extension) keyed by file stem, parsed with
+/// `parse_object`; panics on unreadable file or bad JSON.
+/// CONTRACT: `_`-prefixed stems are skipped as non-languages, matching `build.rs::bake_languages`
+/// and the folder listing in `src/lang/mod.rs`; no `_`-prefixed file is in `lang/` today.
 fn language_files() -> BTreeMap<String, BTreeMap<String, String>> {
     let dir = manifest().join("lang");
     let entries = fs::read_dir(&dir).expect("the `lang` folder is in the tree");
@@ -52,9 +57,14 @@ fn language_files() -> BTreeMap<String, BTreeMap<String, String>> {
     files
 }
 
-/// A language file as a map of key to text, with what a hand-edited file can get wrong checked as
-/// it is read: a duplicate key is refused here rather than silently taking the last one, because a
-/// translator editing the first of two `"tray.pin_mode"` lines would never see their change.
+/// A language file as `key -> text`, rejecting what a hand-edited file gets wrong.
+/// Panics on bad JSON, non-object top level, non-string value, and blank text (blank entries are
+/// dropped by `src/lang/mod.rs::parse_lenient` and fall through to English, so they must be
+/// deleted rather than left empty).
+/// Duplicate top-level keys are refused before `serde_json` (which would silently keep the last),
+/// so a translator editing the first of two `"tray.pin_mode"` lines gets an error.
+/// GOTCHA: the duplicate scan is line-based and only sees keys whose line starts with `"` and is
+/// followed by `:`.
 fn parse_object(text: &str, path: &Path) -> BTreeMap<String, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
 
@@ -101,7 +111,9 @@ fn parse_object(text: &str, path: &Path) -> BTreeMap<String, String> {
     map
 }
 
-/// The `{name}` placeholders a template carries, as the set of names.
+/// The `{name}` placeholder names a template carries, as a set.
+/// UNIT: a name is a non-empty run of ASCII alphanumeric / `_` between `{` and `}`; any other
+/// brace pair is ignored, and an unmatched `{` ends the scan.
 fn placeholders(text: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut rest = text;
@@ -121,9 +133,13 @@ fn placeholders(text: &str) -> BTreeSet<String> {
     names
 }
 
-/// Every string literal in the tree's Rust source, with line comments stripped — the same reading
-/// of the source `no_path_leaks` makes, so a key in an explanation is not taken for one the code
-/// looks up.
+/// Every string literal in `src/**/*.rs` as `(repo-relative path with '/', decoded value)`.
+/// Walks `src/` on disk from `CARGO_MANIFEST_DIR` (not git-published files; contrast
+/// `tests/no_path_leaks.rs::published_files`).
+/// Strips a `//` tail only when an even number of `"` precedes it, so a key in a trailing line
+/// comment is not read as a lookup; `\n`/`\t`/`\r` decode, any other `\x` yields `x`.
+/// GOTCHA: block comments, raw strings, and char literals are not parsed; a line with an odd
+/// number of `"` before `//` keeps the whole line.
 fn source_literals() -> Vec<(String, String)> {
     let mut literals = Vec::new();
     let mut stack = vec![manifest().join("src")];
@@ -178,9 +194,10 @@ fn source_literals() -> Vec<(String, String)> {
     literals
 }
 
-/// The prefixes a key in the language files carries: every key is one of these surfaces followed
-/// by a dot. A literal made of one of these shapes is a key whether a `tr!` names it or a table
-/// the code keeps does.
+/// Surface prefixes of every translation key: all non-`_` keys in `lang/en-US.json` start with one
+/// of these plus `.`.
+/// A literal starting with one of these and at least one more byte is key-shaped, whether `tr!`
+/// names it or a table keeps it (`looks_like_key`).
 const KEY_PREFIXES: &[&str] = &[
     "tray.",
     "kind.",
@@ -197,9 +214,10 @@ fn looks_like_key(text: &str) -> bool {
         .any(|prefix| text.starts_with(prefix) && text.len() > prefix.len())
 }
 
-/// The English file is present, named properly, carries `_name`, and every other baked file is a
-/// file of keys the English file has — a translation of a key that is no key is a line nobody will
-/// ever read.
+/// INVARIANT: `lang/en-US.json` exists with `_name == "English"`; every locale file has a
+/// non-blank `_name`; every non-`_` key in a non-English file exists in English (omitting keys is
+/// allowed — English answers them; extra keys are errors); locale stems that differ only by case
+/// are rejected because Windows gives them one file.
 #[test]
 fn english_is_the_template_and_every_other_file_is_written_against_it() {
     let files = language_files();
@@ -243,9 +261,9 @@ fn english_is_the_template_and_every_other_file_is_written_against_it() {
     }
 }
 
-/// The `{name}` placeholders of a translated line are the English line's own: a translation that
-/// drops one silently drops the value the app fills in, and one that adds a name no argument
-/// answers to shows the braces to the user.
+/// CONTRACT: for every non-`_` key English has, each translation's `{name}` placeholder set
+/// equals English's. A dropped placeholder loses the filled-in value; an extra one shows raw
+/// braces to the user. Keys absent from English are skipped.
 #[test]
 fn every_translation_keeps_its_placeholders() {
     let files = language_files();
@@ -267,11 +285,15 @@ fn every_translation_keeps_its_placeholders() {
     }
 }
 
-/// The English file and the code name the same keys: every key-looking literal in `src/` exists in
-/// `lang/en-US.json` — the compile-time check `tr!` makes for a literal it sees, and this covers
-/// the tables and the tests too — and every key `lang/en-US.json` carries is read somewhere. A
-/// key left behind after a string stops being read is a line a translator would spend time on for
-/// nothing.
+/// CONTRACT: code<->English key parity, extending `tr!`/`trf!`'s compile-time `lang::checked`
+/// check to every key-shaped literal in `src/`:
+/// - Every key-shaped literal in non-test `src/` (path without `/tests/`, name not ending
+///   `tests.rs`) exists in `lang/en-US.json`.
+/// - Every non-`_` key in `lang/en-US.json` appears as a key-shaped literal somewhere in `src/`,
+///   test modules included; test literals count as uses but are exempt from the existence check
+///   (they are fixtures, not app lookups).
+///
+/// GOTCHA: key-shaped = `looks_like_key` and no space or newline in the literal.
 #[test]
 fn the_code_and_the_english_file_name_the_same_keys() {
     let files = language_files();
@@ -284,9 +306,8 @@ fn the_code_and_the_english_file_name_the_same_keys() {
             continue;
         }
         used.insert(literal.clone());
-        // A test's own strings are its fixtures rather than keys the app reads — a trace line
-        // that happens to begin with a surface's name is nobody's key — so only the tree's own
-        // code is asked to answer for every key-shaped literal it writes.
+        // Test literals still count as uses above, but are fixtures rather than app lookups:
+        // only non-test code must answer for every key-shaped literal it writes.
         if file.contains("/tests/") || file.ends_with("tests.rs") {
             continue;
         }

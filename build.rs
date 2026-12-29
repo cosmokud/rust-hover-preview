@@ -2,38 +2,38 @@ use std::env;
 use std::process::{Command, Stdio};
 
 fn main() {
-    // Avoid Cargo scanning the entire repo tree (can fail on locked temp dirs).
+    // INVARIANT: this explicit rerun-if-changed list stops Cargo walking the whole package tree
+    // (can fail on locked temp dirs); each listed path changing re-runs this build script.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=assets/icon.ico");
-    // The language files are part of the binary rather than files it reads at run time (see
-    // `bake_languages` below), so a language edited without this line reaching the build script
-    // is a build that keeps carrying the old words.
+    // Baked languages are compiled into the binary (`bake_languages` below); without this line a
+    // changed `lang/*.json` would not re-run this script and the binary would keep the old words.
     println!("cargo:rerun-if-changed=lang");
 
-    // No process-killing here: ending a running app belongs to the scripts that build
-    // the final binary (`scripts/build-release.ps1`, `build-installers.ps1`). A build
-    // script cannot tell `cargo test --release` from `cargo build --release` — both
-    // arrive as `PROFILE=release` — so killing here would murder the app on tests too.
+    // WHY no taskkill here: a build script cannot distinguish `cargo test --release` from
+    // `cargo build --release` (both set `PROFILE=release`), so killing the running app would kill
+    // it under tests too. Killing belongs to the final-build scripts (`scripts/build-release.ps1`,
+    // `build-installers.ps1`).
 
-    // The commit this build is of, stamped into the executable so that a binary can be told from
-    // the one another checkout linked over it at the shared target dir (see
-    // `scripts/build-release.ps1`). The stamp is asked for here, where every recompile of this
-    // crate passes through, and `cargo:rerun-if-changed=src` above is what brings a build script
-    // back for one: the file it is written into is relinked with the crate, so the two can never
-    // disagree.
+    // Commit stamp for the executable's version block (`Comments`), read back by
+    // `scripts/build-release.ps1::Get-Stamp` to tell this checkout's binary from another checkout's
+    // at the shared target dir. `cargo:rerun-if-changed=src` (and `build.rs`) above brings this
+    // script back after source edits (`scripts/build-release.ps1` also touches `src/main.rs` and
+    // `build.rs`), the rebuilt resource is relinked into the binary, and `cargo:rustc-env` makes
+    // Cargo treat a changed commit value as a reason to recompile the crate. GOTCHA: no Rust code
+    // currently reads `RHP_COMMIT`; the live stamp is the `Comments` version field below.
     let commit = the_commit();
     println!("cargo:rustc-env=RHP_COMMIT={commit}");
 
     bake_languages();
 
-    // The resources belong to the Windows executable this tree links, and Windows is the only
-    // host it is built on, so the gate is on the host. Should that stop being true, it has to
-    // be asked of the *target* instead (`CARGO_CFG_TARGET_OS`): this gate answers for whoever
-    // runs this script, and a build driven from elsewhere would then link no icon, no version
-    // block and no manifest — silently, because nothing else about the link fails.
+    // GOTCHA: `cfg(target_os)` here tests the HOST running this script while the resources belong
+    // to the Windows TARGET. If cross-compiling ever matters, gate on `CARGO_CFG_TARGET_OS`
+    // instead: a non-Windows host would otherwise silently link no icon, version block or manifest
+    // (nothing else about the link fails).
     #[cfg(target_os = "windows")]
     {
         let mut res = winres::WindowsResource::new();
@@ -41,19 +41,18 @@ fn main() {
         res.set("ProductName", "Rust Hover Preview");
         res.set("FileDescription", "Rust Hover Preview");
         res.set("LegalCopyright", "Copyright 2026");
-        // Read back as `(Get-Item <exe>).VersionInfo.Comments`, which is how the build tells a
-        // binary of this checkout from one another checkout left at the same path.
+        // Read back as `(Get-Item <exe>).VersionInfo.Comments` by `scripts/build-release.ps1` to
+        // spot a binary another checkout linked over at the shared target dir.
         res.set("Comments", commit.as_str());
-        // And the version lie with it. An executable with no manifest is given the compatibility
-        // of the oldest Windows there is: `GetVersionExW` answers 6.2 on a machine far past it and
-        // the pre-Win8 semantics come with it, and one of those is that a `WS_CHILD` window may
-        // not be `WS_EX_LAYERED` — `CreateWindowExW` refuses the pair with error 87, which is what
-        // buried a pinned mpv film's chrome (the film's host is that pair; see `pin_film_host`).
-        // Declaring the Windows this app supports is the whole of what turns those semantics off,
-        // and it is asked for as raw XML rather than through a convenience form, so that nothing
-        // rides along with it — no common-controls dependency, no DPI declaration, no requested
-        // execution level — because every one of those would change how this app is treated in a
-        // way nothing here has measured.
+        // GOTCHA: an executable with no manifest gets the oldest Windows' compatibility —
+        // `GetVersionExW` reports 6.2 on a modern machine and pre-Win8 semantics apply, one of which
+        // refuses a `WS_CHILD` window made `WS_EX_LAYERED` (`CreateWindowExW` fails with error 87).
+        // The pin's chrome strips rely on layered children
+        // (`src/ui/preview_window/pin_chrome_strips.rs::take_the_strips_up`). Declaring the
+        // supported Windows turns those semantics off.
+        // WHY raw XML: a convenience form would add common-controls, DPI or
+        // requestedExecutionLevel declarations; each changes how the app is treated and none is
+        // measured here. GUIDs: Windows 8, 8.1, 10/11.
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -68,29 +67,26 @@ fn main() {
 "#,
         );
 
-        // A failure here is not a warning to read later. The icon and the version block are what
-        // the Shell draws this app by and what its own tray loads at run time (see
-        // `shell::app_icon`), so a binary built without them is a binary that wears the system's
-        // placeholder — and nothing else about it is wrong, so nothing else says a word.
+        // WHY panic: the Shell draws this app by the icon/version block and the tray loads the
+        // icon at runtime (`src/app/app_icon.rs::app_icon`); without them the app wears the system
+        // placeholder, yet nothing else fails, so nothing else would report it.
         if let Err(e) = res.compile() {
             panic!("could not compile the Windows resources: {e}");
         }
 
-        // And what the compiler produced has to be handed to the *binary's* link. Cargo passes a
-        // build script's `rustc-link-lib` to the package's library target rather than to the
-        // binary that links it, so a `src/lib.rs` appearing beside `main.rs` is enough to drop
-        // both the icon and the version block out of the executable with every exit code still
-        // zero (`tests/executable_icon` is what asks, and there is no other symptom until a
-        // build is run). Named here as the binary's own link argument, the file arrives whatever
-        // else the package grows, and winres's own `rustc-link-lib` line stays where it is: the
-        // same file, named for the library target.
+        // WHY `rustc-link-arg-bin`: Cargo passes a build script's `rustc-link-lib` (winres emits
+        // `static=resource`) to the package's library target rather than to the binary that links
+        // it, so a `src/lib.rs` appearing beside `src/main.rs` can silently drop the icon, version
+        // block and manifest from the exe while every exit code stays zero
+        // (`tests/executable_icon.rs` is the check). Naming the archive as the binary's own link
+        // argument keeps it attached whatever else the package grows; winres's own `rustc-link-lib`
+        // line stays as the library-target copy of the same file.
         let resource_file = std::path::Path::new(&env::var("OUT_DIR").expect("cargo sets OUT_DIR"))
             .join("resource.lib");
-        // The file is an archive, and a linker pulls a member out of one only to satisfy a
-        // symbol it is missing — a resource object defines no symbols at all, so the member can
-        // go untaken and the icon, the version block and the manifest with it, at every exit
-        // code still zero. Windows' own linker takes this one as it stands, and
-        // `tests/executable_icon` is what proves it on every `cargo test`.
+        // GOTCHA: `resource.lib` is an archive, and a linker pulls a member out only to satisfy a
+        // missing symbol; a resource object defines no symbols, so the member can go untaken (exit
+        // code still zero). Windows' linker accepts this archive as a direct link argument;
+        // `tests/executable_icon.rs` asserts the resources arrive on every `cargo test`.
         println!(
             "cargo:rustc-link-arg-bin={}={}",
             env::var("CARGO_PKG_NAME").expect("cargo sets CARGO_PKG_NAME"),
@@ -99,23 +95,22 @@ fn main() {
     }
 }
 
-/// The language files this build carries, turned into the tables `crate::lang` reads.
+/// Bake `lang/*.json` into the generated `OUT_DIR/lang_baked.rs` (`BAKED`, `BAKED_NAMES`, `KEYS`)
+/// and copy each file to `OUT_DIR/lang/<locale>.json` for `src/lang/mod.rs` to `include_str!`.
 ///
-/// Every `lang/<locale>.json` beside this script is baked into the binary: the folder's contents
-/// are the whole of the list, the way a row of `SETTING_GROUPS` is the whole of where a setting
-/// appears, so adding a language is dropping a file in rather than remembering a second place that
-/// names it. A name beginning with `_` is not a language: the app's own files are never
-/// translations of anything.
+/// CONTRACT: every `lang/*.json` whose stem does not start with `_` is baked; the folder's contents
+/// are the sole language registry, so adding a language is dropping in a file (mirrors
+/// `SETTING_GROUPS` in `src/config/config/settings_io.rs` being the sole config key list). A non-`_` `.json`
+/// stem must pass `is_locale_code` or the build panics; non-JSON entries (for example
+/// `lang/README.md`) are ignored. `lang/en-US.json` is required: its non-`_` keys become `KEYS`,
+/// the compile-time whitelist behind `tr!`/`trf!` (via `crate::lang::checked`), and every baked
+/// file's `_name` goes into `BAKED_NAMES` so the language menu lists names without parsing tables.
 ///
-/// The English file is the template every other one is written against: its keys are the list
-/// `KEYS` hands the compiler, which is what makes `tr!("…")` a compile error for a key no file
-/// carries rather than a blank label at the first hover that reads it.
-///
-/// A file that will not parse, a value that is not a string, or a missing `_name` fails the build
-/// here rather than at the first preview: a baked language is part of the binary, so a baked
-/// language the binary cannot read is a build fault rather than a setting somebody got wrong.
-/// A file in the user's folder is read by `lang` at run time and is never allowed to fail anything
-/// — a broken one simply translates nothing (see `lang::from_folder`).
+/// GOTCHA: a baked file that will not parse, has a non-object top level or non-string value, or
+/// lacks a non-blank `_name` panics here — a baked language is part of the binary, so this is a
+/// build fault. User folder files are read at runtime instead and never fail anything: a broken
+/// one answers for nothing and the chain falls through (`src/lang/mod.rs::read_user_file`,
+/// `parse_lenient`).
 fn bake_languages() {
     use std::collections::BTreeMap;
     use std::fs;
@@ -226,9 +221,9 @@ fn bake_languages() {
         .expect("the generated language table is written");
 }
 
-/// One baked language file, read as `key -> text`. Every value is a string: a language file holds
-/// words and nothing else, and a number or a nested object is a file that would read as no
-/// translation at all rather than as one word the app could use.
+/// Parse one baked language file strictly as `key -> text` (`_`-prefixed keys included).
+/// CONTRACT: top-level JSON object; every value must be a JSON string or the build panics.
+/// Lenient runtime counterpart for user files: `src/lang/mod.rs::parse_lenient`.
 fn parse_language(text: &str, file: &str) -> std::collections::BTreeMap<String, String> {
     use std::collections::BTreeMap;
 
@@ -250,10 +245,10 @@ fn parse_language(text: &str, file: &str) -> std::collections::BTreeMap<String, 
     map
 }
 
-/// Whether a file stem is a locale code rather than a name: two or three letters, then zero or
-/// more alphanumeric subtags of two to eight characters, each joined by a hyphen — `ja-JP`,
-/// `en-US`, `zh-Hans-CN`. It is the shape BCP 47's language tags take, which is the shape Windows
-/// names a UI language in and the shape `language` in `config.ini` is written in.
+/// Whether a file stem is a locale code: 2–3 ASCII letters, then zero or more hyphen-separated
+/// 2–8 character ASCII alphanumeric subtags (`ja-JP`, `en-US`, `zh-Hans-CN`). Matches the shape
+/// Windows uses for UI locale names and `config.ini` writes for `language`.
+/// INVARIANT: must stay identical to `src/lang/mod.rs::is_locale_code` (folder file stems).
 fn is_locale_code(code: &str) -> bool {
     let mut parts = code.split('-');
     let Some(first) = parts.next() else {
@@ -267,8 +262,9 @@ fn is_locale_code(code: &str) -> bool {
     })
 }
 
-/// The commit this build is of, or `"unknown"` where git cannot say: a source tarball has no git
-/// and still has to build, and a stamp nobody can read has to compare unequal to every HEAD.
+/// `git rev-parse --short HEAD` in `CARGO_MANIFEST_DIR`, or `"unknown"` when git fails or answers
+/// empty (a source tarball without git still builds). `scripts/build-release.ps1::Get-Commit`
+/// computes the same string for comparison.
 fn the_commit() -> String {
     let commit = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

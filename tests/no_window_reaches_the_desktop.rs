@@ -1,62 +1,66 @@
-//! A test of this suite that puts a window on the desktop is a window the user can see, and a
-//! window *created* visible is one that takes their keyboard with it: `cargo test` typed into a
-//! terminal is a run that must not take the caret out of it, and a run of the suite must not leave
-//! rectangles of its own over the desk.
+//! INVARIANT: test modules under `src/ui/preview_window` create windows hidden and show them
+//! unactivated, so a `cargo test` run never steals the caret from the user's terminal and never
+//! leaves a visible rectangle over the desktop.
 //!
-//! So the suite makes its windows one way, and this reads the source of every test module under
-//! `src/ui/preview_window/` to hold it to that:
+//! The guard scans the raw text of the suite's test modules (`is_a_test_module`: a file named
+//! `tests.rs` or a file directly under a `tests` directory, recursively under `PREVIEW_WINDOW`)
+//! and fails on:
+//! - a `CREATED` call whose arguments contain `WS_VISIBLE` and not `WS_CHILD`: a visible
+//!   top-level window activates at creation; `WS_CHILD` is exempt because children cannot
+//!   activate.
+//! - a `SHOWN` call whose arguments contain none of `SHOWS_THAT_TAKE_NOTHING`
+//!   (`SW_SHOWNOACTIVATE`, `SW_HIDE`, `SW_MINIMIZE`, `SW_RESTORE`); any other show activates or
+//!   is not on the allowlist (e.g. `SW_SHOW`, `SW_SHOWNORMAL`, `SW_SHOWMINNOACTIVE`).
 //!
-//! - **no window is created with `WS_VISIBLE`**, because `CreateWindowExW` activates a window made
-//!   visible wherever it stands — which, and not the box it is put at, is what takes the caret out
-//!   of the user's terminal. A window that has to be on the desktop is created hidden, made
-//!   composited-as-nothing, and then shown unactivated (see `a_window_of_the_suite` in
-//!   `src/ui/preview_window/tests.rs`). A `WS_CHILD` window is the one exception: a child cannot
-//!   activate, so a child made visible takes nothing from anybody.
-//! - **no window is shown by an activating call**: `SW_SHOW`, `SW_SHOWNORMAL` and the rest of the
-//!   family raise the window and take the keyboard with it, so a show here is `SW_SHOWNOACTIVATE`,
-//!   or one of the three that are not a show at all — a hide, a minimize and a restore, which are
-//!   the behaviour under test rather than a way to put a window up.
+//! A window that must be on the desktop goes through `a_window_of_the_suite` in
+//! `src/ui/preview_window/tests.rs`: created hidden, made layered at alpha 0 and non-activating
+//! by `keep_a_window_of_the_suite_unseen`, then shown with `show_a_window_of_the_suite`
+//! (`SW_SHOWNOACTIVATE`).
 //!
-//! **What this does not read** is whether a window that is up is drawn: the suite's windows are
-//! layered at no alpha by construction (`a_window_of_the_suite`), and the one road that has to be
-//! *composited* rather than absent — the stand-ins whose pixels the app's own picture is read off
-//! the desk, in `pin_taskbar_window.rs` — is made directly for that reason. Those are shown
-//! unactivated, so they take no caret, and they are a rectangle of the suite's for as long as they
-//! are up: that is the price of a picture read off the screen, and it is not a price a layered
-//! window can pay.
+//! GOTCHA: `calls` is a raw substring search, not a Rust parser; occurrences inside comments and
+//! string literals count as calls. Never spell either call prefix (the `CREATED`/`SHOWN`
+//! constants, trailing `(` included) in a scanned test module's comments.
 //!
-//! **Four of the tests on that road are `#[ignore]`d, which is why a run of the suite is silent
-//! about them**: the picture they read back is `pin_taskbar_mirror::take_the_picture_of`, which
-//! goes through `surfaces::screen_pixels` — a `BitBlt` of the *composed desktop* at the source's own
-//! client box, not the compositor's thumbnail of a window — so the window read has to be opaque and
-//! on the screen, and what comes back is whatever the desk has composed there. A window of the
-//! suite's own is composed as nothing and a window standing in front of the source is what the read
-//! returns instead, so those four cannot be made headless: a test that reads the composed desktop
-//! cannot run invisibly. They are
+//! Not checked: whether a window that is up is actually drawn. Suite windows are layered at alpha
+//! 0 (`a_window_of_the_suite`). The stand-ins in
+//! `src/ui/preview_window/tests/pin_taskbar_window.rs` are real opaque windows shown unactivated
+//! (no caret taken); `pin_taskbar_mirror::take_the_picture_of` reads them through
+//! `pin_taskbar_mirror::capture_window_pixels` (in-memory layered surface/media pixels or
+//! `surfaces::print_window_pixels`, never the desktop DC), and
+//! `a_film_host_moved_from_the_bubble_into_the_taskbar_holds_the_picture_its_bubble_collapse_took`
+//! reads a pixel via `what_the_desktop_shows_at` -> `surfaces::screen_pixels` (a `BitBlt` of the
+//! composed desktop).
+//!
+//! Four tests in that file are `#[ignore]`d because pixel capture needs a real opaque on-screen
+//! window (their `#[ignore]` messages say the window read must be opaque and on the screen):
 //! `a_pin_put_away_holds_the_picture_taken_while_its_windows_are_up`,
 //! `a_button_made_again_holds_no_picture_of_the_pin_the_button_before_belonged_to`,
-//! `a_film_hosts_button_holds_a_picture_of_the_host_itself` and
-//! `a_film_host_moved_from_the_bubble_into_the_taskbar_holds_the_picture_its_bubble_collapse_took`,
-//! and `cargo test -- --ignored` runs them.
+//! `a_film_hosts_button_holds_a_picture_of_the_host_itself`,
+//! `a_film_host_moved_from_the_bubble_into_the_taskbar_holds_the_picture_its_bubble_collapse_took`.
+//! `cargo test -- --ignored` runs them.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The one part of the tree the suite's own windows are made in.
+/// Repo-relative directory recursively scanned for test modules.
 const PREVIEW_WINDOW: &str = "src/ui/preview_window";
 
-/// The call a window is made with, and the one it is put up with.
+/// Call prefixes searched for in scanned source; each ends with `(` because `calls` locates the
+/// argument list through the byte before the name's end.
 const CREATED: &str = "CreateWindowExW(";
 const SHOWN: &str = "ShowWindow(";
 
-/// The shows that do not activate anything: the one a window of the suite's own is put up with, and
-/// the three that are the opposite of putting one up.
+/// Allowed `SHOWN` arguments: the non-activating show used to put a suite window up, plus hide,
+/// minimize and restore (behaviors under test, not ways to show a window).
+/// CONTRACT: matched as substrings of the argument text; any other show constant fails the scan.
 const SHOWS_THAT_TAKE_NOTHING: [&str; 4] =
     ["SW_SHOWNOACTIVATE", "SW_HIDE", "SW_MINIMIZE", "SW_RESTORE"];
 
-/// A module of the suite rather than of the app: `tests.rs` beside the part it tests, or any file
-/// under a directory named `tests`. The app's own windows are made by the roads that own them, and
-/// what a shipped window is allowed to be is not this file's question.
+/// True for a path counted as a test module: a file named `tests.rs` anywhere under the scanned
+/// tree, or a file whose immediate parent directory is named `tests`.
+/// GOTCHA: only the immediate parent is checked, so a file in a subdirectory below `tests/` does
+/// not match.
+/// App code is out of scope: this guard only holds test modules to the window rules.
 fn is_a_test_module(path: &Path) -> bool {
     let named_tests = path.file_name().is_some_and(|name| name == "tests.rs");
     let under_tests = path
@@ -67,8 +71,9 @@ fn is_a_test_module(path: &Path) -> bool {
     named_tests || under_tests
 }
 
-/// Every `.rs` file under `dir`: a set rather than a sequence, so the caller sorts what it is given
-/// and a finding is reported at the same place on every machine.
+/// Collects every `.rs` file under `dir` recursively into `out` (unsorted;
+/// `the_suites_own_modules` sorts so findings are stable across machines). Unreadable directories
+/// are skipped.
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -84,8 +89,11 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The text of a call's arguments, from its opening bracket to the one that closes it, with string
-/// literals stepped over so that a bracket or a word inside one is not read as the call's own.
+/// Slice `text[from..=close]`: from the opening `(` at `from` through its matching `)`, stepping
+/// over `"..."` literals (`\` escapes) so a bracket or word inside a string is not read as the
+/// call's own. Returns `&text[from..]` when the paren is never closed.
+/// GOTCHA: comments, char literals and raw strings are not parsed; a `(` or `"` there skews depth
+/// or string state.
 fn arguments_of(text: &str, from: usize) -> &str {
     let bytes = text.as_bytes();
     let mut depth = 0usize;
@@ -119,7 +127,11 @@ fn arguments_of(text: &str, from: usize) -> &str {
     &text[from..]
 }
 
-/// Every call of `name` in `text`, as the line it is on and the arguments it is given.
+/// Every occurrence of `name` in `text` (raw substring search; matches inside comments and string
+/// literals count), as `(1-based line number, arguments_of slice)`.
+/// CONTRACT: `name` must end with `(`, the byte `arguments_of` starts at.
+/// GOTCHA: a comment in a scanned module that spells either call prefix (`CREATED`/`SHOWN`) is
+/// scanned as a call whose arguments run to the next `)`.
 fn calls<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
     let mut found = Vec::new();
     let mut at = 0;
@@ -134,7 +146,8 @@ fn calls<'a>(text: &'a str, name: &str) -> Vec<(usize, &'a str)> {
     found
 }
 
-/// Every test module under the preview window, as the path it is read from and the text of it.
+/// Every `.rs` test module under `root/src/ui/preview_window` (`is_a_test_module`), sorted by
+/// path, as `(path, text)`; unreadable files are skipped.
 fn the_suites_own_modules(root: &Path) -> Vec<(PathBuf, String)> {
     let mut files = Vec::new();
     rust_files(&root.join(PREVIEW_WINDOW), &mut files);
@@ -150,7 +163,8 @@ fn the_suites_own_modules(root: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Where a module is, as this file names it: relative to the checkout, never by its own root.
+/// Finding label for `path`: `strip_prefix(root)` so paths are checkout-relative, falling back to
+/// the full path when `root` is not a prefix.
 fn named(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -158,13 +172,14 @@ fn named(root: &Path, path: &Path) -> String {
         .to_string()
 }
 
-/// The windows made visible at the moment they are made, which is what activates them.
+/// Findings (`"{path}:{line}"`) for every `CREATED` call whose arguments contain `WS_VISIBLE` and
+/// not `WS_CHILD` (raw substring checks). `WS_CHILD` is exempt: a child cannot activate.
 fn created_visible(modules: &[(PathBuf, String)], root: &Path) -> Vec<String> {
     let mut hits = Vec::new();
 
     for (path, text) in modules {
         for (line, arguments) in calls(text, CREATED) {
-            // A child is the exception: it has no activation of its own to take.
+            // `WS_CHILD` is exempt: a child has no activation of its own to take.
             if arguments.contains("WS_VISIBLE") && !arguments.contains("WS_CHILD") {
                 hits.push(format!("{}:{line}", named(root, path)));
             }
@@ -174,7 +189,8 @@ fn created_visible(modules: &[(PathBuf, String)], root: &Path) -> Vec<String> {
     hits
 }
 
-/// The windows put up by a call that raises them and takes the keyboard with them.
+/// Findings (`"{path}:{line}"`) for every `SHOWN` call whose arguments contain none of
+/// `SHOWS_THAT_TAKE_NOTHING` (raw substring checks).
 fn shown_by_an_activating_call(modules: &[(PathBuf, String)], root: &Path) -> Vec<String> {
     let mut hits = Vec::new();
 
@@ -192,6 +208,8 @@ fn shown_by_an_activating_call(modules: &[(PathBuf, String)], root: &Path) -> Ve
     hits
 }
 
+/// INVARIANT: no scanned test module passes `WS_VISIBLE` without `WS_CHILD` to `CREATED`.
+/// Also fails if no `tests.rs` module was found, so a broken walk cannot pass vacuously.
 #[test]
 fn no_window_of_the_suite_is_created_visible() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -219,6 +237,8 @@ fn no_window_of_the_suite_is_created_visible() {
     );
 }
 
+/// INVARIANT: every `SHOWN` call in the scanned test modules has one of `SHOWS_THAT_TAKE_NOTHING`
+/// in its arguments.
 #[test]
 fn no_window_of_the_suite_is_shown_by_an_activating_call() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -235,8 +255,9 @@ fn no_window_of_the_suite_is_shown_by_an_activating_call() {
     );
 }
 
-/// The scan is only a guard if it is reading the suite: a walk that found no window at all, or that
-/// read no module, would pass both of the tests above and hold nothing to anything.
+/// Vacuity guard for the two scans above: the suite modules must contain at least one `CREATED`
+/// call, and a module directly under `PREVIEW_WINDOW` (beside the part, not in `tests/`) must
+/// contain `a_window_of_the_suite`, proving the walk reads the real suite tree.
 #[test]
 fn the_scan_reads_the_windows_the_suite_makes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

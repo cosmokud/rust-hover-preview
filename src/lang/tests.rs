@@ -1,11 +1,15 @@
-//! What the language chain promises: a user's word wins, a missing one falls through the baked
-//! file to English, a broken file answers for nothing rather than for nonsense, and the two writes
-//! the tray rows make touch only what they say they touch.
+//! Contract tests for the language chain in `src/lang/mod.rs`:
+//! - lookup order: folder file > baked locale > baked English (`table_for`), and an unknown key
+//!   falls back to the key itself in `translate`;
+//! - user files: UTF-8/UTF-16 BOM decoding, lenient JSON parse (non-strings and blank values
+//!   omitted), a broken file contributes no entries and sets `LocaleInfo::file_error`;
+//! - writes: `merge_missing` fills missing/blank keys from baked-over-English without replacing
+//!   existing non-blank values, `use_built_in` renames `<locale>.json` to `.json.bak`, switching
+//!   seeds only the chosen language's file and never overwrites an existing file.
 //!
-//! Each test builds the locales it needs rather than reading the machine's folder: the snapshot a
-//! test thread reads is its own (see the note over `STORE`), and the folder tests take a
-//! `ConfigFolderOfItsOwn` so that the `lang` folder they write is one under `%TEMP%` and never the
-//! machine's own.
+//! Each test builds locales in memory or uses `Folder` (a `ConfigFolderOfItsOwn` guard) so its
+//! `lang` folder is under `%TEMP%`, never the machine's. Under `cfg(test)` `STORE` is thread-local
+//! (`src/lang/mod.rs::STORE`) while `CONFIG` is process-wide.
 
 use std::collections::BTreeMap;
 
@@ -29,9 +33,7 @@ fn locale(code: &str, baked: Option<&[(&str, &str)]>, user: Option<&[(&str, &str
     )
 }
 
-/// The user's word beats the baked one, a key the user's file lacks comes from the baked file of
-/// the same language, and a key the baked file lacks falls through to English — the chain the
-/// stale-file problem is solved by, read as a table.
+/// Per-key lookup chain (`table_for`): user file > baked locale > baked English.
 #[test]
 fn the_user_file_wins_then_the_baked_language_then_english() {
     let locales = vec![
@@ -54,9 +56,8 @@ fn the_user_file_wins_then_the_baked_language_then_english() {
     assert_eq!(table.get("c").map(String::as_str), Some("English C"));
 }
 
-/// A stale user file — one drafted from an older release — needs no rewrite to show the release's
-/// new translations: the key it lacks is answered by the baked file of its own language rather
-/// than by English.
+/// A stale user file gains newer release keys from the same locale's baked file, no rewrite
+/// required; user values still win where present.
 #[test]
 fn a_stale_user_file_gains_new_keys_without_being_rewritten() {
     let locales = vec![
@@ -78,8 +79,8 @@ fn a_stale_user_file_gains_new_keys_without_being_rewritten() {
     assert_eq!(table.get("new").map(String::as_str), Some("新しい"));
 }
 
-/// A language no build carries — a file dropped into the folder by a translator — is read through
-/// the same chain: its own keys, then English for everything it has not translated yet.
+/// Folder-only locale (no baked file): its own keys answer from the user file, untranslated keys
+/// fall back to English.
 #[test]
 fn a_folder_only_language_falls_back_to_english() {
     let locales = vec![
@@ -93,8 +94,7 @@ fn a_folder_only_language_falls_back_to_english() {
     assert_eq!(table.get("b").map(String::as_str), Some("B"));
 }
 
-/// Whatever the layers hold, a locale the table has no file for — and a key no file holds — reads
-/// as English rather than as nothing.
+/// Unknown locale resolves to English (`table_for` returns the English base table).
 #[test]
 fn an_unknown_locale_reads_as_english() {
     let locales = vec![
@@ -107,8 +107,8 @@ fn an_unknown_locale_reads_as_english() {
     assert_eq!(table.get("a").map(String::as_str), Some("A"));
 }
 
-/// `system` follows Windows: the exact language where a file is that language, the same primary
-/// language where only another region's file ships, and English where neither does.
+/// `resolve_system`: exact Windows locale (case-insensitive) -> same primary language -> English;
+/// empty system locale -> English.
 #[test]
 fn system_resolves_exactly_then_by_primary_language_then_english() {
     let locales = vec![
@@ -124,9 +124,8 @@ fn system_resolves_exactly_then_by_primary_language_then_english() {
     assert_eq!(resolve_system(&locales, ""), "en-US");
 }
 
-/// Windows' Chinese locales carry a script: `zh-HK`, `zh-MO` and `zh-Hant` are Traditional and
-/// `zh-SG` is Simplified, so a build carrying both Chinese files answers each with its own script
-/// rather than with whichever code sorts first.
+/// `resolve_system` picks the Chinese file by script: `zh-HK`/`zh-MO`/`zh-Hant` -> `zh-TW`;
+/// `zh-SG`/`zh-Hans` -> `zh-CN`; exact `zh-CN`/`zh-TW` -> themselves.
 #[test]
 fn system_resolves_chinese_by_its_script() {
     let locales = vec![
@@ -144,8 +143,8 @@ fn system_resolves_chinese_by_its_script() {
     assert_eq!(resolve_system(&locales, "zh-Hant"), "zh-TW");
 }
 
-/// A setting that names a locale: the file's own spelling where one answers, English where none
-/// does — and `system` (or nothing) is not a locale code at all.
+/// `resolve`: explicit code matches case-insensitively and returns the loaded file's spelling;
+/// unknown code -> English; blank or `system` -> `resolve_system` with the supplied machine locale.
 #[test]
 fn a_code_setting_resolves_without_regard_to_case() {
     let locales = vec![
@@ -159,8 +158,8 @@ fn a_code_setting_resolves_without_regard_to_case() {
     assert_eq!(resolve("system", &locales, "ja-JP"), "ja-JP");
 }
 
-/// A whitespace-only value in a language file is a key with nothing to say, not a translation of
-/// blank: it is left out of the map so the chain falls through to the baked file for it.
+/// `parse_lenient`: whitespace-only string entries and non-string JSON values (number, object,
+/// null) are omitted; only non-blank string entries are kept.
 #[test]
 fn blank_and_non_string_entries_answer_for_nothing() {
     let parsed = parse_lenient(
@@ -175,8 +174,8 @@ fn blank_and_non_string_entries_answer_for_nothing() {
     assert_eq!(parsed.get("text").map(String::as_str), Some("ok"));
 }
 
-/// A file that is not JSON, or is JSON but not an object, is refused with a reason the tray's row
-/// can show — never silently read as an empty translation.
+/// `parse_lenient`: invalid JSON and non-object JSON (array, string) return `Err`, never an empty
+/// translation (`UserCopy::error` carries it to the tray row).
 #[test]
 fn a_file_that_is_not_a_language_file_is_an_error() {
     assert!(parse_lenient("{ not json").is_err());
@@ -184,8 +183,8 @@ fn a_file_that_is_not_a_language_file_is_an_error() {
     assert!(parse_lenient(r#""a string""#).is_err());
 }
 
-/// A file an editor wrote with a byte-order mark — UTF-8's, or the UTF-16 "Unicode" Notepad
-/// writes — is read rather than answered as unreadable text.
+/// `decode_text`: UTF-8 BOM is stripped; UTF-16 LE/BE with BOM decodes by the BOM's endianness
+/// (Notepad "Unicode"); plain UTF-8 without BOM also decodes.
 #[test]
 fn text_decoding_takes_the_editors_byte_order_marks() {
     let mut utf8 = vec![0xEF, 0xBB, 0xBF];
@@ -206,8 +205,8 @@ fn text_decoding_takes_the_editors_byte_order_marks() {
     assert_eq!(decode_text(&utf16be).as_deref(), Some("{\"a\":\"日本語\"}"));
 }
 
-/// The placeholder fill is one pass: a value that itself holds braces is inserted as itself and
-/// never re-read, and a placeholder no argument names stays as it was written.
+/// `fill`: single pass; inserted values are never rescanned for placeholders; unknown placeholders
+/// stay verbatim; an unmatched `{` leaves the rest unchanged.
 #[test]
 fn fill_replaces_once_and_leaves_unknown_placeholders_alone() {
     assert_eq!(
@@ -227,9 +226,8 @@ fn fill_replaces_once_and_leaves_unknown_placeholders_alone() {
     assert_eq!(fill("open { brace", &[("a", "x")]), "open { brace");
 }
 
-/// What "missing keys" counts: the English file's keys the user's file does not carry, empty ones
-/// included — and nothing at all where there is no user file, or where it could not be read (the
-/// row says that instead).
+/// `missing_count`: non-`_` keys in the English table that the user's file lacks or holds blank;
+/// 0 when there is no user file or `UserCopy::error` is set (the row reports the error instead).
 #[test]
 fn missing_count_is_what_the_file_lacks() {
     let english = map(&[("_name", "English"), ("a", "A"), ("b", "B"), ("c", "C")]);
@@ -268,8 +266,7 @@ fn missing_count_is_what_the_file_lacks() {
     assert_eq!(missing_count(&broken, Some(&english)), 0);
 }
 
-/// The names the tray lists a language by: the user's own file first, the baked one where it says
-/// none, and the code alone where neither does.
+/// `display_name`: user `_name` (trimmed non-empty) -> baked `_name` -> locale code.
 #[test]
 fn a_language_is_named_by_its_own_file() {
     assert_eq!(
@@ -287,8 +284,9 @@ fn a_language_is_named_by_its_own_file() {
     assert_eq!(display_name(&locale("xx-XX", None, None)), "xx-XX");
 }
 
-/// The drawing face follows the language: the three CJK families Windows itself draws those
-/// languages in, and Segoe UI for everything else.
+/// `preferred_face` by primary subtag: `ja` -> `Yu Gothic UI`, `zh` (any script) ->
+/// `Microsoft YaHei UI`, `ko` -> `Malgun Gothic`; everything else -> `None` (caller `ui_face`
+/// keeps `DEFAULT_FACE` = `Segoe UI` when `None` or the face is unavailable).
 #[test]
 fn a_cjk_language_asks_for_its_own_face_and_the_rest_keep_segoe_ui() {
     assert_eq!(preferred_face("ja-JP"), Some("Yu Gothic UI"));
@@ -298,9 +296,9 @@ fn a_cjk_language_asks_for_its_own_face_and_the_rest_keep_segoe_ui() {
     assert_eq!(preferred_face("fr"), None);
 }
 
-/// The folder test setup: a folder of the test's own for this thread, a configuration saved in it,
-/// and a snapshot booted from it. The configuration is put back to its default language after
-/// each test because `CONFIG` is process-wide while the store is the thread's own.
+/// Per-test folder fixture: holds `ConfigFolderOfItsOwn` (a `%TEMP%` config folder whose `lang`
+/// subfolder is `self.lang`) for this thread. `drop` resets `CONFIG.language` to
+/// `DEFAULT_LANGUAGE` because `CONFIG` is process-wide while `STORE` is thread-local.
 struct Folder {
     _guard: crate::config::config::ConfigFolderOfItsOwn,
     lang: PathBuf,
@@ -332,8 +330,8 @@ impl Drop for Folder {
     }
 }
 
-/// Set the `language` setting, boot the snapshot from this thread's folder, and answer with the
-/// store in force.
+/// Set `CONFIG.language` via `commit_config` (persists config in this thread's folder), then call
+/// `boot()` to rebuild this thread's `STORE` from that folder.
 fn boot_in(folder: &Folder, setting: &str) {
     crate::config::commit_config(|config| {
         config.language = setting.to_string();
@@ -342,8 +340,8 @@ fn boot_in(folder: &Folder, setting: &str) {
     let _ = folder;
 }
 
-/// The folder is read at the boot and answers for the keys it carries, over the baked file of the
-/// same language; a template-named file in it is never a language.
+/// `boot` reads the folder once: user file overrides per key over the baked locale, missing keys
+/// come from the baked locale, and `_`-prefixed files (e.g. `_template.json`) are not languages.
 #[test]
 fn boot_reads_the_folder_over_the_baked_file() {
     let folder = Folder::take();
@@ -360,7 +358,7 @@ fn boot_reads_the_folder_over_the_baked_file() {
 
     assert_eq!(resolved(), "ja-JP");
     assert_eq!(tr!("tray.language"), "ユーザーの言語");
-    // A key the user's file does not carry comes from the baked Japanese file.
+    // Key absent from the user file falls through to the baked Japanese file.
     assert_eq!(tr!("tray.language.open_folder"), "言語フォルダーを開く");
     assert!(
         locales().iter().all(|locale| locale.code != "_template"),
@@ -368,9 +366,9 @@ fn boot_reads_the_folder_over_the_baked_file() {
     );
 }
 
-/// **Only the languages in hand are parsed**: booting parses English and the locale in force,
-/// listing every language in the menu parses none of the rest, and switching parses the one
-/// chosen — so a build carrying a file for every language does not build every table at startup.
+/// Lazy baked-table parsing: `boot` parses English plus the locale in force; `locales()` lists
+/// every baked language without parsing other tables; `set_language` parses only the chosen locale.
+/// INVARIANT: startup work grows with two tables, not with the number of baked languages.
 #[test]
 fn only_the_language_in_force_is_parsed_until_another_is_chosen() {
     let folder = Folder::take();
@@ -415,8 +413,8 @@ fn only_the_language_in_force_is_parsed_until_another_is_chosen() {
     );
 }
 
-/// A file the folder holds but cannot be parsed answers for nothing — the baked file of its
-/// language does — and the row says so rather than reporting a count of missing keys.
+/// Unparseable user file contributes no entries (baked locale still answers); `locales()` reports
+/// `has_user_file = true`, `file_error = true`, `missing = 0`.
 #[test]
 fn a_broken_user_file_falls_back_to_the_baked_language() {
     let folder = Folder::take();
@@ -435,8 +433,8 @@ fn a_broken_user_file_falls_back_to_the_baked_language() {
     assert_eq!(info.missing, 0);
 }
 
-/// A language the folder adds — one no build carries — is listed and answers its own keys, with
-/// English behind everything it has not translated.
+/// Folder-only language (`eo-EO.json`) is listed from the folder, answers its own keys, falls back
+/// to English for untranslated keys, and takes its name from `_name`.
 #[test]
 fn a_language_only_the_folder_has_is_listed_and_answers() {
     let folder = Folder::take();
@@ -460,8 +458,9 @@ fn a_language_only_the_folder_has_is_listed_and_answers() {
     assert!(info.missing > 0, "a new translation lacks most of the keys");
 }
 
-/// The merge action appends the keys the file lacks — with this build's baked text for the
-/// language where there is one, English otherwise — and never replaces a word the file holds.
+/// `merge_missing` fills English keys the file lacks or holds blank from baked locale text where
+/// present, else English; never replaces a non-blank value; updates the snapshot (`missing` -> 0,
+/// `file_error` false).
 #[test]
 fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
     let folder = Folder::take();
@@ -500,7 +499,7 @@ fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
         "a key the file lacked is filled from the baked Japanese file"
     );
 
-    // And the row's count falls to nothing at once: the snapshot took what was written.
+    // Snapshot already took the merged file, so the missing count is 0.
     let info = locales()
         .into_iter()
         .find(|locale| locale.code == "ja-JP")
@@ -509,8 +508,8 @@ fn merging_adds_missing_keys_and_never_replaces_existing_ones() {
     assert!(!info.file_error);
 }
 
-/// A key with no baked translation at all is filled with the English text, which is the template's
-/// own word for word — a language no build carries is completed from English by the merge.
+/// Folder-only language has no baked table: `merge_missing` fills missing keys from English and
+/// keeps the user's `_name`; `tr!` then resolves the merged text.
 #[test]
 fn merging_fills_what_the_baked_language_lacks_from_english() {
     let folder = Folder::take();
@@ -540,8 +539,7 @@ fn merging_fills_what_the_baked_language_lacks_from_english() {
     );
 }
 
-/// A file that is not a language file is refused by the merge rather than written over: its text
-/// is the user's, and a merge is not the place to lose it.
+/// `merge_missing` returns `Err` for an unparseable file and writes nothing (user text preserved).
 #[test]
 fn merging_refuses_a_file_it_cannot_read() {
     let folder = Folder::take();
@@ -558,8 +556,8 @@ fn merging_refuses_a_file_it_cannot_read() {
     );
 }
 
-/// Taking the built-in translation back renames the file beside itself rather than deleting it,
-/// and the baked file answers again at once.
+/// `use_built_in` renames `<locale>.json` to `<locale>.json.bak` beside it (never deletes), clears
+/// the user override from the snapshot immediately, and the baked translation answers again.
 #[test]
 fn taking_the_built_in_back_sets_the_file_aside() {
     let folder = Folder::take();
@@ -589,8 +587,8 @@ fn taking_the_built_in_back_sets_the_file_aside() {
     assert!(!info.has_user_file);
 }
 
-/// A baked language file parsed back out of the table the build wrote, for comparing a seeded
-/// file against the translation it was copied from.
+/// Parse `super::BAKED`'s text for `code`; panics if `code` is not baked or the text fails to
+/// parse.
 fn baked_map(code: &str) -> BTreeMap<String, String> {
     let text = super::BAKED
         .iter()
@@ -600,12 +598,11 @@ fn baked_map(code: &str) -> BTreeMap<String, String> {
     parse_lenient(text).expect("a baked language file parses")
 }
 
-/// Switching to a language seeds that language's own file in the folder — the code the setting
-/// names, or what `system` resolved to — holding only the build's own translation for it (never
-/// English lines: the chain answers a key the file leaves out), so nothing changes the moment the
-/// file appears; one file per language actually switched to: a second switch adds its language
-/// beside the first and leaves that one where it is. Nothing is seeded for languages the user has
-/// not switched to.
+/// `set_language` seeds the chosen language's file if absent: the requested code (canonical
+/// spelling) or, under `system`, the resolved locale. Seeded content is the baked translation only
+/// (no English lines; folder-only language gets `_name` equal to its code), so visible text does
+/// not change when the file appears. One file per switched-to language; earlier files stay;
+/// in a `system` boot nothing is seeded before a switch; an existing file is never overwritten.
 #[test]
 fn switching_to_a_language_seeds_its_template_only_for_that_language() {
     let folder = Folder::take();
@@ -668,9 +665,8 @@ fn switching_to_a_language_seeds_its_template_only_for_that_language() {
     );
 }
 
-/// A `config.ini` that names a locale outright seeds that locale's file at the start — the same
-/// file a switch seeds, a code with no file yet included — while the default `system` seeds
-/// nothing: it is where a fresh installation starts rather than a language the user chose.
+/// `boot` seeds the file named outright in `config.ini` (`ja-JP`, or an unknown code `eo-EO` ->
+/// `_name` alone), same as a switch; `language = system` (fresh-install default) seeds nothing.
 #[test]
 fn boot_seeds_the_language_the_config_names_and_not_the_systems() {
     {
@@ -703,8 +699,8 @@ fn boot_seeds_the_language_the_config_names_and_not_the_systems() {
     }
 }
 
-/// A file the user already holds is never written over by a switch: the file is seeded only where
-/// the folder has none.
+/// A switch never overwrites an existing user file (seed skipped); user text remains and answers
+/// through `tr!`.
 #[test]
 fn switching_never_overwrites_a_file_the_user_holds() {
     let folder = Folder::take();

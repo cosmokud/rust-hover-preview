@@ -33,34 +33,35 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
 };
 
-// Global state
+/// Process exit flag: `true` while running; shutdown paths store `false` with `SeqCst`, loops poll
+/// with `Acquire` or `SeqCst`. Loops that span the seam also check `app::seam::shutdown_requested()`.
 pub static RUNNING: AtomicBool = AtomicBool::new(true);
+/// Global configuration behind a `Mutex`. Callers generally recover poison with `into_inner`;
+/// read-only budget/update helpers fall back to defaults instead.
+/// `config::commit_config` mutates, saves and bumps `app::seam::config_generation` under this lock,
+/// then drops it before sending `PreviewMessage::ConfigChanged` / `wake_config_watcher` / `wake_tray`.
 pub static CONFIG: Lazy<Mutex<config::config::AppConfig>> =
     Lazy::new(|| Mutex::new(config::config::AppConfig::load()));
 
-/// Whether `RHP_STARTUP_TRACE` asks for what the start cost to be written out, and where.
+/// `RHP_STARTUP_TRACE` enables startup tracing and fixes the log path
+/// (`%TEMP%/rhp-startup-trace.log`); `None` when unset.
 ///
-/// A run without the variable set writes nothing anywhere, the way `RHP_HOOK_TRACE` writes no
-/// probe counts: what the steps below are for is a start that is being measured, and where a
-/// launch is spent is otherwise only reasoned about. The file is a handful of tiny appends,
-/// written once per step and only by the run that asked for them.
+/// WHY: an unset run writes nothing (same as `RHP_HOOK_TRACE` writing no probe counts in
+/// `src/shell/explorer_hook/probe_trace.rs`); when set, each step appends one short line.
 static STARTUP_TRACE: Lazy<Option<PathBuf>> = Lazy::new(|| {
     std::env::var_os("RHP_STARTUP_TRACE")
         .map(|_| std::env::temp_dir().join("rhp-startup-trace.log"))
 });
 
-/// The start, as the steps it is made of.
+/// Startup timings, recorded as ordered steps.
 ///
-/// Each step is noted with what it took and what the process has taken by then, and the two
-/// are read together: a step that is slow by itself and a step that is only slow because
-/// everything in front of it was are told apart by the pair, and the total is the number the
-/// user feels — the moment the tray icon is there is a step of its own (see
-/// `shell::tray::run_tray`).
+/// Each step line is `{step} +Nms (total Mms)` where `N` is since the previous step and `M` since
+/// `new()`; the pair separates a step that is slow itself from one delayed by its predecessors.
+/// The tray icon is a step of its own in `src/shell/tray/event_loop.rs::run_tray` (`tray window`,
+/// `tray icon`).
 ///
-/// It is carried from `main` rather than read from a clock of its own, so that what is
-/// measured is the process's own start rather than the moment the first step happened to be
-/// noticed. The housekeeping thread carries a copy, which is what gives that thread's steps
-/// the same anchor as the ones on this path.
+/// Anchored once in `main` after `app::local_env::load()`, not re-read per step; the housekeeping
+/// thread gets a clone so its steps share the same anchor.
 #[derive(Clone)]
 pub(crate) struct StartupTrace {
     started: Instant,
@@ -68,11 +69,9 @@ pub(crate) struct StartupTrace {
 }
 
 impl StartupTrace {
-    /// The trace to note a start against, taken as the first thing `main` does.
+    /// Start a trace anchored at `Instant::now()`; truncates the log file when tracing is enabled.
     pub(crate) fn new() -> Self {
-        // The file holds this run's steps rather than every run's: what is read afterwards is
-        // one start, and a file that was never cleared would make the second reading of one a
-        // walk through the first.
+        // Log holds this run's steps only: a later reading must see one start, not every run's.
         if let Some(path) = &*STARTUP_TRACE {
             let _ = fs::write(path, b"");
         }
@@ -84,7 +83,8 @@ impl StartupTrace {
         }
     }
 
-    /// Note that the start has reached `step`.
+    /// Record `step`: no-op unless `RHP_STARTUP_TRACE` is set; only then is `last` advanced and a
+    /// line appended.
     pub(crate) fn step(&mut self, step: &str) {
         let Some(path) = &*STARTUP_TRACE else {
             return;
@@ -101,9 +101,8 @@ impl StartupTrace {
     }
 }
 
-/// Append one line to the trace file, or nothing at all when it cannot be opened — a trace is
-/// something a run is asked for, and a run whose trace cannot be written is a run that has
-/// nothing to say about the machine's drive rather than a start that must fail.
+/// Best-effort append of one trace line: open with create+append, ignore open/write errors.
+/// WHY: a trace failure must never fail startup.
 fn write_startup_step(path: &Path, line: &str) {
     use std::io::Write;
 
@@ -115,22 +114,21 @@ fn write_startup_step(path: &Path, line: &str) {
 fn main() {
     app::local_env::load();
 
-    // Taken first, so that what the steps below are measured from is the process's own start
-    // rather than the first moment anything looked at the clock (see `StartupTrace`).
+    // Anchor first (right after `.env.local` load) so every measured step shares one start
+    // (`StartupTrace`).
     let mut trace = StartupTrace::new();
 
-    // **Which of the two runs this is, before anything is claimed or swept.** A detached window is
-    // a process of this same executable begun by the tray app's own hand (see `app::detach`), and
-    // the three things a second process must not do are all below: claim the single-instance mutex,
-    // reap what earlier runs left behind, and put an icon in the tray.
+    // Decide the run role before any side effect (`src/app/detach.rs::Startup`): `Refused` (bad
+    // switch) returns; `Elevated` performs the startup-task write and exits; `Viewer(tray_pid)`
+    // becomes a render-only viewer; only `Tray` claims the single-instance mutex, reaps leftovers and
+    // creates the tray icon below.
     match app::detach::startup_mode() {
         app::detach::Startup::Tray => {}
         app::detach::Startup::Refused => return,
-        // The elevated copy of this app that makes the one write an unelevated run may not make:
-        // registering or removing the scheduled task that starts this app at a logon with
-        // administrator rights. It writes one thing and exits — no tray, no viewer, no instance —
-        // and it is here rather than in a helper executable because it is this same program with a
-        // token Windows raised, which is one path to ship, sign and test rather than two.
+        // Elevated helper: performs the one write an unelevated process cannot make (logon scheduled
+        // task and compatibility-elevation mark via `app::startup::apply_for_the_helper`), then exits.
+        // Re-launched as the same exe with `app::startup::ELEVATE_SWITCH` through Shell `runas`, so
+        // there is one binary to ship/sign/test.
         app::detach::Startup::Elevated(apply) => {
             app::startup::apply_for_the_helper(apply);
             return;
@@ -141,165 +139,153 @@ fn main() {
         }
     }
 
-    // Bail out before any hook, window, or thread is created when the app is
-    // already running, so only the first instance stays in the tray.
-    // A launch that is a second instance ends here, before any hook, window or thread of it is made.
-    // The claim itself is kept by the module rather than by this frame, so that a tray ending itself
-    // for a copy of itself can hand the name over before that copy looks for it (see
-    // `single_instance::let_go_early`).
+    // A second instance exits here before any hook/window/thread is created. The guard lives in
+    // `src/app/single_instance.rs::HELD`, not this frame, so a tray handing over to a successor can
+    // release the mutex first (`single_instance::let_go_early`).
     if !app::single_instance::acquire() {
         return;
     }
     trace.step("instance guard");
 
-    // The facts this run publishes are a section of its own from here on (see `app::seam::the_facts`),
-    // opened before the threads that publish are begun so that no thread starts on this process's own
-    // copy and finds the facts moved under it. A run that could not open one has nothing a second
-    // process could read, and draws its own previews below.
+    // Publish run facts in a named section before any publishing thread starts, so no thread sees the
+    // facts move under it (`src/app/seam.rs::the_facts`). `false` when the section cannot be opened:
+    // this run then has nothing cross-process to share and draws its own previews below.
     let the_seam_is_open = app::seam::open_the_seam_section();
     trace.step("seam section");
 
     configure_dpi_awareness();
     trace.step("dpi awareness");
 
-    // The app's words: the languages this build carries and the ones the `lang` folder holds,
-    // read once here — an edit to a file in the folder is answered at the next start — with the
-    // `language` setting resolved against what Windows itself speaks. Before the tray exists,
-    // since the tray's first menu is already words.
+    // Load UI text once: baked languages plus the `lang` folder snapshot (file edits apply at next
+    // start), resolving `config.ini`'s `language` against Windows' UI locale
+    // (`src/lang/mod.rs::boot`). Must run before the tray builds its first menu labels.
     lang::boot();
     trace.step("language");
 
     sync_startup_setting(&mut trace);
     trace.step("startup setting");
 
-    // The Office engines and browsers earlier runs started are ended here, before
-    // this run can start one of its own: a run that was killed, or crashed, never
-    // ends what it started, and a leftover engine is both a process nobody is using
-    // and the thing a new engine would be a duplicate of. Only what a run that is
-    // gone was holding is ended — a run that is still alive is another session, and
-    // its engines are its own.
+    // End recorded engine/player processes and browser trees of dead runs before this run can
+    // start any (`src/app/engine_processes.rs::reap_leftovers`). Live runs' records are skipped:
+    // another session's engines are its own.
     app::engine_processes::reap_leftovers();
     trace.step("engine leftovers");
 
-    // And the browsers of the runs that left no record: every profile folder under
-    // the engine's own folder is named for the run that made it, so a folder whose
-    // browser is still holding it names a browser to end. What the record above
-    // catches for the runs that wrote one, this catches for the versions of this app
-    // that did not.
+    // Browsers of runs that left no state record: `stale_profile_pids` maps folders under
+    // `src/engines/webview_preview/environment.rs::profile_root` (`<pid>` or `<pid>-pin-<instance>`)
+    // to run pids; `end_browsers_started_by` ends that parent's browser children only when the run
+    // is not confirmed live (`engine_processes::end_browsers_started_by_run`).
     for pid in engines::webview_preview::stale_profile_pids() {
         app::engine_processes::end_browsers_started_by(pid);
     }
     trace.step("browser sweep");
 
-    // Initialize COM
+    // STA COM for the main thread; HRESULT ignored, paired with `CoUninitialize` at exit.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     trace.step("com");
 
-    // **Where a preview is drawn, which is the one thing this run decides about itself.** A viewer of its
-    // own where one could be begun — the frame of every preview from here on, in a process that opens the
-    // file on its own thread and owns the media it opened — and this process where it could not, which is
-    // exactly the run this app was before the split: one process, its own channel, its own preview thread.
-    // The road is taken once and never again: there is no switching back, and no second attempt at a viewer
-    // a run has given up on (see `app::viewer`).
+    // Decide where previews are drawn, once per run (`src/app/viewer.rs`):
+    // - true: seam section is open and `viewer::begin_the_viewer()` got a readiness answer; messages
+    //   cross the seam rings and the viewer process owns preview loop/media/engines.
+    // - false: fallback single-process road; this process spawns `run_preview_window` and uses its
+    //   own channel. No switching back and no second viewer attempt after giving up;
+    //   `viewer::note_the_road` traces the choice under `RHP_SEAM_TRACE`.
     let two_processes = the_seam_is_open && app::viewer::begin_the_viewer();
     app::viewer::note_the_road(two_processes);
     let mut preview_handle = None;
     if two_processes {
         app::seam::carry_messages_in_the_rings();
     } else {
-        // The fallback road: this process renders, which is exactly the run this app was before the
-        // split (see `app::viewer`).
+        // Fallback road: single process with its own preview thread and channel, as before the viewer
+        // split.
         preview_handle = Some(std::thread::spawn(|| {
             ui::preview_window::run_preview_window();
         }));
     }
 
-    // Everything that is left is files rather than processes, and none of it is anything the
-    // app has to be able to preview with: what a render that was ended mid-flight left in the
-    // temp folder, and the browser profiles of the runs that are gone. What that costs grows
-    // with what those runs left behind — thousands of files is a few thousand deletions — and
-    // what the user is waiting for is a tray icon, which is a window and an icon and nothing
-    // else, so it is done on a thread of its own rather than between the launch and the icon.
+    // Startup housekeeping (files only, no process reaping) runs on its own thread so deleting
+    // leftovers from earlier runs does not delay the tray icon: `document_cache::discard_leftovers`
+    // removes loose temp-folder files and leftover engine stage folders;
+    // `webview_preview::clear_stale_profiles` removes stale browser profile folders (dead or unowned
+    // pids).
     //
-    // **Started after `begin_the_viewer`** so a viewer this run has just begun is alive before the
-    // sweep looks for profiles to clear: `clear_stale_profiles` leaves every profile whose live
-    // pid owns it alone (see `webview_preview::clear_stale_profiles`), and starting the sweep
-    // second means the viewer's own folder is already named by a live pid when it is read.
+    // ORDER: started after `begin_the_viewer` so that, if the newly begun viewer has already made a
+    // profile folder, its pid is live when `clear_stale_profiles` reads the folder list and the
+    // sweep skips it (`src/engines/webview_preview/environment.rs::clear_stale_profiles_in`).
     //
-    // The two sweeps above are deliberately not on that thread: they end processes, and what
-    // they are for is not leaving a leftover engine beside a new one, which is a question
-    // this run's first hover asks. What moves here can race the first hover's writes instead
-    // — the page cache's folder and this app's temp folder are the tree being walked — and
-    // what that can cost is a page rendered again: the cache's index stats a page before it
-    // hands one back and drops an entry whose file is gone, so a swept page is a page that
-    // is drawn a second time and never a preview answered from nothing.
+    // The two sweeps above stay on the main thread: they end processes that must not sit beside a new
+    // engine started by the first hover. Housekeeping can instead race the first hover's temp-folder
+    // writes (scratch files); `src/engines/document_cache.rs::page` stats a page before handing it
+    // back and drops missing entries, so a swept page is rendered again, never served while missing.
     let mut housekeeping = trace.clone();
     std::thread::spawn(move || {
-        // Whatever a render that was ended mid-flight left in the temp folder goes — the pages
-        // this version keeps are not that, and are left where they are so that a document drawn
-        // before this run is a read rather than another render.
+        // Removes loose files directly under `document_cache::temp_folder()` (not the `document`/
+        // `image` page subfolders) plus leftover engine stage folders; kept pages stay so a document
+        // rendered before this run is read, not rendered again.
         engines::document_cache::discard_leftovers();
 
-        // The browser that draws a document keeps its state in a folder of its
-        // own, one per run; what earlier runs left behind is cleared away here, before this
-        // run has a folder for something to hold.
+        // Removes browser profile folders of dead or unowned runs under
+        // `webview_preview::environment::profile_root`; folders whose pid is live (this tray, the
+        // viewer just begun) and this run's own folders are skipped.
         engines::webview_preview::clear_stale_profiles();
 
         housekeeping.step("housekeeping");
     });
     trace.step("housekeeping started");
 
-    // Watch config.ini changes off the hover hot path.
+    // Config watcher thread: tray detects and publishes manual edits, viewers follow generation
+    // bumps (`watch_the_configuration`).
     let config_watch_handle = std::thread::spawn(watch_the_configuration);
 
-    // Start the explorer hook in a separate thread
+    // Explorer hook thread: senses the hovered file and publishes hovers/picks
+    // (`src/shell/explorer_hook/main_loop.rs::run_explorer_hook`).
     let hook_handle = std::thread::spawn(|| {
         shell::explorer_hook::run_explorer_hook();
     });
 
-    // Watch system-wide wheel input so scrolling Explorer refreshes the preview
-    // of the item that lands under the parked cursor. **The viewer's hook where there is a viewer**:
-    // what a notch does — a pin's zoom, a pin's volume, a model's band, a text preview's scroll — is
-    // all of it drawn there, and a hook is a process's own (see `shell::wheel_input`).
+    // Tray's own low-level mouse hook only in fallback mode. With a viewer, the viewer's
+    // `shell::wheel_input::spawn_wheel_watcher` owns the hook because every notch action (pin
+    // zoom/volume, model band, text scroll/zoom) is rendered in the viewer process, and `WH_MOUSE_LL`
+    // callbacks run in the process that installed the hook. In fallback mode the same hook also
+    // counts wheel ticks so an Explorer scroll under a parked pointer re-resolves the hovered item.
     let mut wheel_handle = None;
     if !two_processes {
         wheel_handle = Some(shell::wheel_input::spawn_wheel_watcher());
     }
 
-    // And watch the pin key, which is the one key this app acts on itself: a preview
-    // on screen when it is pressed becomes a window of its own. The watch is bound
-    // before the thread is started, so the first press is already the configured one.
+    // Bind pin/toggle/trigger chords before starting the low-level keyboard hook so the first press
+    // uses the configured bindings. The hook counts the pin key into every viewer block and handles
+    // the preview shortcut and pin navigation keys (`shell::key_input`).
     shell::key_input::refresh();
     let key_handle = shell::key_input::spawn_key_watcher();
     trace.step("threads");
 
-    // The check for a newer release is asked for here, as the run starts: the row
-    // it may put in the menu should be there the first time the menu is opened
-    // rather than only after an opening of its own asked for a check. It runs on a
-    // thread of its own, so nothing here waits on GitHub — and nothing is asked
-    // at all where the checks are switched off (see `check_for_updates`). What the
-    // tray loop's own timer and every menu opening ask for are the rest of the run's
-    // checks, one period apart; what a check does with its answer is no longer a
-    // start-only thing either — a silent install happens wherever the app is idle, and
-    // the one that found an update over a pin waits for it (see `the_app_is_idle`).
+    // Request a startup update check (`app::updates::request_check`): skipped when
+    // `AppConfig::check_for_updates` is off (`System → Check for Updates`); otherwise spawns a thread
+    // so startup never waits on the network. The tray timer (`TIMER_CHECK`) and each menu opening
+    // request later checks, all rate-limited by `update_check_hours`. A check that finds an update
+    // with `silent_auto_update` installs only when `app::updates::the_app_is_idle()`, else marks the
+    // install owed for the tray's `TIMER_DUE` tick (`AWAITING_INSTALL`).
     app::updates::request_check();
     trace.step("update check");
 
-    // Run the system tray (this blocks until exit), noting the two steps between the launch
-    // and the icon the user is waiting for: the window, and the icon that goes in it.
+    // Tray message loop blocks until exit; notes the `tray window` and `tray icon` trace steps
+    // (`src/shell/tray/event_loop.rs::run_tray`).
     shell::tray::run_tray(&mut trace);
 
-    // Signal other threads to stop
+    // ORDER: clear RUNNING, wake every blocked loop (preview, config watcher, hook pumps), then
+    // join/tear down threads and engines below.
     RUNNING.store(false, Ordering::SeqCst);
     app::seam::wake_preview_loop();
     app::seam::wake_config_watcher();
     shell::wheel_input::request_stop();
     shell::key_input::request_stop();
 
-    // Ask viewers (serving + detached) to tear down engines/resident cleanly; bounded wait before
-    // KILL_ON_JOB_CLOSE reaps any stragglers at process exit.
+    // Ask serving + detached viewers to tear down engines/resident (`seam::request_shutdown`), then
+    // wait up to 500 ms for their seam blocks' owners to exit; any straggler is still killed by the
+    // global job's `KILL_ON_JOB_CLOSE` when this process ends (`src/app/engine_processes.rs`).
     if two_processes {
         app::seam::request_shutdown();
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -309,37 +295,36 @@ fn main() {
         }
     }
 
-    // **The preview thread stops before the engines do**: it is the one that owns them and may be
-    // inside a call on one of them, so an engine ended while it is still turning would be a
-    // teardown racing the work it is tearing down.
+    // ORDER: fallback preview thread joined before engines shut down; it owns the engines in this
+    // mode and may be inside a call on one.
     if let Some(preview_handle) = preview_handle {
         let _ = preview_handle.join();
     }
 
-    // The engine thread is joined only when it is idle: a COM call into Office
-    // cannot be cancelled, and the app's exit must not wait on one.
+    // Joins the Office worker only when idle; a COM call into Office cannot be cancelled, so a stuck
+    // worker is detached and its own Office processes are ended
+    // (`src/engines/office_render/worker.rs::shutdown`).
     engines::office_render::shutdown();
 
-    // The browser engine is this app's own process tree rather than an application a
-    // user may also be working in, so it is ended here: nothing of it should outlive
-    // the app.
+    // Ends this app's WebView2 browser tree (never a user's browser) and removes this run's profile
+    // folder (`src/engines/webview_preview/pages.rs::shutdown`).
     engines::webview_preview::shutdown();
 
-    // A pin's PDF viewer holds the same kind of browser tree, and ends with the run too.
+    // Ends a pin's PDF viewer browser tree and removes its profile folders
+    // (`src/engines/pdf_viewer.rs::shutdown`).
     engines::pdf_viewer::shutdown();
 
-    // The mpv a hover's film was loaded into is kept between hovers and is this app's own
-    // process: a run that ends leaves nothing of it behind (see `mpv_resident`).
+    // mpv stays resident between hovers; ending the run lets it go
+    // (`src/ui/preview_window/mpv_resident.rs::shut_down_the_resident`).
     ui::preview_window::shut_down_the_resident();
 
-    // A clean run has let go of everything it started, so its state file goes with it (see
-    // `engine_processes::remove_own_state_file`).
+    // Clean run released everything it started; remove this run's state file
+    // (`src/app/engine_processes.rs::remove_own_state_file`).
     app::engine_processes::remove_own_state_file();
 
-    // Wait for the threads that end by themselves. The hook is not one of them: every probe
-    // it makes crosses into Explorer, and a shell that has stopped answering holds one of
-    // those crossings for as long as it likes — which is the wait the Office engine's own
-    // thread is not given, for the same reason. It goes with the process.
+    // `hook_handle` is dropped, not joined: every probe crosses into Explorer and a hung shell can
+    // hold that crossing indefinitely (same reason the Office worker is not joined when busy); the
+    // hook thread dies with the process.
     drop(hook_handle);
     if let Some(wheel_handle) = wheel_handle {
         let _ = wheel_handle.join();
@@ -347,7 +332,8 @@ fn main() {
     let _ = key_handle.join();
     let _ = config_watch_handle.join();
 
-    // Cleanup COM
+    // ORDER: paired with the `CoInitializeEx(COINIT_APARTMENTTHREADED)` call above, after thread
+    // joins.
     unsafe {
         CoUninitialize();
     }
@@ -355,7 +341,8 @@ fn main() {
 
 fn configure_dpi_awareness() {
     unsafe {
-        // Prefer per-monitor v2 to avoid DPI scaling artifacts on layered windows.
+        // Prefer PER_MONITOR_AWARE_V2 (correct per-monitor scaling for layered windows); fall back
+        // to legacy PROCESS_PER_MONITOR_DPI_AWARE if v2 is unavailable. Errors ignored.
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
             let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
         }
@@ -363,65 +350,59 @@ fn configure_dpi_awareness() {
 }
 
 fn sync_startup_setting(trace: &mut StartupTrace) {
-    // **The file is an instruction, not only a record.** A `run_at_startup=true` is a user who asked
-    // for this app to start with Windows, and every way that can come apart while it says so is put
-    // right here: the entry removed by a cleaner, the value another tool switched off, the entry
-    // naming a copy that has since moved, and the entry that could not be written at all. The same
-    // call writes what the machine really holds back into the file, so the tray's row and
-    // `config.ini` are never one thing while the machine is another. It is asked again at every
-    // opening of the tray menu, where it is three registry reads (see `app::startup`).
+    // `run_at_startup` in config.ini is an instruction: `honour_the_configuration` repairs a removed
+    // or disabled entry and writes the machine's real state back into config.ini, so the tray row
+    // and config.ini never disagree. Also asked on every tray menu opening (a few registry reads);
+    // see `src/app/startup.rs::honour_the_configuration`.
     if app::startup::honour_the_configuration() {
         trace.step("startup entry written");
     }
 
-    // And an entry that is there but names another copy of this app is put right, before
-    // anything reads it as settled, whether or not the file asks for it: a portable copy run once
-    // from a folder of its own, an older version still installed where it put itself, an app moved
-    // since — each of them writes its own path into the one entry there is, and that path is what
-    // the next logon starts. What it points at is this app's own business, and this is the copy
-    // running now; whether it starts at all was answered above.
+    // Repair an existing startup entry that names another copy (portable copy, older install, moved
+    // folder): only touches an entry already present — never creates one when absent, and never
+    // removes one — by rewriting/re-enabling it to this copy when no task is present. Whether the
+    // app starts at all is `honour_the_configuration`'s answer above
+    // (`src/app/startup.rs::repair_startup_entry`).
     if app::startup::repair_startup_entry() {
         trace.step("startup entry repaired");
     }
 }
 
-/// The run a viewer has: the preview loop, the one low-level hook a preview keeps, and nothing that
-/// watches a listing.
+/// Render-only process for run `tray`: preview loop, low-level wheel hook, no Explorer hook, keyboard
+/// hook, tray icon or startup sweeps.
 ///
-/// **This is the process every preview of a run is drawn in.** It renders: the layered window, the pins,
-/// the players, the engines, the pages. It does not sense: the Explorer hook, the two key watches, the
-/// tray icon and the sweeps of what earlier runs left behind are the tray app's, and none of them is begun
-/// here. It was begun by that tray app and is told its pid, which is what every name the seam is known by
-/// is made of — the section it maps rather than makes, and the two events its messages are announced on
-/// (see `app::seam` and `app::viewer`).
+/// Every preview of the run is drawn here: layered window, pins, players, engines, pages. Spawned by
+/// the tray with `--viewer <tray_pid>` (`src/app/detach.rs::parse`); the tray pid names the seam
+/// section this process joins (rather than creates) and the channel events messages cross
+/// (`src/app/seam.rs::the_seam_name`).
 fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
-    // The facts are the tray's from here on. A viewer that cannot find the section has nothing to be told
-    // and nothing to tell, and stops rather than standing as a process that draws nothing: the tray's next
-    // hover begins another one (see `app::viewer`).
+    // Join the tray's seam section; on failure return here (no section -> nothing to read or message;
+    // the tray begins another viewer on the next show: `src/app/viewer.rs::make_sure_a_viewer_is_standing`).
     if !app::seam::join_the_seam_section(tray) {
         return;
     }
-    // The rings are the road from here on: every hover, every pin and every notice crosses there
-    // rather than through a channel of this process's own.
+    // Make the seam rings the message road in both directions for this viewer
+    // (`seam::carry_messages_in_the_rings`); no per-process channel for cross-process messages.
     app::seam::carry_messages_in_the_rings();
-    // And this viewer's own wake event is made before anything can be asked to wake it — the tray
-    // opens it by name when a key it swallowed is counted into this window's block (see
-    // `app::seam::wake_the_viewer_of`).
+    // Create this viewer's own wake event before any hook/thread can be woken by name
+    // (`seam::note_the_viewers_wake_event`; the tray opens it in `seam::wake_the_viewer_of`).
     app::seam::note_the_viewers_wake_event();
     trace.step("seam section");
 
     configure_dpi_awareness();
     trace.step("dpi awareness");
 
-    // A detached window draws its own words — the pin's menus, its caption and its cards — so
-    // this process reads the languages of its own, the same read the tray made: the baked files
-    // and the folder as they stand, resolved against the same setting.
+    // Viewer boots its own language snapshot (`lang::boot`): a detached window's pin menus, caption
+    // and cards render from the same baked + folder files resolved against the same setting; no
+    // runtime watching of language files.
     lang::boot();
     trace.step("language");
 
-    // The apartment a page's own measurements are taken in before any file is read: a page is laid out by
-    // this thread, and a PDF page is rendered through Windows.Data.Pdf and a picture of a format this app
-    // has no decoder for is decoded by the codec Windows has (see `run_preview_window`).
+    // STA COM on the viewer main thread; HRESULT ignored, paired with `CoUninitialize` at the end.
+    // GOTCHA: the preview loop runs on the spawned thread, which initializes its own apartments for
+    // Windows.Data.Pdf and WIC at the top of `run_preview_window`
+    // (`pdf_preview::initialize_apartment` / `wic_image::initialize_apartment`); page layout does not
+    // run on this thread.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
@@ -431,12 +412,12 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             ui::preview_window::run_preview_window,
         ));
-        // **The preview loop is the viewer.** A loop that unwound out of a tick — or returned while
-        // the process was not ending — leaves a viewer process with nothing drawing, no pin it can
-        // take down and no message it will ever read, while the tray would still judge it alive by
-        // its process handle. Give its block back at rest and end the process, so the tray begins a
-        // replacement on the next hover (see `app::viewer`) and no stale pin block outlives the loop
-        // (see `seam::owner_is_alive`). The engines it held are reaped when the tray replaces it.
+        // The preview loop is the viewer: if `run_preview_window` panics or returns while the process
+        // is not shutting down, this process would stay alive with nothing drawing while the tray
+        // still judges it alive by its process handle. Release the seam block so `seam::owner_is_alive`
+        // stops treating the owner as live, then exit 101 (panic-style) so the tray spawns a
+        // replacement on the next show (`src/app/viewer.rs`) and reaps this run's engines/browsers/
+        // profile when it replaces the handle.
         if outcome.is_err() || (RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested())
         {
             app::seam::release_this_block();
@@ -444,23 +425,25 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
         }
     });
 
-    // The configuration is watched here too, though only the tray process owns manual-edit
-    // detection and publication: this watcher wakes on the tray's generation bumps and wakes the
-    // preview loop, which reloads this process's own copy and applies the diff (see
-    // `watch_the_configuration` and `pin_detach::detach_the_pinned_window`).
+    // Viewer config watcher: `watch_the_configuration` sees `Startup::Viewer`, so `owns_manual_edits`
+    // is false (no folder watch, no manual-edit publish). It waits on the tray's config event; a
+    // generation change wakes the preview loop, which reloads its own CONFIG copy and applies the
+    // diff (`reload_config_for_event_loop` on generation change or `PreviewMessage::ConfigChanged`).
+    // A detached window depends on this path because it no longer reads the tray's rings.
     let config_watch_handle = std::thread::spawn(watch_the_configuration);
 
-    // **The one watch a viewer keeps.** The wheel over a pinned picture, a pinned page, a model's band and
-    // a page of text is the low-level hook's rather than the window's — a pin is nobody's keyboard until it
-    // is pressed, so Windows hands its notches to Explorer — and that hook is a process's own (see
-    // `shell::wheel_input`). The Explorer's hook and the two key watches are exactly what this process does
-    // not have.
-    // **The pin key is a number the hook reads, and this process's hook reads its own copy.** The mouse
-    // half of the pin key (`mouse3` by default) never reaches a keyboard hook, so it is counted here,
-    // where the mouse watcher lives — and a viewer that never bound the chords counts nothing at all:
-    // the middle press is then a press no window of this app hears, while the `Space` half goes on
-    // working because the tray's own keyboard hook was refreshed at its start (see
-    // `shell::key_input::refresh`).
+    // The one input hook a viewer installs: the low-level mouse hook
+    // (`shell::wheel_input::spawn_wheel_watcher`). A pin is `WS_EX_NOACTIVATE` / unfocused, so Windows
+    // delivers its wheel notches to Explorer unless this hook claims them; `WH_MOUSE_LL` callbacks run
+    // in the installing process, so the viewer (where zoom/volume/scroll/band actions render) installs
+    // its own. The Explorer hook and the keyboard hook stay tray-only.
+    //
+    // Pin key chords are a per-process atomic table the hooks read; `key_input::refresh()` binds
+    // `PIN_CHORDS` here for this viewer. The mouse half (`mouse3` by default) never reaches a keyboard
+    // hook, so the mouse hook counts it here via `key_input::note_mouse_button`; without this
+    // `refresh()` the viewer's mouse hook would match no chord and count nothing. The keyboard half
+    // still works because the tray's keyboard hook was refreshed at tray start and counts into every
+    // viewer block (`seam::note_a_pin_press_at`).
     shell::key_input::refresh();
     if std::env::var_os("RHP_SEAM_TRACE").is_some() {
         eprintln!(
@@ -471,9 +454,9 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     let wheel_handle = shell::wheel_input::spawn_wheel_watcher();
     trace.step("threads");
 
-    // And what ends it: the tray app going, which the job it began this process in answers on its own, and
-    // the process that began it, waited on for the machine where a job could not be joined (see
-    // `app::detach::watch_the_process`).
+    // End this viewer when the tray exits: watches the tray process handle and triggers the graceful
+    // stop (`RUNNING` false + viewer-exit wake) via `app::detach::watch_the_process`; the tray's job
+    // object (`KILL_ON_JOB_CLOSE`) is the fallback when job adoption failed.
     app::detach::watch_the_process(tray);
 
     while RUNNING.load(Ordering::Acquire) && !app::seam::shutdown_requested() {
@@ -485,27 +468,26 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
 
     shell::wheel_input::request_stop();
 
-    // **The preview thread stops before the engines do**, because it is the one that owns them and
-    // may still be inside a call on one of them.
+    // ORDER: preview thread joined before engines shut down; it owns them and may be inside a call
+    // on one.
     let _ = preview_handle.join();
 
-    // The engines are this process's own and are ended with it the way the tray app's are ended with it:
-    // nothing of this app's should outlive the window it was begun for.
+    // Viewer owns its engine processes too (`office_render`, `webview_preview`, `pdf_viewer`, mpv
+    // resident); end them with the viewer so nothing outlives its window.
     engines::office_render::shutdown();
     engines::webview_preview::shutdown();
     engines::pdf_viewer::shutdown();
     ui::preview_window::shut_down_the_resident();
 
-    // A clean run has let go of everything it started, so its state file goes with it (see
-    // `engine_processes::remove_own_state_file`).
+    // Clean run released everything it started; remove this run's state file
+    // (`src/app/engine_processes.rs::remove_own_state_file`).
     app::engine_processes::remove_own_state_file();
 
     let _ = wheel_handle.join();
     let _ = config_watch_handle.join();
 
-    // Every thread that published into this viewer's block has stopped, so the block goes back to the
-    // run at rest: the next viewer claims it again, and no stale pin box or key owner is left in a
-    // block whose process has gone (see `app::seam::release_this_block`).
+    // All publishing threads have stopped; reset this seam block and clear its owner so the next
+    // viewer can claim it and `seam::owner_is_alive` sees it as gone (`seam::release_this_block`).
     app::seam::release_this_block();
 
     unsafe {
@@ -513,21 +495,24 @@ fn run_a_viewer(trace: &mut StartupTrace, tray: u32) {
     }
 }
 
-/// Watch `config.ini` for changes, off both runs' hot paths.
+/// Watch `config.ini` / `app::seam::config_changed_event` off the hot path.
 ///
-/// **Only the tray process watches the file for hand edits and publishes them.** Both processes used
-/// to poll the file's timestamp and reload their own copy, so a viewer that noticed an edit first
-/// bumped the generation before the tray had read the file — and the tray's next turn saw the new
-/// generation, refreshed its timestamp and never reloaded, leaving its own copy behind the file for
-/// the rest of the run. Now the tray owns that road, and a viewer only answers the generation bump:
-/// the preview loop reloads its own copy and applies the diff, while this watcher refreshes the
-/// bindings that read the configuration.
+/// Only the tray (`Startup::Tray`, `owns_manual_edits`) detects and publishes manual edits: it
+/// watches `config_path.parent()` with `FindFirstChangeNotificationW` beside the config-changed
+/// event and compares file mtime. A hand edit reloads under the `CONFIG` lock, bumps
+/// `seam::config_generation`, then sends `PreviewMessage::ConfigChanged` and wakes tray/viewers.
+/// Viewers have no folder watch: they wait on the config event; a generation bump wakes their
+/// preview loop, which reloads its own CONFIG copy and applies the diff
+/// (`reload_config_for_event_loop`).
 ///
-/// The tray's wait is the folder's own change notification beside the config-changed event, so a
-/// hand edit is answered as soon as Windows reports the folder changing and no thread polls a
-/// `fs::metadata` a second apart. A folder watch that cannot be created falls back to a one-second
-/// timeout on the event; shutdown wakes the event immediately, and the notification handle is closed
-/// when the watcher ends (see `FolderChangeWatch`).
+/// WHY tray-only: if a viewer noticed an edit first and bumped generation before the tray read the
+/// file, the tray's next turn could see the new generation, refresh its mtime and never reload.
+///
+/// Wait paths: tray with folder watch waits on event + folder (infinite when both exist; 1000 ms
+/// timeout when only one exists); tray without folder watch waits on the event for
+/// `FALLBACK_POLL_MS` (1000 ms); viewer waits on the event with no timeout, or sleeps 1000 ms if
+/// the event handle is unavailable. Shutdown sets the flags and signals the event; waits without an
+/// event are bounded by `FALLBACK_POLL_MS`. `FolderChangeWatch::drop` closes the folder handle.
 fn watch_the_configuration() {
     const FALLBACK_POLL_MS: u64 = 1000;
     let config_path = config::config::AppConfig::config_path();
@@ -547,8 +532,8 @@ fn watch_the_configuration() {
             break;
         }
 
-        // A generation bump that landed while this thread was busy is settled before it sleeps
-        // again; a viewer's loop reloads the configuration from it and a tray's read is current.
+        // Settle any generation bump before sleeping again: refresh mtime, wake preview loop; tray
+        // also rebinds key_input (which reads the new CONFIG under its lock).
         let current_gen = app::seam::config_generation();
         if current_gen != last_gen {
             last_gen = current_gen;
@@ -598,13 +583,14 @@ fn watch_the_configuration() {
                 .as_ref()
                 .is_some_and(|watch| unsafe { FindNextChangeNotification(watch.0) }.is_ok());
             if !rearmed {
-                // A watch that cannot be re-armed is dropped and the timed event wait takes
-                // over, rather than leaving a handle that signals every wait.
+                // Drop a watch that cannot be re-armed rather than leave a handle that signals every
+                // wait; the bounded timeout path takes over.
                 folder_watch = None;
             }
         }
 
-        // Let the top of the loop settle a generation change before considering a hand edit.
+        // A generation change since the wait (e.g. from the tray's own publish) is settled at the
+        // top of the loop before treating a timestamp change as a hand edit.
         if app::seam::config_generation() != last_gen {
             continue;
         }
@@ -618,9 +604,8 @@ fn watch_the_configuration() {
         }
 
         let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-        // A publication that won the race after this wait's first check: its generation bump is
-        // the edit this timestamp came from, and letting the top of the loop take it keeps our
-        // own save from being read as a hand edit.
+        // Re-check under the CONFIG lock: if a publication bumped generation after the check above,
+        // this mtime came from that save/publish, not a hand edit; let the top of the loop settle it.
         if app::seam::config_generation() != last_gen {
             drop(config);
             continue;
@@ -628,16 +613,16 @@ fn watch_the_configuration() {
         last_modified = modified;
 
         let changed = config.reload_from_disk_keeping_our_own_levels();
-        // External manual `config.ini` edit: notify viewers via generation + `ConfigChanged`,
-        // bumping under the lock so a watcher woken by our own save cannot mistake it for a hand
-        // edit before the new generation is visible.
+        // Manual edit: reload via `reload_from_disk_keeping_our_own_levels` (keeps volume levels
+        // this process wrote); bump generation under the CONFIG lock, then notify.
         last_gen = app::seam::bump_config_generation();
         drop(config);
         app::seam::send_preview(app::seam::PreviewMessage::ConfigChanged);
         app::seam::wake_config_watcher();
         app::seam::wake_tray();
 
-        // Lock released first: the message a publish sends locks `CONFIG` again.
+        // Drop CONFIG before follow-up work: `key_input::refresh()` below locks CONFIG again, and
+        // publishing can wake a preview loop that reloads it under its own lock.
         if changed.0 {
             ui::preview_window::publish_tray_volume(false);
         }
@@ -649,14 +634,14 @@ fn watch_the_configuration() {
     }
 }
 
-/// The `config.ini` timestamp as the configuration watcher compares it.
+/// `config.ini` mtime as the watcher compares it; `None` if the path is missing or unreadable.
 fn config_modified(path: &Option<PathBuf>) -> Option<std::time::SystemTime> {
     path.as_ref()
         .and_then(|path| fs::metadata(path).ok())
         .and_then(|meta| meta.modified().ok())
 }
 
-/// The config folder's change notification, closed when the watcher drops it.
+/// Folder change-notification handle; `drop` calls `FindCloseChangeNotification`.
 struct FolderChangeWatch(HANDLE);
 
 impl Drop for FolderChangeWatch {
@@ -665,7 +650,8 @@ impl Drop for FolderChangeWatch {
     }
 }
 
-/// Start watching the folder `config.ini` sits in for writes, renames and size changes.
+/// Start a non-recursive `FindFirstChangeNotificationW` watch on `config.ini`'s parent filtered to
+/// last-write, file-name and size changes; `None` if there is no parent or the call fails.
 fn watch_config_folder(config_path: Option<&Path>) -> Option<FolderChangeWatch> {
     let folder = config_path?.parent()?;
     let folder: Vec<u16> = folder

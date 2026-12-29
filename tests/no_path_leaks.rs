@@ -1,35 +1,37 @@
-//! A repository that writes down where it was built, or who built it, has published
-//! something it cannot take back: a path typed into a fixture is a path in every clone,
-//! every fork, and every cached diff of every commit that ever carried it.
+//! INVARIANT: nothing a clone receives names a profile directory — the directory the OS names
+//! after the account that owns it. A leaked path is permanent in every clone, fork, and cached
+//! diff of every commit that carried it.
 //!
-//! This reads the files a clone receives — what git tracks and what it would add — and fails
-//! on the shapes that name an *account's own* directory.
-//! A drive letter by itself is not a leak — this repository is full of made-up fixtures
-//! like `C:\docs\` and `D:/Pictures/`, and they are what the tests are written against.
-//! What is a leak is a path rooted at a profile directory, because that directory is
-//! named after the account that owns it.
+//! `no_file_names_an_account_directory` scans the files a clone receives (`published_files`:
+//! tracked plus untracked non-ignored, with the no-git `walk` fallback).
+//! `no_commit_message_names_an_account_directory` scans `git log HEAD` messages and author/
+//! committer names and emails.
+//! A bare drive letter or invented fixture path is not a leak; only a profile root followed by a
+//! child name (`shapes` + `is_a_leak`) is.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// A file this size is a build product or an asset, not source that was written by hand.
+/// UNIT: bytes; 2 MiB. `check` skips files larger than this as build products or assets, not
+/// hand-written source.
 const WORTH_READING: u64 = 2 << 20;
 
 fn is_skipped(name: &str) -> bool {
-    // `.codegraph` is a code-graph tool's own state — an index and the daemon's log of the
-    // runs that wrote it — and the log names this checkout by its absolute path the moment the
-    // daemon starts. It is not source and it is never committed (the folder ignores itself
-    // outright, which is what the root `.gitignore` says one of these tools needed after it
-    // had already published where the repository lived), so there is nothing here for this
-    // walk to guard: what it would flag is written by a tool on every run and would have to
-    // be deleted before every run to keep it quiet.
+    // Directory names pruned by the no-git `walk` fallback at any depth. `.git`, `target`,
+    // `.scratch`, `.tmp` are repository/build/scratch state. `.codegraph` is a code-graph tool's
+    // local state (database, pid, sockets, daemon log); its log records this checkout's absolute
+    // path on every daemon run. The tracked `.codegraph/.gitignore` (`*` + `!.gitignore`) keeps
+    // those files out of the git-published scan (only the clean `.gitignore` itself is listed);
+    // without this skip the fallback walk would flag the log on every run.
     matches!(name, ".git" | "target" | ".scratch" | ".tmp" | ".codegraph")
 }
 
-/// The shapes that name an account's own directory: a drive letter followed by an account
-/// directory, and the two POSIX spellings of a home. Held as fragments so that the
-/// literals in this file do not match the patterns it searches for.
+/// Byte fragments of the four profile roots that count as leaks: a Windows users directory
+/// rooted after a drive colon (backslash and forward-slash spellings), and the two POSIX home
+/// roots (Linux and macOS).
+/// Each is split across two byte slices so this scanned file never contains a full pattern
+/// literal.
 fn shapes() -> Vec<Vec<u8>> {
     vec![
         [b":\\Us".as_slice(), b"ers\\".as_slice()].concat(),
@@ -39,8 +41,8 @@ fn shapes() -> Vec<Vec<u8>> {
     ]
 }
 
-/// Every run of backslashes collapsed to one, so that a raw string and an escaped one are
-/// read as the same path rather than as two spellings to match separately.
+/// Collapses every run of consecutive backslashes to one, so a raw path and its escaped spelling
+/// in source text match the same `shapes` bytes.
 fn collapse(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut after_backslash = false;
@@ -65,8 +67,9 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// A shape only counts where a name follows it, so that the bare directory on its own —
-/// which is what this file's own fragments spell — is not a finding.
+/// True when `line` (already `collapse`d bytes) contains a shape followed by at least one byte
+/// that is not a path separator (`/` or `\`): a profile root with something after it. A root at
+/// line end or followed by a separator is not a finding.
 fn is_a_leak(line: &[u8], shapes: &[Vec<u8>]) -> bool {
     shapes.iter().any(|shape| {
         find(line, shape)
@@ -75,6 +78,9 @@ fn is_a_leak(line: &[u8], shapes: &[Vec<u8>]) -> bool {
     })
 }
 
+/// Scans one file, pushing `"{relative}:{line}"` (1-based line) into `hits` for each leaked line.
+/// Skips files larger than `WORTH_READING` and unreadable files; decodes UTF-8 lossily; `relative`
+/// is `strip_prefix(root)` (falling back to the full path) as displayed by the platform.
 fn check(path: &Path, root: &Path, shapes: &[Vec<u8>], hits: &mut Vec<String>) {
     if fs::metadata(path).is_ok_and(|meta| meta.len() > WORTH_READING) {
         return;
@@ -90,10 +96,10 @@ fn check(path: &Path, root: &Path, shapes: &[Vec<u8>], hits: &mut Vec<String>) {
     }
 }
 
-/// The files a clone receives: what git tracks, plus what it would add, which is the set a
-/// commit can carry without asking for it by name. A file the repository ignores is
-/// machine-local and cannot be published, so it is not read — the walk below is what a
-/// source export falls back to, where there is no checkout to ask.
+/// The files a clone receives: `git ls-files -z --cached --others --exclude-standard` under
+/// `root` — tracked files plus untracked non-ignored files, i.e. what a commit can carry without
+/// asking for it by name. Returns `None` when git cannot run or exits non-zero (no checkout), so
+/// `hits_in` falls back to `walk`. Git-ignored files are machine-local and excluded.
 fn published_files(root: &Path) -> Option<Vec<PathBuf>> {
     let output = Command::new("git")
         .args([
@@ -119,6 +125,10 @@ fn published_files(root: &Path) -> Option<Vec<PathBuf>> {
     )
 }
 
+/// Recursive fallback scan for a source export with no git: checks regular files and prunes
+/// directories named in `is_skipped` at any depth. `DirEntry::file_type` does not follow
+/// symlinks, so symlinked files and directories are neither descended nor read; unreadable
+/// directories are skipped.
 fn walk(dir: &Path, root: &Path, shapes: &[Vec<u8>], hits: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -143,8 +153,8 @@ fn walk(dir: &Path, root: &Path, shapes: &[Vec<u8>], hits: &mut Vec<String>) {
     }
 }
 
-/// Every hit in the files a clone receives. A source export has no checkout to ask, so the
-/// walk answers instead with everything it can read.
+/// All leak hits (`"{relative}:{line}"`) under `root`: `published_files` when git answers,
+/// otherwise `walk` over everything readable (source export or tarball).
 fn hits_in(root: &Path) -> Vec<String> {
     let shapes = shapes();
     let mut hits = Vec::new();
@@ -161,6 +171,8 @@ fn hits_in(root: &Path) -> Vec<String> {
     hits
 }
 
+/// INVARIANT: `hits_in(CARGO_MANIFEST_DIR)` is empty — no published file in this repository
+/// carries a profile-rooted path. The failure message lists `relative:line` hits.
 #[test]
 fn no_file_names_an_account_directory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -175,11 +187,12 @@ fn no_file_names_an_account_directory() {
     );
 }
 
-/// A file the repository ignores is machine-local by definition, and the one this repository
-/// writes itself names the checkout by an absolute path: `post-checkout` rewrites
-/// `.cargo/target-dir.local.toml` with the machine's `target-dir` on every switch. Reading the
-/// directory instead of what git publishes therefore fails every push on a machine that set
-/// `rhp.targetDir`, which is the workflow CONTRIBUTING.md asks for.
+/// CONTRACT: `hits_in` reads only what git publishes, never the checkout directory: an ignored
+/// file carrying a leak is not a hit (the temp repo expects only `tracked.rs:1`).
+/// WHY: `.githooks/post-checkout` rewrites git-ignored `.cargo/target-dir.local.toml` with the
+/// machine's absolute target dir on checkout while `git config rhp.targetDir` is set (the shared
+/// build-cache workflow documented in CONTRIBUTING.md). A directory walk would flag that file,
+/// and `.githooks/pre-push` runs `cargo test --test no_path_leaks`, blocking every push.
 #[test]
 fn a_file_git_ignores_is_not_read() {
     let root = std::env::temp_dir().join(format!("no-path-leaks-{}", std::process::id()));
@@ -199,8 +212,8 @@ fn a_file_git_ignores_is_not_read() {
         return;
     }
 
-    // Spelled from the fragments the patterns are made of, so this file carries no path of
-    // its own for the other test to find.
+    // Built from the fragments in `shapes()`, so this file carries no pattern literal of its
+    // own for the other test to find.
     let leak = format!(
         "dir = \"C{}someone\"\n",
         String::from_utf8_lossy(&shapes()[1])
@@ -222,14 +235,17 @@ fn a_file_git_ignores_is_not_read() {
     );
 }
 
-/// What a commit carries besides its files: the message, and the names it was written under.
-/// A path in any of those reaches every clone the way a path in a fixture does, and a pass
-/// over the files cannot see one because a message is not a file.
+/// INVARIANT: `git log HEAD` messages (`%B`) and author/committer names and emails (`%an`, `%ae`,
+/// `%cn`, `%ce`) contain no profile-rooted path; a path in a message reaches every clone like one
+/// in a fixture, and a file scan cannot see it.
 ///
-/// This asks only about the checked-out branch. The commits that carried the paths are not its
-/// ancestors, so no depth of history makes them appear here, and the tags that do reach them
-/// are not walked at all — scanning every ref would be the stronger check and also the one
-/// that could never be made to pass, since an immutable tag is not a fix that is available.
+/// Only HEAD's ancestry is walked: commits on other branches or tags are not its ancestors and
+/// are invisible here. Scanning every ref would be stronger but could never pass — an immutable
+/// tag is not a fix that is available.
+/// GOTCHA: git terminates each `--format` record with a newline after the trailing NUL, so
+/// `chunks(7)` aligns only the first record; later chunks shift by one field and the final short
+/// chunk is skipped (`commit.len() < 7`). The scan skips one field per chunk (e.g. the second
+/// commit's `%B`), so it under-checks history.
 #[test]
 fn no_commit_message_names_an_account_directory() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -244,11 +260,11 @@ fn no_commit_message_names_an_account_directory() {
         .current_dir(root)
         .output()
     else {
-        // Not a checkout: a source export, a tarball. There is no history to read.
+        // Not a checkout (source export or tarball): no history to read.
         return;
     };
     if !history.status.success() {
-        // No HEAD to walk. Nothing is being asserted about a history that is not there.
+        // No HEAD to walk: nothing to assert about a history that is not there.
         return;
     }
 

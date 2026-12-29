@@ -1,4 +1,10 @@
-//! Bounded LRU cache and deterministic SipHash-2-4 hashing for persistent keys.
+//! Fixed-capacity LRU cache (`BoundedCache`) and deterministic SipHash-2-4 hasher (`StableHasher`).
+//!
+//! WHY `StableHasher`: keys hashed into persistent on-disk cache names
+//! (`src/engines/document_cache.rs::key`, `src/engines/webview_preview/pages.rs::path_identity`)
+//! must stay byte-identical across runs, machines and Rust releases; `std`'s `DefaultHasher`
+//! output is not guaranteed stable. Changing the keys, algorithm or hashed field order
+//! invalidates every existing disk cache.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -14,6 +20,14 @@ struct Entry<K, V> {
 }
 
 /// Fixed-capacity in-memory cache with O(1) true LRU eviction.
+///
+/// INVARIANT: `index` maps every live key to its slot in `entries`. Each `Some` slot is either live
+/// (linked in the `head` (MRU) .. `tail` (LRU) list via `prev`/`next`) or dead and listed once in
+/// `free` with both links `None`. Live slots never appear in `free`; `index.len() <= capacity`;
+/// `capacity == 0` keeps the cache empty (`insert` stores nothing).
+/// CONTRACT: `get`/`get_mut`/`insert` promote to MRU; `peek`/`contains_key`/`iter_mru` leave
+/// recency unchanged. `clear` shrinks the arena/index buffers to capacity 0 (asserted by
+/// `clear_gives_back_the_buffers_the_cache_grew`).
 pub(crate) struct BoundedCache<K, V> {
     capacity: usize,
     index: HashMap<K, usize>,
@@ -50,6 +64,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.capacity
     }
 
+    /// Membership test; does not change recency.
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
@@ -58,7 +73,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.index.contains_key(key)
     }
 
-    /// Look up `key` without changing recency order.
+    /// Borrow the value for `key` without promoting it; `None` if absent.
     #[allow(dead_code)]
     pub(crate) fn peek<Q>(&self, key: &Q) -> Option<&V>
     where
@@ -69,7 +84,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.entries[idx].as_ref().map(|entry| &entry.value)
     }
 
-    /// Look up `key` and promote it to most-recently-used.
+    /// Look up `key` and promote it to MRU (`head`); `None` if absent.
     pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
@@ -80,6 +95,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.entries[idx].as_ref().map(|entry| &entry.value)
     }
 
+    /// Like `get` but yields `&mut V`; promotes the slot to MRU.
     #[allow(dead_code)]
     pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
     where
@@ -91,7 +107,9 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.entries[idx].as_mut().map(|entry| &mut entry.value)
     }
 
-    /// Insert or update `key`, promoting it to MRU and evicting the LRU entry when full.
+    /// Insert or update `key` as MRU.
+    /// CONTRACT: returns the previous value on update; `None` on a new key or when `capacity == 0`
+    /// (value dropped without storing). When full, a new key evicts the LRU entry first.
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         if self.capacity == 0 {
             return None;
@@ -138,6 +156,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         None
     }
 
+    /// Remove `key`, unlink its slot, push the slot onto `free`, and return its value.
     #[allow(dead_code)]
     pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
     where
@@ -151,6 +170,8 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         Some(entry.value)
     }
 
+    /// Drop every entry and shrink `entries`/`index`/`free` to zero capacity, releasing the grown
+    /// buffers (away flush `src/app/away_flush.rs`, budget trim `src/others_cache.rs::flush`).
     #[allow(dead_code)]
     pub(crate) fn clear(&mut self) {
         self.index.clear();
@@ -163,7 +184,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.tail = None;
     }
 
-    /// Iterate entries from most-recently-used to least-recently-used without changing recency.
+    /// Iterate `(key, value)` from MRU (`head`) to LRU (`tail`) without changing recency.
     pub(crate) fn iter_mru(&self) -> impl Iterator<Item = (&K, &V)> {
         let mut cursor = self.head;
         std::iter::from_fn(move || {
@@ -174,12 +195,15 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         })
     }
 
-    /// Give back the least recently used entry, which is the one a byte budget takes first.
+    /// Unlink and return the LRU (`tail`) entry with its key, pushing its slot onto `free`; `None`
+    /// when empty.
     ///
-    /// A count-bounded cache takes one whenever it is full, by an `insert` of its own; a cache
-    /// bounded by *bytes* is one whose keeper asks in a loop until what is held fits, and it is
-    /// the keeper who knows what an entry costs (see `others_cache::trim`). Answers the entry it
-    /// took, so the keeper can measure what it freed.
+    /// WHY public(crate): byte-bounded keepers loop calling this until held bytes fit and measure
+    /// what each entry freed (see `src/others_cache.rs::trim`,
+    /// `src/text/text_preview/document.rs::drop_the_oldest_document` /
+    /// `drop_the_oldest_listing_text`, `src/readers/archive_listing.rs::drop_the_oldest_listing`,
+    /// `src/ui/preview_window/image_cache.rs`). Count-bounded caches instead evict inside `insert`
+    /// via `evict_lru`.
     pub(crate) fn pop_lru(&mut self) -> Option<(K, V)> {
         let tail = self.tail?;
         self.unlink(tail);
@@ -189,6 +213,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         Some((entry.key, entry.value))
     }
 
+    /// Relink live slot `idx` at `head`; no-op when already `head`.
     fn move_to_front(&mut self, idx: usize) {
         if self.head == Some(idx) {
             return;
@@ -209,6 +234,8 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         self.head = Some(idx);
     }
 
+    /// Unlink `idx` from the `head`..`tail` list and clear its links; does not touch `index`,
+    /// `entries` or `free` (callers do).
     fn unlink(&mut self, idx: usize) {
         let (prev, next) = match self.entries[idx].as_ref() {
             Some(entry) => (entry.prev, entry.next),
@@ -234,6 +261,7 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
         }
     }
 
+    /// Unlink `tail`, drop its entry and `index` mapping, and push its slot onto `free`.
     fn evict_lru(&mut self) {
         let Some(tail_idx) = self.tail else {
             return;
@@ -248,11 +276,18 @@ impl<K: Eq + Hash + Clone, V> BoundedCache<K, V> {
 
 // ------------------------------------------------------------------ StableHasher (SipHash-2-4)
 
-// Standard SipHash-2-4 test-vector keys; fixed so persistent on-disk keys never drift across Rust releases.
+// SipHash-2-4 test-vector keys (k = 00..0f); fixed so persistent cache keys never drift across
+// runs or Rust releases. Changing them invalidates every existing on-disk cache key.
 const SIP_K0: u64 = 0x0706_0504_0302_0100;
 const SIP_K1: u64 = 0x0f0e_0d0c_0b0a_0908;
 
-/// Deterministic SipHash-2-4 hasher for persistent cache keys.
+/// Streaming SipHash-2-4 hasher with fixed keys (no per-process seed); 64-bit output is stable
+/// across runs, machines and Rust releases, for persistent cache keys.
+///
+/// CONTRACT: `write` accepts arbitrary chunking and yields the same digest as one write; `finish`
+/// works on a copy and leaves streaming state intact (callable again; further `write`s continue).
+/// GOTCHA: `stable_hasher_matches_official_siphash_2_4_vectors` pins output to official SipHash-2-4
+/// vectors; do not swap in `DefaultHasher`, random keys or a different byte order.
 pub(crate) struct StableHasher {
     v0: u64,
     v1: u64,
@@ -264,10 +299,12 @@ pub(crate) struct StableHasher {
 }
 
 impl StableHasher {
+    /// Create with the fixed test-vector keys (`SIP_K0`, `SIP_K1`).
     pub(crate) fn new() -> Self {
         Self::with_keys(SIP_K0, SIP_K1)
     }
 
+    /// Create with caller-provided keys (test vectors); same SipHash-2-4 algorithm.
     pub(crate) fn with_keys(k0: u64, k1: u64) -> Self {
         Self {
             v0: 0x736f_6d65_7073_6575 ^ k0,
@@ -280,6 +317,7 @@ impl StableHasher {
         }
     }
 
+    /// One `SipRound`; SipHash-2-4 runs two per message block and four in finalization.
     #[inline]
     fn sip_round(&mut self) {
         self.v0 = self.v0.wrapping_add(self.v1);
@@ -301,6 +339,7 @@ impl StableHasher {
         self.v2 = self.v2.rotate_left(32);
     }
 
+    /// SipHash block compression: `v3 ^= m`, two `sip_round`s, `v0 ^= m`.
     #[inline]
     fn compress(&mut self, m: u64) {
         self.v3 ^= m;
@@ -310,6 +349,7 @@ impl StableHasher {
     }
 }
 
+/// Same as `StableHasher::new`.
 impl Default for StableHasher {
     fn default() -> Self {
         Self::new()
@@ -317,6 +357,7 @@ impl Default for StableHasher {
 }
 
 impl Hasher for StableHasher {
+    /// SipHash-2-4 finalization on a copy of the state: non-destructive (`Hasher::finish`).
     fn finish(&self) -> u64 {
         let mut s = Self {
             v0: self.v0,
@@ -327,6 +368,7 @@ impl Hasher for StableHasher {
             buf_len: self.buf_len,
             total_len: self.total_len,
         };
+        // Final block: (total_len & 0xff) << 56 | buffered trailing bytes, little-endian.
         let mut last = ((s.total_len & 0xff) as u64) << 56;
         for i in 0..s.buf_len {
             last |= (s.buf[i] as u64) << (i * 8);
@@ -340,6 +382,8 @@ impl Hasher for StableHasher {
         s.v0 ^ s.v1 ^ s.v2 ^ s.v3
     }
 
+    /// Feed bytes; buffers a partial 8-byte block in `buf` (little-endian) and updates `total_len`
+    /// mod 2^64.
     fn write(&mut self, mut bytes: &[u8]) {
         self.total_len = self.total_len.wrapping_add(bytes.len());
 
@@ -370,7 +414,9 @@ impl Hasher for StableHasher {
     }
 }
 
-/// Deterministic 64-bit hash of any `Hash` value.
+/// Deterministic 64-bit SipHash-2-4 of a `Hash` value using the fixed keys.
+/// GOTCHA: depends on std's `Hash` impls for the value's field types, order and widths (for
+/// example `usize`); changing those changes every derived key.
 #[allow(dead_code)]
 pub(crate) fn stable_hash64<T: Hash + ?Sized>(value: &T) -> u64 {
     let mut hasher = StableHasher::new();
@@ -378,7 +424,7 @@ pub(crate) fn stable_hash64<T: Hash + ?Sized>(value: &T) -> u64 {
     hasher.finish()
 }
 
-/// Deterministic 64-bit hash of raw bytes (matches standard SipHash-2-4 test vectors).
+/// Deterministic 64-bit SipHash-2-4 of raw bytes; matches official test vectors.
 #[allow(dead_code)]
 pub(crate) fn stable_hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = StableHasher::new();
@@ -386,7 +432,7 @@ pub(crate) fn stable_hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Deterministic 16-character lowercase hex digest of any `Hash` value.
+/// Lowercase zero-padded 16-hex-character digest of `stable_hash64`.
 #[allow(dead_code)]
 pub(crate) fn stable_hash_hex<T: Hash + ?Sized>(value: &T) -> String {
     format!("{:016x}", stable_hash64(value))
@@ -449,8 +495,8 @@ mod tests {
         assert_eq!(zero.get(&"x"), None);
     }
 
-    /// **Clearing a cache gives back the buffers it grew as well as its entries**, so an away
-    /// flush or a budget trim does not leave a capacity behind for the next fill to reuse.
+    /// `clear` must release the grown `entries`/`index`/`free` buffers, not just empty them:
+    /// away flush and budget trim rely on capacity returning to 0.
     #[test]
     fn clear_gives_back_the_buffers_the_cache_grew() {
         let mut cache = BoundedCache::new(8);

@@ -1,14 +1,12 @@
-//! The icon this app wears is read out of the executable itself. The Shell draws a taskbar
-//! button and a taskbar preview's header from it, and the tray icon is that same resource loaded
-//! by this app at run time (see `shell::app_icon`), so a binary that was linked without it is not
-//! a build that is missing a picture — it is an app that shows the system's placeholder in the
-//! tray and no icon at all in a preview's header, while its taskbar button wears something
-//! because the Shell draws a button even for a file with no icon in it.
+//! Executable-resource tests: the icon, version block and manifest must be linked into the
+//! test-built binary (`CARGO_BIN_EXE_rust-hover-preview`).
 //!
-//! The resources are compiled by `build.rs` and handed to the link as a separate file, which is
-//! the one step of a build that can go missing while every compiler exit code stays zero: no
-//! source is wrong, so nothing fails, and only the executable is different. This asks the
-//! executable as cargo built it, which is where the Shell will look.
+//! WHY: `build.rs` compiles the resources with winres and hands them to the link as a separate
+//! archive (`cargo:rustc-link-arg-bin`); that step can silently drop all three while every exit
+//! code stays zero. The Shell reads the icon resource for taskbar buttons and preview headers,
+//! and the app loads the same icon at runtime for the tray (`src/app/app_icon.rs::app_icon`).
+//! Without the manifest, Windows applies pre-Win8 compatibility (`GetVersionExW` version lie;
+//! `WS_CHILD` + `WS_EX_LAYERED` fails with error 87 — see `build.rs`).
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE};
@@ -18,21 +16,20 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_MANIFEST, RT_VERSION};
 
-/// The ID `build.rs` compiles both resources under — `1 ICON` and `1 VERSIONINFO` in the resource
-/// script winres writes — which is also the ID the app loads its own icon by at run time (see
-/// `shell::app_icon`).
+/// Resource ID `build.rs`/winres compiles all three resources under: `1 ICON`, `1 VERSIONINFO`,
+/// and manifest `1 24` (the `RT_MANIFEST` type). Also the ID `src/app/app_icon.rs::app_icon`
+/// loads the runtime icon by (`LoadImageW` with `MAKEINTRESOURCEW(1)`).
 const ITS_OWN: usize = 1;
 
-/// The keep of `MAKEINTRESOURCEW`: with the high word zero, the resource calls below read this
-/// value as the ID of a resource rather than as the address of a name.
+/// Rust form of `MAKEINTRESOURCEW`: with the high bits zero (small integer), the resource APIs
+/// read this `PCWSTR` as an integer resource ID rather than as a pointer to a string name.
 fn ordinal(id: usize) -> PCWSTR {
     PCWSTR(id as *const u16)
 }
 
-/// Whether the executable at `path` carries a resource of `kind` under `id`.
-///
-/// It is loaded as a data file rather than as a module: what is being read is a file's resources,
-/// and nothing here wants that file's code in this process.
+/// Whether the executable at `path` has resource `kind` under integer ID `id`.
+/// Loaded with `LOAD_LIBRARY_AS_DATAFILE` (resources only; no code mapped or run) and released
+/// with `FreeLibrary`; panics if `path` cannot be loaded.
 fn carries(path: &str, id: usize, kind: PCWSTR) -> bool {
     unsafe {
         let image: HMODULE = LoadLibraryExW(
@@ -64,19 +61,20 @@ fn the_executable_carries_its_own_icon_and_its_own_version_block() {
     );
 }
 
-/// The supportedOS GUIDs the manifest declares, one for Windows 8, one for 8.1 and one for
-/// Windows 10 and 11. Their absence is not a missing picture: an executable with no manifest is
-/// given the compatibility of the oldest Windows there is, the version lie comes with it, and one
-/// of its pre-Win8 semantics refuses a `WS_CHILD` window made `WS_EX_LAYERED` — the pair a
-/// pinned mpv film's picture is drawn in (see `pin_film_host`).
+/// supportedOS GUIDs the manifest must declare, in `build.rs` order: Windows 8, 8.1, 10/11.
+/// WHY: without them Windows applies pre-Win8 compatibility (`GetVersionExW` version lie, and a
+/// `WS_CHILD` window cannot be `WS_EX_LAYERED` — `CreateWindowExW` fails with error 87). The
+/// pin's chrome strips create layered children
+/// (`src/ui/preview_window/pin_chrome_strips.rs::take_the_strips_up`).
 const SUPPORTED_OS: [&str; 3] = [
     "4a2f28c8-2506-4483-a6d7-18b95a9b46ea",
     "1f676c76-80e1-4239-95bb-83d0f6d0da78",
     "8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a",
 ];
 
-/// The bytes of the executable's own manifest, or nothing where it has none. Read as a data file,
-/// like `carries`, and answered as text because what a manifest says is text.
+/// UTF-8-lossy text of the executable's own `RT_MANIFEST` resource under `ITS_OWN`, or `None`
+/// when absent, `LoadResource` fails, or the size is zero/null. Loaded as a data file like
+/// `carries`; bytes are copied out before `FreeLibrary`.
 fn the_manifest(path: &str) -> Option<String> {
     unsafe {
         let image: HMODULE = LoadLibraryExW(

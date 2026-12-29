@@ -1,35 +1,47 @@
-//! Paths in the spelling the Shell will take — and the one folder a run keeps its own files in.
+//! Path spellings the Shell and external tools accept, the per-run data root, and the hook DLL
+//! search.
 //!
-//! The Explorer hook canonicalizes to the verbatim `\\?\` form, which is not a legal
-//! thing to hand a Shell call, a browser URL or a media source: a file named in that
-//! form is a file none of them can find. The prefix comes off before anything is
-//! pointed at a file, and a share keeps its server.
+//! The Explorer hook canonicalizes to the verbatim `\\?\` form, which Shell calls, browser URLs and
+//! media sources cannot open; `plain_path` strips the prefix (`\\?\UNC\server\share` ->
+//! `\\server\share`, a share keeps its server). `forward_slashes`, `file_url`,
+//! `file_url_literal` and `short_path` build on that plain form.
 //!
-//! **And the one file this app looks for beside itself**: the custom preview's hook DLL, whose
-//! presence is what a preset's `Placement` row and a fresh preset's default both turn on (see
-//! [`hook_dll`]). It lives here rather than beside the hook it is loaded by because the
-//! configuration asks it too, and a configuration that reached into the preview module to answer
-//! would be a lock held across a `LoadLibrary`.
+//! Also owns the custom preview hook DLL search (`hook_dll`). Its presence gates the preset
+//! `Placement` row's `Hook` choice, the `Capture Technique` row's `InProcessHook` choice and the
+//! fresh-preset default (`src/config/config/custom_presets.rs::CustomPlacement::default_on_this_machine`,
+//! `src/ui/custom_preview_settings.rs::placement_selectable`). The preview loads the DLL from the
+//! same search (`src/ui/preview_window/custom_preview.rs::find_hook_dll`), so "the DLL is there"
+//! cannot mean two things in two modules.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The folder this run keeps `config.ini`, `theme`, `engines`, `webview`, `libreoffice` and
-/// `.env.local` in: the exe's own folder where a `.portable` marker stands beside it — kept in
-/// `rust-hover-preview` there, so an unzip does not scatter the app's files among the user's —
-/// and the machine's own folders otherwise.
+/// Per-run data root, `Some` only in a portable run: the folder holding `config.ini`, `theme`,
+/// `lang`, `engines`, `webview`, `libreoffice`, `cli-office`, `.env.local` and the hook DLL user
+/// folder (`src/config/config/settings_io.rs::AppConfig::folder`,
+/// `src/app/engine_processes.rs::state_folder`,
+/// `src/engines/webview_preview/environment.rs::profile_root`,
+/// `src/engines/libreoffice_render.rs::workspace`, `src/engines/cli_office_render.rs::workspace`,
+/// `src/app/local_env.rs::local_env_path`, `hook_user_folder`).
 ///
-/// One root for all of them rather than a folder per kind, because what a portable build promises
-/// is that nothing of it is left on the machine — and a folder split across `%APPDATA%` and
-/// `%LOCALAPPDATA%` is a promise kept by six call sites agreeing instead of by one.
+/// Portable: a `.portable` file beside the executable puts the root at
+/// `<exe_dir>/rust-hover-preview`, so an unzip keeps its files beside itself; non-portable runs get
+/// `None` and consumers use `%APPDATA%\rust-hover-preview` for config/theme/lang and
+/// `%LOCALAPPDATA%\rust-hover-preview` for engine/browser/workspace state.
 ///
-/// A test build never reads the machine's folders here: each of the six keeps its own test folder,
-/// and every one of them answers from that before asking this at all.
+/// WHY: one root for every portable file — a split across `%APPDATA%` and `%LOCALAPPDATA%` would
+/// make "nothing left on the machine" depend on every consumer agreeing.
+///
+/// INVARIANT: `cfg(test)` builds always return `None` (`portable_root()` is `None` under
+/// `#[cfg(test)]`), so no test sees a portable root regardless of markers beside the test binary;
+/// callers needing isolation pick a `#[cfg(test)]` test folder before asking (`AppConfig::folder`,
+/// `engine_processes::state_folder`, `webview_preview::environment::profile_root`).
 pub(crate) fn data_root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(portable_root).as_deref()
 }
 
+// cfg(test): never portable (see `data_root` INVARIANT).
 #[cfg(test)]
 fn portable_root() -> Option<PathBuf> {
     None
@@ -38,20 +50,22 @@ fn portable_root() -> Option<PathBuf> {
 #[cfg(not(test))]
 fn portable_root() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    // `.portable` beside the exe, the way a portable editor says so: its presence is the whole of
-    // what it says, whatever it holds.
+    // `.portable` beside the exe marks a portable run; only its existence is checked, contents are
+    // ignored.
     dir.join(".portable")
         .is_file()
         .then(|| dir.join("rust-hover-preview"))
 }
 
-/// Whether this run is the portable one: a `.portable` file beside the exe, the way a portable
-/// editor says so.
+/// Whether this run has a portable data root (`data_root().is_some()`); always `false` under
+/// `cfg(test)`.
 pub(crate) fn portable() -> bool {
     data_root().is_some()
 }
 
-/// A path with the Shell's verbatim prefix taken off.
+/// Shell-acceptable spelling of `path`: strips the verbatim prefix.
+/// CONTRACT: `\\?\UNC\server\share` -> `\\server\share`; other `\\?\...` loses `\\?\`;
+/// non-verbatim paths are returned unchanged (lossy UTF-16 conversion via `to_string_lossy`).
 pub(crate) fn plain_path(path: &Path) -> String {
     let text = path.to_string_lossy();
 
@@ -61,21 +75,19 @@ pub(crate) fn plain_path(path: &Path) -> String {
     }
 }
 
-/// The same path with its separators turned round: `E:/Videos/a b.mkv`.
+/// Plain path with `\` replaced by `/` (e.g. `E:/Videos/a b.mkv`); no URL escaping.
 ///
-/// Nothing is escaped — a program that reads `/` but treats `\` as an escape (`ffmpeg`'s own
-/// option parser, most `-`-flagged tools written for both platforms) is the one this is for, and
-/// it takes the name as a name rather than as a URL.
+/// CONTRACT: UNC paths become `//server/share/...`; for cross-platform tools that read `/` but
+/// treat `\` as an escape (`ffmpeg`'s option parser and similar CLIs) — this is a path, not a URL.
 pub(crate) fn forward_slashes(path: &Path) -> String {
     plain_path(path).replace('\\', "/")
 }
 
-/// The path in the form the volumes' own 8.3 names give it — `E:\VIDEO~1\A~1.MKV` — where it has
-/// one.
+/// 8.3 short spelling of `path` (e.g. `E:\VIDEO~1\A~1.MKV`) where the volume has one.
 ///
-/// `None` for a path that does not exist, for a volume where 8.3 names are turned off (Windows
-/// 11's default on a non-system volume), and for a name that is already an 8.3 name: the point of
-/// asking is to be handed a *different* spelling, and the caller's own fallback is the plain path.
+/// `None` when the path does not exist, the volume has 8.3 name creation disabled, the API fails,
+/// or the 8.3 spelling equals the plain spelling — the caller falls back to `plain_path` (e.g.
+/// `src/config/config/custom_presets.rs::CustomPathMethod::ShortPath`).
 pub(crate) fn short_path(path: &Path) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
@@ -86,8 +98,9 @@ pub(crate) fn short_path(path: &Path) -> Option<String> {
     let mut buffer = vec![0u16; 260];
     loop {
         let answered = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) };
-        // The answer is the length written, or — where the buffer was short — the length needed,
-        // NUL excluded either way.
+        // CONTRACT: `GetShortPathNameW` returns the copied length excluding the NUL on success, or
+        // the required buffer length including the NUL when `buffer` is too small. Retry with
+        // `held + 1` elements; at most 3 API calls total.
         if answered == 0 {
             return None;
         }
@@ -104,18 +117,17 @@ pub(crate) fn short_path(path: &Path) -> Option<String> {
     }
 }
 
-/// A local absolute path as a `file://` URL the way a program that takes a URL reads it:
-/// `file:///E:/Videos/a%20b.mkv`, and `file://server/share/a.mkv` for a share.
+/// `file://` URL for an absolute path: `file:///E:/Videos/a%20b.mkv`, or
+/// `file://server/share/a.mkv` for a UNC share. `None` for a non-absolute path.
 ///
-/// `None` for a path that is not absolute, which is not a URL anything can open.
+/// CONTRACT: `\` becomes `/`; only `' '` -> `%20`, `'#'` -> `%23`, `'?'` -> `%3F` and `'%'` ->
+/// `%25` are escaped; other characters pass through unchanged.
 pub(crate) fn file_url(path: &Path) -> Option<String> {
     file_url_of(path, true)
 }
 
-/// The same URL with nothing escaped: `file:///E:/Videos/a b.mkv`.
-///
-/// For the odd program that takes a URL and then hands `%20` through to the filesystem as those
-/// four characters. The separators are still slashes, because that is what makes it a URL.
+/// Same URL as `file_url` with no escaping (`file:///E:/Videos/a b.mkv`); separators still become
+/// `/`. For programs that pass `%20` through to the filesystem literally.
 pub(crate) fn file_url_literal(path: &Path) -> Option<String> {
     file_url_of(path, false)
 }
@@ -146,14 +158,13 @@ fn file_url_of(path: &Path, escape: bool) -> Option<String> {
     Some(url)
 }
 
-/// The name every search below looks for.
+/// File name `hook_dll_candidates` appends; no directory component.
 pub(crate) const HOOK_DLL_NAME: &str = "custom_preview_hook.dll";
 
-/// Where the custom preview's hook DLL would be loaded from, if it is anywhere.
-///
-/// Beside the executable first, so a portable zip carries its own copy; then the per-user folder,
-/// which is where a lone executable's copy has to be put by hand. Tests run from
-/// `target/<profile>/deps/`, and the DLL that build made is in `target/<profile>/` above them.
+/// First existing candidate from `hook_dll_candidates(exe_dir, hook_user_folder())`: beside the
+/// executable (portable zip carries its own copy), one level above (test binaries run from
+/// `target/<profile>/deps/` while the built DLL sits in `target/<profile>/`), then the per-user
+/// folder (`hook_user_folder`). `None` if no candidate passes `is_file()`.
 pub(crate) fn hook_dll() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     hook_dll_candidates(&dir, hook_user_folder())
@@ -161,8 +172,8 @@ pub(crate) fn hook_dll() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The order [`hook_dll`] searches, as paths: beside the executable, one level above it, then the
-/// per-user folder.
+/// Candidate DLL paths in `hook_dll` search order: `<dir>`, parent of `<dir>` if any, then
+/// `user_folder` if any. Does not check existence.
 pub(crate) fn hook_dll_candidates(dir: &Path, user_folder: Option<PathBuf>) -> Vec<PathBuf> {
     let mut candidates = vec![dir.join(HOOK_DLL_NAME)];
     if let Some(parent) = dir.parent() {
@@ -172,8 +183,10 @@ pub(crate) fn hook_dll_candidates(dir: &Path, user_folder: Option<PathBuf>) -> V
     candidates
 }
 
-/// `<local appdata>\rust-hover-preview` — local and not the roaming folder `config.ini` lives in,
-/// which a domain profile syncs and no binary belongs in.
+/// Hook DLL user folder: the portable data root (`data_root()`) in a portable run, otherwise
+/// `%LOCALAPPDATA%\rust-hover-preview` (`BaseDirs::data_local_dir`) — local, not the roaming
+/// `%APPDATA%` folder `config.ini` lives in, which a domain profile syncs.
+/// `None` when base dirs cannot be resolved.
 fn hook_user_folder() -> Option<PathBuf> {
     if let Some(portable) = data_root() {
         return Some(portable.to_path_buf());
@@ -187,15 +200,15 @@ mod tests {
 
     #[test]
     fn a_run_with_no_portable_marker_keeps_the_machines_own_folders() {
-        // Every test answers from a folder of its own before this is asked at all, and the marker
-        // is a file beside the exe a test build does not put one beside.
+        // cfg(test) `portable_root()` is always None regardless of any `.portable` marker beside
+        // the test binary.
         assert!(data_root().is_none());
         assert!(!portable());
     }
 
     #[test]
     fn a_verbatim_path_is_turned_round_shortened_and_written_as_a_url() {
-        // Separators, with the verbatim prefix off so the two spellings are the same file.
+        // Separators; verbatim prefix removed so both spellings name the same file.
         assert_eq!(
             forward_slashes(Path::new(r"\\?\E:\Videos\a b.mkv")),
             "E:/Videos/a b.mkv"
@@ -205,7 +218,7 @@ mod tests {
             "//server/share/a.mkv"
         );
 
-        // A URL escapes what a URL may not carry, and a share keeps its server.
+        // URL escaping (` ` -> `%20`); a UNC share keeps its server.
         assert_eq!(
             file_url(Path::new(r"\\?\E:\Videos\a b.mkv")).as_deref(),
             Some("file:///E:/Videos/a%20b.mkv")
@@ -214,23 +227,22 @@ mod tests {
             file_url(Path::new(r"\\server\share\a b.mkv")).as_deref(),
             Some("file://server/share/a%20b.mkv")
         );
-        // The literal form is the same URL with the escaping left out.
+        // Literal form: same URL without percent-escaping.
         assert_eq!(
             file_url_literal(Path::new(r"E:\Videos\a b.mkv")).as_deref(),
             Some("file:///E:/Videos/a b.mkv")
         );
-        // A relative path is not a URL anything can open.
+        // Relative path -> not a URL.
         assert_eq!(file_url(Path::new(r"Videos\a.mkv")), None);
-        // A path that is not there has no 8.3 name to be handed.
+        // Missing path -> no 8.3 spelling.
         assert_eq!(
             short_path(Path::new(r"C:\no such folder\no such file.mkv")),
             None
         );
     }
 
-    /// The 8.3 form where the volume keeps one, and nothing where it does not: a machine with
-    /// 8.3 names turned off answers the plain path back, and that is not a spelling to hand a
-    /// program as if it were a short one.
+    /// 8.3 spelling where the volume has one: `Some` shorter form naming the same file. A volume
+    /// with 8.3 names disabled (or a missing path) yields `None`, never the plain name back.
     #[test]
     fn a_short_name_is_a_different_spelling_of_the_same_file() {
         let folder = std::env::temp_dir().join("rhp short name probe");
@@ -266,7 +278,7 @@ mod tests {
             plain_path(Path::new(r"\\?\UNC\server\share\report.docx")),
             r"\\server\share\report.docx"
         );
-        // A path that was never verbatim is already the right spelling.
+        // Non-verbatim paths are unchanged.
         assert_eq!(
             plain_path(Path::new(r"C:\docs\report.docx")),
             r"C:\docs\report.docx"
