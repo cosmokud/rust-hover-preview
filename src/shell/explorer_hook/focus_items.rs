@@ -55,6 +55,14 @@ pub(super) fn selected_file_in_view(
             .and_then(|row| item_file_path(resolver, &window, &row.item()));
     }
 
+    // **The desktop's own list answers its selection as well**, read from the focused row or the
+    // first selected one — the desktop's list is a `SysListView32` whose selection is the list's,
+    // and its UI Automation items carry no item position to ask the view with (see `desktop`).
+    if window.is(Listing::Desktop) {
+        return desktop::focused_row(resolver, window.frame)
+            .and_then(|row| item_file_path(resolver, &window, &row.item()));
+    }
+
     let automation = resolver.automation.as_ref()?;
     let cache = resolver.cache.as_ref()?;
     let walker = resolver.walker.as_ref()?;
@@ -144,19 +152,18 @@ pub(super) fn is_cursor_over_explorer_full(window: HWND) -> bool {
     false
 }
 
-/// Whether a window is a listing this hook answers for: one of Explorer's folder windows, or a Common
-/// Item Dialog — and never a window of the rest of the shell.
+/// Whether a window is a listing this hook answers for: one of Explorer's folder windows, a Common
+/// Item Dialog, or the desktop's icon view — and never a window of the rest of the shell.
 ///
-/// The class is the whole of the test, and only the class: a folder view is drawn in the
-/// browser frame, and this is the same answer the walk over Explorer's windows is made
-/// with (`explorer_browser_class_matches`), so the loop cannot count a window as Explorer's
-/// in one place and not in the other. What it keeps out is the rest of the shell, which is
-/// explorer.exe as well — the desktop (`Progman`, `WorkerW`), the taskbar, the Start menu,
-/// the search box. Reading one of those as an Explorer window is what made the foreground
-/// test answer yes with the desktop in front, which is what Show Desktop leaves there: the
-/// state never left `ActiveFocus`, the counts that would have said every Explorer window
-/// was minimized were never asked for, and a preview that was already up was never taken
-/// down.
+/// The class is the whole of the test, and only the class (the settings are asked inside
+/// `a_listing_is_previewed`): a folder view is drawn in the browser frame, a dialog in its own
+/// `#32770`, and the desktop's icons in the `SHELLDLL_DefView`/`SysListView32` under `Progman` or
+/// `WorkerW` (`desktop_class_matches`). What it keeps out is the rest of the shell, which is
+/// explorer.exe as well — the taskbar, the Start menu, the search box, a `WorkerW` that only draws a
+/// wallpaper: reading one of those as a listing is what made the foreground test answer yes with no
+/// file under it. The desktop is a listing now because its icons are files this app previews; the
+/// window counts still count only folder windows and the desktop frame, so a preview of a folder file
+/// is still taken down when Explorer is minimized or covered (see `window_state`).
 ///
 /// The ask is one class lookup plus, for a `#32770`, the two child lookups that say it is a file dialog
 /// rather than a message box, kept for the window (see `EXPLORER_WINDOW_CACHE`). A dialog is a listing

@@ -274,6 +274,10 @@ pub(super) enum Listing {
     /// A GPU-drawn file manager other than the Shell: Arke, rustyfiles or another GPUI application
     /// (see `other_manager`).
     OtherManager,
+    /// The desktop's own icon view — `Progman` or `WorkerW` → `SHELLDLL_DefView` → `SysListView32`
+    /// (see `desktop`). The rows are read out of the desktop list and the file each stands for is
+    /// asked of the desktop Shell view.
+    Desktop,
 }
 
 impl Listing {
@@ -295,6 +299,8 @@ impl Listing {
             Self::QDir
         } else if a_manager_frame_is_previewed(frame) {
             Self::OtherManager
+        } else if crate::shell::window_classes::desktop_class_matches(frame) {
+            Self::Desktop
         } else {
             Self::Shell
         }

@@ -102,6 +102,13 @@ pub(super) fn uia_item_from_point(
         return row_at_in_list(resolver, list, point).map(|row| row.item());
     }
 
+    // **The desktop's icons are the list's own rows**, read out of the desktop list view so the row
+    // index its hit test answers is the position the desktop Shell view's `GetItem` takes (see
+    // `desktop`). UI Automation is not walked for them at all.
+    if let Some(frame) = desktop::the_desktop_frame_of(under) {
+        return desktop::row_at(resolver, frame, point).map(|row| row.item());
+    }
+
     let automation = resolver.automation.as_ref()?;
     let cache = resolver.cache.as_ref()?;
     note_probe(&PROBE_ITEM_WALKS);
@@ -152,6 +159,13 @@ pub(super) fn uia_item_from_point(
 pub(super) fn uia_item_from_focus(resolver: &mut ItemResolver) -> Option<HoveredItem> {
     if let Some(frame) = the_everything_frame_of(unsafe { GetForegroundWindow() }) {
         return focused_row(resolver, frame).map(|row| row.item());
+    }
+
+    // **The desktop answers from its own list's focus too**, the focused row or the first selected one
+    // the arrow keys left behind, because UI Automation's desktop items carry no `ItemIndex` (see
+    // `desktop`).
+    if let Some(frame) = desktop::the_desktop_frame_of(unsafe { GetForegroundWindow() }) {
+        return desktop::focused_row(resolver, frame).map(|row| row.item());
     }
 
     // **The pane the keyboard is in says which of its rows it is on**, and no focused element is asked

@@ -16,9 +16,10 @@
 //! wheel hook's press road — so it is asked here, beside the classes it is told apart by.
 //!
 //! **Only the class**, and never the process behind a window: explorer.exe also owns the desktop, the
-//! taskbar, the Start menu and the search box, and reading one of those as an Explorer window is what
-//! made the foreground test answer yes with the desktop in front (see `is_explorer_window`, which is
-//! the cached form of the same question).
+//! taskbar, the Start menu and the search box, so the process answers yes for every one of them. The
+//! desktop's icon view is a listing of its own (`desktop_class_matches`, recognised by its own tree);
+//! Explorer's folder windows stay the two browser frame classes (`explorer_class_matches`), and the
+//! rest of the shell is no listing at all.
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
@@ -286,6 +287,67 @@ pub(crate) fn explorer_class_matches(hwnd: HWND) -> bool {
         let class_name = &class_name[..len as usize];
         utf16_contains_ascii_ignore_case(class_name, b"cabinetwclass")
             || utf16_contains_ascii_ignore_case(class_name, b"explorerwclass")
+    }
+}
+
+/// Whether a window is the desktop's own icon view — the Shell's `SHELLDLL_DefView`/`SysListView32`
+/// under `Progman` (or under the `WorkerW` an animated wallpaper moves it to).
+///
+/// It is a listing of its own and never one of Explorer's folder windows: `explorer_class_matches`
+/// stays folder-only, because the window counts, the pace and the covered-window rule are read from
+/// those, while the desktop is always on screen. Its rows are the desktop icons, which the desktop's
+/// Shell view answers with the same filesystem paths a folder view does (see `explorer_hook::desktop`).
+///
+/// Asked of the root frame's class and then of the two children that draw the icons, so a `WorkerW`
+/// that only draws a wallpaper is no listing: only the frame holding a `SHELLDLL_DefView` with a
+/// `SysListView32` inside it is. One class lookup and two child lookups, with no lock and no
+/// allocation: a `WH_MOUSE_LL` callback reaches this through `app::seam::a_listing_is_previewed`.
+pub(crate) fn desktop_class_matches(hwnd: HWND) -> bool {
+    let frame = the_frame_of(hwnd);
+    !frame.is_invalid() && desktop_frame_class_matches(frame) && desktop_icon_view(frame).is_some()
+}
+
+/// Whether a window is the desktop's icon view **and its icons are showing**: the same tree as
+/// `desktop_class_matches` with the icon list visible (`View → Show desktop icons` on).
+///
+/// This is the question every road that may act on the desktop asks through
+/// `app::seam::a_listing_is_previewed` and the window counts: with the icons hidden the desktop is
+/// no listing to keep the loop awake for or to resolve an invisible row in, and the app behaves as
+/// it did before the desktop was one.
+pub(crate) fn desktop_listing_matches(hwnd: HWND) -> bool {
+    let frame = the_frame_of(hwnd);
+    !frame.is_invalid()
+        && unsafe { IsWindowVisible(frame).as_bool() }
+        && desktop_frame_class_matches(frame)
+        && desktop_icon_view(frame).is_some_and(|list| unsafe { IsWindowVisible(list).as_bool() })
+}
+
+/// Whether `frame` is one of the two top-level classes the desktop's icon view stands under:
+/// `Progman`, or the `WorkerW` an animated wallpaper moves it to.
+fn desktop_frame_class_matches(frame: HWND) -> bool {
+    unsafe {
+        let mut class_name = [0u16; 32];
+        let len = GetClassNameW(frame, &mut class_name);
+        if len <= 0 {
+            return false;
+        }
+        let class_name = &class_name[..len as usize];
+        (class_name.len() == b"Progman".len()
+            && starts_with_ascii_ignore_case(class_name, b"Progman"))
+            || (class_name.len() == b"WorkerW".len()
+                && starts_with_ascii_ignore_case(class_name, b"WorkerW"))
+    }
+}
+
+/// The `SysListView32` (`FolderView`) the Shell draws the desktop icons in, under `frame`.
+fn desktop_icon_view(frame: HWND) -> Option<HWND> {
+    unsafe {
+        let def_view = FindWindowExW(frame, None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok()?;
+        if def_view.is_invalid() {
+            return None;
+        }
+        let list = FindWindowExW(def_view, None, w!("SysListView32"), PCWSTR::null()).ok()?;
+        (!list.is_invalid()).then_some(list)
     }
 }
 
@@ -836,10 +898,11 @@ mod tests {
         );
     }
 
-    /// The three classes a window can be a listing in are told apart by the answer the counts are read
-    /// from, and the frames of the rest of the desktop are the same answer they always were.
+    /// A bare `Progman` is no folder window, dialog or Everything frame: the desktop is a listing of
+    /// its own kind only through the icon view under it, and the folder classes keep their own
+    /// answers (see `the_desktop_icon_view_is_a_listing_of_its_own_kind`).
     #[test]
-    fn the_desktop_is_no_listing_of_any_kind() {
+    fn the_desktop_frame_is_no_folder_window_or_dialog() {
         let mut windows = WindowsOfTheTest::default();
 
         // Safety: this test's own windows, made where no display is and shown never.
@@ -864,9 +927,72 @@ mod tests {
                 !explorer_class_matches(window)
                     && !file_dialog_class_matches(window)
                     && !everything_class_matches(window),
-                "the rest of explorer.exe is no listing at all: no hover is over a file there"
+                "the rest of explorer.exe is no folder window or dialog, whatever its children draw"
             );
         }
+        assert!(
+            !desktop_class_matches(desktop),
+            "a bare Progman with no icon view is no listing"
+        );
+    }
+
+    /// **The desktop's icon view is a listing of its own kind**: its frame is `Progman` or the
+    /// `WorkerW` an animated wallpaper moves the icon view under, and what makes it a listing is the
+    /// `SHELLDLL_DefView` → `SysListView32` that draws the icons. A `WorkerW` that only draws a
+    /// wallpaper holds no such tree and is no listing, and the desktop is still no Explorer folder
+    /// window (`explorer_class_matches` stays folder-only).
+    #[test]
+    fn the_desktop_icon_view_is_a_listing_of_its_own_kind() {
+        let mut windows = WindowsOfTheTest::default();
+
+        // Safety: this test's own windows, made where no display is and shown never.
+        let (desktop, taskbar) = unsafe {
+            (
+                windows.a_window_named(w!("Progman"), None),
+                windows.a_window_named(w!("Shell_TrayWnd"), None),
+            )
+        };
+        assert!(
+            !desktop_class_matches(desktop),
+            "a Progman with no icon view is not the desktop listing"
+        );
+        let def_view = unsafe { windows.a_window_named(w!("SHELLDLL_DefView"), Some(desktop)) };
+        let list = unsafe { windows.a_window_named(w!("SysListView32"), Some(def_view)) };
+        assert!(
+            desktop_class_matches(desktop)
+                && desktop_class_matches(def_view)
+                && desktop_class_matches(list),
+            "the desktop frame, its view and its icon list are one listing"
+        );
+        assert!(
+            !explorer_class_matches(desktop)
+                && !explorer_class_matches(list)
+                && !file_dialog_class_matches(list),
+            "and it is never counted as an Explorer folder window or a dialog"
+        );
+        assert!(
+            !desktop_listing_matches(list),
+            "a hidden icon view — the window this test made, never shown — is no active listing"
+        );
+        assert!(!desktop_class_matches(taskbar), "the taskbar is no listing");
+
+        // Safety: this test's own windows, made where no display is and shown never.
+        let (worker, bare_worker) = unsafe {
+            (
+                windows.a_window_named(w!("WorkerW"), None),
+                windows.a_window_named(w!("WorkerW"), None),
+            )
+        };
+        let worker_view = unsafe { windows.a_window_named(w!("SHELLDLL_DefView"), Some(worker)) };
+        let worker_list = unsafe { windows.a_window_named(w!("SysListView32"), Some(worker_view)) };
+        assert!(
+            desktop_class_matches(worker) && desktop_class_matches(worker_list),
+            "a WorkerW holding the icon view is the desktop too"
+        );
+        assert!(
+            !desktop_class_matches(bare_worker),
+            "a WorkerW that only draws a wallpaper is no listing"
+        );
     }
 
     /// **Everything's frame is a listing and never an Explorer window**, and the frames around it in

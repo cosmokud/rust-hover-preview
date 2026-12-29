@@ -3678,7 +3678,18 @@ pub fn run_preview_window() {
                         // `PinPress` above gives: the mouse hook's press count is what closes the
                         // pin on the tick above.
                         a_no_pick_press_ends_the_front_owed(&mut pin_front_owed);
-                        lower_pinned_preview(pinned_window(), HWND(window as *mut _));
+                        // **A press on the desktop names no place to go behind.** The desktop is the
+                        // bottom of the desktop's own list, so a pin put under it is behind the
+                        // wallpaper; a press that landed there gives the band back and keeps the place
+                        // the pin stands in, as the press road's own desktop branch does (see
+                        // `foreground_is_the_desktop`).
+                        let window = HWND(window as *mut _);
+                        let place = if window.is_invalid() || foreground_is_the_desktop(window) {
+                            HWND(ptr::null_mut())
+                        } else {
+                            window
+                        };
+                        lower_pinned_preview(pinned_window(), place);
                     }
                     PreviewMessage::OfficeRenderReady {
                         path,

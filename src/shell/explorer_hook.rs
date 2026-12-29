@@ -46,6 +46,7 @@
 //! boundary is not a change to it.
 
 mod arke;
+mod desktop;
 mod everything;
 mod file_dialog;
 mod focus_items;
@@ -126,8 +127,9 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     IFolderView, IFolderView2, IPersistFolder2, IShellBrowser, IShellItem, IShellView,
     IShellWindows, IWebBrowser2, ItemIndex_Property_GUID, SHCreateItemFromIDList,
-    SID_STopLevelBrowser, ShellWindows, FWF_AUTOARRANGE, SIGDN_DESKTOPABSOLUTEPARSING,
-    SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SORTCOLUMN, SORTDIRECTION, SORT_DESCENDING,
+    SID_STopLevelBrowser, ShellWindows, CSIDL_DESKTOP, FWF_AUTOARRANGE,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SORTCOLUMN,
+    SORTDIRECTION, SORT_DESCENDING, SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindow,

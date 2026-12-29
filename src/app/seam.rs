@@ -4454,10 +4454,12 @@ pub(crate) fn browse_dialog_previews() -> bool {
 /// Everything's result window while that setting says the same of it — or a Q-Dir pane while its own
 /// switch is on (see `Q_DIR_PREVIEWS`).
 ///
-/// It is the four class predicates with the settings read beside three of them, and it is a function here
+/// It is the class predicates with the settings read beside the switchable ones, and it is a function here
 /// rather than in `window_classes` because that module is the class alone: it is asked from a low-level
 /// callback, and a setting is the one thing there cannot be asked there. Each kind of frame is gated by
-/// its own published fact, so one switch thrown off never silences another kind.
+/// its own published fact, so one switch thrown off never silences another kind. The desktop is the one
+/// listing whose class is not a frame class of Explorer's: its icons are drawn in the desktop's own
+/// `SHELLDLL_DefView`/`SysListView32`, and it is recognised by `desktop_listing_matches` (its `SHELLDLL_DefView`/`SysListView32` tree with the icons showing).
 pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
     crate::shell::window_classes::explorer_class_matches(hwnd)
         || a_dialog_is_previewed(hwnd)
@@ -4466,6 +4468,7 @@ pub(crate) fn a_listing_is_previewed(hwnd: HWND) -> bool {
         || an_arke_is_previewed(hwnd)
         || a_rustyfiles_is_previewed(hwnd)
         || a_gpui_app_is_previewed(hwnd)
+        || crate::shell::window_classes::desktop_listing_matches(hwnd)
 }
 
 /// Whether `hwnd` is a browse dialog the app previews in right now — the dialog half of

@@ -58,6 +58,12 @@ pub(super) fn folder_views_for_window(
     frame: isize,
     registrations: Option<i32>,
 ) -> Vec<AnsweredView> {
+    // **The desktop's view is not in the collection**, so it is asked for by the desktop's own
+    // identity instead of by matching a registered browser's window (see `desktop`).
+    if crate::shell::window_classes::desktop_class_matches(HWND(frame as *mut core::ffi::c_void)) {
+        return desktop::views_for_desktop(resolver, frame);
+    }
+
     let mut candidates: Vec<AnsweredView> = Vec::new();
     let Some(shell_windows) = resolver.shell_windows.as_ref() else {
         return candidates;
@@ -302,6 +308,13 @@ pub(super) fn item_file_path(
     // `other_manager::item_path`).
     if window.is(Listing::OtherManager) {
         return other_manager::item_path(resolver, window, item);
+    }
+
+    // **A desktop icon answers through the desktop's own Shell view**, found by `FindWindowSW`
+    // rather than in the Shell window collection (see `desktop`). Its row index is the position
+    // `IFolderView2::GetItem` takes, and the view item's path is the file the icon stands for.
+    if window.is(Listing::Desktop) {
+        return desktop::item_path(resolver, window, item);
     }
 
     let index = item.index? - 1;

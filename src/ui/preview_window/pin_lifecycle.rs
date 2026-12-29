@@ -4284,7 +4284,8 @@ pub(super) fn pid_is_the_previews(pid: u32) -> bool {
 
 /// Whether the window in front is the desktop rather than a program: the shell's `Progman`, which is
 /// what a press on the wallpaper leaves in front, or the `WorkerW` an animated wallpaper is drawn
-/// in.
+/// in. The desktop's icons are a listing this app previews (see `explorer_hook::desktop`), so this is
+/// still not a window to lower a pin *behind*: the desktop is the bottom of the z-order.
 ///
 /// A press on the desktop names no file, so the pin gives the front back (see
 /// `lower_pinned_preview`) — but not by going *below* the desktop: the desktop is the bottom of the

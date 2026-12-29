@@ -398,7 +398,7 @@ pub fn run_explorer_hook() {
         // A standing pin is answered without touching the pointer: the press toggles or closes the
         // pin, and the file under the pointer is no part of that. Otherwise the file is resolved
         // only when the pointer is over a listing the app answers for, so a press over another
-        // program or the desktop costs no UI Automation walk at all (see
+        // program or an empty part of the desktop costs no UI Automation walk at all (see
         // `a_listing_is_previewed`), and no file is named when no pin may stand. The answer is
         // always noted and the loop woken, even where nothing was published: a press must not be
         // left outstanding for the viewer to put back for ever.
@@ -2350,11 +2350,11 @@ pub(super) enum ColdPinChoice {
 /// Which item a cold pin press reads (see `ColdPinChoice`).
 ///
 /// **The keyboard owns the screen while it was the last action over a listing in front** — even
-/// when the pointer is over empty space, the desktop, or outside Explorer — because the file the
-/// user is choosing is the one the arrows or type-ahead put the focus on. `Prioritize Keyboard`
-/// keeps the keyboard's answer even when it names no file, rather than letting a parked pointer
-/// silently choose another row. A mouse-last press, or a foreground that is not a listing, is
-/// always the pointer's.
+/// when the pointer is over empty space or outside the listing — because the file the user is
+/// choosing is the one the arrows or type-ahead put the focus on. `Prioritize Keyboard` keeps the
+/// keyboard's answer even when it names no file, rather than letting a parked pointer silently
+/// choose another row. A mouse-last press, or a foreground that is not a listing, is always the
+/// pointer's.
 pub(super) fn cold_pin_choice(
     keyboard_last: bool,
     explorer_fg: bool,

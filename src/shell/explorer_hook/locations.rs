@@ -385,6 +385,18 @@ pub(super) fn anchored_view_context(
         });
     }
 
+    // **The desktop is one place, whatever icon the pointer is over.** Its Shell view is found by the
+    // desktop's own identity rather than in the Shell window collection (see `desktop`), and the frame
+    // it is drawn under is the fixed handle the place is compared by. No folder walk is asked for: the
+    // desktop has no navigation a folder-change gate would have to notice.
+    if window.is(Listing::Desktop) {
+        return Some(ActiveShellViewContext {
+            shell_view_hwnd: window.frame,
+            location_url: None,
+            folder_path: None,
+        });
+    }
+
     let remembered = resolver.remembered_view(window.frame);
     let registrations = shell_window_count(resolver);
 

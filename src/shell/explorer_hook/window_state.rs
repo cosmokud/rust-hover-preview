@@ -145,7 +145,7 @@ pub(super) fn is_window_fullscreen(hwnd: HWND) -> bool {
 /// that hides anything at all: a maximized or fullscreen window that is not
 /// Explorer's. `None` is a foreground window nothing is hidden behind — an ordinary
 /// one, a listing itself (a folder window or a Common Item Dialog, which is what
-/// `is_explorer_window` answers for both), the desktop, or no window at all.
+/// `is_explorer_window` answers for it), the desktop, or no window at all.
 ///
 /// **A listing never covers anything, whichever kind it is.** The class is asked before the
 /// rectangle, so a maximized dialog cannot reach `window_is_behind_cover` either: a dialog is the
@@ -243,7 +243,11 @@ pub(super) unsafe extern "system" fn enum_explorer_windows_callback(
 ) -> BOOL {
     let counts = &mut *(lparam.0 as *mut ExplorerWindowCounts);
 
-    if window_classes::explorer_class_matches(hwnd) {
+    // The desktop's icon view is counted beside Explorer's folder windows: while it is visible and
+    // not hidden by a covering foreground it is a listing the pointer can reach, so the state has to
+    // keep asking where the pointer is with no folder window open at all (see `desktop`).
+    if window_classes::explorer_class_matches(hwnd) || window_classes::desktop_listing_matches(hwnd)
+    {
         counts.total += 1;
         if IsWindowVisible(hwnd).as_bool() && !is_window_minimized(hwnd) {
             counts.visible += 1;
@@ -258,8 +262,9 @@ pub(super) unsafe extern "system" fn enum_explorer_windows_callback(
 
 /// What the walk over Explorer's windows found: how many there are, how many are
 /// showing, and how many of those are out from behind the region the window in front
-/// covers. Uses top-level HWND enumeration instead of ShellWindows COM to avoid
-/// making Explorer's shell automation providers allocate during idle polling.
+/// covers. The desktop's icon view counts as one of them (see `desktop`). Uses top-level
+/// HWND enumeration instead of ShellWindows COM to avoid making Explorer's shell
+/// automation providers allocate during idle polling.
 pub(super) fn get_explorer_window_counts(cover: Option<RECT>) -> ExplorerWindowCounts {
     let mut counts = ExplorerWindowCounts {
         total: 0,
@@ -389,7 +394,7 @@ pub(super) fn preview_window_is_at(window: HWND) -> bool {
 /// the press that made it (see `lower_pinned_preview`, which is where that history is written down).
 /// What a press does do is name the window the user is working in, and a window of ours owes that
 /// window its place whatever it is: Explorer, one of Explorer's children, another program, the
-/// desktop.
+/// desktop (whose frame the preview loop refuses as a place to lower a pin behind).
 ///
 /// `ours` is the answer `press_is_inside_ours` gives for the window under the press. Handed in rather
 /// than read here because the same rule is answered for a point no window of ours can be made at (see
@@ -420,8 +425,9 @@ pub(crate) fn a_press_puts_us_behind(
 /// pin that follows the listing (see `a_press_puts_us_behind` and `app::seam::PIN_FOLLOWS_THE_LISTING`).
 ///
 /// **Both halves are asked, and each is the half it is.** The listing is what makes a press a pick at
-/// all — a press on another program, on the desktop, on the taskbar or on one of Explorer's own menus is
-/// nobody's pick — and the switch is what makes the pick the pin's business. A pin that follows nothing
+/// all — a press on another program, on the taskbar or on one of Explorer's own menus is nobody's pick,
+/// while the desktop's icons are the desktop listing's rows — and the switch is what makes the pick the
+/// pin's business. A pin that follows nothing
 /// is a pin a press in the listing *is* the answer for, and it goes behind as it always has.
 ///
 /// **And a popup over a row answers as the row does**, which is the whole of what a tooltip asked for:
@@ -562,10 +568,10 @@ pub(crate) fn our_window_stands_over_everything() -> bool {
 
 /// Whether a click where the pointer is can be read out of a listing behind it.
 ///
-/// One of Explorer's own windows, or one of this app's own standing over one. Anything else
-/// — the desktop, another program, a browser — is a click there is nothing behind to read,
-/// and a click on it is left to expire rather than answered out of whatever happens to be
-/// drawn underneath.
+/// One of Explorer's own listings (its folder windows, a dialog, the desktop's icon view or another
+/// supported listing), or one of this app's own standing over one. Anything else — another program, a
+/// browser, an empty desktop — is a click there is nothing behind to read, and a click on it is left to
+/// expire rather than answered out of whatever happens to be drawn underneath.
 pub(super) fn click_is_over_a_listing(over_explorer: bool, over_our_own: bool) -> bool {
     over_explorer || over_our_own
 }

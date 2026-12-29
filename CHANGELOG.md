@@ -2,6 +2,10 @@
 
 ## [0.6.16] - Unreleased
 
+### Added
+
+- **Hover previews, pinning and keyboard previews on Windows desktop icons.** The desktop's `SHELLDLL_DefView`/`SysListView32` icon view is a listing of its own: a supported file under the pointer resolves through the desktop Shell view (`IShellWindows::FindWindowSW` with `CSIDL_DESKTOP`/`SWC_DESKTOP`), so hovering a desktop icon shows its preview and the pin key, keyboard arrows/type-ahead, `Update Preview` follow and the pick road work there as they do in a File Explorer folder. The desktop is counted as a reachable listing so the hook stays awake when only the desktop is visible, and a press that names no file on the desktop gives the pin's band back instead of lowering the pin behind the wallpaper.
+
 ### Fixed
 
 - **A focused detached window no longer stops hover previews in third-party file explorers.** `explorer_state_from_counts` takes a foreground-window-is-ours fact: a window of this app's own in front — a pin's own or the window a pin detached into — is answered on the pointer row instead of letting the walk over Explorer's windows answer `NoExplorerWindows`/`AllMinimized`/`HiddenByForeground` whenever File Explorer is closed, minimized or covered. Hovering a file in Arke, rustyfiles, Everything or Q-Dir behind a detached window therefore works without a File Explorer window open.

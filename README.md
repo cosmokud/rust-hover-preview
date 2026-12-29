@@ -48,7 +48,7 @@ Built in native Rust with no Electron overhead and no code injection into File E
 
 ## Features
 
-- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, Open/Save **Browse Dialogs**, **voidtools Everything** search results, **Q-Dir** panes, **rustyfiles**, **Arke**. Hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays.
+- **Instant mouse-hover & keyboard previews:** Works in Windows 11 File Explorer, **Desktop icons**, Open/Save **Browse Dialogs**, **voidtools Everything** search results, **Q-Dir** panes, **rustyfiles**, **Arke**. Hover with the mouse or move with arrow keys, `Tab`, or type-ahead search, with optional **Trigger Key (`Alt`)** gating and hover delays.
 - **Pin previews with Space or middle-click:** Turn any preview into a movable, resizable window of its own — always on top by default, with a taskbar button either way, **Minimize to Bubble** or **Minimize to Taskbar** (live preview + media buttons), **Detach Window** to keep multiple previews open (each with its own Always on Top and volume), folder navigation, a caption that can say the file's own details after its name (**Information → Verbosity → Pin Mode**), **Full Mode** for documents (whole Word, Excel and PowerPoint documents included), and interactive PDF/text/audio controls, with a pinned archive worked in as a searchable page of text.
 - **Broad format coverage out of the box:** Previews images, videos, audio, ebooks, PDFs, Office documents, design files (PSD, AI, Figma, Sketch, XD), syntax-highlighted text and code, archives, camera RAW, vector drawings (SVG, EPS, WMF/EMF), fonts, and 3D models.
 - **Flexible scaling & placement:** Independent sizing (fit-to-screen, percentage-based, or 25%–400% native scale) across all 11 file categories, **Best Position** vs **Follow Cursor** with filename avoidance, and **Bypass Placement** to size against the whole screen.
@@ -355,12 +355,12 @@ The UI is translated through external language files: `lang/<locale>.json` files
 
 ### How is this different from QuickLook, PowerToys Peek, or QTTabBar?
 
-QuickLook and PowerToys Peek require selecting a file and pressing a shortcut to preview it, while QTTabBar injects a shell add-on into File Explorer. Rust Hover Preview gives you instant mouse-hover and keyboard previews across File Explorer, Open/Save dialogs, and Everything with no Explorer code injection, plus pinning, Bubble minimize, and multi-window Detach in one lightweight native app.
+QuickLook and PowerToys Peek require selecting a file and pressing a shortcut to preview it, while QTTabBar injects a shell add-on into File Explorer. Rust Hover Preview gives you instant mouse-hover and keyboard previews across File Explorer, desktop icons, Open/Save dialogs, and Everything with no Explorer code injection, plus pinning, Bubble minimize, and multi-window Detach in one lightweight native app.
 
 | Capability                         | Rust Hover Preview          | QuickLook             | PowerToys Peek             | QTTabBar           |
 | :--------------------------------- | :-------------------------- | :-------------------- | :------------------------- | :----------------- |
 | **Mouse-hover preview**            | Yes (instant, no click)     | No (select + `Space`) | No (select + `Ctrl+Space`) | Yes                |
-| **Open/Save dialogs, Everything, rustyfiles, Arke** | Yes (on by default; GPUI App opt-in) | File dialogs (varies) | Explorer only              | Explorer only      |
+| **Desktop icons, Open/Save dialogs, Everything, rustyfiles, Arke** | Yes (desktop on; dialogs and named apps on by default; GPUI App opt-in) | File dialogs (varies) | Explorer only              | Explorer only      |
 | **Pin / Bubble minimize / Detach** | Yes (`Space`/middle-click)  | Single preview window | Single preview window      | Hover tooltip only |
 | **Custom preview per extension**   | Yes (`Tray → Custom Preview`) | Via plugins         | Built-in set               | Built-in set       |
 | **No Explorer code injection**     | Yes                         | Yes                   | Yes                        | No (shell add-on)  |
