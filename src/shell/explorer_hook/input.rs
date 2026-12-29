@@ -1,62 +1,63 @@
-//! What the keyboard and the mouse are doing, read once per tick and handed to whatever
-//! asks: the three buttons, the keys that matter, and the navigation a tick is allowed
-//! to treat as movement in the listing.
+//! Input state read once per tick for the Explorer hook: three mouse buttons, keyboard keys, and
+//! navigation a tick may treat as listing movement.
 //!
-//! One reader per key on purpose. A press bit is spent by the first read of it, so two
-//! readers on two threads are one answer and one silence, and which of them is which is
-//! a race.
+//! GOTCHA: `GetAsyncKeyState`'s press bit (bit 0) is spent by the first read of a key, whichever
+//! thread reads it — two readers on two threads mean one sees a press and the other sees none,
+//! nondeterministically. Hence one reader per key.
 
 use super::*;
 
-/// Left, right and middle buttons as one pass over them finds them.
+/// Left, right and middle mouse buttons read in one `GetAsyncKeyState` pass.
 ///
-/// They are deliberate input even when the cursor never moves: the folder a double-click
-/// opens is user navigation, not a background change the preview has to wait out.
+/// Buttons are deliberate input even with no pointer movement: a double-click's folder change is
+/// user navigation, not a background change to wait out.
 ///
-/// The left button is kept apart from the other two, and the pass is the only read of them
-/// in the app, because a press bit is spent by the first read of a key: two readers on two
-/// threads are one answer and one silence, and which of them it is is a race. The pin's own
-/// press handling needs the left button on its own — a drag is begun from a press, and a
-/// right button is not one — and it is asked from the preview thread, which therefore reads
-/// what this pass published rather than reading the key again (see `publish_pin_media_press`
-/// and `settle_pinned_engine_press`).
+/// The left button is kept apart (index 0) and published for the pin's press handling: a drag
+/// starts on a press, never a right-button press; the preview thread reads the published state
+/// rather than the key, which would spend the press bit (see `publish_pin_media_press`,
+/// `settle_pinned_engine_press`, `src/ui/preview_window/pin_drag.rs`).
+///
+/// GOTCHA: the combined press-bit pass is here; `pin_drag::the_left_button_is_down_now` reads a
+/// `GetKeyState` level (spends nothing), but high-bit-only `GetAsyncKeyState` reads in
+/// `src/ui/preview_window/f3d_player.rs::the_drags_button_is_down` still touch the key's press bit.
 #[derive(Clone, Copy, Default)]
 pub(super) struct MouseButtons {
-    /// Whether any of the three is down, which is what the hold a page is dragged under and
-    /// the settle a press ends are both read of.
+    /// Whether any of the three is down (`0x8000`) or was just pressed; read by the page-drag hold
+    /// and press-end settle.
     pub(super) active: bool,
-    /// Whether any of them was pressed since the previous pass: the transition, which is
-    /// what a folder change is told apart from a held key by.
+    /// Whether any of them had a fresh press bit (`0x0001`) since the previous pass: the transition
+    /// a folder change is told apart from a held key by.
     pub(super) pressed: bool,
-    /// Whether a press button that picks in a listing — not one the pin key is bound to — was
-    /// pressed since the previous pass (see `a_press_is_a_pick_button`).
+    /// Whether a pick button (one of left/right/middle, excluding any button the pin key is bound
+    /// to) was freshly pressed since the previous pass (`a_press_is_a_pick_button`).
     ///
-    /// This is the polled press bit, which is never drained while previews are held back: a
-    /// pinned tick's click witness comes from the mouse hook's event instead (see
-    /// `app::seam::click_ticket`), and the first pinned tick discards this bit.
+    /// Polled press bit: held-back ticks early-continue before the hover mouse pass so it is not
+    /// consumed there; a pinned tick's click witness comes from the mouse-hook event instead
+    /// (`app::seam::click_ticket`), and the first pinned tick discards this bit.
     pub(super) picked: bool,
-    /// Whether the left button is down on its own.
+    /// Whether the left button alone is down (`0x8000`).
     left_down: bool,
-    /// Whether the left button was pressed since the previous pass on its own.
+    /// Whether the left button alone had a fresh press (LSB or synthesized rising edge).
     left_pressed: bool,
 }
 
-/// The left button as the previous pass found it: nothing read yet, up, or down.
+/// `LEFT_BUTTON` prior-state encoding: `NOT_READ` (0, no pass yet), `UP` (1), `DOWN` (2).
 const NOT_READ: u8 = 0;
 const UP: u8 = 1;
 const DOWN: u8 = 2;
 
 static LEFT_BUTTON: AtomicU8 = AtomicU8::new(NOT_READ);
 
-/// Read the buttons, and keep the left one apart as above. The index rather than the key is
-/// what tells the left button from the other two, which is why `mouse_press_buttons` leads
-/// with it and why that order is part of this function's contract.
+/// Read all three buttons in one pass; index 0 is the left button.
+/// CONTRACT: `mouse_press_buttons` keeps left first — index (not key) distinguishes the left
+/// button for the separate left fields and pin-press publication.
 pub(super) fn mouse_buttons() -> MouseButtons {
     let mut state = MouseButtons::default();
-    // **The pin key's own mouse button is the pin key and not a pick click.** The press bit of
-    // a mouse button is read only on a pinned tick, so the middle press that took a pin up is
-    // still standing on the first pinned tick; the click event itself already excludes a button
-    // the pin key is bound to (see `a_press_is_a_pick_button`).
+    // The pin key's bound mouse button is the pin key, not a pick click: the press that raised a pin
+    // can still sit in the polled press bit on the first pinned tick after `PIN_UP` (pins are raised
+    // between ticks), and reading it as a pick would lower the pin behind the listing or cut the
+    // arrival hold to a pick's grace. The mouse-hook click event already excludes a pin-key button
+    // (`a_press_is_a_pick_button`).
     let pin_mouse_buttons = mouse_press_buttons().map(|key| {
         let vk = key.0 as i32;
         if crate::shell::key_input::a_mouse_button_is_the_pin_key(vk) {
@@ -81,11 +82,10 @@ pub(super) fn mouse_buttons() -> MouseButtons {
         }
         if index == 0 {
             let down = is_key_down_state(raw);
-            // The press the system's own bit did not keep: that bit is not there on every press —
-            // the tick after a click made in Explorer, the listing a pin follows, has been seen
-            // without it — and the first press after the pin was clicked is exactly the one a
-            // demote waits on. The button's down state is there on every tick, so a press is also
-            // the tick the button comes up on.
+            // GOTCHA: `GetAsyncKeyState`'s press bit can be missing on a press (seen on the tick after a
+            // click in Explorer or the pin's listing); the first press after the pin is clicked is what a
+            // demote waits on. The high-bit down state is reliable every tick, so synthesize a press on an
+            // up -> down edge (`down && before == UP`); the first tick (`NOT_READ`) never counts.
             let before = LEFT_BUTTON.swap(if down { DOWN } else { UP }, Ordering::Relaxed);
             let came_up = down && before == UP;
             if came_up {
@@ -99,19 +99,17 @@ pub(super) fn mouse_buttons() -> MouseButtons {
     state
 }
 
-/// How close together two presses have to be in time for the machine to call them one gesture.
-///
-/// The system's own answer rather than a number chosen here, and read from the mouse settings
-/// rather than written down because it is the very window Explorer reads the double-click that
-/// opens a folder in. A rule wider than it would answer a pick to a press the shell has already
-/// said is part of a gesture; one narrower would answer a gesture's second press as a pick of its
-/// own (see `PinUpdateWatch::press_is_a_pick`).
+/// System double-click interval (`GetDoubleClickTime`), milliseconds — the same window Explorer
+/// uses to open a folder on double-click.
+/// CONTRACT: wider would call a press the shell already counts part of a gesture a pick; narrower
+/// would call a gesture's second press its own pick (`PinUpdateWatch::press_is_a_pick`,
+/// `src/shell/explorer_hook/pin_watch.rs`).
 pub(super) fn double_click_ms() -> u64 {
     u64::from(unsafe { GetDoubleClickTime() })
 }
 
-/// Enter opens the focused item, so it drives folder changes without any
-/// pointer input at all.
+/// Enter (focused-item open) key state as `(active/held-or-pressed, fresh press)`: drives folder
+/// changes with no pointer input.
 pub(super) fn activation_key_input_state() -> (bool, bool) {
     key_input_state(&[VK_RETURN])
 }
@@ -166,24 +164,18 @@ pub(super) fn is_explorer_navigation_shortcut_key(
         || (ctrl_down && key_vk == VK_T_CODE)
 }
 
-/// Everything one poll of the keyboard says about navigation.
+/// One keyboard poll's navigation reading.
+/// - `active`: navigation key or type-ahead key held or pressed since the previous poll (held
+///   keys report forever).
+/// - `pressed`: fresh press transition only — a folder change uses it to tell a new press from
+///   keys left over from opening the folder (`keyboard_navigation_press_seq`,
+///   `src/shell/explorer_hook/main_loop.rs`).
+/// - `shortcut`: Explorer's own navigation asked for (Backspace, arrow under Alt, Ctrl+T) —
+///   acted on rather than waited out (`is_explorer_navigation_shortcut_key`).
 ///
-/// `active` is true while a navigation key — or one of the keys a file name is typed
-/// with, which is what Explorer's own type-ahead answers — is held or was pressed since
-/// the previous poll, and `pressed` is the fresh press transition alone: a held key keeps
-/// reporting `active` forever, so a folder change uses `pressed` to tell a new key press
-/// apart from state left over from the navigation that opened the folder (see
-/// `keyboard_navigation_press_seq`).
-///
-/// `shortcut` is Explorer's own navigation being *asked* for — a Backspace, an arrow under
-/// Alt, a Ctrl+T — which is input the app acts on rather than state it waits out.
-///
-/// There is no arrow here that walks a pinned window. An arrow a pin answers is a key Windows
-/// routed to the pin because the pin is the window the user is in, so it arrives as a message
-/// and is answered in the pin's own window procedure (see `pinned_key_command`). Reading the
-/// arrow from the keyboard instead would be reading a key nobody sent this app, and would
-/// answer it in addition to the listing behind, which is where a folder listing moved while a
-/// preview nobody was in had come to.
+/// No pinned-window arrows here: an arrow the pin answers is routed by Windows to the pin's
+/// window as a message and handled by `pinned_key_command`
+/// (`src/ui/preview_window/window_proc.rs`); polling it would also answer the listing behind.
 #[derive(Clone, Copy, Default)]
 pub(super) struct NavigationInput {
     pub(super) active: bool,
@@ -191,58 +183,41 @@ pub(super) struct NavigationInput {
     pub(super) shortcut: bool,
 }
 
-/// The keys a file name is typed with: the letters and the digits, the numpad's own among
-/// them. Explorer answers a name being typed with its type-ahead, which moves the selection
-/// to the item the name matches — an item the keyboard is on changing with no navigation key
-/// touched — and these are the keys that say it is happening (see `navigation_input`).
-///
-/// The codes are the keys rather than the characters, so a name typed on a layout that is
-/// not this one is read as the same keys: what has to be noticed is that the keyboard has
-/// moved the item, and not what the name spells. They are read only where neither Ctrl nor
-/// Alt is held — a letter under one of those is a command, and a command is not a name —
-/// which is what keeps the press bit of `C` where it belongs: the text preview's own Ctrl+C
-/// reads that key for itself, and a press bit is consumed by whoever reads it first.
+/// Virtual keys a typed file name uses: number row `0x30..=0x39`, numpad `0x60..=0x69`, letters
+/// `0x41..=0x5a`.
+/// Explorer type-ahead moves the selection to the matching item with no navigation key touched;
+/// these keys witness that move (`navigation_input`). Codes are keys, not characters
+/// (layout-independent: only the fact of keyboard movement matters).
+/// GOTCHA: read only when neither Ctrl nor Alt is held; `C` under Ctrl belongs to the text
+/// preview's Ctrl+C, which reads its own press bit — whoever reads first consumes it.
 pub(super) fn type_ahead_keys() -> impl Iterator<Item = i32> {
     (0x30..=0x39).chain(0x60..=0x69).chain(0x41..=0x5a)
 }
 
-/// The navigation keys, the keys a file name is typed with, and the shortcuts made of
-/// them, read in one pass.
+/// Navigation keys, type-ahead keys and shortcut keys, read in one pass.
+/// WHY one pass: arrows are both navigation keys and half of a shortcut, and `GetAsyncKeyState`'s
+/// press bit is consumed by the first read of a key — a second read of the same key in one tick
+/// finds the bit already taken (the caller `src/shell/explorer_hook/main_loop.rs` reads
+/// navigation ahead of everything else). Arrows are read once; the shortcut asks "is the key
+/// down" of that same raw reading.
 ///
-/// One pass because the keys overlap: the arrows are navigation keys *and* half of a
-/// shortcut, and the press bit `GetAsyncKeyState` reports is consumed by whoever reads a key
-/// first — so a second read of the same key in one tick is not the same answer twice, it is
-/// a read that finds the bit already taken (see the caller, which reads the navigation keys
-/// ahead of everything else for exactly that reason). The arrows are read here, once, and
-/// the shortcut asks its question of the same reading: whether the key is *down*, which is
-/// what the second read would have found.
+/// Type-ahead keys are read with them though they are not navigation keys: Explorer type-ahead
+/// moves the selection (and keyboard item) with no navigation key touched. Without reading them
+/// the preview stays on the old item, because focus is only probed briefly after input
+/// (`should_probe_keyboard_focus`, `src/shell/explorer_hook/probe_trace.rs`) and typing never
+/// reopens that moment. Their fresh press is the same user-chosen navigation and must not be
+/// swallowed as a baseline. Read only when neither Ctrl nor Alt is held; command keys stay with
+/// their readers (`type_ahead_keys`).
 ///
-/// The keys a name is typed with are read with them, and they are not navigation keys at
-/// all: Explorer answers a name being typed with its own type-ahead, which moves the
-/// selection — and with it the item the keyboard is on — with none of the keys above
-/// touched. A preview that did not read them would stay on the item the keyboard came from,
-/// because the focus is only probed for a moment after input
-/// (`should_probe_keyboard_focus`) and typing would never open that moment again. They open
-/// it as a navigation key does, and their fresh press is the same fresh press: what the
-/// typing selected is the user's own choice and must not be swallowed as a baseline. They
-/// are read only where neither Ctrl nor Alt is held, so a command is not read as a name and
-/// the keys a command is made of are left to whoever reads them (see `type_ahead_keys`).
+/// GOTCHA: `VK_BACK` and `T` are read whatever the modifiers: Backspace navigates with no
+/// modifier; `T` typed anywhere sets its own press bit, so gating that read on Ctrl held would
+/// leave the bit standing until a later Ctrl press — then read as Ctrl+T opening a tab. Both are
+/// read every tick so their bits are consumed.
 ///
-/// The two keys that make a shortcut and are not navigation keys are read whatever the
-/// modifiers are, and that is not an oversight. A Backspace navigates with no modifier at
-/// all, so gating it on a modifier would lose the shortcut outright; and a `T` typed
-/// anywhere on the machine sets its own press bit, so gating *that* read on Ctrl being held
-/// would leave the bit standing until Ctrl was next pressed — and a Ctrl pressed for
-/// something else would then read as a Ctrl+T that opens a tab. What leaving a press bit
-/// standing costs is the read that consumes it, which is why both are read every tick.
-///
-/// A page the user has clicked into owns the keyboard, and everything read above belongs to
-/// the page: Explorer's navigation shortcut — an arrow under a modifier, a Backspace, a `T`
-/// — and Explorer's type-ahead, a letter or a digit, are gestures the user made on the page
-/// and not in the folder view. The reads are still made — that is the point of them, and a
-/// key not read here is a press bit left standing to be read later as somebody else's
-/// gesture — but nothing this function has worked out is acted on while the page is in front
-/// (see `engine_owns_the_keyboard`).
+/// A page the user clicked into owns the keyboard (`engine_owns_the_keyboard`,
+/// `src/shell/explorer_hook/window_state.rs`): reads are still made (unread bits would linger),
+/// but this function returns `NavigationInput::default()` while the page is in front so the folder
+/// view sees none of those gestures.
 pub(super) fn navigation_input() -> NavigationInput {
     let alt_down = is_key_down(VK_MENU_CODE);
     let ctrl_down = is_key_down(VK_CONTROL_CODE);
@@ -292,9 +267,8 @@ pub(super) fn navigation_input() -> NavigationInput {
         }
     }
 
-    // The pass is over and the press bits it found are spent, so there is nothing left to
-    // hand back: the page in front gets the keys, and the folder view is not told about any
-    // of them this tick.
+    // Reads are done and their press bits spent; a page in front gets the keys, and the folder view
+    // sees none of them this tick.
     if engine_owns_the_keyboard() {
         return NavigationInput::default();
     }
@@ -302,14 +276,14 @@ pub(super) fn navigation_input() -> NavigationInput {
     input
 }
 
-/// How long a cached keyboard read may be reused with no new keyboard edge before the
-/// fallback poll runs again, matching `key_input::A_LATCH_RESYNCS_AFTER_MS`. A remap
-/// program between the keyboard and the desktop can change key state with no hook edge to
-/// announce it, so this bounds how long a cached answer can outlive that change.
+/// Fallback resync period for a cached keyboard read with no new keyboard edge, milliseconds
+/// (`200`). Matches `key_input::A_LATCH_RESYNCS_AFTER_MS` (`src/shell/key_input.rs`).
+/// WHY: a remap program between keyboard and desktop can change key state with no hook edge;
+/// this bounds how long a cached answer can outlive that change.
 pub(super) const KEYBOARD_POLL_RESYNC_MS: u64 = 200;
 
-/// Whether a cached keyboard read must be replaced by a fresh poll: no read yet, a new
-/// keyboard edge since the last one, or the fallback resync quiet elapsed.
+/// Whether a keyboard poll is due: no previous read, a new keyboard edge (`seq` changed), or the
+/// resync quiet elapsed.
 fn a_keyboard_poll_is_due(
     last_seq: Option<u64>,
     last_at: Option<Instant>,
@@ -326,7 +300,8 @@ fn a_keyboard_poll_is_due(
     }
 }
 
-/// The held half of one `ActiveFocus` keyboard poll, and whether this poll saw an edge press.
+/// Result of one `ActiveFocus` keyboard poll: held/active flags plus whether this poll saw fresh
+/// edge presses.
 #[derive(Clone, Copy, Default)]
 pub(super) struct KeyboardPoll {
     pub(super) active: bool,
@@ -336,16 +311,14 @@ pub(super) struct KeyboardPoll {
     pub(super) activation_pressed: bool,
 }
 
-/// The `ActiveFocus` tick's keyboard read: navigation keys plus the activation key, polled
-/// afresh only when `key_input::keyboard_edge_seq()` has moved or `KEYBOARD_POLL_RESYNC_MS`
-/// has elapsed since the last poll, and otherwise answered from the last held state with
-/// `pressed = false`.
-///
-/// The edge-only press bits are what a skipped tick must not repeat: a held key keeps
-/// reporting `active` (and `shortcut` / `activation_active`) on every tick, while `pressed`
-/// is true only on the tick that actually polled and found a new press. That is what keeps
-/// `keyboard_navigation_press_seq` and `allow_keyboard_preview_on_first_observation` from
-/// firing on every tick a key is held (see `navigation_input` and `main_loop`).
+/// `ActiveFocus` tick keyboard read: navigation + activation keys, polled afresh only when
+/// `key_input::keyboard_edge_seq()` (`src/shell/key_input.rs`) moves or
+/// `KEYBOARD_POLL_RESYNC_MS` elapses; otherwise reuses last held state with `pressed = false`.
+/// CONTRACT: edge-only press bits must never repeat on skipped ticks — held keys keep `active`,
+/// `shortcut` and `activation_active` true every tick, while `pressed`/`activation_pressed` are
+/// true only on a tick that polled and found a new press. Keeps
+/// `keyboard_navigation_press_seq` and `allow_keyboard_preview_on_first_observation` from firing
+/// every tick a key is held (`navigation_input`; `src/shell/explorer_hook/main_loop.rs`).
 #[derive(Default)]
 pub(super) struct KeyboardPollCache {
     seq: Option<u64>,
@@ -356,8 +329,7 @@ pub(super) struct KeyboardPollCache {
 }
 
 impl KeyboardPollCache {
-    /// Poll the keyboard through `read` when due, or return the held state cached by the
-    /// last poll with no press reported.
+    /// Poll through `read` when due; else return cached held state with no press reported.
     pub(super) fn read_or_reuse(
         &mut self,
         now: Instant,
@@ -389,9 +361,9 @@ impl KeyboardPollCache {
         }
     }
 
-    /// Forget the last poll so the next tick reads the keyboard afresh: the folder-change
-    /// drain spends the standing press bits outside this cache, and the held booleans it
-    /// leaves behind are not to be trusted (see `main_loop`).
+    /// Clear the cache so the next tick reads afresh: drains spend standing press bits outside this
+    /// cache and the leftover held booleans must not be reused
+    /// (`src/shell/explorer_hook/main_loop.rs`).
     pub(super) fn invalidate(&mut self) {
         self.seq = None;
         self.at = None;
@@ -412,30 +384,23 @@ pub(super) fn is_mouse_navigation_button_detected() -> bool {
         .any(|&key| unsafe { is_pressed_or_down_state(GetAsyncKeyState(key.0 as i32) as u16) })
 }
 
-/// The three press buttons, left one first.
-///
-/// The order is part of `mouse_buttons`' contract rather than a list: the left button is the
-/// one the pin's own press handling is asked about on its own, and the index is what tells
-/// it from the other two.
+/// The three press buttons, left first: `[VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]`.
+/// CONTRACT: order is part of `mouse_buttons` — index 0 identifies the left button.
 pub(super) fn mouse_press_buttons() -> [windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY; 3]
 {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
 }
 
-/// Whether a press of `vk` is a press that picks in a listing: one of the press buttons, and
-/// never a mouse button the pin key is bound to.
-///
-/// **The pin key's own mouse button is the key, not a click on the listing.** The hook reads the
-/// button press bits only on a pinned tick, so the middle press that took a pin up is still
-/// standing on the first pinned tick after `PIN_UP` — and read as a click it sends the pick/no-pick
-/// road after the very press that raised the pin: the pin is lowered behind the listing, or the
-/// arrival hold's long clock is cut to a pick's grace (see `FocusMoveInput.clicked`,
-/// `PreviewMessage::PinPress` and `PreviewMessage::PinNoPick`).
-///
-/// `pin_mouse_buttons` is the press buttons the pin key is bound to right now, as virtual keys
-/// with zero for a button nothing binds (see `mouse_buttons` and
-/// `key_input::a_mouse_button_is_the_pin_key`). An empty list leaves every press button a pick
-/// button, exactly as before.
+/// Whether a press of `vk` picks in a listing: one of left/right/middle, excluding whichever
+/// buttons the pin key's bound chords name (`pin_mouse_buttons`; zero entries for unbound slots;
+/// empty list means all three pick; see `mouse_buttons` and
+/// `key_input::a_mouse_button_is_the_pin_key`, `src/shell/key_input.rs`).
+/// INVARIANT: the pin key's own mouse button is the pin key, never a listing click. The press
+/// that raised a pin can still be set in polled press bits on the first pinned tick after
+/// `PIN_UP`; reading it as a click sends the pick/no-pick road — pin lowered behind the listing
+/// or arrival hold cut to a pick's grace (`FocusMoveInput.clicked`,
+/// `PreviewMessage::PinPress`/`PinNoPick`). The mouse-hook click event already excludes a
+/// pin-key button.
 pub(super) fn a_press_is_a_pick_button(
     vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY,
     pin_mouse_buttons: &[i32],
@@ -444,64 +409,55 @@ pub(super) fn a_press_is_a_pick_button(
         && !pin_mouse_buttons.contains(&(vk.0 as i32))
 }
 
-/// Which of the two things that move the focus did so on one tick, as the rule that tells a pin's
-/// keyboard pick from a listing that changed under it reads them (see `focus_move_keyboard_input`
-/// and `PinUpdateWatch::focus_moved_by_key`).
+/// What moved the focus on one tick, as `PinUpdateWatch::focus_moved_by_key`
+/// (`src/shell/explorer_hook/pin_watch.rs`) reads it (built by `focus_move_keyboard_input`).
 ///
-/// Two things move the focus in Explorer, and only one of them lands it on a file the user picked.
-/// A key the user presses — an arrow, Home, End, a page key, or a letter or a digit, which Explorer
-/// answers with its own type-ahead — *walks* the selection, and what it comes to rest on is the
-/// user's own choice. Everything else puts the focus on an item that nobody chose: an Enter, which
-/// opens the folder or the document the focus was on; a shortcut of Explorer's own, which is a
-/// Backspace, an arrow under Alt, or a Ctrl+T; a Tab, which moves between the view's own elements
-/// and switches Explorer's own tabs under Ctrl; a click, which is the pointer acting on the view —
-/// a tab, a breadcrumb, a folder in the tree, or a file; the mouse's own navigation buttons; a
-/// Delete, which takes what the focus was on out of the listing and lands the focus on whatever
-/// takes its place; and any key held with Ctrl, Alt or Windows down, which is a command rather than
-/// a move (a Ctrl+Tab, a Ctrl+1, a Ctrl+L and an Alt+Tab all change which listing is on screen or
-/// what it is showing, and none of them walks a selection).
+/// Only a user-walked key lands focus on a file the user picked: an arrow, Home, End, page key,
+/// or letter/digit (Explorer type-ahead) *walks* the selection. Everything else puts focus on an
+/// item nobody chose: Enter (opens folder/document); Explorer shortcuts (Backspace, Alt+arrow,
+/// Ctrl+T); Tab (moves among view elements; Ctrl+Tab switches Explorer tabs); a click (pointer on
+/// the view: tab, breadcrumb, tree folder, file); mouse side buttons; Delete (removes focused
+/// item, focuses successor); any key with Ctrl, Alt or Win held (a command, not a move — Ctrl+Tab,
+/// Ctrl+1, Ctrl+L, Alt+Tab change listing/view and never walk a selection).
 #[derive(Clone, Copy, Default)]
 pub(super) struct FocusMoveInput {
-    /// A key that walks a listing was pressed or is held.
+    /// A key walking the listing was pressed or is held.
     pub(super) walked_by_key: bool,
-    /// Something that moves the focus without a key having walked it did so.
+    /// Something moved focus without a walking key.
     pub(super) moved_otherwise: bool,
-    /// The pointer acted on the view, which is a click. It is read from the mouse hook's click
-    /// event rather than from the polled press bits, so a click made before the pin opened is not
-    /// one of this pin's and a click followed by a fast scroll keeps its own point (see
-    /// `app::seam::click_ticket` and `app::seam::click_point`). A mouse button the pin key is
-    /// bound to is not a click here.
+    /// The pointer acted on the view (a click). Read from the mouse-hook click event
+    /// (`app::seam::click_ticket`), not polled press bits: a click before pin open is not this pin's,
+    /// and a click followed by fast scroll keeps its own point (`app::seam::click_point`). A
+    /// pin-key-bound mouse button is never a click here.
     pub(super) clicked: bool,
 }
 
-/// The always-run mouse half of a pinned tick's input: the three mouse buttons read fresh every
-/// tick, the left button kept apart within the pass and published for the pin's own press handling
-/// (see `MouseButtons` and `publish_pin_media_press`). `MouseButtons::picked` is discarded: a
-/// pinned tick's `FocusMoveInput.clicked` comes from the mouse hook's click event (see
-/// `app::seam::click_ticket`).
+/// Always-run mouse half of a pinned tick (`src/shell/explorer_hook/main_loop.rs`): reads the
+/// three buttons fresh every tick and publishes left down/pressed for the pin's own press
+/// handling (see `MouseButtons`, `publish_pin_media_press`). `MouseButtons::picked` is discarded
+/// here; a pinned tick's `FocusMoveInput.clicked` comes from the mouse-hook event
+/// (`app::seam::click_ticket`).
 pub(super) fn pinned_mouse_buttons() -> MouseButtons {
     let mouse = mouse_buttons();
 
-    // What the pin's own press handling needs, published rather than read again there — it
-    // runs on the preview thread, and a read of the key from that thread would spend the
-    // press this pass has just found, which is the very click the listing behind the pin is
-    // answered by (see `MouseButtons` and `settle_pinned_engine_press`).
+    // Publish left state for the pin's press handling instead of re-reading there: that code runs on
+    // the preview thread, and a second read of the key would spend the press this pass found
+    // (`MouseButtons`; `settle_pinned_engine_press`, `src/ui/preview_window/pin_drag.rs`).
     publish_pin_media_press(mouse.left_down, mouse.left_pressed);
 
     mouse
 }
 
-/// The keyboard and modifier half of a pinned tick's `FocusMoveInput`, read fresh: what walks the
-/// listing, and what moves the focus by other means (see `FocusMoveInput`). The mouse navigation
-/// buttons are read separately and fresh on every tick the pin is following, and the mouse buttons
-/// themselves are `pinned_mouse_buttons`.
+/// Keyboard + modifier half of a pinned tick's `FocusMoveInput`, polled fresh when due: what
+/// walks the listing and what moves focus otherwise (`FocusMoveInput`). Mouse navigation buttons
+/// are read separately every following tick; mouse buttons come from `pinned_mouse_buttons`.
 pub(super) fn focus_move_keyboard_input() -> (bool, bool) {
     let navigation = navigation_input();
     let (_, activation_pressed) = activation_key_input_state();
     let (_, deletion_pressed) = key_input_state(&[VK_DELETE]);
-    // A Tab is not a key that walks a listing: it moves between the view's own elements, and a Tab
-    // under Ctrl is a tab of Explorer's switched — the one move onto another listing that neither
-    // the shortcut set nor a button of the mouse's answers (see `is_explorer_navigation_shortcut_key`).
+    // Tab does not walk the listing: it moves among the view's own elements; Ctrl+Tab switches
+    // Explorer tabs — the only move to another listing neither the shortcut set nor mouse side
+    // buttons answer (`is_explorer_navigation_shortcut_key`).
     let (_, tab_pressed) = key_input_state(&[VK_TAB]);
 
     (
@@ -517,10 +473,10 @@ pub(super) fn focus_move_keyboard_input() -> (bool, bool) {
     )
 }
 
-/// Spend the press bits of every key the pinned focus-move poll reads, and of the mouse's
-/// navigation buttons, without acting on them. Called once when the poll resumes after being
-/// skipped (`Update Preview` off to on, or a pin closed): a key pressed while nothing was reading
-/// would otherwise leave a standing press bit that the next poll reported as a fresh press.
+/// Spend press bits of every key the pinned focus-move poll reads plus mouse navigation buttons,
+/// without acting on them. Called once when the poll resumes after being skipped (`Update
+/// Preview` off -> on, or a pin closed): keys pressed while nothing read would otherwise report a
+/// fresh press on the next poll.
 pub(super) fn drain_focus_move_press_bits() {
     let _ = navigation_input();
     let _ = activation_key_input_state();
@@ -533,11 +489,13 @@ pub(super) fn drain_focus_move_press_bits() {
     let _ = is_key_down(VK_RWIN_CODE);
 }
 
-/// The pinned tick's keyboard half of `FocusMoveInput`, gated on the same keyboard edge + 200 ms
-/// resync as `KeyboardPollCache`. Both answers are held state, so a skipped tick reports the same
-/// `walked_by_key` / `moved_otherwise` booleans the last poll did: a held walking key keeps
-/// reporting a walk on every tick, and a held modifier keeps counting as a move by other means
-/// (see `picks.rs`). `clicked` and the mouse navigation buttons are read fresh outside this cache.
+/// Keyboard half of a pinned tick's `FocusMoveInput`, gated by the same keyboard edge +
+/// `KEYBOARD_POLL_RESYNC_MS` (200 ms) resync as `KeyboardPollCache`. Both booleans are held
+/// state, so a skipped tick repeats the last poll's `walked_by_key`/`moved_otherwise`: a held
+/// walking key keeps reporting a walk every tick, and a held modifier keeps counting as a move
+/// by other means (see
+/// `src/shell/explorer_hook/tests/picks.rs::a_focus_moved_by_anything_but_a_key_walking_is_not_a_pick`).
+/// `clicked` and mouse navigation buttons are read fresh outside this cache.
 #[derive(Default)]
 pub(super) struct FocusMovePollCache {
     seq: Option<u64>,
@@ -547,8 +505,7 @@ pub(super) struct FocusMovePollCache {
 }
 
 impl FocusMovePollCache {
-    /// Poll the keyboard half through `read` when due, or return the held booleans cached by
-    /// the last poll.
+    /// Poll through `read` when due; else return the cached held booleans.
     pub(super) fn read_or_reuse(
         &mut self,
         now: Instant,
@@ -567,7 +524,7 @@ impl FocusMovePollCache {
         (self.walked_by_key, self.moved_otherwise)
     }
 
-    /// Forget the last poll so the next tick reads the keyboard afresh.
+    /// Clear the cache so the next tick reads the keyboard afresh.
     pub(super) fn invalidate(&mut self) {
         self.seq = None;
         self.at = None;

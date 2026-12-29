@@ -1,11 +1,13 @@
-//! Legacy Word 97-2003 `.doc` files: read the first pages' text, paragraph and character
-//! properties, section layout and inline pictures through a partial OLE reader, and write
-//! them out as a minimal WordprocessingML `.docx` the configured engine can render.
+//! Legacy Word 97-2003 `.doc` to minimal WordprocessingML `.docx` for the configured engine.
 //!
-//! Only the main text story up to a safe first-pages cut is read; formatting comes from
-//! the formatted disk pages (`PAPX`/`CHPX`) and the style sheet, and inline pictures from
-//! the `Data` stream through `sprmCPicLocation`. Anything this reader cannot follow returns
-//! `None`, leaving the engine on the original file rather than showing a wrong page.
+//! Reads the main text story (cut at a first-pages boundary) plus the first section's odd
+//! header/footer stories through `super::ole::CompoundFile`; paragraph/character formatting
+//! comes from formatted disk pages (`PAPX`/`CHPX`) and the style sheet, inline pictures from
+//! the `Data` stream through `sprmCPicLocation` (0x6A03).
+//! CONTRACT: structural failures (OLE/FIB/CLX/PAPX/CHPX/picture decode/package write) return
+//! `None` (`false` from `to_minimal_docx`), leaving the original file to the engine; optional
+//! style/font/section/header-footer metadata falls back to defaults and unsupported
+//! characters/sprms are skipped rather than failing the document.
 
 use super::ole::CompoundFile;
 use super::opc::{escape_xml, package_budget};
@@ -17,11 +19,16 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+// FibBase fields at `WordDocument` byte offsets 0/2/10. CONTRACT: wIdent must be 0xA5EC,
+// nFib >= 0x00C0 (Word 97), fEncrypted clear; fWhichTblStm selects "1Table" else "0Table".
 const WORD_IDENT: u16 = 0xA5EC;
 const FIRST_WORD97_NFIB: u16 = 0x00C0;
 const F_ENCRYPTED: u16 = 0x0100;
 const F_WHICH_TBL_STM: u16 = 0x0200;
 
+// Indices into FibRgFcLcb97 `(fc, lcb)` pairs: 1 Stshf (styles), 6 PlcfSed (sections),
+// 12/13 PlcfBteChpx/Papx (FKP page tables), 15 SttbfFfn (fonts), 33 Clx (piece table);
+// pair 11 (PlcfHdd) is passed inline in `to_minimal_docx_inner`.
 const FIB_PAIR_STSHF: usize = 1;
 const FIB_PAIR_PLCF_SED: usize = 6;
 const FIB_PAIR_PLCF_BTE_CHPX: usize = 12;
@@ -29,22 +36,31 @@ const FIB_PAIR_PLCF_BTE_PAPX: usize = 13;
 const FIB_PAIR_STTBF_FFN: usize = 15;
 const FIB_PAIR_CLX: usize = 33;
 
+// UNIT: FKP pages are 512-byte `WordDocument` blocks addressed by 22-bit BTE page numbers;
+// MAX_TABLE_PART_BYTES caps each table-stream read, MAX_FKP_PAGES caps PLCF page entries.
 const FKP_SIZE: usize = 512;
 const MAX_FKP_PAGES: usize = 20_000;
 const MAX_TABLE_PART_BYTES: usize = 64 * 1024 * 1024;
 
-/// How many estimated pages of content to keep for the hover's first page.
+/// Height-estimate budget in pages for the cut; page boundaries (`page_break_before` and 0x0C)
+/// are counted separately and cut at 3 in `DocBuilder::finish_paragraph`.
 const PAGES_TO_KEEP: f32 = 3.0;
-/// Hard caps in case the layout estimate cannot make progress.
+/// Hard caps for layout/input that cannot make progress: kept paragraphs and kept chars
+/// (`feed_char` also caps pending at `MAX_KEPT_CHARS * 2`).
 const MAX_PARAGRAPHS: usize = 5_000;
 const MAX_KEPT_CHARS: usize = 100_000;
 
-/// Keep the first pages of a legacy `.doc` in a minimal `.docx` at `target`.
+/// Convert a legacy `.doc` to a first-pages minimal `.docx` at `target`.
+/// CONTRACT: returns false on unsupported/malformed input or package write failure; caller
+/// `src/engines/office_condense/mod.rs::prepare_for_hover` then removes target and uses the
+/// original source.
 pub(crate) fn to_minimal_docx(source: &Path, target: &Path) -> bool {
     to_minimal_docx_inner(source, target).is_some()
 }
 
 fn to_minimal_docx_inner(source: &Path, target: &Path) -> Option<()> {
+    // UNIT: FIB read is capped at 2048 bytes from WordDocument offset 0; the fixed 154-byte
+    // guard covers FibBase (32) + csw/rgW97 (2+28) + cslw/rgLw97 (2+88) + cbRgFcLcb (2).
     let mut cfb = CompoundFile::open(source)?;
     let word_len = cfb.stream_len("WordDocument")?;
     let fib_len = word_len.min(2048) as usize;
@@ -97,6 +113,7 @@ fn to_minimal_docx_inner(source: &Path, target: &Path) -> Option<()> {
         fib_shape.pair(&fib, FIB_PAIR_PLCF_SED)?,
     )
     .unwrap_or_default();
+    // FIB pair 11 = PlcfHdd; header/footer CP base is ccpText + ccpFtn.
     let header_footer = read_header_footer(
         &mut cfb,
         table_name,
@@ -119,6 +136,7 @@ fn to_minimal_docx_inner(source: &Path, target: &Path) -> Option<()> {
         fib_shape.pair(&fib, FIB_PAIR_PLCF_BTE_CHPX)?,
     )?;
 
+    // Style 0 (default paragraph style) gives document default font and half-point size.
     let default_char_props = resolve_paragraph_style(&styles, 0, &[]).1;
     let default_font = default_char_props.font.unwrap_or(0);
     let default_font_name = font_name(&fonts, default_font);
@@ -216,6 +234,10 @@ fn to_minimal_docx_inner(source: &Path, target: &Path) -> Option<()> {
 }
 
 /// The FIB variable arrays' offsets into the read FIB bytes.
+///
+/// UNIT: byte offsets from `WordDocument` byte 0. After 32-byte FibBase: `csw` u16 at 32,
+/// `rgW97` (csw*2 bytes), `cslw` u16, `rgLw97` (cslw*4 bytes), `cbRgFcLcb` u16, then `rgFcLcb97`
+/// `(fc: u32, lcb: u32)` pairs. `cslw > 5` guarantees `rgLw97[3]` (`ccpText`) and `[4]` (`ccpFtn`).
 struct FibLayout {
     rg_fc_lcb: usize,
     ccp_text: u32,
@@ -224,6 +246,7 @@ struct FibLayout {
 
 impl FibLayout {
     fn parse(fib: &[u8]) -> Option<Self> {
+        // csw/cslw/cbRgFcLcb are element counts; checked arithmetic rejects truncated arrays.
         let csw = u16_at(fib, 32)? as usize;
         let mut at = 34usize.checked_add(csw.checked_mul(2)?)?;
         let cslw = u16_at(fib, at)? as usize;
@@ -243,6 +266,7 @@ impl FibLayout {
         })
     }
 
+    /// Read `(fc, lcb)` pair `index`; bounds-checks the read FIB slice, not `cbRgFcLcb`.
     fn pair(&self, fib: &[u8], index: usize) -> Option<(u32, u32)> {
         let at = self.rg_fc_lcb.checked_add(index.checked_mul(8)?)?;
         let fc = u32_at(fib, at)?;
@@ -259,6 +283,8 @@ struct Piece {
     compressed: bool,
 }
 
+/// Read `lcb` bytes at `fc` from the table stream; zero-length part is empty `Some`; rejects
+/// allocations over `MAX_TABLE_PART_BYTES` and ranges past `table_len`.
 fn read_table_part(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -281,6 +307,11 @@ fn read_table_part(
     (bytes.len() == lcb).then_some(bytes)
 }
 
+/// Parse `Clx = Prc* Pcdt` into piece entries; Pcdt is tag 0x02 + u32 lcb + PlcPcd of `(n+1)`
+/// u32 CPs + n 8-byte PCDs (`(len-4) % 12 == 0`, n capped at 100,000).
+/// CONTRACT: malformed Prc/Pcdt/length returns None; returns an empty vec for `n == 0` (caller
+/// rejects it); PCD bytes +2..+6 are fcCompressed: bit 30 fCompressed, low 30 bits raw fc; stored
+/// `fc` is normalized to a `WordDocument` byte offset (raw fc / 2 when compressed, else raw fc).
 fn parse_clx(clx: &[u8]) -> Option<Vec<Piece>> {
     let mut at = 0usize;
     while clx.get(at) == Some(&0x01) {
@@ -310,6 +341,7 @@ fn parse_clx(clx: &[u8]) -> Option<Vec<Piece>> {
         if cp_end < cp_start {
             return None;
         }
+        // PCD is 8 bytes: flags u16, fcCompressed u32 at +2, prm u16.
         let pcd = 4 * (n + 1) + index * 8;
         let fc_compressed = u32_at(plc, pcd + 2)?;
         let compressed = fc_compressed & 0x4000_0000 != 0;
@@ -325,6 +357,7 @@ fn parse_clx(clx: &[u8]) -> Option<Vec<Piece>> {
 }
 
 /// A paragraph property run: `[fc_start, fc_end)` with its style index and direct sprms.
+/// UNIT: FC bounds are `WordDocument` byte offsets, not CPs; `grpprl` is raw sprm bytes.
 struct PapxRun {
     fc_start: u32,
     fc_end: u32,
@@ -332,13 +365,15 @@ struct PapxRun {
     grpprl: Vec<u8>,
 }
 
-/// A character property run.
+/// A character property run; FC bounds are `WordDocument` byte offsets, empty grpprl = none.
 struct ChpxRun {
     fc_start: u32,
     fc_end: u32,
     grpprl: Vec<u8>,
 }
 
+/// PAPX runs sorted by `fc_start`; `at(fc)` returns the preceding run only if it covers fc
+/// (malformed overlapping runs can shadow earlier ones).
 struct PapxIndex {
     runs: Vec<PapxRun>,
 }
@@ -351,6 +386,8 @@ impl PapxIndex {
     }
 }
 
+/// CHPX runs sorted by `fc_start`; `run_index_at(fc)` returns the preceding run's index and
+/// grpprl when that run covers fc.
 struct ChpxIndex {
     runs: Vec<ChpxRun>,
 }
@@ -364,6 +401,12 @@ impl ChpxIndex {
     }
 }
 
+/// Read `PlcfBtePapx` (FIB pair 13): `(n+1)` u32 FCs + n u32 BTE page numbers (low 22 bits);
+/// page number selects the 512-byte FKP at `pn * FKP_SIZE` in `WordDocument`.
+/// FKP: last byte `crun`; `crun+1` u32 FCs; `crun` 13-byte BX entries whose first byte is the
+/// PAPX word offset (*2); requires `4*(crun+1)+13*crun <= 511`. Bad/zero offsets, bad PAPX skipped.
+/// CONTRACT: empty PLC gives empty index; malformed non-empty PLC length or n > MAX_FKP_PAGES
+/// returns None; output sorted by `fc_start`.
 fn read_papx_index(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -418,6 +461,9 @@ fn read_papx_index(
     Some(PapxIndex { runs })
 }
 
+/// Decode one PAPX at word offset `at` (already *2) in an FKP page.
+/// UNIT: body starts at `at+2` with length `2*next_byte` when `cb == 0`, else at `at+1` with
+/// length `2*cb - 1`; body = u16 `istd` + grpprl. None on missing/short body or istd.
 fn papx_in_fkp(page: &[u8], at: usize) -> Option<(u16, &[u8])> {
     let cb = *page.get(at)? as usize;
     let (start, len) = if cb == 0 {
@@ -430,6 +476,11 @@ fn papx_in_fkp(page: &[u8], at: usize) -> Option<(u16, &[u8])> {
     Some((istd, &body[2..]))
 }
 
+/// Read `PlcfBteChpx` (FIB pair 12): same PLC/FKP page addressing as `read_papx_index`; CHPX FKP
+/// has `crun` 1-byte word offsets after `crun+1` FCs (`4*(crun+1)+crun <= 511`).
+/// At `offset*2`: 1-byte `cb` + `cb` grpprl bytes; zero/OOB offset or truncated body records an
+/// empty grpprl. CONTRACT: empty PLC gives empty index; malformed non-empty PLC length or
+/// n > MAX_FKP_PAGES returns None; output sorted by `fc_start`.
 fn read_chpx_index(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -484,6 +535,9 @@ fn read_chpx_index(
     Some(ChpxIndex { runs })
 }
 
+/// One STD record from STSHF: `stk` style kind (1 paragraph, 2 character), `base` istd parent
+/// (`0x0FFF` = no parent), and `papx`/`chpx` UPX grpprls. `Default` is the malformed-record
+/// placeholder (`base == 0`).
 #[derive(Clone, Default)]
 struct Style {
     stk: u8,
@@ -492,6 +546,15 @@ struct Style {
     chpx: Vec<u8>,
 }
 
+/// Parse STSHF (FIB pair 1): u16 cbStshi; Stshi (`cstd` u16, `cbSTDBaseInFile` u16, ...);
+/// `cstd` records each u16 cbStd + STD bytes.
+/// STD: `cb_base` base bytes; bitfield2 at +2 (`stk` low nibble, `base` bits 4..16), bitfield3
+/// at +4 (`cupx` low nibble); XstzName = u16 cch + cch UTF-16LE units + u16 NUL; then `cupx`
+/// UPX records (u16 len + bytes). Paragraph (stk=1) UPX0 = 2-byte istd + PAPX, UPX1 = CHPX;
+/// character (stk=2) UPX0 = CHPX; extra/unknown UPX ignored.
+/// CONTRACT: None on truncated STSHF/STD bytes, cstd > 4096, or cb_base outside 10..=256; STD
+/// shorter than cb_base or whose UPX start exceeds the record becomes `Style::default()`;
+/// truncated UPX list stops that style.
 fn read_styles(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -525,7 +588,7 @@ fn read_styles(
         let cupx = (bitfield3 & 0x000F) as usize;
         let cch = u16_at(std_bytes, cb_base)? as usize;
         let name_end = cb_base.checked_add(2)?.checked_add(cch.checked_mul(2)?)?;
-        // XstzName ends in a 16-bit NUL.
+        // XstzName = cch UTF-16 code units + u16 NUL; UPX records follow the NUL.
         let mut upx_at = name_end.checked_add(2)?;
         if upx_at > std_bytes.len() {
             styles.push(Style::default());
@@ -560,6 +623,9 @@ fn read_styles(
     Some(styles)
 }
 
+/// Read STTBF (FIB pair 15): u16 count at byte 0 (rejected if > 1024), entries start at byte 4;
+/// each FFN is 1-byte cbFfn + cbFfn bytes, font name NUL-terminated UTF-16LE from FFN offset 39
+/// (decoded lossily). Any truncated entry returns None (caller defaults to empty fonts).
 fn read_font_names(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -594,6 +660,7 @@ fn read_font_names(
     Some(names)
 }
 
+/// Font index lookup; missing or empty name falls back to "Times New Roman".
 fn font_name(fonts: &[String], index: u16) -> String {
     fonts
         .get(index as usize)
@@ -602,6 +669,9 @@ fn font_name(fonts: &[String], index: u16) -> String {
         .unwrap_or_else(|| "Times New Roman".to_owned())
 }
 
+/// Section geometry in twips (1/1440 inch) from SEPX sprm operands.
+/// Defaults: Letter 12240x15840 twips, 1440-twip (1 in) margins, gutter 0, footer distance
+/// 720 twips (0.5 in); `content_height` floors usable text height at 720 twips.
 #[derive(Clone)]
 struct SectionProps {
     page_width: u32,
@@ -639,6 +709,11 @@ impl SectionProps {
     }
 }
 
+/// Read first section from PLCF of SED (FIB pair 6): `(n+1)` u32 CPs then n 12-byte SEDs;
+/// first SED starts at `4*(n+1)` with i32 `fcSepx` at +2. At `fcSepx`: u16 cb + cb-byte
+/// grpprl; operands are twips (see `SectionProps` defaults).
+/// CONTRACT: table-read failure returns None; missing/short PLC, negative fcSepx, cb 0 or >4096,
+/// or zero page width/height falls back to `SectionProps::default()`.
 fn read_section_props(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -730,8 +805,12 @@ fn section_xml(section: &SectionProps, has_header: bool, has_footer: bool) -> St
     xml
 }
 
-/// Walk one `grpprl`, passing each sprm and its operand. The operand size is encoded in the
-/// sprm's `spra`; a variable-size operand starts with its length byte (except `sprmTDefTable`).
+/// Walk one `grpprl`, passing each sprm and its operand. Operand length comes from `spra`
+/// (bits 13..=15): 0/1 -> 1 byte, 2/4/5 -> 2, 3 -> 4, 7 -> 3. `spra == 6` operands are variable:
+/// usually a 1-byte `cb` followed by `cb` bytes; `sprmTDefTable` (0xD608) instead has a 2-byte
+/// `cb` and yields `cb.saturating_sub(1)` operand bytes.
+/// CONTRACT: stops silently at the first truncated sprm/length/operand; earlier visited sprms stay
+/// applied.
 fn for_each_sprm(grpprl: &[u8], mut visit: impl FnMut(u16, &[u8])) {
     let mut at = 0usize;
     while at + 2 <= grpprl.len() {
@@ -767,6 +846,12 @@ fn for_each_sprm(grpprl: &[u8], mut visit: impl FnMut(u16, &[u8])) {
     }
 }
 
+/// Paragraph properties resolved from PAPX sprms.
+/// UNIT: indents/spacing in twips; `first_line < 0` becomes `w:hanging`; `line_spacing` from
+/// sprmPDyaLine 0x6412 is `(dya, mult)`: when dya > 0, mult != 0 means auto multiple
+/// (`base_line * dya / 240` for estimation; `w:lineRule="auto"` with dya in XML), mult == 0
+/// means exact twips (`w:lineRule="exact"`). `jc`: 1 center, 2 right, 3..=5 both, 6 distribute.
+/// `in_table` (0x2416) and `row_end`/sprmPFTtp (0x2417) gate the mid-table cut.
 #[derive(Clone, Default)]
 struct ParagraphProps {
     jc: u8,
@@ -783,6 +868,10 @@ struct ParagraphProps {
     row_end: bool,
 }
 
+/// Character properties resolved from CHPX/style sprms.
+/// UNIT: `size` half-points (default 24 = 12 pt; `w:sz` value); `color` is 0x00BBGGRR from
+/// sprmCCv 0x6870 (low byte red, emitted RRGGBB); `picture` is a byte offset into `Data`
+/// (sprmCPicLocation 0x6A03); `vert_align` 1 superscript / 2 subscript / 0 baseline.
 #[derive(Clone)]
 struct CharProps {
     font: Option<u16>,
@@ -820,6 +909,7 @@ impl Default for CharProps {
     }
 }
 
+/// CONTRACT: toggle operand 0 clears, 1 sets, 0x81 flips; empty/other leaves unchanged.
 fn apply_toggle(current: &mut bool, operand: &[u8]) {
     match operand.first() {
         Some(0) => *current = false,
@@ -829,6 +919,7 @@ fn apply_toggle(current: &mut bool, operand: &[u8]) {
     }
 }
 
+/// Apply paragraph sprms in order; unknown/malformed sprms ignored by `for_each_sprm`.
 fn apply_paragraph_sprms(props: &mut ParagraphProps, grpprl: &[u8]) {
     for_each_sprm(grpprl, |sprm, operand| match sprm {
         0x2403 | 0x2461 if !operand.is_empty() => props.jc = operand[0],
@@ -861,11 +952,13 @@ fn apply_paragraph_sprms(props: &mut ParagraphProps, grpprl: &[u8]) {
         _ => {}
     });
     if props.in_table && !props.row_end {
-        // A table cell paragraph still carries its own row-end mark elsewhere; keeping
-        // `in_table` alone is enough for the cut to wait for the row-end paragraph.
+        // No-op: `DocBuilder::finish_paragraph` cuts only when `!in_table || row_end`, so an
+        // in-table cell paragraph never ends extraction before its row-end (sprmPFTtp) mark.
     }
 }
 
+/// Apply character sprms in order; toggles via `apply_toggle`, size clamped >= 2 half-points,
+/// 0x6A03 records the `Data` offset, 0x4A30 records the character style index.
 fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
     for_each_sprm(grpprl, |sprm, operand| match sprm {
         0x0835 => apply_toggle(&mut props.bold, operand),
@@ -905,6 +998,8 @@ fn apply_char_sprms(props: &mut CharProps, grpprl: &[u8]) {
     });
 }
 
+/// Style indices from root to `istd` following `base` links; stops on out-of-range/cycle,
+/// `0x0FFF` no-parent sentinel, or 32-link cap; returned chain is ordered root -> leaf.
 fn style_chain(styles: &[Style], istd: u16) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut current = Some(istd);
@@ -923,6 +1018,8 @@ fn style_chain(styles: &[Style], istd: u16) -> Vec<usize> {
     chain
 }
 
+/// Resolve `(paragraph, char_base)`: style 0 defaults (if paragraph style and not already in
+/// chain), then style chain root -> leaf, then direct PAPX sprms last so direct overrides.
 fn resolve_paragraph_style(
     styles: &[Style],
     istd: u16,
@@ -943,6 +1040,8 @@ fn resolve_paragraph_style(
     (paragraph, character)
 }
 
+/// Resolve char props from paragraph base: last direct sprmCIstd (0x4A30) selects a character
+/// style chain applied first, then direct sprms are applied last so direct overrides style.
 fn resolve_char_props(styles: &[Style], paragraph_base: &CharProps, direct: &[u8]) -> CharProps {
     let mut props = paragraph_base.clone();
     let mut char_style = None;
@@ -960,7 +1059,8 @@ fn resolve_char_props(styles: &[Style], paragraph_base: &CharProps, direct: &[u8
     props
 }
 
-/// One embedded image in the minimal package.
+/// One embedded image in the minimal package; numbering is 1-based (`rIdImg{n}`,
+/// `image{n}.{ext}`, target `media/image{n}.{ext}`), matching `minimal::document_relationships`.
 struct EmbeddedImage {
     rel_id: String,
     target: String,
@@ -969,7 +1069,12 @@ struct EmbeddedImage {
     bytes: Vec<u8>,
 }
 
-/// The state that assembles paragraphs, pictures and the cut while reading the main story.
+/// State assembling paragraphs, pictures, fields and the first-pages cut while reading the story.
+///
+/// INVARIANT: `field_stack` spans paragraph marks (fields can wrap paragraphs); each entry is
+/// false until its 0x14 separator, and any false entry suppresses text as field instruction.
+/// `pending` holds `(char, WordDocument byte FC)` for the open paragraph; `pictures` caches Data
+/// offset -> decoded picture or None (parse/budget failure) for the whole document.
 struct DocBuilder<'a> {
     cfb: &'a mut CompoundFile,
     styles: &'a [Style],
@@ -994,6 +1099,8 @@ struct DocBuilder<'a> {
 
 impl DocBuilder<'_> {
     fn finish_paragraph(&mut self, mark_fc: u32) -> Option<()> {
+        // GOTCHA: paragraph style/props and mark formatting are keyed by the paragraph mark's
+        // WordDocument byte FC (`mark_fc`), not by CP; missing PAPX falls back to style 0.
         let (paragraph_props, paragraph_char_base) = match self.papx.at(mark_fc) {
             Some(run) => resolve_paragraph_style(self.styles, run.istd, &run.grpprl),
             None => resolve_paragraph_style(self.styles, 0, &[]),
@@ -1020,8 +1127,9 @@ impl DocBuilder<'_> {
         let mut pending_text = String::new();
 
         for (ch, fc) in chars {
-            // Field instructions are hidden; a field's result (after the separator) is
-            // ordinary visible text.
+            // Fields: 0x13 begin pushes false (instruction), 0x14 separator sets last true
+            // (result visible), 0x15 end pops; any open field still false suppresses chars.
+            // INVARIANT: `field_stack` persists across paragraph marks, not reset per paragraph.
             match ch {
                 '\u{13}' => {
                     self.field_stack.push(false);
@@ -1043,6 +1151,8 @@ impl DocBuilder<'_> {
                     }
                 }
             }
+            // 0x01 = inline picture anchor; resolved sprmCPicLocation (0x6A03) gives the Data
+            // offset. No sprm -> skipped; unresolved offset sets `failed` and aborts conversion.
             if ch == '\u{01}' {
                 flush_current_run(
                     &mut runs_xml,
@@ -1118,6 +1228,8 @@ impl DocBuilder<'_> {
                 .unwrap_or(paragraph_char_base.size);
             max_size = max_size.max(props_size);
 
+            // GOTCHA: the `ch if ch < ' '` arm below shadows the later `'\u{1E}'` arm, so 0x1E is
+            // dropped as a control char instead of emitting U+2011; 0x1F is dropped too.
             match ch {
                 '\u{0B}' => {
                     flush_text_into(&mut pending_text, &mut current_run.as_mut()?.2);
@@ -1168,8 +1280,8 @@ impl DocBuilder<'_> {
         xml.push_str("</w:p>");
         self.paragraphs.push(xml);
 
-        // Estimate the paragraph's height to find roughly where pages end. A page holds
-        // many ordinary paragraphs; over-extracting is always preferable to cutting page 1.
+        // Heuristic page height in twips: average glyph width = max(font_pt * 10, 40), default
+        // line = max_size(half-pt) * 12 (1.2 * pt * 20); tab was counted as 4 chars above.
         let font_points = max_size as f32 / 2.0;
         let character_width = (font_points * 10.0).max(40.0);
         let usable_width = (self.section.page_width as f32
@@ -1189,6 +1301,8 @@ impl DocBuilder<'_> {
         self.estimated_height +=
             paragraph_props.before as f32 + paragraph_props.after as f32 + lines * line_height;
 
+        // Cut when 3 page boundaries (hard-coded, independent of PAGES_TO_KEEP), height budget,
+        // or hard caps trip; `done` waits for a non-table paragraph or row_end so rows stay whole.
         if self.page_boundaries >= 3
             || self.estimated_height >= self.section.content_height() * PAGES_TO_KEEP
             || self.paragraphs.len() >= MAX_PARAGRAPHS
@@ -1202,6 +1316,10 @@ impl DocBuilder<'_> {
         Some(())
     }
 
+    /// Decode/cache `Data` picture at byte offset; `media_budget` is charged once per unique
+    /// offset on first success (cache is `offset -> Option`). Repeat references reuse bytes
+    /// without recharging, though each 0x01 placeholder still emits its own media part.
+    /// Returns None if `Data` is absent, parsing fails, or budget would be exceeded.
     fn picture_at(&mut self, offset: u32) -> Option<PictureBytes> {
         if let Some(cached) = self.pictures.get(&offset) {
             return cached.clone();
@@ -1253,8 +1371,9 @@ fn flush_text_into(pending_text: &mut String, content: &mut String) {
 }
 
 fn run_properties_xml(props: &CharProps, fonts: &[String]) -> String {
-    // Size is always written so a synthetic run carries the original formatting even
-    // where the style sheet's defaults differ from the engine's.
+    // WHY: w:sz/w:szCs are emitted unconditionally (half-points, default 24 = 12 pt) so runs
+    // keep original size even when the renderer's defaults differ from the source style sheet.
+    // UNIT: `color` is 0x00BBGGRR (low byte red) and is emitted as RRGGBB.
     let mut xml = String::from("<w:rPr>");
     if let Some(font_index) = props.font {
         let name = font_name(fonts, font_index);
@@ -1369,8 +1488,15 @@ struct HeaderFooter {
     footer: Option<String>,
 }
 
-/// Read the first section's odd header and footer stories from `PlcfHdd`, converting the
-/// simple text and `PAGE` fields they carry into minimal header/footer parts.
+/// Read the first section's odd header/footer stories from `PlcfHdd` (FIB pair 11) into
+/// minimal header/footer XML parts.
+/// PlcfHdd aCP layout: first 6 stories are footnote/endnote separators; section 1's six stories
+/// are even header (6), odd header (7), even footer (8), odd footer (9), first header (10),
+/// first footer (11). Reads CP[7]..CP[8] (header) and CP[9]..CP[10] (footer) offset by
+/// `story_start` (main text + footnote CPs).
+/// CONTRACT: table-read failure returns None (caller defaults empty); PLC shorter than 11 CPs
+/// returns empty HeaderFooter; `read_story_chars` failure is treated as empty; `story_xml` None
+/// omits that part.
 fn read_header_footer(
     cfb: &mut CompoundFile,
     table_name: &str,
@@ -1419,6 +1545,10 @@ fn read_header_footer(
     Some(out)
 }
 
+/// Extract `(char, WordDocument byte FC)` for CP range `[from_cp, to_cp)` across `pieces`.
+/// UNIT: compressed piece = 1 byte/CP decoded by `windows_1252`; uncompressed = UTF-16LE code
+/// units decoded independently (no surrogate-pair assembly, so non-BMP -> U+FFFD per unit).
+/// CONTRACT: None on truncated read or accumulated output > 16,384 before a later piece.
 fn read_story_chars(
     cfb: &mut CompoundFile,
     pieces: &[Piece],
@@ -1466,6 +1596,11 @@ struct StoryField {
     in_result: bool,
 }
 
+/// Render header/footer chars as one `<w:p>` (footer centered); strips paragraph/control marks,
+/// emits tabs, and interprets field begin 0x13 / separator 0x14 / end 0x15.
+/// GOTCHA: any field whose uppercased instruction contains "PAGE" (so NUMPAGES too) becomes a
+/// literal PAGE field with result 1; other fields emit trimmed result. All paragraph marks are
+/// dropped, collapsing a multi-paragraph story into one paragraph. None when no content.
 fn story_xml(chars: &[(char, u32)], centered: bool) -> Option<String> {
     let mut content = String::new();
     let mut pending_text = String::new();
@@ -1574,7 +1709,8 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
         }
         let take_chars = (piece.cp_end.min(ccp_text) - cursor_cp) as usize;
         let width = if piece.compressed { 1 } else { 2 };
-        // Read a bounded chunk so a huge piece is never loaded whole.
+        // Read a bounded chunk so a huge piece is never loaded whole; width is 1 byte per CP
+        // for compressed pieces and 2 for UTF-16LE.
         let chunk_chars = take_chars.min(16_384);
         let byte_len = chunk_chars.checked_mul(width)?;
         let fc = piece.fc as usize + cursor_fc_offset * width;
@@ -1585,6 +1721,9 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
             return None;
         }
 
+        // UNIT: `char_fc` is the WordDocument byte FC used for CHPX/PAPX lookup (surrogate pair
+        // uses high unit's FC). GOTCHA: chunks split at 16,384 code units, so a pair straddling
+        // the boundary becomes two U+FFFD; compressed pieces decode 1 byte/CP via cp1252.
         if piece.compressed {
             for (index, &byte) in bytes.iter().enumerate().take(chunk_chars) {
                 let ch = windows_1252(byte);
@@ -1631,6 +1770,8 @@ fn read_main_story(builder: &mut DocBuilder<'_>, pieces: &[Piece], ccp_text: u32
     Some(())
 }
 
+/// Buffer `(ch, fc)`; `\r` and cell mark `\u{07}` close the paragraph via `finish_paragraph`.
+/// Hard-fails (`failed = true`) once pending exceeds `MAX_KEPT_CHARS * 2` without a mark.
 fn feed_char(builder: &mut DocBuilder<'_>, ch: char, fc: u32) -> Option<()> {
     if ch == '\r' || ch == '\u{07}' {
         builder.finish_paragraph(fc)?;
@@ -1643,6 +1784,8 @@ fn feed_char(builder: &mut DocBuilder<'_>, ch: char, fc: u32) -> Option<()> {
     Some(())
 }
 
+/// Decode one cp1252 byte: 0x80..=0x9F uses the Windows-1252 table (undefined slots
+/// 0x81/0x8D/0x8F/0x90/0x9D map to C1 controls U+0081/etc.), other bytes map 1:1 to Unicode.
 fn windows_1252(byte: u8) -> char {
     const HIGH: [char; 32] = [
         '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
@@ -1657,6 +1800,8 @@ fn windows_1252(byte: u8) -> char {
     }
 }
 
+/// Decoded inline picture bytes, output extension (`jpg`/`png`/`gif`/`tif`), and EMU display
+/// size (`cx`, `cy`; 1 twip = 635 EMU).
 #[derive(Clone)]
 struct PictureBytes {
     bytes: Vec<u8>,
@@ -1665,6 +1810,11 @@ struct PictureBytes {
     cy: u32,
 }
 
+/// Read a PICF/BLIP picture from `Data` stream at byte `offset`: u32 lcb at +0 (record size,
+/// at least 8 and <= `package_budget`), u16 cbHeader at +4, u16 mm at +6; mm == 0x0066 skips a
+/// Pascal name byte+bytes after cbHeader; then searches OfficeArt records for an inline BLIP.
+/// CONTRACT: None on short/malformed header, oversized lcb, truncated stream, or no supported
+/// inline BLIP; delayed BLIPs in another stream are not followed.
 fn read_picture(cfb: &mut CompoundFile, offset: u32) -> Option<PictureBytes> {
     let header = cfb.read_stream_range("Data", u64::from(offset), 8)?;
     if header.len() < 8 {
@@ -1692,9 +1842,11 @@ fn read_picture(cfb: &mut CompoundFile, offset: u32) -> Option<PictureBytes> {
     Some(with_goal_size(picture, &data))
 }
 
-/// Give a picture the display size its PICF goal asks for: `PICMID.dxaGoal`/`dyaGoal` in
-/// twips scaled by `mx`/`my` in thousandths of a percent. A picture with no usable goal
-/// falls back to its pixel size at 96 DPI.
+/// Set EMU display size from PICMID: i16 `dxaGoal`/`dyaGoal` are twips at record +28/+30,
+/// scaled by u16 `mx`/`my` at +32/+34 in tenths of a percent (1000 = 100% = 1.0, clamped
+/// 0.01..=100.0; non-positive -> 1.0). If either scaled goal is <= 1 twip, both fall back to
+/// image pixel size at 96 DPI (15 twips/px), default 96x96 px.
+/// UNIT: output EMU = twips * 635 (min 9525 EMU = 1 px at 96 DPI).
 fn with_goal_size(mut picture: PictureBytes, data: &[u8]) -> PictureBytes {
     let goal_width = i16_at(data, 28).unwrap_or(0) as f32;
     let goal_height = i16_at(data, 30).unwrap_or(0) as f32;
@@ -1720,6 +1872,9 @@ fn with_goal_size(mut picture: PictureBytes, data: &[u8]) -> PictureBytes {
     picture
 }
 
+/// Walk OfficeArt records `[u16 verInstance, u16 fbt, u32 cb]`: recurse into containers
+/// 0xF000..=0xF004, decode `0xF007` FBSE payloads, skip others; depth cap 8; first BLIP wins.
+/// CONTRACT: malformed/truncated record ends the search (None); `version_instance` ignored here.
 fn find_fbse_picture(
     data: &[u8],
     mut at: usize,
@@ -1753,16 +1908,23 @@ fn find_fbse_picture(
     None
 }
 
+/// Extract inline BLIP from FBSE payload: cbName byte at payload+33, BLIP starts at
+/// payload+36+cbName; missing name byte/out-of-range returns None.
+/// GOTCHA: delayed blip lives in another stream (Word's main stream) and is not followed.
 fn blip_in_fbse(data: &[u8], start: usize, end: usize) -> Option<PictureBytes> {
     let name_len = *data.get(start + 33)? as usize;
     let inline = start.checked_add(36 + name_len)?;
     if inline < end {
         return blip_at(data, inline, end);
     }
-    // A delayed blip lives in another stream (Word's main stream); not followed here.
     None
 }
 
+/// Decode OfficeArt BLIP record at `at` (`u16 verInstance`, `u16 fbt`, `u32 cb`); `instance =
+/// verInstance >> 4`. Supported `(fbt, instance & !1)`: jpg {0xF01D,0xF02A} x {0x46A,0x6E2},
+/// png (0xF01E,0x6E0), tif (0xF029,0x6E4); others None. Payload skips 16-byte UID + optional
+/// 16-byte second UID (instance & 1) + 1 tag byte. A png-labelled payload starting "GIF8" is
+/// relabeled gif.
 fn blip_at(data: &[u8], at: usize, limit: usize) -> Option<PictureBytes> {
     if at + 8 > limit {
         return None;
@@ -1800,6 +1962,8 @@ fn blip_at(data: &[u8], at: usize, limit: usize) -> Option<PictureBytes> {
     })
 }
 
+/// Pixel dimensions from PNG IHDR (BE u32 at +16/+20), GIF screen descriptor (LE u16 at
+/// +6/+8), or JPEG SOF; None for unsupported/short/invalid. TIFF is not parsed.
 fn image_dimensions(bytes: &[u8], extension: &str) -> Option<(u32, u32)> {
     match extension {
         "png" if bytes.len() >= 24 => {
@@ -1817,6 +1981,8 @@ fn image_dimensions(bytes: &[u8], extension: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// Find first JPEG SOF marker (C0..CF except C4/C8/CC): segment payload is precision u8 at +2,
+/// height BE at +3, width BE at +5; segments advance by their 2-byte big-endian length.
 fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let mut at = 2usize;
     while at + 4 <= bytes.len() {
@@ -1863,6 +2029,9 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Zip `entries` deflated into temp path `target.with_extension("writing")`, then rename to
+/// `target`. CONTRACT: rejects total uncompressed bytes > package_budget() before touching
+/// target; temp file removed on failure; existing target unchanged unless rename succeeds.
 fn write_minimal_package(target: &Path, entries: &[(String, Vec<u8>)]) -> Option<()> {
     let total: u64 = entries.iter().try_fold(0u64, |total, (_, bytes)| {
         total.checked_add(bytes.len() as u64)
@@ -1891,6 +2060,7 @@ fn write_minimal_package(target: &Path, entries: &[(String, Vec<u8>)]) -> Option
     result
 }
 
+// Little-endian bounded readers for FIB/table fields; None when any byte is out of range.
 fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
     data.get(offset..offset + 2)
         .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))

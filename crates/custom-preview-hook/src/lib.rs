@@ -1,8 +1,11 @@
-//! Companion Win32 hook DLL for `CustomCaptureTechnique::InProcessHook`.
+//! Companion Win32 hook DLL for `CustomCaptureTechnique::InProcessHook` and `CustomPlacement::Hook`.
 //!
-//! Runs inside the target preview process via thread-specific `WH_CBT` + `WH_CALLWNDPROC` hooks,
-//! applying legal in-process `DWMWA_CLOAK` and synchronous `WM_WINDOWPOSCHANGING` rect locking.
-//! Zero third-party dependencies; 100% MIT-licensed.
+//! Host `src/ui/preview_window/custom_preview.rs` loads it and registers its exports as
+//! thread-specific `WH_CBT` + `WH_CALLWNDPROC` hook callbacks; `rhp_callwnd_proc` also installs
+//! `rhp_subclass_proc` via `SetWindowSubclass` for in-process `DWMWA_CLOAK` and synchronous
+//! rect locking on `WM_WINDOWPOSCHANGING` / `WM_WINDOWPOSCHANGED`. Per-PID state is mapped from
+//! `Local\RhpCustomPreviewHook_<pid>`.
+//! Zero third-party dependencies; crate license MIT.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -11,6 +14,10 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 
+// CONTRACT: ABI with host `src/ui/preview_window/custom_preview.rs`; values must match its
+// constants and `sh_forced_mode` / `z_order_mode_for` mappings. `CMD_*` values arrive in WPARAM
+// of the host-registered control message (`HOOK_CONTROL_MSG_NAME`, "RhpCustomPreviewHookControl"),
+// whose window-message id is stored in `HookSharedState::uncloak_msg`.
 pub const HOOK_MAGIC: u32 = 0x5248_5048;
 pub const HOOK_VERSION: u32 = 1;
 pub const CMD_UNCLOAK: usize = 1;
@@ -22,6 +29,7 @@ pub const ZORDER_BOTTOM: u8 = 0;
 pub const ZORDER_TOPMOST: u8 = 1;
 pub const ZORDER_KEEP: u8 = 2;
 
+// forced_placement values mirror host `sh_forced_mode`: 0 = FollowTray, 1 = Forced, 2 = Hook.
 const FORCED_OUT_OF_PROC: u8 = 1;
 const FORCED_HOOK: u8 = 2;
 
@@ -81,6 +89,15 @@ const SWP_NOOWNERZORDER: u32 = 0x0200;
 
 const DWMWA_CLOAK: u32 = 13;
 
+/// Per-PID shared state mapped from `Local\RhpCustomPreviewHook_<pid>`.
+///
+/// CONTRACT: ABI mirrors host `src/ui/preview_window/custom_preview.rs::HookSharedState`
+/// (`#[repr(C)]`, 56 bytes on x64; `forced_placement` at offset 52, `z_order_mode` at 53; host
+/// tests assert size/offsets). Header fields (`magic`, `version`, `target_pid`, `uncloak_msg`)
+/// are written by the host when it creates/initializes the mapping, before hooks attach; all
+/// remaining fields are cross-process atomics.
+/// GOTCHA: no compile-time cross-crate layout check; width/order changes require the host struct
+/// and its assertions to change together.
 #[repr(C)]
 pub struct HookSharedState {
     pub magic: u32,
@@ -99,6 +116,8 @@ pub struct HookSharedState {
     pub z_order_mode: AtomicU8,
 }
 
+// Hand-written Win32 FFI mirrors below; keep field order/types aligned with the Windows headers
+// (`#[repr(C)]` on every struct).
 #[repr(C)]
 struct Point {
     x: i32,
@@ -238,12 +257,19 @@ extern "system" {
     fn DefSubclassProc(hwnd: isize, u_msg: u32, wparam: usize, lparam: isize) -> isize;
 }
 
-// 0 = uninit, 1 = initializing, 2 = initialized
+// SHM_INIT: 0 = uninit/no mapping, 1 = one caller initializing, 2 = settled (mapped or rejected;
+// sticky for process lifetime except `DllMain` explicit-unload reset to 0).
+// INVARIANT: SHM_HANDLE/SHM_PTR are published with Release before SHM_INIT becomes 2; readers
+// load SHM_INIT Acquire then SHM_PTR Acquire. Callers observing 1 return None without spinning;
+// a later callback sees settled state.
 static SHM_INIT: AtomicU32 = AtomicU32::new(0);
 static SHM_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static SHM_PTR: AtomicPtr<HookSharedState> = AtomicPtr::new(ptr::null_mut());
 
-/// Format `Local\RhpCustomPreviewHook_<pid>\0` into a stack UTF-16 buffer (no heap alloc).
+/// Format `Local\RhpCustomPreviewHook_<pid>\0` into a stack UTF-16LE buffer (no heap allocation).
+///
+/// CONTRACT: `buf` must hold at least 38 code units (27-byte prefix + 10 digits + NUL); ASCII
+/// bytes are widened to UTF-16 and the trailing NUL is always written.
 fn format_shm_name(pid: u32, buf: &mut [u16; 64]) {
     const PREFIX: &[u8] = b"Local\\RhpCustomPreviewHook_";
     let mut idx = 0usize;
@@ -272,7 +298,16 @@ fn format_shm_name(pid: u32, buf: &mut [u16; 64]) {
     buf[idx] = 0;
 }
 
-/// Map per-PID shared state once; returns `None` immediately for any non-target process.
+/// Lazily map and validate this process's per-PID shared state once; cached for process lifetime.
+///
+/// Returns `None` when no mapping exists for this pid or its header fails
+/// `HOOK_MAGIC`/`HOOK_VERSION`/`target_pid` validation (bad mapping is unmapped and closed).
+/// Concurrent callers that lose or arrive during initialization return `None` instead of waiting.
+///
+/// # Safety
+/// Valid only while this DLL remains loaded: the returned reference points into a mapping that
+/// `DllMain(DLL_PROCESS_DETACH)` unmaps on explicit unload. Do not retain it across DLL unload or
+/// call concurrently with explicit unload.
 #[inline]
 unsafe fn shared_state() -> Option<&'static HookSharedState> {
     let state = SHM_INIT.load(Ordering::Acquire);
@@ -320,6 +355,10 @@ unsafe fn shared_state() -> Option<&'static HookSharedState> {
     None
 }
 
+// Per-thread recursion guard for `enforce_locked_rect_now`: set while its own
+// `SetWindowPlacement`/`SetWindowPos` calls generate nested WndProc messages, and checked by
+// nested `enforce_locked_rect_now`/`CMD_ENFORCE_NOW`/`WM_WINDOWPOSCHANGED`/`WM_SHOWWINDOW`.
+// `EnforceGuard::drop` clears it on every return path.
 std::thread_local! {
     static IN_ENFORCE: Cell<bool> = const { Cell::new(false) };
 }
@@ -331,6 +370,9 @@ impl Drop for EnforceGuard {
     }
 }
 
+// Eligibility predicate shared by CBT/subclass filtering: rejects `GetParent != 0`, WS_CHILD,
+// and WS_EX_TOOLWINDOW; an owned window (GW_OWNER != 0) passes only when
+// `forced_placement == FORCED_HOOK` and its owner is not visible.
 #[inline]
 unsafe fn is_top_level_for_mode(state: &HookSharedState, hwnd: isize) -> bool {
     if hwnd == 0 || unsafe { GetParent(hwnd) } != 0 {
@@ -367,6 +409,11 @@ unsafe fn is_captured_or_top_level(state: &HookSharedState, hwnd: isize) -> bool
         || unsafe { is_top_level_for_mode(state, hwnd) }
 }
 
+/// Force a `WINDOWPOS` to the shared rect/z-order while `rect_locked == 1`; no-op for null `wp`
+/// or unlocked state. Always sets x/y, clears `SWP_NOMOVE` + `SWP_NOACTIVATE`; writes cx/cy and
+/// clears `SWP_NOSIZE` only when both w,h > 0. `ZORDER_TOPMOST` inserts `HWND_TOPMOST` and clears
+/// `SWP_NOZORDER`; `ZORDER_KEEP` sets `SWP_NOZORDER`; any other value inserts `HWND_BOTTOM` and
+/// clears `SWP_NOZORDER`.
 #[inline]
 unsafe fn apply_locked_window_pos(state: &HookSharedState, wp: *mut WindowPos) {
     if wp.is_null() || state.rect_locked.load(Ordering::Acquire) != 1 {
@@ -400,6 +447,8 @@ unsafe fn apply_locked_window_pos(state: &HookSharedState, wp: *mut WindowPos) {
     }
 }
 
+/// True when `GetWindowRect(hwnd)` equals locked x/y (and size when both w,h > 0) and the window
+/// is neither maximized nor minimized; a failed `GetWindowRect` returns false.
 #[inline]
 unsafe fn rect_matches_locked(hwnd: isize, state: &HookSharedState) -> bool {
     let x = state.x.load(Ordering::Acquire);
@@ -424,6 +473,13 @@ unsafe fn rect_matches_locked(hwnd: isize, state: &HookSharedState) -> bool {
     (unsafe { IsZoomed(hwnd) }) == 0 && (unsafe { IsIconic(hwnd) }) == 0
 }
 
+/// Synchronously place `hwnd` at the locked rect/z-order without activation; no-op unless
+/// `hwnd != 0` and `rect_locked == 1`. Re-entrancy: returns early if `IN_ENFORCE` is already set
+/// for this thread; `EnforceGuard` clears it on exit.
+/// ORDER: if zoomed/iconic, `SetWindowPlacement` first with SW_SHOWNOACTIVATE and normal rect
+/// `x,y,x+w.max(1),y+h.max(1)`; then `SetWindowPos` with SWP_NOACTIVATE|SWP_NOOWNERZORDER,
+/// SWP_NOZORDER added for ZORDER_KEEP, SWP_NOSIZE + (0,0) when w or h <= 0, and HWND_TOPMOST only
+/// for ZORDER_TOPMOST (HWND_BOTTOM otherwise).
 unsafe fn enforce_locked_rect_now(hwnd: isize, state: &HookSharedState) {
     if hwnd == 0 || state.rect_locked.load(Ordering::Acquire) != 1 {
         return;
@@ -479,6 +535,22 @@ unsafe fn enforce_locked_rect_now(hwnd: isize, state: &HookSharedState) {
     let _ = unsafe { SetWindowPos(hwnd, insert_after, x, y, cw, ch, flags) };
 }
 
+/// `WH_CBT` hook callback: clamps creates/moves/maximize commands and suppresses activation
+/// while the target's shared locks are engaged.
+///
+/// `code < 0` and unhandled events forward to `CallNextHookEx`. When `rect_locked`: `HCBT_CREATEWND`
+/// rewrites `CREATESTRUCTW` x/y (+cx/cy when both > 0) on top-level creates and clears
+/// WS_MAXIMIZE|WS_MINIMIZE in FORCED_HOOK; `HCBT_MINMAX` returns 1 for captured/top-level windows
+/// to block SW_MAXIMIZE (FORCED_OUT_OF_PROC) or SW_MAXIMIZE|SW_SHOWMINIMIZED|SW_MINIMIZE|
+/// SW_FORCEMINIMIZE (FORCED_HOOK); `HCBT_MOVESIZE` overwrites the RECT in FORCED_* modes for
+/// captured/top-level windows when w,h > 0. `HCBT_ACTIVATE` returns 1 whenever `rect_locked` or
+/// `cloak_enabled` is set, with no hwnd filter (blocks activation for every window on the hooked
+/// thread while either lock is set).
+///
+/// # Safety
+/// Called only by Windows as the `WH_CBT` hook installed with `SetWindowsHookExW` on the target
+/// thread; `lparam` must be the Win32 payload for `code` (`CBT_CREATEWNDW*` for `HCBT_CREATEWND`,
+/// `RECT*` for `HCBT_MOVESIZE`). Do not call directly with fabricated pointers.
 #[no_mangle]
 pub unsafe extern "system" fn rhp_cbt_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 {
@@ -562,8 +634,27 @@ pub unsafe extern "system" fn rhp_cbt_proc(code: i32, wparam: usize, lparam: isi
     unsafe { CallNextHookEx(0, code, wparam, lparam) }
 }
 
-/// In-process window subclass: `WH_CALLWNDPROC` cannot mutate `WM_WINDOWPOSCHANGING`'s `WINDOWPOS`
-/// on Windows, so we enforce rect-lock + cloak directly in the window's WndProc chain.
+/// `SetWindowSubclass` callback enforcing rect lock and cloak in the target WndProc chain.
+///
+/// `WH_CALLWNDPROC` receives a copy of the message and cannot modify `WM_WINDOWPOSCHANGING`'s
+/// `WINDOWPOS`, so the subclass applies lock/cloak and re-snaps on `WM_WINDOWPOSCHANGED`,
+/// `WM_SHOWWINDOW` and `WM_DPICHANGED` when `FORCED_HOOK` and locked. `WM_NCDESTROY` removes the
+/// subclass and forwards; a non-control message where `rect_locked`, `cloak_enabled` and
+/// `forced_placement` are all 0 removes the subclass and forwards. `CMD_DETACH` un-cloaks and
+/// removes the subclass (returns 0); `CMD_ENFORCE_NOW` snaps only when `rect_locked == 1`,
+/// `IN_ENFORCE` is clear and the rect differs, then returns 0. `WM_MOUSEACTIVATE` returns
+/// `MA_NOACTIVATE` when locked; `WM_SYSCOMMAND` swallows SC_SIZE|SC_MOVE|SC_MAXIMIZE
+/// (FORCED_OUT_OF_PROC) or those plus SC_MINIMIZE|SC_RESTORE (FORCED_HOOK). In FORCED_HOOK while
+/// locked: `WM_GETMINMAXINFO` sets min track 1x1, max track at least w/h, max size w/h, max
+/// position x/y when w,h > 0 and `lparam != 0`; `WM_WINDOWPOSCHANGING` applies cloak and calls
+/// `apply_locked_window_pos`. Other modes still cloak/apply locked pos on `WM_WINDOWPOSCHANGING`.
+/// ORDER: `WM_GETMINMAXINFO` calls `DefSubclassProc` first to seed defaults, then overrides;
+/// `WM_WINDOWPOSCHANGING` calls `DefSubclassProc` before `apply_locked_window_pos`.
+///
+/// # Safety
+/// Must be registered as the subclass proc via `SetWindowSubclass` (or installed by
+/// `rhp_callwnd_proc`) under `SUBCLASS_ID`; Windows supplies a live `hwnd` and matching message
+/// payload. Do not call directly.
 unsafe extern "system" fn rhp_subclass_proc(
     hwnd: isize,
     msg: u32,
@@ -577,9 +668,11 @@ unsafe extern "system" fn rhp_subclass_proc(
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
     if let Some(state) = unsafe { shared_state() } {
-        // A session letting go clears every lock before it unhooks: a subclass still installed
-        // when the locks are gone takes itself off the window rather than stranding a pointer
-        // into a module the process is unloading.
+        // INVARIANT: host detach (`src/ui/preview_window/custom_preview.rs::detach_hook_subclasses`)
+        // clears all three locks before sending CMD_DETACH/unhooking; a still-installed subclass
+        // removes itself on the next non-control message so it cannot point into an unmapped DLL.
+        // If a live window never acks CMD_DETACH, host Drop keeps hooks and DLL loaded instead of
+        // freeing this code.
         if msg != state.uncloak_msg
             && state.rect_locked.load(Ordering::Acquire) == 0
             && state.cloak_enabled.load(Ordering::Acquire) == 0
@@ -689,6 +782,24 @@ unsafe extern "system" fn rhp_subclass_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+/// `WH_CALLWNDPROC` hook callback: handles shared-memory control messages and early window
+/// lifecycle messages on the target thread.
+///
+/// CONTRACT: control messages (`uncloak_msg`) bypass `is_captured_or_top_level` so borderless/
+/// DirectWindow-styled windows wearing WS_EX_TOOLWINDOW remain controllable: CMD_UNCLOAK/
+/// CMD_CLOAK call `set_cloak`; CMD_DETACH un-cloaks and removes `rhp_subclass_proc`;
+/// CMD_ENFORCE_NOW installs the subclass when locked and calls `enforce_locked_rect_now`;
+/// every handled command increments `hook_hits`. For WM_NCCREATE, WM_CREATE, WM_SHOWWINDOW and
+/// WM_WINDOWPOSCHANGING on captured/top-level windows: cloaks when enabled; in cloak or
+/// FORCED_HOOK modes latches the first qualifying main-window candidate into `captured_hwnd`
+/// (CAS from 0; WM_SHOWWINDOW showing, or WINDOWPOS with SWP_SHOWWINDOW, or >=64x64 captioned);
+/// installs the subclass when locked; applies locked pos for WM_WINDOWPOSCHANGING. The hook sees
+/// a message copy and cannot reliably mutate payloads; the subclass does enforcement.
+///
+/// # Safety
+/// Called only by Windows as the `WH_CALLWNDPROC` hook installed with `SetWindowsHookExW` on the
+/// target thread; `lparam` must point to a live `CWPSTRUCT` for this callback. Do not call
+/// directly.
 #[no_mangle]
 pub unsafe extern "system" fn rhp_callwnd_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 {
@@ -698,7 +809,8 @@ pub unsafe extern "system" fn rhp_callwnd_proc(code: i32, wparam: usize, lparam:
                 let hwnd = unsafe { (*cwp).hwnd };
                 let msg = unsafe { (*cwp).message };
                 if hwnd != 0 {
-                    // Handle hook control message even if Borderless/DirectWindow added WS_EX_TOOLWINDOW.
+                    // CONTRACT: control messages precede is_captured_or_top_level because
+                    // Borderless/DirectWindow paths add WS_EX_TOOLWINDOW, which that predicate rejects.
                     if msg == state.uncloak_msg && state.uncloak_msg != 0 {
                         let cmd = unsafe { (*cwp).wparam };
                         if cmd == CMD_UNCLOAK {
@@ -739,7 +851,9 @@ pub unsafe extern "system" fn rhp_callwnd_proc(code: i32, wparam: usize, lparam:
                             unsafe { set_cloak(hwnd, true) };
                         }
                         if cloak || hook_mode {
-                            // Only latch main-window candidates; never 0x0 hidden helpers on WM_NCCREATE/WM_CREATE.
+                            // GOTCHA: latch only WM_SHOWWINDOW(wparam!=0) or WINDOWPOS
+                            // SWP_SHOWWINDOW / >=64x64 captioned candidates; WM_NCCREATE/WM_CREATE
+                            // and hidden zero-size helpers must not consume captured_hwnd.
                             let is_main_candidate = (msg == WM_SHOWWINDOW
                                 && unsafe { (*cwp).wparam } != 0)
                                 || (!wp.is_null()
@@ -774,6 +888,15 @@ pub unsafe extern "system" fn rhp_callwnd_proc(code: i32, wparam: usize, lparam:
     unsafe { CallNextHookEx(0, code, wparam, lparam) }
 }
 
+/// DLL entry point; always returns 1.
+///
+/// GOTCHA: `DLL_PROCESS_DETACH` cleanup runs only when `lpv_reserved.is_null()` (explicit
+/// `FreeLibrary`/unload). With non-null `lpv_reserved` the process is terminating and the OS
+/// reclaims the mapping and handle. Explicit unload unmaps/closes handles and resets `SHM_INIT`
+/// to 0 so a later `LoadLibrary` can remap.
+///
+/// # Safety
+/// Called by the Windows loader while holding the loader lock; do not call directly.
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(
     _hinst_dll: isize,

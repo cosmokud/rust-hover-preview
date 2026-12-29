@@ -1,37 +1,26 @@
-# The gates this repository keeps, in the order CI runs them, behind one command.
-#
-# Each of them is a line somebody has to remember -- a formatting check whose `--check` is the
-# half that reports rather than rewrites, a clippy invocation that names `--all-targets` so the
-# `src/**/tests` modules are reached at all, a test run whose filters are the only way to look
-# at one module of a suite of 1,450 -- and a line somebody has to remember is one that gets
-# reconstructed slightly wrong. This is the reconstruction done once: `pwsh -File
-# scripts/verify.ps1` is the whole gate, and each switch below is one of its halves.
-#
-# Nothing here is interactive: no prompt, no window, no pager. Every stage is a cargo
-# invocation whose output is printed as it happens, and the first failure ends the run with
-# that command's own exit code rather than continuing to the next stage.
+# Local verification runner for the gates in .github/workflows/manual-ci.yml (fmt, clippy,
+# tests) plus desktop-free integration targets; switch parameter sets select subsets. Stages
+# run sequentially, cargo output streams live, and the first nonzero cargo exit ends the run
+# with that same exit code. Non-interactive: no prompt, window, or pager.
 [CmdletBinding(DefaultParameterSetName = "Full")]
 param(
-    # `cargo check --all-targets` and the three targets under `tests/`, and nothing else: about
-    # a second warm, which is the loop for a change that is not done yet. It does not format or
-    # lint -- those are cheap but they fail on a tree that does not compile, and this order
-    # says so first.
+    # Fast: `cargo check --all-targets` then the three desktop-free integration targets only;
+    # skips fmt, clippy and the bin test suite.
     [Parameter(ParameterSetName = "Fast")]
     [switch]$Fast,
 
-    # The part of the suite that needs no interactive desktop: the run to ask for from a
-    # service, a container, or a session with no window station. Formatting and lints still
-    # run, because neither needs a desktop.
+    # Headless run: fmt, clippy, bin tests excluding `ui::` and `shell::` (`--skip` matches
+    # test-path substrings), then the three targets in `$integration`. Does not run
+    # `tests/language_files.rs`, which is not in `$integration`.
     [Parameter(ParameterSetName = "Full")]
     [switch]$Pure,
 
-    # One module's tests instead of the suite, by the same filter `cargo test <filter>`
-    # matches: a substring of the test's path, so `pin_zoom` is 49 of them.
+    # Run fmt + clippy, then `cargo test <Filter>` with the libtest substring filter; bypasses
+    # the `$desktopDependent` skip list so one named test (including ui/shell) runs.
     [Parameter(ParameterSetName = "Filter")]
     [string]$Filter,
 
-    # Formatting and lints only. For a change that is a document, a workflow or a hook, where
-    # the suite has nothing to say and a compile is the whole cost.
+    # Skip the test stages; run fmt and clippy only.
     [Parameter(ParameterSetName = "Full")]
     [switch]$NoTest
 )
@@ -39,9 +28,8 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
-# What this prints is read in a log as often as in a terminal, and an escape sequence in a log
-# is noise. `$PSStyle` is PowerShell 7's and 5.1 has no colour to turn off; `CARGO_TERM_COLOR`
-# is for the children, which cargo would otherwise colour wherever a terminal is attached.
+# Keep output log-plain and child cargo uncoloured: `$PSStyle` exists only on PowerShell 7.2+
+# (guard keeps 5.1 working); `CARGO_TERM_COLOR=never` is inherited by the cargo children.
 if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
     $PSStyle.OutputRendering = "PlainText"
 }
@@ -50,23 +38,22 @@ $env:CARGO_TERM_COLOR = "never"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-# Seconds with one decimal and a full stop, whatever the machine's culture formats with: a log
-# is read beside other logs, and `1,5s` beside `1.5s` is a difference with no meaning.
+# Format elapsed as seconds with one decimal + "s" using InvariantCulture so the decimal point
+# is always "." regardless of host locale.
 function Format-Elapsed([TimeSpan]$Span) {
     $seconds = $Span.TotalSeconds.ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
     return "$seconds" + "s"
 }
 
-# One stage, one line. Cargo's own output is left on the console above it -- a cold build is
-# minutes, and a stage that says nothing until it is done cannot be told from one that hung.
+# Run one cargo stage, streaming its output live, then print one ok/FAILED line with elapsed
+# time; returns cargo's exit code.
 function Invoke-Stage {
     param([int]$Number, [int]$Total, [string]$Label, [string[]]$CargoArgs)
 
     $prefix = "[{0}/{1}] {2,-32}" -f $Number, $Total, $Label
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
-    # `Out-Host` rather than the pipeline: a native command's standard output is otherwise the
-    # function's output, and the caller would take cargo's own log lines as the exit code it
-    # asked for. Stderr is already the console's, and both stream as they are written.
+    # GOTCHA: pipe native stdout through Out-Host or it joins the function's return value and
+    # `$failed` is no longer just the exit code. Stderr is not piped and streams directly.
     & cargo @CargoArgs | Out-Host
     $code = $LASTEXITCODE
     $clock.Stop()
@@ -82,10 +69,13 @@ function Invoke-Stage {
     return $code
 }
 
-# The three targets under `tests/`: a path guard over every tracked file and every commit
-# message, the icon and manifest block of the built executable, and the source scan that keeps
-# the suite's windows off the desktop. They are the whole of -Fast's test half, and they need
-# no desktop and no engine.
+# Three of the four integration targets under tests/ (language_files is excluded):
+# - no_path_leaks: scans published files (tracked + untracked non-ignored, <= 2 MiB) and HEAD
+#   commit messages/identities for profile-directory path shapes.
+# - executable_icon: checks built exe carries its icon, version block, and supportedOS manifest.
+# - no_window_reaches_the_desktop: scans src/ui/preview_window test modules for WS_VISIBLE
+#   creates (except WS_CHILD) and activating ShowWindow calls.
+# They are all of -Fast's test half and need no desktop or external engine.
 $integration = @(
     "test",
     "--test", "no_path_leaks",
@@ -93,14 +83,10 @@ $integration = @(
     "--test", "no_window_reaches_the_desktop"
 )
 
-# The tests that assert a fact about the desktop rather than about this code: whether this process
-# may take the foreground, what the Shell's band looks like, which window a synthetic pointer
-# passed over, which window a player is drawn through. On a machine whose desktop is different they
-# fail for reasons this repository cannot fix, so they are named out of the default run. No
-# workflow names them out -- .github/workflows/ci.yml runs no suite at all -- so this list and
-# `-Pure` are the whole of what a session with no desktop is held to. They are not removed from
-# the tree, and `-Filter <name>` runs one by name,
-# which is how each is judged rather than counted.
+# Tests asserting live desktop behavior (foreground activation, Shell band/z-order, synthetic
+# pointer hit-testing, player window placement); skipped only from the default full `cargo test`
+# stage. .github/workflows/manual-ci.yml runs unfiltered `cargo test`; deploy workflows run only
+# the no_path_leaks target. `-Filter` bypasses this skip list to run one test by name.
 $desktopDependent = @(
     "a_host_activation_hands_the_keyboard_to_the_pin",
     "the_player_stands_over_the_pin_only_while_it_is_raised_over_it",
@@ -130,21 +116,13 @@ else {
             $stages += [pscustomobject]@{ Label = "tests matching '$Filter'"; Args = @("test", $Filter) }
         }
         elseif ($Pure) {
-            # There is no library target here: every in-crate `#[cfg(test)]` module -- `ui`,
-            # `shell`, `text`, `formats`, `readers`, `config`, `engines`, `app` -- compiles into
-            # the one test binary of the *bin* target, which is why this selects
-            # `--bin rust-hover-preview` and not the `--lib` there is no target for. So the split
-            # is a runtime filter rather than a compile-time one: cargo passes `--skip` to the
-            # test harness, which reads it as a substring of the test's own path, and the
-            # window-making half of the suite is exactly the two roots below (1005 tests). What
-            # is left is what never shows a window: 475 tests, 16 ignored.
-            #
-            # What it cannot reach: `ui::` and `shell::` also hold tests that would pass without
-            # a desktop -- a layout sum, a key parsed out of a chord -- and they are skipped with
-            # the rest, so a change to one of those is checked here only by `-Filter`. In the
-            # other direction, a module outside those two that reaches for a window through
-            # `ui::preview_window::tests::a_window_of_the_suite` would still be run; nothing
-            # outside them does today.
+            # Root package has no lib target (only src/main.rs): all in-crate `#[cfg(test)]`
+            # modules compile into the one bin test binary, hence `--bin rust-hover-preview`
+            # instead of `--lib`. The split is a runtime libtest filter, not compile-time:
+            # `--skip ui:: --skip shell::` matches test-path substrings, so every test in those
+            # modules (including non-window tests) is skipped; use `-Filter <name>` for one.
+            # Modules outside those two roots are not statically guarded against window creation
+            # here; no_window_reaches_the_desktop only scans src/ui/preview_window tests.
             $stages += [pscustomobject]@{
                 Label = "suite without a desktop"
                 Args  = @("test", "--bin", "rust-hover-preview", "--", "--skip", "ui::", "--skip", "shell::")
