@@ -1,49 +1,51 @@
-//! The hover hook: the thread that watches Explorer's listing and puts a preview of
-//! whatever the pointer comes to rest on in front of it.
+//! Explorer hover hook: the background thread (`run_explorer_hook`) that watches Explorer's
+//! listing and puts a preview of the file under the pointer or keyboard focus in front of it.
 //!
-//! It is one loop over one pointer. Everything here exists to answer a question that loop
-//! asks, and the parts are split by what each one is asked for:
+//! Every submodule does `use super::*` and this module glob-imports each part into one flat
+//! namespace, so cross-module items are called unqualified and moving an item between parts does
+//! not change call sites.
 //!
-//! - `views` — the shapes a look comes back in: the view that answered, the item the
-//!   pointer is over, the file that item names.
-//! - `file_dialog` — the same two questions asked of a Common Item Dialog, which has no
-//!   Shell view to ask: the folder it is showing, and the file an item of it stands for.
-//! - `everything` — the item question again, asked of voidtools Everything's result list: a
-//!   `SysListView32` of another process, whose rows are read out of Everything's own address
-//!   space because reading them through UI Automation is what must not be done.
-//! - `q_dir` — the same question asked of a Q-Dir pane: four lists per frame, each with its own
-//!   address bar for the folder a row is joined onto.
-//! - `list_view` — the reader both of those rows come through: one `SysListView32` of another
-//!   process, whose messages carry structs through a page in that process.
-//! - `resolver` — the UI Automation client, the Shell window collection, and the view that
-//!   answered last. What holds a COM object for the rest of this.
-//! - `view_sort` — how long the hook waits between looks, and the order a folder is listed
-//!   in.
-//! - `probe_trace` — what a run cost, when `RHP_HOOK_TRACE` asks for it, and whether a
-//!   probe is worth making at all.
-//! - `locations` — an Explorer URL turned into a path, and the place a view describes.
-//! - `ui_elements` — the UI Automation walks: the item under a point, and the boxes its
-//!   text is drawn in.
-//! - `shell_views` — the same question asked of the Shell instead: the views a window
-//!   holds.
-//! - `window_state` — how many Explorer windows there are, and what they are doing.
-//! - `input` — the keys and the buttons, read once per tick.
-//! - `hover_location` — where the pointer is, and which listing it is over.
-//! - `pin_watch` — what a pinned preview watches while it waits to be given the next file.
-//! - `selection_events` — the listing's own selection changes, witnessed by a WinEvent hook.
-//! - `pin_front` — where a standing pin's front stands: whether Explorer has just taken it back.
-//! - `focus_items` — the item the keyboard is on rather than the one under the pointer.
-//! - `main_loop` — `run_explorer_hook` itself.
+//! - `views` — answer shapes: the view that answered (`AnsweredView`), the hovered item
+//!   (`HoveredItem`), the file it names, and the `ItemResolver` fields.
+//! - `file_dialog` — Common Item Dialog (no Shell view): the folder it shows and the file an item
+//!   stands for.
+//! - `everything` — voidtools Everything result list: a foreign `SysListView32` read out of
+//!   Everything's address space (UI Automation on it must not be used).
+//! - `q_dir` — Q-Dir panes: four lists per frame, each joined to its own address bar's folder.
+//! - `list_view` — reader for foreign `SysListView32` lists (Everything, Q-Dir, desktop icons):
+//!   cross-process messages with a scratch page in the target process.
+//! - `resolver` — the Shell objects and their only holder: UI Automation client, Shell window
+//!   collection, last-answered views, per-point memo.
+//! - `view_sort` — wait/probe timing constants, Explorer window/restart caches, and folder sort
+//!   order (`view_sort_of`).
+//! - `probe_trace` — `RHP_HOOK_TRACE`/`RHP_PIN_TRACE` counters and logs, probe gates, and the
+//!   `note_pin_click!` macro.
+//! - `locations` — Explorer URL/path conversion, shell-item paths, and the place a view describes
+//!   (`anchored_view_context`).
+//! - `ui_elements` — UI Automation walks: item under a point/focus and its text boxes.
+//! - `shell_views` — Shell side: views a window holds and the file at an item index.
+//! - `window_state` — Explorer window counts, foreground/covered state, press routing.
+//! - `input` — keyboard/mouse state read once per tick (`GetAsyncKeyState`).
+//! - `hover_location` — pointer reading per tick (`PointerTick`) and place comparison
+//!   (`HoverLocation`).
+//! - `pin_watch` — what a pinned preview watches while waiting for the next picked file.
+//! - `selection_events` — listing selection/focus changes via WinEvent hook.
+//! - `pin_front` — pinned-tick front/foreground-change tracking for cache drops.
+//! - `focus_items` — keyboard-focused item resolution.
+//! - `other_manager` — GPU-drawn file managers (Arke, rustyfiles, other GPUI): UI Automation rows,
+//!   folder candidates, per-manager switches.
+//! - `arke` — Arke integration API (`arke.exe --api -`) for the active pane folder / search
+//!   selection.
+//! - `desktop` — desktop icon list (`SHELLDLL_DefView`/`SysListView32`) rows and desktop Shell view.
+//! - `hook_session` — per-loop session state (`HookSession`), STA COM guard (`ComGuard`), cached
+//!   config snapshot (`CachedHookConfig`).
+//! - `main_loop` — `run_explorer_hook` tick loop holding the state; drives every part above.
 //!
-//! The order a hover goes through is the order of that list: the pointer is read, the
-//! state of Explorer's windows decides whether a look is worth making, the look produces a
-//! view and an item, the item names a file, and the loop decides what to do with it.
-//! `main_loop` is last because it is the only part that drives the rest: it holds the
-//! state between ticks and asks each of them the one question it is for.
-//!
-//! The parts share one namespace through this module — each reads the others as one set of
-//! items rather than naming them through their own — so that moving one question across a
-//! boundary is not a change to it.
+//! ORDER: every part is driven by `main_loop::run_explorer_hook`. `shell_views::item_file_path`
+//! branches on `views::Listing::of`: `file_dialog`, `q_dir`, `everything`, `other_manager`, and
+//! `desktop` answer before any Shell view position is asked; `shell_views` answers Explorer folder
+//! views through their `IFolderView2`. `hook_session::ComGuard` is created before the
+//! `ItemResolver` so COM interfaces drop before `CoUninitialize`.
 
 mod arke;
 mod desktop;
@@ -139,16 +141,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT,
 };
 
-// What the rest of the crate asks for by name.
+// Re-exports: names other modules and tests reach through this module.
 #[cfg(test)]
 use main_loop::a_hold_back_hide_is_taken;
 #[cfg(test)]
 use main_loop::a_pin_may_stand;
 #[cfg(test)]
 use main_loop::a_standing_pin_is_followed;
-/// What a ui test drives when it presses a button of the pin's own: the queue the loop drains, answered
-/// by the side that owns the setting. Nothing in this side's own code calls it by that path — the loop is
-/// its caller (see `answer_what_the_preview_side_asked`).
+/// Test-only re-export of `main_loop::answer_what_the_preview_side_asked`: drains
+/// `app::seam::take_tray_messages` (pin-button setting flips, pin-click trace line, viewer detached)
+/// so UI tests can drive preview-side asks without the hook loop; the production call site is
+/// `main_loop::run_explorer_hook`.
 #[cfg(test)]
 pub(crate) use main_loop::answer_what_the_preview_side_asked;
 #[cfg(test)]
@@ -164,19 +167,22 @@ use main_loop::{
 pub(crate) use probe_trace::window_class_of;
 pub use view_sort::note_explorer_restart;
 
-/// Whether the display layout must be re-read (see `current_display_signature`).
+/// Whether the display layout must be re-read (`probe_trace::current_display_signature`).
 ///
-/// The tray window procedure sets this on `WM_DISPLAYCHANGE` and work-area changes
-/// (`WM_SETTINGCHANGE` for `SPI_SETWORKAREA`); the hook loop consumes it once on its
-/// next turn. It starts true so the first tick records the desktop's baseline.
+/// Set by the tray window procedure on `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE`
+/// with `SPI_SETWORKAREA` (`src/shell/tray/event_loop.rs`); the hook loop takes and clears it on its
+/// next tick (`main_loop::run_explorer_hook`). Starts `true` so the first tick records the baseline
+/// (previous signature `None` sets `last_display_signature` without firing a reset).
 static DISPLAY_CHANGE_PENDING: AtomicBool = AtomicBool::new(true);
 
-/// Note that the display layout may have changed (see `DISPLAY_CHANGE_PENDING`).
+/// Mark the display layout dirty; consumed once by `take_display_change`.
+/// XREF: callers in `src/shell/tray/event_loop.rs`.
 pub(crate) fn note_display_change() {
     DISPLAY_CHANGE_PENDING.store(true, Ordering::Release);
 }
 
-/// Take the pending display-change note, answering whether the desktop must be re-read.
+/// CONTRACT: atomically takes and clears `DISPLAY_CHANGE_PENDING` (`AcqRel` swap); returns whether
+/// a re-read is due. Single consumer: `main_loop::run_explorer_hook`.
 pub(super) fn take_display_change() -> bool {
     DISPLAY_CHANGE_PENDING.swap(false, Ordering::AcqRel)
 }
@@ -190,19 +196,23 @@ pub(crate) use window_state::{
     the_front_is_a_listing, the_pick_road_answers,
 };
 
-/// Whether one of the two Win keys is held, and whether either Shift is: the two modifiers a Win chord
-/// is made of, read through the key reader above rather than by a second `GetAsyncKeyState` of its own
-/// (see `key_input::pin_win_chord`).
+/// Whether either Win key is held (`VK_LWIN_CODE`/`VK_RWIN_CODE`), read through
+/// `src/shell/explorer_hook/input.rs::is_key_down` (one `GetAsyncKeyState` reader per key).
+/// XREF: consumed by `src/shell/key_input.rs::pin_win_chord` and
+/// `src/ui/preview_window/window_proc.rs`.
 pub(crate) fn a_win_key_is_down() -> bool {
     is_key_down(VK_LWIN_CODE) || is_key_down(VK_RWIN_CODE)
 }
 
+/// Whether either Shift key is held (`VK_SHIFT`), same reader as `a_win_key_is_down`.
+/// XREF: `src/shell/key_input.rs::pin_win_chord`.
 pub(crate) fn the_shift_key_is_down() -> bool {
     is_key_down(VK_SHIFT.0 as i32)
 }
 
-// The parts, in one namespace (see the note above). The macro is named rather than globbed:
-// it is written from two parts and lives with the counter it is written beside.
+// Shared flat namespace: submodules `use super::*` and the globs below expose every part
+// unqualified. `note_pin_click` is re-exported explicitly (not left to the `probe_trace::*` glob)
+// so the macro defined beside the click trace in `probe_trace` is visible through this module.
 use everything::*;
 use file_dialog::*;
 use focus_items::*;
@@ -224,8 +234,10 @@ use view_sort::*;
 use views::*;
 use window_state::*;
 
-/// Whether a window is a GPU-drawn file manager whose switch is on (see `other_manager`), for the
-/// places outside the hook that ask the same question the loop does (`Listing::of`).
+/// Re-export of `other_manager::a_manager_frame_is_previewed`: whether a GPU-drawn file manager
+/// frame (Arke/rustyfiles/other GPUI) has its switch on, classification cached per frame.
+/// XREF: asked unqualified by `src/shell/explorer_hook/views.rs::Listing::of` and
+/// `src/shell/explorer_hook/ui_elements.rs`.
 pub(crate) use other_manager::a_manager_frame_is_previewed;
 
 #[cfg(test)]

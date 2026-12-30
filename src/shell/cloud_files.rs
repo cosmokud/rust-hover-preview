@@ -1,38 +1,37 @@
-//! Files whose content is not on this machine yet.
+//! Cloud placeholder files whose content is not on this machine yet.
 //!
-//! OneDrive, SharePoint, Dropbox and the other synchronizing providers leave a
-//! placeholder in the folder — a few kilobytes of metadata carrying the file's
-//! name, size and dates — and pull the content down the first time something
-//! reads it. Nothing about the file says so: an ordinary open is what starts the
-//! transfer, and the reader simply waits for it.
+//! OneDrive, SharePoint, Dropbox and other sync providers (plus tiered/remote volumes) leave a
+//! placeholder directory entry; the first real read triggers an unbounded network download
+//! (slow, unwanted, billable on metered connections). `needs_download` / `is_remote` detect a
+//! placeholder from its directory-entry attributes, so a hover answers no preview instead of
+//! reading (and recalling) the file.
 //!
-//! That wait is not one a hover can pay. It is unbounded, it is a real download
-//! the user did not ask for, and on a metered connection it is a bill. A
-//! placeholder is therefore answered with no preview rather than with a read.
+//! UNIT: attribute bits are Win32 `FILE_ATTRIBUTE_*` values exposed by
+//! `std::fs::Metadata::file_attributes` (`std::os::windows::fs::MetadataExt`).
 
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 
-/// The attributes that mean the content lives somewhere else and reading the
-/// file is what fetches it.
+/// Win32 `FILE_ATTRIBUTE_*` bits meaning reading the file can trigger a remote/tiered recall.
 ///
-/// The two recall flags are what the cloud providers set: `RECALL_ON_OPEN` on a
-/// file whose handle has to be reparse-pointed, `RECALL_ON_DATA_ACCESS` on the
-/// ordinary placeholder whose data is paged in on first access. `OFFLINE` covers
-/// files on tiered and remotely-stored volumes, which the same read would recall.
+/// - `FILE_ATTRIBUTE_OFFLINE` (`0x1000`): content is in offline/tiered/remote storage.
+/// - `FILE_ATTRIBUTE_RECALL_ON_OPEN` (`0x0004_0000`): virtual placeholder; opening recalls it.
+/// - `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` (`0x0040_0000`): partially local placeholder; data is
+///   recalled on first access.
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+/// Union of the three recall/offline bits tested by `is_remote`.
 const REMOTE_ATTRIBUTES: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 
 /// Whether reading `path` would have to fetch its content first.
 ///
-/// The attributes are read rather than the file, because asking for a file's
-/// attributes is a question about its directory entry: it is the same question
-/// the shell asks to draw the cloud state in a file's icon, and unlike opening
-/// the file it does not start the download.
+/// Reads directory-entry attributes (`std::fs::metadata`), never the file, so this does not start
+/// a download.
+/// GOTCHA: a `metadata` failure returns `false` (fail-open: unknown is treated as local, so the
+/// caller may attempt a preview read).
 pub fn needs_download(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -41,10 +40,10 @@ pub fn needs_download(path: &Path) -> bool {
     is_remote(metadata.file_attributes())
 }
 
-/// The same question asked of attributes a caller has already read: one directory entry
-/// answers whether a file is there, what version it is at and whether its content is on this
-/// machine, and a hover that has read one is not made to read another (see
-/// `crate::formats::head::Facts`).
+/// `needs_download` for attributes a caller already read from one directory entry.
+///
+/// WHY: one metadata read per hover answers presence, version and cloud state together;
+/// `src/formats/head.rs::Facts::needs_download` calls this instead of statting again.
 pub(crate) fn is_remote(attributes: u32) -> bool {
     attributes & REMOTE_ATTRIBUTES != 0
 }

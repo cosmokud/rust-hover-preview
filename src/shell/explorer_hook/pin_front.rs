@@ -1,42 +1,52 @@
-//! Where the front stands on a pinned tick, as the hook reads it: whether the foreground changed, which
-//! is what the item and view caches are dropped on.
+//! Foreground-change reading for a pinned tick (`PinFront`): reports when the Explorer-foreground
+//! value flips while a pin is up, which is when the item and view caches are dropped.
 //!
-//! **A foreground transition is not a demotion, and this file no longer pretends it is.** A press inside
-//! the window that is already active — the whole of what a listing is made of — moves no foreground at
-//! all: the frame stays the foreground window and only a child's focus moves, so a lowering wired to
-//! "Explorer has come to the front" waited for a transition that press cannot make. The pin is put behind
-//! the window a press landed in, by the press road itself (see `window_state::a_press_puts_us_behind`).
+//! WHY a transition is not a demotion: a press inside the already-active frame moves no
+//! foreground (the frame stays foreground; only a child's focus moves), so lowering the pin on
+//! "Explorer came to the front" waited for a transition a press cannot make. The press road lowers
+//! the pin behind the window a press landed in itself
+//! (`src/shell/explorer_hook/window_state.rs::a_press_puts_us_behind`).
 //!
-//! What is left is the one thing the reading was always good for. The caches the pick is answered from
-//! are frozen while a pin is up, and a pin that has just taken the focus or given it back is exactly when
-//! the user is about to pick — so they are dropped on the transition, which is the one tick it happens on.
+//! What is left is the cache drop: the caches a pick is answered from are frozen while a pin is
+//! up, and the pin taking the focus or giving it back is exactly when the user is about to pick,
+//! so the caches are dropped on the transition's tick
+//! (`src/shell/explorer_hook/main_loop.rs` calls `forget_item` + `forget_window_views` on
+//! `FrontReading::changed`).
 //!
-//! **Nothing reads the foreground while no pin is up**, so the reading a pin comes up on is its baseline
-//! rather than a transition: a baseline left over from the pin before is a drop made for a window that has
-//! not been looked at for the whole of the hover between them (see `PinFront::read`).
+//! INVARIANT: nothing reads the foreground while no pin is up;
+//! `src/shell/explorer_hook/main_loop.rs` calls `pin_is_down` on every unpinned tick, so the next
+//! pin's first reading is its baseline rather than a stale transition from the pin before.
 
-/// Where the front stands: whether a pin has been read before, and where Explorer stood on that reading.
+/// Pin foreground baseline: `up` is true once a pinned tick has been read and false after
+/// `pin_is_down`; `explorer_foreground` is the last pinned reading's `is_foreground_explorer`
+/// value (the foreground is a listing this hook answers for; see
+/// `src/shell/explorer_hook/window_state.rs::is_foreground_explorer`).
 #[derive(Default)]
 pub(super) struct PinFront {
     up: bool,
     explorer_foreground: bool,
 }
 
-/// One pinned tick's reading of the foreground (see `PinFront::read`).
+/// One pinned tick's foreground reading (see `PinFront::read`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrontReading {
-    /// The foreground is not the window it was on the last reading while a pin was up: what the item and
-    /// view caches are dropped on, since the pin taking the focus and giving it back moves neither.
+    /// True only when a prior pinned reading exists and `explorer_foreground` differs from it:
+    /// what the item and view caches are dropped on, since the pin taking the focus or giving it
+    /// back is when the user is about to pick while the caches are frozen.
     pub(super) changed: bool,
 }
 
 impl PinFront {
-    /// No pin is up any more, so the next reading of a pin is that pin's own baseline.
+    /// Mark no pin as up; the next `read` is treated as a new pin's baseline (`changed == false`).
     pub(super) fn pin_is_down(&mut self) {
         self.up = false;
     }
 
-    /// One reading of the foreground, taken on a tick whose pin is up.
+    /// Read `explorer_foreground` on a pinned tick and report whether it changed from the last
+    /// pinned reading.
+    ///
+    /// CONTRACT: the first `read` after default construction or `pin_is_down` sets `up` and
+    /// returns `changed == false`; later reads return `changed == (explorer_foreground != last)`.
     pub(super) fn read(&mut self, explorer_foreground: bool) -> FrontReading {
         let changed = self.up && explorer_foreground != self.explorer_foreground;
 
@@ -51,10 +61,8 @@ impl PinFront {
 mod tests {
     use super::*;
 
-    /// **A pin raised over a listing is not a transition.** Explorer is the foreground window the whole
-    /// time — the pin is `WS_EX_NOACTIVATE` — so the reading the pin comes up on is its baseline and every
-    /// press a listing is made of leaves it exactly where it was: no drop, and nothing here for a lowering
-    /// to hang on.
+    /// A pin's first pinned reading is its baseline: Explorer stays foreground across a listing
+    /// press (the pin window is `WS_EX_NOACTIVATE`), so every `read(true)` reports no change.
     #[test]
     fn a_pin_raised_over_a_listing_reads_its_baseline() {
         let mut front = PinFront::default();
@@ -67,9 +75,8 @@ mod tests {
         }
     }
 
-    /// The transition is still the one thing read here: the pin took the focus and gave it back, which is
-    /// when the caches below the pick are stale — the view the shell answers a click from has moved, and
-    /// the click that follows is answered out of it.
+    /// A foreground flip while a pin is up reports `changed == true` in both directions: the pin
+    /// taking the focus (`true -> false`) and the listing taking it back (`false -> true`).
     #[test]
     fn the_pin_taking_the_focus_and_giving_it_back_is_the_drop() {
         let mut front = PinFront::default();
@@ -85,8 +92,8 @@ mod tests {
         assert!(listing.changed, "and with the listing taking it back");
     }
 
-    /// The baseline is the reading of the pin that is up and of no other: a pin taken down with the
-    /// foreground wherever the next one finds it starts again from that, not from the pin before it.
+    /// `pin_is_down` clears the baseline: the next `read` reports `changed == false` regardless of
+    /// the previous pin's last reading.
     #[test]
     fn the_baseline_belongs_to_the_pin_that_is_up() {
         let mut front = PinFront::default();

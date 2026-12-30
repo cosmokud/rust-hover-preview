@@ -1,63 +1,55 @@
-//! The item the keyboard is on rather than the one under the pointer: the focused list,
-//! the item it holds selected, and the path that item names.
+//! Keyboard-focus and view-selection reads for the Explorer hook: which windows are previewable
+//! listings (`is_explorer_window`, `is_cursor_over_explorer_full`), the focused/selected item and its
+//! path or place, and the focus baseline that detects a move to another listing.
 //!
-//! A walk from the focus rather than from the point, asked when the pin's own keys
-//! move the listing and when the keyboard is the only thing that has — and a listing
-//! answers for its own selection whoever has the keyboard, which is what makes it the
-//! reading a click behind a focused pin is followed by.
+//! A listing answers for its own selection whoever has the keyboard, which is what makes
+//! `selected_file_in_view` the reading a click behind a focused pin is followed by
+//! (`PinUpdateWatch::follow_selection` in `pin_watch.rs`).
 
 use super::*;
 
-/// The file the view under the pointer has selected, read from the view's own selection
-/// rather than from the point or the keyboard focus.
+/// The file the view under the pointer has selected, read from the view's own selection rather than
+/// from the point or keyboard focus.
 ///
-/// The list is what answers for its own selection, through the same pattern the focused
-/// list is asked with when the view reports the list itself as focused (see
-/// `selected_item_of_focused_list`) — and a list answers it whoever has the keyboard, which
-/// is what makes this the reading a click behind a focused pin is followed by. The walk
-/// starts at what the point is on and climbs to the list the way the item walks climb to
-/// the item (see `walk_to_item`), and the item it names is resolved the way the pointer's
-/// own item is: by the view that is showing it (see `item_file_path`).
+/// ORDER: Everything, Q-Dir, and desktop listings answer first from their own `SysListView32` (see
+/// branches and `everything`/`q_dir`/`desktop`); otherwise UIA `ElementFromPointBuildCache` at
+/// `pointer.point`, climbing at most `POINTER_ITEM_ANCESTOR_LIMIT` ancestors to the first element with
+/// `IUIAutomationSelectionPattern`. The chosen candidate goes through `walk_to_item` and
+/// `item_file_path` like the pointer's own item.
 ///
-/// A selection nothing names a file for is an answer rather than a reason to ask the
-/// element above: the list holds this item, and nothing above it holds another selection.
-/// Where several items are selected, the one with the keyboard focus is the item the view
-/// is acting on, and the first visible selected candidate is the fallback so multi-selection
-/// stays deterministic (see `selected_item_of_focused_list` for the same rule on a focused list).
-/// Nothing at all is answered where the point is on no list, or where the shell will not
-/// describe the item the list holds.
+/// CONTRACT: among the first 16 selected items scanned, the first naming an item with keyboard focus
+/// wins, else the first naming an item (`element_names_an_item`). A selection that names no item
+/// answers `None` without climbing further — the list holds this item and nothing above it holds
+/// another selection; likewise a candidate `walk_to_item`/`item_file_path` cannot resolve answers
+/// `None`. `None` when the point's window is invalid or no element in the climb has the pattern.
 pub(super) fn selected_file_in_view(
     resolver: &mut ItemResolver,
     pointer: &PointerTick,
 ) -> Option<PathBuf> {
     let window = item_window_of(pointer.window)?;
 
-    // **Everything's own list answers before any automation is asked for it** — no walk is made in
-    // that window at all (see `everything`) — and what it answers is its own selection, the row the
-    // keyboard is on, exactly as a folder view answers through the selection pattern below.
+    // Everything's list answers before any UIA call: its own `SysListView32` focused row (else first
+    // selected row) via `everything::focused_row`, no walk made in that window (see `everything`).
     //
-    // **The row under the point is not that answer.** A list this listing is read out of is a plain
-    // `SysListView32`, and a row's `LVM_HITTEST` answer says what the hand is over rather than what
-    // was picked: read there, a hand merely crossing the results answered every poll with a new file,
-    // so `Pin Mode → Update Preview → On Hover` off followed the pointer in Everything as surely as
-    // on (see `PinUpdateWatch::follow_selection`).
+    // GOTCHA: the row under the point is not that answer. `LVM_HITTEST` names the row under the hand,
+    // not the picked row; read that way, a pointer merely crossing results updated the pin every poll
+    // even with `Pin Mode → Update Preview → On Hover` off (see `PinUpdateWatch::follow_selection`).
     if window.is(Listing::Everything) {
         return everything::focused_row(resolver, window.frame)
             .and_then(|row| item_file_path(resolver, &window, &row.item()));
     }
 
-    // **A Q-Dir pane answers the same way, and from the pane the point is in**: the frame holds four
-    // panes, so the list is the one above the point's own window (see `q_dir`) — and its selection
-    // rather than the row under the hand, for the reason Everything's is read that way.
+    // Q-Dir answers the same way from the pane under the point: `the_q_dir_list_under` walks up from
+    // the window at `pointer.point` to the first pane list (`q_dir::the_q_dir_list_of`); its focused
+    // row (else first selected row) is read, not the row under the hand, for the same reason.
     if window.is(Listing::QDir) {
         let list = the_q_dir_list_under(pointer.point)?;
         return focused_row_in_list(resolver, list)
             .and_then(|row| item_file_path(resolver, &window, &row.item()));
     }
 
-    // **The desktop's own list answers its selection as well**, read from the focused row or the
-    // first selected one — the desktop's list is a `SysListView32` whose selection is the list's,
-    // and its UI Automation items carry no item position to ask the view with (see `desktop`).
+    // The desktop's `SysListView32` answers its own selection: focused row, else first selected row.
+    // Its UIA items carry no item position for a Shell view to resolve (see `desktop`).
     if window.is(Listing::Desktop) {
         return desktop::focused_row(resolver, window.frame)
             .and_then(|row| item_file_path(resolver, &window, &row.item()));
@@ -117,20 +109,22 @@ pub(super) fn selected_file_in_view(
     None
 }
 
-/// Whether the window under the pointer is an Explorer window or one inside one.
+/// Whether `window` is a previewable listing or sits inside/owned by one (`is_explorer_window`,
+/// i.e. `app::seam::a_listing_is_previewed`).
 ///
-/// The window is handed in rather than read here: what a tick has under the pointer is one
-/// window, and the walk up from it to a class the shell is known by is the same walk
-/// whoever starts it.
-/// Keep this HWND/class based; calling ShellWindows here caused Explorer-side
-/// COM providers to allocate while we were merely checking cursor position.
+/// The window is handed in rather than read here: one tick's reading of what is under the pointer
+/// answers every question that tick asks (see `PointerTick`).
+///
+/// WHY HWND/class-based: calling `ShellWindows` here caused Explorer-side COM providers to allocate
+/// while merely checking cursor position.
+/// GOTCHA: walks up to 20 `GetParent` hops (the parent/owner chain catches owned popups whose owner
+/// reaches a listing frame); stops at an invalid or self parent.
 pub(super) fn is_cursor_over_explorer_full(window: HWND) -> bool {
     unsafe {
         if window.is_invalid() {
             return false;
         }
 
-        // Walk up parent windows to find Explorer window
         let mut current_hwnd = window;
 
         for _ in 0..20 {
@@ -138,7 +132,6 @@ pub(super) fn is_cursor_over_explorer_full(window: HWND) -> bool {
                 return true;
             }
 
-            // Get parent
             if let Ok(parent) = windows::Win32::UI::WindowsAndMessaging::GetParent(current_hwnd) {
                 if parent.is_invalid() || parent == current_hwnd {
                     break;
@@ -152,35 +145,32 @@ pub(super) fn is_cursor_over_explorer_full(window: HWND) -> bool {
     false
 }
 
-/// Whether a window is a listing this hook answers for: one of Explorer's folder windows, a Common
-/// Item Dialog, or the desktop's icon view — and never a window of the rest of the shell.
+/// Whether `hwnd` is a previewable listing this hook answers for, memoized per HWND for
+/// `EXPLORER_WINDOW_CACHE_TTL_MS` (1 s): `app::seam::a_listing_is_previewed`.
 ///
-/// The class is the whole of the test, and only the class (the settings are asked inside
-/// `a_listing_is_previewed`): a folder view is drawn in the browser frame, a dialog in its own
-/// `#32770`, and the desktop's icons in the `SHELLDLL_DefView`/`SysListView32` under `Progman` or
-/// `WorkerW` (`desktop_class_matches`). What it keeps out is the rest of the shell, which is
-/// explorer.exe as well — the taskbar, the Start menu, the search box, a `WorkerW` that only draws a
-/// wallpaper: reading one of those as a listing is what made the foreground test answer yes with no
-/// file under it. The desktop is a listing now because its icons are files this app previews; the
-/// window counts still count only folder windows and the desktop frame, so a preview of a folder file
-/// is still taken down when Explorer is minimized or covered (see `window_state`).
+/// Kinds (each class predicate in `src/shell/window_classes.rs`):
+/// - Explorer folder frame: `explorer_class_matches` (`CabinetWClass`/`ExplorerWClass`); always on;
+/// - Common Item Dialog: `file_dialog_class_matches` (`#32770` + name-field control
+///   `THE_NAME_EDIT_CONTROL_ID` + `DUIViewWndClassName` child), gated by `browse_dialog_previews`;
+/// - Everything (`everything_class_matches`), Q-Dir (`q_dir_class_matches`), Arke
+///   (`arke_class_matches`): class compare + their published switches;
+/// - rustyfiles / other GPUI apps: `gpui_class_matches` + `window_process_image_matches`, gated by
+///   `rustyfiles_previews` / `gpui_app_previews`;
+/// - desktop icon view: `desktop_listing_matches` (visible `Progman`/`WorkerW` frame holding a visible
+///   `SHELLDLL_DefView` -> `SysListView32`); always on.
 ///
-/// The ask is one class lookup plus, for a `#32770`, the two child lookups that say it is a file dialog
-/// rather than a message box, kept for the window (see `EXPLORER_WINDOW_CACHE`). A dialog is a listing
-/// here and never an Explorer window: the keyboard it holds is on an item the shell draws for its own
-/// list (see `file_dialog`), and a pin taken in a `Ctrl`+`O` is followed the same way a pin taken in a
-/// folder view is. The process behind the window used to be read as well, for any window that was not
-/// one of the two classes — an `OpenProcess` and an image name for every window the pointer walked
-/// over — and it answered yes for every piece of the shell that is explorer.exe, which is the answer
-/// this test must never give.
+/// What it keeps out is the rest of explorer.exe — taskbar, Start menu, search box, wallpaper-only
+/// `WorkerW`: reading any of those as a listing made the foreground test answer yes with no file
+/// under it. WHY class-only for Explorer frames: the process image is read only for GPUI-class
+/// windows; an earlier process-image fallback for unknown windows answered yes for all explorer.exe
+/// chrome. Window counts (`window_state.rs::get_explorer_window_counts`) count only
+/// `explorer_class_matches` and `desktop_listing_matches`, so a folder preview still comes down when
+/// Explorer is minimized or covered.
 ///
-/// **And the dialog half of it is the setting's**, asked of the run's published fact rather than of
-/// the configuration: `Preview Settings → General → Enable in Browse Dialogs` off, a dialog is no
-/// listing a preview is made in, and this answers no for it exactly as it did before one was (see
-/// `app::seam::a_listing_is_previewed`). The memo is keyed by the window alone and kept for a second
-/// (see `EXPLORER_WINDOW_CACHE_TTL_MS`), so a switch thrown off answers for a dialog it holds from
-/// the next tick rather than from this one — a dialog appears and goes with one keystroke anyway,
-/// which is why nothing here is cleared on the switch.
+/// GOTCHA: switchable kinds read their switch from published `RunFact<AtomicBool>` facts (no config
+/// lock), but the memo key is the HWND alone, so a switch flip can serve a stale answer for up to the
+/// 1 s TTL. Inserts prune expired entries only when the cache already holds 512+; the cache is cleared
+/// by `probe_trace::clear_shell_view_probe_caches` (shell restart, display change, place change).
 pub(super) fn is_explorer_window(hwnd: HWND) -> bool {
     let hwnd_key = hwnd.0 as isize;
     if hwnd_key == 0 {
@@ -209,24 +199,22 @@ pub(super) fn is_explorer_window(hwnd: HWND) -> bool {
     is_explorer
 }
 
-/// What a keyboard preview is resolved from: the item Explorer says holds the
-/// focus, and the window its view belongs to.
+/// What a keyboard preview is resolved from: the item the foreground listing reports as focused and
+/// the listing frame it belongs to.
 pub(super) struct FocusedItemInfo {
     pub(super) item: HoveredItem,
-    /// The frame of the window the item is drawn in — the window whose views can
-    /// be the one holding it.
+    /// Root frame (`GetAncestor(GA_ROOT)`) of the item's `native_window`, or the foreground window when
+    /// the provider reports none (see `root_window_of_item`).
     root_window: Option<isize>,
 }
 
 impl FocusedItemInfo {
-    /// The window the item is resolved in, as the item path asks for one: the frame whose
-    /// views can hold it, and the window the item's own provider says it is drawn in —
-    /// which is what says which of that frame's views drew it (see `ItemWindow`).
+    /// The `ItemWindow` the item path is resolved in: `root_window` as `frame`, the item's
+    /// `native_window` as `drawn_in` (which says which of the frame's views drew it, see `ItemWindow`
+    /// in `views.rs`), and `Listing::of` over the frame.
     ///
-    /// The keyboard has no pointer to take a window from, so where the provider reports
-    /// none — the shell's item provider often does not — the frame's views are told apart
-    /// by what they answer, which is how the keyboard path resolved its item before the
-    /// window the item is drawn in was read at all.
+    /// The keyboard has no pointer window; where the provider reports no native window, `drawn_in` is
+    /// 0 and the frame's views are told apart by what they answer.
     fn item_window(&self) -> Option<ItemWindow> {
         let frame = self.root_window?;
         Some(ItemWindow {
@@ -240,62 +228,47 @@ impl FocusedItemInfo {
     }
 }
 
-/// The frame of the listing an observation of the keyboard focus was made in: the frame whose views
-/// hold the item, or nothing where nothing named one.
+/// The frame of the listing a keyboard-focus observation was made in, or `None` (`root_window`).
 ///
-/// It is the frame rather than the item because what the keyboard being in a *new* listing means is a
-/// new baseline, and the item alone cannot say that: a dialog opened on a folder the user was just in
-/// shows the same first row, with the same name, in the same place, as the folder window it was opened
-/// from — so an observation of it is no change to compare against and the first ↓ pressed in it was
-/// swallowed as a baseline (see `the_focus_baseline_is_new`).
+/// WHY the frame rather than the item: entering a new listing (a dialog opened over the last folder,
+/// `Alt`+`Tab`) must reset the focus baseline. A dialog over the user's last folder shows the same
+/// first row, name and box, so the item alone compares equal and the first ↓ would be swallowed as
+/// baseline (see `the_focus_baseline_is_new`).
 pub(super) fn frame_of_focused_item(focused: &FocusedItemInfo) -> Option<isize> {
     focused.root_window
 }
 
-/// Whether the item the keyboard was last observed on belongs to another listing than the listing the
-/// keyboard is in now — the dialog that has just opened, or a window switched to with `Alt`+`Tab` — and
-/// whether that means the focus baseline has to be taken again before a key pressed in it previews.
+/// Whether a keyboard-focus observation comes from a different listing frame (`listing_frame`) than
+/// the recorded `baseline_frame`, so the baseline must be cleared and the observation acted on.
 ///
-/// **The baseline is an item, and the item is a fact about one listing.** The loop records the focused
-/// item and previews the next one only where it differs, so a listing whose selection is the same item
-/// in the same place is one whose first ↓ moves that selection to an item the baseline already names —
-/// which reads as no key pressed at all. That is what a dialog opened on the last folder shows: the
-/// shell opens it with the first item selected, which in a folder the user just left is often exactly
-/// the row the folder window had focused, and `Ctrl`+`O` in a program whose own window has no item at
-/// all is the same case with no item to fall back on.
+/// INVARIANT: the baseline is `(FocusedItemKey, frame)`, and the loop previews only when the focused
+/// key differs from the baseline. A new listing often starts on the same name in the same box (dialog
+/// over the last folder, `Ctrl`+`O` in a program with no item), which would compare equal and swallow
+/// the first ↓ as baseline (see `main_loop.rs` caller). An observation in another frame means the
+/// keyboard left the listing the baseline describes: the caller clears `last_focused_key` and sets
+/// `allow_keyboard_preview_on_first_observation = true`, as it does after a mouse move.
 ///
-/// So the frame is tracked beside the item, and an observation made in another frame is the answer
-/// that the last baseline describes a listing the keyboard has left: the caller clears it and lets the
-/// observation act, which is the same thing it does after the mouse moves. It is deliberately about a
-/// **listing**, not about the item — a key pressed onto another row of the same listing is the change
-/// the baseline exists to catch, and an arrow that ends on a new frame is the keyboard having gone
-/// somewhere with no row under it yet.
-///
-/// Nothing is asked of the Explorer folder-change gate, of `keyboard_screen_owner`, or of
-/// `Prioritize Keyboard`: this only says the next observation should act rather than be recorded, and
-/// every one of those stays the answer it was.
+/// CONTRACT: `true` only when both frames are `Some` and differ; `None` on either side is `false` (an
+/// unreadable frame cannot distinguish a move from a failed read). Independent of the folder-change
+/// gate, `keyboard_screen_owner`, and `Prioritize Keyboard`, which keep their own answers.
 pub(super) fn the_focus_baseline_is_new(
     baseline_frame: Option<isize>,
     listing_frame: Option<isize>,
 ) -> bool {
-    // A frame nobody could read is no news at all, on either side: the loop cannot tell a listing that
-    // moved from a read that came back with nothing, and a baseline recorded in no frame is one that
-    // describes no listing to have left.
+    // An unreadable frame on either side is not evidence of a listing change: the loop cannot tell a
+    // move from a read that came back empty.
     match (baseline_frame, listing_frame) {
         (Some(baseline), Some(listing)) => baseline != listing,
         _ => false,
     }
 }
 
-/// What tells one keyboard focus observation from the next.
+/// Identity of one keyboard-focus observation: item `name` plus its screen `rect`
+/// `(left, top, right, bottom)`.
 ///
-/// The name alone does not. A search whose results come from several folders can
-/// hold the same file name in more than one of them — a `README.md` here and a
-/// `README.md` there — and moving between the two would read as no change at all,
-/// which leaves the preview on the file the keyboard came from and never asks the
-/// new one up. The item's box is taken with the name for that reason: two files
-/// that share a name do not share a row, and an item that did not move keeps its
-/// box.
+/// WHY the box: a search across folders can show the same file name twice (`README.md` in two
+/// folders), and moving between them would compare equal by name alone and leave the old preview up.
+/// Same-name files occupy different rows/boxes; an unmoved item keeps its box.
 #[derive(Clone, PartialEq)]
 pub(super) struct FocusedItemKey {
     pub(super) name: String,
@@ -311,8 +284,8 @@ impl FocusedItemKey {
     }
 }
 
-/// Whether a UIA element names a file: an Explorer item does, and a list, a header
-/// or a toolbar does not.
+/// Whether a UIA element's current `Name` names a file: non-empty and not in `CONTAINER_NAMES`
+/// (`is_container_name`, `ui_elements.rs`). Lists, headers, and toolbars fail it.
 pub(super) fn element_names_an_item(element: &IUIAutomationElement) -> bool {
     match unsafe { element.CurrentName() } {
         Ok(name) => {
@@ -323,14 +296,16 @@ pub(super) fn element_names_an_item(element: &IUIAutomationElement) -> bool {
     }
 }
 
-/// The item a view has selected, for a focused element that is the view itself.
+/// The selected item of a list element that reports itself (not a row) as focused, via
+/// `IUIAutomationSelectionPattern`.
 ///
-/// The search results view is why this exists: it can report the list as the
-/// focused element while the focus it draws is on one of the results, and a list's
-/// name stands for no file, so nothing downstream can be resolved from it — which
-/// is why a keyboard preview in such a view found nothing at all. The list answers
-/// for its own selection, and the item of that selection with the keyboard focus,
-/// or the first one it holds, is the item a keyboard preview is about.
+/// WHY: search-results views can report the list as focused while drawing focus on a result; the
+/// list's own name is a container name, so nothing downstream could resolve it. Also called from
+/// `selected_file_in_view` and `ui_elements::uia_item_from_focus`.
+///
+/// CONTRACT: scans at most the first 16 selected elements; skips elements failing
+/// `element_names_an_item`; returns the first named element with keyboard focus, else the first named
+/// element, else `None`.
 pub(super) fn selected_item_of_focused_list(
     element: &IUIAutomationElement,
 ) -> Option<IUIAutomationElement> {
@@ -368,13 +343,12 @@ pub(super) fn selected_item_of_focused_list(
     }
 }
 
-/// Whether the keyboard focus of the supported listing in front is in its file view rather than
-/// its chrome: Everything's list is asked where its own focus is drawn (its search box and toolbar
-/// are the frame's, not the list's), and every other listing's focused element is already read
-/// through UI Automation for an item of its view (see `get_focused_explorer_item`).
+/// Whether the foreground listing's keyboard focus is in its file view rather than its chrome.
 ///
-/// Asked only for `Pin Mode → Shortcuts → In-Focus Only`, where a caret in Everything's search box
-/// is not an item focused in the listing even though the list still holds a focused row behind it.
+/// Everything: `everything::the_keyboard_is_in_the_list` (its search box and toolbar are frame chrome
+/// while the list keeps a focused row behind). Every other listing: the focused element is already
+/// read through UIA for an item (see `get_focused_explorer_item`), so this answers `true`.
+/// Asked only from `PinUpdateWatch::follow` for `Pin Mode → Shortcuts → In-Focus Only`.
 pub(super) fn the_file_view_holds_the_keyboard() -> bool {
     let foreground = unsafe { GetForegroundWindow() };
     if let Some(frame) = everything::the_everything_frame_of(foreground) {
@@ -383,9 +357,12 @@ pub(super) fn the_file_view_holds_the_keyboard() -> bool {
     true
 }
 
-/// The item Explorer says holds the keyboard focus, as the view reports it.
+/// The item the foreground listing reports as keyboard-focused, as UI Automation returns it.
+///
+/// CONTRACT: `None` unless the foreground window is a previewable listing (`is_explorer_window`),
+/// `uia_item_from_focus` returns an item, its name is non-empty and not a container name, and its box
+/// is non-empty.
 pub(super) fn get_focused_explorer_item(resolver: &mut ItemResolver) -> Option<FocusedItemInfo> {
-    // Only works when Explorer is the foreground window
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_invalid() || !is_explorer_window(foreground) {
         return None;
@@ -405,9 +382,8 @@ pub(super) fn get_focused_explorer_item(resolver: &mut ItemResolver) -> Option<F
     })
 }
 
-/// The frame of the window an item is drawn in, which is the window whose views
-/// can be the one holding it. A provider that reports no window of its own leaves
-/// the foreground window, which is Explorer's while the keyboard is driving.
+/// Root frame (`GetAncestor(GA_ROOT)`) of `item.native_window`, falling back to the foreground window
+/// when the provider reports no valid window (the keyboard drives the foreground listing).
 pub(super) fn root_window_of_item(item: &HoveredItem) -> Option<isize> {
     let window = HWND(item.native_window as *mut core::ffi::c_void);
     if !window.is_invalid() {
@@ -421,15 +397,16 @@ pub(super) fn root_window_of_item(item: &HoveredItem) -> Option<isize> {
     (!foreground.is_invalid()).then_some(foreground.0 as isize)
 }
 
-/// The file a keyboard preview is about.
+/// The file a keyboard preview is about, resolved from a focused item.
 ///
-/// The item the focus is on is turned into a file the same way the pointer's item
-/// is: by the view that is showing it, which is what resolves a search result whose
-/// file lives in another folder — a name has no folder to be found in when the
-/// results span folders, and two results may share one. The item's own accessible
-/// value answers when its position is not reported, and when the name itself is a
-/// path. Nothing else is tried: a name that nothing can vouch for is left
-/// unanswered rather than guessed at.
+/// ORDER:
+/// 1. `item_file_path` over `FocusedItemInfo::item_window` — the view that drew the item, which
+///    resolves search results whose file lives in another folder;
+/// 2. `resolve_media_path_from_text(&item.name)` — the name is itself a whole path;
+/// 3. `resolve_media_path_from_text` on `item.value` — the legacy accessible value often holds the
+///    path of a search result that reports no position.
+///
+/// Nothing else is tried: a name nothing vouches for stays unanswered.
 pub(super) fn resolve_focused_item_to_path(
     resolver: &mut ItemResolver,
     focused: &FocusedItemInfo,
@@ -451,8 +428,8 @@ pub(super) fn resolve_focused_item_to_path(
         .and_then(resolve_media_path_from_text)
 }
 
-/// The place the item the keyboard is on was read in: the view that drew it, and what that view
-/// was showing, in the form places are compared in (see `place_of_window`).
+/// The `HoverLocation` of the place the keyboard-focused item was read in: `place_of_window` over
+/// `FocusedItemInfo::item_window` (view that drew it + what that view was showing).
 pub(super) fn focused_item_location(
     resolver: &mut ItemResolver,
     focused: &FocusedItemInfo,

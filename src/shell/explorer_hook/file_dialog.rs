@@ -1,58 +1,52 @@
-//! The two facts a Common Item Dialog answers that no Explorer window has to: the folder
-//! it is showing, and the file an item of it stands for.
+//! Common Item Dialog (`#32770`) support: the folder the dialog is showing and the file each item
+//! stands for.
 //!
-//! **Nothing else resolves a dialog's item.** It is a `#32770` in the process of the program
-//! that asked for it, so it is nobody's Shell window: `Shell.Windows()` has no entry for its
-//! frame, `CDM_GETFOLDERPATH`/`CDM_GETFILEPATH`/`CDM_GETSPEC` answer nothing for it at all,
-//! `CDM_GETFOLDERIDLIST` hands back a stale folder, and no Shell view is registered for the
-//! frame — so `item_file_path`'s route, which is a position in a view, has no position to ask
-//! about. The items themselves are the shell's own drawing: `ElementFromPoint` finds a
-//! `UIItem` `ListItem` cross-process exactly as it does in a folder view.
+//! INVARIANT: no Shell view is registered for a dialog frame and `Shell.Windows()` has no entry for
+//! it. `CDM_GETFOLDERPATH`/`CDM_GETFILEPATH`/`CDM_GETSPEC` answer nothing for it,
+//! `CDM_GETFOLDERIDLIST` returns a stale folder, so `item_file_path`'s view-position route has no
+//! position to ask. Rows are still shell-drawn: UIA `ElementFromPoint` finds a `UIItem` `ListItem`
+//! cross-process exactly as in a folder view.
 //!
-//! What is missing is the folder. An item reports its **display name only** — no path in its
-//! name, its value, or any other property — so the answer is the folder the dialog is showing
-//! followed by the name the dialog shows, and that is only taken where the file is there to
-//! vouch for it (see `dialog_item_path`). A name nothing can vouch for stays unanswered: a
-//! search results pane, a virtual folder or a name the dialog truncated is not a file.
+//! Items report a display name only — no path in name, value, or any other property — so the path is
+//! the `dialog_folder` joined with the displayed name, accepted only where `normalize_media_path`
+//! vouches for the file (see `dialog_item_path`). A search-results pane, a virtual folder, or a
+//! truncated name is not a file and stays unanswered.
 
 use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, GetWindowTextW};
 
 use super::*;
 
-/// The automation id of the address breadcrumb every Common Item Dialog draws:
-/// `ReBarWindow32` > `Breadcrumb Parent` > `ToolbarWindow32`, whose `Name` is
+/// Automation id of the address breadcrumb every Common Item Dialog draws
+/// (`ReBarWindow32` > `Breadcrumb Parent` > `ToolbarWindow32`), whose `Name` is
 /// `"Address: <full folder path>"`.
 ///
-/// It is read through a property condition rather than out of a cached property, because the
-/// batched request every element is read with does not carry `AutomationId` — asking the
-/// dialog for the descendants and filtering on that one property would cost a crossing per
-/// element, and the id is what says which of them is the address.
+/// WHY a property condition: the shared cache request
+/// (`src/shell/explorer_hook/resolver.rs::rebuild_automation_parts`) does not include
+/// `AutomationId`, and `FindAllBuildCache` with the condition selects the matching element without
+/// one UIA crossing per descendant just to read its id.
 pub(super) const THE_BREADCRUMB_AUTOMATION_ID: &str = "1001";
 
-/// What the breadcrumb's `Name` carries in front of the folder it names. The prefix is
-/// **required** rather than stripped where it happens to be there: `1001` is not the
-/// breadcrumb's own id alone — a `Save As` reuses it for its name edit — and a name that
-/// does not say `Address:` is not an address (see `breadcrumb_folder`).
+/// Prefix the breadcrumb's `Name` carries before the folder path (`"Address: "`).
+///
+/// CONTRACT: required, matched ASCII-case-insensitively after trimming, never stripped when absent:
+/// automation id `1001` is the address toolbar in an `Open` but the name edit in a `Save As`, so a
+/// name without the prefix is not an address (see `address_from_breadcrumb`).
 pub(super) const THE_ADDRESS_PREFIX: &str = "Address: ";
 
-/// How many descendants are read out of the dialog before the breadcrumb is given up on:
-/// the branch is one toolbar deep, and a dialog that reports more than this is one whose
-/// automation tree is not the shell's.
+/// Cap on descendants examined for the breadcrumb (`count.min(THE_BREADCRUMB_CANDIDATES)`): the
+/// subtree is one toolbar deep, and a dialog reporting more is not the shell's automation tree.
 pub(super) const THE_BREADCRUMB_CANDIDATES: i32 = 16;
 
-/// The folder a Common Item Dialog is showing, memoized per frame for `FOLDER_PROBE_MS`.
+/// The folder the Common Item Dialog `frame` is showing, memoized per frame for `FOLDER_PROBE_MS`.
 ///
-/// It is asked twice for one hover — once for the item's path and once for the place the
-/// tick describes — and each ask is a read into a window of another process, so the answer
-/// is kept: a pointer resting on a row is that question many times a second, and the folder
-/// only moves when the user navigates inside the dialog, which is a place change the TTL
-/// and `forget_window_views` both cover (the view caches are dropped on a place change, and
-/// the dialog's own memo with them).
+/// WHY memoized: asked twice per hover (`dialog_item_path` for the item path, `place_of_window` in
+/// `locations.rs` for the tick's place) and each ask reads another process's window. The TTL plus
+/// `ItemResolver::forget_window_views` (`src/shell/explorer_hook/resolver.rs`) cover navigation
+/// inside the dialog, which drops the view caches and this memo together.
 ///
-/// The order is the dialog's own: the name field first, because once a file has been chosen
-/// or typed it holds that file's whole path and is the most recent thing the user said; then
-/// the breadcrumb, which is the folder the list is actually showing. A dialog that answers
-/// neither has no folder, and the hover of its items is unanswered rather than guessed at.
+/// ORDER: name field first — once a file is chosen or typed it holds that file's full path and is the
+/// latest user statement; then the address breadcrumb, the folder the list is actually showing. A
+/// dialog answering neither has no folder and its item hovers stay unanswered.
 pub(super) fn dialog_folder(resolver: &mut ItemResolver, frame: isize) -> Option<PathBuf> {
     let frame_window = HWND(frame as *mut core::ffi::c_void);
     if frame_window.is_invalid() {
@@ -80,14 +74,14 @@ pub(super) fn dialog_folder(resolver: &mut ItemResolver, frame: isize) -> Option
     answer
 }
 
-/// The folder one dialog is showing, read the way `dialog_folder` describes.
+/// Read one dialog's folder in `dialog_folder`'s order: name field, then breadcrumb.
 fn read_dialog_folder(resolver: &ItemResolver, frame: HWND) -> Option<PathBuf> {
     let answer = folder_from_the_name_edit(frame)
         .map(|folder| ("the name field", folder))
         .or_else(|| breadcrumb_folder(resolver, frame).map(|folder| ("the breadcrumb", folder)));
 
-    // Which witness answered, because the two are one question asked of two places and a dialog
-    // whose folder came from the wrong one resolves a hover of a name nobody pointed at.
+    // Traces which witness answered (name field / breadcrumb / none): the two answer the same
+    // question from different places and the trace says which place a resolved folder came from.
     note_pin_click!(
         "dialog folder  witness {}",
         answer
@@ -99,12 +93,16 @@ fn read_dialog_folder(resolver: &ItemResolver, frame: HWND) -> Option<PathBuf> {
     answer.map(|(_, folder)| folder)
 }
 
-/// The folder the dialog's name field names, where it names one.
+/// The folder named by the dialog's name edit (`THE_NAME_EDIT_CONTROL_ID`), if any.
 ///
-/// The field holds what the user typed or chose, which after an `Open` is the chosen file's
-/// own path — so the folder it stands for is that file's parent. It is read from the
-/// dialog's own control rather than from its automation tree, because `GetDlgItem` on the
-/// id is one call into the dialog's thread and the tree is a walk.
+/// The edit holds what the user typed or chose; after an `Open` that is the chosen file's path, so a
+/// file path yields its parent and a directory path yields itself. Read via `GetDlgItem` +
+/// `GetWindowTextW` (one call into the dialog's thread) rather than walking its automation tree.
+///
+/// GOTCHA: text is read into a fixed 1024-`u16` buffer (UTF-16 units); a longer path is silently
+/// truncated, so the answer is read from a prefix (typically fails `normalize_existing_path` ->
+/// `None`). Input is trimmed and surrounding `"` removed before `is_valid_file_path` and
+/// `normalize_existing_path`.
 fn folder_from_the_name_edit(frame: HWND) -> Option<PathBuf> {
     unsafe {
         let edit = GetDlgItem(
@@ -133,13 +131,16 @@ fn folder_from_the_name_edit(frame: HWND) -> Option<PathBuf> {
     }
 }
 
-/// The folder the dialog's address breadcrumb names, where it names one that is there.
+/// The folder the dialog's address breadcrumb names, where one exists on disk.
 ///
-/// The breadcrumb is found by automation id, because that is the only fact about it the
-/// dialog states without the folder: its `Name` is the address, and the toolbar it is drawn
-/// in is one element among the buttons, the list and the navigation pane. `Save As` reuses
-/// the id for its name edit, so the candidate that *is* a directory is preferred and a
-/// candidate that is not is only taken where nothing better was found.
+/// Finds descendants with automation id `1001` under the dialog's UIA root (`ElementFromHandle`),
+/// parses each `Name` with `address_from_breadcrumb`, normalizes with `normalize_existing_path`, and
+/// keeps only absolute results. The id is the only fact the dialog states without the folder; the
+/// toolbar is one element among buttons, list, and navigation pane.
+///
+/// ORDER: a directory candidate is returned immediately; the first existing non-directory candidate is
+/// kept as fallback (`Save As` reuses id `1001` for its name edit) and returned only if no directory
+/// candidate is found.
 fn breadcrumb_folder(resolver: &ItemResolver, frame: HWND) -> Option<PathBuf> {
     let automation = resolver.automation.as_ref()?;
     let cache = resolver.cache.as_ref()?;
@@ -182,13 +183,12 @@ fn breadcrumb_folder(resolver: &ItemResolver, frame: HWND) -> Option<PathBuf> {
     }
 }
 
-/// The folder a breadcrumb's `Name` names, as it reads it — the parse, with no `stat` of
-/// what comes back.
+/// Parse a breadcrumb `Name` into the folder path it names; pure parse, no filesystem stat.
 ///
-/// The prefix is required rather than optional, and that is the whole of what this is for:
-/// `1001` names a toolbar in one dialog and a name field in another, and a path that
-/// happens to be typed into the name field is not the dialog's address. A name without the
-/// prefix is not an address at all, and nothing about it is answered.
+/// CONTRACT: `Name` is trimmed; the `THE_ADDRESS_PREFIX` prefix is required and compared
+/// ASCII-case-insensitively; the trimmed remainder must pass `is_valid_file_path` (absolute, not a
+/// `search-ms:`/`shell:`/`::{` shell path). Without the prefix, `None`: a path typed into the name
+/// edit of a `Save As` is not the dialog's address.
 pub(super) fn address_from_breadcrumb(name: &str) -> Option<PathBuf> {
     let name = name.trim();
     let head = name.get(..THE_ADDRESS_PREFIX.len())?;
@@ -204,34 +204,27 @@ pub(super) fn address_from_breadcrumb(name: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
-/// The file an item of a Common Item Dialog stands for, or nothing where nothing vouches
-/// for it.
+/// The file a Common Item Dialog `item` stands for in `window.frame`, or `None`.
 ///
-/// Three answers, and each is a different witness:
+/// ORDER (three witnesses):
+/// - `item.name` is itself a whole path (`resolve_media_path_from_text`) — taken as given;
+/// - the `dialog_folder` joined with the displayed name (`item_path_in_folder`) — gated by
+///   `normalize_media_path` (exists, is a file, not cloud placeholder, enabled kind or custom
+///   preset);
+/// - hidden-extension listing inside `item_path_in_folder`: a name with no extension matching
+///   exactly one media file by stem (`holiday` -> `holiday.mp4`); a second media file -> `None`.
 ///
-/// - the name *is* a path — the dialog's own name field is not an item, but a name that
-///   carries a whole path was come by the way a search result's value is, and that is
-///   taken as given;
-/// - the folder the dialog is showing, joined with the name it shows the item under — the
-///   ordinary answer, and the one gated to a file this app previews (`normalize_media_path`
-///   reads the file's own entry, so the path is only taken where the file is there, is a
-///   file, and is a kind this build shows);
-/// - a name with no extension that the folder answers with exactly one media file of that
-///   stem, which is the shell's hidden-extension listing: an item shown as `holiday` is
-///   `holiday.mp4` on disk, and a second `holiday.*` means the name belongs to no one file.
-///
-/// Anything else answers nothing. The dialog shows a display name and hides extensions,
-/// so a name is a hint at a file rather than the file's own name — and a hover answered
-/// with the wrong file is worse than no preview at all.
+/// CONTRACT: empty names and `is_container_name` names answer `None` before the folder lookup. A
+/// name nothing vouches for stays unanswered — the dialog shows a display name and hides extensions,
+/// so a name is a hint, and a preview of the wrong file is worse than none.
 pub(super) fn dialog_item_path(
     resolver: &mut ItemResolver,
     window: &ItemWindow,
     item: &HoveredItem,
 ) -> Option<PathBuf> {
-    // The switch is read here as well as where the window was classified, because a tick that
-    // classified a dialog while it was on must answer nothing after it is turned off: `Preview Settings
-    // → General → Enable in Browse Dialogs` off means the dialog is no listing, and a preview made in it
-    // is the whole of what is refused (see `app::seam::a_dialog_is_previewed`).
+    // Re-checked here because a tick that classified a dialog while the switch was on must answer
+    // `None` once `Preview Settings → General → Enable in Browse Dialogs` is turned off: the dialog
+    // is then no listing (see `app::seam::browse_dialog_previews`, `a_dialog_is_previewed`).
     if !crate::app::seam::browse_dialog_previews() {
         return None;
     }
@@ -247,9 +240,8 @@ pub(super) fn dialog_item_path(
     let folder = dialog_folder(resolver, window.frame)?;
     let answer = item_path_in_folder(&folder, name);
 
-    // The name the dialog shows against the file it was vouched for as: an unanswered row is the
-    // ordinary case (a folder, a name with no extension that belongs to no file) and reads here as
-    // `-`, so a run that hovers nothing says which row it was asked about.
+    // Traces display name, folder, and resulting path (`-` when unanswered: a folder, or a
+    // no-extension name belonging to no single file), so a pin trace tells which row was asked.
     note_pin_click!(
         "dialog item  {}  in {}  -> {}",
         name,
@@ -262,15 +254,16 @@ pub(super) fn dialog_item_path(
     answer
 }
 
-/// The file a name the dialog shows stands for in the folder it is showing.
+/// The file a dialog item's `name` stands for in `folder`.
 ///
-/// Split from `dialog_item_path` for the part of it that is a question about a folder rather
-/// than about a window: the folder is read once (see `dialog_folder`) and this is what it is
-/// asked, which is the half that can be answered without a dialog in front.
+/// Split from `dialog_item_path` so the folder+name rule is testable without a window. ORDER:
+/// 1. `folder.join(name).is_dir()` -> `None` (a folder row must not fall through to a stem match of
+///    a sibling file);
+/// 2. `normalize_media_path(folder.join(name))` -> the exact file if previewable;
+/// 3. `Path::new(name)` has an extension -> `None` (never stem-search another file);
+/// 4. `sole_media_file_of_stem(folder, name)`.
 pub(super) fn item_path_in_folder(folder: &Path, name: &str) -> Option<PathBuf> {
-    // A folder drawn in the list is a name in the dialog and nothing to preview: its name
-    // is not a file's, and a stem search below would answer with a sibling file of the same
-    // name — a file nobody pointed at.
+    // A folder row is not a file and must not fall through to a stem match of a sibling file.
     if folder.join(name).is_dir() {
         return None;
     }
@@ -279,8 +272,7 @@ pub(super) fn item_path_in_folder(folder: &Path, name: &str) -> Option<PathBuf> 
         return Some(path);
     }
 
-    // The name has an extension of its own, so a stem search is a search for another file:
-    // a dialog shown `holiday.mp4` is `holiday.mp4` or nothing.
+    // An explicit extension forbids the stem search: `holiday.mp4` is that exact file or nothing.
     if Path::new(name).extension().is_some() {
         return None;
     }
@@ -288,9 +280,12 @@ pub(super) fn item_path_in_folder(folder: &Path, name: &str) -> Option<PathBuf> 
     sole_media_file_of_stem(folder, name)
 }
 
-/// The one media file in `folder` whose stem is `name`, case-insensitively — or nothing
-/// where there is none, and nothing where there is a second: two files of one stem are a
-/// name that belongs to neither.
+/// The sole previewable file in `folder` whose stem equals `name` ASCII-case-insensitively, else
+/// `None`.
+///
+/// CONTRACT: stem is the part before the last `.` (whole name when none); an entry whose stem matches
+/// must pass `normalize_media_path`, so a non-media file of that stem is ignored, while a second
+/// previewable candidate returns `None` (ambiguous name). `read_dir` failure -> `None`.
 fn sole_media_file_of_stem(folder: &Path, name: &str) -> Option<PathBuf> {
     let mut found: Option<PathBuf> = None;
 
@@ -312,7 +307,7 @@ fn sole_media_file_of_stem(folder: &Path, name: &str) -> Option<PathBuf> {
         let Some(path) = normalize_media_path(entry.path()) else {
             continue;
         };
-        // A second candidate answers nothing at all (see the note above).
+        // Second previewable candidate: ambiguous stem -> None.
         if found.is_some() {
             return None;
         }

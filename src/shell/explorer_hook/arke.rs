@@ -1,28 +1,27 @@
-//! Arke's own interface: the folder a window is showing, asked of Arke rather than guessed out of
-//! its window.
+//! Arke integration interface: the active pane's folder (and search-pane selection) queried from the
+//! running Arke via `arke.exe --api -` instead of guessed from its window chrome.
 //!
-//! Arke (github.com/Koimsurai/Arke) draws its listing with GPUI and registers the window class
-//! `ArkeWindow`. Its rows are readable through UI Automation (a row carries its name and the
-//! columns it shows as one string), but the folder is not a fact its path bar states plainly: the
-//! path bar is a row of links whose labels are folder names, and the window title is the folder's
-//! display name. The generic reader in `other_manager` can join those links into a folder where
-//! the labels are the real path components; where it cannot, Arke's own integration API answers.
+//! Arke (`github.com/Koimsurai/Arke`) draws its listing with GPUI in window class `ArkeWindow`.
+//! `src/shell/explorer_hook/other_manager.rs` reads its rows through UI Automation, but the folder
+//! is not stated plainly there: the path bar is a row of link labels (folder names) and the title
+//! is a display name. Arke's integration API (`docs/integration.md` in Arke) answers one JSON
+//! request on stdin with a stdout reply through the running instance's single-instance pipe; the
+//! reply lists every window's tabs and panes and each pane's location.
 //!
-//! The API is documented in Arke's `docs/integration.md`: one JSON request, answered by the running
-//! Arke, that lists every window with its tabs and panes and the location each pane is showing. This
-//! module asks it through `arke.exe --api -` — the documented command line, which reaches the running
-//! Arke through its single-instance pipe — and reads the active pane's folder out of the answer.
+//! Callers (`src/shell/explorer_hook/other_manager.rs`): for Arke, `folder_of_window` asks
+//! `the_folder_arke_shows` before its crumb fallback; `folder_for_item` tries path lines/crumbs
+//! then falls back to `the_folder_arke_shows`; `item_path` asks
+//! `the_item_arke_has_under_the_pointer` for a search pane.
 //!
-//! **Nothing here is a hover's cost.** A query runs on a thread of its own, with a timeout, and the
-//! hook loop only ever reads what an earlier answer left in the cache: a window's first hover asks and
-//! answers nothing that tick, the next tick reads the folder, and a folder change is picked up the
-//! same way. A program that stops answering costs one abandoned thread and a pause of
-//! `THE_RESPITE_AFTER_A_SILENCE`, never a stalled loop. An older Arke, one that is not running, or an
-//! elevated one this process cannot query leaves the hover unanswered exactly as it was before this
-//! module existed.
+//! GOTCHA: the hook thread only reads cached state (`THE_KEPT`) and spawns background queries;
+//! each query runs on background threads with `THE_API_ANSWERS_IN` timeout. A window's
+//! first hover returns no folder and kicks a query; a later call returns the cached folder, and a
+//! changed folder is refreshed stale-while-revalidate after `THE_ANSWER_IS_KEPT_FOR`. A dead or
+//! unsupported Arke costs one abandoned query thread/child per timeout and blocks further queries
+//! for that exe for `THE_RESPITE_AFTER_A_SILENCE`; it never stalls the hook loop.
 //!
-//! **The API is version 1 and additive**: unknown fields are ignored and a missing field is no answer
-//! rather than an error.
+//! CONTRACT: API v1 is additive: unknown fields are ignored, missing fields answer `None`, and any
+//! failure (spawn error, non-zero exit, empty reply, timeout, non-JSON) yields `None`.
 
 use super::*;
 use std::collections::HashMap;
@@ -32,46 +31,53 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// How long one query is given before its answer is treated as absent.
+/// Timeout for `ask`'s `recv_timeout`: a reply not received within 1500 ms is treated as absent.
 ///
-/// The call starts `arke.exe`, which hands the request to the running Arke through its
-/// single-instance pipe and prints the reply. The hook loop does not wait for it: this is the
-/// timeout on the thread that asked, so a program that stops answering leaves a thread and a
-/// silence behind rather than a stuck tick.
+/// GOTCHA: `ask` runs `run_the_query` on a second thread and does not kill or join the child on
+/// timeout; that query thread and its `arke.exe` child may outlive the timeout.
 const THE_API_ANSWERS_IN: Duration = Duration::from_millis(1500);
 
-/// How long an answer stands for the window it was read from. A folder change inside a second is
-/// read on the next query, which is the same order of delay the rest of this hook keeps for a place.
+/// FRESH TTL for cached `places` and `selections` answers: an entry younger than 1500 ms is returned
+/// without kicking a query. Older entries are returned once while a refresh query is kicked
+/// (stale-while-revalidate); the refreshed value appears on a later call after the query completes.
 const THE_ANSWER_IS_KEPT_FOR: Duration = Duration::from_millis(1500);
 
-/// How long a window that did not answer is left alone. Without it a program that stopped answering
-/// would be started again on every tick, which is the one way this module could cost more than the
-/// hover it serves.
+/// Respite after a failed/timed-out query, keyed by lowercased exe path (`exe_key`): no new query
+/// for that exe until 5000 ms pass. WHY: without it a silent Arke would be spawned again on every
+/// hook tick.
 const THE_RESPITE_AFTER_A_SILENCE: Duration = Duration::from_secs(5);
 
-/// `CREATE_NO_WINDOW`: the query is a console program started from a windowed one, and a console
-/// flashing on a hover is the app doing something the user did not ask for.
+/// `CREATE_NO_WINDOW` (`0x0800_0000`): the query is a console program started from a windowed app,
+/// and a flashing console on a hover is unwanted UI.
 const NO_CONSOLE_WINDOW: u32 = 0x0800_0000;
 
-/// The request this module makes for a folder: every window, its tabs and panes, and where each pane
-/// is. The selection is left out — it can run to megabytes — except where a pane is a search, where it
-/// is the one field that names the item under the pointer (see `the_item_arke_has_under_the_pointer`).
+/// `state` request for folder places: all windows/tabs/panes with `selection` explicitly disabled
+/// because selection arrays can run to megabytes.
 const THE_STATE_REQUEST: &str = "{\"v\":1,\"cmd\":\"state\",\"selection\":false}";
+
+/// `state` request with the `selection` key omitted (unlike `THE_STATE_REQUEST`'s explicit `false`);
+/// used only for an Arke search pane, where `selection` is the one field naming the hovered item
+/// (see `the_item_arke_has_under_the_pointer`).
 const THE_STATE_WITH_SELECTION: &str = "{\"v\":1,\"cmd\":\"state\"}";
 
-/// What the last answer said about one window: the kind of place its active pane shows, and the
-/// folder when that kind is a folder.
+/// Last-answered place of one Arke window: `kind` is `location.kind` verbatim (e.g. `folder`,
+/// `search`); `folder` is `location.path` only when `Path::is_dir()` is true, regardless of `kind`.
 #[derive(Clone)]
 struct ThePlace {
     kind: Option<String>,
     folder: Option<PathBuf>,
 }
 
-/// The answers kept for the windows that have been read, what is being asked now, and the programs
-/// that have not answered.
+/// Shared cache/control state under one `Mutex`:
+/// - `places`: frame HWND -> `(read_at, ThePlace)`; replaced wholesale on each successful places
+///   reply (entries for closed windows disappear then).
+/// - `selections`: frame HWND -> `(read_at, Option<PathBuf>)`; cleared when len >= 64.
+/// - `silent`: lowercased exe path -> last failure instant; cleared when len >= 32.
+/// - `places_in_flight` / `selections_in_flight`: global single-flight flags (at most one background
+///   query of each kind at a time across all windows/exes).
 ///
-/// One lock for all of it rather than three: they are written by the same queries and read by the
-/// same tick, and the maps are small enough that one lock is the cheaper arrangement.
+/// WHY one lock for all fields: the same queries write them and the same tick reads them; the maps
+/// are small, so one `Mutex` avoids lock-order concerns.
 struct TheKept {
     places: HashMap<isize, (Instant, ThePlace)>,
     places_in_flight: bool,
@@ -90,9 +96,13 @@ static THE_KEPT: Lazy<Mutex<TheKept>> = Lazy::new(|| {
     })
 });
 
-/// The folder an Arke window is showing, or nothing where the window is not Arke's, the API has not
-/// answered yet, or the pane is showing something that is not a folder (Home, the Recycle Bin, a
-/// search, a remote location).
+/// Folder shown by Arke frame `frame`, or `None` when `frame` is not an Arke frame, no answer is
+/// cached yet, or the active tab/pane's `location.path` is absent or not an existing directory
+/// (e.g. Home, Recycle Bin, a search, a remote location).
+///
+/// CONTRACT: cached answers younger than `THE_ANSWER_IS_KEPT_FOR` return without a query; older
+/// cached answers are returned as-is while one places query is kicked (if none in flight and the exe
+/// is not in respite); with no cached answer, returns `None` and kicks the query.
 pub(super) fn the_folder_arke_shows(frame: HWND) -> Option<PathBuf> {
     if !crate::shell::window_classes::arke_class_matches(frame) {
         return None;
@@ -121,10 +131,16 @@ pub(super) fn the_folder_arke_shows(frame: HWND) -> Option<PathBuf> {
     stale.flatten()
 }
 
-/// The item under the pointer in a **search** pane, which is the one place Arke answers with the file
-/// itself: its `selection` is the result under the cursor, as a full path. A folder pane answers its
-/// selected items instead, which is not what a hover is about, so this is asked only where the place
-/// read above said the pane is a search.
+/// Absolute path of the item in a search pane's `selection`, which is the one place Arke answers
+/// with the hovered file itself (first `selection` entry, as a full path). `None` for non-Arke
+/// frames, non-search panes, no cached selection, or a relative/non-string selection entry.
+///
+/// ORDER: depends on `kick_the_places_query` having cached a place whose `kind == "search"`; until
+/// then returns `None` and does not kick the selection query. A folder pane is never queried because
+/// its `selection` holds selected items rather than the item under the pointer.
+///
+/// CONTRACT: same stale-while-revalidate TTL as places; `None` can be a cached negative answer (a
+/// valid reply whose active pane had no selection) for `THE_ANSWER_IS_KEPT_FOR`.
 pub(super) fn the_item_arke_has_under_the_pointer(frame: HWND) -> Option<PathBuf> {
     if !crate::shell::window_classes::arke_class_matches(frame) {
         return None;
@@ -161,8 +177,10 @@ pub(super) fn the_item_arke_has_under_the_pointer(frame: HWND) -> Option<PathBuf
     stale.flatten()
 }
 
-/// Ask for every window's place on a thread of its own, unless a query is already out or the program
-/// is in its respite.
+/// Kick one background `arke-api-places` query for the exe behind `frame`, unless
+/// `places_in_flight` or that exe is in respite. Sets `places_in_flight` under `THE_KEPT` lock
+/// before spawning and clears it on spawn failure. On a reply parsed by `the_places_in`, replaces
+/// `cache.places` wholesale with fresh timestamps; on no/invalid reply calls `note_a_silence`.
 fn kick_the_places_query(frame: HWND) {
     let Some(exe) = crate::shell::window_classes::the_image_path_of(frame) else {
         return;
@@ -204,8 +222,10 @@ fn kick_the_places_query(frame: HWND) {
     }
 }
 
-/// Ask for the active pane's selection of one window on a thread of its own, for the search pane's
-/// item under the pointer.
+/// Kick one background `arke-api-selection` query for `frame`'s active-pane selection, unless
+/// `selections_in_flight` or its exe is in respite. Stores `(now, the_selection_of(json, frame_key))`
+/// for any transport reply (`Some` JSON, negative result included) and clears the map when len >= 64;
+/// on no reply calls `note_a_silence` and stores nothing. Spawn failure clears `selections_in_flight`.
 fn kick_the_selection_query(frame: HWND, frame_key: isize) {
     let Some(exe) = crate::shell::window_classes::the_image_path_of(frame) else {
         return;
@@ -266,8 +286,12 @@ fn note_a_silence(cache: &mut TheKept, exe: &str) {
     cache.silent.insert(exe.to_string(), Instant::now());
 }
 
-/// One query, given `THE_API_ANSWERS_IN` on a thread of its own so a program that stopped answering
-/// holds up nothing here. A reply that does not come back in time is `None`.
+/// Run `run_the_query` on a spawned `arke-api-query` thread and wait up to `THE_API_ANSWERS_IN` for
+/// its `Option<String>` reply; blocks only the caller (a `kick_*` worker thread, never the hook loop).
+/// Returns `None` on spawn failure, timeout/disconnect, or a `None` query result.
+///
+/// GOTCHA: timeout drops only the receiver; the query thread and its child process keep running
+/// (not killed or joined), so the respite is what prevents piling them up.
 fn ask(exe: &Path, request: &str) -> Option<String> {
     let (sender, receiver) = mpsc::channel();
     let exe = exe.to_path_buf();
@@ -283,9 +307,13 @@ fn ask(exe: &Path, request: &str) -> Option<String> {
     receiver.recv_timeout(THE_API_ANSWERS_IN).ok().flatten()
 }
 
-/// `arke.exe --api -`: the request on standard input, one line of JSON on standard output. The
-/// program is started with no console of its own, and its stderr is dropped: what a version that
-/// does not read the request says is not an answer to anything here.
+/// Execute `arke.exe --api -`: write `request` + newline to stdin and read JSON text from stdout.
+/// Started with `CREATE_NO_WINDOW` and `stderr` nulled (an unsupported older version's complaints
+/// are discarded). Returns trimmed lossy-UTF-8 stdout only for a successful exit with non-empty
+/// output, else `None`.
+///
+/// ORDER: the stdin handle is taken and dropped at the end of its block before `wait_with_output`,
+/// so the child sees EOF on stdin and cannot deadlock waiting for more input.
 fn run_the_query(exe: &Path, request: &str) -> Option<String> {
     let mut child = Command::new(exe)
         .arg("--api")
@@ -309,7 +337,9 @@ fn run_the_query(exe: &Path, request: &str) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Every window the `state` reply names, with the place its active tab's active pane shows.
+/// Parse every `windows` entry of a `state` reply into `(hwnd, ThePlace)`. `None` only when the
+/// JSON is invalid or lacks a `windows` array; entries missing a parseable `hwnd` or active
+/// tab/pane/location are skipped, so a valid reply with zero usable entries yields `Some(vec![])`.
 fn the_places_in(json: &str) -> Option<Vec<(isize, ThePlace)>> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let windows = value.get("windows")?.as_array()?;
@@ -326,7 +356,9 @@ fn the_places_in(json: &str) -> Option<Vec<(isize, ThePlace)>> {
     Some(places)
 }
 
-/// The place one window of a `state` reply is showing: its active tab's active pane's location.
+/// Active tab's active pane location of one `state` window entry. Active tab/pane falls back to the
+/// first entry when none is marked `active` (`the_active`). `kind` is copied verbatim; `folder` is
+/// `location.path` only when it is an existing directory (`Path::is_dir`).
 fn the_place_of_window(window: &serde_json::Value) -> Option<ThePlace> {
     let tab = the_active(window.get("tabs")?.as_array()?)?;
     let pane = the_active(tab.get("panes")?.as_array()?)?;
@@ -343,8 +375,8 @@ fn the_place_of_window(window: &serde_json::Value) -> Option<ThePlace> {
     Some(ThePlace { kind, folder })
 }
 
-/// The place the answer names for the window with handle `key`, or for the window used last when the
-/// handle is not in it: `windows` are in Z-order, so the first active one is the one the user is in.
+/// Test-only: place for the window whose `hwnd` parses to `key`, else the first window marked
+/// `active` (the last-used window in Arke's reply); `None` if neither yields a place.
 #[cfg(test)]
 fn the_place_in(json: &str, key: isize) -> Option<ThePlace> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -356,7 +388,7 @@ fn the_place_in(json: &str, key: isize) -> Option<ThePlace> {
     the_place_of_window(window)
 }
 
-/// The first entry of `entries` that is marked active, or the first entry when none is.
+/// First entry marked `"active": true`, else the first entry; `None` only for an empty slice.
 fn the_active(entries: &[serde_json::Value]) -> Option<&serde_json::Value> {
     entries
         .iter()
@@ -368,7 +400,8 @@ fn is_true(value: &serde_json::Value, field: &str) -> bool {
     value.get(field).and_then(serde_json::Value::as_bool) == Some(true)
 }
 
-/// The window handle a `state` reply names, read out of its hex string (`"0x1A2B3C"`).
+/// Parse a window handle from the reply's hex string (e.g. `"0x1A2B3C"` or bare `"FF"`): trims,
+/// strips optional `0x`/`0X`, parses base 16; `None` on missing/non-string/invalid.
 fn handle_of(window: &serde_json::Value) -> Option<isize> {
     let text = window.get("hwnd").and_then(serde_json::Value::as_str)?;
     let trimmed = text.trim();
@@ -379,7 +412,9 @@ fn handle_of(window: &serde_json::Value) -> Option<isize> {
     isize::from_str_radix(digits, 16).ok()
 }
 
-/// The item a search pane says is under the pointer: its `selection`, as a full path.
+/// First entry of the active tab/active pane's `selection` array for the window matching `key`
+/// (else the first window marked `active`), as an absolute `PathBuf`; `None` on invalid JSON,
+/// missing window/tab/pane/selection, non-string entry, or relative path.
 fn the_selection_of(json: &str, key: isize) -> Option<PathBuf> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     let windows = value.get("windows")?.as_array()?;

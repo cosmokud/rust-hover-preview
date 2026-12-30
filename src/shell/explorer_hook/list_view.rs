@@ -1,26 +1,25 @@
-//! A `SysListView32` of another process, read out of that process's own address space: the rows
-//! of the two listings that are nobody's Shell window — voidtools **Everything**'s results and a
-//! **Q-Dir** pane (see `everything` and `q_dir`).
+//! Cross-process `SysListView32` reader for listings that are not Shell windows: voidtools
+//! Everything results (`src/shell/explorer_hook/everything.rs`) and Q-Dir panes
+//! (`src/shell/explorer_hook/q_dir.rs`).
 //!
-//! **Nothing about either listing is a position the rest of the hook can ask for.** Neither frame is
-//! a Shell window, so `Shell.Windows()` has nothing for it, no Shell view is registered for it, and
-//! its rows are a plain `SysListView32` of another process whose items carry no `ItemIndex` and no
-//! path. What replaces the walk is the list's own messages: every `LVM_*` that carries a struct reads
-//! that struct out of the *caller's* address space, so a struct handed to it has to be in that
-//! process — `OpenProcess`, one 4 KiB scratch page in that process, `WriteProcessMemory` the struct,
-//! `SendMessageTimeout`, and `ReadProcessMemory` the answer back. Every message sent here is a read —
-//! a count, a hit test, a row's box, a cell's text — and nothing that changes what the list holds is
-//! ever sent.
+//! GOTCHA: `LVM_*`/`HDM_*` messages are `WM_USER`-range messages and are not marshaled across
+//! processes; the list's window procedure dereferences struct/string pointers in its own address
+//! space. A struct handed to the list must live in the list's process: `OpenProcess`, one 4 KB
+//! scratch page (`PAGE_BYTES`) via `VirtualAllocEx`, `WriteProcessMemory` the struct,
+//! `SendMessageTimeoutW`, `ReadProcessMemory` the answer back (see `ListViewPage`).
+//! CONTRACT: every message sent here is read-only (count, hit test, row box, cell text); nothing
+//! that mutates the list is ever sent.
 //!
-//! What it costs is measured, and it is why nothing is memoized here: one full read — a hit test and
-//! two cells — is about 0.1 ms against a 135 000-row list, a fraction of the walk it stands in for.
-//! The memo the pointer road keeps is the one thing that would be wrong here rather than slow: a
-//! query typed into a listing's own filter puts another file at the same box under a parked pointer
-//! (see `get_file_under_cursor`).
+//! WHY nothing is memoized here: one full read (hit test + two cells) was measured at about
+//! 0.1 ms against a 135,000-row list, a fraction of the Shell walk it replaces. The pointer
+//! road's box-keyed item memo would be wrong here, not merely slow: a filter typed into the
+//! listing puts another file at the same box under a parked pointer (see
+//! `src/shell/explorer_hook/shell_views.rs::get_file_under_cursor`, which skips the item memo for
+//! Everything/QDir rows).
 //!
-//! A listing running elevated answers nothing: `OpenProcess` fails under UIPI and every message to its
-//! window is blocked. That is an absence rather than an error — a page that could not be made is
-//! left alone for a while rather than asked for on every tick, and nothing about it is logged.
+//! GOTCHA: an elevated listing answers nothing — `OpenProcess` fails under UIPI and messages to
+//! its window are blocked. That is an absence, not an error: a page that could not be made is not
+//! retried until `DENIED_RETRY_MS` (see `ListViewReads::page`), and nothing is logged.
 
 use crate::shell::window_classes::utf16_contains_ascii_ignore_case;
 use windows::core::PWSTR;
@@ -46,56 +45,55 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 
-/// How long one of the list's own messages may take before it is given up on.
+/// Timeout for one list message (`SendMessageTimeoutW`).
 ///
-/// Short on purpose: the answer is the whole of a hover, so a message that has not come back by then
-/// is a list that is busy or blocked — an elevated program answers nothing at all — and waiting
-/// longer only holds the tick.
+/// WHY short: the answer is the whole hover, so a message not back by then is a busy or blocked
+/// list (an elevated program answers nothing), and waiting longer only holds the tick.
 const ANSWER_MS: u32 = 250;
 
-/// The scratch page every struct is written into and read back out of, in the list's own process.
-///
-/// One page rather than an allocation per struct, because a row is three or four messages: the page
-/// is made once for the list and every message writes over the front of it.
+/// Scratch page size in the list's own process (`VirtualAllocEx`), shared by every message.
+/// UNIT: bytes; 4096. One page per list rather than one allocation per struct: a row sends one
+/// struct message for its box and one per cell, each overwriting the front of this page.
 const PAGE_BYTES: usize = 4096;
 
-/// Where a cell's text is written, in `u16`s from the front of that page: past every struct written
-/// there, and far enough in that the two can never meet (`LVITEMW` is 88 bytes).
+/// Offset of the cell-text buffer within the scratch page.
+/// UNIT: `u16` index from page start, not bytes; 512 = 1024 bytes. Past every struct written at
+/// page offset 0 (`LVITEMW` is 88 bytes; `exchange` rejects structs over 512 bytes) and followed
+/// by `TEXT_CHARS` (512 `u16` = 1024 bytes), so text occupies bytes 1024..2048 of the 4096-byte
+/// page.
 const TEXT_OFFSET: usize = 512;
 
-/// How many characters of one cell are read, which is more than any file name and enough for any path
-/// a listing draws in a column.
+/// Maximum UTF-16 units read from one cell, including the terminating NUL when present.
+/// UNIT: `u16` count, 512; the buffer at `TEXT_OFFSET` is `TEXT_CHARS * 2` = 1024 bytes.
 const TEXT_CHARS: usize = 512;
 
-/// The most columns one row is read for.
+/// Upper bound on columns read per row; `shape` clamps the header's count to `1..=MAX_COLUMNS`.
 ///
-/// **Every cell read is bounded by the list's own column count**, because a list view repeats the last
-/// valid cell's text for a subitem past the columns it draws — a size or a date read as a path is
-/// exactly what that answers — and this is the ceiling on a frame that reports more columns than it
-/// has.
+/// GOTCHA: cells are bounded by the list's own header column count because a list view repeats
+/// the last valid cell's text for a subitem past the columns it draws (a size or date read as a
+/// path); this caps a frame reporting more columns than it has.
 const MAX_COLUMNS: i32 = 16;
 
-/// How long a page that could not be made is left alone before it is asked for again.
-///
-/// What makes it fail fails for the life of the run rather than once — a program started elevated
-/// cannot be opened by a process that is not, and Everything's `allow_lvm=0` leaves its list answering
-/// nothing — so the ask is slow rather than repeated: no probe rate of its own against a process that
-/// will never answer.
+/// Retry delay before asking again for a page that could not be made.
+/// UNIT: milliseconds, 10_000. WHY: failures last for the run rather than once (an elevated
+/// process cannot be opened by a lower-integrity one; Everything's `allow_lvm=0` leaves its list
+/// unreadable), so this is retry rate limiting, not probing. Enforced by `ListViewReads::page`.
 const DENIED_RETRY_MS: u64 = 10_000;
 
-/// How much of a list view's client area it has to have before it is read as the rows.
+/// Minimum client width and height, in pixels, for a list view to be read as rows.
 ///
-/// A frame holds windows of the same class that are never shown a listing (Everything's own result
-/// list focus stand-in), and a list with no room to draw a row in is not the one the user is pointing
-/// at.
+/// WHY: a frame holds same-class windows that never show a listing (Everything's own result-list
+/// focus stand-in), and a list with no room to draw a row is not the one the user points at (see
+/// `is_a_list_to_read`).
 const THE_LIST_EDGE_PX: i32 = 50;
 
-/// A listing's own process, and the one page in it that its list is read through.
+/// The list's process handle and the scratch page in it that its list is read through.
 ///
-/// **That process reads the struct a message carries out of this process's own memory**, so a pointer
-/// into the app would be answered against memory it cannot read: the page is what makes a message
-/// about a row into the row's box. It is freed — in that process, and with the handle that opened it
-/// — when the reads it belongs to are dropped (see `ListViewReads`).
+/// GOTCHA: the list's window procedure reads the struct a message carries from its own process's
+/// memory, so a pointer into this process would be dereferenced against memory it cannot read;
+/// the page is what makes a message about a row into the row's box. `Drop` frees the page in that
+/// process (`VirtualFreeEx`) and closes the handle; owned by `ListViewReads`, so it goes when the
+/// cached list changes or the resolver drops.
 struct ListViewPage {
     process: HANDLE,
     remote: *mut core::ffi::c_void,
@@ -103,7 +101,8 @@ struct ListViewPage {
 
 impl Drop for ListViewPage {
     fn drop(&mut self) {
-        // Safety: the handle and the page are this struct's own, made by `of` and freed once here.
+        // SAFETY: `process` and `remote` were produced together by `ListViewPage::of`, belong to
+        // this struct, and are freed/closed exactly once here.
         unsafe {
             let _ = VirtualFreeEx(self.process, self.remote, 0, MEM_RELEASE);
             let _ = CloseHandle(self.process);
@@ -112,19 +111,19 @@ impl Drop for ListViewPage {
 }
 
 impl ListViewPage {
-    /// A page in the process the list belongs to, or nothing where that process will not have one.
+    /// Open the list's process and allocate one scratch page there; `None` if either fails.
     ///
-    /// A program started elevated is the case that answers nothing: `OpenProcess` is refused for a
-    /// process of a higher integrity level, and every message sent to it afterwards would be blocked
-    /// as well. Neither handle nor page is asked for again here (see `DENIED_RETRY_MS`).
+    /// GOTCHA: an elevated list's process refuses `OpenProcess` (higher integrity level under
+    /// UIPI), and messages to its window would be blocked anyway. Retrying is gated by
+    /// `ListViewReads::page` (`DENIED_RETRY_MS`), not here.
     fn of(list: HWND) -> Option<Self> {
         let mut pid = 0u32;
         if unsafe { GetWindowThreadProcessId(list, Some(&mut pid)) } == 0 || pid == 0 {
             return None;
         }
 
-        // Safety: the pid is the list's own, and both handles made from it are this struct's until it
-        // is dropped.
+        // SAFETY: `pid` comes from `GetWindowThreadProcessId(list)`; `process` is closed on the
+        // `VirtualAllocEx` failure path and otherwise owned by the returned `ListViewPage`.
         unsafe {
             let process = OpenProcess(
                 PROCESS_VM_OPERATION
@@ -152,16 +151,16 @@ impl ListViewPage {
         }
     }
 
-    /// One read-only message to the list, and the number it answered with — or nothing where it
-    /// timed out or was blocked.
+    /// Send one read-only message with no struct argument and return its `LRESULT`.
     ///
-    /// A message that answered nothing cannot be told from one that answered zero, and the two
-    /// answers that could be zero are the count of a list with no rows and a hit test that named no
-    /// row: neither is a row to read.
+    /// CONTRACT: `Some(v)` iff `SendMessageTimeoutW` returned nonzero; `None` on timeout or a
+    /// blocked target. `v` is the raw `LRESULT` and may be `0` or `-1` (empty list count, no
+    /// focused item), so callers must range-check (`shape` rejects `count <= 0`, `focused_row`
+    /// filters with `row_is_in_the_list`).
     fn number(&self, list: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
         let mut answer = 0usize;
-        // Safety: a message the list's own window procedure answers, sent with no buffer of either
-        // side's — the answer is a number and is taken through the out-parameter.
+        // SAFETY: sends a pointer-free message to a window handle supplied by the caller; the
+        // message result is written into the stack local `answer`.
         let sent = unsafe {
             SendMessageTimeoutW(
                 list,
@@ -177,22 +176,25 @@ impl ListViewPage {
         (sent.0 != 0).then_some(answer as isize)
     }
 
-    /// One read-only message whose argument is a struct: written into the page, sent with the page's
-    /// address, and read back out of the page.
+    /// Send one read-only message whose argument is a struct through the scratch page: write
+    /// `value` into the page, send the page address as `lparam`, read the answer back into
+    /// `value`.
     ///
-    /// That round trip is the whole of what makes a message about a row answerable at all — see the
-    /// note at the top of this module.
+    /// CONTRACT: `false` if `size` is 0 or `> TEXT_OFFSET` bytes, or if any of the three calls
+    /// fails/times out. WHY the round trip: see the cross-process note at the top of this module.
     fn exchange<T: Copy>(&self, list: HWND, msg: u32, wparam: usize, value: &mut T) -> bool {
         let size = std::mem::size_of::<T>();
-        // No struct here is anywhere near the text area, and one that were would be written over the
-        // text of the cell read before it.
+        // UNIT: `size` is bytes while `TEXT_OFFSET` is a `u16` index (512); GOTCHA: the check
+        // caps structs at 512 bytes, still below the text area at byte offset 1024.
         if size == 0 || size > TEXT_OFFSET {
             return false;
         }
 
-        // Safety: both copies are one struct long, the page is one whole allocation of that process's
-        // and is longer than the part of it written into, and neither call may write past the buffer
-        // it was handed — the message's own answer is never longer than the struct it was given.
+        // SAFETY: `value` is a valid `T`, `size` bytes; `remote` is the base of a `PAGE_BYTES`
+        // (4096 B) allocation in `process`, and `size <= TEXT_OFFSET` (512 B) keeps the struct below
+        // the text area at 1024 B. The three messages sent through here (LVM_GETITEMRECT,
+        // LVM_HITTEST, LVM_GETITEMTEXTW) write at most their own struct and, for text, the in-page
+        // buffer bounded by `cchTextMax`.
         unsafe {
             if WriteProcessMemory(
                 self.process,
@@ -230,15 +232,17 @@ impl ListViewPage {
         }
     }
 
-    /// How many rows the list holds and how many columns it draws each of them with.
+    /// Row count and clamped column count (`1..=MAX_COLUMNS`) for the list; `None` if the list
+    /// reports zero rows.
     fn shape(&self, list: HWND) -> Option<(i32, i32)> {
         let count = self.number(list, LVM_GETITEMCOUNT, 0, 0)? as i32;
         if count <= 0 {
             return None;
         }
 
-        // The header is a control of its own in the frame, and its column count is what a row's cells
-        // are bounded by. A list that will not name one is read for the name alone.
+        // The header is a separate control in the frame; its column count bounds the cells read per
+        // row. A list whose header/column count cannot be read is read for the name cell only
+        // (`unwrap_or(1)`).
         let columns = self
             .number(list, LVM_GETHEADER, 0, 0)
             .and_then(|header| {
@@ -256,8 +260,8 @@ impl ListViewPage {
 
     /// One row's box, in the list's own client coordinates.
     fn row_box(&self, list: HWND, index: i32) -> Option<RECT> {
-        // `LVIR_BOUNDS` is written into the left edge and the box is written over the whole struct:
-        // the message takes its argument as a value and answers into the same buffer.
+        // LVM_GETITEMRECT: `rect.left` is the input code `LVIR_BOUNDS`; the call overwrites the
+        // whole RECT with the row's client box.
         let mut bounds = RECT {
             left: LVIR_BOUNDS as i32,
             ..Default::default()
@@ -267,14 +271,14 @@ impl ListViewPage {
             .then_some(bounds)
     }
 
-    /// What one cell of a row says.
+    /// Cell text of one row (`LVM_GETITEMTEXTW`) up to the first NUL; `None` if the message fails.
     fn cell(&self, list: HWND, index: i32, subitem: i32) -> Option<String> {
-        // The text is written where the struct points, so the address it points at is the list's own
-        // process: it is taken from the page this process has just been given, and the struct carrying
-        // it is written into that same page.
+        // The text buffer pointer is dereferenced by the list's process, so it points into the
+        // page in that process; the LVITEMW carrying it also lives there (`exchange`).
         //
-        // Safety: the page is one whole allocation and the text area is inside it — `TEXT_OFFSET`
-        // and `TEXT_CHARS` together are a quarter of `PAGE_BYTES`.
+        // SAFETY: `remote` is a `PAGE_BYTES` (4096 B) allocation, `TEXT_OFFSET` (512 u16 = 1024 B)
+        // + `TEXT_CHARS` (512 u16 = 1024 B) = 2048 B = half of `PAGE_BYTES`, so `text_at` is in
+        // bounds.
         let text_at = unsafe { self.remote.cast::<u16>().add(TEXT_OFFSET) };
 
         let mut item = LVITEMW {
@@ -290,8 +294,8 @@ impl ListViewPage {
         }
 
         let mut text = vec![0u16; TEXT_CHARS];
-        // Safety: the buffer is `TEXT_CHARS` long and exactly that many `u16`s are read out of the
-        // text area of the page, which is that long.
+        // SAFETY: reads `TEXT_CHARS * 2` (1024) bytes from `text_at` into a buffer of `TEXT_CHARS`
+        // `u16`s; the source range is within the page as above.
         unsafe {
             ReadProcessMemory(
                 self.process,
@@ -307,7 +311,9 @@ impl ListViewPage {
         Some(String::from_utf16_lossy(&text[..len]))
     }
 
-    /// One row, as everything the roads ask a row for.
+    /// Read one row by index: screen box, name cell (cell 0), remaining cells, and whether the
+    /// list draws more than one column. `None` if `index` is out of range, the box is unreadable,
+    /// or cell 0 is unreadable.
     fn row(&self, list: HWND, index: i32) -> Option<ListViewRow> {
         let (count, columns) = self.shape(list)?;
         if !row_is_in_the_list(index, count) {
@@ -315,9 +321,9 @@ impl ListViewPage {
         }
 
         let box_of_row = self.row_box(list, index)?;
-        // The list reports a row's box in its own client coordinates and every box this app holds is
-        // in the screen's: the pointer, the preview and the box a hover is held by are all in screen
-        // pixels, so the row's own corner is where the list's client area begins on the display.
+        // The list reports a row's box in its own client coordinates; every box the app holds is in
+        // screen pixels (pointer, preview, hover hold), so translate the top-left with
+        // `ClientToScreen` and keep the row's own width and height.
         let mut origin = POINT {
             x: box_of_row.left,
             y: box_of_row.top,
@@ -326,8 +332,8 @@ impl ListViewPage {
             return None;
         }
 
-        // The name is the row: a list that will not say what its first cell says has no file to name,
-        // and the columns beside it are only read where there is a name to read them beside.
+        // Cell 0 (the name) is required; a failed subitem read is skipped, so `cells` may be
+        // shorter than the column count.
         let mut cells = vec![self.cell(list, index, 0)?];
         for subitem in 1..columns {
             let Some(cell) = self.cell(list, index, subitem) else {
@@ -350,7 +356,7 @@ impl ListViewPage {
         })
     }
 
-    /// The row a point on the screen is on, where the list names one whose own box holds the point.
+    /// The row whose own box holds `point` on the screen, or `None`.
     fn row_at(&self, list: HWND, point: POINT) -> Option<ListViewRow> {
         let (count, _) = self.shape(list)?;
 
@@ -359,10 +365,10 @@ impl ListViewPage {
             return None;
         }
 
-        // **A point outside the list's client area is on no row, whatever the hit test says.** The
-        // hit test names row 0 for a point above the first row and the last row the window draws for
-        // one below it, and both of those rows have boxes that reach there — what refuses them is the
-        // client area, which is where the rows stop being drawn (see `row_held_by`).
+        // GOTCHA: `LVM_HITTEST` names row 0 for a point above the first row and the last drawn row
+        // for one below it, and its flags are unreliable (`LVHT_NOWHERE` inside a wide row). A
+        // point outside the client rect is refused first, and `row_held_by` then requires the
+        // candidate's own box to hold the point.
         let mut area = RECT::default();
         unsafe { GetClientRect(list, &mut area) }.ok()?;
         if !holds_point(area, client) {
@@ -385,16 +391,17 @@ impl ListViewPage {
         self.row(list, index)
     }
 
-    /// The row the keyboard is on: the focused one, or — where the list has none focused — the first
-    /// selected one, which is the item a listing shows as current when the focus is elsewhere.
+    /// The focused row, or the first selected row when none is focused (a listing shows selection
+    /// as current when focus is elsewhere); `None` if neither names an in-range row.
     fn focused_row(&self, list: HWND) -> Option<ListViewRow> {
         let (count, _) = self.shape(list)?;
 
         let index = [LVNI_FOCUSED, LVNI_SELECTED]
             .into_iter()
             .find_map(|flags| {
-                // `usize::MAX` is `-1` to the list: the search starts before the first row, which is what
-                // "the focused row" is asked as.
+                // `usize::MAX` is `-1` to the list: search from before the first row. First with
+                // `LVNI_FOCUSED`, else `LVNI_SELECTED`; `row_is_in_the_list` filters stale answers
+                // (e.g. `-1` for an empty list).
                 self.number(list, LVM_GETNEXTITEM, usize::MAX, flags as isize)
                     .map(|index| index as i32)
                     .filter(|index| row_is_in_the_list(*index, count))
@@ -404,43 +411,42 @@ impl ListViewPage {
     }
 }
 
-/// Whether a class name is a list view's.
+/// Whether a UTF-16 class name contains `SysListView32` (case-insensitive substring).
 fn is_a_list_view(class_name: &[u16]) -> bool {
     utf16_contains_ascii_ignore_case(class_name, b"syslistview32")
 }
 
-/// Whether a list is one a row is read out of: visible, and with room to draw one.
+/// Whether a list view is one to read rows out of: class `SysListView32`, visible, and client
+/// area at least `THE_LIST_EDGE_PX` in both dimensions.
 ///
-/// **By class and visibility, and never by control id.** A frame draws a list at an id of its own
-/// per version, and the windows around it — a hidden focus stand-in, a `SysHeader32`, a status bar, a
-/// toolbar's search box — are windows of the same frame that answer none of what a listing answers.
-/// An id is one version's arrangement of the frame; the class is the control's. A list with no room to
-/// draw a row in is not the one the user is pointing at.
+/// WHY class and visibility, never control id: a frame's ids change per version, and other
+/// windows in the frame (hidden focus stand-in, `SysHeader32`, status bar, toolbar search box) do
+/// not answer a listing's questions. A list with no room to draw a row is not the one pointed at.
 pub(super) fn is_a_list_to_read(window: HWND) -> bool {
     let mut class_name = [0u16; 256];
-    // Safety: the class name is this window's and is written into this function's own buffer.
+    // SAFETY: GetClassNameW writes at most `class_name.len()` UTF-16 units into the stack buffer.
     let len = unsafe { GetClassNameW(window, &mut class_name) };
     if len <= 0 || !is_a_list_view(&class_name[..len as usize]) {
         return false;
     }
 
-    // Safety: asks the desktop about a handle it gave out, and dereferences nothing.
+    // SAFETY: queries a window handle; no dereference.
     if !unsafe { IsWindowVisible(window) }.as_bool() {
         return false;
     }
 
     let mut area = RECT::default();
-    // Safety: as above, into this function's own buffer.
+    // SAFETY: GetClientRect writes a RECT into the stack buffer.
     unsafe { GetClientRect(window, &mut area) }.is_ok()
         && area.right - area.left >= THE_LIST_EDGE_PX
         && area.bottom - area.top >= THE_LIST_EDGE_PX
 }
 
-/// The first list a frame holds that a row is read out of, in the order the frame draws them.
+/// The first `is_a_list_to_read` child of `frame` in `EnumChildWindows` order; used for
+/// Everything, whose frame holds one result list.
 ///
-/// What it is for is the listing whose frame holds one list and nothing else that draws rows: a
-/// frame that puts a pane here and a pane there is told apart by the pane the item is in instead (see
-/// `q_dir::the_q_dir_list_of`).
+/// Q-Dir has four panes, so its list is resolved from the item/point window instead (see
+/// `src/shell/explorer_hook/q_dir.rs::the_q_dir_list_of`).
 pub(super) fn the_list_in(frame: HWND) -> Option<HWND> {
     struct TheSearch {
         found: Option<HWND>,
@@ -461,8 +467,8 @@ pub(super) fn the_list_in(frame: HWND) -> Option<HWND> {
     }
 
     let mut search = TheSearch { found: None };
-    // Safety: the callback is a plain function of this module's, and it is handed a pointer to a
-    // struct that lives on this frame until the enumeration is over.
+    // SAFETY: the callback is a plain function of this module, handed a pointer to `search`, which
+    // outlives the synchronous enumeration.
     unsafe {
         let _ = EnumChildWindows(
             frame,
@@ -474,19 +480,18 @@ pub(super) fn the_list_in(frame: HWND) -> Option<HWND> {
     search.found
 }
 
-/// What one list is read through, kept in the resolver for as long as it describes the list being
-/// read.
+/// Cached scratch page for one list window, held in `ItemResolver::list_view` while that list is
+/// the one being read.
 ///
-/// It goes with the list rather than with the frame because that is what the page is a page *of*: a
-/// second instance of a program is another process, its list is another handle, and the page in the
-/// first one's address space says nothing about it — and a Q-Dir frame holds four lists, one per pane.
-/// Dropped, it frees that page (see `ListViewPage`).
+/// WHY keyed by list (`isize` HWND) rather than frame: the page lives in the owning process, so a
+/// second app instance is another process and handle, and a Q-Dir frame holds four lists (one per
+/// pane). Dropping frees the page (see `ListViewPage`).
 pub(super) struct ListViewReads {
     list: isize,
-    /// Nothing where no page could be made, or none has been asked for yet — see `page`.
+    /// Nothing until first needed, or when allocation failed — see `page`.
     page: Option<ListViewPage>,
-    /// When a page that is not there may be asked for again, which is what keeps a listing this
-    /// app may not read from being asked every tick.
+    /// Earliest instant to retry after a failed page allocation; prevents asking an unreadable
+    /// listing every tick (`DENIED_RETRY_MS`).
     retry_at: Option<Instant>,
 }
 
@@ -499,7 +504,8 @@ impl ListViewReads {
         }
     }
 
-    /// The page the list is read through, made where one can be and the last failure is not fresh.
+    /// Return the list's page, allocating it on first use or after `retry_at`; `None` if allocation
+    /// fails or the retry delay has not elapsed.
     fn page(&mut self) -> Option<&ListViewPage> {
         if self.page.is_none() {
             if self
@@ -520,38 +526,38 @@ impl ListViewReads {
     }
 }
 
-/// One row of a list view, as the list itself describes it.
+/// One row of a list view as the list itself describes it.
 pub(super) struct ListViewRow {
-    /// Zero-based, as the list numbers its rows — everything this app holds is one-based (see
-    /// `HoveredItem`).
+    /// Zero-based list row index; `ListViewRow::item` converts it to one-based for
+    /// `HoveredItem::index`.
     pub(super) index: i32,
-    /// The list the row is drawn in, which is the window an item of it reports as its own.
+    /// HWND as `isize` of the list window the row is drawn in; becomes `HoveredItem::native_window`.
     pub(super) list: isize,
-    /// The row's box on the screen.
+    /// Row box in screen pixels (translated from list client coordinates by `row`).
     pub(super) bounds: RECT,
-    /// What the row's cells say, cell 0 — the name — first, and whatever the rest of the columns hold
-    /// beside it.
+    /// Cell strings, cell 0 = name first; later cells follow column order, with failed subitem
+    /// reads skipped (may be shorter than the column count).
     pub(super) cells: Vec<String>,
-    /// Whether the list draws more than one column, which is what says a row's text is written into
-    /// columns as wide as the view rather than drawn as a box of its own (see
-    /// [`HoveredItem::draws_columns`]).
+    /// True when the list draws more than one column; copied into `ItemText::columns`, so
+    /// `HoveredItem::draws_columns` is true (`src/shell/explorer_hook/views.rs::HoveredItem::draws_columns`).
     pub(super) columns: bool,
 }
 
 impl ListViewRow {
-    /// The item every road answers with, built out of the row's own text.
+    /// Build the `HoveredItem` for this row: one-based `index`, trimmed cell 0 as `name`, screen
+    /// `bounds`, list window as `native_window`, `ItemText { all: bounds, name: bounds, columns }`,
+    /// and `active_pane_vouched: false`.
     ///
-    /// Three of its facts are the row's — the name it draws, its box, and the window it is drawn in —
-    /// and the fourth is the region a preview is kept off: a row of a details list draws its text
-    /// across the row and nothing outside it, so the row whole is what `Avoid Details` keeps clear
-    /// and its left end is what `Avoid Filename` narrows to the width the name is drawn at (see
-    /// [`HoveredItem::avoid_box`]).
-    ///
-    /// **It carries no accessible value**, because the list has none to give: the item of a
-    /// `SysListView32` row reports no value at all, and the path it would carry is the file's own
-    /// entry read (see `everything::row_file` and `q_dir::row_file_in_folder`) — a file read rather
-    /// than a list read, paid twice for one hover and paid again on a share. The position is the whole
-    /// of a row's identity, and the row's cells are what turn it into a file.
+    /// GOTCHA: `value`/`description` are always `None` — a `SysListView32` row exposes no
+    /// accessible value or path. The path is rebuilt from the cells by
+    /// `src/shell/explorer_hook/everything.rs::row_file` /
+    /// `src/shell/explorer_hook/q_dir.rs::row_file_in_folder`, which gate on the file's own entry
+    /// (`normalize_media_path` -> `src/formats/head.rs::Facts::read` + content sniff): a
+    /// filesystem read per look, not a list read, and `item_file_path` re-reads the row by index
+    /// for the cells.
+    /// WHY both text boxes = `bounds`: a details row draws its text across the row, so
+    /// `Avoid Details` keeps the whole row clear and `Avoid Filename` narrows from the left to
+    /// the measured name width (`HoveredItem::avoid_box`, `HoveredItem::name_box`).
     pub(super) fn item(&self) -> HoveredItem {
         HoveredItem {
             index: Some(self.index + 1),
@@ -569,7 +575,7 @@ impl ListViewRow {
         }
     }
 
-    /// The name the row draws, which is its first cell.
+    /// The row's name: its first cell, trimmed (empty if there are no cells).
     fn name(&self) -> &str {
         self.cells
             .first()
@@ -578,7 +584,10 @@ impl ListViewRow {
     }
 }
 
-/// The page the list is read through, made for the list it describes.
+/// Get (or replace) the resolver's cached `ListViewReads` for `list` and return its page.
+///
+/// INVARIANT: the cache holds the page for the last list requested; switching lists drops the
+/// previous `ListViewReads`, freeing its page in the old process.
 fn the_reads_of(resolver: &mut ItemResolver, list: HWND) -> Option<&ListViewPage> {
     let list = list.0 as isize;
     if resolver
@@ -592,7 +601,7 @@ fn the_reads_of(resolver: &mut ItemResolver, list: HWND) -> Option<&ListViewPage
     resolver.list_view.as_mut()?.page()
 }
 
-/// One row of `list`, read by its index — zero-based, as the list numbers its rows.
+/// Read row `index` (zero-based) from `list` using the resolver's cached page.
 pub(super) fn row_of_list(
     resolver: &mut ItemResolver,
     list: HWND,
@@ -601,7 +610,7 @@ pub(super) fn row_of_list(
     the_reads_of(resolver, list)?.row(list, index)
 }
 
-/// The row a point on the screen is on, in `list`.
+/// Read the row at screen `point` in `list` using the resolver's cached page.
 pub(super) fn row_at_in_list(
     resolver: &mut ItemResolver,
     list: HWND,
@@ -610,35 +619,32 @@ pub(super) fn row_at_in_list(
     the_reads_of(resolver, list)?.row_at(list, point)
 }
 
-/// The row the keyboard is on in `list`.
+/// Read the keyboard-focused row of `list` using the resolver's cached page.
 pub(super) fn focused_row_in_list(resolver: &mut ItemResolver, list: HWND) -> Option<ListViewRow> {
     the_reads_of(resolver, list)?.focused_row(list)
 }
 
-/// Whether an index the list answered is one of its rows.
+/// Whether `index` is a valid row index for a list of `count` rows.
 ///
-/// A focus, a hit test's answer and a top index are numbers that a list which moved under the answer
-/// can leave outside it — an emptied results list answers a focus of `-1` — and an index outside the
-/// list is no row at all.
+/// CONTRACT: `0 <= index < count`. A list that moved under an answer can return `-1` (empty
+/// results-list focus) or an index past the end, and such an index is no row.
 pub(super) fn row_is_in_the_list(index: i32, count: i32) -> bool {
     index >= 0 && index < count
 }
 
-/// The rows a hit test's answer may name, in the order they are looked at: the index as it came, and
-/// the same index read from the first row the list draws.
+/// Candidate row indices from a hit-test answer, in lookup order: `hit` as absolute, then
+/// `hit + top` (relative to the first drawn row, from `LVM_GETTOPINDEX`); out-of-range candidates
+/// become `None`.
 ///
-/// **A list's hit test names a row whether or not the point is on one** — row 0 for any point above
-/// the first row, and the last row the window draws for a point below it (both measured) — and its
-/// flags say nothing either: a point well inside a wide row answers `LVHT_NOWHERE`. So its answer is
-/// only taken where the row's own box holds the point, which is what `row_held_by` asks. The second
-/// candidate is for a list that numbers its answer from the row it has scrolled to rather than from
-/// the first row of the list, which a results list does far more often than a folder view does.
+/// GOTCHA: `LVM_HITTEST` names a row whether or not the point is on one (row 0 above the first
+/// row, the last drawn row below it), and its flags are unreliable (`LVHT_NOWHERE` inside a wide
+/// row); callers must verify a candidate's own box (`row_held_by`).
 pub(super) fn hit_rows(hit: i32, top: i32, count: i32) -> [Option<i32>; 2] {
     [hit, hit + top].map(|index| row_is_in_the_list(index, count).then_some(index))
 }
 
-/// The row a point is on, out of what a hit test answered and the boxes the list draws: the first of
-/// [`hit_rows`] whose own box holds the point, and nothing where none of them does.
+/// The first candidate of `hit_rows(hit, top, count)` whose box holds `point` (`box_of_row` is in
+/// the same coordinate space as `point`); `None` if none does.
 pub(super) fn row_held_by(
     point: POINT,
     hit: i32,
@@ -652,8 +658,8 @@ pub(super) fn row_held_by(
         .find(|index| box_of_row(*index).is_some_and(|box_of_row| holds_point(box_of_row, point)))
 }
 
-/// Whether a box holds a point, the way every box here is read: the right and bottom edges are
-/// outside it, which is what makes two rows drawn edge to edge hold every point between them once.
+/// Whether `rect` holds `point` with exclusive right/bottom edges, so edge-to-edge rows partition
+/// points without overlap. Same convention as `src/shell/explorer_hook/locations.rs::point_in_box`.
 pub(super) fn holds_point(rect: RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }

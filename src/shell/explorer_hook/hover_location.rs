@@ -1,28 +1,20 @@
-//! Where the pointer is, and what place it is over: one reading of the cursor per tick,
-//! and the four facts a view describes itself with.
+//! Pointer snapshot (`PointerTick`) and place identity (`HoverLocation`) for one tick.
 //!
-//! Those facts are compared one field at a time rather than as the single key they used
-//! to be written as, because they are not equally reliable: the URL answers every time
-//! and the folder is a walk out to a filesystem path. Compared as one string, the same
-//! place read twice reads as a change, and a preview of a file that never moved is
-//! taken down and put back a moment later.
+//! WHY place facts are compared one field at a time, only where both looks answered them:
+//! the facts are not equally reliable — the URL comes from the browser object without a walk,
+//! while the folder is a shell-object walk to a filesystem path that can fail on a share, slow
+//! disk or library. Compared as one formatted key ("first fact that answered"), repeated looks
+//! at one place flipped between `folder:–` and `url:–`, taking the preview of an unmoved file
+//! down and putting it back (see `hover_location_changed`).
 
 use super::*;
 
-/// What a look at the view under the pointer said about the place it is showing, one
-/// fact per field: the folder the view has open, the search root under it, the URL it
-/// was opened with, and the view's own window.
+/// Place facts from one look, one field per fact: open folder, search root, location URL, and
+/// the view/frame window handle the place is compared by.
 ///
-/// It stands where a single formatted key did — the first fact that answered, written
-/// as a string — and the difference between the two is the whole of it: the facts are
-/// not equally reliable. The URL is the browser object's own and answers every time,
-/// while the folder is a walk out through the shell's objects to a filesystem path,
-/// and a path on a share, on a slow disk or in a library answers nothing to that walk
-/// on some looks and a path on others. Read as one key, the same place came out as
-/// `folder:–` on one look and `url:–` on the next, and each was read as a *change*:
-/// the preview of a file that never moved was taken down, the gate armed, and the same
-/// preview put back a moment later, which is the blink. Kept apart, a fact is compared
-/// only where both looks answered it — see [`hover_location_changed`].
+/// CONTRACT: fields are compared only where both looks answered them (see
+/// `hover_location_changed`), so a fact one look failed to read does not read as a different
+/// place.
 #[derive(Clone, Default)]
 pub(super) struct HoverLocation {
     pub(super) folder: Option<String>,
@@ -32,12 +24,11 @@ pub(super) struct HoverLocation {
 }
 
 impl HoverLocation {
-    /// The place a look's hints describe, as the facts that look managed to read.
+    /// Place facts from one look's hints, each text fact normalized by `location_fact_key` so
+    /// alternate Shell spellings of one place compare equal; `view_hwnd` is kept as-is.
     ///
-    /// A fact is read into the form it is compared in — see `location_fact_key` — so that
-    /// the Shell spelling one place another way on the next look is not a difference of
-    /// place. What is stored is that form rather than what the Shell said, because the
-    /// only thing a stored fact is for is being compared with the next look's.
+    /// Stores the comparison form rather than the raw Shell string: the only use of a stored
+    /// fact is comparison with the next look (see `hover_location_changed`).
     pub(super) fn of(hints: &HoverResolverHints) -> Self {
         Self {
             folder: hints.current_folder.as_deref().map(location_fact_key),
@@ -47,9 +38,10 @@ impl HoverLocation {
         }
     }
 
-    /// Whether the look answered anything about the place at all. A look that read
-    /// none of the four is not a place to compare against: it is a shell that said
-    /// nothing, and nothing follows from it either way.
+    /// Whether the look answered at least one of the four place facts.
+    ///
+    /// CONTRACT: a look that read none of them is not a place to compare against; it is a shell
+    /// that said nothing, and nothing follows from it either way (see `click_place`).
     pub(super) fn was_answered(&self) -> bool {
         self.folder.is_some()
             || self.search_root.is_some()
@@ -58,23 +50,18 @@ impl HoverLocation {
     }
 }
 
-/// The form a location fact is compared in, so that two answers describing one place are
-/// one answer.
+/// Normalize one place fact so two spellings of one place compare equal.
 ///
-/// A fact out of the Shell is the Shell's own spelling of it, and the Shell does not spell
-/// one place the same way on every look. The folder a view has open is canonicalized where
-/// that succeeds — which is where the verbatim `\\?\` form comes from — and is left as the
-/// view reported it where it does not, so the same folder answers `\\?\D:\Pictures` on one
-/// look and `D:\Pictures` on the next, on the volumes where canonicalizing is the thing
-/// that fails from time to time. Read as it comes, that difference is a difference of
-/// *place*, and the preview of a file that never moved is taken down on the look that
-/// happens to answer the other spelling — and put back on the one after it, which is a
-/// preview that blinks at a pointer which has not moved at all. Case is the other half of
-/// the same coin: Windows reads two spellings of a path as one path, and so does a fact
-/// that is one, and a trailing separator names the place named without it.
+/// ORDER: strip a verbatim prefix (`\\?\UNC\` -> `\\`, `\\?\` -> ``), trim trailing `\`/`/`
+/// (keeping the original if trimming would empty it), then keep case for `search-ms:` URLs and
+/// ASCII-lowercase everything else.
 ///
-/// What is *not* normalized is a search's own URL: a query's text is the query, and two
-/// searches that differ in case are two searches.
+/// WHY: `src/shell/explorer_hook/locations.rs::normalize_existing_path` canonicalizes a folder
+/// where it can (yielding the verbatim `\\?\...` form) and otherwise leaves the Shell spelling,
+/// so one folder can answer the verbatim form on one look and the plain path on the next. Windows
+/// treats case and trailing separators as the same path; a search query's case is the query, so
+/// `search-ms:` URLs are not case-folded.
+/// UNIT: UTF-8 `str`; case folding is ASCII-only (non-ASCII case is not folded).
 pub(super) fn location_fact_key(fact: &str) -> String {
     let trimmed = fact.trim();
     let unverbatim = match trimmed.strip_prefix(r"\\?\UNC\") {
@@ -98,14 +85,13 @@ pub(super) fn location_fact_key(fact: &str) -> String {
 
 /// Whether two looks at the view describe different places.
 ///
-/// A fact counts only where *both* looks answered it. A look that could not walk the
-/// folder out of the view leaves that fact unanswered rather than answering another
-/// one, and two places are not told apart by one of them failing to say where it is:
-/// reading a missing answer as a different place is what blinked the preview. Where
-/// both looks did answer, a difference is a move — another folder, another search,
-/// another tab of the same window — and is read as the change it is.
+/// CONTRACT: a fact differs only where both looks answered it (`Some` on both sides); `None` on
+/// either side never counts as a change. Where both answered, a difference is a move: another
+/// folder, another search, or another view/tab handle.
+/// WHY: reading a missing answer as a different place is what blinked the preview (see
+/// `HoverLocation`).
 pub(super) fn hover_location_changed(previous: &HoverLocation, current: &HoverLocation) -> bool {
-    /// Whether two looks disagree about one fact, where both of them read it.
+    /// Whether both looks answered one fact and disagree on it.
     fn differs<T: PartialEq>(previous: &Option<T>, current: &Option<T>) -> bool {
         match (previous.as_ref(), current.as_ref()) {
             (Some(previous), Some(current)) => previous != current,
@@ -119,9 +105,12 @@ pub(super) fn hover_location_changed(previous: &HoverLocation, current: &HoverLo
         || differs(&previous.view_hwnd, &current.view_hwnd)
 }
 
-/// Make `place` the baseline in `slot`, and answer whether it is a different place from the one
-/// that was in hand: a landing rather than a pick, asked of the keyboard's item and of the
-/// listing's own selection alike.
+/// Replace `slot` with `place` and return whether it differs from the previous baseline.
+///
+/// CONTRACT: an empty `slot` establishes the baseline and returns `false`. Callers treat a
+/// changed place as a landing rather than a pick: keyboard focus landing
+/// (`src/shell/explorer_hook/pin_watch.rs::note_place`) and listing selection
+/// (`src/shell/explorer_hook/pin_watch.rs::note_selection`).
 pub(super) fn take_place(slot: &mut Option<HoverLocation>, place: HoverLocation) -> bool {
     let moved = slot
         .as_ref()
@@ -131,45 +120,43 @@ pub(super) fn take_place(slot: &mut Option<HoverLocation>, place: HoverLocation)
     moved
 }
 
+/// Whether a raw `GetAsyncKeyState` result means the key/button is down or was just pressed.
+/// UNIT: `state` is `GetAsyncKeyState(...) as u16`; tests bit 15 (down now, `0x8000`) and bit 0
+/// (pressed since the previous call, `0x0001`).
 pub(super) fn is_pressed_or_down_state(state: u16) -> bool {
     (state & 0x8000) != 0 || (state & 0x0001) != 0
 }
 
-/// What one tick knows about the pointer: where it is, the scale of the display it is on,
-/// and the window it is over.
+/// One tick's pointer snapshot: position, display scale, and the window under the pointer.
 ///
-/// One reading of each per tick rather than one per caller, because every question a tick
-/// asks about the pointer is a question about one instant: what the hand has done is one
-/// reading of "the mouse has moved", what is under it is one window, and the display it is
-/// on is one monitor. A caller that reads the cursor for itself in the middle of a tick is
-/// asking about a later instant than the tick it belongs to — and paying a syscall for the
-/// privilege. The one read that is deliberately fresh is the one the preview loop makes
-/// before it lays a hover out (see `replay_where_the_pointer_is`): that one is about where
-/// the preview goes, and it happens on the thread that draws it.
+/// INVARIANT: one reading of each per tick, not one per caller — every question a tick asks
+/// about the pointer refers to the same instant (whether the hand moved, which window is under
+/// it, which display scale applies). A fresh cursor read mid-tick asks about a later instant and
+/// pays a syscall. The one deliberate fresh read is the preview loop's re-anchor before layout
+/// (`src/ui/preview_window/media_types.rs::replay_where_the_pointer_is`), on the drawing thread.
 #[derive(Clone, Copy)]
 pub(super) struct PointerTick {
     pub(super) point: POINT,
-    /// The scale of the display the pointer is on, which is what a move is measured against
-    /// at the tolerance it is given (see `KeyboardPointerPause::move_threshold_px`).
+    /// Display scale (DPI) of the monitor the pointer is on; move tolerance is scaled by it in
+    /// `src/shell/explorer_hook/resolver.rs::KeyboardPointerPause::move_threshold_px`.
+    /// UNIT: DPI (96 = 100%).
     pub(super) dpi: u32,
-    /// The window under the pointer, leaf first: what a frame's views are told apart by
-    /// (see `ItemWindow`).
+    /// Window under the pointer (leaf/deepest child at the point); what a frame's views are told
+    /// apart by (see `ItemWindow`).
     ///
-    /// **A tooltip standing over the row it describes is not that window.** It is read through
-    /// `window_classes::the_window_under_the_point` rather than off the desktop's own hit test, so a
-    /// pointer resting on a row's text while a tooltip is up is still the listing's pointer — which
-    /// is the whole of what a pick there needs, and what a hover there used to lose (see
-    /// `the_window_under_the_point`).
+    /// GOTCHA: a tooltip over the row it describes is not this window. It comes from
+    /// `src/shell/window_classes.rs::the_window_under_the_point`, which walks below
+    /// `tooltips_class32` popups and descends to the leaf, so a pointer on a row's text with a
+    /// tooltip up still names the listing; a pick there needs that window.
     pub(super) window: HWND,
 }
 
 impl PointerTick {
-    /// The pointer as one reading, from a cursor position already in hand.
+    /// Build the tick's snapshot from a cursor position already in hand.
     ///
-    /// It is the one place a snapshot is built: the scale of the display is asked of the
-    /// display the point is on, and the window is asked of the point itself, so a caller
-    /// that has read the cursor is a caller that has everything else here (see
-    /// `read_pointer` for the callers that have not).
+    /// ORDER: DPI from `monitor_dpi_from_point(point)`, window from
+    /// `src/shell/window_classes.rs::the_window_under_the_point(point)`. The only constructor of
+    /// a `PointerTick` (see `read_pointer` for callers that still need `GetCursorPos`).
     pub(super) fn of(point: POINT) -> Self {
         Self {
             point,
@@ -179,7 +166,8 @@ impl PointerTick {
     }
 }
 
-/// Where the pointer is and what is under it, as one reading.
+/// Read the cursor position (`GetCursorPos`) and build a `PointerTick`; `None` if the read
+/// fails.
 pub(super) fn read_pointer() -> Option<PointerTick> {
     let mut point = POINT::default();
     if unsafe { GetCursorPos(&mut point) }.is_err() {

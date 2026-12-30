@@ -1,45 +1,49 @@
-//! **The desktop's icon list**: the `SysListView32` (`FolderView`) inside the desktop's
-//! `SHELLDLL_DefView` under `Progman` (or the `WorkerW` an animated wallpaper uses).
+//! Desktop icon list: the `SysListView32` (`FolderView`) under the desktop's `SHELLDLL_DefView`,
+//! itself under `Progman` or a `WorkerW` (animated wallpaper).
 //!
-//! It is a listing like a folder view, with one difference that decides every road here: the desktop
-//! is not in the `IShellWindows` collection, so the walk that finds a folder window's views has
-//! nothing to match. Its Shell view is asked for by the desktop's own identity instead
-//! (`IShellWindows::FindWindowSW` with `CSIDL_DESKTOP`/`SWC_DESKTOP`), and that view's `IFolderView2`
-//! orders its items exactly as the list view does — so the row index the list's own `LVM_HITTEST`
-//! answers with is the position `GetItem` takes, and the file is the `IShellItem`'s filesystem path.
+//! It is a listing like a folder view with one key difference: the desktop is not enumerated by
+//! `IShellWindows`, so the normal folder-window view walk has nothing to match. Its Shell view is
+//! obtained by desktop identity instead: `IShellWindows::FindWindowSW` with `CSIDL_DESKTOP` /
+//! `SWC_DESKTOP` / `SWFO_NEEDDISPATCH`, then the same `IServiceProvider` -> `IShellBrowser` ->
+//! `IShellView` -> `IFolderView2` walk. Rows are read through `list_view` (`row_at_in_list` /
+//! `focused_row_in_list`), giving box/name/index without a UI Automation walk.
 //!
-//! The rows are read out of the list's own process through `list_view`, like Everything's results and
-//! a Q-Dir pane. That is what gives the item's box and name without walking UI Automation's tree, and
-//! the index is the one fact `IFolderView2` needs to name the file.
+//! UNIT: `HoveredItem::index` is one-based (`ListViewRow::item` adds 1); `IFolderView2::GetItem`
+//! takes zero-based positions, so `item_path` subtracts 1.
 //!
-//! **The desktop is one place**, whatever icon the pointer is over: its frame is the view's identity
-//! for the folder-change gate (see `anchored_view_context`).
+//! GOTCHA: the desktop `IFolderView2` item order is assumed to match the icon list's row order, but
+//! `src/shell/explorer_hook/shell_views.rs::view_item` verifies the display name at that position;
+//! on `NotHeld`, `find_item_by_name` does a bounded by-name walk (`0..BY_NAME_LIMIT`).
+//!
+//! CONTRACT: the desktop is one place whatever icon is hovered: `anchored_view_context` returns
+//! `window.frame` as `shell_view_hwnd` with no folder/URL for `Listing::Desktop`.
 
 use super::*;
 use windows::core::PCWSTR;
 use windows::Win32::UI::WindowsAndMessaging::FindWindowExW;
 
-/// The desktop frame a window stands in, where the window is part of the desktop's own icon view.
+/// Desktop frame (`Progman` or `WorkerW` holding `SHELLDLL_DefView` -> `SysListView32`) that
+/// `window` belongs to, or `None` when `window` is not part of that tree.
 ///
-/// The frame is `Progman`, or the `WorkerW` an animated wallpaper moves the icon view under. It is
-/// asked of `window_classes::desktop_class_matches`, which is the same test `a_listing_is_previewed`
-/// answers for the desktop.
+/// Uses `src/shell/window_classes.rs::desktop_class_matches` (tree-only, no visibility check);
+/// `app::seam::a_listing_is_previewed` answers the stricter `desktop_listing_matches` (frame and
+/// icon list both visible).
 pub(super) fn the_desktop_frame_of(window: HWND) -> Option<isize> {
     crate::shell::window_classes::desktop_class_matches(window)
         .then(|| crate::shell::window_classes::the_frame_of(window).0 as isize)
 }
 
-/// The desktop's `SysListView32` under `frame`, where the icon view is showing.
+/// Desktop's icon `SysListView32` under `frame`, only while the list window is visible.
 ///
-/// A hidden list (`View → Show desktop icons` off) is no list to read a row from: its items still
-/// exist and still answer a hit test at the screen point, and a preview of an icon the user cannot
-/// see is worse than none.
+/// A hidden list (`View → Show desktop icons` off) still exists and hit-tests at the screen point;
+/// resolving its rows would preview an icon the user cannot see.
 fn the_desktop_list(frame: HWND) -> Option<HWND> {
     if frame.is_invalid() {
         return None;
     }
 
-    // Safety: two lookups of a window the desktop already holds, by class and nothing else.
+    // Safety: two read-only `FindWindowExW` lookups by class under the desktop's own frame; handles
+    // are owned by the desktop and not dereferenced.
     unsafe {
         let def_view = FindWindowExW(frame, None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok()?;
         if def_view.is_invalid() {
@@ -50,7 +54,7 @@ fn the_desktop_list(frame: HWND) -> Option<HWND> {
     }
 }
 
-/// The desktop row a point on the screen is on, or nothing where the point is over no icon.
+/// Desktop row at screen `point`, or `None` when `point` is over no icon (hidden list included).
 pub(super) fn row_at(
     resolver: &mut ItemResolver,
     frame: isize,
@@ -60,19 +64,21 @@ pub(super) fn row_at(
     row_at_in_list(resolver, list, point)
 }
 
-/// The desktop row the keyboard is on, or nothing where no icon is focused or selected.
+/// Desktop row the keyboard is on: focused icon, else first selected icon, else `None`.
 pub(super) fn focused_row(resolver: &mut ItemResolver, frame: isize) -> Option<ListViewRow> {
     let list = the_desktop_list(HWND(frame as *mut core::ffi::c_void))?;
     focused_row_in_list(resolver, list)
 }
 
-/// The desktop's own Shell view, as the one `AnsweredView` the window's views are made of.
+/// Desktop's Shell view as the single-element `AnsweredView` list for `frame`; empty on any failure
+/// (no `resolver.shell_windows`, `FindWindowSW`/COM query failure, or the view window's
+/// `the_frame_of != frame`, so a `WorkerW` holding only wallpaper cannot borrow the desktop's view).
 ///
-/// The desktop is not registered in `IShellWindows`' enumeration, so it is found by the special
-/// `FindWindowSW` ask: `CSIDL_DESKTOP` with `SWC_DESKTOP` returns the desktop's browser dispatch, and
-/// the same `IServiceProvider`/`IShellBrowser` walk a folder window's view takes gives its
-/// `IShellView` and `IFolderView2`. The view is accepted only when its window belongs to `frame`, so a
-/// `WorkerW` wallpaper window that holds no icon view cannot borrow the desktop's.
+/// ORDER: `FindWindowSW(CSIDL_DESKTOP, SWC_DESKTOP, SWFO_NEEDDISPATCH)` returns the browser
+/// `IDispatch`; `IWebBrowser2` + `IServiceProvider::QueryService(SID_STopLevelBrowser)` ->
+/// `IShellBrowser::QueryActiveShellView` -> `IShellView` cast to `IFolderView2`, plus
+/// `IShellView -> IUnknown` raw identity for `AnsweredView::view_identity`.
+/// Probes `PROBE_VIEW_WALKS` and `PROBE_VIEW_WINDOWS` like the folder-window walk.
 pub(super) fn views_for_desktop(resolver: &ItemResolver, frame: isize) -> Vec<AnsweredView> {
     let Some(shell_windows) = resolver.shell_windows.as_ref() else {
         return Vec::new();
@@ -135,14 +141,16 @@ pub(super) fn views_for_desktop(resolver: &ItemResolver, frame: isize) -> Vec<An
     }]
 }
 
-/// The file a desktop icon stands for, read from the desktop Shell view at the row's own position.
+/// File a desktop icon stands for, read from the desktop Shell view at the row's position.
 ///
-/// The row index is the list's — one-based in `HoveredItem`, zero-based in `IFolderView2` — and the
-/// item the view holds there is checked against the name the list draws, the same identity check a
-/// folder view answers (see `view_item`). An order the view and the list disagree on falls back to a
-/// bounded walk of the view's items by display name, so a desktop whose list was rearranged between
-/// the two reads still names the icon under the pointer; a folder, a virtual item or a kind nothing
-/// previews answers nothing.
+/// UNIT: `item.index` is one-based; `GetItem` takes `index - 1` (missing index answers `None`).
+/// CONTRACT: views come from `frame_views(resolver, window.frame, shell_window_count(resolver))`;
+/// `window.view_holding(views)` picks the view containing `item.drawn_in`, else the sole view when
+/// `views.len() == 1`; no view answers `None`. `view_item(&view.folder_view, index, &item.name)`:
+/// `File(path) -> Some(path)`, `NoFile | Unaskable -> None`, `NotHeld -> find_item_by_name(...)`
+/// (bounded by-name fallback when view/list order disagrees). Folders, virtual items, and non-media
+/// or cloud-placeholder paths normalize to `None` inside `view_item` / `normalize_media_path`.
+/// Trace: `note_pin_click!` line `desktop item <name> -> <path|->`.
 pub(super) fn item_path(
     resolver: &mut ItemResolver,
     window: &ItemWindow,
@@ -176,13 +184,15 @@ pub(super) fn item_path(
     answer
 }
 
-/// How many desktop items the by-name fallback will look through: far more than the desktop of any
-/// ordinary session holds, and a bound so a view that answers an unexpected count is still a walk
-/// that ends.
+/// Bound on zero-based item positions `find_item_by_name` probes (`0..4096`): far above any ordinary
+/// desktop icon count, and terminates a walk even if the view keeps answering `GetItem`; the loop
+/// also stops at the first failing `GetItem`.
 const BY_NAME_LIMIT: i32 = 4096;
 
-/// The desktop item whose display name matches `expected_name`, for the rare case the view's order
-/// and the list's row index disagree.
+/// First desktop item (zero-based position < `BY_NAME_LIMIT`) whose display name matches
+/// `expected_name` (`item_display_name_matches`: trimmed, case-insensitive `SIGDN_NORMALDISPLAY`),
+/// returning its normalized filesystem path (`shell_item_filesystem_path` + `normalize_media_path`).
+/// Used only when `view_item` reports `NotHeld` (view/list order disagreement).
 fn find_item_by_name(folder_view: &IFolderView2, expected_name: &str) -> Option<PathBuf> {
     for index in 0..BY_NAME_LIMIT {
         let Ok(item) = (unsafe { folder_view.GetItem::<IShellItem>(index) }) else {

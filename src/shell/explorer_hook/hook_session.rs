@@ -1,21 +1,28 @@
-//! Owned per-loop session state, RAII COM apartment guard, and generation-cached
-//! configuration snapshot for the Explorer hook loop.
+//! Explorer hook loop session state: STA COM apartment RAII guard, generation-cached config snapshot,
+//! and the pure `HookSession` state machine for hover/keyboard/folder-gate/scroll/drag state.
 
 use super::*;
 use crate::config::config::AppConfig;
 
-/// RAII guard for the Explorer hook thread's STA COM apartment.
-/// Calls `CoUninitialize` on drop only when `CoInitializeEx` succeeded (`S_OK` or `S_FALSE`).
+/// RAII guard for the Explorer hook thread's STA COM apartment
+/// (`CoInitializeEx(COINIT_APARTMENTTHREADED)`, see `main_loop.rs::run_explorer_hook`).
+///
+/// INVARIANT: must be dropped on the thread that called `init_sta` — COM apartments are thread-affine
+/// and this type is plain data, so moving it across threads is not statically prevented.
+/// Drop calls `CoUninitialize` only when initialization succeeded (`S_OK` 0 or `S_FALSE` 1, which
+/// still owns one apartment reference); failure HRESULTs (`hr < 0`, e.g. `RPC_E_CHANGED_MODE`) must
+/// not be balanced.
 pub(super) struct ComGuard {
     initialized: bool,
 }
 
 impl ComGuard {
-    /// Returns true iff `CoInitializeEx` succeeded and owns an apartment reference to release.
+    /// Whether an `hr` from `CoInitializeEx` succeeded (non-negative) and owns a reference to release.
     pub(super) fn should_uninitialize(hr: i32) -> bool {
         hr >= 0
     }
 
+    /// Initialize the calling thread's STA apartment and latch whether `Drop` must uninitialize it.
     pub(super) fn init_sta() -> Self {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         Self {
@@ -34,13 +41,13 @@ impl Drop for ComGuard {
     }
 }
 
-/// Named configuration fields consumed by the Explorer hook loop and `PinUpdateWatch`.
+/// Copyable config fields consumed by the Explorer hook loop, with the pin-update flags forwarded to
+/// `PinUpdateWatch` (`pin_watch.rs`).
 ///
-/// The two gates here are the invocation answers (`AppConfig::hover_gate_allows` and
-/// `AppConfig::pin_gate_allows`), computed once when the snapshot is taken rather than
-/// re-derived in the loop: the mode and the toggle gates are one rule for the hook and the
-/// viewer alike, while the machinery behind a standing pin or preview reads the gates as
-/// they are.
+/// CONTRACT: `hover_gate_allows` and `pin_gate_allows` are `AppConfig::hover_gate_allows` and
+/// `AppConfig::pin_gate_allows` evaluated once when the snapshot is taken, not re-derived in the
+/// loop, so the hook reads the same mode/toggle-gate rule as the viewer. A standing pin's own
+/// machinery reads the config gates live (`src/ui/preview_window/pin_lifecycle.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct HookConfigSnapshot {
     pub(super) hover_gate_allows: bool,
@@ -76,8 +83,10 @@ impl HookConfigSnapshot {
     }
 }
 
+/// Publish the six listing preview switches from `c` into `app::seam`'s lock-free
+/// `RunFact<AtomicBool>` facts (low-level hooks read those atomics, never `CONFIG`): browse dialogs,
+/// Everything, Q-Dir, rustyfiles, Arke, GPUI apps.
 fn publish_listing_switches(c: &AppConfig) {
-    // Low-level hooks read these lock-free atomics instead of locking `CONFIG`.
     crate::app::seam::publish_browse_dialog_previews(c.browse_dialog_preview_enabled);
     crate::app::seam::publish_everything_previews(c.everything_previews);
     crate::app::seam::publish_q_dir_previews(c.q_dir_previews);
@@ -86,8 +95,10 @@ fn publish_listing_switches(c: &AppConfig) {
     crate::app::seam::publish_gpui_app_previews(c.gpui_app_previews);
 }
 
-/// Cache enabled usable custom presets paired with whether their `.exe` resolves on disk,
-/// evaluated once per `config_generation()` change so steady-state ticks stay lock- and I/O-free.
+/// `(preset, exe_resolves)` for every `enabled && is_usable()` preset; empty when
+/// `custom_preview_enabled` is off. `exe_resolves` is `CustomPreset::exe_path` resolved through
+/// `custom_preview_resolved_exe` (`custom_preview::resolved`). Built once per `config_generation()`
+/// change so steady-state ticks stay lock- and I/O-free.
 fn cache_custom_presets(
     cfg: &crate::config::config::AppConfig,
 ) -> Vec<(crate::config::config::CustomPreset, bool)> {
@@ -107,19 +118,23 @@ fn cache_custom_presets(
         .collect()
 }
 
-/// Generation-cached `HookConfigSnapshot`: zero locks on steady-state ticks; refreshes once
-/// whenever `seam::config_generation()` advances.
+/// Generation-cached `HookConfigSnapshot` plus preset/exclusion caches: steady-state ticks take no
+/// locks and do no I/O; everything refreshes and listing switches are republished only when
+/// `app::seam::config_generation()` advances.
 pub(super) struct CachedHookConfig {
     generation: u64,
     snapshot: HookConfigSnapshot,
     custom_preview_enabled: bool,
     custom_presets: Vec<(crate::config::config::CustomPreset, bool)>,
-    /// The user's global exclusion list, cached beside the presets: a name it holds has no
-    /// custom preview either.
+    /// User's global exclusion list (`excluded_extensions`), cached beside the presets: a path it
+    /// matches gets no custom preview (same rule as `AppConfig::excludes` via
+    /// `archive_formats::claims_in`).
     excluded_extensions: Vec<String>,
 }
 
 impl CachedHookConfig {
+    /// Build the initial cache from `config::snapshot()`, publish the listing switches, and record
+    /// the current `config_generation()`.
     pub(super) fn capture_initial() -> Self {
         let generation = crate::app::seam::config_generation();
         let cfg = crate::config::snapshot();
@@ -134,6 +149,8 @@ impl CachedHookConfig {
         }
     }
 
+    /// Current snapshot; refreshes every cached field and republishes listing switches when
+    /// `app::seam::config_generation()` has advanced since the last capture.
     pub(super) fn current(&mut self) -> HookConfigSnapshot {
         let generation = crate::app::seam::config_generation();
         if generation != self.generation {
@@ -148,9 +165,15 @@ impl CachedHookConfig {
         self.snapshot
     }
 
-    /// Mirrors `custom_preview::show()` routing: selects the first enabled usable preset claiming
-    /// `path`, returning `true` only when its executable resolves on disk so missing-`.exe`
-    /// fallback to built-in previews stays completely untouched.
+    /// Whether `path` routes to a custom preview preset, mirroring
+    /// `src/ui/preview_window/custom_preview.rs::show` (`the_preset_that_draws`) without locking
+    /// `CONFIG`.
+    ///
+    /// CONTRACT: `true` only when `custom_preview_enabled`, `path` is not excluded
+    /// (`archive_formats::claims_in`), and the first cached preset claiming `path` (pre-filtered
+    /// `enabled && is_usable`) has `exe_resolves`. A claiming preset whose executable does not
+    /// resolve answers `false` (no fall-through to later presets), leaving missing-`.exe` files to the
+    /// built-in preview.
     pub(super) fn is_custom_preview(&self, path: &Path) -> bool {
         self.custom_preview_enabled
             && !crate::formats::archive_formats::claims_in(path, &self.excluded_extensions)
@@ -162,9 +185,12 @@ impl CachedHookConfig {
     }
 }
 
-/// Pure owned state machine for `run_explorer_hook` hover, keyboard, folder-gate, scroll,
-/// and engine-page-drag state. Transition methods clear all dependent fields atomically so
-/// stale state cannot survive a reset.
+/// Pure owned state machine for `run_explorer_hook` (`main_loop.rs`): hover, keyboard focus,
+/// folder-gate, scroll, and engine-page-drag state.
+///
+/// INVARIANT: transition methods clear all dependent fields atomically so stale state cannot survive
+/// a reset; tests below assert `hover_item_box`, `scroll_since_move`, and `engine_page_drag` are
+/// always cleared by the resets.
 pub(super) struct HookSession {
     pub(super) last_file: Option<PathBuf>,
     pub(super) hover_item_box: Option<(i32, i32, i32, i32)>,
@@ -268,15 +294,17 @@ impl HookSession {
         self.is_keyboard_hover
     }
 
-    /// Latch `path` and `cursor_pos` after a custom preview cursor-hit or focus-loss dismiss so
-    /// it cannot enter a spawn-close-respawn loop while the pointer stays on the file or spot.
+    /// Latch `path` and `cursor_pos` after a custom preview is dismissed by cursor-hit or focus loss,
+    /// so it cannot enter a spawn-close-respawn loop while the pointer stays on the file or spot (see
+    /// `is_custom_preview_blocked`).
     pub(super) fn block_custom_preview(&mut self, path: PathBuf, cursor_pos: (i32, i32)) {
         self.custom_preview_blocked_file = Some(path);
         self.custom_preview_dismissed_pos = Some(cursor_pos);
     }
 
-    /// True ONLY for custom previews (`is_custom == true`) when `path` is still latched or the
-    /// cursor has not moved beyond `move_threshold` from a custom-preview dismissal point.
+    /// Whether a custom preview of `path` is blocked: `false` unless `is_custom`; `true` if `path`
+    /// equals `custom_preview_blocked_file` (`same_path`) or the cursor is within `move_threshold` on
+    /// both axes (`<=`, Chebyshev distance) of `custom_preview_dismissed_pos`.
     pub(super) fn is_custom_preview_blocked(
         &self,
         path: &Path,
@@ -300,11 +328,12 @@ impl HookSession {
         })
     }
 
-    /// Clear `custom_preview_dismissed_pos` once cursor moves `> move_threshold`, and clear
-    /// `custom_preview_blocked_file` ONLY when `!custom_still_active` AND either:
-    /// - `probed_file` is `Some(other)` where `other != blocked`, OR
-    /// - `probed_file` is `None`, `over_explorer` is `true` (cursor is over Explorer space rather
-    ///   than a still-closing `.exe` window), and `custom_preview_dismissed_pos` is `None`.
+    /// Advance the custom-preview block latches:
+    /// - clears `custom_preview_dismissed_pos` once either cursor axis moved by `> move_threshold`;
+    /// - clears `custom_preview_blocked_file` ONLY when `!custom_still_active` AND either
+    ///   `probed_file == Some(other)` with `!same_path(blocked, other)`, or `probed_file == None`,
+    ///   `over_explorer` is `true` (pointer over a previewable listing, not a still-closing `.exe`
+    ///   window), and `custom_preview_dismissed_pos == None`.
     pub(super) fn update_custom_preview_block(
         &mut self,
         probed_file: Option<&Path>,
@@ -333,6 +362,8 @@ impl HookSession {
         }
     }
 
+    /// Clear every custom-preview guard field: block file and position latches, missing-file streak,
+    /// and last guard check.
     pub(super) fn clear_custom_preview_guard(&mut self) {
         self.custom_preview_blocked_file = None;
         self.custom_preview_dismissed_pos = None;
@@ -348,7 +379,8 @@ impl HookSession {
         self.engine_page_drag = false;
     }
 
-    /// Clear active mouse-hover fields together (always clears `hover_item_box`).
+    /// Clear mouse-hover fields: `last_file`, `hover_item_box`, `video_hover_guard_until`, and the
+    /// custom-preview guard progress (`custom_missing_file_streak`, `last_custom_guard_check`).
     pub(super) fn clear_mouse_hover(&mut self) {
         self.last_file = None;
         self.hover_item_box = None;
@@ -357,14 +389,15 @@ impl HookSession {
         self.last_custom_guard_check = None;
     }
 
-    /// Clear active keyboard-hover fields together.
+    /// Clear keyboard-hover fields: `keyboard_file`, `is_keyboard_hover`, `video_hover_guard_until`.
     pub(super) fn clear_keyboard_hover(&mut self) {
         self.keyboard_file = None;
         self.is_keyboard_hover = false;
         self.video_hover_guard_until = None;
     }
 
-    /// Clear active hover state (mouse + keyboard) without touching folder-gate state.
+    /// Clear active mouse + keyboard hover state and hover timing (`stationary_search_miss_started_at`,
+    /// `hover_start`, `pointer_pause`) without touching folder-gate fields.
     pub(super) fn reset_hover(&mut self) {
         self.clear_mouse_hover();
         self.clear_keyboard_hover();
@@ -373,7 +406,10 @@ impl HookSession {
         self.pointer_pause.clear();
     }
 
-    /// Atomic reset on Explorer restart (`clear_focus_baseline = true`) or display change.
+    /// Atomic reset on Explorer restart (`clear_focus_baseline = true`, `EXPLORER_RESTART_BACKOFF_MS`)
+    /// or display change (`false`, `DISPLAY_CHANGE_BACKOFF_MS`) from `main_loop.rs`.
+    /// Sets `explorer_probe_backoff_until = now + backoff_ms`, suspends previews until user input, and
+    /// clears hover, focus baseline (conditionally), folder gate, hints, drag/scroll, and custom guard.
     pub(super) fn reset_for_env_change(
         &mut self,
         now: Instant,
@@ -402,8 +438,10 @@ impl HookSession {
         self.explorer_probe_backoff_until = Some(now + Duration::from_millis(backoff_ms));
     }
 
-    /// Atomic reset when previews are held back (disabled or trigger-key blocked).
-    /// Returns true if a preview was showing and must be hidden.
+    /// Atomic reset while previews are held back (disabled or trigger-key blocked).
+    /// CONTRACT: returns `true` only if `last_file` or `keyboard_file` was set (a preview may be
+    /// showing); the caller decides whether to hide (`a_hold_back_hide_is_taken`), and the reset runs
+    /// every time so its side effects are spent even when the hide is dropped.
     pub(super) fn reset_for_hold_back(&mut self) -> bool {
         let should_hide = self.last_file.is_some() || self.keyboard_file.is_some();
         if should_hide {
@@ -431,7 +469,11 @@ impl HookSession {
         should_hide
     }
 
-    /// Atomic reset when a pin closes and hovers resume.
+    /// Atomic reset when a pin closes (`take_pin_resumed` in `main_loop.rs`) and hovers resume.
+    /// `handed_off` (pin handed off to its own process): updates `last_cursor_pos` when `cursor_pos` is
+    /// given, sets `suspend_preview_until_user_input = true`, and clears `folder_change_time`.
+    /// Always clears hover, focus baseline, suppression, folder-gate flags, scroll/drag, and custom
+    /// guard.
     pub(super) fn reset_for_pin_resume(&mut self, handed_off: bool, cursor_pos: Option<POINT>) {
         self.reset_hover();
         self.last_focused_key = None;
@@ -453,8 +495,12 @@ impl HookSession {
         }
     }
 
-    /// Atomic reset when Explorer is unavailable or unfocused (no hover reachable).
-    /// Returns true if a preview was showing and must be hidden.
+    /// Atomic reset when the listing is unavailable or unfocused (no hover reachable).
+    /// Always clears `scroll_since_move`, `engine_page_drag`, and `hover_item_box`; on an active preview
+    /// (`last_file` or `keyboard_file`) also resets hover, focus baseline, and `keyboard_screen_owner`.
+    /// CONTRACT: returns `true` if a preview was showing and must be hidden.
+    /// GOTCHA: deliberately preserves the custom-preview block latch (see test
+    /// `custom_preview_anti_loop_latch_blocks_and_clears_strictly_on_custom_files`).
     pub(super) fn reset_for_focus_loss(&mut self) -> bool {
         self.scroll_since_move = false;
         self.engine_page_drag = false;
@@ -470,8 +516,12 @@ impl HookSession {
         should_hide
     }
 
-    /// Atomic reset when the folder probe detects a new location and the hovered file is gone.
-    /// Returns true if a preview was showing and must be hidden.
+    /// Atomic reset when the folder probe sees a new location and the hovered file is gone
+    /// (`main_loop.rs`). Suspends previews until user input, records `user_navigation` in
+    /// `folder_change_user_initiated`, re-baselines the keyboard press count, and clears
+    /// hover/suppression/pause/guard.
+    /// CONTRACT: returns `true` if `has_active_preview()` (mouse or keyboard hover), so the caller
+    /// hides.
     pub(super) fn reset_for_folder_change(&mut self, now: Instant, user_navigation: bool) -> bool {
         let should_hide = self.has_active_preview();
         self.suspend_preview_until_user_input = true;
@@ -491,8 +541,11 @@ impl HookSession {
         should_hide
     }
 
-    /// Atomic reset for history navigation (Backspace, Alt+arrows, mouse back/forward).
-    /// Returns true if a preview was showing and must be hidden.
+    /// Atomic reset for history navigation (`Backspace`, `Alt`+arrows, mouse back/forward) in
+    /// `main_loop.rs`. Suspends previews until user input, stamps `last_navigation_trigger_at` and
+    /// `folder_change_time`, resets the cursor baseline to `cursor_pos`, and clears hover/focus
+    /// baseline/suppression/drag/guard.
+    /// CONTRACT: returns `true` if `has_active_preview()`, so the caller hides.
     pub(super) fn reset_for_history_nav(&mut self, now: Instant, cursor_pos: POINT) -> bool {
         let should_hide = self.has_active_preview();
         self.reset_hover();
@@ -515,8 +568,9 @@ impl HookSession {
         should_hide
     }
 
-    /// Atomic reset for Enter / activation key press.
-    /// Returns true if a preview was showing and must be hidden.
+    /// Atomic reset for an Enter/activation key press.
+    /// Suppresses `last_file` (else `keyboard_file`) via `suppressed`, resets hover and focus baseline.
+    /// CONTRACT: returns `true` if `has_active_preview()`, so the caller hides.
     pub(super) fn reset_for_activation_key(&mut self) -> bool {
         let should_hide = self.has_active_preview();
         match self
@@ -533,7 +587,9 @@ impl HookSession {
         should_hide
     }
 
-    /// Atomic reset when the cursor touches a non-holding preview window.
+    /// Reset when the cursor touches a non-holding preview window: sets
+    /// `suppress_preview_until_cursor_leaves_preview`, suppresses `last_file` (not `keyboard_file`),
+    /// clears hover state, and restarts `hover_start = now`.
     pub(super) fn reset_for_preview_hover_dismiss(&mut self, now: Instant) {
         self.suppress_preview_until_cursor_leaves_preview = true;
         if let Some(file) = self.last_file.clone() {
@@ -546,7 +602,9 @@ impl HookSession {
         self.hover_start = Some(now);
     }
 
-    /// Dismiss mouse hover and suppress its file (scroll-driven miss or search-view miss).
+    /// Dismiss mouse hover and suppress its file (scroll-driven miss or search-view miss); clears
+    /// `suppressed` when no mouse hover file was set, and restarts `hover_start` when `restart_hover_at`
+    /// is `Some`.
     pub(super) fn dismiss_mouse_hover_with_suppress(&mut self, restart_hover_at: Option<Instant>) {
         match self.last_file.clone() {
             Some(file) => self.suppressed.suppress(file),
@@ -559,7 +617,9 @@ impl HookSession {
         }
     }
 
-    /// Dismiss active mouse hover when keyboard navigation takes over.
+    /// Dismiss active mouse hover when keyboard navigation takes over: clears mouse hover,
+    /// `suppressed`, `hover_start`, and the custom-preview guard; leaves keyboard-hover and folder-gate
+    /// fields alone.
     pub(super) fn dismiss_mouse_hover_for_keyboard(&mut self) {
         self.clear_mouse_hover();
         self.suppressed.clear();
@@ -641,7 +701,8 @@ mod tests {
         assert!(s.explorer_probe_backoff_until.is_some());
         assert!(s.last_cursor_location.is_none());
 
-        // Display change preserves focus baseline when requested, still clears all three stale leaks.
+        // Display change (`clear_focus_baseline = false`) keeps `last_focused_key` and still clears
+        // all three stale leaks (`hover_item_box`, `scroll_since_move`, `engine_page_drag`).
         let mut d = dirty_session(now);
         d.reset_for_env_change(now, 500, false);
         assert!(d.hover_item_box.is_none());
@@ -687,7 +748,7 @@ mod tests {
     #[test]
     fn reset_for_focus_loss_always_clears_hover_box_scroll_and_drag() {
         let now = Instant::now();
-        // With active preview
+        // Active preview: returns true and clears hover, box, scroll, drag.
         let mut s = dirty_session(now);
         assert!(s.reset_for_focus_loss());
         assert!(s.last_file.is_none());
@@ -695,7 +756,7 @@ mod tests {
         assert!(!s.scroll_since_move);
         assert!(!s.engine_page_drag);
 
-        // Even when no preview is active, stale scroll/drag/box must still be cleared.
+        // No active preview (returns false) still clears stale box, scroll, drag.
         let mut idle = HookSession::new(now, 0, ExplorerState::HiddenByForeground);
         idle.hover_item_box = Some((1, 2, 3, 4));
         idle.scroll_since_move = true;
@@ -748,9 +809,9 @@ mod tests {
 
     #[test]
     fn cached_hook_config_refreshes_when_generation_advances() {
-        // The three settings this test moves are put back when it ends, an assertion failure or
-        // not: `CONFIG` is one for every test in the binary, and a row left stood here was
-        // answered as another test's own.
+        // Restores the three settings (and keeps the isolated config folder alive) on drop, even on
+        // panic: `CONFIG` is shared by every test in this binary and a leaked row was read as another
+        // test's own.
         struct TheRowsPutBack {
             hover_delay_ms: u64,
             pin_update_enabled: bool,
@@ -797,10 +858,10 @@ mod tests {
         assert!(updated.pin_update_on_hover);
     }
 
-    /// The hook reads the same two invocation gates the viewer does, whatever the mode, the
-    /// toggle target, or the two gates stand at: the snapshot's booleans are the `AppConfig`
-    /// predicates themselves, so a change to either `allows_*` rule cannot drift the hook from
-    /// the viewer.
+    /// Exhaustively checks that `HookConfigSnapshot::from_config` copies the same two invocation gates
+    /// the viewer reads (`AppConfig::hover_gate_allows`, `AppConfig::pin_gate_allows`) across every
+    /// `PreviewMode` x `ToggleKeyTarget` x `preview_enabled` x `pin_enabled` combination, so the hook
+    /// cannot drift from the viewer's rules.
     #[test]
     fn the_hook_snapshot_gates_match_the_app_config_predicates() {
         use crate::config::config::{PreviewMode, ToggleKeyTarget};
@@ -853,61 +914,64 @@ mod tests {
         let other_custom = PathBuf::from(r"C:\work\other.custom");
         let builtin_file = PathBuf::from(r"C:\work\photo.png");
 
-        // Block custom file at cursor pos (200, 300).
+        // Block the custom file at cursor position (200, 300).
         s.block_custom_preview(custom_file.clone(), (200, 300));
         assert!(s.is_custom_preview_blocked(&custom_file, true, (200, 300), 5));
         assert!(s.is_custom_preview_blocked(&custom_file_upper, true, (200, 300), 5));
 
-        // Never affects non-custom previews, even at the exact dismissed position.
+        // Non-custom previews are never blocked, even at the exact dismissed position.
         assert!(!s.is_custom_preview_blocked(&builtin_file, false, (200, 300), 5));
         assert!(!s.is_custom_preview_blocked(&custom_file, false, (200, 300), 5));
 
-        // Stationary jitter within move_threshold also blocks another custom file at dismissed_pos.
+        // Jitter within move_threshold also blocks another custom file at dismissed_pos.
         assert!(s.is_custom_preview_blocked(&other_custom, true, (203, 297), 5));
 
-        // Moving > move_threshold clears dismissed_pos, allowing other_custom, while keeping blocked_file.
+        // Moving > move_threshold clears dismissed_pos (other_custom allowed) but keeps blocked_file.
         s.update_custom_preview_block(Some(&custom_file), (220, 300), 5, true, true);
         assert!(s.custom_preview_dismissed_pos.is_none());
         assert!(s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
         assert!(!s.is_custom_preview_blocked(&other_custom, true, (220, 300), 5));
 
-        // Does NOT clear while custom_still_active == true, even when probed_file is None or other_custom.
+        // custom_still_active == true keeps blocked_file latched even with probed_file None or
+        // other_custom.
         s.update_custom_preview_block(None, (220, 300), 5, true, true);
         assert!(s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
         s.update_custom_preview_block(Some(&other_custom), (220, 300), 5, true, true);
         assert!(s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
 
-        // Does NOT clear while still on the same custom file even when !custom_still_active.
+        // Still on the same custom file with !custom_still_active keeps blocked_file latched.
         s.update_custom_preview_block(Some(&custom_file_upper), (220, 300), 5, false, true);
         assert!(s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
 
-        // Closing-window race: !custom_still_active & probed_file == None over a closing .exe window
-        // (over_explorer == false) MUST NOT prematurely clear blocked_file.
+        // Closing-window race: !custom_still_active with probed_file == None over a closing .exe window
+        // (over_explorer == false) must not clear blocked_file.
         s.block_custom_preview(custom_file.clone(), (200, 300));
         s.update_custom_preview_block(None, (200, 300), 5, false, false);
         assert!(s.is_custom_preview_blocked(&custom_file, true, (200, 300), 5));
 
-        // Even with over_explorer == true, staying at dismissed_pos keeps blocked_file latched.
+        // over_explorer == true but still within move_threshold of dismissed_pos keeps blocked_file
+        // latched.
         s.update_custom_preview_block(None, (202, 300), 5, false, true);
         assert!(s.is_custom_preview_blocked(&custom_file, true, (202, 300), 5));
 
-        // Moving > move_threshold while STILL over a closing .exe (over_explorer == false)
-        // clears dismissed_pos, yet still keeps blocked_file until Explorer space is reached.
+        // Moving > move_threshold over a closing .exe (over_explorer == false) clears dismissed_pos
+        // but keeps blocked_file until Explorer space is reached.
         s.update_custom_preview_block(None, (220, 300), 5, false, false);
         assert!(s.custom_preview_dismissed_pos.is_none());
         assert!(s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
 
-        // Clears once !custom_still_active, over_explorer == true, probed_file == None, and dismissed_pos is None.
+        // Clears once !custom_still_active, over_explorer == true, probed_file == None, and
+        // dismissed_pos == None.
         s.update_custom_preview_block(None, (220, 300), 5, false, true);
         assert!(!s.is_custom_preview_blocked(&custom_file, true, (220, 300), 5));
 
-        // Focus loss preserves custom block latch across focus-steal -> regain-focus.
+        // Focus loss preserves the custom block latch across focus steal and regain.
         s.last_file = Some(custom_file.clone());
         s.block_custom_preview(custom_file.clone(), (150, 150));
         assert!(s.reset_for_focus_loss());
         assert!(s.is_custom_preview_blocked(&custom_file, true, (150, 150), 5));
 
-        // Pin resume clears the custom guard cleanly.
+        // Pin resume clears the custom guard.
         s.reset_for_pin_resume(false, None);
         assert!(!s.is_custom_preview_blocked(&custom_file, true, (150, 150), 5));
     }
@@ -964,13 +1028,14 @@ mod tests {
         let png = PathBuf::from(r"C:\work\photo.png");
         let custom = PathBuf::from(r"C:\work\model.xyzcustom");
 
-        // `missing_exe` claims `.png` first just like `custom_preview::show()`, whose `resolved()`
-        // returns None -> falls back to built-in preview -> must NOT be treated as custom preview.
+        // `missing_exe` claims `.png` first, mirroring `custom_preview::show()`: its `resolved()`
+        // returns `None`, so the file falls back to the built-in preview and must not read as a custom
+        // preview.
         assert!(!cached.is_custom_preview(&png));
         // `cmd.exe` resolves on PATH -> treated as custom preview.
         assert!(cached.is_custom_preview(&custom));
 
-        // The user's global exclusion list outranks the preset that claims the same name.
+        // Global exclusion list outranks a claiming preset.
         crate::config::commit_config(|cfg| {
             cfg.excluded_extensions = vec!["xyzcustom".into()];
         });
@@ -993,9 +1058,9 @@ mod tests {
         assert!(cached.is_custom_preview(&png));
     }
 
-    /// **The hover gate asks the exclusion list before every list and the file's own bytes:**
-    /// a `.zip` the `[archive]` list carries is previewable normally and is not worth a hover
-    /// once `excluded_extensions` names it.
+    /// The hover gate checks `excluded_extensions` before every kind list and before the file's own
+    /// bytes (`probe_trace::is_media_file_with_facts`): a `.zip` carried by the `[archive]` list is
+    /// previewable normally and stops being so once `excluded_extensions` names it.
     #[test]
     fn a_name_the_exclusion_list_holds_is_not_previewable_by_the_hook() {
         let folder = crate::config::config::ConfigFolderOfItsOwn::take();
