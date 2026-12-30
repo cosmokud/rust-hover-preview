@@ -6,15 +6,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
-/// The page the engine is pointed at is what makes a document the size of the window
-/// it was given: the document goes in an image, and an image is scaled to its box
-/// whatever size it asks for. What a document may not do — run code, leave the page —
-/// is what an image may not do either, which is why it is drawn this way rather than
-/// being put in the page as markup.
+/// `frame_page`/`frame_html`: the document goes in an `<img>` scaled to fill the page
+/// (`width:100%;height:100%;object-fit:contain`), image URL and page URL both carry `?v=42`, and
+/// `conic-gradient` appears only for `Checkerboard` (a colour backdrop is the controller's).
 ///
-/// A document whose name needs escaping is the case the URL builder and the attribute
-/// have to agree on: an `&` written as itself ends the attribute early and the image
-/// is a document the browser never found.
+/// Document name has a space and `&`: `src/paths.rs::file_url` percent-encodes the space but
+/// leaves `&` raw, so `escape_attribute` must yield `&amp;` (`a%20document%20&amp;%20one.svg`) —
+/// a raw `&` can start a character reference and a raw `"` would end the attribute early.
 #[test]
 fn the_page_draws_the_document_as_an_image_that_fills_it() {
     let folder = std::env::temp_dir().join("rust-hover-preview-frame-tests");
@@ -41,8 +39,8 @@ fn the_page_draws_the_document_as_an_image_that_fills_it() {
     assert!(url.ends_with("?v=42"));
     assert!(url.starts_with("file:///"));
 
-    // A checkerboard is the one backdrop it cannot be given, because it is drawn by
-    // whatever composites the frame and the page is what composites this one.
+    // Checkerboard is the one backdrop the controller cannot be given (single colour only), so
+    // the page paints its squares (`pages.rs::checkerboard_style`).
     let (page, _) = frame_page(&document, 42, TransparentBackground::Checkerboard)
         .expect("a page for a document");
     let html = std::fs::read_to_string(&page).expect("a written page");
@@ -52,12 +50,11 @@ fn the_page_draws_the_document_as_an_image_that_fills_it() {
     assert!(html.contains("background-size:32px 32px"));
 }
 
-/// A specimen's page is the font itself in the page, the lines the file's own character
-/// map covers, and a heading the font's `name` table supplies — the three things the page
-/// carries rather than asks the engine for. Two of the four backdrops are the page's too:
-/// the checkerboard's squares, and the ink a specimen is drawn in, which is dark on the
-/// light backdrops, light on black, and light with a shadow where there is no backdrop at
-/// all to be read against.
+/// `font_page`/`specimen_html`: the page embeds the font through `@font-face`
+/// (`font-family:"RHPPreviewFont"`) at `?v=7`, the title from the font's `name` table ("Test
+/// Family Regular"), the pangram line with `dir="auto"`, and ink from `specimen_ink` (`#f2f2f2`
+/// on Black, `#1a1a1a` on Checkerboard); checkerboard squares only for Checkerboard,
+/// `text-shadow` only for Transparent. Page name: `font-<bg>-<face>.html` (`font-black-0.html`).
 #[test]
 fn the_page_draws_the_font_with_its_own_lines_and_a_name() {
     let folder = std::env::temp_dir().join("rust-hover-preview-font-page-tests");
@@ -113,15 +110,12 @@ fn the_page_draws_the_font_with_its_own_lines_and_a_name() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A page of HTML is the one thing previewed in a page of this app's own, so the wrapper
-/// is the one construct that widens what a previewed file may do — and what it is given
-/// is two allowances, both of them the page's own: its origin, without which a page's
-/// stylesheets and pictures would not load, and script, without which a page that draws
-/// itself is a blank rectangle. What is kept back is every way *out* of the frame, and
-/// those two together are not the loosening they would be for same-origin content, since
-/// the wrapper and the document are two files and so two origins. The page is named for
-/// the file it draws, so a hover on one page and then on another is two pages the browser
-/// has not seen, and the URL carries the version for the reason the other pages' do.
+/// `html_page`: the wrapper embeds the file in an iframe with
+/// `sandbox="allow-same-origin allow-scripts"` pointing at the escaped `file://` URL with
+/// `?v=42`; no `allow-forms`, `allow-popups` or `allow-top-navigation`.
+///
+/// Wrapper name is `html-<bg>-<hash of target path>.html` (`path_identity`), so two targets give
+/// two page names, and the URL carries the version like the other pages.
 #[test]
 fn the_page_a_page_of_html_is_drawn_in_is_a_sandboxed_frame_of_the_file_itself() {
     let folder = std::env::temp_dir().join("rust-hover-preview-html-page-tests");
@@ -177,33 +171,23 @@ fn the_page_a_page_of_html_is_drawn_in_is_a_sandboxed_frame_of_the_file_itself()
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// A document is looked at, not handled — and the page is where that has to be said,
-/// because the page is the only thing standing between the pointer and a browser that
-/// answers it.
+/// The looked-at refusal: every `frame_html` backdrop carries `draggable="false"` on the `<img>`
+/// and `pointer-events:none` (`NO_INTERACTION_STYLE`); `specimen_html` carries
+/// `pointer-events:none` and `user-select:none`; `html_page` carries neither (a running page is
+/// clicked into and keeps its drags and pointer).
 ///
-/// An image is draggable in a browser by default, and a drag of one is not a message this
-/// app ever sees: Chromium begins its own drag session on the engine's thread, complete
-/// with the ghost of the drawing following the pointer, and that session is a modal loop
-/// that takes the pointer for itself. The pin takes the same pointer for itself at almost
-/// the same moment (`begin_pin_drag` in `preview_window`), and two owners of one pointer
-/// is a press whose release arrives to neither: the pin holds it with no release coming,
-/// and the browser's drag never ends. That is the fault — a pinned document that hangs
-/// the preview — and it is the *drag* of it, not the drawing, so it is the drag this page
-/// refuses.
-///
-/// Both halves are needed, and neither is enough alone: `draggable="false"` is what tells
-/// the browser the image is not a thing to be carried off the page, and `pointer-events:
-/// none` is what stops the pointer from reaching it at all — no `mousedown`, so no drag to
-/// begin, and nothing else either, which is the whole of what "no interaction" means here.
-/// A page of HTML is the one document a hand is on, so it keeps both: the same assertion
-/// against `html_page` is the other half of this test, and it is what keeps the fix from
-/// being the blunt one that takes interaction away from the only document that has any.
+/// WHY both halves: a Chromium image drag is an engine-thread modal loop holding the pointer,
+/// begun at almost the same moment the pin starts its own window drag
+/// (`src/ui/preview_window/pin_drag.rs::begin_pin_drag`); the release then reaches neither owner,
+/// leaving the pin holding a capture nothing releases and the drag never ending.
+/// `draggable="false"` says the image is not carried off, `pointer-events:none` removes the press
+/// that starts a drag, and `user-select:none` stops specimen text being swept into one.
 #[test]
 fn a_document_is_drawn_in_a_page_that_cannot_be_dragged_or_pointed_at() {
     let document = "file:///C:/art/a%20drawing.svg";
 
-    // Every backdrop, because the drawing is the same page under each of them and a
-    // refusal that only one of them carried would be a drag waiting to be found.
+    // Every backdrop: the drawing markup is the same under each, and a refusal missing from one
+    // would leave a drag waiting to be found.
     for background in [
         TransparentBackground::Transparent,
         TransparentBackground::Black,
@@ -228,8 +212,8 @@ fn a_document_is_drawn_in_a_page_that_cannot_be_dragged_or_pointed_at() {
         );
     }
 
-    // The one document that is interacted with keeps both, so the refusal above is a
-    // refusal of pictures and not of the browser.
+    // The one interacted-with kind keeps drags and pointer, so the refusal is of pictures, not
+    // the browser.
     let folder = std::env::temp_dir().join("rust-hover-preview-drag-tests");
     std::fs::create_dir_all(&folder).expect("a test folder");
     let page_file = folder.join("a page.html");
@@ -248,9 +232,8 @@ fn a_document_is_drawn_in_a_page_that_cannot_be_dragged_or_pointed_at() {
         "and the pointer still reaches it, which is what a page being worked in means"
     );
 
-    // A specimen is looked at on the same terms as a drawing, and is the one of the two
-    // where a drag can begin in text rather than in a picture: type a pointer can sweep
-    // across is type a pointer can begin a drag out of.
+    // A specimen is looked at like a drawing, but text can be swept into a drag too:
+    // `user-select:none` is the half that refuses it.
     let html = specimen_html(
         "file:///C:/art/specimen.ttf",
         7,
@@ -271,16 +254,14 @@ fn a_document_is_drawn_in_a_page_that_cannot_be_dragged_or_pointed_at() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The one kind of document the engine hands to a browser as a page rather than as an
-/// image is the one kind that runs, and it is the two names a page goes by under the one
-/// setting that says a page is drawn at all. The setting is an argument here and not a
-/// lock, because which names count is a question the text lists can be asked, and a test
-/// that took the application's one configuration lock to ask it would be waiting on the
-/// lock it is already holding. So each name is asked twice, under each setting, and the
-/// setting can only turn the answer off: a document and a specimen are pictures to a
-/// browser, and a picture is never anything but a picture however it was named, so `.svg`
-/// and `.ttf` are not pages under either setting, and `.xhtml` is XML the text preview
-/// reads, and is not one of the two names either.
+/// `page_runs_under(renders_html, path)` is `renders_html && text_formats::is_html_extension`:
+/// only `htm`/`html` run, case-insensitively (`.HTML` included), and only while `render_html` is
+/// on; `.svg`, `.ttf` and `.xhtml` never run under either setting (pictures stay pictures;
+/// `.xhtml` is XML on the text preview).
+///
+/// WHY the `renders_html` argument: the name rule is testable without taking `CONFIG`'s lock
+/// (`api::page_runs` reads it via `renders_html`), so a caller/test already holding `CONFIG`
+/// cannot deadlock.
 #[test]
 fn a_page_runs_only_under_one_of_the_two_names_a_page_goes_by() {
     for name in ["page.html", "page.htm", "some/deeper/page.HTML"] {
@@ -306,38 +287,36 @@ fn a_page_runs_only_under_one_of_the_two_names_a_page_goes_by() {
     }
 }
 
-/// A box that changes under a document is answered by the half of the ask that owns it, and
-/// what owns it is the *window* rather than the want (see `place` and `box_change`).
+/// `place`/`box_change` dispatch: a box change on a held document (`owed && holds`) is a window
+/// move (`BoxChange::Window`); on a document still navigating (`owed && !holds`) it is want-only
+/// (`BoxChange::Want`); an unchanged box or an unowed/unheld file is `BoxChange::Nothing`, even
+/// when `holds` is true (shown file no longer wanted).
 #[test]
 fn a_box_that_changes_moves_the_window_of_the_document_the_engine_holds() {
-    // The document the engine is holding, at a box that has moved: the window's.
+    // Args are (owed, holds, same_box); held document, box moved -> window placement.
     assert_eq!(box_change(true, true, false), BoxChange::Window);
 
-    // A document still on its way, at a box that has moved: the want's, and nothing at all is
-    // asked of the engine — the page is drawn in the box the newest want asks for when it
-    // lands.
+    // Still on its way, box moved: want only; the page lands at the newest want box
+    // (`Host::show` -> `wanted_area`).
     assert_eq!(box_change(true, false, false), BoxChange::Want);
 
-    // A box that has not moved: nothing, whichever half owns it — a drag is many of these.
+    // Box unchanged: nothing, whichever half owns it (a drag is many of these).
     assert_eq!(box_change(true, true, true), BoxChange::Nothing);
     assert_eq!(box_change(true, false, true), BoxChange::Nothing);
 
-    // And a file the engine neither holds nor is owed has nothing to move, whatever the box
-    // says: a box belongs to the preview it was measured for, and one for another file is a
-    // `show` rather than this. A *held* file that is no longer wanted is the same answer —
-    // a preview that has moved on has no box of this file's to move, and asking for it would
-    // take the want from the file that now owns it.
+    // Neither owed nor held: nothing to move. A held file no longer wanted is the same answer —
+    // a preview that moved on has no box for this file, and asking would take the want from the
+    // file that now owns it.
     assert_eq!(box_change(false, false, false), BoxChange::Nothing);
     assert_eq!(box_change(false, true, false), BoxChange::Nothing);
 }
 
-/// A drag of a pinned document is a flood of boxes, and the engine's thread is one that
-/// takes a single command per pass — so what a box is asked for has to cost the engine one
-/// move however many boxes arrive, and never a backlog (see `PLACED`, `PLACE_ASKED`).
+/// Drag coalescing: `ask_place` overwrites the single `PLACED` cell and `PLACE_ASKED` keeps at
+/// most one `Command::Place` outstanding, so a flood of boxes leaves the newest box and costs the
+/// engine one move; `drop_placement` clears both the cell and the flag.
 #[test]
 fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
-    /// The box a placement is published under, read without taking the cell's contents out
-    /// of it — a test asks what is there, and the engine is what takes one.
+    /// `PLACED`'s area without consuming the cell (the engine is what takes a placement).
     fn published_area() -> Option<Area> {
         PLACED
             .lock()
@@ -353,11 +332,9 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
         height: 480,
     };
 
-    // A stand-in for the engine's thread: it owes nothing, so every ask below finds no
-    // engine to send to, which is the only part of `ask_place` a test can reach. What it
-    // does reach is the cell, and the cell is where the coalescing is decided. The engine
-    // is read in a block of its own because `ask_place` takes the same lock, and a lock
-    // this thread already holds is not a lock it can wait for.
+    // No engine is running, so `ask_place` reaches only the `PLACED` cell — where coalescing is
+    // decided — and resets `PLACE_ASKED` when its send finds nothing. The `ENGINE` lock is taken
+    // in its own block: `std::sync::Mutex` is not reentrant and `ask_place` takes it again.
     PLACE_ASKED.store(false, Ordering::Release);
     drop_placement();
     {
@@ -370,7 +347,7 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
         );
     }
 
-    // A first box is published, and it is the one left behind.
+    // First box is published into `PLACED` and left there (no engine to take it).
     ask_place(path, area(10), TransparentBackground::Black);
     assert_eq!(
         published_area(),
@@ -378,10 +355,8 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
         "a box that changed under a held document is published for the engine to move to"
     );
 
-    // The next two are asked while the first is still owed, which is what a drag is: the
-    // pointer outruns the engine's thread. Each replaces the cell, and none of them is
-    // asked of the engine — which is the bound, and it is what a drag of a thousand moves
-    // now costs.
+    // The next two arrive while `PLACE_ASKED` is still set (a drag outrunning the engine): each
+    // overwrites `PLACED`, and neither sends a command — one box, one move, no backlog.
     PLACE_ASKED.store(true, Ordering::Release);
     ask_place(path, area(20), TransparentBackground::Black);
     ask_place(path, area(30), TransparentBackground::Black);
@@ -393,8 +368,8 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
         "a drag leaves the box the hand is at now, not a backlog of where it was"
     );
 
-    // Taking the placement up is the engine's, and it gives back the flag as it does so:
-    // a flag left owed is a window that stops following the hand for the rest of the run.
+    // `take_placement` (engine side) reads the newest box and clears `PLACE_ASKED`; a flag left
+    // owed would freeze every later move.
     let taken = take_placement().expect("the placement the drag left behind");
     assert_eq!(
         taken.area,
@@ -407,8 +382,8 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
         "taking a placement up gives back the flag that says one is owed"
     );
 
-    // A hide throws the box away with the flag, so a box asked for before the window went
-    // down is not carried out against whatever is put up next.
+    // `drop_placement` (also `Host::hide`) discards the cell and the flag, so a box published
+    // before a hide is not applied to the next window put up.
     drop_placement();
     ask_place(path, area(40), TransparentBackground::Black);
     drop_placement();
@@ -422,12 +397,14 @@ fn a_drag_publishes_one_box_rather_than_a_queue_of_them() {
     );
 }
 
-/// A page under a pin goes into the band the pin is in, which is the ordinary one whenever
-/// Always On Top is off — and `HWND_NOTOPMOST` does not put a window there. On a window that is
-/// not topmost it is a no-op, which is the measured bug this pair exists for: the pin reached the
-/// foreground and its page stayed under Explorer, so the band's hole showed what was behind it.
-/// Claiming topmost and then giving it up is what drops the window to the *top* of the ordinary
-/// band, and the second call carries no box: the window is where the first call put it.
+/// `raises(true, false)` (pinned, not holding the front): `HWND_TOPMOST` with
+/// `SWP_NOACTIVATE | SWP_SHOWWINDOW`, then `HWND_NOTOPMOST` with
+/// `SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE`.
+///
+/// WHY: `HWND_NOTOPMOST` alone is a no-op on a non-topmost window (the measured bug: with Always
+/// On Top off the pin reached the foreground and its page stayed under Explorer). Claiming topmost
+/// then releasing drops the window to the top of the ordinary band; the second call carries no box
+/// (`SWP_NOMOVE | SWP_NOSIZE`), so the window stays where the first put it.
 #[test]
 fn a_pinned_page_with_always_on_top_off_is_raised_through_topmost_into_the_ordinary_band() {
     let topmost = Raise {
@@ -448,10 +425,10 @@ fn a_pinned_page_with_always_on_top_off_is_raised_through_topmost_into_the_ordin
     );
 }
 
-/// A hover page, and a page under a pin that holds the front, are topmost in one call — the band
-/// that needs no lifting. Every first call carries `SWP_SHOWWINDOW`, which is what brings back a
-/// page a hide collapsed, and a single call is all that is made: the second is owed to the
-/// ordinary band and to nothing else.
+/// `raises` for hover pages and pins holding the front (`(false,false)`, `(false,true)`,
+/// `(true,true)`): one `HWND_TOPMOST` call with `SWP_NOACTIVATE | SWP_SHOWWINDOW` and no second
+/// call — `HWND_NOTOPMOST` is only for `pinned && !holds_front`. `SWP_SHOWWINDOW` restores a
+/// window collapsed by a hide.
 #[test]
 fn a_page_in_the_topmost_band_is_put_there_in_one_call() {
     let one = [
@@ -467,14 +444,14 @@ fn a_page_in_the_topmost_band_is_put_there_in_one_call() {
     }
 }
 
-/// The keyboard follows the document, and nothing else does. A page that runs is a program
-/// the user clicks into, and a click that refused to activate it would leave a page on
-/// screen that no key could reach; every other document is a picture, and a picture is
-/// not what the pointer being over it means the user has left the window they are working
-/// in. So the two answers are one each way round, and the two styles with them: a window
-/// carrying `WS_EX_NOACTIVATE` cannot be activated by anything, so it has to be taken off
-/// before a click into a running page can be answered with an activation at all — and put
-/// back on for the next document, which is never one.
+/// Activation follows the document kind: a running HTML page is a program clicked into, so
+/// `mouse_activate_answers(true) == MA_ACTIVATE (LRESULT(1))` and `ex_style_for` clears
+/// `WS_EX_NOACTIVATE`; every other document is a picture that must leave focus in Explorer, so
+/// `mouse_activate_answers(false) == MA_NOACTIVATE (LRESULT(3))` and `ex_style_for` sets
+/// `WS_EX_NOACTIVATE`. `ex_style_for(..., source=true)` (pin's thumbnail picture) also adds
+/// `WS_EX_LAYERED | WS_EX_TRANSPARENT`; other ex-style bits (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST`)
+/// are preserved. Re-applied per show/placement
+/// (`src/engines/webview_preview/host.rs::Host::put_the_page_style`).
 #[test]
 fn the_keyboard_goes_to_a_page_that_runs_and_to_nothing_else() {
     assert_eq!(
@@ -525,8 +502,9 @@ fn the_keyboard_goes_to_a_page_that_runs_and_to_nothing_else() {
     );
 }
 
-/// A font of this test's own making: an sfnt with a `cmap` covering the pangram and a
-/// `name` table naming it, which is everything a specimen's page is built from.
+/// Minimal sfnt for tests: a format-12 `cmap` covering the pangram and a `name` table (ids 1 and
+/// 2) naming it "Test Family" / "Regular" — everything `font_preview::probe_face` and the
+/// specimen page need. All multi-byte fields are big-endian per the sfnt layout.
 fn specimen_font() -> Vec<u8> {
     let mut codes: Vec<u32> = "The quick brown fox jumps over the lazy dog."
         .chars()
@@ -606,9 +584,9 @@ fn specimen_font() -> Vec<u8> {
     font
 }
 
-/// What a hover's path becomes when it is handed to the engine: the Shell's
-/// verbatim form is not a URL, and a document reached through it was a document the
-/// engine never opened.
+/// `environment::file_url` (delegating to `src/paths.rs::file_url`): strips the `\\?\` verbatim
+/// prefix, converts `\` to `/`, escapes space, `#`, `?` and `%`, keeps a UNC server/share, and
+/// returns `None` for a relative path.
 #[test]
 fn turns_a_verbatim_path_into_a_url_a_browser_opens() {
     for (path, expected) in [
@@ -628,11 +606,11 @@ fn turns_a_verbatim_path_into_a_url_a_browser_opens() {
     assert_eq!(file_url(Path::new(r"relative\a.svg")), None);
 }
 
-/// What the engine costs on this machine: beginning it, pointing it at a document,
-/// and pointing it at another one once it is warm. Ignored, and driven by
-/// `RHP_WEBVIEW_PROBE` — `$env:RHP_WEBVIEW_PROBE = "C:\art\one.svg; C:\art\two.svg";
-/// cargo test --release -- --ignored --nocapture webview_probe` — because it puts a
-/// window on the screen and starts a browser.
+/// Ignored perf probe driven by env vars: `RHP_WEBVIEW_PROBE` (`;`-separated paths),
+/// `RHP_WEBVIEW_PROBE_AREA` (`<w>x<h>`, default 800x800 at 60,60),
+/// `RHP_WEBVIEW_PROBE_BACKGROUND` (`white`; default `Black`), `RHP_WEBVIEW_PROBE_HOLD_MS`
+/// (default 1500). Run: `$env:RHP_WEBVIEW_PROBE = "C:\art\one.svg; C:\art\two.svg"; cargo test --release -- --ignored --nocapture webview_probe`.
+/// Ignored because it shows a window and starts the WebView2 runtime.
 #[test]
 #[ignore = "starts the WebView2 runtime and shows a window"]
 fn webview_probe() {
@@ -671,8 +649,8 @@ fn webview_probe() {
         });
 
     for path in &paths {
-        // Each document is measured from nothing on screen, so what the wait below
-        // measures is this document rather than the window the last one left up.
+        // Hide the previous document and wait until it is off screen (max 2 s), so the timing
+        // below measures this document, not the last window left up.
         hide();
         let mut cleared = Duration::ZERO;
         while is_showing() && cleared < Duration::from_secs(2) {
@@ -684,18 +662,17 @@ fn webview_probe() {
         println!("{}: drawn={drawn}", path.display());
 
         let started = Instant::now();
-        // Black by default, because a probe that measures what a document is drawn
-        // at reads the screen and a transparent window shows the desktop through it,
-        // which reads as a document that fills its window whatever it actually
-        // draws. White is for a document drawn in dark strokes.
+        // Default Black: a probe reading the screen for drawn area needs an opaque backdrop — a
+        // transparent window shows the desktop through it and reads as a full window. White is
+        // for dark-stroked documents.
         let background = match std::env::var("RHP_WEBVIEW_PROBE_BACKGROUND").as_deref() {
             Ok("white") => TransparentBackground::White,
             _ => TransparentBackground::Black,
         };
         show(path, area, background);
 
-        // The engine answers on its own thread; this is the wait for it to have
-        // arrived rather than a measurement of the navigation itself.
+        // Wait (max 5 s) for the engine thread to publish `is_showing`; this measures arrival,
+        // not navigation time.
         let mut waited = Duration::ZERO;
         while drawn && !is_showing() && waited < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
@@ -712,9 +689,8 @@ fn webview_probe() {
             timings.navigate_ms
         );
 
-        // Kept up long enough for the screen to be looked at, which is what a probe
-        // measuring what a document is drawn at needs and what a probe measuring a
-        // navigation does not.
+        // Hold the window on screen (`RHP_WEBVIEW_PROBE_HOLD_MS`) so a probe that measures the
+        // drawn picture (screen capture) has time to look.
         let hold = std::env::var("RHP_WEBVIEW_PROBE_HOLD_MS")
             .ok()
             .and_then(|ms| ms.trim().parse().ok())
@@ -730,9 +706,9 @@ fn webview_probe() {
     println!("after shutdown: showing={}", is_showing());
 }
 
-/// The folder a test build falls back to is one of the tests' own, never the
-/// machine's: the profile root a run of the app somebody is actually running keeps
-/// its profiles in, which its next start clears and this one must not write into.
+/// `environment::user_data_folder()` under `cfg(test)` uses `test_folder()`
+/// (`<temp>/rust-hover-preview-tests-<pid>/webview`), never the machine's
+/// `<data_local_dir>/rust-hover-preview/webview` that a real run's next start sweeps.
 #[test]
 fn a_tests_own_profile_folder_is_never_the_machines() {
     let folder = user_data_folder();
