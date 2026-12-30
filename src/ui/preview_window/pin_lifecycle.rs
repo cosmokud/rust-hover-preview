@@ -1,38 +1,50 @@
-//! A pin's own lifetime: the state it is installed and ended from, what ends it, and the
-//! window it stands in beside the player's.
+//! Pin lifetime and policy: own-window vs preview-window state, hover teardown, deferred
+//! preview hide, `PinCommand` queue, front/band flags, and the pin's `CONFIG` gate readers.
 
 use super::pin_trace::{self, note_pin_trace};
 use super::*;
 
-/// A pin was asked to come down, by the Explorer hook (previews were turned off, or the</path>
-/// trigger key is holding them back), by the tray, or by the resumption of the machine
-/// from sleep. What a pin *is* — a window and the media under it — belongs to the
-/// preview loop, so this is a request rather than a take-down: the loop ends it on its
-/// next tick, through the same path its own close button takes. It lives in `app::seam`
-/// because the side that asks it is the other one, and this is the name it is written and
-/// read by.
+/// `Fact<AtomicBool>` in `src/app/seam.rs`: a standing pin was asked to come down.
+/// Writers (`src/ui/preview_window/requests.rs::request_pin_end` ->
+/// `src/app/seam.rs::ask_the_pin_to_come_down`): Explorer hook when `!pin_may_stand` (previews
+/// off / trigger key / pin gate closed), pin hand-over roads (`pin_input.rs` OpenWith,
+/// `pin_menu.rs::pin_menu_hand_off_release`, `pin_walk.rs::open_the_pinned_file`),
+/// custom-preview open in `event_loop.rs`, and `window_proc.rs::close_asked_of_the_window`
+/// (Shell close/Alt+F4, `WM_POWERBROADCAST` resume). The loop swaps it on its tick ->
+/// `end_pin_state(Reason::Asked)` (same `end_pin` road as the caption close). GOTCHA: a
+/// detached window swaps and ignores it. Re-exported here for `preview_window` callers.
 pub(super) use crate::app::seam::PIN_END_REQUESTED;
 
-/// The card's menu was asked to come down, by the Explorer hook, because a press landed on a
-/// window that is not the pin's own. The pin window is `WS_EX_NOACTIVATE` and holds no
-/// capture, so a press on another window never reaches its procedure and the hook's poll is
-/// the only side that sees it (see `requests::request_pin_menu_dismiss`). Only the menu goes:
-/// the pin itself is left standing, and the loop takes the ask on its next tick. It lives in
-/// `app::seam` for the reason `PIN_END_REQUESTED` does.
+/// `Fact<AtomicBool>` in `src/app/seam.rs`: put the pin's card/bubble menu away without ending
+/// the pin. Raised by the Explorer hook
+/// (`src/shell/explorer_hook/window_state.rs::pin_menu_dismiss_ask`) through
+/// `src/ui/preview_window/requests.rs::request_pin_menu_dismiss`
+/// when a press lands outside the pin's own windows; the pin window is `WS_EX_NOACTIVATE` and
+/// holds no capture, so the hook poll is the only side that sees a press on another window.
+/// `src/ui/preview_window/pin_menu.rs::take_pin_menu_dismiss` swaps it on the loop tick and
+/// closes the card and/or bubble menu; the pin stays standing. GOTCHA: a press on the card
+/// menu, bubble menu or bubble itself counts as the pin's own and does not raise the ask.
 pub(super) use crate::app::seam::PIN_MENU_DISMISS_REQUESTED;
 
-/// 1-frame non-blocking delay before hiding PREVIEW_HWND on hover->pin handoff so DWM commits
-/// REAL_PIN_HWND + WS_CLIPCHILDREN strips before the backing surface disappears.
+/// `UNIT`: ms; one frame (`FRAME_WAIT_MS`, 16 ms). Non-blocking delay before hiding
+/// `PREVIEW_HWND` after an own-window pin's show, so DWM commits `REAL_PIN_HWND` (created with
+/// `WS_CLIPCHILDREN`) before the hover's layered surface disappears.
 pub(super) const DEFERRED_PREVIEW_HIDE_DELAY: Duration = Duration::from_millis(FRAME_WAIT_MS);
 
+/// Pending hover-preview hide scheduled by `show_pinned_window` on handoff to an own-window pin.
+/// `hwnd` is `PREVIEW_HWND` as isize; `deadline` is the earliest tick that may hide it.
 #[derive(Clone, Copy)]
 struct DeferredPreviewHide {
     hwnd: isize,
     deadline: Instant,
 }
 
+// INVARIANT: at most one pending hide (single `PREVIEW_HWND`); a later schedule overwrites it.
 static DEFERRED_PREVIEW_HIDE: Mutex<Option<DeferredPreviewHide>> = Mutex::new(None);
 
+/// True while the 1-frame handoff hide of the hover preview is still scheduled.
+/// CONTRACT: `src/ui/preview_window/hover_facts.rs` treats the preview as not under the pointer
+/// while this is true, so the wheel does not stay claimed by a leaving hover.
 pub(super) fn is_deferred_preview_hide_pending() -> bool {
     DEFERRED_PREVIEW_HIDE
         .lock()
@@ -40,12 +52,15 @@ pub(super) fn is_deferred_preview_hide_pending() -> bool {
         .is_some_and(|slot| slot.is_some())
 }
 
+/// Clear any pending handoff hide without hiding the window or dropping its layered surface.
 pub(super) fn cancel_deferred_preview_hide() {
     if let Ok(mut slot) = DEFERRED_PREVIEW_HIDE.lock() {
         *slot = None;
     }
 }
 
+/// Loop-exit flush: hide any pending preview now, ignoring its deadline, and drop its layered
+/// surface (`forget_layered_surface`).
 pub(super) fn flush_deferred_preview_hide() {
     let pending = DEFERRED_PREVIEW_HIDE
         .lock()
@@ -53,14 +68,18 @@ pub(super) fn flush_deferred_preview_hide() {
         .and_then(|mut slot| slot.take());
     if let Some(pending) = pending {
         if pending.hwnd != 0 {
+            // SAFETY: raw `ShowWindow(SW_HIDE)` on the stored preview HWND (`0` guarded); a dead
+            // handle is a harmless FFI error, no deref.
             let _ = unsafe { ShowWindow(HWND(pending.hwnd as *mut _), SW_HIDE) };
-            // The hover's surface is the pin's own window's business now: the preview is down
-            // and stands in no window until a hover after the pin closes makes one again.
+            // Drop the hidden preview's cached layered surface: nothing paints it while the pin
+            // stands and the 5 s idle release (`IDLE_SURFACES_AFTER`) never runs while pinned.
             forget_layered_surface(pending.hwnd);
         }
     }
 }
 
+/// Hide the pending preview once `now >= deadline` (`show_pinned_window` handoff); returns
+/// whether a hide fired. Drops the preview's layered surface like `flush_deferred_preview_hide`.
 pub(super) fn poll_deferred_preview_hide(now: Instant) -> bool {
     let due = DEFERRED_PREVIEW_HIDE
         .lock()
@@ -71,10 +90,11 @@ pub(super) fn poll_deferred_preview_hide(now: Instant) -> bool {
         });
     if let Some(pending) = due {
         if pending.hwnd != 0 {
+            // SAFETY: raw `ShowWindow(SW_HIDE)` on the stored preview HWND (`0` guarded); a dead
+            // handle is a harmless FFI error, no deref.
             let _ = unsafe { ShowWindow(HWND(pending.hwnd as *mut _), SW_HIDE) };
-            // The pin stands in its own window now (the hide is scheduled only for one), so the
-            // hover's layered surface is not the pixels of anything on screen (see
-            // `show_pinned_window` and `forget_layered_surface`).
+            // Scheduled only on handoff to an own-window pin (see `show_pinned_window`); the
+            // hover preview's cached layered surface is no longer owed (`forget_layered_surface`).
             forget_layered_surface(pending.hwnd);
         }
         return true;
@@ -82,6 +102,8 @@ pub(super) fn poll_deferred_preview_hide(now: Instant) -> bool {
     false
 }
 
+/// Remaining time until the pending preview hide is due, clamped to `1..=FRAME_WAIT_MS` ms so it
+/// can cap the loop wait without sleeping 0; `None` when no hide is pending (or lock poisoned).
 pub(super) fn deferred_preview_hide_remaining_ms(now: Instant) -> Option<u64> {
     let slot = DEFERRED_PREVIEW_HIDE.lock().ok()?;
     let pending = (*slot)?;
@@ -89,8 +111,12 @@ pub(super) fn deferred_preview_hide_remaining_ms(now: Instant) -> Option<u64> {
     Some(rem.clamp(1, FRAME_WAIT_MS as u128) as u64)
 }
 
-/// Place PREVIEW_HWND directly behind `below` (dropping topmost if `below` is non-topmost)
-/// and defer SW_HIDE by 1 frame (~16ms) with zero UI-thread blocking.
+/// Place `preview` directly behind `below` (insert-after; drops topmost if `below` is
+/// non-topmost), then schedule its `SW_HIDE` at `now + DEFERRED_PREVIEW_HIDE_DELAY`.
+/// CONTRACT: placement is one `SetWindowPos(SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)`, skipped
+/// when `below` is invalid or equals `preview`; `now` lets tests drive the deadline.
+/// SAFETY: raw HWNDs, no deref; `preview` is this app's preview window and `below` the pin window
+/// or a visible film host. Dead handles later in `poll`/`flush` make `ShowWindow` fail harmlessly.
 pub(super) unsafe fn schedule_deferred_preview_hide_at(preview: HWND, below: HWND, now: Instant) {
     if !below.is_invalid() && below != preview {
         let _ = SetWindowPos(
@@ -111,28 +137,36 @@ pub(super) unsafe fn schedule_deferred_preview_hide_at(preview: HWND, below: HWN
     }
 }
 
+/// `schedule_deferred_preview_hide_at` with `Instant::now()`; SAFETY as there.
 pub(super) unsafe fn schedule_deferred_preview_hide(preview: HWND, below: HWND) {
     schedule_deferred_preview_hide_at(preview, below, Instant::now());
 }
 
-/// Whether a `Hide` that would take the preview's window down belongs to a hover at all: a pin
-/// standing in a window of its own is the window the user is looking at, and its own end is the
-/// only road that takes it down. A `Hide` posted before the take-up can still be in the channel
-/// when the pin is up, and honouring it there would clear the pin's media out from under it.
-///
-/// The same answer covers a pin collapsed into its bubble: the window is still the pin's, and a
-/// hover's dismissal is still not its end.
+/// `pinned() && pin_is_its_own_window()`: a hover's `Hide` (or the resume-from-sleep reset) must
+/// not tear down an own-window pin's window/media/host; only the pin's own end takes it down.
+/// WHY: a `Hide` posted before take-up can still be in the channel when the pin is up.
+/// Also true while collapsed into its bubble: the pin's window is still the pin's.
+/// Callers: `take_the_hover_down`, resume reset in `src/ui/preview_window/event_loop.rs`.
 pub(super) fn a_pin_owns_the_window_a_hide_would_take_down() -> bool {
     pinned() && pin_is_its_own_window()
 }
 
-/// The teardown a hover's `Hide` performs: the hover's window always goes, and the pin's own
-/// holdings go with it only where no pin stands in a window of its own.
+/// Teardown a hover's `Hide` (and the resume-from-sleep reset) performs.
+/// CONTRACT: the hover's window always hides; pin holdings are spared only when
+/// `a_pin_owns_the_window_a_hide_would_take_down()`.
+/// - Own-window pin: skips `hide_real_pin_window`, `webview_preview::hide` for an engine pin
+///   (`MediaType::is_engine`: `EngineSvg | EngineFont`), `CURRENT_MEDIA` teardown,
+///   `current_video_path`/`video_pos` clear and hover film-host teardown; drops `hwnd`'s
+///   layered surface.
+/// - Otherwise (preview-window pin or no pin): full hover teardown — info panel, real pin
+///   window, webview, media stop + clear, film path/box clear, hover host hidden (warm model
+///   stands) or destroyed.
 ///
-/// A pin drawn in the preview's window *is* the window this takes down, so the whole old teardown
-/// stands for it. A pin standing in a window of its own is the window the user is looking at, and a
-/// `Hide` posted before the take-up can still be in the channel when it is up: the hover goes, and
-/// the pin's window, media, film path and host are left exactly where the take-up put them.
+/// XREF tests (`src/ui/preview_window/tests/pin_film_host_window.rs`):
+/// `a_late_hide_leaves_the_pins_window_host_and_media_alone`,
+/// `a_hide_with_the_pin_in_the_preview_window_takes_the_hover_down`.
+/// SAFETY: `hwnd` is this app's preview/hover window (or a test window); the `&mut` refs are the
+/// loop's own; Win32 calls act only on this app's windows and state.
 pub(super) unsafe fn take_the_hover_down(
     hwnd: HWND,
     current_video_path: &mut Option<PathBuf>,
@@ -147,31 +181,33 @@ pub(super) unsafe fn take_the_hover_down(
         current_video_path.is_some() as u8,
     );
 
-    // The hover's own window, its held pointer and the document the engine is playing all go with
-    // it. A document's window is its own, so nothing else here takes it down.
+    // Hover chrome and any pending deferred hide go with the hover; the engine page's own window
+    // is separate from `hwnd` and is hidden below (`webview_preview::hide`).
     cancel_deferred_preview_hide();
     hover_chrome::dismiss_hover();
-    // The persistent `Info Panel` belongs to the pin standing in its own window: a hide queued
-    // for the hover is not the pin's end, so the panel stays on the screen with it rather than
-    // being taken down and painted back up a tick later (see the late-hide road in the tests).
+    // WHY skipped for an own-window pin: the persistent `Info Panel` belongs to the standing pin
+    // (`pin_info_panel::sync` owns it via `pinned_window()`); hiding it on a late hover `Hide`
+    // would force a repaint next tick (see `a_late_hide_leaves_the_pins_window_host_and_media_alone`).
     if !pin_owns_the_window {
         pin_info_panel::hide();
     }
+    // SAFETY: raw `ShowWindow(SW_HIDE)` on `hwnd` (the hover's preview window or a test window).
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     if pin_owns_the_window {
-        // A pin standing in its own window has just hidden the hover's: the surface under it
-        // would otherwise be kept until the five-second idle release, which never runs while a
-        // pin is on screen.
+        // Drop the hidden preview's layered surface now: the 5 s idle release (`IDLE_SURFACES_AFTER`)
+        // never runs while a pin stands (`nothing_is_on_screen` requires `!pinned()`).
         forget_layered_surface(hwnd.0 as isize);
     } else {
+        // Also hides the pin info panel and `REAL_PIN_HWND` (`pin_real_window::hide_real_pin_window`).
+        // SAFETY: acts only on this app's own pin window slot; raw `ShowWindow(SW_HIDE)`.
         unsafe { pin_real_window::hide_real_pin_window() };
     }
     clear_pointer_hold();
-    // **A page the pin is drawing is not the hover's to take down.** A hide posted before the
-    // take-up can arrive while a pin of a document, a specimen or a page of HTML is already up in a
-    // window of its own, and its band is that page: hiding it here is a pin standing on an empty
-    // band for the rest of its life (see `take_up_pinned_window`, which installs the engine kind
-    // before the own-window answer is read).
+    // GOTCHA: never hide the shared WebView2 page for an own-window engine pin (`is_engine()` =
+    // `EngineSvg | EngineFont`): that page's window is the pin's band. Take-up puts the engine
+    // kind in `CURRENT_MEDIA` and stores the own-window flag before `install`/`show_pinned_window`
+    // (`pin_install.rs::{take_up_pinned_window_with_facts, take_up_a_cold_pin}`); hiding it would
+    // leave an own-window pin on an empty band.
     if !(pin_owns_the_window && current_media_type().is_some_and(|kind| kind.is_engine())) {
         webview_preview::hide();
     }
@@ -187,38 +223,39 @@ pub(super) unsafe fn take_the_hover_down(
         }
         *current = None;
     }
-    // **The hover's own record of the film goes with the hover, whether a model is kept warm or
-    // not.** A warm model's replay is answered by `the_warm_model_holds` rather than by this path,
-    // and a stale path left standing here would keep the away flush and the idle surface release
-    // believing a player is still on screen (see `the_warm_model_holds` and `app::away_flush`).
+    // INVARIANT: clear the loop's hover-film record even when a model stays warm; a stale
+    // `current_video_path` would make away flush and idle surface release believe a player is on
+    // screen (`event_loop.rs`: `nothing_is_on_screen` requires `current_video_path.is_none()`).
+    // The warm file is remembered in `hover_film_host::WARM_MODEL` (`the_warm_model_holds`), not
+    // here; `kill_stray_video_process` skips the warm pid (`the_warm_model_is`).
     *current_video_path = None;
     *video_pos = (0, 0, 0, 0);
 
-    // **A model kept warm is still where the hover left it**, so the loop goes on knowing which
-    // file the warm picture is and the box it stands in: the next hover of that file is the
-    // `should_start == false` replay rather than a launch of a second f3d, and a hover of anything
-    // else sweeps the kept player as a stray (see `hover_film_host::keep_a_model_warm`).
+    // GOTCHA: a warm model's host *is* the kept picture; `take_down_the_hover_film_host` below
+    // would destroy the host and kill the viewer. Hide it instead so its TTL starts
+    // (`hide_the_hover_film_host` stamps `idle_since`). Covers a hover that just parked its model
+    // in `stop_video_playback` -> `keep_a_model_warm` above, and a hover begun at a warm model
+    // (`the_warm_model_is_back` re-showed the host; no process was kept this time).
     if hover_film_host::a_model_is_kept_warm() {
-        // **And the kept picture comes off the screen with the hover that showed it.** A hover begun
-        // at a warm model holds no media, so the take-down above stops nothing and has nothing to
-        // hide the host for — the host is hidden by `keep_a_model_warm` only for a hover this app
-        // launched (see `hover_film_host::the_warm_model_is_back`).
+        // Idempotent when `keep_a_model_warm` already hid the host; needed when a hover begun at a
+        // warm model showed it again.
         hover_film_host::hide_the_hover_film_host();
         return;
     }
 
+    // SAFETY: destroys/kills only this app's own hover film host and warm model; off the host's
+    // creating thread it posts `ShowWindowAsync`/forgets a dead handle instead of destroying.
     unsafe { hover_film_host::take_down_the_hover_film_host() };
 }
 
 impl PinnedPreview {
-    /// The box the window occupies: the media's own box with the caption above it and the transport
-    /// bar below it — or the media's box itself, for a kind whose chrome is drawn over it, since a
-    /// strip of chrome over a picture needs no room beside it.
-    ///
-    /// A pinned sound's card grows a playlist band under that box, and the band is the *window's*
-    /// rather than the media's: what it adds is rows of window below the card, and the card's own
-    /// box is what every one of its controls, its paint and its press are answered against (see
-    /// `pin_playlist::pin_playlist_band`).
+    /// Window box in screen px: `self.content` with `caption` rows added above and
+    /// `pinned_transport_height(dpi, transport_bar)` below (`pinned_window_box_of`), or `content`
+    /// unchanged when `self.overlay` (chrome drawn over the media); plus `playlist_rows(self)`
+    /// rows below for a sound card's playlist band.
+    /// CONTRACT: the band is window rows, not media: controls, paint and presses map against
+    /// `content` / the media band (`pinned_media_band_rows`), never this box
+    /// (`pin_playlist::{pin_playlist_band, playlist_rows}`).
     pub(super) fn window_box(&self) -> ScreenRegion {
         let (left, top, right, bottom) = pinned_window_box_of(
             self.content,
@@ -231,49 +268,47 @@ impl PinnedPreview {
         (left, top, right, bottom + pin_playlist::playlist_rows(self))
     }
 
-    /// The size of the window, as the renderer and the hit tests want it.
+    /// `((right - left).max(1), (bottom - top).max(1))` from `window_box()` — the full window
+    /// including the sound card's playlist band; UNIT: physical px.
     pub(super) fn window_size(&self) -> (i32, i32) {
         let window = self.window_box();
         ((window.2 - window.0).max(1), (window.3 - window.1).max(1))
     }
 
-    /// Which edge or corner of the window a point is on, if it is on one: what a resize is begun
-    /// by, and what the shape of the pointer is decided from (see `pin_resize_edge`, which is the
-    /// question itself, asked of this pin's own geometry).
+    /// Edge/corner of this pin's remembered `window_size()` at `self.dpi` for window-local
+    /// `(x, y)`; pure delegate to `pin_resize_edge` (called by
+    /// `src/ui/preview_window/pin_input.rs::pinned_press_on` only when the live client rect
+    /// cannot be read).
     pub(super) fn resize_edge(&self, x: i32, y: i32) -> Option<PinResize> {
         pin_resize_edge(self.window_size(), self.dpi, x, y)
     }
 }
 
-/// Which edge or corner of a window of this size a point is on, if it is on one.
+/// Edge/corner of a `size`-px window at `dpi` that window-local `(x, y)` hits; `None` interior
+/// or outside. UNIT: physical px; `x` in `0..width`, `y` in `0..height`.
+/// CONTRACT:
+/// - `None` when `x < 0 || y < 0 || x >= width || y >= height`, when interior, or when
+///   `width <= corner + border || height <= corner + border` (too small to separate bands).
+/// - `border = max(logical_px(dpi, PIN_RESIZE_BORDER_PIXELS), 2)` (8.0 logical);
+///   `corner = border + max(logical_px(dpi, PIN_RESIZE_CORNER_EXTRA_PIXELS), 1)` (4.0 logical).
+/// - Side flags: `x < border`, `x >= width - border`, `y < border`, `y >= height - border`.
+/// - Corner squares of side `corner` (e.g. `x < corner && y < corner`) set both adjacent flags,
+///   even outside the side bands; the top-right one overlaps the caption's buttons.
 ///
-/// Four bands, one to a side, and the corners where two of them meet taken first so that a
-/// point in one is answered with the corner rather than with whichever side happens to be
-/// asked about first. A corner's band is the wider of the two: it is the smallest target the
-/// window has, and the top-right one is under the caption's buttons — which is the same
-/// bargain Windows makes on a window whose frame is drawn for it.
-///
-/// It is a question about a size and a scale rather than about a pin, because two callers ask
-/// it: the pinned window's own procedure, of a press that landed on it (see `pinned_press`),
-/// and the loop, of a press that landed on the engine's window standing in the pin's media band
-/// (see `pinned_engine_press_action`). One geometry answers both, so a press is answered the
-/// same way whichever window it happened to reach.
+/// Callers: `PinnedPreview::resize_edge`, `pin_input.rs::pinned_press_on`,
+/// `pin_drag.rs::{pinned_set_cursor, pinned_engine_press_action}`; tests:
+/// `src/ui/preview_window/tests/pin_edges.rs`.
 pub(super) fn pin_resize_edge(size: (i32, i32), dpi: u32, x: i32, y: i32) -> Option<PinResize> {
     let (width, height) = size;
-    // A point outside the window is on none of its edges: it is off the window altogether. The
-    // edges are bands *inside* the box, and a point beyond one is a point a resize band would
-    // otherwise claim — every outside point is past the left or right and top or bottom test by
-    // arithmetic alone, so a press aimed at another window, or at a menu panel this window does
-    // not contain, would begin a resize here instead of reaching what it was aimed at (see
-    // `pinned_press_on`).
+    // Only points inside the box can hit a band; otherwise a press aimed at another window or a
+    // menu panel this window does not contain would begin a resize (see `pinned_press_on`).
     if x < 0 || y < 0 || x >= width || y >= height {
         return None;
     }
     let border = logical_px(dpi, PIN_RESIZE_BORDER_PIXELS).max(2);
     let corner = border + logical_px(dpi, PIN_RESIZE_CORNER_EXTRA_PIXELS).max(1);
 
-    // A window too small to tell its edges apart is not resized at all: every band would
-    // overlap the others and a press would land on whichever was asked for first.
+    // Too small to separate side bands (they would overlap): no resize zones.
     if width <= corner + border || height <= corner + border {
         return None;
     }
@@ -285,9 +320,8 @@ pub(super) fn pin_resize_edge(size: (i32, i32), dpi: u32, x: i32, y: i32) -> Opt
         bottom: y >= height - border,
     };
 
-    // A corner is the two bands that meet there, and its own is wider than either: a point
-    // inside one is on both of the sides it is between, whether or not it is deep enough into
-    // them to have been read as a side on its own.
+    // Corner square (side `corner`, wider than `border`): both adjacent sides are set even when
+    // the point is outside the side bands.
     if y < corner {
         if x < corner {
             edge.left = true;
@@ -309,26 +343,23 @@ pub(super) fn pin_resize_edge(size: (i32, i32), dpi: u32, x: i32, y: i32) -> Opt
     (edge.left || edge.top || edge.right || edge.bottom).then_some(edge)
 }
 
-/// A drag of a pinned window: where the pointer was when it began, the box the window had
-/// then, and what the drag is doing with it.
+/// A drag of a pinned window: press-start pointer `from` (screen px), press-start window box
+/// `window` (`ScreenRegion`, screen px), what the drag does, and how it ends.
 #[derive(Clone, Copy)]
 pub(super) struct PinDrag {
     pub(super) from: (i32, i32),
     pub(super) window: ScreenRegion,
     pub(super) action: PinDragAction,
-    /// Whether the press that began this drag was delivered to this window as a message, or
-    /// read from what the Explorer hook publishes about a press taken by the engine's window.
-    ///
-    /// It decides where the *end* of the drag is read from, and the distinction is the whole of
-    /// it. A press this window was given brings its release with it, so a drag begun that way is
-    /// ended by `pinned_release` and needs nothing else. A press read from the hook was taken by
-    /// a window of somebody else's, and the release of a press somebody else took is that
-    /// window's to answer: nothing guarantees it is ever delivered here, and a drag whose end is
-    /// a message that never arrives is a drag that never ends (see `settle_pinned_engine_drag`).
+    /// True when the press that began this drag was delivered to this window: its release
+    /// arrives as a message and `pin_input.rs::pinned_release` ends it. False when the press was
+    /// read from the Explorer hook's press on the engine's window
+    /// (`pin_drag.rs::settle_pinned_engine_press`) or flipped by `pin_drag.rs::pin_capture_lost`
+    /// when capture is taken while the button is still down: no guaranteed `WM_LBUTTONUP` here,
+    /// so the tick follows/ends it from the button level (`settle_pinned_engine_drag` ->
+    /// `apply_pin_drag` / `finish_pin_drag`).
     pub(super) delivered: bool,
-    /// Where the pointer was when this drag was last carried out to, so that a drag carried on
-    /// from the tick and a drag carried on from a pointer message are the same work asked twice
-    /// rather than twice the work (see `apply_pin_drag`).
+    /// Last applied pointer position, screen px (`apply_pin_drag` early-returns while the live
+    /// cursor equals it); seeded `(i32::MIN, i32::MIN)` by `begin_pin_drag`.
     pub(super) carried: (i32, i32),
 }
 
@@ -336,20 +367,20 @@ pub(super) struct PinDrag {
 pub(super) enum PinDragAction {
     Move,
     Resize(PinResize),
-    /// The picture inside the window moving rather than the window: what a press on the media of a
-    /// picture the wheel has taken inside its window begins, and where the pan stood when it began —
-    /// which is what the pointer's own travel is added to, so a drag is measured from where it began
-    /// rather than accumulated move by move (see `PinZoom` and `apply_pin_drag`).
+    /// Picture pans inside the window instead of moving the window: begun by
+    /// `pin_input.rs::begin_pin_pan` when the wheel has zoomed the picture inside its window
+    /// (`PinZoom::picture_box(size)` differs from the whole client box). `from` is `zoom.pan` at
+    /// press start (UNIT: device px, picture-centre offset from window centre); `apply_pin_drag`
+    /// adds the pointer travel to `from`, scaled, so a drag is measured from press start.
     Pan {
         from: (f32, f32),
     },
 }
 
-/// Which edges of a pinned window a resize is dragging.
-///
-/// A side is one of them set and a corner is two, so the two questions a drag asks of it — which
-/// way the box grows, and which way the hand is facing — are asked of the flags rather than kept
-/// beside them.
+/// Edges of the pin window held by a resize drag: a side sets one flag, a corner two
+/// (`pin_resize_edge`). Callers ask `horizontal`/`vertical` for the cursor
+/// (`pin_drag.rs::pinned_set_cursor`), the drag aspect rule (`pin_geometry.rs`) and the info
+/// panel side (`pin_info_panel.rs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct PinResize {
     pub(super) left: bool,
@@ -370,231 +401,205 @@ impl PinResize {
     }
 }
 
-/// Which side of a display the one beside it is: the direction a pin's window is carried in (see
-/// `PinCommand::MoveToDisplay`).
-///
-/// Two sides and no more, because the Shell's own chords are two: `Win`+`Shift`+`Left`/`Right`.
+/// Side of a display: which adjacent display a pin window is carried to
+/// (`PinCommand::MoveToDisplay` -> `pin_geometry.rs::carry_pinned_window_to_the_display_beside`,
+/// `displays.rs::the_display_beside`); two values because the Shell chords are
+/// `Win`+`Shift`+`Left`/`Right` (`src/shell/key_input.rs::pin_win_chord`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PinSide {
     Left,
     Right,
 }
 
-/// A command the chrome has asked for: a button that was clicked, a window that was dragged,
-/// resized or double-clicked, or a collapse. The window procedure cannot do any of it — the media,
-/// the player and the browser are the preview loop's — so it is written here and drained by the
-/// loop.
-///
-/// Public because a key asks for the same two as a click does, and a key that walks a pin
-/// arrives in the window procedure rather than being read on the hook thread (see
-/// `pinned_key_command`).
-///
-/// One door, whichever side of the app the gesture came from.
+/// A command left for the preview loop: chrome clicks (caption buttons, card controls, menu
+/// rows, bubble/taskbar stand-ins), keys
+/// (`src/ui/preview_window/window_proc.rs::{pinned_key_command, hook_pin_key_command}`), or the
+/// Shell (`the_pin_came_back`). The window procedure cannot act (media, player and browser are
+/// the loop's), so commands queue in
+/// `PinUp::commands` via `pin_window::ask_pin` and are drained by
+/// `src/ui/preview_window/pin_geometry.rs::pin_command_request` (all leading caret moves in one
+/// pass, then one non-caret command per tick; the rest re-queued in order by
+/// `return_pin_commands`).
+/// `pub(crate)`: re-exported from `src/ui/preview_window.rs`; all call sites are in
+/// `src/ui/preview_window`. One door, whichever side of the app the gesture came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PinCommand {
-    /// The file before the one pinned, in the order the folder it was taken up in is showing
-    /// them. It goes through the loop like the rest, because the file it names is a walk of
-    /// the folder and the loop is what owns the configuration the walk is read under (see
-    /// `preview_window::pin_navigation`).
-    ///
-    /// **What a `Left` arrow asks for, and what it means is the file in the window's answer:**
-    /// the page's caret where the pin holds one, and the walk where it does not (see
-    /// `pin_command_request`). A chevron clicked over a pin of any kind wants the walk and
-    /// nothing else, which is `PreviousFile`'s.
+    /// Step the walk one file back in the order `src/ui/preview_window/pin_navigation.rs`
+    /// resolves for the loop (loop owns `CONFIG`/nav order). What a `Left` arrow asks for
+    /// (`window_proc.rs::pinned_key_command`): the focused text page's caret takes it first
+    /// (`text_caret::command_move`), else `step_pinned_file(-1)`. A chrome chevron over a pin of
+    /// any kind wants the walk only: `PreviousFile`.
     Previous,
-    /// The file after the one pinned, the same walk the other way, and the same question of the
-    /// file in the window: what a `Right` arrow means is the page's caret a character on where the
-    /// pin holds one.
+    /// Step the walk one file on. `Right` arrow: focused text page caret moves a char/word
+    /// (`text_caret::command_move`), else `step_pinned_file(1)`.
     Next,
-    /// The file before the one pinned, always: the walk the caption's chevrons, the menu's
-    /// `Previous File` row, the collapse bubble's own and the taskbar thumbnail's button ask for.
-    ///
-    /// **A command of its own rather than `Previous`**, because a press on the chrome is the
-    /// folder's whatever the pin holds: asked as `Previous`, a chevron over a pinned page of
-    /// text would move the page's caret and never reach the walk (see `pin_command_request`).
+    /// Walk one file back unconditionally: asked by caption chevrons, the sound card's Previous
+    /// control, the menu's `Previous File` row, the collapse bubble's own and the taskbar
+    /// thumbnail's button. WHY separate from `Previous`: a chrome press is the folder's even
+    /// over a focused text page (as `Previous` it would move the caret instead;
+    /// `pin_command_request`).
     PreviousFile,
-    /// The file after the one pinned, always, the same walk the other way.
+    /// Walk one file on unconditionally (same askers as `PreviousFile`).
     NextFile,
+    /// Collapse into `pin_minimize_to()`'s target (`pin_bubble.rs::collapse_pin`); askers:
+    /// caption/sound-card Minimize and `Win`+Down (`window_proc.rs::hook_pin_win_chord`).
     Minimize,
-    /// Collapse the pin into a place of the asker's own choosing, rather than into the one
-    /// `Pin Mode → Minimize to` has it put: what a menu's `To Taskbar` row asks for, which says
-    /// where the pin goes rather than where the next minimize would take it (see
-    /// `collapse_pin_to`). The `To Bubble` row is the same collapse with a place of its own to
-    /// stand in, and goes through `MinimizeToAt`.
+    /// Collapse into `target` anchored on the minimize button's box (`collapse_pin_to(target)`)
+    /// instead of `pin_minimize_to()`'s setting. Asker: right-click menu `To Taskbar`
+    /// (`MinimizeTo(Taskbar)`, `pin_menu.rs::shared_menu_press`); `To Bubble` on a standing pin
+    /// uses `MinimizeToAt`. (The bubble menu passes `MinimizeTo(Bubble)` through
+    /// `shared_menu_row_press`, unused there: `To Bubble` is standing-only.)
     MinimizeTo(PinMinimizeTo),
-    /// The same collapse, with the bubble centred on `point` on the screen rather than on the
-    /// minimize button's own box: what a right-click menu's `To Bubble` row asks for, that row
-    /// being a press at a place the hand chose rather than a button the layout drew (see
-    /// `collapse_pin_to_at`).
+    /// Collapse into `target` with the bubble centred on screen point `(x, y)` instead of the
+    /// minimize button's box (`collapse_pin_to_at(target, Some(point))`); asked by the
+    /// right-click menu's `To Bubble` row (`MinimizeToAt(Bubble, (x, y))`, the press point).
     MinimizeToAt(PinMinimizeTo, (i32, i32)),
+    /// Toggle maximize/restore (`pin_geometry.rs::toggle_pin_maximized`): caption/card Maximize
+    /// button, bubble menu Maximize row, and right-click middle zone
+    /// (`pin_menu.rs::pin_right_click_zone`).
     Maximize,
-    /// The window carried to the display beside the one it stands on, its own width and height kept to the
-    /// pixel: what `Win`+`Shift`+`Left`/`Right` asks for while the pin is the window the user is in (see
-    /// `key_input::pin_win_chord` and `carry_pinned_window_to_the_display_beside`).
-    ///
-    /// **It is a move and not a box.** A pinned window is placed from the box the pin remembers on every
-    /// repaint, so a move the Shell made would be undone by the next frame; and a display with no room for
-    /// the window refuses the move rather than pulling the window to fit, which is a size its media was
-    /// never laid out at. A window that was maximized gives up the maximize exactly as one the hand moved
-    /// does (see `pin_restore_box`).
+    /// Carry the pin window to the adjacent display (`Win`+`Shift`+`Left`/`Right` while the pin
+    /// holds the keyboard: `src/shell/key_input.rs::pin_win_chord` ->
+    /// `window_proc.rs::hook_pin_win_chord` ->
+    /// `pin_geometry.rs::carry_pinned_window_to_the_display_beside`). CONTRACT: an unmaximized
+    /// pin moves at the same pixel size via `carried_pin_box` (offset from source work-area
+    /// centre, slid along edges; refused when no display is on that side or the target work
+    /// area is smaller — never scaled). A maximized pin stays maximized: refit to the target display
+    /// (`pin_maximize_decided` at target DPI/screen height), translate `restore`, update
+    /// dpi/screen_height/caption/content/bound, reset zoom, request `PreviewMessage::PinBox`.
+    /// WHY a command, not a Shell move: the remembered pin box (`pin.content`/`window_box()`) is
+    /// what `show_pinned_window`/relayout place the window from, and siblings must follow
+    /// (`place_pinned_siblings`); a Shell move would leave state and window out of step.
     MoveToDisplay(PinSide),
-    /// Put the window back to the size the scaling settings ask for the kind it is showing, in the
-    /// middle of the screen it stands on: what the second press of a double-click asks for where
-    /// the configuration has the size reset on. It is a box rather than a place — a media has to be
-    /// laid out at its size rather than carried to it — so it goes through the loop like a maximize
-    /// does (see `reset_pinned_size`).
+    /// Reset the window to the size the scaling settings give the pin's kind, centred on its
+    /// display (`pin_geometry.rs::reset_pinned_size`): second press of a double-click when
+    /// `pin_double_click_center` and `pin_double_click_reset_size` are both on
+    /// (`pin_input.rs::press_carries_the_pin`; otherwise the pair only centres). Writes
+    /// `pin.content`/`pin.restore = None` and requests `PreviewMessage::PinBox`.
     ResetSize,
+    /// End the pin (`end_pin_state(Reason::Closed)`): caption/card Close, `Esc`, menu Close,
+    /// taskbar close.
     Close,
-    /// The bubble a collapsed pin left was clicked: the window goes back up.
+    /// Bring a collapsed pin back (`restore_pin(.., PinRestore::Pressed)`): unmoved click on the
+    /// bubble (`pin_bubble.rs::bubble_click_restores`) or taskbar stand-in click while collapsed
+    /// (`pin_taskbar.rs::handle_taskbar_restore`).
     Restore,
-    /// The Shell brought a pin's window back on its own: a pin put away as a window is minimized rather
-    /// than hidden, and the button that restores it belongs to the window rather than to this app, so no
-    /// press of the app's arrives to ask for the pin (see `PinRestore::TheShell`, `the_pin_came_back`).
-    /// The state follows the window — what a collapse parks is given back, and the pin stops answering as
-    /// one that is away.
+    /// Shell restored a taskbar-collapsed own-window pin: `the_pin_came_back` (WM_SIZE
+    /// SIZE_RESTORED) asks it; `restore_pin(.., PinRestore::TheShell)` follows state + parked
+    /// playback without taking focus (see `the_pin_came_back` for why not WM_SYSCOMMAND/!IsIconic).
     CameBack,
-    /// The pin key pressed while a pin is up — `Space` where it is the pin key, which is where it
-    /// starts alongside the middle button.
-    ///
-    /// **What a second press of the shortcut means is the pin's own answer**: a pin already up is
-    /// closed, the way `Esc` and the close button close it, and a pin collapsed into its bubble is
-    /// brought back. A file with a Space shortcut of its own — a video's play/pause, a sound's
-    /// hold, a document page's scroll — keeps the key while `Prioritize Shortcuts` is off, so the
-    /// press is that shortcut instead (see `pin_command_request`).
-    ///
-    /// It is a command of its own rather than `Close` or `TogglePlayback` because the answer is the
-    /// file's and the setting's rather than the key's, and it is read where both are known: the
-    /// preview loop, which holds the media kind and the configuration.
+    /// Second press of the pin key targeting a standing pin: `Space` where the pin key includes
+    /// Space (default `pin_key` = `mouse3,space`); the mouse-button half is counted as a pin
+    /// press and answered in `event_loop.rs` (`pin_key_closes_the_pin`/`pin_key_restores_bubble`).
+    /// CONTRACT (`pin_geometry.rs::pin_command_request`): collapsed -> `restore_pin(Pressed)`;
+    /// else if `pin_shortcuts_prioritize()` or `!a_space_shortcut_is_in_charge_of(kind)`
+    /// (`Video`/`NativeVideo`/`Audio` only) -> `end_pin_state(Reason::Closed)`; else
+    /// `toggle_pinned_by_key`. A document window keeps its page's Space unless prioritized
+    /// (`src/shell/key_input.rs::pin_shortcut_is_the_pins_in_a_document`).
+    /// WHY its own command: the answer depends on the file kind and settings, read in the loop.
     PinKey,
-    /// Hold what is on screen where it stands, or set it going again: what a Space in a pinned
-    /// sound or a pinned video is, and which of the two it is a question the file in the window
-    /// answers rather than the key (see `pin_toggle_target`).
-    ///
-    /// It is the only pause a sound's card has — the transport bar is a video's, and a card is
-    /// drawn with no buttons on it — and for a video it is that bar's own pause, asked by the
-    /// keyboard rather than by a press on the bar (see `toggle_pinned_audio` and
-    /// `toggle_pinned_playback`).
+    /// Toggle play/pause of a standing video or sound (`pin_playback.rs::toggle_pinned_by_key`
+    /// -> `toggle_the_player_on_screen`; kind via `pin_toggle_target`: `Video`/`NativeVideo` ->
+    /// `toggle_pinned_playback`, `Audio` -> `toggle_pinned_audio`, other kinds no-op).
+    /// Asked by `Space` in the pin window (`pinned_key_command`; converted to `PinKey` when Space
+    /// is the pin key) and a focused bubble's Space (`pin_bubble.rs::bubble_space_command`:
+    /// `TogglePlayback` for media kinds unless `Prioritize Shortcuts` is on, else `PinKey`).
     TogglePlayback,
-    /// The next subtitle track, wrapping within the file's own.
-    ///
-    /// It is a relaunch and not a key sent to the player, and the reason is the same as it is for
-    /// a seek: the choice has to be *remembered*, because every relaunch — this one, a seek, a
-    /// resize, a change of level — begins a player again, and a player begun without being told
-    /// which track to show falls back on its own default. So the number is written down first and
-    /// the relaunch is told it, which is what makes the choice this one makes survive the next
-    /// three (see `next_subtitle` and `PinTransport::subtitle`).
-    ///
-    /// Refused for every kind but a video FFmpeg plays, because it is the only player this app
-    /// begins again on its own and the only one whose track this app therefore has to know.
+    /// Step a pinned film to its next subtitle track (`T`, `pinned_key_command`).
+    /// CONTRACT (`pin_playback.rs::step_pinned_subtitle`): only `MediaType::Video`; refuses
+    /// `NativeVideo` and other kinds. mpv route: `mpv_ipc::cycle_subtitles` over its pipe (no
+    /// number written down); if that fails or on FFmpeg's route: `next_subtitle` wraps the
+    /// subtitle-relative index, writes `PinTransport::subtitle = Some(next)` BEFORE
+    /// `restart_pinned_player(RestartReason::Subtitle)`, so the choice survives every relaunch
+    /// (seek, level, subtitle, end, engine, sound — never a resize or gesture; `RestartReason`).
     NextSubtitle,
-    /// Take a pinned page of text back a screenful — and, where the window holds no page, the
-    /// previous file, which is what an up arrow has always meant to every other kind of pin.
-    ///
-    /// Which of the two it is, is the file in the window's answer rather than the key's, the way a
-    /// Space is a hold of a video, a sound, or nothing at all (see `pin_command_request`). It is
-    /// `Page Up` and no longer an arrow: the arrows are the page's caret's (see `CaretUp`).
+    /// `Page Up`: one screenful back in a focused text page (`text_caret::command_move` ->
+    /// `ScreenUp`), else previous file (`step_pinned_file(-1)`).
     PageBack,
-    /// The same, a screenful on, and the next file where there is no page to move.
+    /// `Page Down`: one screenful on in a focused text page, else next file (`step_pinned_file(1)`).
     PageOn,
-    /// Take a pinned page's caret one line up, and — where the window holds no page — the previous
-    /// file, which is what an up arrow has always meant to every other kind of pin.
-    ///
-    /// **The two are one command rather than two.** A caret is the page's, and a folder is the
-    /// pin's: which of the two an up arrow is is the file in the window's answer, asked where that
-    /// file is known (see `pin_command_request`), so a pin of a picture still walks on the same key
-    /// it always did and a pin of a page moves its caret instead.
+    /// `Up`: one line up in a focused text page's caret (`text_caret::command_move`), else the
+    /// playlist band's picked row (`pin_playlist::step_the_pick(-1)`) when the band is up, else
+    /// the previous file (`step_pinned_file(-1)`). Same key, answer depends on page focus/band.
     CaretUp,
-    /// The same, a line down, and the next file where there is no page.
+    /// `Down`: one line down in a focused text page, else band pick next row, else next file.
     CaretDown,
-    /// The beginning of the page in the window, for a window that holds one, and the beginning of
-    /// the pin's playlist for one that does not: what `Home` asks for (see `pin_command_request`).
-    ///
-    /// **The two are one command rather than two.** A caret is the page's, and a folder is the pin's:
-    /// which of the two a `Home` is is the page's focus rather than the key's, and a window holding no
-    /// page at all falls through to the walk the way it always does (see `text_caret::page_has_focus`).
-    ///
-    /// **The playlist's beginning is a jump and not a step.** A walk wraps, so the file *before* the
-    /// first one is the last one and a `Home` answered as a step back would arrive at the end of the
-    /// list it means the beginning of (see `jump_pinned_file`).
+    /// `Home`: in a focused text page `LineStart` (`Ctrl`: `DocumentStart`) via
+    /// `text_caret::command_move`; else the playlist band's first row
+    /// (`pin_playlist::jump_the_pick(false)`) when the band is up; else jump the folder walk to
+    /// the first file (`jump_pinned_file` — a jump, not a wrapping step: the file before the
+    /// first is the last). Edge: page has focus but the caret did not consume (no held page or
+    /// no visible lines) -> `step_pinned_file(-1)`.
     PageTop,
-    /// The last screenful of it, the same way — and the end of the pin's playlist where the page has
-    /// not taken the key.
+    /// `End`: same as `PageTop` for the end (`LineEnd`; `Ctrl`: `DocumentEnd`); else band's last
+    /// row (`jump_the_pick(true)`), else jump the walk to the last file.
     PageBottom,
 
-    /// Take a pinned page to the next place its own selection appears, and select it: what a
-    /// reader does with a word they are looking for again (see `find_next`).
-    ///
-    /// Nothing at all to a pin that holds no page, or that holds one with nothing selected.
+    /// `F3` / page menu `Find Next`: if the find bar is open, step its query
+    /// (`text_find::note(FindEdit::Step(1))`); else
+    /// `text_selection.rs::find_next_in_text_preview` selects the next occurrence of the page's
+    /// non-empty selection.
+    /// No-op without a page or selection.
     FindNext,
-    /// Play the row a sound's card has picked in its playlist band: what a `Return` in a pinned card
-    /// asks for, which is the key a hand already inside a list answers it with.
-    ///
-    /// It is the row the hand has *picked* and never the one it is merely on, and it is nothing at all
-    /// to a window with no band up or a band with no row picked — the file is named by a press or by
-    /// the arrows, so a `Return` names nothing a hand has not asked for (see
-    /// `pin_playlist::play_the_pick`).
-    ///
-    /// **And it is the road the open key takes when the band has no pick.** `Return` is the open
-    /// key where the app starts (`pin_open_key`), so a `Return` with nothing picked falls through
-    /// in its own arm to handing the file in the window over — one key, two answers, and the pick
-    /// wins because a hand inside a list is asking about the list (see `pin_command_request`).
+    /// `Return`: play the sound card band's picked row (`pin_playlist::play_the_pick`), which
+    /// returns whether the band took the key. Askers: `Return` in a pinned window
+    /// (`pinned_key_command`) and hook command 12 (`hook_pin_key_command`).
+    /// CONTRACT: nothing to a window with no band up or no picked row; then, if the open key
+    /// includes plain `Return` (`window_proc.rs::pin_open_includes_plain_enter`), falls through
+    /// to `open_the_pinned_file` (one key, two answers; the band pick wins). The row is the
+    /// *picked* one, never merely the hovered one.
     PlayRow,
-    /// Hand the file the pin is showing to the program filed for it, and ask for the pin's end:
-    /// what the open key (`pin_open_key`) asks for in a focused pin, asked by the window procedure
-    /// and answered where the file is handed over elsewhere (see `open_the_pinned_file`).
-    ///
-    /// The end goes with the hand-over the way the caption's own button takes it — a preview over
-    /// the program it just started is in the way of it — and a window of its own spends that ask
-    /// without acting on it, so a detached window stays up over the program it opened its file in
-    /// (see `request_pin_end`).
+    /// Hand the pin's file to its default app and ask for the pin's end
+    /// (`pin_walk.rs::open_the_pinned_file`: `open_path_with_default_app` plus `note_pin_handed_off`
+    /// and `request_pin_end`). Asked by the open key in the window procedure
+    /// (`window_proc.rs::pin_open_key_presses`) for any spelling except plain `Return` (which
+    /// arrives as `PlayRow` and falls through). A detached window swaps and ignores the end ask
+    /// (`PIN_END_REQUESTED`), so it stays up over the opened program.
     OpenWithDefaultApp,
 }
 
-// The commands the window procedure has left for the preview loop are a field of the pin's own
-// state, beside the window they are about (see `pin_window::ask_pin` and
-// `pin_window::take_pin_commands`).
+// `PinUp::commands` (`src/ui/preview_window/pin_window.rs`) holds the queue: `ask_pin` pushes
+// (bounded `PIN_COMMANDS_MAX`, oldest dropped), `take_pin_commands` drains, `return_pin_commands`
+// re-queues; `PinUp::end` empties it with the window.
 
-/// The answer the pin's gates give when another thread's panic left the configuration lock
-/// poisoned: they stay open rather than silently disarming, and every gate wrapper asks through
-/// this one helper so no road reads a different policy from another.
+/// Poisoned-`CONFIG` fallback for the three pin gates (`pin_enabled`, `pin_invocation_allowed`,
+/// `cold_pin_invocation_allowed`) and `a_new_pins_document_is_full`: lock error -> `true` (stay
+/// open, not silently disarmed). Other `CONFIG` readers here fall back to their own `DEFAULT_*`.
 fn a_pin_gate_answers_true(read: impl FnOnce(&AppConfig) -> bool) -> bool {
     CONFIG.lock().map(|config| read(&config)).unwrap_or(true)
 }
 
-/// Whether the pin key is watched, as the configuration has it.
-///
-/// This is the machinery's answer — the persisted pin gate on its own — and the roads that keep
-/// a hovered film in its host or take a detachee's word for it ask this one. Whether a press
-/// may *raise* a pin is the invocation gate beside it (`pin_invocation_allowed`): the mode and
-/// this gate together. The distinction is the whole of the solo modes: their machinery is the
-/// both-modes machinery, only the raising of anything is refused.
+/// Raw persisted pin gate: `config.pin_enabled`; poisoned `CONFIG` -> `true`.
+/// CALLER: `src/ui/preview_window/hover_film_host.rs::the_hover_film_is_kept_in_a_host` (keep a
+/// hovered film in the host). Not the invocation gate: raising a pin also asks the preview mode
+/// (`pin_invocation_allowed` = `AppConfig::pin_gate_allows()` =
+/// `preview_mode.allows_pin() && pin_enabled`; cold press also asks
+/// `cold_pin_invocation_allowed`).
 pub fn pin_enabled() -> bool {
     a_pin_gate_answers_true(|config| config.pin_enabled)
 }
 
-/// Whether the pin key may raise a pin: the mode allows one and the pin gate is on.
-///
-/// The invocation gate, asked where a press is answered and where a standing pin is ended for
-/// the gate having closed — never by the machinery that serves a pin or a hover already up
-/// (see `pin_enabled`).
+/// Invocation gate: `AppConfig::pin_gate_allows()` = `preview_mode.allows_pin() && pin_enabled`;
+/// poisoned `CONFIG` -> `true`. Callers in `src/ui/preview_window/event_loop.rs`: pin press road,
+/// owed cold-promotion guard, and `PreviewMessage::PinChanged` ending a standing pin with
+/// `Reason::SwitchedOff` when false (skipped when detached). Not asked by roads serving a pin or
+/// hover already up (see `pin_enabled`).
 pub(super) fn pin_invocation_allowed() -> bool {
     a_pin_gate_answers_true(|config| config.pin_gate_allows())
 }
 
-/// Whether the pin key may raise a pin with nothing on screen to promote it from: the cold
-/// press, and the cold fallback an owed promotion lands on when its hover never settles.
-///
-/// `HoverPromotion` refuses both — there the press is answered only by a hover already alive
-/// (settled, or promoted the moment it settles under an owed press), and a press with nothing
-/// on screen pins nothing. Every other mode that watches the pin key at all allows the cold
-/// road as it always did.
+/// Cold-pin invocation gate: `AppConfig::cold_pin_gate_allows()` =
+/// `preview_mode.allows_cold_pin() && pin_enabled`; poisoned `CONFIG` -> `true`.
+/// `allows_cold_pin` is true only for `Both` and `PinOnly`; `HoverPromotion` and `HoverOnly`
+/// refuse the cold press and the owed-promotion fallback (`event_loop.rs`).
 pub(super) fn cold_pin_invocation_allowed() -> bool {
     a_pin_gate_answers_true(|config| config.cold_pin_gate_allows())
 }
 
-/// Which of `Pin Mode → Shortcuts`' three radio answers is in force: `Global Mode`,
-/// `Explorer Only` or `In-Focus Only` (see `PinShortcutsMode`). Read at the press, so moving the
-/// answer under a pin that is up costs nothing and changes what its next press does.
+/// `Pin Mode → Shortcuts` mode in force: `AppConfig::pin_shortcuts_mode_in_force()` (`Global`
+/// when legacy `pin_shortcuts_global_mode` is set, else `pin_shortcuts_mode`); poisoned `CONFIG`
+/// -> `DEFAULT_PIN_SHORTCUTS_MODE` (`InFocusOnly`). Read at each press in `event_loop.rs`;
+/// moving the answer under a standing pin changes its next press, not the current state.
 pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
     CONFIG
         .lock()
@@ -602,13 +607,9 @@ pub(super) fn pin_shortcuts_mode() -> PinShortcutsMode {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_MODE)
 }
 
-/// Whether the pin mode shortcut is in `Global Mode`, as `Pin Mode → Shortcuts → Global Mode`
-/// has it.
-///
-/// Off where the app starts, because `In-Focus Only` is the default mode; on, pressing the pin
-/// key again closes a standing pin — or brings a bubble back — from wherever the user is working,
-/// in `Pin Mode Only` and in `Both Mode` alike (see `pin_key_closes_the_pin` and
-/// `pin_key_restores_bubble`).
+/// Legacy `Pin Mode → Shortcuts → Global Mode` mirror reader (no production caller; runtime
+/// reads `pin_shortcuts_mode`). CONTRACT: `pin_shortcuts_mode_in_force() == Global`; poisoned
+/// `CONFIG` -> `DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE` (`false`).
 #[allow(dead_code)]
 pub(super) fn pin_shortcuts_global_mode() -> bool {
     CONFIG
@@ -617,9 +618,8 @@ pub(super) fn pin_shortcuts_global_mode() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE)
 }
 
-/// Whether the pin mode shortcut is in `Explorer Only` (see
-/// `DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY`): the pin key answers a focused pin as always and an
-/// unfocused pin only while Explorer or another supported file listing is in the foreground.
+/// Legacy `Pin Mode → Shortcuts → Explorer Only` mirror reader (no production caller).
+/// CONTRACT: `pin_shortcuts_mode_in_force() == ExplorerOnly`; poisoned -> `false`.
 #[allow(dead_code)]
 pub(super) fn pin_shortcuts_explorer_only() -> bool {
     CONFIG
@@ -628,10 +628,9 @@ pub(super) fn pin_shortcuts_explorer_only() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_EXPLORER_ONLY)
 }
 
-/// Whether the pin mode shortcut is in `In-Focus Only`, the default mode (see
-/// `DEFAULT_PIN_SHORTCUTS_MODE`): the pin key answers a standing pin only while the pin itself
-/// holds the keyboard, while the bubble holds it, or while a supported listing is in front and
-/// the pin follows an item focused in its file view (`Update Preview → Follow Selection`).
+/// Legacy `Pin Mode → Shortcuts → In-Focus Only` mirror reader (no production caller; default
+/// mode). CONTRACT: `pin_shortcuts_mode_in_force() == InFocusOnly`; poisoned -> `true`
+/// (`DEFAULT_PIN_SHORTCUTS_MODE == InFocusOnly`).
 #[allow(dead_code)]
 pub(super) fn pin_shortcuts_in_focus_only() -> bool {
     CONFIG
@@ -640,11 +639,9 @@ pub(super) fn pin_shortcuts_in_focus_only() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_MODE == PinShortcutsMode::InFocusOnly)
 }
 
-/// Whether the current `Shortcuts` mode also answers a pin whose `Always on Top` row is on, as
-/// `Pin Mode → Shortcuts → Affect Always On Top` has it.
-///
-/// On where the app starts, so an always-on-top pin is answered like any other pin while it does
-/// not hold the keyboard (see `shortcut_reaches_the_pin`).
+/// `Pin Mode → Shortcuts → Affect Always On Top`: whether a shortcut mode also reaches an
+/// always-on-top pin that does not hold the keyboard (`global_mode_reaches_the_pin`). Default
+/// `true` (`DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP`); poisoned -> default.
 pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
     CONFIG
         .lock()
@@ -652,13 +649,13 @@ pub(super) fn pin_shortcuts_global_mode_affect_always_on_top() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_GLOBAL_MODE_AFFECT_ALWAYS_ON_TOP)
 }
 
-/// Whether the pin shortcut mode reaches a pin that does not hold the keyboard: in `Global Mode`
-/// from anywhere, in `Explorer Only` while Explorer or another supported listing is in front,
-/// and in `In-Focus Only` while a supported listing is in front, the pin follows its focused
-/// item (`Update Preview → Follow Selection`), and that item is in the listing's file view rather
-/// than its chrome — no toolbar button, navigation pane, address bar, search box, title bar or
-/// empty folder counts (`listing_item_focused`) — with a detached window immune to all three
-/// and an always-on-top pin reached only where `Affect Always On Top` says so.
+/// Whether `mode` reaches a pin that does not hold the keyboard: `Global` always; `ExplorerOnly`
+/// while a supported listing is in front
+/// (`src/shell/window_classes.rs::the_foreground_is_explorer` ->
+/// `src/app/seam.rs::a_listing_is_previewed`); `InFocusOnly` additionally needs
+/// `follow_selection` (`Update Preview → Follow Selection`) and a focused item in the listing's
+/// file view (`src/shell/explorer_hook/pin_watch.rs::listing_item_focused`; chrome/empty view
+/// does not count). Then `global_mode_reaches_the_pin` applies the detached/always-on-top bounds.
 pub(super) fn shortcut_reaches_the_pin(
     mode: PinShortcutsMode,
     explorer_focused: bool,
@@ -678,13 +675,11 @@ pub(super) fn shortcut_reaches_the_pin(
     global_mode_reaches_the_pin(mode_reaches, detached, always_on_top, affect_always_on_top)
 }
 
-/// Whether `Global Mode` reaches a pin that does not hold the keyboard, from the setting and the
-/// two facts that bound it: a detached window is immune to global mode, and an always-on-top pin
-/// is reached only where `Affect Always On Top` says so.
-///
-/// The rule is the whole of both immunities: the shortcut mode is the only reach the pin key has
-/// beyond the focused pin, so a press it refuses does nothing to the window at all — the same
-/// answer a focused pin's own key table gives for a key it does not claim.
+/// `global_mode && !detached && (!always_on_top || affect_always_on_top)`: a detached window is
+/// immune to shortcut reach; an always-on-top pin is reached only with `Affect Always On Top`.
+/// WHY the rule is the whole of both immunities: the shortcut mode is the pin key's only reach
+/// beyond the focused pin, so a refused press does nothing to the window (same as an unclaimed
+/// key in the focused pin).
 pub(super) fn global_mode_reaches_the_pin(
     global_mode: bool,
     detached: bool,
@@ -694,14 +689,12 @@ pub(super) fn global_mode_reaches_the_pin(
     global_mode && !detached && (!always_on_top || affect_always_on_top)
 }
 
-/// What a pin that is up does when it loses focus or the user works elsewhere, as
-/// `Pin Mode → Out of Focus` has it: nothing where the app starts, so a pin the user clicked
-/// away from is left standing as it always has, or close where the setting says so.
-///
-/// It is read on the tick that sees the focus gone or an outside press counted, so moving the row
-/// under a pin that is up changes what its next focus loss or outside press does — one that has
-/// already happened is not replayed against the change (see `a_pin_lost_the_focus` and
-/// `a_press_elsewhere_closes_the_pin`).
+/// `Pin Mode → Out of Focus` setting: `Nothing` (default) leaves a pin standing when focus is
+/// lost or the user works elsewhere; `Close` closes it (`a_pin_lost_the_focus` /
+/// `a_press_elsewhere_closes_the_pin`, evaluated per tick in `event_loop.rs`). Poisoned `CONFIG`
+/// -> `DEFAULT_PIN_OUT_OF_FOCUS` (`Nothing`). Read live each tick: changing it mid-pin affects
+/// the next loss/press; a past one is not replayed (`pin_was_in_focus` resets and
+/// `pin_presses_seen` advances every tick).
 pub(super) fn pin_out_of_focus() -> PinOutOfFocus {
     CONFIG
         .lock()
@@ -709,11 +702,10 @@ pub(super) fn pin_out_of_focus() -> PinOutOfFocus {
         .unwrap_or(DEFAULT_PIN_OUT_OF_FOCUS)
 }
 
-/// Whether `Out of Focus → Close` also closes a pin whose `Always on Top` row is on, as
-/// `Pin Mode → Out of Focus → Affect Always On Top` has it.
-///
-/// Off where the app starts, so an always-on-top pin is left standing when it loses focus until
-/// the row beneath `Close` is ticked (see `a_pin_may_close_out_of_focus`).
+/// `Pin Mode → Out of Focus → Affect Always On Top`: whether `Out of Focus → Close` also closes
+/// an always-on-top pin. Default `false` (`DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP`);
+/// poisoned -> default. Tray greys the row unless `Close` is selected (`src/shell/tray/menus.rs`).
+/// Used by `a_pin_may_close_out_of_focus`.
 pub(super) fn pin_out_of_focus_affect_always_on_top() -> bool {
     CONFIG
         .lock()
@@ -721,9 +713,9 @@ pub(super) fn pin_out_of_focus_affect_always_on_top() -> bool {
         .unwrap_or(DEFAULT_PIN_OUT_OF_FOCUS_AFFECT_ALWAYS_ON_TOP)
 }
 
-/// Whether `Out of Focus → Close` reaches a pin at all, from the setting and the two facts that
-/// bound it: a detached window is never closed by it, and an always-on-top pin is closed only
-/// where `Affect Always On Top` says so.
+/// `close_when_out_of_focus && !detached && (!always_on_top || affect_always_on_top)`: whether
+/// `Out of Focus → Close` reaches this pin at all. Detached windows are never closed by it;
+/// always-on-top pins only with `Affect Always On Top`. Caller: `event_loop.rs` tick.
 pub(super) fn a_pin_may_close_out_of_focus(
     close_when_out_of_focus: bool,
     detached: bool,
@@ -733,23 +725,14 @@ pub(super) fn a_pin_may_close_out_of_focus(
     close_when_out_of_focus && !detached && (!always_on_top || affect_always_on_top)
 }
 
-/// Whether a normal pin that is up should be closed now because it has just lost the focus it
-/// held: `Out of Focus → Close` reaching this pin (`reaches_the_pin`, see
-/// `a_pin_may_close_out_of_focus`), a pin that is up and not collapsed, and a focus the last
-/// tick saw that this one does not.
-///
-/// **It is the loss that closes a pin, not the state of not holding focus.** A pin is taken up
-/// with the hand still in the listing (see `pin_set_focusable`), so the window it stands in is
-/// not the foreground one until the hand presses it; asking "is the pin focused now" alone
-/// would take every pin down the tick it was put up. The tick before this one is what must
-/// have seen the pin in front (`was_in_focus`), and this one sees it behind. A collapsed pin
-/// is left alone — its minimize is the user putting it away on purpose — and a detached window
-/// is a window of its own the setting does not reach.
-///
-/// **A foreground that never moved off the pin is not a focus loss.** A pin taken up unfocused
-/// keeps `was_in_focus` false until a tick sees it in front; the press that lands elsewhere — in
-/// the Explorer listing behind it, on another program or on the desktop — is the other answer,
-/// and one a pin that never held the focus still gets (see `a_press_elsewhere_closes_the_pin`).
+/// `reaches_the_pin && pinned && !collapsed && was_in_focus && !is_in_focus`: closes a standing
+/// pin on focus loss. Focus means `a_window_of_ours(foreground)` (any window of this app or a
+/// recorded player), tracked per tick as `pin_was_in_focus`.
+/// WHY the `was_in_focus` edge, not `!is_in_focus` alone: a pin is taken up unfocused (hand
+/// still in the listing; `pin_set_focusable`), so "not focused now" would close every new pin;
+/// a press that lands elsewhere on a never-focused pin is
+/// `a_press_elsewhere_closes_the_pin`. Collapsed pins are exempt (minimize is deliberate);
+/// detached is excluded via `reaches_the_pin`.
 pub(super) fn a_pin_lost_the_focus(
     reaches_the_pin: bool,
     pinned: bool,
@@ -760,22 +743,14 @@ pub(super) fn a_pin_lost_the_focus(
     reaches_the_pin && pinned && !collapsed && was_in_focus && !is_in_focus
 }
 
-/// Whether a normal pin that is up should be closed now because a press landed outside every
-/// window of ours: `Out of Focus → Close` reaching this pin (`reaches_the_pin`, see
-/// `a_pin_may_close_out_of_focus`), a pin that is up and not collapsed, and a press counted since
-/// the pin was last looked at.
-///
-/// **It is not the focus the pin has just lost that this answers, but the user working
-/// somewhere else.** A pin is taken up with the hand still in the listing (see
-/// `pin_set_focusable`) and may never have been clicked into at all, so moving the foreground off
-/// it is nothing it can have lost; a click on another item or toolbar in Explorer, on another
-/// program or on the desktop is still the user leaving the pin, and it closes the pin under
-/// `Close` exactly as a click away from a focused pin does (see `presses_elsewhere` and
-/// `a_pin_lost_the_focus`). A collapsed pin is left alone — its minimize is the user putting it
-/// away on purpose — and a detached window or an always-on-top pin its `Affect Always On Top`
-/// row does not reach is refused by `reaches_the_pin`.
-///
-/// It is read beside `a_pin_lost_the_focus`: either answer closes the pin by the same road.
+/// `reaches_the_pin && pinned && !collapsed && pressed_elsewhere`: closes a standing pin when a
+/// press lands outside every window of ours. `pressed_elsewhere` comes from `PRESSES_ELSEWHERE`
+/// (`src/shell/wheel_input.rs::note_a_press_on` -> `src/app/seam.rs::note_a_press_elsewhere`: a
+/// press not on this app's window, or over the pin's box while another window covers it); the
+/// tick compares the count with its last seen value.
+/// WHY needed beside focus loss: a pin taken up unfocused may never have held focus, so it has
+/// none to lose; a click in the listing, another program or the desktop still leaves it.
+/// Collapsed pins are exempt; detached/always-on-top bounds come in through `reaches_the_pin`.
 pub(super) fn a_press_elsewhere_closes_the_pin(
     reaches_the_pin: bool,
     pinned: bool,
@@ -785,14 +760,13 @@ pub(super) fn a_press_elsewhere_closes_the_pin(
     reaches_the_pin && pinned && !collapsed && pressed_elsewhere
 }
 
-/// Whether the pin mode shortcut wins over a Space shortcut the file on screen has, as
-/// `Pin Mode → Shortcuts → Prioritize Shortcuts` has it.
-///
-/// Off where the app starts, so a video's pause, a sound's hold and a document page's own Space
-/// stay the key's; on, pressing the pin key closes the pin instead and those conflicting shortcuts
-/// are disabled (see `a_space_shortcut_is_in_charge_of`, `pin_key_closes_the_pin` and
-/// `key_input`'s document-window branch). It is read at the press, by the loop and by the hook's
-/// own atomic copy alike.
+/// `Pin Mode → Shortcuts → Prioritize Shortcuts` (`config.pin_shortcuts_prioritize`, default
+/// `false`; poisoned -> default). Off: a media pin's Space stays play/pause and a document
+/// window keeps its page's Space. On: the pin key wins and closes the pin; conflicting Space is
+/// disabled (`a_space_shortcut_is_in_charge_of`, `pin_key_closes_the_pin`,
+/// `src/shell/key_input.rs::pin_shortcut_is_the_pins_in_a_document`). Read at the press by the
+/// loop (`pin_geometry.rs`, `event_loop.rs`, `pin_bubble.rs`) and mirrored into the hook's
+/// `PIN_SHORTCUTS_PRIORITIZE` atomic (`src/shell/key_input.rs`).
 pub(super) fn pin_shortcuts_prioritize() -> bool {
     CONFIG
         .lock()
@@ -800,9 +774,11 @@ pub(super) fn pin_shortcuts_prioritize() -> bool {
         .unwrap_or(DEFAULT_PIN_SHORTCUTS_PRIORITIZE)
 }
 
-/// Whether a pinned window stays always on top of other windows, as the configuration has it
-/// for this window: a detached window with `Shared Across Windows` off keeps the answer it was
-/// detached with, and every other window follows the setting.
+/// Whether a pinned window stays always on top: `config.pin_always_on_top`, except a detached
+/// window with `Pin Mode → Always on Top → Shared Across Windows` off keeps its locally
+/// remembered answer (`src/app/detach.rs::detached_always_on_top()` `Some(local)` from
+/// `remember_the_detached_windows_always_on_top`); `None` falls back to the config value.
+/// Called by `pin_always_on_top` and the config-reload diff in `event_loop.rs`.
 pub(crate) fn pin_always_on_top_for(config: &crate::config::config::AppConfig) -> bool {
     if crate::app::detach::is_detached() && !config.pin_always_on_top_affect_detached_window {
         if let Some(local) = crate::app::detach::detached_always_on_top() {
@@ -812,7 +788,8 @@ pub(crate) fn pin_always_on_top_for(config: &crate::config::config::AppConfig) -
     config.pin_always_on_top
 }
 
-/// Whether a pinned window stays always on top of other windows, as the configuration has it.
+/// `pin_always_on_top_for` under `CONFIG`. Poisoned `CONFIG` falls back to this window's
+/// remembered detached answer when detached, else `DEFAULT_PIN_ALWAYS_ON_TOP` (`true`).
 pub fn pin_always_on_top() -> bool {
     CONFIG
         .lock()
@@ -826,8 +803,10 @@ pub fn pin_always_on_top() -> bool {
         })
 }
 
-/// Whether `Always on Top` reaches a detached window as well as a normal pin, from
-/// `Pin Mode → Always on Top → Shared Across Windows`.
+/// `Pin Mode → Always on Top → Shared Across Windows`
+/// (`config.pin_always_on_top_affect_detached_window`): whether the tray setting also drives
+/// detached windows. Default `false` (`DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW`);
+/// poisoned -> default. Caller: `toggle_pin_always_on_top_from_the_pin`.
 pub(crate) fn pin_always_on_top_affects_detached() -> bool {
     CONFIG
         .lock()
@@ -835,11 +814,13 @@ pub(crate) fn pin_always_on_top_affects_detached() -> bool {
         .unwrap_or(DEFAULT_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW)
 }
 
-/// Toggle `Always on Top` from the pin's own caption button or a sound card's button.
-///
-/// A detached window with `Shared Across Windows` off moves only its own answer and asks its
-/// own loop for a repaint: the setting is the tray's, and a window of its own is not one the
-/// tray's pin rows reach. Everywhere else the toggle travels to the tray as it always has.
+/// Toggle `Always on Top` from the caption's or sound card's button
+/// (`src/ui/preview_window/pin_input.rs`). Detached window with `Shared Across Windows` off:
+/// flips its local answer (`detach::remember_the_detached_windows_always_on_top(!pin_always_on_top())`)
+/// and sends `PreviewMessage::PinChanged` via `refresh_pin()` so its own loop applies the
+/// topmost change (`event_loop.rs::apply_pin_topmost_change`). Otherwise asks the tray to toggle
+/// the setting (`TrayMessage::TogglePinAlwaysOnTop` ->
+/// `src/shell/tray/commands/toggles.rs::toggle_pin_always_on_top`).
 pub(super) fn toggle_pin_always_on_top_from_the_pin() {
     if crate::app::detach::is_detached() && !pin_always_on_top_affects_detached() {
         crate::app::detach::remember_the_detached_windows_always_on_top(!pin_always_on_top());
@@ -849,8 +830,12 @@ pub(super) fn toggle_pin_always_on_top_from_the_pin() {
     crate::app::seam::send_tray(crate::app::seam::TrayMessage::TogglePinAlwaysOnTop);
 }
 
-/// Whether a plain right-click navigates a pin and `Ctrl`+right-click asks for its menu, as
-/// the configuration has it (see `Pin Mode -> QoL`).
+/// `Pin Mode → QoL → Plain Right Click Navigates` (`config.pin_ctrl_right_click_menu`, default
+/// `false`). False: right-click opens the pin menu. True: plain right-click navigates body zones
+/// (`PreviousFile`/`NextFile`/`Maximize`) and `Ctrl`+right-click opens the menu; caption, sound
+/// card, text pages and full-mode Chromium PDF stay the menu's
+/// (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer`). Caller: `window_proc.rs`
+/// right-click arm. Poisoned -> default.
 pub(super) fn pin_ctrl_right_click_menu() -> bool {
     CONFIG
         .lock()
@@ -858,30 +843,23 @@ pub(super) fn pin_ctrl_right_click_menu() -> bool {
         .unwrap_or(DEFAULT_PIN_CTRL_RIGHT_CLICK_MENU)
 }
 
-/// Whether the pin's window belongs in the topmost band: the band `Always On Top` asks for, and
-/// the band it keeps while it follows the listing the user is working in.
-///
-/// **The two are one answer for every road that asks it, and neither is a record of what the window
-/// last had.** A pin that is not Always On Top is an ordinary window: Windows raises the window a click
-/// activated, and that window is then in front of the pin, which is the whole of what "not on top"
-/// means on this desktop. This app used to keep a record of a pin that "owed the front" so a preview it
-/// had just updated stayed over the listing, and every release rule that record needed was one more way
-/// to get it wrong — a pin still holding the topmost band after a resize, a restore, or `Win+D` is a
-/// window over every program the user works in, with the setting that says it must not be. What is kept
-/// now is not a record either: it is the settings and the window in front, asked every time (see
-/// `pin_holds_the_band_to_follow`).
-///
-/// The band that is the setting's is the setting's. What this app asks for on the user's own press is a
-/// raise within the ordinary band for a pin that follows nothing, and it asks for it one press at a
-/// time (see `put_pin_at_the_front`).
+/// Whether a standing pin's window belongs in the topmost band:
+/// `pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND)`. Live read, no stored z-order
+/// record. Callers: `band_place`, `show_pinned_window`, `put_pin_at_the_front`, mpv/ffplay
+/// `WS_EX_TOPMOST` (`ffplay_window.rs`, `video_playback.rs`), WebView host
+/// (`src/engines/webview_preview/host.rs`), resume band re-assert (`event_loop.rs`), press raise
+/// (`pin_input.rs`).
+/// WHY no front record: with `Always On Top` off the pin is an ordinary window; a record that
+/// kept it topmost after resize/restore/`Win`+`D` would leave it over every app. The follow band
+/// is latched by `put_pin_at_the_front` / `settle_the_following_band` and bounded by
+/// `the_band_is_nobodys`; presses get only a one-shot raise (`put_pin_at_the_front`).
 pub(crate) fn pin_holds_the_front() -> bool {
     pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND.load(Ordering::SeqCst))
 }
 
-/// Whether a pin that is up may hold the front: a pin that is up and not collapsed, whose
-/// `Always On Top` and `Move To Top` rows do not already answer for its band. One gate for the
-/// arrival's band hold and the front a take-up, a pick and a restore owe (see
-/// `hold_the_band_for_the_arrival` and `arm_pin_to_the_front`).
+/// Front/band hold gate: `pinned && !always_on_top && !collapsed && move_to_top`.
+/// Callers: `hold_the_band_for_the_arrival` (arrival band hold) and `arm_pin_to_the_front`
+/// (`PIN_FRONT_OWED`: take-up, pick, press behind pin, swap ready).
 pub(super) fn a_pin_may_hold_the_front(
     pinned: bool,
     always_on_top: bool,
@@ -891,18 +869,15 @@ pub(super) fn a_pin_may_hold_the_front(
     pinned && !always_on_top && !collapsed && move_to_top
 }
 
-/// Take the topmost band for a pin that is arriving, before the window showing it is put up.
+/// Take `PIN_BAND_HELD` for an arriving pin before its first show.
 ///
-/// **An arriving pin's first show places its window in the band `band_place` names.** A hold taken
-/// after that show is a first frame placed in the ordinary band — the cold pin's stand-in appears
-/// under the listing the press was made in and is raised only once the show has returned — so the
-/// hold is taken here, ahead of the show, and `show_pinned_window` keeps the band it holds rather
-/// than giving it back on the appearance (see `note_the_pin_arrived`, `PIN_BAND_HELD` and
-/// `keep_pin_at_the_front`).
-///
-/// The hold is the same one a pick's press takes, and the same debt gives it back: nothing is held
-/// for a pin that is `Always On Top`, collapsed, or whose `Move To Top` row is off, which is the
-/// gate `a_pin_may_hold_the_front` asks here and in `arm_pin_to_the_front`.
+/// ORDER: called before `show_pinned_window` (which places the window from `band_place` and keeps
+/// the band `PIN_BAND_HELD` holds); a hold taken after the show would leave the stand-in's first
+/// frame in the ordinary band under the listing the press was made in.
+/// CONTRACT: held only when `a_pin_may_hold_the_front(pinned(), pin_always_on_top(),
+/// pin_is_collapsed(), pin_update_move_to_top())`; cleared by `take_the_band_and_give_it_back`,
+/// `give_the_band_back` (called on the debt clocks by `keep_pin_at_the_front`), `lower_pinned_preview`
+/// and the tick band repair in `src/ui/preview_window/event_loop.rs`.
 pub(super) fn hold_the_band_for_the_arrival() {
     if !a_pin_may_hold_the_front(
         pinned(),
@@ -916,14 +891,12 @@ pub(super) fn hold_the_band_for_the_arrival() {
     PIN_BAND_HELD.store(true, Ordering::SeqCst);
 }
 
-/// Whether the pin is following the listing it was picked in: `Pin Mode → Update Preview` on, its
-/// `Move To Top` row on, and a pin that is up rather than collapsed into its bubble (see
-/// `pin_update_enabled` and `pin_update_move_to_top`).
-///
-/// **Asked without the band, because the two are different questions.** A pin can follow a listing
-/// while the user has gone to another program, and it is the one set of settings that says whether
-/// a press in that listing is a file the pin should be shown (see
-/// `app::seam::PIN_FOLLOWS_THE_LISTING`, which the press road asks for the same reason).
+/// Whether a pin follows the listing it was picked in: `!pin_always_on_top() &&
+/// pin_update_enabled() && pin_update_move_to_top()`; `pinned` and `collapsed` are applied by
+/// `pin_holds_the_band_to_follow` (sole caller).
+/// WHY separate from `PIN_FOLLOWS_THE_LISTING`: that seam fact is
+/// `a_pin_follows_the_listings_picks` (`pin_up && updates && !detached`) and does not ask
+/// `Always On Top` or `Move to Top`.
 fn pin_follows_the_listing() -> bool {
     a_pin_follows_a_listing(
         pin_always_on_top(),
@@ -932,12 +905,9 @@ fn pin_follows_the_listing() -> bool {
     )
 }
 
-/// The three settings of the question above, handed in rather than read: `Always On Top` off,
-/// `Pin Mode → Update Preview` on and its `Move To Top` row on (see `pin_follows_the_listing`).
-///
-/// **A pin that is Always On Top never answers this**, though it holds a band all the same: that band
-/// is the setting's, and a flag saying this app keeps it for a listing would leave the tick with a
-/// band to give back that was never taken for a listing.
+/// CONTRACT: `!always_on_top && updates && move_to_top`.
+/// WHY Always On Top excluded: its band is the setting's; returning true would give the tick a
+/// following band to hand back that was never taken for a listing.
 pub(super) fn a_pin_follows_a_listing(
     always_on_top: bool,
     updates: bool,
@@ -946,14 +916,13 @@ pub(super) fn a_pin_follows_a_listing(
     !always_on_top && updates && move_to_top
 }
 
-/// Whether the window the user is in is one a pin may stand over: the pin itself, another window of
-/// this app's (its menu, its film, its page, the bubble), a listing the file was picked in — Explorer's
-/// folder window, a dialog, Everything's results, a Q-Dir pane — or the desktop.
-///
-/// **Everything is a listing here, and that is the whole point of the question.** The band a press's
-/// grace and a step take is written down for a click that is about to land, and this is the same
-/// answer read off the desktop: while the user is working in a listing the pin follows, the window
-/// under their hands cannot be put over it.
+/// Whether the window in front is one a pin may stand over: invalid, the pin itself
+/// (`pinned_window`), this app or its current player (`foreground_is_ours`), the desktop
+/// (`foreground_is_the_desktop`), or a listing: `the_front_is_a_listing` ->
+/// `src/app/seam.rs::a_listing_is_previewed` (Explorer folders, browse dialogs, Everything,
+/// Q-Dir, Arke, rustyfiles, GPUI apps, desktop icons). Caller: `pin_holds_the_band_to_follow`.
+/// While the user works in a listing the pin follows, the window under their hands must not be
+/// put over it.
 fn the_pin_may_stand_over_the_front() -> bool {
     let front = unsafe { GetForegroundWindow() };
 
@@ -964,22 +933,16 @@ fn the_pin_may_stand_over_the_front() -> bool {
         || crate::shell::explorer_hook::the_front_is_a_listing()
 }
 
-/// Whether the pin holds the topmost band for **following the listing** rather than for the setting:
-/// the band that keeps a popup or an activation from a listing off a pin the user is working with.
+/// Whether the pin may hold the topmost band for following a listing (not for the setting):
+/// `pinned() && !collapsed && pin_follows_the_listing() && the_pin_may_stand_over_the_front()`
+/// (see `a_following_pin_holds_the_band`). `PIN_FOLLOWING_BAND` latched from this makes
+/// `pin_holds_the_front()` true and `band_place()` topmost.
 ///
-/// **An ordinary pin cannot be kept in front of its own listing, and only the band can do it.** The
-/// click that picks a file activates that listing — a window put over every ordinary one — and
-/// Everything draws a `tooltips_class32` popup in the topmost band over the *text* of a result row
-/// with no delay at all, both of which land on a tick after the press this app read. A pin that is
-/// not Always On Top was therefore put behind the listing, or behind its tooltip, for the length of
-/// one click and raised again by the pick: the flash the user reported twice, which only the mouse
-/// had because a key activates nothing (see `band_place` and `raise_pinned_preview`).
-///
-/// **It is held only while the user is still there, and the tick is what gives it back.** The band is a
-/// window over every program on the desktop, and with `Always On Top` off that is the one thing a pin
-/// must never be: the answer here is asked at the raise, written down in `PIN_FOLLOWING_BAND`, and asked
-/// again on every tick — the tick a it stops being true is the tick the pin goes back behind the
-/// program the user moved to (see `settle_the_following_band`).
+/// WHY the band: a pick click activates the listing, and Everything shows a topmost
+/// `tooltips_class32` popup over a row's text with no delay; without the band an
+/// `Always On Top`-off pin drops behind them for a click and its pick raises it again (flash).
+/// Asked at a stand-in raise (`put_pin_at_the_front`) and each tick (`settle_the_following_band`);
+/// bounded by the press band clock (`the_band_is_nobodys`).
 pub(super) fn pin_holds_the_band_to_follow() -> bool {
     pinned()
         && a_following_pin_holds_the_band(
@@ -989,12 +952,9 @@ pub(super) fn pin_holds_the_band_to_follow() -> bool {
         )
 }
 
-/// The rule above with every fact it is made of handed in: a pin that is up rather than collapsed into
-/// its bubble, one that follows a listing, and a window in front the pin may stand over (see
-/// `pin_holds_the_band_to_follow`, `a_pin_follows_a_listing` and `the_pin_may_stand_over_the_front`).
-///
-/// Handed in rather than read because the window in front is not a test process's to choose, and the
-/// rule is the half of this a test can hold: the three settings and the place the user is in.
+/// CONTRACT: `!collapsed && follows_a_listing && front_is_one_it_may_cover`; `pinned()` is
+/// checked by `pin_holds_the_band_to_follow`. Factored out so tests can hand in the place
+/// (a test process cannot choose the foreground).
 pub(super) fn a_following_pin_holds_the_band(
     collapsed: bool,
     follows_a_listing: bool,
@@ -1003,55 +963,53 @@ pub(super) fn a_following_pin_holds_the_band(
     !collapsed && follows_a_listing && front_is_one_it_may_cover
 }
 
-/// Whether the pin keeps the topmost band for following a listing, as the last tick decided it: taken
-/// where a raise was made with the user in that listing, and given back by the tick that finds the user
-/// somewhere else (see `pin_holds_the_band_to_follow` and `settle_the_following_band`).
-///
-/// **It is a flag and not one more question asked of the window in front**, for the reason `PIN_BAND_HELD`
-/// is one: every placement of the pin's window between the press and the next tick asks the band, and a
-/// question answered off the desktop at that moment says what the click that is still on its way will
-/// change a moment later — the listing's activation, which is exactly what the band is held against.
+/// Topmost band held for following a listing, as the last raise/tick decided it: set by
+/// `put_pin_at_the_front` (stand-in raise) and `settle_the_following_band` while the rule and the
+/// press band clock hold; cleared by `settle_the_following_band`'s release,
+/// `lower_pinned_preview` (no-file press) and `forget_the_following_band` (pin end).
+/// WHY a flag, not a fresh desktop question: every placement between press and next tick asks
+/// `band_place`, and the foreground then still names the window the pending click is about to
+/// replace (the listing's activation), so a live question would flip-flop against it.
 pub(super) static PIN_FOLLOWING_BAND: AtomicBool = AtomicBool::new(false);
 
-/// The band a pin keeps for the listing it follows, taken by the raise that answered a press or a
-/// pick in that listing and given back by the tick that finds the user somewhere else (see
-/// `settle_the_following_band`).
-///
-/// **Nothing of it outlives the pin.** A flag left set after a pin ends is a band the next pin would
-/// hold before anything decided it should, and a pin put back up over a program the user chose is the
-/// one thing `Always On Top` off must never mean.
+/// Clear `PIN_FOLLOWING_BAND` at pin end (`src/ui/preview_window/pin_window.rs::end_pin`).
+/// INVARIANT: nothing of it outlives the pin: a stale flag makes the next pin's
+/// `pin_holds_the_front()` true before any press decided it (an `Always On Top`-off pin over the
+/// user's program).
 pub(super) fn forget_the_following_band() {
     PIN_FOLLOWING_BAND.store(false, Ordering::SeqCst);
 }
 
-/// Take the band for the listing the user is in, or give it back: what the tick asks once, before
-/// anything else about the pin's place, and what a raise asks at the moment it raises.
+/// Tick settle for `PIN_FOLLOWING_BAND`: keep the band while the following rule holds and the
+/// press band clock has not run out, else clear and release.
 ///
-/// **The raise is where it is taken, and the tick is where it is given back.** A press or a pick arrives
-/// while the user is in the listing the pin follows, and the activation that click ends in — or the popup
-/// Everything draws over the text of a row — is a window that reaches the desktop *after* this app has
-/// answered, so the band is taken there and stays taken across it.
-///
-/// **What ends it is the press's own clock, and not the listing the user is still in.** The band belongs
-/// to the press that took it: it is held across the answer that click is owed and no longer, which is the
-/// same `band_until` every other demotion asks (`the_band_is_nobodys`). A band held for as long as the
-/// user works in a listing is a pin with `Always On Top` off standing over the program it is meant to go
-/// behind — a click in Explorer, Everything or a dialog that names no file could not put it there, because
-/// the lowering road asked `pin_holds_the_front` and this flag answered yes (see `lower_pinned_preview`).
-///
-/// Where the user is by the time the band goes back is the placement's question, not the flag's: the pin is
-/// put behind the program the user moved to, and left in the front of the ordinary band while the listing it
-/// follows is still the one they are in — where a pin with the setting off belongs, and from where a press
-/// that names no file is what takes it behind (see `pin_holds_the_band_to_follow`, `band_place` and
-/// `give_the_band_back`).
+/// CONTRACT: sole caller is the tick (`src/ui/preview_window/event_loop.rs`), once per tick before
+/// `keep_pin_at_the_front`. `!pinned()` clears the flag and returns. Keep:
+/// `!is_detached() && pin_holds_the_band_to_follow() && !the_band_is_nobodys(debt, now)` -> store
+/// true and return. Else, if `PIN_FOLLOWING_BAND.swap(false)` was true: return for
+/// `Always On Top`/collapsed/invalid or non-topmost `pinned_window()`; else place `HWND_NOTOPMOST`,
+/// set `place` = foreground unless it is invalid/==hwnd/ours/desktop/a listing
+/// (`HWND::default()`), then `give_the_band_back(hwnd, place)`.
+/// ORDER: the first `place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST)` clears topmost and returns
+/// the pair to the front of the ordinary band; `place` is traced ("following ended: the band goes
+/// to …") and handed to `give_the_band_back`.
+/// GOTCHA: because the pair is already out of the topmost band, `give_the_band_back` normally
+/// returns at its own `!pin_is_its_own_window()` / `window_holds_the_topmost_band` guard after
+/// clearing `PIN_BAND_HELD`; `place` only reaches `lower_pinned_preview` when the pair is still
+/// topmost (a placement failed to drop the band) and `place` is a real window. Otherwise the release
+/// leaves the pin at the front of the ordinary band; a no-file press (`lower_pinned_preview`) is
+/// what puts it behind the user's window.
+/// WHY the press clock, not the listing alone: a band held while the user works in a listing
+/// would stand an `Always On Top`-off pin over other programs; a no-file press clears the flag in
+/// `lower_pinned_preview`.
 pub(super) unsafe fn settle_the_following_band(debt: Option<PinFrontOwed>, now: Instant) {
     if !pinned() {
         PIN_FOLLOWING_BAND.store(false, Ordering::SeqCst);
         return;
     }
 
-    // **A press still being answered is what holds the band, and nothing else is.** The listing in front
-    // is what makes the hold worth taking; the debt is what bounds it.
+    // Keep: a press still being answered (`!the_band_is_nobodys`) and the user in a place the pin
+    // may cover; detach never holds a following band.
     if !crate::app::detach::is_detached()
         && pin_holds_the_band_to_follow()
         && !the_band_is_nobodys(debt, now)
@@ -1064,13 +1022,13 @@ pub(super) unsafe fn settle_the_following_band(debt: Option<PinFrontOwed>, now: 
         return;
     }
 
-    // Nothing of the band is given back where no window of the pin stands in it, and none where the
-    // setting owns it.
+    // Setting owns the band, or the pin has no window: nothing to release.
     if pin_always_on_top() || pin_is_collapsed() {
         return;
     }
 
-    // Safety: the pin's own window, placed in the ordinary band and behind the window the user is in.
+    // SAFETY: `pinned_window()` is this app's own pin window; the calls below only read its z-order
+    // and place it. Release target: the pin's window while it actually holds the topmost band.
     let hwnd = pinned_window();
     if hwnd.is_invalid() || !unsafe { window_holds_the_topmost_band(hwnd) } {
         return;
@@ -1081,11 +1039,9 @@ pub(super) unsafe fn settle_the_following_band(debt: Option<PinFrontOwed>, now: 
         || front == hwnd
         || unsafe { foreground_is_ours(front) }
         || unsafe { foreground_is_the_desktop(front) }
-        // **A listing the pin follows is no window to be put behind.** The pin is meant to stand beside
-        // it while the user works in it, and the road that takes it behind that listing is the press that
-        // named no file rather than the clock running out on the press that did (see
-        // `lower_pinned_preview`). Put behind it here, a pin just picked is a pin that vanishes a quarter
-        // of a second after it appears.
+        // A listing in front is no window to go behind: the pin stays at the front of the ordinary
+        // band (`the_front_is_a_listing`). A press naming no file, not the clock, lowers it behind
+        // the listing (`lower_pinned_preview`); PIN_RAISE_GRACE is 250 ms.
         || crate::shell::explorer_hook::the_front_is_a_listing()
     {
         HWND::default()
@@ -1100,37 +1056,28 @@ pub(super) unsafe fn settle_the_following_band(debt: Option<PinFrontOwed>, now: 
         );
     }
 
-    // The band goes back for every kind of pin: a window of its own is put behind the window the user
-    // is in, and the kinds still standing in the preview's window have no band of their own to be
-    // placed in but this one — what they owe is the ordinary band and the place they already hold in
-    // it (see `give_the_band_back` and `band_place`).
+    // Release for every pin kind: `place_the_pin_in_the_band(NOTOPMOST)` returns the pair/chrome to
+    // the front of the ordinary band, then `give_the_band_back` clears `PIN_BAND_HELD` (its topmost
+    // guard then returns unless the pair is somehow still topmost; see `band_place`).
     unsafe {
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST);
         give_the_band_back(hwnd, place);
     }
 }
 
-/// The band a window of this app's is placed in when it is placed for reasons of its own — a
-/// spinner drawn into it, a box re-asserted under a hand, a window put back on the screen: the
-/// topmost one for a hover, and for a pin that is Always On Top, holds a band a pick's press took, or
-/// owes the front; the ordinary one for a pin that owes neither.
+/// Band for placements that are not raises (`show_pinned_window`,
+/// `src/ui/preview_window/paint.rs::show_at_the_wait`, drag in
+/// `src/ui/preview_window/pin_drag.rs`, `src/ui/preview_window/pin_film_host.rs` placements,
+/// `give_the_step_band_back`): `HWND_TOPMOST` iff `pin_holds_the_front()` (`pinned() &&
+/// (pin_always_on_top() || PIN_FOLLOWING_BAND)`), `!pinned()` (hover preview), `PIN_BAND_HELD`
+/// (press/arrival) or `PIN_STEP_BAND_HELD` (film step); else `HWND_NOTOPMOST`. `PIN_FRONT_OWED`
+/// is not read here.
 ///
-/// **Every placement is this question rather than a band of its own.** Placed any other way, a pin
-/// with `Always On Top` off was put in the topmost band by a resize or a spinner and stayed there:
-/// the band's own flag was never set by those roads, so nothing that gives the band back knew to
-/// look, and the window stood over every program the user worked in until a press happened to raise
-/// it — the one road that takes the band off a window (see `pin_holds_the_front` and
-/// `lower_pinned_preview`). The band is a decision, and a window is placed in the one the decision
-/// names.
-///
-/// **A held band is asked here too, and it is the road that mattered most.** A pick is installed in the
-/// pin's window between the press and the click, and that install places the window: answered from the
-/// setting alone, every pick put its own window back in the ordinary band a few milliseconds before the
-/// click was activated over it, which is the band given back ahead of its clock (see `PIN_BAND_HELD`).
-///
-/// **And a step between two films holds it the same way** (see `PIN_STEP_BAND_HELD`): the outgoing
-/// picture stands on the pin while the incoming player opens its file, and a placement answered from
-/// the setting alone would put the pin behind the program the user stepped from for that whole wait.
+/// WHY one answer: a placement that picked its own band left an `Always On Top`-off pin topmost
+/// with no flag to take it back. A held band (`PIN_BAND_HELD`, `PIN_STEP_BAND_HELD`) is asked
+/// here so an install/show between press and click does not put the pin in the ordinary band
+/// early (`PIN_BAND_HELD`; Explorer flash) or behind the program stepped from
+/// (`PIN_STEP_BAND_HELD`).
 pub(crate) fn band_place() -> HWND {
     if pin_holds_the_front()
         || !pinned()
@@ -1143,24 +1090,14 @@ pub(crate) fn band_place() -> HWND {
     }
 }
 
-/// Put the pin that is on the screen in the band the setting now names, on every window of it.
+/// Place the pin's band after `Pin Mode → Always on Top` changes: `band_place()` on the pair via
+/// `pin_film_host::place_the_pin_in_the_band`.
 ///
-/// **The row that changes the setting is a placement**, because a pin already up is a window the user
-/// is looking at: `Pin Mode → Always On Top` turned on under a pin that was taken up with it off is a
-/// window that has to be put in the topmost band, and turned off is one that has to be taken out of
-/// it. What it is asked of is the pair rather than of this app's preview window — a pin that stands in
-/// a window of its own has put the preview down, and a film's host is the window that holds the pair's
-/// band — so the answer is the one every other placement asks (see `band_place` and
-/// `pin_film_host::place_the_pin_in_the_band`).
-///
-/// **The ordinary band is taken and given back rather than asked for once, where the pin does not hold
-/// the foreground.** A window demoted from the topmost band is put just under the foreground window, so
-/// one `HWND_NOTOPMOST` leaves the pin behind the listing the user is working in — the same wall a press
-/// and a pick meet, and the same road over it (see `take_the_band_and_give_it_back`). The topmost band is
-/// one call, which is already the front of it.
-///
-/// It is a function rather than three lines in the loop for the reason the rows of a menu are: the
-/// loop cannot be asked what it did, and this is a rule about a band that a test can.
+/// CONTRACT: `band == HWND_NOTOPMOST && pinned_window()` valid `&& GetForegroundWindow() != hwnd`
+/// -> `take_the_band_and_give_it_back` (topmost then notopmost: front of the ordinary band, not
+/// just under the foreground listing); otherwise one `place_the_pin_in_the_band(hwnd, band)`.
+/// Caller: `src/ui/preview_window/event_loop.rs::apply_pin_topmost_change`; tested in
+/// `src/ui/preview_window/tests/pin_film_host_window.rs`.
 pub(super) unsafe fn place_the_pin_where_the_setting_names() {
     let hwnd = pinned_window();
     let band = band_place();
@@ -1178,22 +1115,19 @@ pub(super) unsafe fn place_the_pin_where_the_setting_names() {
     }
 }
 
-/// Leave a pin whose setting has just been turned off where the user's own click put it: the front of
-/// the ordinary band.
+/// After `Always on Top` turns off, restore a pin left behind the click to the front of the
+/// ordinary band.
 ///
-/// **The click that turns `Always On Top` off is a click on the pin, and every part of answering it
-/// moves the caret.** The setting's own band change is one placement, and the Shell's button bit is
-/// another: a visible window's bit is re-read only by a hide and a re-show, and a hidden window hands
-/// the caret to the window next in the z-order — which the pin's own `WM_ACTIVATE` answer gives the
-/// listing for good (see `pin_real_window::set_the_pin_window_appwindow` and `pin_release_focus`).
-/// The listing raised over a pin that has just left the topmost band is the sound card vanishing
-/// behind Explorer on the very button the user pressed.
-///
-/// So the place is settled **after** that road rather than before it, and only where the window the
-/// pin is behind is one it belongs over: the listing it was picked in, the pin itself, or the desktop.
-/// Anywhere else the user has taken the caret with their own click, and a raise there is the pin over
-/// a program they chose (see `pin_holds_the_front` and `where_the_band_goes_back`). The raise is the
-/// one every press already takes, so a pin that is already in front is left exactly where it is.
+/// CONTRACT: no-op when `!pinned() || pin_always_on_top() || pin_is_collapsed()`, invalid
+/// `pinned_window()`, foreground neither `hwnd`, a listing (`the_front_is_a_listing`) nor the
+/// desktop (`foreground_is_the_desktop`), or `pin_stands_over(hwnd, front)` already true
+/// (GOTCHA: true whenever `Move to Top` is off). Else `take_the_band_and_give_it_back(hwnd,
+/// "the setting was turned off")`.
+/// ORDER: called last by `src/ui/preview_window/event_loop.rs::apply_pin_topmost_change`, after
+/// band placement, button-bit sync, sibling/film placement and repaint.
+/// WHY: turning the row off (caption button or tray) moves the pin's band and caret; a front that
+/// is still the pin, a listing or the desktop must not leave the pin behind that click. Anywhere
+/// else the user chose the foreground, and a raise would cover their program.
 pub(super) unsafe fn settle_the_pin_after_the_setting_moved() {
     if !pinned() || pin_always_on_top() || pin_is_collapsed() {
         return;
@@ -1226,43 +1160,35 @@ pub(super) unsafe fn settle_the_pin_after_the_setting_moved() {
     );
 }
 
-/// Whether a pin being put up takes the topmost band for the moment it appears, and gives it back.
+/// Whether an appearing pin takes the topmost band for the moment:
+/// `pin_is_its_own_window() && !pin_always_on_top() && !on_the_screen`.
 ///
-/// A pin that is a window of its own is put up over everything, whatever the setting says: a window
-/// that appears behind the listing it was asked for from is a window the user does not see, and the
-/// press that asked for it (SPACE) is one the foreground window got, so `HWND_TOP` would do nothing
-/// (see `put_pin_at_the_front`). The band is held for two calls and given back, so nothing of the
-/// setting is taken away from it: a window put up this way is one the next click puts behind.
-///
-/// Asked only of a pin that is *not* already on the screen — a repaint, a drag and a resize are not
-/// appearances, and putting the pin in front on every one of them would be a window that could not be
-/// put behind anything.
+/// CONTRACT: `show_pinned_window` calls `take_the_band_and_give_it_back` when true (places
+/// `HWND_TOPMOST` then `HWND_NOTOPMOST`, unless `PIN_FOLLOWING_BAND` keeps the band). WHY: a
+/// process without the foreground cannot raise with `HWND_TOP` (`put_pin_at_the_front`), and a
+/// window appearing behind the listing is unseen. Asked only for a hidden/iconic window
+/// (`on_the_screen = !the_pin_window_is_down(hwnd)`): repaint, drag and resize are not appearances.
 pub(super) fn showing_takes_the_band_to_appear(on_the_screen: bool) -> bool {
     pin_is_its_own_window() && !pin_always_on_top() && !on_the_screen
 }
 
-/// Put a window over every other one, and give the band straight back: what a window of this app's own
-/// is owed when it has to come forward over a window that holds the foreground.
+/// Put a window over every other one and give the band straight back: the raise a window of this
+/// app's is owed when it must come over the window holding the foreground.
 ///
-/// **`HWND_TOP` is no way to the front for a process that is not in the foreground.** Windows refuses
-/// the place to it — the call answers success and the window stays exactly where it was — so the
-/// topmost band is the only road there is, and `HWND_NOTOPMOST` is what puts the window over every
-/// ordinary one in one call: the front of exactly the band a pin that is not
-/// `Pin Mode → Always On Top` belongs in, reached in a way the foreground window cannot refuse.
-/// Nothing of the band is left held, so the next click on another window puts the pin behind it,
-/// exactly as any window behaves (see `pin_holds_the_front`).
+/// CONTRACT: clears `PIN_BAND_HELD` first, always; if `PIN_FOLLOWING_BAND` is set places
+/// `HWND_TOPMOST` and returns (band kept); else places `HWND_TOPMOST` then `HWND_NOTOPMOST` via
+/// `pin_film_host::place_the_pin_in_the_band` (pair-aware). `HWND_TOP` is no way to the front for a
+/// process not in the foreground (the call answers success, the window stays put); the flip lands
+/// at the front of the ordinary band. Otherwise no hold survives, so the next click puts the pin
+/// behind (`pin_holds_the_front`).
 unsafe fn take_the_band_and_give_it_back(hwnd: HWND, why: &str) {
-    // Nobody holds a band this road gives back, whatever it was held for: the window is in the ordinary
-    // band from the second call on, and a flag left saying otherwise would have the next placement put it
-    // back over every program for a hold that is over (see `PIN_BAND_HELD`).
+    // ORDER: clear `PIN_BAND_HELD` first, always: the hold this road answers is over whatever took
+    // it, and a stale flag would make the next `band_place` topmost (see `PIN_BAND_HELD`).
     PIN_BAND_HELD.store(false, Ordering::SeqCst);
 
-    // **A pin that follows the listing the user is in keeps the band**, which is the one band a
-    // listing's activation or its own popup cannot be put over: giving it back here is the pin an
-    // ordinary window again, covered by Everything's tooltip over a row's text a tick before its own
-    // pick raises it (see `pin_holds_the_band_to_follow` and `raise_pinned_preview`). What this road
-    // answers for is a raise into the front of the ordinary band, and the band is already the front of
-    // one of its own.
+    // `PIN_FOLLOWING_BAND` keeps the topmost band: a listing activation or Everything's topmost
+    // tooltip would cover an ordinary window a tick before the pick raises it
+    // (`pin_holds_the_band_to_follow`, `raise_pinned_preview`).
     if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) {
         unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST) };
         if pin_trace::wanted() {
@@ -1273,17 +1199,15 @@ unsafe fn take_the_band_and_give_it_back(hwnd: HWND, why: &str) {
         }
         return;
     }
-    // The pair's band rather than this window's: a film's host that owns the chrome is what takes and
-    // gives it back, and Windows puts the chrome in it with the host (see
-    // `pin_film_host::place_the_pin_in_the_band`).
+    // Pair band, not this window's: `place_the_pin_in_the_band` moves the host that holds the band
+    // and Windows carries the owned chrome with it (`pin_film_host::place_the_pin_in_the_band`).
     unsafe {
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST);
         pin_film_host::place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST);
     }
 
-    // **Which road asked for the flip, and what it left over the window**, read after both writes:
-    // a flip is the one road of this app's that can put a pin somewhere the user did not, and where it
-    // landed is where the window it went under is named (see `pin_trace::what_is_above`).
+    // Trace after both writes: a flip is the one road that can put the pin somewhere the user did
+    // not, and `pin_trace::what_is_above` names what it landed under.
     if pin_trace::wanted() {
         note_pin_trace!(
             "band taken and given back: {why} above={}",
@@ -1292,78 +1216,63 @@ unsafe fn take_the_band_and_give_it_back(hwnd: HWND, why: &str) {
     }
 }
 
-/// The pin owes the front: a pick, a take-up or a restore asked for it, and no press that named no
-/// file and no window change away from the listing has given it back since.
+/// Front owed: set by `arm_pin_to_the_front` when `a_pin_may_hold_the_front` holds (take-up, pick,
+/// press behind the pin, swap ready). Cleared by `lower_pinned_preview` (press naming no file),
+/// when `Always On Top` is on or `Move to Top` off (`src/ui/preview_window/event_loop.rs`'s
+/// `PinChanged` arm and `apply_config_reload_diff`), and by
+/// `src/ui/preview_window/pin_window.rs::stand_pin` in tests.
 ///
-/// It is a flag rather than a question asked of the window because the band is asked for *before*
-/// the pick is read (see `arm_pin_to_the_front`), and the window's band at that moment says what the
-/// last click left it in rather than what this one is owed.
+/// WHY a flag, not the window's band: `arm_pin_to_the_front` runs before the pick file is read and
+/// before the raise; the band at that moment says what the last click left, not what this one owes.
+/// Read by `keep_pin_at_the_front`: `false` drops the debt and calls `give_the_band_back`.
 pub(super) static PIN_FRONT_OWED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the standing pin holds its documents whole in Chromium's viewer — the pin's own
-/// mode, which is `Document → Pin Mode → Full Mode` at its take-up and the pin menu's to turn
-/// over for that pin alone (see `pin_bubble::switch_document_mode`).
+/// Whether the standing pin holds its documents whole in Chromium's viewer: the pin's own mode,
+/// not the setting. Written at every take-up (`begin_a_take_up`) and reset to the configured
+/// default at pin end (`forget_the_pins_document_mode`).
+/// Mode chosen in order: a repin's ask (`PIN_FULL_MODE_NEXT`), else the standing pin's own (swap),
+/// else `AppConfig::pinned_document_starts_full` (`Preview Settings → Document → Pin Mode → Full
+/// Mode`, with the solo-pin-mode gate).
 ///
-/// **A fact of the pin's session rather than a field of it, and rather than the setting**: a
-/// pin is one window per process, so its mode is one process-wide answer, and the setting is
-/// only where the mode starts — a pin turned back to the single page it draws itself keeps
-/// doing so however the setting stands, and one turned whole to the viewer is a reader however
-/// the setting stands. **Changing the setting moves no pin that is already up**: it is read at
-/// the next take-up and at a pin's end, so every standing pin — a pin of this process or of a
-/// detached window — keeps its mode and its viewer until it ends. Read through
-/// `the_pinned_document_is_full`, which is the one question every road that would place, paint
-/// or load a document for the pin asks.
-///
-/// Written at every take-up (`begin_a_take_up`), where the mode the pin starts in is decided:
-/// the mode a repin asked for where one is owed, the standing pin's own where one stands and
-/// none is owed (a swap's second take-up of the same pin), and the effective default where no
-/// pin stands (`pinned_document_starts_full`, including the solo pin mode gate). Put back to
-/// that default at a pin's end (`forget_the_pins_document_mode`), where no pin stands to have
-/// a mode of its own.
+/// INVARIANT: a setting row moved while a pin stands writes nothing here: every standing pin
+/// (this process or a detached window) keeps its mode and viewer until it ends; the pin menu or
+/// caption row switches one pin through `src/ui/preview_window/pin_bubble.rs::switch_document_mode`
+/// (repin).
+/// One pin per process, so this is one process-wide atomic; read through
+/// `the_pinned_document_is_full`, the one question every place/paint/load road asks.
 pub(super) static PIN_DOCUMENT_FULL: AtomicBool = AtomicBool::new(true);
 
-/// Whether a document pin taken up now starts in `Full Mode`: the `Full Mode` row, except in
-/// a solo pin mode where `Full Mode in Solo Pin Mode` has to be on as well (see
-/// `AppConfig::pinned_document_starts_full`).
-///
-/// The fallback for a poisoned configuration lock is `true`: a lock another thread's panic
-/// poisoned leaves the mode where the settings start it rather than silently changing it.
+/// Whether a new document pin starts in Full Mode: `AppConfig::pinned_document_starts_full` =
+/// `pdf_full_mode && (solo_pin_mode || !only_a_hand_invoked_pin_is_available())`.
+/// CONTRACT (poisoned `CONFIG` lock): `a_pin_gate_answers_true` returns `true`.
 fn a_new_pins_document_is_full() -> bool {
     a_pin_gate_answers_true(|config| config.pinned_document_starts_full())
 }
 
-/// The mode the next take-up starts in, where a repin has asked for one (see
-/// `note_the_next_pins_document_mode`): taken by the take-up that follows it, so an ordinary
-/// pin taken up between a repin's ending and its promotion is the one case this must not leak
-/// into — the repin sets it in the same tick it promotes, and the promotion's own take-up is
-/// the next one made (see the preview loop's repin ask).
+/// One-shot document mode for the next take-up: set by `note_the_next_pins_document_mode`,
+/// consumed by `begin_a_take_up` (`Option::take`), cleared by `clear_the_next_pins_document_mode`.
+/// INVARIANT: noted only at the tick that promotes, never earlier — an ordinary pin taken up
+/// between a repin's end and its promotion must not consume the repin's mode (repin settle in
+/// `src/ui/preview_window/event_loop.rs`).
 pub(super) static PIN_FULL_MODE_NEXT: Mutex<Option<bool>> = Mutex::new(None);
 
-/// Whether the pin that is up holds its documents whole in Chromium's viewer: its own mode
-/// (see `PIN_DOCUMENT_FULL`).
+/// The standing pin's document mode: `PIN_DOCUMENT_FULL.load(Acquire)`, no lock.
 ///
-/// **The fact alone, asked of no lock**: this is read from the menu's paint and the pin's
-/// paint, where the pin's own lock is already held by the caller, and from a load thread
-/// holding the media's — a question that took the pin's lock here would deadlock against
-/// both. The fact is written at every take-up before any of those roads can ask it of the
-/// pin being built, and every caller that asks it of a pin not yet standing asks
-/// `the_next_take_ups_document_mode` instead (see the take-up's placeholder swap in the
-/// preview loop).
-///
-/// Asked where a document would be loaded as a page rather than a raster, placed, painted or
-/// kept across a walk, in place of the setting it was read from while every pin held the
-/// setting's mode. The one road that is not a pin's — the viewer thread's walk, which has no
-/// pin to ask — is handed the mode with the ask instead (`engines::pdf_viewer::open`).
+/// WHY no lock: read from paint/menu paths that may already hold the pin lock and from load
+/// code holding `CURRENT_MEDIA`; taking `PIN_STATE` here could deadlock. Written at take-up
+/// (`begin_a_take_up`) before the take-up's paint/load asks it.
+/// CONTRACT: callers asking about a pin not yet standing use `the_take_ups_document_mode` (which
+/// falls back to `the_next_take_ups_document_mode`); the viewer thread's file walk has no pin and
+/// receives the mode as `full` in `src/engines/pdf_viewer.rs::open`.
 pub(super) fn the_pinned_document_is_full() -> bool {
     PIN_DOCUMENT_FULL.load(Ordering::Acquire)
 }
 
-/// The document mode a take-up in flight starts in: the standing pin's own where one
-/// stands (a swap), and the mode the next take-up starts in where none does — the effective
-/// default or a repin's ask (see `the_pinned_document_is_full` and
-/// `the_next_take_ups_document_mode`).
-/// Asked where a pin is being built and its own fact is not written yet: the placeholder
-/// swap at its take-up, and the kind a cold pin's stand-in anticipates for it.
+/// Document mode a take-up in flight starts in: `the_pinned_document_is_full()` when `pinned()`
+/// (a swap keeps the standing pin's mode), else `the_next_take_ups_document_mode()` (repin ask or
+/// default). Asked while a pin is being built before `PIN_DOCUMENT_FULL` is written:
+/// `PreviewMessage::Pin` placeholder swap in `src/ui/preview_window/event_loop.rs`, and cold-pin
+/// anticipation (`src/ui/preview_window/pin_install.rs::{a_cold_pins_kind_of, a_cold_pins_box_of}`).
 pub(super) fn the_take_ups_document_mode() -> bool {
     if pinned() {
         the_pinned_document_is_full()
@@ -1372,9 +1281,8 @@ pub(super) fn the_take_ups_document_mode() -> bool {
     }
 }
 
-/// The mode the next take-up starts in, without taking it: the mode a repin has asked for
-/// where one is owed, and the effective default where none is (see `PIN_FULL_MODE_NEXT` and
-/// `pinned_document_starts_full`).
+/// Next take-up's document mode without consuming it: `PIN_FULL_MODE_NEXT` if `Some`, else
+/// `a_new_pins_document_is_full()` (also the fallback when the mutex is poisoned).
 pub(super) fn the_next_take_ups_document_mode() -> bool {
     PIN_FULL_MODE_NEXT
         .lock()
@@ -1383,61 +1291,53 @@ pub(super) fn the_next_take_ups_document_mode() -> bool {
         .unwrap_or_else(a_new_pins_document_is_full)
 }
 
-/// Put the standing pin's document mode where it now stands (see `PIN_DOCUMENT_FULL`):
-/// written by a take-up beginning, by a pin ending (`forget_the_pins_document_mode`), and by
-/// the tests that stand a pin in a mode. A setting row moved while the pin stands writes
-/// nothing here: it is read at the next take-up and never under a standing pin.
+/// Write `PIN_DOCUMENT_FULL` (Release). Callers: `begin_a_take_up`,
+/// `forget_the_pins_document_mode`, and tests. A setting row moved while a pin stands writes
+/// nothing here: the setting is read only at the next take-up or pin end.
 pub(crate) fn set_the_pins_document_full(full: bool) {
     PIN_DOCUMENT_FULL.store(full, Ordering::Release);
 }
 
-/// Put the pin's document mode back to the effective default, where no pin stands.
+/// Reset `PIN_DOCUMENT_FULL` to the new-pin default at pin end
+/// (`src/ui/preview_window/pin_window.rs::end_pin`), beside `publish_pin_up(false)`.
 ///
-/// Written at a pin's end (`pin_window::end_pin`), beside the published copies of whether
-/// a pin is up. **Order-checked against the repin**: a repin's ask ends the pin first and
-/// notes the mode its next take-up starts in only later, at its promotion, into
-/// `PIN_FULL_MODE_NEXT`, which `begin_a_take_up` takes — so this reset, which touches neither
-/// that note nor a standing pin, cannot overwrite an owed mode. A swap's second take-up is
-/// likewise untouched: no end intervenes between a swap's two take-ups, and the standing
-/// pin's own mode carries across it (see `begin_a_take_up`).
+/// ORDER: repin-safe: a repin ends the pin first and notes its next mode later, at promotion,
+/// into `PIN_FULL_MODE_NEXT` (`begin_a_take_up` takes it); this reset touches neither that note
+/// nor a standing pin, so it cannot overwrite an owed mode. A swap's second take-up has no end
+/// between its two take-ups, so the standing pin's mode carries (`begin_a_take_up`).
 pub(super) fn forget_the_pins_document_mode() {
     set_the_pins_document_full(a_new_pins_document_is_full());
 }
 
-/// Ask for the next take-up to start in `full` rather than in the setting's mode: a repin,
-/// whose pin is ended and taken up again through its hover in the other mode (see
-/// `note_the_next_pins_document_mode`'s caller in the preview loop).
+/// Set the one-shot mode for the next take-up: a repin
+/// (`src/ui/preview_window/pin_bubble.rs::switch_document_mode`) whose pin is ended and re-promoted
+/// in the other mode; called from the repin settle in `src/ui/preview_window/event_loop.rs`.
 pub(super) fn note_the_next_pins_document_mode(full: bool) {
     if let Ok(mut next) = PIN_FULL_MODE_NEXT.lock() {
         *next = Some(full);
     }
 }
 
-/// Give back a mode noted for the next take-up, where that take-up is not made: a promotion
-/// refused (a preset claimed the file, a pin that ended between the ask and the install)
-/// must not leave its mode standing for the next pin this process takes up, which starts in
-/// the setting's mode like every pin that was not asked for (see `PIN_FULL_MODE_NEXT`).
+/// Drop a mode noted for a take-up that is not made (custom preset claims the file, pin ended or
+/// cold press refused before take-up, cold take-up refused for no shape), so the next pin starts
+/// in the configured default (`PIN_FULL_MODE_NEXT`). Callers:
+/// `src/ui/preview_window/event_loop.rs` and `src/ui/preview_window/pin_install.rs::take_up_a_cold_pin`.
 pub(super) fn clear_the_next_pins_document_mode() {
     if let Ok(mut next) = PIN_FULL_MODE_NEXT.lock() {
         *next = None;
     }
 }
 
-/// Begin a take-up: the pin's document mode becomes the mode this take-up starts in — the
-/// mode a repin asked for where one is owed, taken here so it answers exactly one take-up;
-/// the standing pin's own where none is owed and a pin already stands; and the effective
-/// default where no pin stands (see `PIN_FULL_MODE_NEXT`, `the_pinned_document_is_full` and
-/// `pinned_document_starts_full`).
+/// Start a take-up: write `PIN_DOCUMENT_FULL` from, in order: `PIN_FULL_MODE_NEXT.take()` (a
+/// repin's ask, consumed once); else if `pinned()`, `the_pinned_document_is_full()` (a swap keeps
+/// the standing pin's mode); else `a_new_pins_document_is_full()`.
 ///
-/// **The standing pin's own, where one stands**: a swap's install queues a second take-up
-/// (`PreviewMessage::Pin`) for the file it has just installed onto the pin that is up, and
-/// that take-up arrives with nothing noted — the repin's ask, where there was one, was taken
-/// by the take-up that began the swap. Reading the setting there again would turn a pin a
-/// press switched whole (at the setting off) back to the page under the transparent media
-/// its load answered, and a pin switched back to the page (at the setting on) whole under
-/// its raster: the same pin's session continuing, not a new pin starting. And a setting row
-/// turned while the pin stands writes nothing here either, so the pin keeps its mode until it
-/// ends and the setting is read only where no pin stands (see `PIN_DOCUMENT_FULL`).
+/// WHY keep the standing pin's mode on a swap: `install_pinned_media` queues a second
+/// `PreviewMessage::Pin` take-up for the installed file with nothing noted (a repin's ask was
+/// consumed by the first take-up). Re-reading the setting would undo the pin's switched mode on
+/// its next swap: a full-mode pin back to single page under its `a_documents_media`, or a
+/// preview-mode pin to full. Setting rows moved under a standing pin write nothing
+/// (`PIN_DOCUMENT_FULL`).
 pub(super) fn begin_a_take_up() {
     let noted = PIN_FULL_MODE_NEXT
         .lock()
@@ -1451,65 +1351,62 @@ pub(super) fn begin_a_take_up() {
     set_the_pins_document_full(full);
 }
 
-/// The topmost band is being held for a pick's press: taken with the press, and given back when the
-/// grace the press began has run out (see `raise_pinned_preview` and `give_the_band_back`).
+/// Topmost band held across a press/pick or an arrival: set by `raise_pinned_preview`
+/// (own-window `keep_the_band`) and `hold_the_band_for_the_arrival`; read by `band_place`,
+/// `show_pinned_window` and `keep_pin_at_the_front`; cleared first in
+/// `take_the_band_and_give_it_back` and `give_the_band_back`, in `lower_pinned_preview`, and by
+/// the tick band repair in `src/ui/preview_window/event_loop.rs` when the debt's band clock ends.
 ///
-/// **It is a flag rather than a look at the window for the same reason `PIN_FRONT_OWED` is one**: the
-/// band outlives the call that took it by several milliseconds, and every placement of that window in
-/// between has to know that the band is not the setting's to give back yet. A pick is installed in that
-/// window — the file is read, decoded and shown — and the show places the window, so a placement that
-/// answered from the setting alone put the pin back in the ordinary band *before* the click that picked
-/// the file had been activated over it: Explorer flashed over the pin on every click, and on none of
-/// the arrows, which walk the same files without a press to hold anything (see `band_place`).
+/// WHY a flag, not a window look (same reason as `PIN_FRONT_OWED`): the hold outlives the call
+/// that took it across the pick's install (read, decode, show); a placement answered from the
+/// setting alone would put the pin back in the ordinary band before the click that picked the file
+/// is activated over it (Explorer flash on click; arrow walks carry no press and hold nothing).
 pub(super) static PIN_BAND_HELD: AtomicBool = AtomicBool::new(false);
 
-/// How long a request for the foreground is still this app's to make.
-///
-/// A player's hand-back is a launch's own debt and not a standing permission: the front a launch found
-/// in front is asked for long after the launch — a player's window is styled for as long as its film
-/// plays — and handing it back then is the app undoing whatever the user has done since. The bound is
-/// the wait this app gives a player at all, which is the longest that ask can legitimately be deferred
-/// by (see `VIDEO_START_WAIT_SECS` and `pin_film_host::settle_pin_handover`).
+/// How long a player's foreground hand-back request stays valid.
+/// UNIT: seconds; `VIDEO_START_WAIT_SECS` (10 s), the longest a player's launch is waited for
+/// (`src/ui/preview_window/pin_film_host.rs::settle_pin_handover`). Read by
+/// `a_front_request_is_young_enough` via `the_hand_back_is_still_wanted` ->
+/// `give_the_foreground_back_from`.
+/// WHY bound: a player's window is styled for the whole film; a hand-back long after the launch
+/// would undo whatever the user has done since.
 pub(super) const A_FRONT_REQUEST_IS_WANTED_FOR: Duration =
     Duration::from_secs(VIDEO_START_WAIT_SECS);
 
-/// Whether a request for the foreground is still the launch's that made it: a request whose wait has
-/// run out is a request nothing is coming for.
-///
-/// The bound is asked the way every wait in this app is — *inside* the bound, not at it: a wait that
-/// has reached the time it is given has ended (see `settle_pin_handover` and `VIDEO_START_WAIT_SECS`).
+/// Whether a foreground-request record is young enough to act on:
+/// `now.saturating_duration_since(asked) < A_FRONT_REQUEST_IS_WANTED_FOR` (strictly inside the
+/// bound; a wait that reached it has ended). Caller: `the_hand_back_is_still_wanted` ->
+/// `give_the_foreground_back_from`.
 pub(super) fn a_front_request_is_young_enough(asked: Instant, now: Instant) -> bool {
     now.saturating_duration_since(asked) < A_FRONT_REQUEST_IS_WANTED_FOR
 }
 
-/// The topmost band is being held for a step between two films: taken where the next film is begun
-/// over a picture the pin is still showing, and given back once the source that replaces it has
-/// taken the picture (see `hold_the_band_for_the_step` and `give_the_step_band_back`).
-///
-/// **It is a hold and not the setting.** A pin that is not Always On Top is an ordinary window, and
-/// this is the one gap it must stand over the program the user stepped from: the outgoing film's
-/// frame is the picture until the incoming player has drawn, and a program raised over the pin while
-/// it waits is the swap the user does not see. Every placement asks the setting through `band_place`,
-/// so the hold is answered there rather than in each raise.
+/// Topmost band held while one film steps to the next: set by `hold_the_band_for_the_step` when
+/// the outgoing picture is still on the pin and the incoming player is spawned; cleared by
+/// `give_the_step_band_back` when the new source takes the picture, spawn fails or the film host
+/// is torn down, and by `settle_the_step_band_hold` after `VIDEO_START_WAIT_SECS`.
+/// WHY: a non-Always-On-Top pin is an ordinary window; the outgoing frame stays the picture until
+/// the incoming player draws, and a program raised in that gap would cover the swap.
+/// `band_place` reads the flag so every placement honours the hold, not only each raise.
 pub(super) static PIN_STEP_BAND_HELD: AtomicBool = AtomicBool::new(false);
 
-/// When the step hold was taken: a picture that never changes hands is a band this app has to give
-/// back by itself, and `VIDEO_START_WAIT_SECS` is how long a player is waited for at all (see
-/// `settle_the_step_band_hold`).
+/// When the step hold was taken (`None` outside a hold); `settle_the_step_band_hold` releases a
+/// hold that never saw a picture change after `VIDEO_START_WAIT_SECS` (10 s).
 static PIN_STEP_BAND_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether the topmost band is being held for a step between two films.
+/// Test hook: whether `PIN_STEP_BAND_HELD` is set.
 #[cfg(test)]
 pub(super) fn the_step_band_is_held() -> bool {
     PIN_STEP_BAND_HELD.load(Ordering::SeqCst)
 }
 
-/// Take the topmost band for the step that begins the next film over the picture the pin is showing.
+/// Take the topmost band for a film step: records the start time in `PIN_STEP_BAND_SINCE`, sets
+/// `PIN_STEP_BAND_HELD`, then places `real_pin_window()` topmost
+/// (`pin_film_host::place_the_pin_in_the_band`).
 ///
-/// Nothing is taken for a pin that is Always On Top — its band is the setting's and already the
-/// topmost one — nor for one that is collapsed, whose window is not the picture. The caller has
-/// already established that there is a picture or a cover standing; this is the placement that
-/// makes the band real before the player is spawned (see `start_mpv_video_playback`).
+/// CONTRACT: no-op unless `pinned() && !pin_always_on_top() && !pin_is_collapsed()`. Caller
+/// `src/ui/preview_window/video_playback.rs::start_mpv_video_playback` has already checked that
+/// the host is drawing or the cover stands (`the_host_is_drawing`, `the_cover_stands`).
 pub(super) unsafe fn hold_the_band_for_the_step() {
     if !pinned() || pin_always_on_top() || pin_is_collapsed() {
         return;
@@ -1525,13 +1422,15 @@ pub(super) unsafe fn hold_the_band_for_the_step() {
     }
 }
 
-/// Give the band a step took back to the setting: the new source has taken the picture, or nothing
-/// is coming to take it.
+/// Clear `PIN_STEP_BAND_HELD` and `PIN_STEP_BAND_SINCE`, then restore the band by asking
+/// `band_place()` (a press/arrival hold or `PIN_FOLLOWING_BAND` still wins) through
+/// `pin_film_host::place_the_pin_in_the_band` on `real_pin_window()`.
 ///
-/// **The release is a placement and not a `HWND_NOTOPMOST` of its own**, because a press's own hold
-/// is a band this step must not give back: `band_place` is the one answer that knows both holds. A
-/// pin that is Always On Top keeps the band it has, and a pin that has gone leaves its window to
-/// the teardown that is already on its way.
+/// CONTRACT: no-op when the flag was clear; after clearing, no-op when `!pinned()` or
+/// `pin_always_on_top()` (setting's band) or no real pin window. Callers: spawn failure
+/// (`src/ui/preview_window/video_playback.rs`, `src/ui/preview_window/pin_install.rs`), source
+/// adopted (`src/ui/preview_window/pin_film_thumbnail.rs::adopt_the_source`),
+/// `pin_film_host::take_down_the_pin_film_host`, and `settle_the_step_band_hold`.
 pub(super) unsafe fn give_the_step_band_back() {
     if !PIN_STEP_BAND_HELD.swap(false, Ordering::SeqCst) {
         return;
@@ -1547,9 +1446,10 @@ pub(super) unsafe fn give_the_step_band_back() {
     }
 }
 
-/// Give the band back where a step's picture never changed hands inside the player-start bound: a
-/// player that never draws is one nothing waits for past that bound, and a hold with no release is
-/// a pin over every program on a setting that says it must not be (see `PIN_STEP_BAND_HELD`).
+/// Release a step hold that outlived the player-start bound: no-op while `PIN_STEP_BAND_HELD` is
+/// clear or `PIN_STEP_BAND_SINCE` is missing, or while `since.elapsed() < VIDEO_START_WAIT_SECS`
+/// (10 s); past it traces and calls `give_the_step_band_back`. Caller: preview loop tick in
+/// `src/ui/preview_window/event_loop.rs`.
 pub(super) unsafe fn settle_the_step_band_hold() {
     if !PIN_STEP_BAND_HELD.load(Ordering::SeqCst) {
         return;
@@ -1567,14 +1467,13 @@ pub(super) unsafe fn settle_the_step_band_hold() {
     unsafe { give_the_step_band_back() };
 }
 
-/// Say that a pin that is up owes the front: what a take-up, a pick and a restore each ask for.
-///
-/// A pin that is Always On Top owes nothing of its own — its band is the setting's — and neither
-/// does one whose `Move To Top` row is off, because that row is the whole of what says an update
-/// puts the pin in front of what it was behind. A collapsed pin has no window in any band until it
-/// is restored, and the restore is one of the doors that asks again — except where the update is
-/// itself what restores it, which is the same row's other answer (see
-/// `bring_a_put_away_pin_back`).
+/// Set `PIN_FRONT_OWED` when `a_pin_may_hold_the_front(pinned(), pin_always_on_top(),
+/// pin_is_collapsed(), pin_update_move_to_top())` holds; else no-op.
+/// Callers: `src/ui/preview_window/event_loop.rs` (`PinUpdate`, `PinPress`, swap-ready, take-up)
+/// and `src/ui/preview_window/pin_install.rs::take_up_a_cold_pin`.
+/// GOTCHA: `Always On Top` owes nothing (band is the setting's), `Move to Top` off means no raise
+/// is owed, and a collapsed pin has no window (`bring_a_put_away_pin_back` restores it and raises
+/// through `raise_pinned_preview`); a restore does not arm this.
 pub(super) fn arm_pin_to_the_front() {
     if !a_pin_may_hold_the_front(
         pinned(),
@@ -1588,19 +1487,20 @@ pub(super) fn arm_pin_to_the_front() {
     PIN_FRONT_OWED.store(true, Ordering::SeqCst);
 }
 
-/// Whether the window itself is in the topmost band right now, which is what a demotion has to take
-/// away and what a raise into the band is asked to keep.
-///
-/// It is read off the window rather than from `PIN_FRONT_OWED` because the band can be entered by a
-/// road that is not the flag's — a resize re-asserts the place a carried window has — and a demotion
-/// that trusted the flag alone would leave that window over the listing it just went behind.
+/// Whether `hwnd` is a live window currently in the topmost band:
+/// `!hwnd.is_invalid() && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST != 0`.
+/// WHY read the window, not a flag: the band can be entered without `PIN_FRONT_OWED` and lost by
+/// roads that clear nothing here; demotions and keep-band checks must see the real state.
 pub(super) unsafe fn window_holds_the_topmost_band(hwnd: HWND) -> bool {
     !hwnd.is_invalid() && GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
 }
 
-/// Whether a pin that is up is shown the file the user picks next, as the configuration has it
-/// (see `Pin Mode → Update Preview`). It is read on both sides of the swap: by the Explorer hook
-/// before it watches for anything at all, and here before one is taken up.
+/// `Pin Mode → Update Preview → Follow Selection` (`config.pin_update_enabled`, fallback
+/// `DEFAULT_PIN_UPDATE_ENABLED`). Read by the pick road
+/// (`src/ui/preview_window/requests.rs::update_pinned_preview`, called from
+/// `src/shell/explorer_hook/pin_watch.rs`) and by the preview loop
+/// (`src/ui/preview_window/event_loop.rs`, `pin_follows_the_listing`,
+/// `an_update_brings_a_put_away_pin_back`); the hook process's own config snapshot mirrors it.
 pub(super) fn pin_update_enabled() -> bool {
     CONFIG
         .lock()
@@ -1608,8 +1508,10 @@ pub(super) fn pin_update_enabled() -> bool {
         .unwrap_or(DEFAULT_PIN_UPDATE_ENABLED)
 }
 
-/// Whether an update also brings the pin in front of what it was behind, as the configuration has
-/// it (see `Pin Mode → Update Preview → Move To Top` and `raise_pinned_preview`).
+/// `Pin Mode → Update Preview → Move to Top` (`config.pin_update_move_to_top`, fallback
+/// `DEFAULT_PIN_UPDATE_MOVE_TO_TOP`). Gates `raise_pinned_preview`, `hold_the_band_for_the_arrival`
+/// and `arm_pin_to_the_front` (via `a_pin_may_hold_the_front`), `pin_follows_the_listing`,
+/// `an_update_brings_a_put_away_pin_back` and `pin_stands_over`.
 pub(super) fn pin_update_move_to_top() -> bool {
     CONFIG
         .lock()
@@ -1617,14 +1519,11 @@ pub(super) fn pin_update_move_to_top() -> bool {
         .unwrap_or(DEFAULT_PIN_UPDATE_MOVE_TO_TOP)
 }
 
-/// Whether the standing pin is shown the file the listing picks, as the press road is told it
-/// (see `app::seam::PIN_FOLLOWS_THE_LISTING`): a pin whose window is up, whose `Pin Mode → Update
-/// Preview` is on, and that is not a window of its own.
-///
-/// **`Move To Top` is not asked here, and asking it was the fault.** That row is about the raise an
-/// update owes the pin, not about whether the pin follows the listing's picks: a pin with the row
-/// off is still shown the file the listing picks where it stands, so a press in that listing is a
-/// pick and not the press that puts the pin behind it (see `the_pick_road_answers`).
+/// CONTRACT: `pin_up && updates && !detached`; `detached` is `crate::app::detach::is_detached()`
+/// (a detached viewer follows no listing). `Move to Top` is deliberately not asked: that row
+/// governs the raise an update owes, not whether the pin follows picks; with it off a press in the
+/// listing is still a pick, not a press behind the pin (see `the_pick_road_answers`).
+/// Published each tick as `app::seam::PIN_FOLLOWS_THE_LISTING` (`src/ui/preview_window/event_loop.rs`).
 pub(super) fn a_pin_follows_the_listings_picks(
     pin_up: bool,
     updates: bool,
@@ -1633,10 +1532,9 @@ pub(super) fn a_pin_follows_the_listings_picks(
     pin_up && updates && !detached
 }
 
-/// Whether a pin collapsed into its bubble holds the video it is playing where it is, as the
-/// configuration has it (see `Pin Mode → Pause on Minimize`). It is read by the tick that
-/// keeps a collapsed pin's playback in step with the bubble, so a switch thrown while the pin
-/// is a bubble is answered on the next tick (see `settle_bubble_playback`).
+/// `Preview Settings → Video → Pin Mode → Pause on Minimize` (`config.pin_pause_video`, fallback
+/// `DEFAULT_PIN_PAUSE_VIDEO`). Read each tick by `settle_bubble_playback` for a collapsed pin and
+/// by the bubble menu mark (`bubble_pause_on_minimize`).
 pub(super) fn pin_pause_video() -> bool {
     CONFIG
         .lock()
@@ -1644,8 +1542,9 @@ pub(super) fn pin_pause_video() -> bool {
         .unwrap_or(DEFAULT_PIN_PAUSE_VIDEO)
 }
 
-/// And the same question about a sound, asked in the same place (see
-/// `Pin Mode → Pause on Minimize`).
+/// `Preview Settings → Audio → Pin Mode → Pause on Minimize` (`config.pin_pause_audio`, fallback
+/// `DEFAULT_PIN_PAUSE_AUDIO`), read beside `pin_pause_video` in `settle_bubble_playback` and the
+/// bubble menu mark.
 pub(super) fn pin_pause_audio() -> bool {
     CONFIG
         .lock()
@@ -1653,10 +1552,10 @@ pub(super) fn pin_pause_audio() -> bool {
         .unwrap_or(DEFAULT_PIN_PAUSE_AUDIO)
 }
 
-/// Whether a double-click on a pinned window puts it in the middle of the screen it stands on, as
-/// the configuration has it. It is read as the second press of a pair arrives, which is the only
-/// moment the question is asked: a switch thrown while a pin is up is answered by the next
-/// double-click rather than by the next pin.
+/// `config.pin_double_click_center` (fallback `DEFAULT_PIN_DOUBLE_CLICK_CENTER`): a double-click
+/// on a pinned window centres it on its screen. Read when the second press of a pair arrives
+/// (`src/ui/preview_window/pin_input.rs::press_carries_the_pin`), so a switch moved while a pin
+/// is up answers the next double-click, not the next pin.
 pub(super) fn pin_double_click_center() -> bool {
     CONFIG
         .lock()
@@ -1664,9 +1563,9 @@ pub(super) fn pin_double_click_center() -> bool {
         .unwrap_or(DEFAULT_PIN_DOUBLE_CLICK_CENTER)
 }
 
-/// Whether a double-click on a pinned window puts it back to the size the scaling settings ask for
-/// the kind it is showing, as the configuration has it — the other half of what the pair asks for,
-/// read beside the first and at the same moment (see `pin_double_click_center`).
+/// `config.pin_double_click_reset_size` (fallback `DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE`): when
+/// `pin_double_click_center` also holds, the double-click asks `PinCommand::ResetSize` (scaling
+/// fit + centre) instead of only centring (`src/ui/preview_window/pin_input.rs::press_carries_the_pin`).
 pub(super) fn pin_double_click_reset_size() -> bool {
     CONFIG
         .lock()
@@ -1674,12 +1573,11 @@ pub(super) fn pin_double_click_reset_size() -> bool {
         .unwrap_or(DEFAULT_PIN_DOUBLE_CLICK_RESET_SIZE)
 }
 
-/// Where a pin the minimize button puts away goes — the round bubble on the desktop, or the app's
-/// own button in the taskbar, as the configuration has it (see `Pin Mode → Minimize`).
-///
-/// It is read the moment the minimize button is pressed rather than every tick: which of the two
-/// a pin is away as is settled when it is put away, and a switch thrown while one is already away
-/// is the next minimize's (see `collapse_pin`).
+/// Where the minimize button puts a pin: `Bubble` (round desktop bubble) or `Taskbar` (app's own
+/// taskbar button) — `config.pin_minimize_to`, fallback `DEFAULT_PIN_MINIMIZE_TO`, row
+/// `Pin Mode → Minimize → To Bubble` / `To Taskbar`. Read at the minimize press (`collapse_pin`)
+/// and to mark the bubble menu (`bubble_menu_chrome_rows`), not every tick: a switch moved while a
+/// pin is away applies to the next minimize.
 pub(super) fn pin_minimize_to() -> PinMinimizeTo {
     CONFIG
         .lock()
@@ -1687,66 +1585,63 @@ pub(super) fn pin_minimize_to() -> PinMinimizeTo {
         .unwrap_or(DEFAULT_PIN_MINIMIZE_TO)
 }
 
-/// Say on the run's trace that a press of the pin key came to this loop and pinned nothing, and why.
-///
-/// **The two faults a pin key that does nothing can be are told apart here**: a press the loop never took
-/// is said by the absence of any line at all — the hook or the chord that counts it is the fault — while a
-/// press it took and refused is a line with the reason (`RHP_SEAM_TRACE`, and `shell::key_input`'s own
-/// start-up line for whether this process binds the key's mouse half at all).
+/// Log on `RHP_SEAM_TRACE` that a pin-key press was refused and why (`seam: pin key: nothing
+/// pinned — <reason>`).
+/// GOTCHA: a press the loop never took logs nothing, so absence points at the hook/chord; a press
+/// it took and refused logs one line here from `pin_what_is_on_screen`'s gates. `src/main.rs` logs
+/// `shell::key_input::pin_key_is_bound` at start-up when `RHP_SEAM_TRACE` is set (the mouse half is
+/// bound only when `refresh` ran).
 fn note_the_pin_key_decided_nothing(reason: &str) {
     if std::env::var_os("RHP_SEAM_TRACE").is_some() {
         eprintln!("seam: pin key: nothing pinned — {reason}");
     }
 }
 
-/// How long an owed promotion waits for its hover to settle before the cold fallback is
-/// taken where nothing still says a wait is running (see the preview loop's owed asks).
-///
-/// Three spinner delays, as it has always been: a hover that is merely slow is promoted
-/// off its own frame, never hurried onto the cold road by this.
+/// How long an owed promotion waits for its hover to settle before the cold fallback is taken
+/// while nothing still waits (`owed_promotion_fallback_due`; calls from
+/// `src/ui/preview_window/event_loop.rs`).
+/// UNIT: 750 ms = 3 × default `spinner_delay_ms` (250 ms, `DEFAULT_SPINNER_DELAY_MS`), fixed, not
+/// read from config. A merely slow hover is promoted off its own frame, never hurried cold.
 pub(super) const OWED_PROMOTION_GRACE: Duration = Duration::from_millis(750);
 
-/// The hard bound on an owed promotion: past it the cold fallback is taken whatever still
-/// says a wait is running, so no wedged pending, measure or page state can keep an owed
-/// promotion — and with it every later pin-key press, which the owed ask gates — standing
-/// for the rest of the run.
-///
-/// Generous against the grace, and against the longest wait a hover is legitimately given
-/// (`OFFICE_RENDER_WAIT_SECS`, 25 s): a conversion merely being slow settles long before
-/// this and is promoted off its frame as ever. What reaches it is a wait nothing answers,
-/// where the cold road — which loads the file itself at the pin's size, behind its own
-/// waiting — is the press's remaining answer, and in a mode with no cold road the owed ask
-/// is simply let go, freeing the next press.
+/// Hard bound on an owed promotion: past it the cold fallback is taken whatever still says a
+/// wait is running, so no wedged pending/measure/page state can keep an owed promotion — and the
+/// pin-key press it gates — standing for the rest of the run.
+/// UNIT: 60 s; greater than the grace (750 ms) and `OFFICE_RENDER_WAIT_SECS` (25 s,
+/// `src/ui/preview_window/media_data.rs`). At the deadline the cold road loads the file itself at
+/// the pin's size; in a mode with no cold road (`!cold_pin_invocation_allowed`) the owed ask is
+/// dropped, freeing the next press.
 pub(super) const OWED_PROMOTION_HARD_DEADLINE: Duration = Duration::from_secs(60);
 
-/// Whether an owed promotion falls back to the cold road now: past the grace with nothing
-/// still waiting (`grace_clear` — no load in hand, no measure running, no page on the way,
-/// and the file on screen is not the owed one), or past the hard deadline whatever still
-/// says waiting.
+/// Whether an owed promotion falls back to the cold road now.
 ///
-/// The deadline half is what `grace_clear` alone could never promise: every predicate in
-/// it is a state another road owns, and one of those roads wedged — a load nothing lands,
-/// a measure nothing ends, a page forever on the way, the owed file itself standing
-/// unsettled on screen — left the owed ask standing, and the gate on it ate each later
-/// press whole. Asked by the preview loop where it settles its owed asks, so the
-/// settled-on-another-file case reaches the deadline too rather than being shielded by
-/// the settled check that precedes it there.
+/// CONTRACT: `true` iff `elapsed > OWED_PROMOTION_HARD_DEADLINE` (whatever is still waiting), or
+/// `elapsed > OWED_PROMOTION_GRACE && grace_clear`. `grace_clear` is the caller's "nothing waits":
+/// the show is not the owed file && `pending_load.is_none()` && `!measure_waiting(owed_path)` &&
+/// `!page_is_on_the_way(owed_path)`.
+/// WHY deadline: each `grace_clear` predicate is another road's state and can wedge (load never
+/// lands, measure never ends, page forever on the way); without the hard bound the owed ask gates
+/// every later press. The loop asks this as an `else if` after its settled check, not behind it,
+/// so a hover settled on another file still reaches the deadline.
+/// XREF: `src/ui/preview_window/event_loop.rs` (`repin_owed` / `cold_promote_owed` blocks); test
+/// `src/ui/preview_window/tests/pin_keys.rs::an_owed_promotion_falls_back_at_its_deadline_whatever_still_says_waiting`.
 pub(super) fn owed_promotion_fallback_due(elapsed: Duration, grace_clear: bool) -> bool {
     elapsed > OWED_PROMOTION_HARD_DEADLINE || (elapsed > OWED_PROMOTION_GRACE && grace_clear)
 }
 
-/// Let go of both owed promotions at once, answering whether either stood: a fresh pin-key
-/// press superseding the ask that gates it.
+/// Drop both owed promotions at once, answering whether either stood: a fresh pin-key press
+/// superseding the ask that gates it.
 ///
-/// The press has already been drained by the time this is asked, beside the cold gates it
-/// would otherwise be dropped at: keeping the owed ask would spend that press on nothing
-/// and leave the gate standing for the next one, which is how one wedged ask swallowed
-/// every press after it. Letting go here lets the press be answered afresh — settled if
-/// its hover has settled in the meantime, the cold road if a hover is up unsettled, a
-/// newly raised hover and a newly owed promotion if nothing is on screen — and the hard
-/// deadline bounds the new ask the same way. Generic over the two asks' shapes (the cold
-/// press's file and instant, the repin's file, instant and mode) because they are the
-/// loop's own locals, which this file does not name.
+/// CONTRACT: takes both `Option`s (`Option<C>` cold-press promotion, `Option<R>` repin) and returns
+/// whether either was `Some`; both are cleared.
+/// WHY: the press has already been drained when this is asked. Keeping the old ask would spend the
+/// press on nothing and leave its gate standing for the next press, which is how one wedged ask ate
+/// every later press. Clearing both lets the press be answered afresh (re-owed off what is on
+/// screen, or a new synthetic hover + promotion in the cold-press arm), bounded by the same hard
+/// deadline. Generic because both shapes are the loop's locals: `ColdPromoteOwed =
+/// Option<(PathBuf, Instant, Option<bool>)>` and `Option<(PathBuf, Instant, bool)>` (repin).
+/// XREF: callers `src/ui/preview_window/event_loop.rs`; test
+/// `src/ui/preview_window/tests/pin_keys.rs::a_fresh_press_supersedes_an_owed_promotion_of_either_road`.
 pub(super) fn supersede_owed_promotions<C, R>(
     cold_promote_owed: &mut Option<C>,
     repin_owed: &mut Option<R>,
@@ -1756,13 +1651,16 @@ pub(super) fn supersede_owed_promotions<C, R>(
     cold_taken || repin_taken
 }
 
-/// The pin a key press asks for, if there is anything on screen to pin: the file the preview
-/// is of, and the box it occupies at this moment.
+/// The pin a key press asks for if there is anything on screen to pin: the file the preview is of
+/// and the box it occupies at this moment.
 ///
-/// Nothing is pinned while a load is still running. What is on screen then is a spinner, and a
-/// spinner is a promise rather than a preview — pinning one would leave a window standing over
-/// a file that had not been read yet, and nothing in the pin's own machinery would ever take
-/// it down.
+/// CONTRACT: `None` when `pending.is_some()`, `awaiting_first_frame`, no `show_path`, the screen is
+/// not settled (`pin_screen_is_settled` with `engine_draws`), or `preview_screen_rect()` is `None`
+/// (last case silent; the other gates log via `note_the_pin_key_decided_nothing`). Else
+/// `Some(PreviewMessage::Pin { path, rect, arriving: true })`.
+/// WHY no spinner/load: a spinner is a promise, not a preview; a pin taken on it would stand over
+/// an unread file and nothing in the pin machinery would take it down.
+/// Callers: loop press arm and owed-promotion blocks in `src/ui/preview_window/event_loop.rs`.
 pub(super) fn pin_what_is_on_screen(
     current_show: &Option<PreviewMessage>,
     pending: Option<&PendingLoad>,
@@ -1773,11 +1671,10 @@ pub(super) fn pin_what_is_on_screen(
         return None;
     }
 
-    // A video the media engine plays is loaded before its first frame is decoded, and what
-    // the window holds until then is the spinner (or the hover before it) at the wait's own
-    // box. Pinning that is pinning a promise — and for a hover replay that kept the spinner
-    // visible it is a pin taken up at the spinner's corner, over the pointer, rather than at
-    // the box the video was laid out in (see `FirstFrameWait`).
+    // GOTCHA: a media-engine video is loaded before its first frame decodes; until then the window
+    // holds the spinner (or the hover before it) at the wait's own box. Pinning that takes the pin
+    // up at the spinner's corner over the pointer instead of at the box the video was laid out in
+    // (`FirstFrameWait`, `src/ui/preview_window/video_playback.rs`).
     if awaiting_first_frame {
         note_the_pin_key_decided_nothing("a first frame is still coming");
         return None;
@@ -1788,9 +1685,10 @@ pub(super) fn pin_what_is_on_screen(
         return None;
     };
 
-    // A document, a specimen and a page of HTML are settled by the engine rather than by
-    // the media, and the wait above is what stands in for the engine while it is not (see
-    // `pin_screen_is_settled`).
+    // The three WebView kinds (`Vector`, `Fonts`, `Text` — `engine_kind_of` in
+    // `src/ui/preview_window/engine_render.rs`) are settled by the engine, not the media slot.
+    // `showing_path` matches only once the document is actually up; until then the slot holds
+    // nothing or the spinner that stood in for it, so `pin_screen_is_settled` stays false.
     let engine_draws = engine_kind_of(&path).is_some()
         && webview_preview::showing_path().as_deref() == Some(path.as_path());
     if !pin_screen_is_settled(current_media_type(), engine_draws) {
@@ -1810,41 +1708,38 @@ pub(super) fn pin_what_is_on_screen(
     Some(PreviewMessage::Pin {
         path,
         rect,
-        // The pin key's own request is the pin arriving: no pin is up yet, because this file is
-        // the one it comes up on (see `the_pin_takes_the_file_up`).
+        // The pin key's own request is the pin arriving: no pin is up yet because this file is the
+        // one it comes up on (`the_pin_takes_the_file_up`).
         arriving: true,
     })
 }
 
-/// Whether a file an install was asked for is one this window still takes up.
+/// Whether an install request is one this window still takes up: `arriving || pinned()`.
 ///
-/// **A file the pin key asked for is the pin arriving**, and it arrives with no pin standing
-/// because that is what arriving is: the hover's file is the first file the window is shown, and
-/// the take-up is what puts the pin up at all. Reading "no pin standing" as "a pin that has
-/// ended" refused it — the pin key then did nothing at all, however long the hand waited.
-///
-/// Every other install is a file stepping onto a pin that is up, and that pin can end between the
-/// pick and the install: the watchdog ends a hung one from its own thread (see `tick` and
-/// `Reason::Hung`). A file whose window has gone is not one to write the pin's state for — the
-/// take-up writes that state whole, so it would re-create the pin it belongs to.
+/// CONTRACT: `arriving == true` is the pin key's own file — the pin arriving with no pin standing,
+/// because the take-up is what puts the pin up. Every other install (`arriving == false`) steps onto
+/// a pin that is up and is refused when `pinned()` is false: the pin can end between pick and
+/// install (the watchdog ends a hung pin from its own thread, `Reason::Hung`,
+/// `src/ui/preview_window/tick.rs::spawn_pin_watchdog`), and the state-writing take-up must not
+/// re-create a pin that belongs to no window.
+/// XREF: caller `src/ui/preview_window/event_loop.rs` `PreviewMessage::Pin` arm; test
+/// `src/ui/preview_window/tests/pin_keys.rs::the_file_the_pin_key_asks_for_is_taken_up_with_no_pin_standing`.
 pub(super) fn the_pin_takes_the_file_up(arriving: bool) -> bool {
     arriving || pinned()
 }
 
-/// Whether what is on screen is a preview rather than a promise: either a frame this app has
-/// finished making, or a page the engine has finished drawing.
+/// Whether what is on screen is a preview rather than a promise: `engine_draws` (the engine says
+/// it is showing this file) or `media.is_some_and(|kind| !kind.is_loading())`.
 ///
-/// The media answers it for everything this app draws, and cannot answer it for the three
-/// kinds the engine draws: nothing of this app's goes on screen behind a document, a specimen
-/// or a page of HTML, so what is left in the media slot is either nothing at all or the spinner
-/// that stood in for the page until it landed — and the page's landing takes the wait without
-/// touching the slot (see the loop's `webview_preview::showing_path`). Asking the media is
-/// therefore what left the pin key doing nothing at all over every file the browser draws.
-///
-/// The engine says it by naming the file its window is showing, which is published only once a
-/// document has actually been put up: a browser still coming up, a page that has not landed and
-/// a navigation that failed all leave the name of something else, or of nothing (see
-/// `webview_preview::showing_path`).
+/// CONTRACT: `engine_draws` wins even when the media slot is `None` or still `Loading` — nothing of
+/// this app's goes on screen behind a document, specimen or engine-drawn HTML, and the page's
+/// landing clears `pending_load` without touching the media slot. Asking the media alone once left
+/// the pin key dead over every engine-drawn file.
+/// GOTCHA: `webview_preview::showing_path` (`src/engines/webview_preview/api.rs`, published by
+/// `Host::show` only after `Arrival::Arrived`) names a file only once its document is really up; a
+/// starting browser, an unlanded page and a failed navigation leave `None` or another file.
+/// Caller: `pin_what_is_on_screen`; test
+/// `src/ui/preview_window/tests/pin_keys.rs::what_is_on_screen_is_settled_by_the_engine_as_well_as_by_the_media`.
 pub(super) fn pin_screen_is_settled(media: Option<MediaType>, engine_draws: bool) -> bool {
     if engine_draws {
         return true;
@@ -1853,31 +1748,29 @@ pub(super) fn pin_screen_is_settled(media: Option<MediaType>, engine_draws: bool
     media.is_some_and(|kind| !kind.is_loading())
 }
 
-/// Take the pin down from the loop's own tick, answering with the message that does it.
+/// Take the pin down from the loop's own tick and return the `PreviewMessage::Hide` that finishes
+/// it.
 ///
-/// The state goes first, and that is the whole of what this function is: what follows is the
-/// ordinary take-down a hover's dismissal goes through — the window comes down, the player is
-/// ended, the media goes — and it must not be refused by the pin's own guards. The bubble a
-/// collapsed pin left goes with it, and so does the record of a pin having been up at all,
-/// which is what lets the next hover through (see `pin_window::end_pin`).
-///
-/// `reason` is said rather than chosen as a road, because the road used to be a free choice and
-/// the watchdog's copy of this list is what that cost: a pin it cleared kept the keyboard it had
-/// claimed, kept a focusable window, and left a queued walk to be answered into a pin that no
-/// longer existed. Every reason but `Reason::Hung` is this road, and the bubble is taken down
-/// here because the loop's own take-down does not know about it.
+/// ORDER: `pdf_viewer::close_all()` -> `end_pin(reason, &Win32PinWindow)` -> clear
+/// `pin_stands_in_its_own_window` -> return `Hide`. `end_pin` clears the pin state (keyboard claim,
+/// queued commands, bubble on the loop road) and publishes `PIN_UP=false` / `PIN_RESUMED=true`; the
+/// `Hide` then runs the ordinary loop take-down (`take_the_hover_down`: window, player, media) with
+/// `pinned()` already false, so `a_pin_owns_the_window_a_hide_would_take_down()` is false.
+/// `reason` is the caller's because `Reason::exit` derives the road; every reason but
+/// `Reason::Hung` is this loop road (the watchdog calls `end_pin` directly). The bubble is not in
+/// the `Hide` take-down, so `end_pin` takes it down here. `debug_assert_eq!` pins `PinHide` to
+/// `WithTheTakeDown`.
 pub(super) fn end_pin_state(reason: Reason) -> PreviewMessage {
-    // A pin's PDF viewer is a browser of its own and outlives no pin: one left running behind a
-    // window that has gone is a document nobody can reach (see `engines::pdf_viewer`).
+    // Close every PDF viewer, keeping the WebView2 environment warm under `webview_pdf_idle`
+    // (`src/engines/pdf_viewer.rs::close_all`); a viewer behind a gone window is unreachable.
     crate::engines::pdf_viewer::close_all();
 
     let owed = end_pin(reason, &Win32PinWindow);
 
-    // **Cleared after the teardown, not before it.** The teardown asks which window the pin stands in
-    // — it lets go of the capture, gives the keyboard back and takes the window down — and a pin
-    // whose flag was cleared first answered with the preview's window: a hidden window of the hover's
-    // was released and hidden a second time while the pin's own was left standing on the screen with
-    // a capture nothing would let go of (see `pin_stands_in_its_own_window`, `pinned_window`).
+    // ORDER: clear the own-window flag AFTER `end_pin`, never before. The teardown reads it through
+    // `pinned_window()` (`PinWindow::hwnd`) to release capture, return the keyboard and hide the
+    // pin's own window; clearing first made it act on the hidden `PREVIEW_HWND` and left the real
+    // pin window on screen holding a capture nothing released (see `pin_stands_in_its_own_window`).
     pin_stands_in_its_own_window(false);
 
     debug_assert_eq!(
@@ -1889,11 +1782,12 @@ pub(super) fn end_pin_state(reason: Reason) -> PreviewMessage {
     PreviewMessage::Hide
 }
 
-/// The window a road out of a pin acts on: this app's own, and the only one there is.
+/// Live `PinWindow` adapter: the only non-test implementation, acting on this app's own windows
+/// from the loop thread (the other, `RecordedPinWindow`, is `#[cfg(test)]`).
 ///
-/// The first of the two adapters. Every operation is a handle read from the slot its own
-/// window was created into, or a call on the thread that window belongs to, which is why the
-/// whole trait is `isize` rather than `HWND` (see `pin_window::PinWindow`).
+/// Handles cross the trait as `isize` (`0` = no window; raw pointers may cross threads); each
+/// method is one Win32 call on a window this app owns, or reads a handle from the slot it was
+/// created into (`pinned_window`). XREF: `src/ui/preview_window/pin_window/window.rs::PinWindow`.
 #[derive(Clone, Copy)]
 pub(super) struct Win32PinWindow;
 
@@ -1903,8 +1797,7 @@ impl PinWindow for Win32PinWindow {
     }
 
     fn foreground(&self) -> isize {
-        // Safety: asks the desktop which window is in front. Nothing is dereferenced and no handle
-        // of a caller's is named.
+        // SAFETY: raw `GetForegroundWindow` FFI read of a handle; no pointer is dereferenced.
         unsafe { GetForegroundWindow().0 as isize }
     }
 
@@ -1918,23 +1811,23 @@ impl PinWindow for Win32PinWindow {
     }
 
     fn capture(&self, hwnd: isize) {
-        // Safety: the handle is this app's own preview window, and a capture is held per thread —
-        // only the thread the press was delivered on can take one, and every caller of this is a
-        // message on this thread's own window procedure. The call is refused rather than acted on
-        // for a window that has since gone.
+        // SAFETY: `SetCapture` is per-thread; the sole production caller is
+        // `src/ui/preview_window/pin_drag.rs::begin_pin_drag` on the loop thread's own window
+        // procedure, and `hwnd` is this app's pin or preview window. A dead handle returns NULL (no
+        // capture) rather than faulting; the return is ignored.
         let _ = unsafe { SetCapture(HWND(hwnd as *mut _)) };
     }
 
     fn release_capture(&self, hwnd: isize) {
-        // Safety: the handle is read from the slot this app's own preview window was created
-        // into and is only asked to give up a capture it may hold, which it checks before
-        // releasing. A window that has since gone is refused by the call rather than acted on.
+        // SAFETY: `release_pin_capture` releases only when `GetCapture() == hwnd`
+        // (`src/ui/preview_window/pin_geometry.rs::release_pin_capture`); `hwnd` is this app's pin
+        // or preview window, and a dead handle merely fails that check.
         unsafe { release_pin_capture(HWND(hwnd as *mut _)) }
     }
 
     fn set_focusable(&self, hwnd: isize, focusable: bool) {
-        // Asked before the call: a style a run has to know the window wore while it was still
-        // focusable is one the window no longer answers with afterwards.
+        // ORDER: trace before the call: after `pin_set_focusable` the window no longer reports the
+        // style it wore while focusable.
         if pin_trace::wanted() {
             note_pin_trace!(
                 "set_focusable {} {}",
@@ -1942,20 +1835,21 @@ impl PinWindow for Win32PinWindow {
                 focusable as u8
             );
         }
-        // Safety: the handle is this app's own preview window, and only its extended style is
-        // touched. A window that has since gone is refused by the calls rather than acted on.
+        // SAFETY: `pin_set_focusable` only reads/writes this app's own window ex-style
+        // (`GWL_EXSTYLE`); a dead handle yields `GetWindowLongPtrW == 0` and returns early
+        // (`src/ui/preview_window/pin_model.rs::pin_set_focusable`).
         unsafe { pin_set_focusable(HWND(hwnd as *mut _), focusable) }
     }
 
     fn set_focus(&self, hwnd: isize) {
         let asked =
             pin_trace::wanted().then(|| pin_trace::a_window_description(HWND(hwnd as *mut _)));
-        // Safety: asks the keyboard for a window, and names this thread's own. Neither is a
-        // dereference and neither can fail.
+        // SAFETY: raw `SetFocus` FFI; `hwnd` is `0` (drop this thread's focus) or a window owned by
+        // the calling thread. A refusal returns NULL and is ignored; no pointer is dereferenced.
         let _ = unsafe { SetFocus(HWND(hwnd as *mut _)) };
         if let Some(asked) = asked {
-            // What the call answered rather than what it was asked for: the claim is written on the
-            // same answer (see `pin_window::take_keyboard`).
+            // Trace the answer (`GetFocus()`), not the ask: `pin_window::take_keyboard` records the
+            // claim only on the answer (`pin_is_focused()`).
             note_pin_trace!(
                 "set_focus {asked} -> focus={}",
                 pin_trace::a_window_description(unsafe { GetFocus() })
@@ -1966,14 +1860,13 @@ impl PinWindow for Win32PinWindow {
     fn set_foreground(&self, hwnd: isize) {
         let asked =
             pin_trace::wanted().then(|| pin_trace::a_window_description(HWND(hwnd as *mut _)));
-        // Safety: names a window to bring to the front. The handle is either this app's own
-        // preview window or the one that was in front a moment ago, which by then is a live
-        // window or a handle to one that has since gone — in which case the call is refused
-        // and nothing else is disturbed.
+        // SAFETY: raw `SetForegroundWindow` FFI; `hwnd` is this app's pin window or a foreground
+        // window recorded earlier (possibly dead since). No handle is dereferenced; a dead or
+        // refused handle returns FALSE and disturbs nothing.
         let _ = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)) };
         if let Some(asked) = asked {
-            // **A grant raises the window it names**, so the pin's own place in the z-order is read
-            // after the ask: a hand-back to a window behind the pin leaves the pin under it.
+            // Trace after the ask: a grant raises the named window, so the pin's z-order is read
+            // afterwards (a hand-back to a window behind the pin leaves the pin under it).
             let pin = self.hwnd();
             note_pin_trace!(
                 "set_foreground {asked} asked -> foreground={} pin above={}",
@@ -1984,43 +1877,41 @@ impl PinWindow for Win32PinWindow {
     }
 
     fn hide_pin_windows(&self) {
-        // Safety: each handle is read from the slot its own window was created into, and each
-        // is only asked to hide. The stand-ins a collapse can leave — the bubble and the taskbar
-        // one — go with them (`hide_minimized_pin`), and a handle to a window that has since gone
-        // is refused by the call rather than acted on.
+        // SAFETY: `hide_pinned_windows` hides this app's own preview/real pin windows, popups and
+        // band siblings (player, film host, browser page); `hide_pin_taskbar` hides the stand-in.
+        // All take handles from this app's own slots and Win32 ignores dead ones.
+        // `hide_minimized_pin` then hides the bubble and, when `!a_button_is_owed()`, the stand-in.
         unsafe {
             hide_pinned_windows();
             hide_pin_taskbar();
         }
         hide_minimized_pin();
 
-        // **A pin that is gone holds no button's still, and the window it stood in is kept between
-        // pins.** The picture is the last pin's, and a forced still left on a window the next pin
-        // stands in is a hover drawn once and frozen after that (see
-        // `pin_taskbar_mirror::forget_the_pin_picture`, `pin_taskbar::the_buttons_still_is_the_apps_own`).
+        // A gone pin holds no button still, and the real pin window is kept between pins: a forced
+        // still left on it freezes the next pin's hover to the last pin's picture. XREF:
+        // `src/ui/preview_window/pin_taskbar.rs::the_buttons_still_is_the_apps_own`,
+        // `src/ui/preview_window/pin_taskbar_mirror.rs::forget_the_pin_picture`.
         if let Some(pin) = pin_real_window::real_pin_window() {
+            // SAFETY: `pin` is this app's own real pin window; DWM attribute write, no deref.
             unsafe { pin_taskbar::the_buttons_still_is_the_apps_own(pin, false) };
         }
         pin_taskbar_mirror::forget_the_pin_picture();
     }
 
     fn hide_pin_bubble(&self) {
-        // The bubble and the taskbar stand-in are this app's own windows and hiding them is a
-        // plain call on a handle read from the slot each was created into, with nothing this fn
-        // has to be unsafe about. Both are taken down because a pin that ends must leave neither
-        // behind, whichever of the two it was put away as.
-        //
-        // **Both, and not through `hide_minimized_pin` alone.** That call leaves the taskbar
-        // stand-in up for a pin that is not Always On Top, because the pin on the screen wears one
-        // too and a restore must not take it away — but this road is a pin that *ends*, and a
-        // button left behind it is a taskbar entry for a window with nothing in it, which is what
-        // a hover over it then finds (see `pin_taskbar`). The stand-in is destroyed rather than
-        // kept hidden: the next pin that needs one makes it again (see `close_pin_taskbar`).
+        // Hide the bubble and, when `!a_button_is_owed()`, the taskbar stand-in (`hide_minimized_pin`).
+        // Then destroy the stand-in: `hide_pin_taskbar` only calls `ShowWindow(SW_HIDE)`, leaving a
+        // hidden window with its Shell taskbar registration/button alive for a pin that is ending.
+        // `close_pin_taskbar` destroys it, stops the mirror and forgets the picture/toolbar; the next
+        // pin creates a fresh one (`pin_taskbar::pin_taskbar_window`).
         hide_minimized_pin();
+        // SAFETY: `close_pin_taskbar` destroys this app's own taskbar stand-in window
+        // (`PIN_TASKBAR_HWND`) on its owner thread (the loop).
         unsafe { close_pin_taskbar() };
     }
 
     fn show_pin_bubble(&self, anchor: ScreenRegion) {
+        // SAFETY: creates/shows this app's own rounded bubble window at `anchor`; no caller handle.
         unsafe { show_pin_bubble(anchor) };
     }
 
@@ -2031,14 +1922,15 @@ impl PinWindow for Win32PinWindow {
     fn install_pin_surface(&self, _box_: ScreenRegion) {
         let hwnd = HWND(self.hwnd() as *mut _);
         if !hwnd.is_invalid() {
+            // SAFETY: shows/paints this app's own pin window; null guarded by `is_invalid`.
             unsafe { show_pinned_window(hwnd) };
         }
     }
 
     fn repaint(&self) {
-        // Safety: the handle is read from the slot this app's own preview window was created
-        // into, and the paint is a layered-window blit of a surface this app drew for exactly
-        // this window. A window that has since gone is refused by the call rather than acted on.
+        // SAFETY: `render_layered_preview` re-reads `pinned_window()` when pinned (else uses `hwnd`)
+        // and returns if `GetWindowRect` fails; both are this app's own windows and the layered blit
+        // only reads a surface this app painted (`src/ui/preview_window/paint.rs`).
         let hwnd = HWND(self.hwnd() as *mut _);
         if !hwnd.is_invalid() {
             unsafe { render_layered_preview(hwnd) };
@@ -2046,111 +1938,112 @@ impl PinWindow for Win32PinWindow {
     }
 
     fn post(&self, hwnd: isize, message: u32) {
-        // Safety: the handle is read from the slot the window was created into, and the message
-        // asks only for something this window does to itself. A window that has since gone is
-        // refused by the call rather than acted on.
+        // SAFETY: raw `PostMessageW` FFI; `hwnd` may be 0 or dead (returns FALSE, ignored). Caller:
+        // `end_pin`'s watchdog arm posts `WM_PIN_RELEASE_POINTER` to the pin/preview handle recorded
+        // before teardown (`src/ui/preview_window/pin_window.rs::end_pin`).
         let _ = unsafe { PostMessageW(HWND(hwnd as *mut _), message, WPARAM(0), LPARAM(0)) };
     }
 }
 
-/// The rest of what a pin's end has to settle, which is not the pin.
+/// The rest of a pin's end that lies outside the pin state.
 ///
-/// The pin's own window, its keyboard claim and the commands its chrome had queued are fields
-/// of its state, and `pin_window::end_pin` settles those with the window work in one list. The
-/// three things here are each somebody else's: the walk the planner is working on, the bubble's
-/// drag latch and the box a drag had left the window at. They stay where they are because their
-/// owners are elsewhere — the planner holds its lock across a `Condvar::wait_timeout`, and the
-/// bubble and the box are windows of their own — but they are settled from the same one exit, so
-/// a fourth road out of a pin cannot leave them standing.
-///
-/// And the window the card's menu was drawn in, which goes with the pin for the same reason the
-/// bubble's does: it is a window this app put up standing for a pin that has gone, and a panel
-/// nothing will ever paint again is a window the desktop keeps for nothing (see
-/// `pin_menu_window`).
-///
-/// It is a separate function and not part of the state for the same reason it is separate from
-/// the teardown's own list: it holds three locks in turn, none of them the pin's, and a reader
-/// that wanted one lock for a pin's end would be holding the planner's.
+/// ORDER/CONTRACT: called by `pin_window::end_pin` after `PIN_STATE.end` and `publish_pin_up(false)`
+/// on BOTH exit roads (loop tick and watchdog thread), so `pinned()` is already false here and
+/// window calls must not assume the owner thread (e.g. `destroy_pin_menu_window` only hides on the
+/// watchdog thread). Clears, in order: planner job slot `PIN_JOBS.0`; bubble latches
+/// `PIN_BUBBLE_MOVED`/`PIN_BUBBLE_CARRIED`/`PIN_BUBBLE_DRAG`; `PIN_BOX_REQUEST`;
+/// `hold_the_picture_on_its_frame(false)`; `pin_scrub::forget` + `pin_index::forget`;
+/// `pin_navigation::clear_folders`; `pin_playlist::clear_playlist`; `bubble_stream::settle(false,
+/// None)`; `flush_deferred_preview_hide`; `pin_film_host::take_down_the_pin_film_host`;
+/// `destroy_pin_menu_window`; pending pinned relaunch kill/hand-off;
+/// `settle_the_retirement_for_a_pin_that_is_going`;
+/// `pin_film_host::settle_the_handover_for_a_pin_that_is_going`.
+/// WHY a separate function: these belong to other owners (the planner holds `PIN_JOBS.0` across a
+/// `Condvar::wait_timeout`; windows, caches and process records are theirs) and it runs with no
+/// `PIN_STATE` lock held, so one exit list covers every road out of a pin without nesting the pin
+/// lock inside another owner's.
 pub(super) fn end_pin_beside_the_state() {
-    // A walk is the same answer to the same question a queued command is — a caption button
-    // asking for the next file, worked out for a pin that has gone.
+    // Drop a queued walk job from the planner slot (`src/ui/preview_window/pin_walk.rs::PIN_JOBS`):
+    // a queued walk for a pin that is gone is not worth starting.
     if let Ok(mut jobs) = PIN_JOBS.0.lock() {
         *jobs = None;
     }
 
-    // A drag on the bubble is a drag on a window that is going away, and the latch that says
-    // one is in progress is what tells a click on it from a drag; left standing, the next
-    // bubble treats a press as the end of a drag that began before it existed. And the latch
-    // that says the bubble has been carried somewhere, which the next bubble starts without
-    // (see `restore_pin`).
+    // Clear the bubble drag latches: `PIN_BUBBLE_DRAG` (active drag slot; left set, the next bubble
+    // reads a press as the end of a drag begun before it existed), `PIN_BUBBLE_MOVED` (slop passed)
+    // and `PIN_BUBBLE_CARRIED` (dragged since show; `restore_pin` must not read a stale carried
+    // latch). XREF `src/ui/preview_window/pin_bubble.rs`.
     PIN_BUBBLE_MOVED.store(false, Ordering::Release);
     PIN_BUBBLE_CARRIED.store(false, Ordering::Release);
     if let Ok(mut drag) = PIN_BUBBLE_DRAG.lock() {
         *drag = None;
     }
 
-    // A box a drag has left a pinned window at is a layout for a window that is going away, and
-    // a take-down that kept it laid the next pin out into a box the user dragged a window they
-    // can no longer see into.
+    // Drop a pending box request (`PIN_BOX_REQUEST`, written by `pin_drag::finish_pin_drag` for the
+    // loop's next tick): it belongs to the dragging pin, and replaying it would lay the next pin
+    // out at a box dragged for a window that is gone (`pin_bubble.rs::PIN_BOX_REQUEST`).
     if let Ok(mut request) = PIN_BOX_REQUEST.lock() {
         *request = None;
     }
 
-    // **A picture a hand was holding on its frame is let go of with the pin.** A pin taken down
-    // mid-drag never reaches the release that would let go, and the hold is a static rather than a
-    // field of the pin: left standing, every picture the next pin of that file plays would stand on
-    // the frame the last hand left it on (see `hold_the_picture_on_its_frame`).
+    // Release a held picture frame: a pin taken down mid-drag/seek never reaches its own release,
+    // and `PICTURE_HELD_ON_ITS_FRAME` is a static, not a pin field — left set, the next pin's
+    // animation stays frozen on the last hand's frame
+    // (`src/ui/preview_window/pin_playback.rs::hold_the_picture_on_its_frame`).
     hold_the_picture_on_its_frame(false);
 
-    // And the frames a picture that plays was read into: a run held for a pin that has gone is a
-    // run nothing will be shown from, and one of a long animation is the largest single thing this
-    // app holds. It goes with the pin rather than with the process (see `pin_index` and
-    // `pin_scrub`).
+    // Drop decoded frame runs held for the pin: `pin_scrub::forget` (scrub run) and
+    // `pin_index::forget` (decoded GIF index; also bumps `INDEX_WALK` to cancel an in-flight walk).
+    // A long animation is the largest allocation this app holds; it belongs to the pin, not the
+    // process.
     pin_scrub::forget();
     pin_index::forget();
 
-    // And the folder scans the walk has read: they belong to the pin's folder session rather than
-    // to the process, so a pin that has gone does not keep a listing of a folder it was stepping
-    // through (see `pin_navigation`).
+    // Drop folder scans cached for the walk
+    // (`src/ui/preview_window/pin_navigation.rs::clear_folders`): the pin's folder session, not the
+    // process's; a gone pin keeps no listing of a folder it was stepping through.
     pin_navigation::clear_folders();
 
-    // And the rows a sound's playlist band held: they are the pin's own list, and a pin that has
-    // gone has no band to show them in (see `pin_playlist`).
+    // Drop the sound card's playlist band rows/state
+    // (`src/ui/preview_window/pin_playlist.rs::clear_playlist`): the pin's own list.
     pin_playlist::clear_playlist();
 
-    // **The decode a collapsed bubble was reading beside its player goes with the pin.** It is
-    // settled inside the bubble repaint while a bubble stands, and a pin closed straight from the
-    // bubble never reaches that tick: left running, the decode outlives the pin it was begun for.
-    // Settling with no bubble standing is the answer for one that is already gone, and cheap.
+    // Stop the bubble's side-read film decode (`src/ui/preview_window/bubble_stream.rs::settle`):
+    // normally reconciled by the loop tick while collapsed (`src/ui/preview_window/event_loop.rs`),
+    // which a pin closed straight from the bubble never reaches again. `settle(false, None)` ends
+    // a live child and drops a held/refused stream; no-op when none.
     bubble_stream::settle(false, None);
 
-    // Flush any deferred hover-preview hide immediately so unpin never leaves PREVIEW_HWND up.
+    // Flush a pending deferred hover-preview hide now (`flush_deferred_preview_hide`, the 1-frame
+    // handoff delay): unpin must never leave `PREVIEW_HWND` up behind the gone pin.
     flush_deferred_preview_hide();
 
-    // And the window a pinned mpv film was drawn in — the host, a child of the pin's on the child
-    // road and a window of the desktop's that owns the pin's chrome on the default one — with the
-    // player it held: it is a window of this app's own, and one left standing for a pin that has gone
-    // is a black band in the next pin's picture (see `pin_film_host`). The player is the loop's own
-    // kill road's, which is asked for by the take-down the message below is.
+    // Take down the pinned film host (top-level window of this app's that owns the pin's chrome and
+    // holds the DWM thumbnail of the hosted player) and its hosted player: a host left behind a gone
+    // pin is a black band in the next pin's picture
+    // (`src/ui/preview_window/pin_film_host.rs::take_down_the_pin_film_host`). Terminates the hosted
+    // pid; drops its `engine_processes` record only when already dead.
+    // SAFETY: touches only this app's own host window and its child player process.
     unsafe {
         pin_film_host::take_down_the_pin_film_host();
     }
 
-    // And the window the card's menu was drawn in, if one is up: it is a window of this
-    // app's own standing for a pin that has gone, exactly as the bubble is, and a panel
-    // nothing will ever paint again is a window the desktop keeps for nothing. The window is
-    // destroyed rather than kept hidden; the next menu makes one again (see `pin_menu_window`).
+    // Destroy the card's menu popup
+    // (`src/ui/preview_window/pin_menu_window.rs::destroy_pin_menu_window`): it stands for the pin,
+    // clears `PIN_MENU_HWND` and its layered surface; the next menu makes a new one. GOTCHA: on the
+    // watchdog thread `DestroyWindow` is refused and it only hides.
+    // SAFETY: this app's own menu window handle (`PIN_MENU_HWND`); destroy-or-hide is thread-safe.
     unsafe {
         destroy_pin_menu_window();
     }
 
-    // And the relaunch that never landed: a pin taken down with one in flight behind its cover —
-    // a walk stepping off, the watchdog — leaves a player nothing will ever show. It dies
-    // unpublished rather than lingering, and reaped rather than orphaned. Only a confirmed kill
-    // forgets the record; a kill not yet taken stays pending — and the pin is going away, so no
-    // settle will ever retry it. That half is handed to the orphan reaper that outlives the pin,
-    // which asks again on every tick until the death confirms: never dropped, never waited on
-    // (see `retire_orphaned_player`).
+    // Kill an in-flight pinned relaunch (`pending_pinned_relaunch`): a pin ended behind that
+    // relaunch's cover leaves a player nothing will show. `reap_superseded_relaunch` kills it and
+    // forgets the record only on a confirmed death (a source already standing as the picture is
+    // left alone and just forgotten). If the record is still pending (kill unconfirmed), hand its
+    // pid to the orphan reaper (`video_retire::retire_orphaned_player`, retried every tick by
+    // `settle_orphaned_video_kills`) because the pin is going away and no settle would retry it,
+    // then clear the pending record. Never blocks waiting for the death.
     if pending_pinned_relaunch().is_some() {
         let _ = reap_superseded_relaunch();
         if let Some(still) = pending_pinned_relaunch() {
@@ -2159,176 +2052,138 @@ pub(super) fn end_pin_beside_the_state() {
         }
     }
 
-    // And the player a step of the walk parked behind the picture it was leaving: it is kept on
-    // screen until the player the step began has taken the picture over, and a pin that ends has no
-    // picture left to hand it over — so it is ended here rather than left to the loop's own settle,
-    // which is the answer for a pin that keeps standing but not for one that does not (see
-    // `settle_the_retirement_for_a_pin_that_is_going`). Without this a pin that had been stepped
-    // and was closed left a whole player of its own running, and the window it draws in standing,
-    // over the listing the next hover was made in.
+    // End a player a walk step parked behind the picture it was replacing: the pin's end leaves no
+    // picture to hand it over to, so end it now instead of leaving it to the loop tick settle
+    // (`src/ui/preview_window/video_retire.rs::settle_the_retirement_for_a_pin_that_is_going`); an
+    // unconfirmed kill goes to the orphan reaper there. Without this the old player stayed running,
+    // its window standing over the listing the next hover is made in.
     settle_the_retirement_for_a_pin_that_is_going();
 
-    // And the same for the wait a take-up on a hover's film began: a pin closed while its own player
-    // was still opening the file has no picture to hand over and no window for one to be shown in,
-    // so the wait is disarmed and the hover it froze is ended with it (see
-    // `settle_the_handover_for_a_pin_that_is_going`).
+    // Disarm a pinned-film handover wait and retire the hover it froze
+    // (`src/ui/preview_window/pin_film_host.rs::settle_the_handover_for_a_pin_that_is_going`): a pin
+    // closed while its hosted player is still opening has no picture to hand over.
+    // SAFETY: acts only on this app's own film host state and the frozen hover it holds.
     unsafe {
         pin_film_host::settle_the_handover_for_a_pin_that_is_going();
     }
 }
 
-/// Whether the thing a pin is a window onto is still there.
+/// Whether the thing a pin is a window onto is still there; false ends the pin with
+/// `Reason::MediaGone` (`src/ui/preview_window/pin_geometry.rs::pin_command_request`).
 ///
-/// Two kinds of media can go away on their own, because something outside this thread is
-/// drawing them: a video FFmpeg's player is playing, and a document or a specimen the browser
-/// is drawing. Each is a process this app started and does not own, and a pin whose process
-/// has died is a window onto nothing — so it comes down and previews resume, which is the half
-/// of "until it is closed, or it comes apart" that is not a button.
+/// CONTRACT (checked in order):
+/// - `navigating` -> `true` (advance in flight, `a_file_is_on_its_way` in `event_loop.rs`).
+/// - `CURRENT_MEDIA` lock poisoned -> `true`; media slot `None` -> `false` (already come apart).
+/// - `pin_bubble_pause().is_some()` -> `true` (playback parked by the collapsed bubble, restored
+///   later; `BubblePause` in `src/ui/preview_window/pin_model.rs`).
+/// - `pin_is_collapsed()` -> `true` (bubble/taskbar stand-in shows an app-held picture, not player).
+/// - `Video`: `a_relaunch_is_in_flight()` -> `true`, else `is_video_process_running()`.
+/// - `Audio`: `true` (card text is app-drawn; player between passes; `wrap_audio_player`).
+/// - `NativeVideo`: `video_player::is_playing()` (session exists and not failed).
+/// - `EngineSvg | EngineFont`: `webview_preview::is_behind(&path)` for the pin's path
+///   (`src/engines/webview_preview/api.rs`; true while the browser is still starting via `owed`).
+/// - `Unplayable` (explicit) and all remaining kinds (`_`): `true`.
 ///
-/// A sound is deliberately not one of them, whichever player is behind it. A card is text this
-/// app draws, and its player plays the pass it was given and stops, so a player that is not
-/// running is the moment between two passes rather than a pin onto nothing — asking about it took
-/// the window down at the end of every pass (see `wrap_audio_player`). A card whose player never
-/// came back at all is a card with a still clock, which is what a machine with no output device
-/// gives, and the window stays up over it.
-///
-/// And the question is whether the thing is *there*, not whether it has drawn anything yet: a
-/// browser still coming up, and a document it has been asked for that has not landed, are a pin
-/// with something to be a window onto (see `webview_preview::is_behind`).
-///
-/// What `navigating` is for is the case where the player is not running *because* this app is
-/// asking for a different file, which is not a pin that came apart at all. A swap empties the
-/// slot this is read out of before it knows whether the file it is swapping in will play (see
-/// `swap_pinned_media`), so a refused swap leaves a pin with nothing behind it — and read as a
-/// pin that came apart, that took the window down a tick before the walk could step onto the next
-/// file. That is why a corrupted film closed a pinned window while a corrupted picture did not: a
-/// picture is refused by the plan, which empties nothing (see `pin_step_off`).
+/// WHY `navigating`: a swap empties `CURRENT_MEDIA` before it knows whether the incoming file
+/// plays (`swap_pinned_media`), so a refused swap leaves the slot empty; read as "came apart" that
+/// closed the window a tick before the walk could step on. A refused picture never empties it
+/// (`pin_step_off`).
 pub(super) fn pin_media_is_alive(navigating: bool) -> bool {
-    // A pin that is already being shown another file is a pin with something to be a window onto:
-    // whether the player behind the file it is showing right now has gone is answered by what is
-    // being shown instead, and not by this.
+    // Advance in flight: the incoming file answers for the pin, not the player behind the old one.
     if navigating {
         return true;
     }
 
-    // What kind it is, is taken in one look and the lock is let go of before anything is asked
-    // *about* the answer. What a player's liveness is asked through — `is_video_process_running`
-    // — reads the media itself, so asking it with the media already locked by this thread is
-    // asking for a lock this thread owns, which is not a wait but a stop: the preview loop would
-    // never draw another frame, and the pinned window would stand there answering nothing for the
-    // rest of the run.
+    // INVARIANT: copy `media_type` and drop the `CURRENT_MEDIA` guard before asking any predicate.
+    // `is_video_process_running` re-locks `CURRENT_MEDIA`; holding the non-reentrant mutex across
+    // it deadlocks this thread and the loop never draws another frame. Poisoned lock -> `true`.
     let kind = {
         let Ok(media) = CURRENT_MEDIA.lock() else {
             return true;
         };
         let Some(media) = media.as_ref() else {
-            // Nothing is on screen: a pin with no media behind it has already come apart.
+            // No media behind the pin: already come apart -> `false`.
             return false;
         };
 
         media.media_type
     };
 
-    // What the bubble parked is not something that came apart: a player this app ended, or an
-    // engine it paused, is the pin's media still — what the pin is a window onto has not gone
-    // anywhere, and the restore that follows is what puts it back (see `BubblePause`). Asked
-    // before the kinds below, one of which would answer "gone" about a player that is
-    // deliberately not running.
+    // Parked playback (`BubblePause`) is not something that came apart: a player this app ended or
+    // an engine it paused; restore puts it back. Checked before the per-kind arms below, one of
+    // which would answer "gone" for a player deliberately not running.
     if pin_bubble_pause().is_some() {
         return true;
     }
 
-    // **And neither is a pin whose place on the screen is the round bubble.** What a bubble shows
-    // is a picture this app holds — a frame read beside the film, a frame the media engine drew, or
-    // the still the collapse grabbed — so a film whose player has gone leaves the circle standing on
-    // that picture rather than taking the whole pin down: a bubble is not a window onto nothing, and
-    // one that vanished over a player nobody is watching would take with it the only way back to the
-    // file it was showing. What a *walk* leaves behind is the whole of what this is for: a step's
-    // file whose player never came up — one the engine refused, one a swap for another film ended on
-    // its way — is read here as the pin having come apart, which closed a bubble over a press that
-    // was only asking for the next file (see `PinStep`, `abandon_pin_swap`).
-    //
-    // The pin is what comes apart instead where it is *restored*: a window put back up on a film
-    // whose player is still gone is read without this exemption, which is the same answer the film
-    // was owed all along. A pin collapsed into the taskbar stand-in is answered the same way, and
-    // the cost of it is a stand-in that outlives its film rather than a pin that comes apart — an
-    // icon the user has to click or close, against a bubble lost for a press nobody asked to end it.
+    // GOTCHA: a collapsed pin (bubble or taskbar stand-in) always answers `true`. The bubble shows
+    // an app-held picture (a `bubble_stream` frame, an engine frame, the collapse still), not the
+    // player's window; without this a walk step whose player never came up was read as the pin
+    // coming apart and closed a bubble over a press that only asked for the next file (`PinStep`,
+    // `pin_swap::abandon_pin_swap`). After `restore_pin` (collapsed false) the same gone player
+    // fails the kind arm and ends the pin. A taskbar stand-in can outlive its film instead.
     if pin_is_collapsed() {
         return true;
     }
 
     match kind {
         MediaType::Video => {
-            // A relaunch in flight is a pin that is up: the player the loop began for it has not
-            // taken the picture over, and the one before it is still drawing (see
-            // `relaunch_pinned_player`). A player that is gone with its replacement on its way is
-            // not a pin that came apart either.
+            // A relaunch in flight keeps the pin alive: the previous player still draws until the
+            // new one takes over (`pin_playback::relaunch_pinned_player`); a gone player with its
+            // replacement on the way is not a pin that came apart.
             if a_relaunch_is_in_flight() {
                 return true;
             }
             is_video_process_running()
         }
-        // A card is this app's own text and a player this app started, and the player is
-        // between passes rather than gone — the whole of what is asked about here is above.
+        // A sound card is app-drawn text; its player is between passes, not gone.
         MediaType::Audio => true,
         MediaType::NativeVideo => video_player::is_playing(),
-        // A document or a specimen is the browser's, and what says it is still there is the
-        // engine standing behind the file rather than a window with pixels in it: a window is
-        // what a browser being *started* has none of yet, and reading that as "gone" closed a
-        // pin the moment it was shown the first document of a run — the browser has to come up
-        // before it can be checked for, so the check has to know what coming up looks like (see
-        // `webview_preview::is_behind`). Which file that is, is the pin's to say rather than the
-        // media's, and it is read here because the media's own lock has been let go of by now:
-        // the two are taken one after the other, never across each other.
+        // Engine-drawn document/page/specimen: `webview_preview::is_behind` answers from the engine
+        // standing behind the pin's path (host HWND or `owed(path)`), not from a pixel window — a
+        // starting browser has no window yet. `pinned_media_owner` takes the pin lock after the
+        // media lock is dropped, never across it.
         MediaType::EngineSvg | MediaType::EngineFont => {
             pinned_media_owner().is_some_and(|(path, _)| webview_preview::is_behind(&path))
         }
-        // A frame this app holds is a frame nothing outside this thread can take away, and the
-        // mark a failed file stands as is exactly that: a window with the cross in it is a window
-        // with a file's own shape in it, and reading it as a window onto nothing is what closed
-        // the pin of a file put straight onto a corrupted one. The arm is written out rather than
-        // left to the catch-all below because it is load-bearing — the catch-all happens to answer
-        // the same way today, and nothing would say so if it stopped (see `show_pin_failure`).
+        // `Unplayable` (the failure cross, `pin_walk::show_pin_failure`) is an app-held frame:
+        // written out, not left to `_`, so the catch-all cannot silently change it.
         MediaType::Unplayable => true,
-        // A frame this app holds is a frame nothing outside this thread can take away.
+        // Remaining kinds (app-held frames, text/PDF pages, `Loading`, `Model`) -> `true`.
         _ => true,
     }
 }
 
-/// How long a player behind a file a pin has just been started is given to draw something of it
-/// before a player that is not there is read as one that died rather than as a pin that came
-/// apart.
-///
-/// It is a give-up rather than a wait anything is expected to reach, and it is well under
-/// `VIDEO_START_WAIT_SECS` on purpose: that is how long a start may run while a *window* is on its
-/// way up, where a player that is gone has plainly died and only the window has not appeared yet.
-/// What is asked about here is the other way round — a player that is not there — and FFmpeg's
-/// player opens a file it cannot read, prints its complaint and exits well inside a second, so a
-/// third of that is a hundred times over the answer's own arrival. Past the give-up a player that
-/// is gone is a film watched to its end or a window the user closed, and neither is a file to step
-/// over.
+/// How long a player started for a pinned `MediaType::Video` file may take to draw before it is
+/// read as a refusal (failed file) rather than a pin that came apart.
+/// UNIT: 3 s (`Duration`), well under `VIDEO_START_WAIT_SECS` (10 s,
+/// `src/ui/preview_window/video_playback.rs`): that bounds a start while a window is coming up;
+/// here the player is already gone. FFmpeg's player exits on an unreadable file well inside a
+/// second, so 3 s is generous for the refusal to arrive. Past the give-up a gone player is a film
+/// watched to its end or a window the user closed, not a failed file.
+/// XREF: `pin_media_failed_before_a_frame`; test
+/// `src/ui/preview_window/tests/pin_player_failure.rs`.
 pub(super) const PIN_PLAYER_GIVE_UP: Duration = Duration::from_secs(3);
 
-/// The file a pin is showing whose player died without ever drawing anything of it, if what is on
-/// screen now is such a file.
+/// The pinned file whose player died before drawing anything of it, if the media on screen now is
+/// such a file: `Some(path)` lets the loop treat it as a refusal (`retry_video_only` -> rebuild
+/// picture-only, else `pin_step_off` + `show_pin_failure` when the walk is exhausted).
 ///
-/// It is the question `pin_media_is_alive` asks from the other side: that one is whether what the
-/// pin is a window onto is still there, and this is whether what was there ever arrived. The two
-/// players fail in different ways and each is asked in its own terms. The engine takes a file it
-/// cannot draw and then hands over no frame of it — or reports an error and hands over nothing at
-/// all — which `failing_before_a_frame` is the whole of, and which already excludes a file that
-/// played and died afterwards. FFmpeg's player leaves no such record: it is either running or it
-/// is not, and all that says a file was refused rather than watched is that it is not running and
-/// has not been running long.
+/// CONTRACT per kind (kind copied out before any predicate re-locks `CURRENT_MEDIA`):
+/// - `NativeVideo`: `video_player::failing_before_a_frame()` or `a_video_only_retry_failed()`,
+///   filtered to `pinned_path()`. `failing_before_a_frame` excludes a file that played then died.
+/// - `Video` (FFmpeg/ffplay): relaunch in flight -> `None`; still running -> `None`; else
+///   `Some(pinned_path())` only while `player_started.elapsed() < PIN_PLAYER_GIVE_UP`.
+/// - any other kind / poisoned lock / no media -> `None`.
 ///
-/// Which file it is is the pin's to say rather than the media's, for the reason written down where
-/// the kind is taken: the media's own lock is let go of before anything is asked about the player,
-/// because what a player's liveness is asked through reads the media. `player_started` is when
-/// the player behind what is on screen now was started, read here rather than asked of the player
-/// because a player that does not exist cannot say when it began.
+/// `player_started` is when the current on-screen player was started (loop local
+/// `pin_player_started` in `event_loop.rs`), passed in because a dead player cannot report it.
+/// Other side of `pin_media_is_alive`: that asks whether the source is still there, this whether
+/// it ever arrived. XREF: callers `event_loop.rs` tick;
+/// tests `src/ui/preview_window/tests/pin_player_failure.rs`.
 pub(super) fn pin_media_failed_before_a_frame(player_started: Option<Instant>) -> Option<PathBuf> {
-    // The kind is taken in one look and the lock is let go of with the statement, before anything
-    // is asked *about* the answer — the reason `pin_media_is_alive` writes down at length.
+    // Copy `media_type` and drop the `CURRENT_MEDIA` guard at the end of this statement, before
+    // asking anything about it (`is_video_process_running` re-locks it; see `pin_media_is_alive`).
     let kind = CURRENT_MEDIA
         .lock()
         .ok()?
@@ -2336,16 +2191,15 @@ pub(super) fn pin_media_failed_before_a_frame(player_started: Option<Instant>) -
         .map(|media| media.media_type)?;
 
     match kind {
-        // The file the engine is failing at, and it is this file: a pin is a window onto the file
-        // it is showing and not onto whatever session happens to be running.
+        // Engine failure for the pinned file only: the pin shows `pinned_path()`, not whatever
+        // session the engine may be running.
         MediaType::NativeVideo => video_player::failing_before_a_frame()
             .or_else(video_player::a_video_only_retry_failed)
             .filter(|path| pinned_path().as_deref() == Some(path.as_path())),
         MediaType::Video => {
-            // A player ended for a relaunch is not a file that failed: its replacement is on its
-            // way, which is exactly how `pin_media_is_alive` reads the same fact. Without this a
-            // tick inside the give-up window reads the relaunch as a dead file and the pin falls
-            // to the failure mark before the replacement can arrive.
+            // A player killed for a relaunch is not a failed file: its replacement is on its way
+            // (same in-flight fact as `pin_media_is_alive`); otherwise a tick inside the give-up
+            // window would show the failure mark before the replacement lands.
             if a_relaunch_is_in_flight() {
                 return None;
             }
@@ -2354,56 +2208,62 @@ pub(super) fn pin_media_failed_before_a_frame(player_started: Option<Instant>) -
                 return None;
             }
 
+            // Refusal window only: a gone player at or past `PIN_PLAYER_GIVE_UP` is a film watched
+            // to its end or a closed window, not a failed file.
             player_started
                 .filter(|started| started.elapsed() < PIN_PLAYER_GIVE_UP)
                 .and_then(|_| pinned_path())
         }
-        // Everything else a pin can be showing is either this app's own drawing or something with
-        // a wait of its own on being up, and a player that refused the file is not what those
-        // come apart over.
+        // Every other kind is app-drawn or has its own wait for being up; a refused file's player
+        // is not how those come apart.
         _ => None,
     }
 }
 
-/// The clock a sound's card is drawn from, which belongs to the preview loop and not to the
-/// media: when the player this app started was started, the second of the file it was started
-/// at, where a key has held it, how far a name the card has no room for has been scrolled, and
-/// what the card's own controls are saying (see `audio_clock`).
+/// Loop-owned snapshot handed into a pinned sound card's relayout/repaint (`audio_card`,
+/// `MediaData::relayout_audio_card`): player clock, held second, marquee offsets, dpi and chrome.
+/// Built from the loop's own locals (`src/ui/preview_window/event_loop.rs`); not stored on media.
 #[derive(Clone, Copy)]
 pub(super) struct AudioCardClock {
     pub(super) started: Option<Instant>,
     pub(super) from: f64,
-    /// The second of the file a sound is being held at, where a key in the window has paused
-    /// one: a player of this app's was ended to pause it, and this is what the card is drawn
-    /// at in its place.
+    /// Held second (`Some` = held; UNIT: seconds into the file), returned directly by `audio_clock`.
+    /// FFmpeg route: the app ended the player and restarts from this second; native route pauses
+    /// in place (`paused` stays `None`, `video_player::is_paused` answers). `Some(0.0)` marks a held
+    /// pass end (`src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`).
     pub(super) paused: Option<f64>,
     pub(super) name_offset: i32,
-    /// How far the card's facts line has been scrolled, which is the second line of it a card can
-    /// have no room for (see `audio_preview::Card::facts_offset`).
+    /// Marquee scroll of the card's second (facts) line. UNIT: px; `Card::facts_offset`, non-zero
+    /// only while the line overflows its box (`src/text/audio_preview/card.rs::Card::facts_offset`).
     pub(super) facts_offset: i32,
     pub(super) dpi: u32,
-    /// What the card's own row of buttons is saying, read in one look before the media's own lock
-    /// is taken rather than from under it (see `pinned_audio_chrome`).
+    /// Pin card controls snapshot from `pinned_audio_chrome`, taken BEFORE the media lock: card
+    /// relayout/repaint run with `CURRENT_MEDIA` held, and taking the pin lock under it inverts the
+    /// pin -> media lock order (`src/text/audio_preview/card.rs::Card::controls`).
     pub(super) chrome: Option<CardChrome>,
 }
 
-/// The file and the display scale a pin is showing, for the work that has to lay its media out
-/// again — read in one look so that the lock is not held across it.
+/// Standing pin's `(path, dpi)`, cloned out from under `PIN_STATE` so callers never hold the pin
+/// lock across layout/decode. `None` when no pin is up.
 pub(super) fn pinned_media_owner() -> Option<(PathBuf, u32)> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
     Some((pin.path.clone(), pin.dpi))
 }
 
-/// The full pixel height of the display the standing pin is on, which a pinned page of
-/// text's font size is a share of (see `TextMetrics::for_screen_height`).
+/// Full pixel height (`UNIT: physical px`) of the display the standing pin is on
+/// (`PinnedPreview::screen_height`); `None` when no pin. Text/archive font size is a share of it
+/// (`src/text/text_paint.rs::TextMetrics::for_screen_height`); callers fall back to
+/// `TEXT_FONT_REFERENCE_HEIGHT` (`pin_install.rs`) or the hover's drawn screen height
+/// (`pointer.rs`).
 pub(super) fn pinned_screen_height() -> Option<u32> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
     Some(pin.screen_height)
 }
 
-/// The box a pinned window is standing at, if one is up.
+/// Standing pin window box: `(window_box, width, height)` with width/height clamped `.max(1)`, or
+/// `None` with no pin (`PinnedPreview::window_box` includes the sound-card playlist band).
 pub(super) fn pinned_window_box() -> Option<(ScreenRegion, i32, i32)> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
@@ -2415,14 +2275,12 @@ pub(super) fn pinned_window_box() -> Option<(ScreenRegion, i32, i32)> {
     ))
 }
 
-/// The pin's own window, for a road that has no message in hand to name it.
+/// The standing pin's window handle for loop-side roads with no message `hwnd` in hand.
 ///
-/// The handle the window was created into, which is the same one
-/// [`PinWindow::hwnd`] reads and the same one `raise_pinned_window` is asked
-/// with from the loop's own tick. It is here for the roads that run with no
-/// pointer message of their own — a box change and a file step are both the
-/// loop's work, and both owe a paint — so the handle they paint through is read
-/// rather than carried down from a window procedure that is not on either road.
+/// CONTRACT: `pin_is_its_own_window() && real_pin_window()` -> the pin's own top-level HWND; else
+/// `PREVIEW_HWND`. Same source `Win32PinWindow::hwnd` reads and what `render_layered_preview`,
+/// `raise_pinned_preview` / `raise_pinned_window` are given. Callers include box changes, file
+/// steps and teardown (loop work that has no window-procedure message in hand).
 pub(super) fn pinned_window() -> HWND {
     if pin_is_its_own_window() {
         if let Some(hwnd) = pin_real_window::real_pin_window() {
@@ -2433,56 +2291,40 @@ pub(super) fn pinned_window() -> HWND {
     HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _)
 }
 
-/// Whether a pin's window is down — not on the screen at all, or minimized, which is what the Shell
-/// leaves of it under the desktop. It is asked by the show itself, which tells a pin standing where the
-/// user put it from one being brought back from away, and by the restore's own question about what counts
-/// as away for a kind that has no button of Windows to come back by (see `show_pinned_window` and
-/// `the_pin_owes_a_show`).
+/// Whether a pin's window is down: `!IsWindowVisible(hwnd) || IsIconic(hwnd)` (hidden, or
+/// minimized as the Shell leaves it under the desktop).
 ///
-/// **Which window is asked is the caller's to get right, and it is the pin's own one**: a picture pin
-/// stands in a window of its own and has put the preview's down, so the hover's window answers "down"
-/// for the whole life of the pin — and a restore that read it would put the pin up again on every
-/// tick, on the one road that exists for a pin the user cannot see (see `pinned_window`). What that
-/// costs a wheel is the whole of what it draws: the frames it presents went to the window that is
-/// down, and the pin on the screen was moved to the box its state holds and painted there by this
-/// restore instead (see `real_pin_window_at`), so each frame of a travel was the frame before it
-/// stretched into the box the frame after it asked for (see `render_layered_preview` and
-/// `step_pin_zoom`).
+/// CONTRACT: pass the pin's own window (`pinned_window()`). An own-window pin hides `PREVIEW_HWND`,
+/// so asking the preview window answers "down" for the pin's whole life and a tick restore would
+/// re-show it every tick. Callers: `the_pin_owes_a_show` (preview-window branch),
+/// `show_pinned_window` (`on_the_screen`), restore roads, `pin_bubble` still capture.
+/// WHY the caller matters: a restore reading the wrong handle moved the pin to the box its state
+/// held (`real_pin_window_at`) instead of using its own paint path, stretching each zoom-travel
+/// frame into the next box (`render_layered_preview`, `step_pin_zoom`).
 pub(super) fn the_pin_window_is_down(hwnd: HWND) -> bool {
     !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool()
 }
 
-/// **A pin put away as a window comes back as a window, and the pin's state has to follow it.**
+/// Whether a window restore just brought a collapsed own-window pin back: queues
+/// `PinCommand::CameBack` and returns `true`.
 ///
-/// The collapse into the taskbar minimizes the window the pin stands in (see `collapse_pin_to`), and
-/// what brings it back is the button Windows draws for that window: no window of this app's is pressed
-/// for it, so no press arrives to ask for the pin. What a pin left believing it is away costs is
-/// everything a collapse holds back — playback parked, previews held — and the next minimize answered
-/// by nothing at all, because the pin is still away as far as the app knows.
+/// CONTRACT: `true` iff `msg == WM_SIZE && wparam == SIZE_RESTORED && pin_is_collapsed() &&
+/// pin_is_its_own_window() && !the_pin_is_being_put_down() && IsWindowVisible(hwnd)`. Callers:
+/// `src/ui/preview_window/window_proc.rs` (`WM_SIZE` of the pin's own window) and
+/// `src/ui/preview_window/pin_film_host.rs` (the host owning the pin's chrome and the Shell's
+/// taskbar button on that road); shared so the two roads cannot drift. The command handler
+/// (`pin_geometry.rs`) restores the pin via `restore_pin(.., PinRestore::TheShell)` (state +
+/// parked playback, no focus steal).
 ///
-/// The size is the message rather than the system command, because `SIZE_RESTORED` is what every road
-/// that puts a minimized window back leaves: the Shell's own restore of its button, a `ShowWindow` from
-/// anywhere, and a `Win`+`D` handing back the windows it took. `WM_SYSCOMMAND` is what some of them send
-/// and not what all of them do.
-///
-/// And the window has to be *on the screen* as well, since a pin put away into the bubble is a pin whose
-/// window is hidden rather than minimized: that collapse holds the pin, and only this one is undone by a
-/// window coming back (see `the_pin_window_is_down`). The ask this app makes for a window's own minimize
-/// is told apart from the Shell's by who asked, because the same call can leave a `SIZE_RESTORED` behind
-/// it on its way down (see `the_pin_is_being_put_down`).
-///
-/// **A window still finishing its restore is the same window coming back, and it is not waited for.** The
-/// iconic bit and the size are not one instant: the Shell restores the window a message at a time, and a
-/// gate that also asked `IsIconic` here refused the very message it exists for — leaving the pin on the
-/// screen and away as far as the app knows, which is the black band with a seek refusing every press and
-/// the film coming back only when something else happened to show the window. So the question is whether
-/// the window is hidden, and a window the Shell is bringing back answers it the moment it is shown.
-///
-/// **Asked of both windows a pin can be put away as**, and it is one function because the two roads must
-/// not drift: the pin's own window (see `window_proc`) and the film host that owns its chrome, which is
-/// the window the Shell's button belongs to on that road (see `pin_film_host`). The host answered
-/// nothing here once, and a pin came back onto the screen still believing it was away — chrome refused,
-/// drag and resize refused, and every row of its menu answered by a pin that is not there.
+/// WHY `WM_SIZE`/`SIZE_RESTORED`, not `WM_SYSCOMMAND`: every restore road leaves `SIZE_RESTORED`
+/// (Shell taskbar button, `ShowWindow`, `Win`+`D`); some never send `WM_SYSCOMMAND`.
+/// WHY `IsWindowVisible` only, not `!IsIconic`: a Shell restore delivers messages one at a time and
+/// `IsIconic` is still true on the restore message; gating on `!IsIconic` refused the restore and
+/// left the pin on screen while state still thought it was away (black band, dead seek/menu).
+/// WHY `the_pin_is_being_put_down`: minimizing a hidden window shows it first, which can emit
+/// `SIZE_RESTORED` on the way down (`ASKING_THE_PIN_DOWN` in `pin_bubble.rs::ask_the_pin_down`).
+/// WHY `pin_is_its_own_window` + `IsWindowVisible`: only a taskbar-collapsed own-window pin is
+/// minimized (still visible) and gets a `WM_SIZE` restore; a bubble-collapsed pin hides its window.
 pub(super) fn the_pin_came_back(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     if msg != WM_SIZE
         || wparam.0 as u32 != SIZE_RESTORED
@@ -2498,10 +2340,14 @@ pub(super) fn the_pin_came_back(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     true
 }
 
-/// Whether the pin standing is still stood in by the loading frame its take-up gave it: the
-/// media in the slot is a wait's, marked by the instant its loading began and by nothing the
-/// file itself drew. A real frame — installed, swapped in, or inherited from a hover that had
-/// finished — carries no such mark (see `create_loading_media`).
+/// Whether the standing pin is still stood in by its loading frame: `CURRENT_MEDIA`'s media has
+/// `loading_start.is_some()`.
+///
+/// CONTRACT: `loading_start` is stamped by `create_loading_media`/`create_loading_media_of_kind`
+/// (`src/ui/preview_window/loading_paint.rs`), the animated streaming loaders
+/// (`load_animated_gif`/`_apng`/`_webp`, `animated.rs`) and `show_failure_mark` (hover mark);
+/// ordinary loaded media leaves it `None`. No media or poisoned lock -> `false`.
+/// Caller: `the_pin_owes_a_show` (holds a loading-frame pin down until its frame lands).
 fn pin_awaits_its_first_frame() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -2510,52 +2356,46 @@ fn pin_awaits_its_first_frame() -> bool {
         .is_some()
 }
 
-/// Whether the tick is to put a pin's window back on the screen: the pin is up, its window is away, and
-/// the user is back in a window rather than looking at the desktop.
+/// Whether the tick's restore puts the pin's window back on the screen: pin up and not collapsed,
+/// foreground not the desktop, then the branch-specific away test below.
 ///
-/// It is the whole of the question the loop's restore asks, gathered here so that the answer has one
-/// home: which window is asked (the pin's own, see `pinned_window`), what counts as away, and whether
-/// the desktop is still what the user is looking at.
+/// CONTRACT: `false` when `!pinned()`, `pin_is_collapsed()`, `foreground_is_the_desktop(foreground)`,
+/// `pin_film_host::pin_handover_armed()`, `pin_awaits_its_first_frame()`, or
+/// `pin_film_host::the_pins_chrome_is_owned()`. Else own-window pin (`pin_is_its_own_window()`):
+/// `!IsWindowVisible(hwnd)` (hidden only — a Shell-minimized window is still visible and is left to
+/// its taskbar button); preview-window pin: `the_pin_window_is_down(hwnd)` (`!IsWindowVisible ||
+/// IsIconic`, covering a `Win`+`D` minimize of the preview window). Caller: the preview loop tick
+/// (`src/ui/preview_window/event_loop.rs`), which then calls `show_pinned_window`.
 ///
-/// **And what counts as away is not the same question for the two kinds of window a pin stands in.**
-/// A pin that stands in the hover's window is a window this app put on the screen and this app has to
-/// put back, so a `Win`+`D` — the Shell minimizing the preview's window with everything else — is the
-/// road this restore exists for, and a minimized window is a window to bring up.
-///
-/// A pin that stands in a window of its own is a window **Windows** keeps: its own taskbar button puts
-/// it down and brings it back, `Show Desktop` hands it back with everything else it took, and a press on
-/// it is handled by the Shell rather than here. A tick that brought such a window up was a tick that
-/// undid every minimize the user asked for — the button could restore and never minimize — and it is
-/// asked about the one state Windows has no button for: a window that was *hidden*. Nothing in this app
-/// hides a pin's own window while the pin is up (a collapse hides it with the pin's own state, which is
-/// read above), so what this answers is nothing at all for the ordinary pin, and the safety net is kept
-/// for the day the Shell takes a window off the screen rather than minimizing it.
+/// WHY visibility only for an own-window pin: Windows keeps that window — its taskbar button, `Show
+/// Desktop` and the Shell restore it, and a press on it is the Shell's to answer. A tick that raised
+/// an iconic own-window pin would make its button able to restore and never minimize. The hidden
+/// case is a safety net for the Shell taking the window off screen rather than minimizing it;
+/// nothing of this app hides the pin's own window while the pin is up (a collapse is refused above
+/// by `pin_is_collapsed()`).
 pub(super) fn the_pin_owes_a_show(hwnd: HWND, foreground: HWND) -> bool {
     if !pinned() || pin_is_collapsed() || unsafe { foreground_is_the_desktop(foreground) } {
         return false;
     }
 
-    // A pin waiting on its hosted film's first frame is hidden on purpose: its window goes up at
-    // the handover and on no earlier tick, so the restore leaves it down (see
-    // `pin_film_host::settle_pin_handover`).
+    // Handover-armed pin: held down until its first hosted film frame; the handover shows it
+    // (`pin_film_host::settle_pin_handover`).
     if pin_film_host::pin_handover_armed() {
         return false;
     }
 
-    // **A pin still stood in by its loading frame is left down too**: taken away (a `Win`+`D`, a
-    // minimize) while its first frame is still loading, bringing it back would stand the
-    // stand-in where the frame belongs — so it stays down until the frame lands, and the
-    // install that lands it is what shows it (see `take_up_a_cold_pin`).
+    // Loading-frame pin: still stood in by the stand-in (`pin_awaits_its_first_frame`, set by
+    // `pin_install.rs::take_up_a_cold_pin`). Taken away while loading, it stays down until the
+    // frame lands (`loading_start` cleared); the tick's restore then answers true and shows it.
     if pin_awaits_its_first_frame() {
         return false;
     }
 
-    // **A pin whose chrome is owned by its film host is put down and brought back by its owner.**
-    // Windows hides an owned window with the window that owns it and shows it again with it, so a
-    // pin the Shell has minimized by the host's own taskbar button is a pin that is down *because*
-    // the host is — and a restore here would be this app's window standing over a minimized host,
-    // with the film behind it and no button of its own. What brings the pair back is the host's
-    // button, which is the Shell's to answer (see `pin_film_host::own_the_pin_window`).
+    // Chrome-owned pin (`pin_film_host::the_pins_chrome_is_owned`: film/model host owns the chrome):
+    // Windows hides/shows an owned window with its owner, so a minimized host is what took the pin
+    // down and the host's taskbar button brings the pair back; restoring the chrome here would
+    // stand it over the minimized host, film behind it, with no button of its own
+    // (`pin_film_host::own_the_pin_window`).
     if pin_film_host::the_pins_chrome_is_owned() {
         return false;
     }
@@ -2567,49 +2407,51 @@ pub(super) fn the_pin_owes_a_show(hwnd: HWND, foreground: HWND) -> bool {
     the_pin_window_is_down(hwnd)
 }
 
-/// Whether the pin taken up on a file stands in the pin's own window, decided once at the
-/// take-up and written by [`pin_stands_in_its_own_window`].
+/// Whether the pin taken up on a file stands in the pin's own top-level window; decided once at
+/// the take-up and written via [`pin_stands_in_its_own_window`].
 ///
-/// **Every kind stands in the pin's own window, and the band's window is a window placed in it.**
-/// The browser that draws a document, a specimen or a page of HTML is a top-level window of this
-/// app's standing at the pin's content box, in front of the pin rather than behind it (see
-/// `place_pinned_siblings`, `Host::put_window`), so the pin's own window — the one Windows
-/// activates, lists and gives a button — is the frame that page stands in (see
-/// `MediaType::draws_in_a_window_of_its_own`, which stays the answer to whether what fills the band
-/// is another window's picture — the question a pin taskbar mirror asks). A film's answer is its
-/// live route, so a pin shown a film of another route after the engine row changed is answered for
-/// the film it is showing now. The two placeholder kinds — a spinner and the cross a failed file
-/// leaves — are not the file, so they ask the file's route instead, as a pin taken up with no kind
-/// at all does (see [`a_pin_of_this_file_stands_in_its_own_window`]).
+/// CONTRACT: `Some(MediaType::Video)` -> `matches!(video_route(path), VideoRoute::Mpv |
+/// VideoRoute::Ffplay)` (the live route: mpv and FFmpeg's player films both stand in the pin's own
+/// window; a `MediaEngine` film is `MediaType::NativeVideo`, handled below). Every other concrete
+/// kind — including `EngineSvg` and `EngineFont`, whose WebView2 page is a top-level window of
+/// this app placed in the pin's band (`place_pinned_siblings`, `Host::put_window`: a running page
+/// in front of the pin, a drawn page as an invisible click-through source sampled through the
+/// Shell thumbnail) — returns `true`; the pin's own window is the one Windows activates, lists
+/// and gives a taskbar button to. Placeholder kinds (`Loading`, `Unplayable`) and `None` ask the
+/// file's route instead (`a_pin_of_this_file_stands_in_its_own_window`).
+///
+/// XREF: `MediaType::draws_in_a_window_of_its_own` is the separate question of whether the band's
+/// picture is another window's (asked by `pin_taskbar_mirror::mirror_source`).
+/// Tests: `src/ui/preview_window/tests/pin_window_kind.rs`.
+///
+/// ORDER: `pin_is_its_own_window` is written from this answer, so nothing asked here may read it.
 pub(super) fn pin_should_stand_in_its_own_window(kind: Option<MediaType>, path: &Path) -> bool {
     match kind {
-        // **A film is drawn through a host of the pin's own, whichever engine plays it** — and the
-        // host is only made for a pin that stands in a window of its own, which is this question
-        // (see `pin_film_host`). It is asked here because `pin_is_its_own_window` is written after
-        // this answer, and a film's host road would otherwise be refused by its own consequence.
+        // ORDER: `pin_is_its_own_window` is written from this answer (`pin_stands_in_its_own_window`),
+        // so the film-host road (`pin_film_host::the_film_is_shown_in_a_host`, which requires it)
+        // cannot be asked here. `video_route` is live: Mpv/Ffplay -> own-window pin; MediaEngine
+        // films are `MediaType::NativeVideo` and fall to the arm below.
         Some(MediaType::Video) => matches!(video_route(path), VideoRoute::Mpv | VideoRoute::Ffplay),
         Some(kind) if !matches!(kind, MediaType::Loading | MediaType::Unplayable) => {
-            // A kind that draws its picture in a window of somebody else's — the browser's three,
-            // all of them `MediaType::EngineSvg` or `EngineFont` — is still the pin's own window:
-            // that window is placed in the pin's band, and the pin's window is the frame around
-            // it. A placeholder asks the file's own route instead, as a pin taken up with no kind
-            // at all does.
+            // Every other concrete kind is the pin's own window — including the browser's
+            // `EngineSvg` (SVG document, engine-drawn HTML) and `EngineFont` (specimen): the page
+            // is a window placed in the pin's band and the pin's window is the frame around it
+            // (`Host::put_window`, `place_pinned_siblings`).
             true
         }
         _ => a_pin_of_this_file_stands_in_its_own_window(path),
     }
 }
 
-/// Whether a file whose media is not in hand belongs in the pin's own window.
+/// Whether a file whose media is a placeholder (`Loading`, `Unplayable`) or absent (`None`) belongs
+/// in the pin's own window: asks the file's route (`HoverFacts::read(path).route.drawn_by`).
 ///
-/// A placeholder is still a pin of the file under it, so the file's own route is asked rather
-/// than the spinner or the cross. Every route belongs here — a reader of this app's own, a card,
-/// the page an engine writes into this app's frame, and the three the browser draws, whose window
-/// is placed in the band the pin's own window frames (see `place_pinned_siblings`). A film is the
-/// pin's own window where mpv draws it into the pin's own host, and the preview's where FFmpeg's
-/// player draws a window of the desktop's; the media engine's film is drawn into this app's own
-/// surface like any other frame (see `MediaType::draws_in_a_window_of_its_own` and
-/// `pin_film_host`).
+/// CONTRACT: `DrawnBy::MediaEngine` -> `video_route` is one of `MediaEngine | Mpv | Ffplay`
+/// (`NoPreview` -> `false`; mpv, FFmpeg's player and the media engine all stand in the pin's own
+/// window, the media engine drawing into this app's own surface). Every other `DrawnBy`
+/// (`WebView` SVG/HTML/specimen, `Native`, `Card`, `Nothing`) -> `true`: a reader or card of this
+/// app's, or a browser page placed in the band the pin's own window frames (see
+/// `place_pinned_siblings`, `MediaType::draws_in_a_window_of_its_own`).
 fn a_pin_of_this_file_stands_in_its_own_window(path: &Path) -> bool {
     use crate::formats::routing::DrawnBy;
 
@@ -2622,54 +2464,45 @@ fn a_pin_of_this_file_stands_in_its_own_window(path: &Path) -> bool {
     }
 }
 
-/// Whether the pin on the screen is drawn the whole way by this app, and so stands in a window of its
-/// own: a window Windows activates on a press, lists in Alt+Tab and gives a taskbar button to.
+/// Whether the standing pin has its own top-level window: `pinned() && PIN_IS_ITS_OWN_WINDOW`.
 ///
-/// Asked of the kind rather than of the setting, because it is what the kind can be: the preview's
-/// window is a tool window that never takes the focus, and every kind this app draws the whole way
-/// has nothing of anybody else's standing in its band (see
-/// `MediaType::draws_in_a_window_of_its_own`).
+/// That window is what Windows activates on a press, lists in Alt+Tab and gives a taskbar button
+/// to; the preview's window is a tool window that never takes focus. The answer is stored at the
+/// take-up (`pin_stands_in_its_own_window`), not re-asked of the media per road.
 pub(super) fn pin_is_its_own_window() -> bool {
     pinned() && PIN_IS_ITS_OWN_WINDOW.load(Ordering::SeqCst)
 }
 
-/// Whether the pin that is up stands in a window of its own, written where the pin is taken up and
-/// cleared where it ends.
-///
-/// It is a decision taken once, at the take-up, rather than a question asked of the media every time
-/// a road wants the window: what is under the pin when it ends is not what it was taken up on, and the
-/// window a pin stood in is the pin's own fact rather than the media's.
+/// Write whether the pin that is up stands in its own window.
+/// CONTRACT: written at the take-up from `pin_should_stand_in_its_own_window` and cleared in
+/// `end_pin_state` after the teardown (the teardown itself asks `pinned_window()`).
 pub(super) fn pin_stands_in_its_own_window(its_own: bool) {
     PIN_IS_ITS_OWN_WINDOW.store(its_own, Ordering::SeqCst);
 }
 
-/// The pin that is up stands in a window of its own: written at the take-up from the kind the pin was
-/// taken up on, or from the file's route where the media is a placeholder (see
-/// `pin_should_stand_in_its_own_window`).
+/// Whether the pin that is up stands in its own window; written at take-up from the kind, or from
+/// the file's route for a placeholder (`pin_should_stand_in_its_own_window`), read via
+/// `pin_is_its_own_window`.
 static PIN_IS_ITS_OWN_WINDOW: AtomicBool = AtomicBool::new(false);
 
-/// Put a pinned window up at the box its state says, painted before it is shown: what a layered
-/// window shows between one paint and the next is the surface it already has, stretched into
-/// whatever box the window has (see `show_loading_spinner`).
+/// Put a pinned window up at the box its state says, painted before shown; returns early while
+/// collapsed, while `the_pins_page_is_on_the_screen()` is false (engine page not yet presented),
+/// or while `pinned_window_box()` is `None`.
 ///
-/// A pin that is still a bubble has no window to put up. What is behind the bubble is the file the
-/// walk reached, installed there *because* the window is away: raising it here would stand a second
-/// window beside the bubble standing in for it, and the restore that takes the collapse down is what
-/// puts the window up on that file (see `take_up_pinned_window`).
+/// WHY paint before show: between paints a layered window shows its existing surface stretched
+/// into whatever box the window has (`src/ui/preview_window/paint.rs::render_layered_preview_at`).
+/// A collapsed pin (bubble or taskbar stand-in) has no window to put up: its file is installed
+/// behind the collapse, and `restore_pin` takes the collapse down and shows the window on it.
 pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
     if pin_is_collapsed() {
         return;
     }
 
-    // **A window put up before the page has been drawn is a window with a placeholder in its band.** What
-    // fills a pin's band is the Shell's picture of the page's window, and a source that has presented
-    // nothing is drawn as its window's icon — the giant default application pictogram a cold pin of an
-    // HTML page or a specimen showed until the browser finally painted. So nothing of the pin goes up until
-    // the page is there, and what raises it then is the loop's page road (see
-    // `the_pins_page_is_on_the_screen` and `event_loop`'s `pin_page_shown`).
-    //
-    // A pin already on the screen keeps it: every other caller of this is a walk, a swap, a restore or a
-    // band change, and all of them arrive with the window up.
+    // Engine-page gate: the Shell thumbnails the page window, and a WebView2 source that has
+    // presented nothing is drawn as its window icon (the default application pictogram). Opens
+    // only once `webview_preview::showing_path()` matches the pinned file; the loop's engine-page
+    // reveal block is what raises the pin then (`src/ui/preview_window/event_loop.rs`,
+    // `hover_session::note_pin_page_shown`). Non-engine pins pass (`the_pins_page_is_on_the_screen`).
     if !the_pins_page_is_on_the_screen() {
         note_pin_trace!(
             "pin window: waiting for the page of {}",
@@ -2688,29 +2521,23 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
     let started = Instant::now();
     let mut created_now = false;
 
-    // **The window is asked for, not taken from the caller.** A pin this app draws itself stands in a
-    // window of its own — Windows activates it on a press and lists it in Alt+Tab — and the preview's
-    // window is put down, because two windows holding the same picture is one picture too many.
+    // ORDER: own-window pin -> `real_pin_window_at(window)` (create/reuse the pin's own window;
+    // `created_now` when this take-up made it; `None` -> return). Preview-window pin ->
+    // `hide_real_pin_window()` and the caller's `hwnd`. The parameter is ignored for an own-window
+    // pin: that handle comes from the state (`pinned_window`). The preview's window is NOT hidden
+    // here: it stays as the placeholder until the pin window is painted and shown, then goes below
+    // at the end of this function.
     //
-    // **But not yet.** The preview's window is what the user is looking at, and it is the only thing of
-    // ours on the screen until the pin's has been painted *and* shown: put down first, the row behind
-    // them shows through for as long as the paint takes — a scale of the file, a fresh surface and a
-    // compositor round trip, one frame to four — which is the blink the hand sees taking a hover into a
-    // pin. It is put down at the end of this function instead, once nothing of the file is left for it
-    // to explain.
-    //
-    // Every caller passes the window its own message arrived in, which is the preview's for most of
-    // them and the pin's own for the loop's restore — and it is no longer read for a pin that stands in
-    // its own window: the answer is the state's, and it is the same answer every other road asks for
-    // (see `pinned_window`).
+    // WHY defer: hiding the preview first leaves the row behind showing through for the paint
+    // (scale + fresh surface + compositor round trip, 1-4 frames) — the blink of a hover becoming
+    // a pin.
     let hwnd = if pin_is_its_own_window() {
         created_now = pin_real_window::real_pin_window().is_none();
         let Some(hwnd) = pin_real_window::real_pin_window_at(window) else {
             return;
         };
 
-        // The name on the button the window brings is the file's own, so that the Shell's label
-        // beside the hover says which file the window is of (see `pin_taskbar_title`).
+        // Taskbar button name = the pinned file's own (`pin_taskbar::set_pin_taskbar_title`).
         pin_taskbar::set_pin_taskbar_title(hwnd);
         hwnd
     } else {
@@ -2718,48 +2545,29 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         hwnd
     };
 
-    // Whether the pin's window is on the screen as this is asked, which is what tells a pin standing
-    // where the user put it from one being brought back from away — and it is read before the showing
-    // below, since that is the call which puts it on the screen. A window the Shell minimized is a
-    // window being brought back as well, which is why the question is `the_pin_window_is_down` rather
-    // than the visibility alone (see `the_pin_window_is_down`): a pin minimized away is one to put in
-    // front of wherever the Shell left it, not one already standing where the user left it.
+    // ORDER: read before the show below. `true` = already up (visible and not iconic); a minimized
+    // window counts as down (`the_pin_window_is_down`), so it is treated as being brought back
+    // rather than already standing where the user left it.
     let on_the_screen = !the_pin_window_is_down(hwnd);
-    // **A window the Shell minimized is not moved by the call below, and it is the show's own answer to
-    // put right afterwards.** `IsIconic` is the state a minimize — the taskbar's button, `Win`+`D` —
-    // leaves the pin's own window in, and both `MoveWindow` and `SetWindowPos` are refused while it
-    // stands (measured: the rectangle is the minimized one after each, and the window keeps the box it
-    // went down in). What the show below restores the window *at* is the box it went down in, so a pin
-    // brought back up on a file picked while it was away came up where the file before it stood while
-    // the document standing in its band was placed at the file that had just arrived — a page and a
-    // band a few hundred pixels apart, and the page the one of the two that was right. So whether the
-    // window is really away is read here, and the show's answer is given the box the pin asks for below
-    // (see the placement that follows it, which is this read's own).
+    // GOTCHA: an iconic window ignores `MoveWindow`/`SetWindowPos` (measured: the rect stays the
+    // minimized one and the window keeps the box it went down in), and `ShowWindow` restores it at
+    // the box it went down in, not at the take-up's new box. So `iconic` is read here and the box
+    // is re-applied after the show (`if iconic && !IsZoomed` below); without it a pin brought back
+    // on a new file left its document placed at the new box while the window stood at the old one.
     let iconic = unsafe { IsIconic(hwnd) }.as_bool();
     if !on_the_screen {
         let _ = MoveWindow(hwnd, window.0, window.1, width, height, false);
     }
 
-    // **The film's window goes where the band it is seen through went — before the paint and the
-    // showing, not after.** A pin standing in a window of its own gets a host to put a pinned
-    // mpv's picture in, at the band this window is about to be painted around; a pin standing in
-    // the preview's has no such band, because the film it shows is a window of FFmpeg's player
-    // and it is placed from the outside (see `pin_film_host` and `ensure_video_window_topmost`).
-    // A host left by a pin that has just left this window is taken down here rather than waiting
-    // for the hide that ends the pin: the file being installed may not be a film at all.
-    //
-    // **And a film the pin took up from a hover is begun again in that host behind the hover**,
-    // rather than left drawing in the top-level window the hover gave it: the relaunch starts the
-    // hosted player in the background while the hover stays visible and playing as the placeholder,
-    // the pin's window and its strips stay down with the chrome hidden, and the tick's handover is
-    // the only visible swap — the pin appearing with the film already drawing, and only then the
-    // hover coming down (see `pin_film_host::settle_pin_handover`).
-    // **And a film the pin took up from a hover whose player is already in the app's host is
-    // promoted rather than begun again.** The host the hover was drawing in becomes the pin's host
-    // with the same player, the same source and registration and the same playhead — no freeze, no
-    // read back of `time-pos`, no second decode: the host already owns the pin's chrome from here,
-    // and the same window keeps the picture (see `pin_film_host::take_up_the_pin_film_host`).
-    // Every other take-up from a hover keeps the freeze/relaunch handover below as the fallback.
+    // ORDER: film host decided before render/show. Own-window pin: a hover film whose player is
+    // already in the app's host is adopted/promoted (same player, source, registration and
+    // playhead — no freeze, no `time-pos` read-back, no second decode;
+    // `hover_film_host::the_hover_film_to_adopt`, `pin_playback::adopt_the_hovered_film_in_the_host`);
+    // every other hover film is relaunched in the pin's host behind the frozen hover, and the
+    // tick's handover is the only visible swap (`pin_playback::begin_the_adopted_film_in_the_host`,
+    // `pin_film_host::settle_pin_handover`). Preview-window pin: `take_down_the_pin_film_host`
+    // below drops any host left by a pin that just left this window (top-level player windows are
+    // placed by `place_pinned_siblings` -> `ensure_pinned_sibling_box`).
     let the_hover_host = pin_is_its_own_window()
         .then(pinned_path)
         .flatten()
@@ -2787,21 +2595,16 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
                 if begin_the_adopted_film_in_the_host() {
                     with_pin(|pin| pin.chrome = PinChrome::hidden());
                     pin_film_host::arm_pin_handover();
-                    // **The pin is painted here but shown by the handover**: a first paint that
-                    // failed on a window made by this take-up is the one case with no frame to
-                    // show under the wait, and the handover's own show paints again (see
-                    // `pin_film_host::settle_pin_handover`).
+                    // Chrome hidden, handover armed: paint now, but `pin_film_host::settle_pin_handover`
+                    // is what shows the pin once the hosted player proves a frame (or fails/times out).
                     render_pinned_preview_at(hwnd, window.0, window.1);
                     return;
                 }
 
-                // **A film whose player has not drawn yet is not shown over the desktop.** The
-                // band is a hole and the host this take-up has just made has no picture in it, so a
-                // pin shown here is the desktop through a pinned window until the player's window
-                // is adopted — the case a press made the moment a hover's film appeared. The hover
-                // is still the placeholder; the handover shows the pin when the host draws, and a
-                // player that never draws goes down the road a dead film does (see
-                // `pin_film_host::settle_pin_handover` and `the_pin_is_owed_its_first_picture`).
+                // A fresh host has no picture yet; showing it would expose the desktop through the
+                // band. Kept hidden while the hover stands as placeholder; the handover shows the
+                // pin when the host draws, and a player that never draws fails the wait
+                // (`pin_film_host::settle_pin_handover`, `the_pin_is_owed_its_first_picture`).
                 if created_now && pin_film_host::the_pin_is_owed_its_first_picture() {
                     with_pin(|pin| pin.chrome = PinChrome::hidden());
                     pin_film_host::arm_pin_handover();
@@ -2814,43 +2617,36 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         }
     }
 
-    // Promote live hover host BEFORE painting the pin window so film_host() is already live/visible
-    // and the single render paints a transparent hit-testable band over it without black or still cover.
+    // ORDER: promote the live hover host before `render_pinned_preview_at`, so the single render
+    // paints the hit-testable band over the film it just adopted (no black/still cover).
     if let Some(host) = the_hover_host {
         adopt_the_hovered_film_in_the_host(host);
     }
 
-    // **A window this show made and could not paint is not shown**: there is no earlier frame of
-    // its own to stand in for the surface, so the pin stays down and the tick's own restore asks
-    // again rather than standing an empty frame where the hover was (see `the_pin_owes_a_show`).
-    // A window already on the screen is shown whatever the paint answered: its last frame is the
-    // one the hand sees, and hiding it would be the blink the whole road is for. A window that
-    // is down — a cold pin held for its first frame, whatever its paint answered — is the first
-    // case with the screen in place of the making: nothing of its own is on it to fall back on,
-    // and the surface it holds is the stand-in's, checker and all.
+    // CONTRACT: a failed paint returns without showing only when the window has no earlier frame
+    // of its own (`created_now || !on_the_screen`); a window already on screen keeps its last frame
+    // and is shown whatever the paint answered. A down window (cold pin held for its first frame)
+    // holds the stand-in surface, so it stays down; the tick's restore asks again
+    // (`the_pin_owes_a_show`).
     if !render_pinned_preview_at(hwnd, window.0, window.1) && (created_now || !on_the_screen) {
         return;
     }
 
-    // **A page is a window of its own, and the window the show is about to close over it is not
-    // the one that carries it.** Placed here, where the pin's window exists and is still down, so
-    // the first composed frame already has the page or its thumbnail in the band rather than the
-    // pin's least pixel over the desktop. The call at the end of this function re-points and
-    // raises, which is what a page that runs needs after the pin is over it (see
-    // `place_pinned_siblings` and `pin_page_thumbnail`).
+    // ORDER: place the engine page / owed PDF viewer before the show below, so a first show
+    // already carries the page/thumbnail in the band instead of the pin's least pixel over the
+    // desktop. The call at the end of this function re-points and raises for a page that runs
+    // once the pin stands over it (`place_pinned_siblings`, `pin_page_thumbnail`).
     if engine_page_in_the_band().is_some() || the_bands_pdf_viewer_is_owed() {
         place_pinned_siblings();
     }
 
-    // Where the pin is owed: the topmost band for a pin that is Always On Top or one that owes the
-    // front while it follows the listing (see `pin_holds_the_front`), and the ordinary one for one
-    // that owes neither. The second is no raise — `HWND_NOTOPMOST` asks for the place a window
-    // already has, and a pin the user can see is standing in it — but it *is* the one thing that
-    // takes the topmost band off a window the Shell had been drawing as a hover's.
-    //
-    // **The band is the pair's, and one window of it asks.** A film's host holds it where the host
-    // owns this window, so the film is put in the band with the chrome rather than left behind the
-    // program the chrome was about to stand over (see `pin_film_host::place_the_pin_in_the_band`).
+    // Band = `band_place()`: `HWND_TOPMOST` when `pin_holds_the_front()` (`Always On Top` or
+    // `PIN_FOLLOWING_BAND`) or a band is held (`PIN_BAND_HELD`, `PIN_STEP_BAND_HELD`), else
+    // `HWND_NOTOPMOST`. The ordinary branch is no raise (`HWND_NOTOPMOST` asks for the place the
+    // window already has) but is the one thing that takes the topmost band off a window the Shell
+    // was drawing as a hover's. The band is the pair's: `place_the_pin_in_the_band` moves the
+    // host that owns this chrome (and re-asks when the desktop ignores `HWND_TOPMOST`); the
+    // `SetWindowPos` below carries `SWP_NOZORDER` so it adds no z-order write.
     unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, band_place()) };
     let _ = SetWindowPos(
         hwnd,
@@ -2862,54 +2658,38 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
 
-    // **And a window that was not on the screen is put in front, because the call above leaves it
-    // where it is.** `HWND_NOTOPMOST` asks for the place a window already has, and the place a
-    // hidden window has is the bottom of the z-order — behind every window opened over it since it
-    // went down. A pin restored from the taskbar button or from its bubble came back *behind*
-    // whatever the user had been working in, which is not the place a click on that button or on
-    // that bubble ever asked for (see `restore_pin`). The raise is its own call rather than the
-    // flag above, because the demotion is what a pin that is not Always On Top owes whatever it
-    // stands over; and it is asked for of a window that was *off* the screen only, since one that
-    // is on it is to be left exactly where the user's own clicks put it.
-    // **And a pin that is already on the screen is put in front when the window in front of it is the
-    // listing it belongs to.** A pick is made by a click in that listing, so that is where the front is
-    // when the new film installs — and nothing on a swap moves the pair: the placement above asks for
-    // the band the window already has, which changes no z-order. So the new film appeared *under* the
-    // listing the user picked it in. A pin standing over some other program is still left exactly
-    // where the user's own clicking put it, which is the reason this raise used to be for a window
-    // that was off the screen only (see `take_the_band_and_give_it_back`).
+    // Front of the ordinary band: a window that was off screen (`!on_the_screen`, e.g. restored
+    // from the taskbar button or bubble) is at the bottom of the z-order, behind everything opened
+    // over it since it went down; a window on screen is raised when the front is the pin itself or
+    // a listing (`crate::shell::explorer_hook::the_front_is_a_listing` — a pick is clicked in a
+    // listing, and a swap does not move the pair). Any other front leaves the pin where the user's
+    // clicks put it. `HWND_NOTOPMOST` above is a place, not a raise (see
+    // `take_the_band_and_give_it_back`).
     let the_front_is_the_pin_or_a_listing = {
         let front = unsafe { GetForegroundWindow() };
         front == hwnd || crate::shell::explorer_hook::the_front_is_a_listing()
     };
     if !pin_always_on_top() && (!on_the_screen || the_front_is_the_pin_or_a_listing) {
-        // **A pin that follows its listing keeps the band it holds** rather than the flip below: the
-        // band is the only order the listing's activation and its own popups cannot be put over, and
-        // the placements above have already put the pair in it (see `pin_holds_the_band_to_follow`).
-        // **And a band held for a press keeps it too**, whether the press is a pick's or the one an
-        // arriving pin is still answering for: the placement above already put the window in the
-        // topmost band, and giving it back here would be the first frame in the ordinary band (see
-        // `PIN_BAND_HELD` and `hold_the_band_for_the_arrival`).
+        // A following pin (`PIN_FOLLOWING_BAND`) or one holding a band for a press/arrival
+        // (`PIN_BAND_HELD`) keeps the band the placement above put it in instead of flipping: the
+        // topmost band is the only order the listing's activation or popups cannot go over, and
+        // the first frame must not land in the ordinary band (`pin_holds_the_band_to_follow`,
+        // `hold_the_band_for_the_arrival`).
         if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) || PIN_BAND_HELD.load(Ordering::SeqCst) {
             note_pin_trace!("show: the pin keeps the band it holds over the listing");
         } else if showing_takes_the_band_to_appear(on_the_screen)
             || (on_the_screen && pin_is_its_own_window() && the_front_is_the_pin_or_a_listing)
         {
-            // **A pin that is a window is put in front the one way Windows lets a process without
-            // the foreground do it: the topmost band, taken and given straight back.** `HWND_TOP`
-            // is refused for such a process — the call reports success and the window stays where it
-            // was — and the band is what the user sees as "exactly on top of everything" for the
-            // moment the window appears, with nothing of the setting left behind it (see
-            // `showing_takes_the_band_to_appear` and `take_the_band_and_give_it_back`).
-            // **On top of everything the moment it appears, and a normal window from then on:** what
-            // is left after the band is given back is a window at the front of the ordinary one, which
-            // the next click on another window puts behind it, exactly as any window behaves.
-            // `Pin Mode → Always On Top` is still the only thing that keeps a pin over other programs.
+            // Own-window pin appearing or at the front: a process without the foreground cannot
+            // use `HWND_TOP` (the call reports success and the window stays put), so the topmost
+            // band is taken and given straight back (`showing_takes_the_band_to_appear`,
+            // `take_the_band_and_give_it_back`). On top at the moment it appears, an ordinary
+            // window from the next click on; `Pin Mode → Always On Top` is the only setting that
+            // keeps a pin over other programs.
             take_the_band_and_give_it_back(hwnd, "the pin appeared");
         } else {
-            // The kinds still standing in the preview's window keep the plain raise they have always
-            // had: that window is a tool window that never takes the focus, and the press that lands
-            // on it is what has already brought it forward (see `pin_is_its_own_window`).
+            // Preview-window (stand-in) pin: plain `HWND_TOP` raise; the press that landed on the
+            // tool window already brought it forward (`pin_is_its_own_window`).
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOP,
@@ -2921,12 +2701,11 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
             );
         }
     }
-    // **The pair's button is written before the show that makes it the pin's window the Shell
-    // lists.** A window of a film's pin is owned by the host that carries the film, and while that
-    // host is down the chrome is the only window of the pair on the screen — so the bit is asked for
-    // here, where the show that reads it is about to be made, and not on a visible window's back (see
-    // `pin_film_host::the_button_follows_the_screen`). A pin standing in the preview's window has no
-    // window of its own in this pair: its button is the stand-in's, asked for below.
+    // ORDER: pair's `WS_EX_APPWINDOW` bits before the show that makes the Shell list the pair.
+    // With a film/model host, the host wears the button while up and the chrome while the host is
+    // down (an owned window of a hidden owner wears none); current `IsWindowVisible(host)` is
+    // passed (`pin_film_host::the_button_follows_the_screen`). A preview-window pin has no own
+    // window here: its stand-in button is `show_pin_taskbar()` below.
     if pin_is_its_own_window() {
         unsafe {
             let host_is_up =
@@ -2943,16 +2722,11 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         window,
     );
 
-    // **And a window the Shell had minimized is put where the pin says now that the show has brought it
-    // back**, which is the one road a move reaches it on: the restore above lands it at the box it went
-    // down in, and the take-up asking for another box is a window and a document that part company (see
-    // the read of `iconic` above). The box is written with `SetWindowPos` rather than by a second show,
-    // so the window is on the screen while it is placed.
-    //
-    // **A pin restored into the maximized form is left to the form.** A window put down while it was
-    // maximized comes back maximized, and its box is the display's rather than any take-up's: what the
-    // take-up asks for is its own ordinary box, and nothing here is a toggle of the form (see
-    // `toggle_pin_maximized`, which is the one road that decides one).
+    // GOTCHA: re-apply the pin's box now that `ShowWindow` restored the iconic window (its restore
+    // lands at the box it went down in, not the take-up's new box). `SetWindowPos` rather than a
+    // second show, so the window is on screen while placed. Skipped when the window came back
+    // maximized (`IsZoomed`): that box is the display's, and only
+    // `pin_geometry.rs::toggle_pin_maximized` decides the form.
     if iconic && !unsafe { IsZoomed(hwnd) }.as_bool() {
         let _ = SetWindowPos(
             hwnd,
@@ -2965,33 +2739,29 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         );
     }
 
-    // **Where the window really landed**, read back rather than taken from the box that was asked
-    // for: the placement above is a request, and what the pin stands at is what Windows reports —
-    // which is the whole of what a take-up's own box is read against (see `take_up_pinned_window`).
+    // Trace the rect the window really landed at (read back: placement is a request) and what is
+    // above it, once per show (`pin_trace::asked`, `pin_trace::what_is_above`).
     if pin_trace::asked() {
         let mut placed = RECT::default();
-        // Safety: the window is this app's own, and the rect only reads what Windows keeps of it.
+        // SAFETY: hwnd is this app's own window; `GetWindowRect` only reads its rect.
         let _ = unsafe { GetWindowRect(hwnd, &mut placed) };
         note_pin_trace!(
             "pin window: {}",
             pin_trace::a_box((placed.left, placed.top, placed.right, placed.bottom))
         );
-        // Said once per show rather than per message: what the pin is standing over after it was put up
-        // is the one reading a run has of where the show left it (see `pin_trace::what_is_above`).
+        // Once per show: where the show left the pin over the desktop (`pin_trace::what_is_above`).
         note_pin_trace!("pin above: {}", pin_trace::what_is_above(hwnd));
     }
 
-    // **Nothing in this road asks for the foreground, on any road a pin arrives by.** That is a
-    // guarantee rather than a debt with a clock on it: what puts a pin in front is the band, and which
-    // band is the setting's to say (see `pin_holds_the_front`, `showing_takes_the_band_to_appear` and
-    // `band_place`); the keyboard a pin answers is the press's to give it (see `pin_take_focus`).
+    // INVARIANT: this function never asks for the foreground (test
+    // `a_pin_that_arrives_is_never_asked_for_the_foreground`). The band puts the pin in front
+    // (`band_place`, `pin_holds_the_front`, `showing_takes_the_band_to_appear`,
+    // `take_the_band_and_give_it_back`); the keyboard is the press's to give (`pin_take_focus`).
 
-    // The pin is painted and on the screen over the host it was given above: the promotion is the
-    // visible handover, and the picture never sits behind a pin that has not appeared yet.
-
-    // **And now the hover goes**, painted, shown and settled: from here the pin is what stands in the
-    // box, and the window that stood in for it while it was only a hover comes down with nothing left
-    // to explain (see the top of this function, which is where it used to go).
+    // The hover goes now that the pin is painted and shown: own-window pin with a visible preview
+    // places it behind the visible film host (or the pin) and defers `SW_HIDE` one frame
+    // (`schedule_deferred_preview_hide`); a preview already down cancels a pending hide and drops
+    // its layered surface (`forget_layered_surface`).
     let preview = PREVIEW_HWND.load(Ordering::SeqCst);
     let preview_up = unsafe { preview != 0 && IsWindowVisible(HWND(preview as *mut _)).as_bool() };
     if pin_is_its_own_window() && preview != 0 && preview != hwnd.0 as isize {
@@ -3011,14 +2781,12 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
     }
 
     show_pin_taskbar();
-    // The persistent `Info Panel` of Pin Mode appears with the pin it belongs to, beside the
-    // window that has just been shown and laid out.
+    // Info Panel appears with the shown/laid-out pin (`pin_info_panel::sync`).
     pin_info_panel::sync();
 
-    // What the hand's blink would be measured as, where the trace is asked for: the whole road from the
-    // box being read to the pin being on the screen, and whether this take-up is the one that made the
-    // window (the first of a run is the slowest). `preview_up` says whether there was a hover under the
-    // pin to hand over from at all.
+    // Click/hand trace (`crate::app::seam::note_a_pin_click`, written only when
+    // `RHP_HOOK_TRACE`/`RHP_PIN_TRACE` is set): box -> on-screen span, whether this take-up created
+    // the window, and whether a hover was up to hand over from (`preview_up`).
     crate::app::seam::note_a_pin_click(format!(
         "SHOW own {} created {} span {}us box {:?} preview_up {}",
         pin_is_its_own_window() as u8,
@@ -3028,85 +2796,79 @@ pub(super) unsafe fn show_pinned_window(hwnd: HWND) {
         preview_up as u8,
     ));
 
-    // **A shown engine pin puts its page back last**, whether it was shown by the restore, the
-    // taskbar's own button or a box change: the page is a window of its own that the show above
-    // does not carry, and one left behind is a band drawn over by whatever raised the pin. Every
-    // other kind is placed by the caller that knows what stands in its band (see
-    // `place_pinned_siblings`).
+    // ORDER: re-place band siblings last for engine pages and an owed PDF viewer: the show above
+    // does not carry those windows, and one left behind is covered by whatever the pin is now over.
+    // Every other kind's caller places its siblings itself (`place_pinned_siblings`).
     if engine_page_in_the_band().is_some() || the_bands_pdf_viewer_is_owed() {
         place_pinned_siblings();
     }
 }
 
-/// How long after a pick a pin keeps answering for the front of its band.
+/// How long after a pick the pin keeps answering for the front of its band; the `band_until` clock
+/// for a pick press and the band half of an arrival hold (`PinFrontOwed`).
+/// UNIT: ms, 250 (`Duration::from_millis(250)`).
 ///
-/// The pick reaches the loop from the low-level hook *before* the listing's window has seen the
-/// click, and a window is activated after the click reaches it — activation being Windows putting
-/// that window at the front of the band the pin is in. So the raise a pick makes can be undone by
-/// the click that made it, and the pin owes the front for as long as that can still happen: every
-/// tick of the grace asks whether it still stands where it was put and raises it again if it does
-/// not (see `keep_pin_at_the_front`).
+/// The pick reaches the loop from the low-level hook before the listing's window sees the click,
+/// and the listing is activated after the click reaches it. Every tick inside the grace asks
+/// whether the pin still stands over the listing and raises it again if not (`keep_pin_at_the_front`).
+/// The same clock gives back a band held for a press (`PIN_BAND_HELD`): released when this long has
+/// passed since the press, never on the foreground's word — Windows sets the foreground before
+/// raising the window it names (`give_the_band_back`). An arrival's answer clock is the longer
+/// `A_PRESS_BAND_IS_HELD_FOR`; during an arrival hold the held pin key pushes `band_until` forward
+/// each tick while down (`src/ui/preview_window/event_loop.rs`).
 ///
-/// **The grace is also the clock the hold a press takes runs on.** A press holds the band rather than
-/// taking it and giving it straight back — no activation can be put over a topmost window, so the
-/// tick the grace would answer on is a tick the user does not see — and the band goes back when this
-/// much time has passed since the press, which is the last moment that click can undo anything. Asked
-/// of the foreground instead, the release would be made on an answer Windows gives a moment before
-/// the window it names has been raised, and the raise it was waiting for would put the listing over
-/// the pin (see `PinFrontOwed` and `give_the_band_back`).
-///
-/// The tick a static pin wakes on is `STATIC_PIN_WAIT_MS`, so the grace has to be several of those
-/// rather than the few milliseconds an activation takes.
-///
-/// shortcut: a window activated later than this after a pick stays over the pin; upgrade if a
-/// listing is ever met that takes longer than this to answer a click.
+/// WHY 250 ms: the tick a static pin wakes on is `STATIC_PIN_WAIT_MS` (50 ms), so the grace spans
+/// several ticks rather than the few ms an activation takes.
+/// GOTCHA: a window activated later than this after a pick stays over the pin; raise if a listing
+/// turns out to take longer than this to answer a click.
 pub(super) const PIN_RAISE_GRACE: Duration = Duration::from_millis(250);
 
-/// How long the band a pin's take-up holds may stay held while the press that made it is still down.
+/// Longest time an arrival hold lasts: `PinFrontOwed::until` for an arrival (`the_arrival_debt_at`)
+/// and the bound on the held pin-key tick pushing `band_until` forward.
+/// UNIT: secs, 2 (`Duration::from_secs(2)`).
 ///
-/// The grace above covers a click's activation when the click is over by the time this loop reads it,
-/// and a mouse pin key is not: the press is counted on the button's own edge, and Explorer's answer to
-/// it — the row selected, the listing activated — is dispatched from Explorer's thread whenever that
-/// thread gets to it. So the take-up holds the band while the hand is still on the key and begins the
-/// grace where the hand lets go (see `the_pin_key_is_down`).
+/// WHY: `PIN_RAISE_GRACE` covers a click's activation when the click is over by the time the loop
+/// reads it, but a mouse pin key is not: Explorer's answer (row selected, listing activated) is
+/// dispatched from Explorer's thread whenever it gets to it. While the pin key is down during an
+/// arrival hold, each tick sets `band_until = now + PIN_RAISE_GRACE`, so the band is kept while the
+/// hand is on the key and its grace starts at key-up (`the_pin_key_is_down`, `a_pin_is_still_arriving`
+/// in `src/ui/preview_window/event_loop.rs`).
 ///
-/// **The bound is for the release nothing saw.** The hook clears the button's bit on the release it is
-/// given, and a release Windows never delivers — the caret taken away mid-click, a hook that was
-/// reloaded under the hand — would leave a bit standing and a pin in the topmost band for the rest of
-/// its life, with `Always On Top` off. No hand holds the pin key for this long on purpose, and a pin
-/// that stays over every program the user works in is the fault this whole hold exists to avoid, one
-/// program along.
+/// WHY bounded: a release Windows never delivers (caret taken away mid-click, hook reloaded under
+/// the hand) would leave the button bit set and the pin in the topmost band for the rest of its
+/// life with `Always On Top` off. After this long `a_pin_is_still_arriving` is false, the push
+/// stops, and `keep_pin_at_the_front` ends the debt and gives the band back at `until`.
 pub(super) const A_PRESS_BAND_IS_HELD_FOR: Duration = Duration::from_secs(2);
 
-/// Whether no press is holding the topmost band any more, asked of a debt the loop is carrying.
+/// Whether no press holds the topmost band any more: `true` when `debt` is `None` or
+/// `now >= debt.band_until`.
 ///
-/// **The band is what a press holds, and the answer can outlive it**: a debt's `band_until` is the
-/// moment a window of this app's may leave the topmost band, while its `until` is how long a click it
-/// answers can still be chased afterwards. Everything that asks *may this window be demoted* — a
-/// placement's band, the tick's own repair — asks this rather than "is a debt standing", or a band
-/// held for a click would keep the pin over every program the user works in for the whole of the
-/// answer (see `PinFrontOwed`, `band_place` and `give_the_band_back`).
+/// CONTRACT: asks `band_until` (when the band may leave the topmost band), not `until` (when the
+/// answer/debt ends); the two differ for an arrival hold and an extended pick grace (`PinFrontOwed`).
+/// Callers: the tick's following-band settle (`settle_the_following_band`), the demotion gate and
+/// the band repair (`src/ui/preview_window/event_loop.rs`). Asking `until` instead would keep the
+/// pin over every program for the whole of a click's answer.
 pub(super) fn the_band_is_nobodys(debt: Option<PinFrontOwed>, now: Instant) -> bool {
     debt.is_none_or(|owed| now >= owed.band_until)
 }
 
-/// Whether **every** window of the pin stands over `window`: the chrome, and the window that holds the
-/// band where that is another one — a film's host, or a model's.
+/// Whether every window of the pin stands over `window`: the chrome (`hwnd`) and the window that
+/// carries the pair's band (`pin_film_host::the_pin_window_that_holds_the_band` — the film/model
+/// host when the chrome is owned, else `hwnd`).
 ///
-/// **The pair is placed one window at a time**, and the two calls are not atomic: a window the Shell
-/// activates between them lands between the pair — the chrome over the listing and the picture under it,
-/// which is a pin the user reads the listing through, with a band of Explorer showing where the film
-/// should be. Asked of the chrome alone, that state answers "the pin is over the listing" and nothing
-/// ever answers for the half that is not (see `pin_film_host::place_the_pin_in_the_band` and
-/// `keep_pin_at_the_front`).
+/// CONTRACT: `true` when `window == hwnd || window == band_holder`; else `pin_stands_over(hwnd,
+/// window)` and, when the host is another window, `pin_stands_over(band_holder, window)`.
+/// WHY both: the pair is two windows placed in two steps (`place_pair_in_band_atomic` commits one
+/// HDWP transaction, falls back to two `SetWindowPos` calls), so a listing the Shell activates
+/// between them lands between chrome and picture; asking the chrome alone would read that state
+/// as "the pin is over the listing" while the picture sits behind it
+/// (`pin_film_host::place_the_pin_in_the_band`, `keep_pin_at_the_front`).
 ///
-/// **A listing that is one of the pair's own windows is nowhere to be over**, and the answer is yes
-/// for it: a take-up whose foreground was empty or this app's own names the pin as the listing it
-/// was pressed in (see `the_listing_a_take_up_was_pressed_in`), and the host stands *over* the
-/// chrome, so the walk below reads that pair as one that never came over its listing. What that
-/// cost was a chase every tick for the length of the answer, each one taking the topmost band and
-/// giving it back — 132 of them in 1.5 s of one take-up's trace, and the desktop through the band
-/// while each was in flight.
+/// GOTCHA: a listing that is one of the pair's own windows must answer `true`
+/// (`the_listing_a_take_up_was_pressed_in` names the pin when the foreground is empty or ours).
+/// The host stands above the chrome it owns, so walking from the host for the chrome would say
+/// the pair never came over its listing and chase every tick, each chase flipping the topmost
+/// band over the desktop.
 pub(super) unsafe fn the_pair_stands_over(hwnd: HWND, window: HWND) -> bool {
     let band_holder = pin_film_host::the_pin_window_that_holds_the_band(hwnd);
     if window == hwnd || window == band_holder {
@@ -3120,114 +2882,95 @@ pub(super) unsafe fn the_pair_stands_over(hwnd: HWND, window: HWND) -> bool {
     band_holder == hwnd || unsafe { pin_stands_over(band_holder, window) }
 }
 
-/// Whether an update is what brings a put-away pin back up: `Pin Mode → Update Preview → Move To Top`
-/// says an update brings the pin in front of the listing it follows, and a pin that is away has no
-/// window in any band to bring forward — so the row asks for the pin itself to come back up, and the
-/// file the update names is the window coming back rather than one held for the key (see
-/// `pin_bubble_pick` and `bring_a_put_away_pin_back`).
+/// Whether an update brings a collapsed pin back up: `pin_is_collapsed() && pin_update_enabled()
+/// && pin_update_move_to_top()` (`Pin Mode → Update Preview → Move to Top`, Follow Selection on).
 ///
-/// Asked of the pin's own state rather than of the way it was put away, because the two places a
-/// collapse can leave a pin — the round bubble on the desktop, and the window Windows minimizes
-/// into its own taskbar button — are one fact about the pin (`pin.collapsed`), and a row that
-/// reached only one of the two would be a setting the user cannot tell from one that does nothing.
-/// Asked of the pin rather than of the kind it is showing for the same reason: the row is about
-/// updates, and a pin put away is a pin the user cannot see, whichever kind it is showing.
+/// CONTRACT: both collapse targets — the round bubble on the desktop and the window minimized into
+/// its taskbar button — are the single `pin.collapsed` fact (`collapse_pin_to_at`), so the row
+/// answers any collapse, whatever kind is showing. Non-collapsed pins are not this road's (they go
+/// through `raise_pinned_preview`). Callers: the pick road in `src/ui/preview_window/event_loop.rs`
+/// (`the_pin_comes_back` -> `pin_return_owed`) and `bring_a_put_away_pin_back`.
 ///
-/// The update itself is the two rows read together: the first says the pin follows the file the user
-/// picks next, and the second only what it does about being behind — the tray greys the second out
-/// while the first is off, and a pick the switch refuses is no update, so a bubble keeps holding its
-/// file the way it always has (see `pin_update_enabled`).
+/// WHY `pin_update_enabled()` too: the tray greys `Move to Top` out while Follow Selection is off
+/// (`src/shell/tray/menus.rs::pin_menu`), and a pick the switch refuses is no update — a bubble
+/// keeps holding it (`pin_bubble_pick`).
 pub(super) fn an_update_brings_a_put_away_pin_back() -> bool {
     pin_is_collapsed() && pin_update_enabled() && pin_update_move_to_top()
 }
 
-/// Bring a put-away pin back up on the file an update names, and put it in front of the window the
-/// file was picked in: the whole of what `Pin Mode → Update Preview → Move To Top` asks of an update
-/// for a pin that is away (see `raise_pinned_preview` for the same update's answer to a pin that is
-/// up).
+/// Bring a collapsed pin back up on the file an update names and place it in front of the window
+/// the file was picked in, for `Pin Mode → Update Preview → Move to Top` (see `raise_pinned_preview`
+/// for the same row's answer to a pin that is up).
 ///
-/// **Asked where the file is on the window, never where it is picked.** An update names a file that
-/// nothing has read yet — the read and the decode are a thread's, and a window is painted from the
-/// file it holds before it is put up (see `show_pinned_window`) — so a restore answered at the pick
-/// puts the window up on the file *before* it and swaps the new one in a tick or more later, which is
-/// the flash the user sees between the two images. So `named` is the file the pin must already be
-/// showing: the loop owes the return at the pick and answers it in the take-up of the file, where the
-/// install has made the named file the pin's own and the media behind it the window's (see
-/// `install_pinned_media` and the loop's `PreviewMessage::Pin` arm). A file the pin cannot be shown
-/// puts nothing on the window, so it is no file to come back on: the pin stays away until a file it
-/// can show arrives.
+/// CONTRACT: `false` unless `an_update_brings_a_put_away_pin_back()` and
+/// `pinned_path().as_deref() == Some(named)`; else `restore_pin(&Win32PinWindow,
+/// PinRestore::Update)` then `unsafe raise_pinned_preview(pinned_window(), false)`; returns
+/// `!pin_is_collapsed()`.
 ///
-/// **The front comes second, and it is asked for of both kinds of pin.** The restore has to be
-/// first: a window that is off the screen has no place in the z-order to be raised from, and what
-/// the show leaves is the place the pin went down in — behind everything opened over it while it
-/// was away. And the raise is this door's own rather than the show's, because the show brings one
-/// of the two kinds of pin forward by itself: a pin that is a window of its own is taken into the
-/// topmost band for the moment it appears and the band is given straight back, while the kinds
-/// standing in the preview's window are put up with `HWND_TOP` — a place Windows refuses to a
-/// process the foreground window is not in, which is every update that arrives while the user is
-/// picking in the listing (see `show_pinned_window` and `put_pin_at_the_front`). For a pin of its
-/// own the ask is the same band twice in one tick, with no paint between the two calls, and that is
-/// the price of one road for both kinds rather than one that quietly comes back behind the listing.
+/// WHY the named file must already be on the window: the read/decode is a thread's, and a window
+/// painted from the file it holds before the new frame lands (`show_pinned_window`) would show the
+/// previous file first — the flash between the two images. The loop owes the return at the pick
+/// and answers it in the take-up of the file (`install_pinned_media`, the `PreviewMessage::Pin`
+/// arm in `src/ui/preview_window/event_loop.rs`), where `pinned_path()` is already `named`. A
+/// file the pin cannot show never becomes `pinned_path()`: the pin stays away and the debt waits
+/// for the next showable take-up (`pin_return_owed`, `PinSwap::Refused` in
+/// `src/ui/preview_window/event_loop.rs`).
 ///
-/// The keyboard stays in the listing the file was picked in: a pick is one step of a walk with the
-/// arrows as often as it is a click, and a restore that took the focus would end that walk at the
-/// first file. Nothing of the band is kept either — `Always On Top` is the setting's, and this is an
-/// ordinary window from here (see `PinRestore::Update`).
+/// ORDER: restore first, raise second — an off-screen window has no z-order place to be raised
+/// from, and the show leaves it where it went down. The raise is this door's own because
+/// `PinRestore::Update` takes no focus and leaves an own-window pin where the show's band flip put
+/// it: `raise_pinned_preview` flips the band for own-window pins (`take_the_band_and_give_it_back`,
+/// skipped when the pin already holds the foreground) or calls `put_pin_at_the_front` for stand-in
+/// kinds. With `Always On Top` off, an own-window pin's `show_pinned_window` already flipped the
+/// band on appearance and `raise_pinned_preview` flips it again in the same tick with no paint
+/// between — the price of one road for both kinds that does not come back behind the listing.
 ///
-/// Answers whether the pin was away and is up now, on `named`: a pin that is up is an update's own to
-/// raise and not this road's, one whose row is off is the user's to bring back, and one that is
-/// showing another file is a window that would come up on the file before it.
+/// The keyboard stays in the listing (`PinRestore::Update`); `Always On Top` is the setting's.
 pub(super) fn bring_a_put_away_pin_back(named: &Path) -> bool {
     if !an_update_brings_a_put_away_pin_back() {
         return false;
     }
 
-    // **The file the update names is the file the window must already be showing.** What a window put
-    // up before the file is on it shows is the file before it, for as long as the read and the decode
-    // take — the flash the user reported between the two images (see the top of this function). The
-    // pin's own record is what answers, rather than the caller's word: the install writes the file and
-    // the media in one breath, so a pin naming this file is a pin showing it, and a pick that arrives
-    // ahead of its own load has nothing here to come back on.
+    // The named file must already be on the window: `install_pinned_media` writes the path and the
+    // media together, so a pin naming `named` is a pin showing it; a pick ahead of its load has
+    // nothing here to come back on.
     if pinned_path().as_deref() != Some(named) {
         return false;
     }
 
     restore_pin(&Win32PinWindow, PinRestore::Update);
 
-    // Safety: asks the desktop about a window of this app's own — where it stands in the z-order,
-    // and for the band and straight back out of it — which is the pair of calls every update that
-    // finds the pin on the screen already makes.
+    // SAFETY: hwnd is this app's own pin window; `raise_pinned_preview` only reads the z-order and
+    // places it in the band the settings ask for.
     unsafe { raise_pinned_preview(pinned_window(), false) };
 
     !pin_is_collapsed()
 }
 
-/// The tray's `Restore Pin Mode` row was clicked: bring the pin that is up back over everything,
-/// whatever state it is in (see `PreviewMessage::PinRestore`).
+/// The tray's `Restore Pin Mode Window` row (`tray.pin_restore`): bring the standing pin back over
+/// everything in either state, without ending it or changing what it shows
+/// (`PreviewMessage::PinRestore`, sent by `src/shell/tray/commands/restore.rs::restore_pin_mode`).
 ///
-/// **Two states, and the row answers both**, because the row says what it says — the pin is the
-/// window the user wants to see, so it is put in front of them and given the keyboard:
+/// CONTRACT:
+/// - collapsed (`pin_is_collapsed()` — bubble or taskbar stand-in): `restore_pin(window,
+///   PinRestore::Pressed)` and return. That press road clears the collapse, hides the stand-in,
+///   shows the window on its file, restores the film host and page, and takes front + keyboard
+///   (`pin_take_focus`). A tray row is this app's own press and names the pin, so it takes this
+///   road rather than `PinRestore::Update`.
+/// - up: if `the_pin_window_is_down(hwnd)` (`Show Desktop`, hidden, or a chrome-owned pin whose
+///   host went down) -> `show_pinned_window(hwnd)`; `pin_film_host::bring_the_film_back()`;
+///   `place_pinned_siblings()`; `pin_take_focus(hwnd, window)`; then, when `!pin_always_on_top()`
+///   and `GetForegroundWindow() != hwnd`, `take_the_band_and_give_it_back` and
+///   `place_pinned_siblings()` again.
 ///
-/// - **Away as its bubble or in the taskbar.** That is a collapse, and the road back from one is the
-///   road a press on the stand-in takes: the bubble goes, the window comes back at the box it went
-///   down in, the film and the page come back with it, and the front and the caret follow (see
-///   `restore_pin` and `PinRestore::Pressed`). A row is a press of this app's own, which is the one
-///   thing that says which window the user means — so it takes that road rather than the update's.
-/// - **Up and behind, or up and out of sight.** `Show Desktop` takes the pin's own window down with
-///   every other one, and a pin whose chrome is its film host's goes down with the host: a raise of
-///   a window that is not on the screen is a window that stays where it is, so it is shown first
-///   (see `the_pin_window_is_down` and `show_pinned_window`). What is left is the front and the
-///   keyboard, which is the pair every press on the pin itself asks for (see `pin_take_focus`).
-///
-/// **Nothing here ends a pin or changes what it shows.** The file, the playhead and the box are the
-/// ones the collapse or the Hide left, and a pin that was never away is not laid out again.
+/// The file, playhead and box are what the collapse left: a pin that was never away is not laid
+/// out again.
 pub(super) fn restore_the_pin_from_the_tray(window: &dyn PinWindow) {
     if !pinned() {
         return;
     }
 
-    // Asked before anything is put back, because the restore is what takes the collapse away: a
-    // window this road put up itself is not one the collapse's own road is owed for.
+    // ORDER: read the collapse state before `restore_pin`, which clears it.
     if pin_is_collapsed() {
         restore_pin(window, PinRestore::Pressed);
         return;
@@ -3238,94 +2981,96 @@ pub(super) fn restore_the_pin_from_the_tray(window: &dyn PinWindow) {
         return;
     }
 
-    // Safety: every handle below is one of a window of this app's own, and every call on one only
-    // asks it to be up, to be placed, or to hold the keyboard.
+    // SAFETY: every handle below is this app's own window; the calls only show it, place it, or
+    // ask it to take the keyboard.
     unsafe {
         if the_pin_window_is_down(hwnd) {
             show_pinned_window(hwnd);
         }
 
-        // The film comes back live rather than as the still the Shell cached of it, whatever put
-        // the pair down (see `pin_film_host::bring_the_film_back`).
+        // Film host back live rather than the Shell's cached still (`pin_film_host::bring_the_film_back`).
         pin_film_host::bring_the_film_back();
         place_pinned_siblings();
 
         pin_take_focus(hwnd, window);
 
-        // And the front, where a window that holds the topmost band already needs nothing more: an
-        // ordinary window is brought forward by the activation above, and one the desktop refused
-        // that activation — this app's own menu held the input for too long, or the grant the row
-        // asked for was spent before the message landed — comes forward by the band, which no
-        // refusal reaches (see `take_the_band_and_give_it_back`).
+        // Front when the pin is not in the topmost band: an ordinary window is brought forward by
+        // `pin_take_focus`'s activation; if that was refused (this app's menu held input too long,
+        // or the `AllowSetForegroundWindow` grant was spent before the message landed), the band
+        // flip is not refused (`take_the_band_and_give_it_back`,
+        // `src/shell/tray/commands/restore.rs`).
         if !pin_always_on_top() && GetForegroundWindow() != hwnd {
             take_the_band_and_give_it_back(hwnd, "the tray's Restore Pin Mode row");
             place_pinned_siblings();
         }
     }
 }
-/// Put a pinned window at the top of the band it is allowed to stand in, without taking the
-/// keyboard and without moving it: what a preview update owes the user when the pin was behind the
-/// listing they picked the file in (see `Pin Mode → Update Preview → Move To Top`).
+/// Place a pinned window at the front of the band it may stand in, without taking the keyboard or
+/// moving it: `Pin Mode → Update Preview → Move to Top`'s raise for an update, a press in the
+/// listing, an arrival and the pick chase.
 ///
-/// The switch is read here rather than in the raise itself, because a press on the pin owes the
-/// raise whatever the switch says about updates (see `put_pin_at_the_front`). A pin that is put away
-/// has no window to raise and is left alone, and so is one whose row is switched off — the row's own
-/// answer for a pin that is away is to bring it back up first, which is the other door and not this
-/// one (see `bring_a_put_away_pin_back`).
+/// CONTRACT: no-op while `pin_is_collapsed()` or `!pin_update_move_to_top()` (a collapsed pin has
+/// no window; `bring_a_put_away_pin_back` brings it back first). Own-window pin: `Always On Top`
+/// -> no-op; `keep_the_band` -> place in the topmost band if not already there, then store
+/// `PIN_BAND_HELD` (ORDER: flag after placement, `band_place` reads it); else when
+/// `GetForegroundWindow() != hwnd` -> `take_the_band_and_give_it_back`; then
+/// `place_pinned_siblings()` and return. Stand-in pin: `put_pin_at_the_front(hwnd)`.
 ///
-/// **`keep_the_band` is the pick's press asking for the band to be held rather than given back**, and
-/// it is the one thing a raise can be asked for that a later window can undo. A press is read off the
-/// hook *before* the click reaches the listing, and the activation that click ends in is the listing
-/// put in front of the ordinary band — over the pin the press just raised, for as long as it takes this
-/// loop to answer, which is the flash the user sees between picking a file and the pin following it. A
-/// window in the topmost band is not one an activation can be put over, so the band is held across that
-/// one click and given back when the grace the press begins has run out — never on the foreground's word,
-/// which Windows gives before it raises the window it names (see `keep_pin_at_the_front`). Nothing of it
-/// is held past that grace, and no road that ends the grace leaves it held (see `give_the_band_back`).
+/// WHY the switch is read here: `put_pin_at_the_front` does not ask it, so a press on the pin itself
+/// (`src/ui/preview_window/pin_drag.rs::settle_pinned_press`) raises regardless of `Move to Top`,
+/// while update/arrival/chase raises honour it. Callers: `PreviewMessage::PinUpdate` and
+/// `PinPress` (`src/ui/preview_window/event_loop.rs`), `note_the_pin_arrived`,
+/// `keep_pin_at_the_front`, `bring_a_put_away_pin_back`.
 ///
-/// **Only a pin that is a window of its own has a band to hold**, so a stand-in kind's raise is the
-/// band taken and given straight back whatever `keep_the_band` says: the stand-in kinds have no window
-/// of their own to be put over the listing, and their front is this app's place for them rather than a
-/// band Windows could keep (see `put_pin_at_the_front`).
+/// `keep_the_band`: passed `true` by `PreviewMessage::PinPress`, `note_the_pin_arrived`, and
+/// `keep_pin_at_the_front` while `PIN_BAND_HELD` is set (`PreviewMessage::PinUpdate` passes
+/// `pin_front_owed.is_some()`; `bring_a_put_away_pin_back` passes `false`). A listing press is
+/// read off the hook before the click's activation reaches the listing, and an ordinary window
+/// cannot stay over that activation; the topmost band can (no activation is put over it).
+/// Own-window pins only: a stand-in ignores `keep_the_band` and goes through
+/// `put_pin_at_the_front` (following band kept there, otherwise band taken and given back).
+///
+/// INVARIANT: the held band is given back on the press's clock (`band_until`, `PIN_RAISE_GRACE`;
+/// pushed per tick while the pin key is still down during an arrival hold, bounded by
+/// `A_PRESS_BAND_IS_HELD_FOR`) and never on the foreground's word: Windows sets the foreground
+/// before raising the window it names (`keep_pin_at_the_front`, `give_the_band_back`).
+/// `PIN_BAND_HELD` is cleared by `take_the_band_and_give_it_back` and first in
+/// `give_the_band_back`, so no road that ends the grace leaves the band held.
 pub(super) unsafe fn raise_pinned_preview(hwnd: HWND, keep_the_band: bool) {
     if pin_is_collapsed() || !pin_update_move_to_top() {
         return;
     }
 
-    // **A pin that is a window of its own is brought forward the one way Windows lets it be.** The
-    // update arrives while the user is working in the listing, so the listing is the foreground window
-    // and `HWND_TOP` is refused to this process — the pin would stay exactly where it was, behind the
-    // listing it follows. The band is not refused, and it is given straight back: the pin comes over
-    // everything the update would have left it behind and is an ordinary window from then on (see
-    // `take_the_band_and_give_it_back`). Asked only where Windows has not already answered — a press
-    // that activated the pin is the pin already in front, and a band taken over it is a band the user
-    // sees change for nothing.
+    // Own-window pin: `HWND_TOP` is refused to a process without the foreground (the listing
+    // holds it), so with `Always On Top` off the band is the raise — taken and given straight back
+    // (`take_the_band_and_give_it_back`; kept there when `PIN_FOLLOWING_BAND`), or held when
+    // `keep_the_band` (press road). Skipped when the pin already holds the foreground: a band flip
+    // there is a flicker for a question Windows already answered. `Always On Top` pins keep their
+    // setting band (no-op here). `place_pinned_siblings` runs for every branch.
     if pin_is_its_own_window() {
         if !pin_always_on_top() {
             if keep_the_band {
-                // **Taken and not given back**, because the press that asks for this has a window still
-                // to come over it: the listing's activation, which no ordinary band can be kept in front
-                // of. The window is already where the user's pick is to be seen, so this is not a raise
-                // a band is owed for — it is the front kept for the one moment it can be taken away.
+                // CONTRACT: band taken and held (`PIN_BAND_HELD`), not given back: the pick's
+                // click activates the listing after this raise, and no ordinary window can stay
+                // over that activation. Placed only when the pin does not already hold the band.
                 if !window_holds_the_topmost_band(hwnd) {
-                    // The hold is the band, and it is taken as the pair's: a desktop that answers a
-                    // band as made and has not made it is asked again inside the helper (see
-                    // `pin_film_host::place_the_pin_in_the_band`).
+                    // GOTCHA: the desktop can answer `HWND_TOPMOST` without applying it; the
+                    // helper re-asks (`HWND_NOTOPMOST` then `HWND_TOPMOST`) when the pair is not
+                    // topmost (see `pin_film_host::place_the_pin_in_the_band`).
                     unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST) };
                 }
 
-                // Said out loud as well as done, because the window is placed again before the click it
-                // is held for has landed: the pick's own show asks `band_place`, and an answer from the
-                // setting alone is the band given back a few milliseconds too early (see
-                // `PIN_BAND_HELD`).
+                // ORDER: flag stored after the placement. `band_place` reads it for the pick's
+                // own show, which would otherwise put the pin back in the ordinary band before
+                // the click it is held for lands (see `PIN_BAND_HELD`).
                 PIN_BAND_HELD.store(true, Ordering::SeqCst);
             } else if GetForegroundWindow() != hwnd {
                 take_the_band_and_give_it_back(hwnd, "a preview update");
             }
         }
-        // The band is the band of every window of the pin's, so what stands in it is placed again
-        // after the raise: a page the engine draws holds the band itself and is left behind by a
-        // raise of the pin alone (see `place_pinned_siblings`).
+        // Siblings stand in the pin's band (engine page, PDF viewer, film/model) and are placed
+        // again after the raise; a page the engine draws holds its own band (see
+        // `place_pinned_siblings`).
         place_pinned_siblings();
         return;
     }
@@ -3333,60 +3078,39 @@ pub(super) unsafe fn raise_pinned_preview(hwnd: HWND, keep_the_band: bool) {
     put_pin_at_the_front(hwnd);
 }
 
-/// Put a pinned window at the front of the band it is allowed to stand in, without taking the
-/// keyboard and without moving it.
+/// Put a pinned window at the front of the band it may stand in, without taking the keyboard
+/// and without moving it.
 ///
-/// **`HWND_TOP` cannot do this, and asking for it is a call that answers nothing.** Windows will not
-/// let a window of a process that is not in the foreground stand over the window that is: the pick
-/// arrives while the user is clicking in the listing, so the listing's window is the foreground one
-/// and the place asked for is refused, leaving the pin exactly where it was. The topmost band is
-/// not subject to that — a topmost window stands over the foreground window by definition — so the
-/// raise is made there and given straight back. `HWND_NOTOPMOST` puts the window above every
-/// non-topmost window and behind the topmost ones, which is the front of exactly the band a pin
-/// that is not Always On Top belongs in, reached in a way the foreground window cannot refuse. A
-/// pin that *is* Always On Top keeps the band it is in and its raise is the one call.
+/// WHY the band: `HWND_TOP` is refused to a process not in the foreground (the pick arrives
+/// while the listing holds it), leaving the pin where it was. The topmost band is not subject to
+/// that refusal: take `HWND_TOPMOST` and give it straight back with `HWND_NOTOPMOST`, which
+/// lands the pin at the front of the ordinary band. An `Always On Top` pin already holds the
+/// band: one placement (`pin_holds_the_front`).
 ///
-/// **A press is the other caller, and the refusal above is the whole of why it is.** A press on the
-/// pin asks Windows for the foreground, and Windows refuses that to a process whose windows another
-/// window in front has put it behind — which is exactly the press that matters: the first one after
-/// the user has clicked anything else. The keyboard still arrives (`SetFocus` is refused only while
-/// the window is `WS_EX_NOACTIVATE`, see `pin_take_focus`), so the pin reads as focused while the
-/// window it is in stays behind the one that was pressed before it, and the press looks unanswered.
-/// The band-and-back raise is not refused, so it is what answers a press.
+/// A press is the other caller (`src/ui/preview_window/pin_drag.rs::settle_pinned_press`):
+/// Windows refuses `SetForegroundWindow` to a process whose windows another window has put
+/// behind, so the press would leave the pin behind. The keyboard still arrives because
+/// `pin_take_focus` clears `WS_EX_NOACTIVATE` before `SetFocus`
+/// (`src/ui/preview_window/pin_model.rs::pin_set_focusable`).
 ///
-/// The keyboard is left where the user is working, which is the half of a keyboard walk a raise that
-/// took the focus would break, and the window is left where they put it: neither call moves it.
-///
-/// What stands in the pin's band is somebody else's window and is brought along with it, so the
-/// raise is a whole preview rather than a caption over whatever happened to be behind it.
+/// The keyboard is not taken and the window is not moved: every placement uses
+/// `SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE`. Siblings in the pin's band are placed again after
+/// the raise (`place_pinned_siblings`).
 pub(super) unsafe fn put_pin_at_the_front(hwnd: HWND) {
     note_the_place(hwnd, "raise");
-    // **A pin that is a window and already holds the foreground is in front.** The press that asks
-    // for this has activated the window it landed on, and a window Windows has activated is the one
-    // in front of the ordinary band: taking the topmost band and giving it back would be a second
-    // answer to a question already answered, and the band it took is a flicker the user sees.
-    //
-    // A pin that is a window and does *not* hold the foreground is the case this whole road exists
-    // for, and it is the ordinary one: a pick or a preview update arrives while the user is clicking
-    // in the listing, so the listing is the foreground window and the pin is what is to be brought in
-    // front of it (see `raise_pinned_preview`). Asking about the foreground rather than about the kind
-    // of window is what makes both roads right with one question.
-    // **A pin that is a window is left to Windows** - activated by the press that lands on it, and
-    // with no band to take here for it: a press that lands on the pin is the pin already in front, and a
-    // press that names no file is answered by the lowering rather than by this road (see
-    // `lower_pinned_preview`). Everything below is the stand-in the kinds still standing in the preview's
-    // window need, because a window the Shell does not own is never raised by a click.
+    // Own-window pin: left to Windows — a press on it activates it, and a press that names no
+    // file is answered by the lowering, not here (see `lower_pinned_preview`). Exception below: a
+    // running engine page stands in front of the pin, so the press lands on the page. Everything
+    // after this branch is for stand-in kinds drawn in the preview's window, which the Shell
+    // never raises on a click.
     if pin_is_its_own_window() {
-        // **A press on a running page is a press on the page, and the page is a window of its own in
-        // front of the pin.** Windows activates the pin from that click, but with `Always On Top` off the
-        // pair is behind whatever was in front, and the pin comes forward only by the band a process
-        // without the foreground can take (see `take_the_band_and_give_it_back`). The page is then placed
-        // last so it ends above the raised pin, which is the only order that leaves both the chrome and
-        // the page on top.
-        //
-        // **Every other own-window kind is left to Windows**: the press that lands on it activates it, and a
-        // page the pin draws is the pin's own point to win (see `a_running_page_holds_the_band`,
-        // `paint::a_pages_band_is_hit_testable`).
+        // Running page: Windows activates the pin on the click, but with `Always On Top` off the
+        // pair can stay behind the foreground, so the pin comes forward only by the band flip a
+        // process without the foreground can make (`take_the_band_and_give_it_back`). Skipped when
+        // the pin already holds the foreground (the click already raised it). Every other
+        // own-window kind is left to Windows: a page the pin draws is the pin's own point to win
+        // (see `a_running_page_holds_the_band`,
+        // `src/ui/preview_window/paint.rs::a_pages_band_is_hit_testable`).
         if a_running_page_holds_the_band() && !pin_always_on_top() && GetForegroundWindow() != hwnd
         {
             note_the_place(
@@ -3398,23 +3122,20 @@ pub(super) unsafe fn put_pin_at_the_front(hwnd: HWND) {
             note_the_place(hwnd, "raise: left to Windows, a press activated it");
         }
 
-        // What stands in this window's band is placed again after the raise: a page that runs is a window
-        // of its own in front of the pin, so raising the pin alone leaves the page where it was — over the
-        // listing, or under the window that has just gone over both (see `place_pinned_siblings`).
+        // A running page is a window of its own in front of the pin; placing siblings after the
+        // raise puts the page back above the pin — the only order leaving chrome and page both on
+        // top (see `place_pinned_siblings`).
         place_pinned_siblings();
         return;
     }
 
-    // A pin that owes the front *holds* the topmost band rather than taking it and giving it back:
-    // the band is the half of this that the listing's activation cannot undo, and it is kept until
-    // the user's own press gives it back (see `pin_holds_the_front`, `lower_pinned_preview`). What
-    // stands in the pin's band is put in it too, in the order `place_pinned_siblings` asks for.
-    //
-    // **A pin that follows the listing holds it the same way**, and for the same half: a band taken
-    // and given straight back leaves an ordinary window, which the tooltip Everything draws over a
-    // row's text — that program's own topmost popup — and the activation the click ends in are both
-    // put over a tick later (see `pin_holds_the_band_to_follow`). The decision is written down here
-    // rather than asked again by every placement in between (see `PIN_FOLLOWING_BAND`).
+    // Stand-in pin (drawn in the preview's window). `pin_holds_the_front()` =
+    // `pinned() && (pin_always_on_top() || PIN_FOLLOWING_BAND)`: it keeps the topmost band
+    // instead of taking and giving it back.
+    // Following the listing: latch `PIN_FOLLOWING_BAND` here so every placement until the tick
+    // gives it back asks the band (`band_place`); a band given straight back is an ordinary
+    // window that Everything's topmost tooltip and the click's activation cover a tick later
+    // (see `pin_holds_the_band_to_follow` and `settle_the_following_band`).
     if pin_holds_the_band_to_follow() {
         PIN_FOLLOWING_BAND.store(true, Ordering::SeqCst);
     }
@@ -3426,15 +3147,15 @@ pub(super) unsafe fn put_pin_at_the_front(hwnd: HWND) {
         return;
     }
 
-    // Taken and given straight back: the band is the only way to the front of the ordinary one for a
-    // window this process cannot ask the foreground for (see `take_the_band_and_give_it_back`).
+    // Ordinary band: the band is the only way to the front of it for a process without the
+    // foreground (see `take_the_band_and_give_it_back`).
     note_the_place(hwnd, "raise: the band taken and given back");
     take_the_band_and_give_it_back(hwnd, "a press");
     place_pinned_siblings();
 }
 
-/// Say where a pin was put and why, where `RHP_SEAM_TRACE` asks for it: a raise and a lowering are two
-/// windows' order, and the reason one did **not** happen is the half of it nothing else writes down (see
+/// Trace where a pin was placed, or why it was not, to stderr (`seam: pin <hwnd> <what>`) when
+/// `RHP_SEAM_TRACE` is set. The reason a placement did not happen is recorded nowhere else (see
 /// `put_pin_at_the_front` and `lower_pinned_preview`).
 fn note_the_place(hwnd: HWND, what: &str) {
     if std::env::var_os("RHP_SEAM_TRACE").is_some() {
@@ -3445,57 +3166,42 @@ fn note_the_place(hwnd: HWND, what: &str) {
 /// Put a pinned window back where the user's own clicks had it: behind the window the press was
 /// made in, and out of the topmost band a pin that owes the front stands in.
 ///
-/// The window the press was made in is handed in as the place to go behind, rather than a band:
-/// `HWND_NOTOPMOST` would put the pin at the top of the ordinary band, which is where the window it
-/// is to go behind already is, so the place is the one directly below the window the press landed
-/// in. That window and not the foreground one, which is still the window the user came from while
-/// the click that made the press has not been dispatched yet — and a pin put behind the window the
-/// user came from is a pin left over the one they are looking at. `window` is handed in rather than
-/// read here for the same reason `keep_pin_at_the_front` takes it: the caller knows the moment the
-/// press was read, and a test can name a window of its own. An invalid window is no place at all:
-/// the band is still taken away.
+/// `window` is the press's window, handed in rather than read: the caller knows the moment the
+/// press was read, and a test can name its own window. `HWND_NOTOPMOST` alone would put the pin
+/// at the front of the ordinary band, over the window it must go behind, so the pin is placed
+/// directly below `window`. An invalid window is no place to go behind, but a pin in the topmost
+/// band still gives the band back (see below).
 ///
-/// **The band is left before the place is asked for.** A topmost window cannot be put under an
-/// ordinary one, so a pin that holds the topmost band is first put back in the ordinary band and
-/// only then placed below the window. `HWND_NOTOPMOST` alone would be the pin coming back to the
-/// front of the ordinary band, which is over the very window it is to go behind.
+/// ORDER: band first, then place. A topmost window cannot be put under an ordinary one, so a pin
+/// holding the topmost band is first put back in the ordinary band and only then placed below
+/// `window`.
 ///
-/// A pin that is Always On Top has no ordinary band to go back to and keeps the one it is in, and
-/// a collapsed pin is in no band at all: both are left alone. **`Move To Top` has no say here**:
-/// that row only asks whether an update raises the pin, and a pin with it off is an ordinary window
-/// that still goes behind the window a press landed in (see `a_pin_follows_the_listings_picks` for
-/// the press road's half of the same setting). So is a pin that already stands behind the window,
-/// and one whose window is the pin itself — a press on the pin is not a press in the listing.
+/// Left alone: a collapsed pin (no band), an `Always On Top` pin (its band is the setting's), a
+/// window equal to the pin itself (a press on the pin is not a press in the listing), and a pin
+/// already behind `window` when it holds no band. `Move To Top` is not asked: that row governs
+/// whether an update raises the pin, and a pin with it off still goes behind the press's window
+/// (see `a_pin_follows_the_listings_picks` for the press road's use of the same setting).
 ///
-/// What stands in the pin's band is somebody else's window — a film, or a page the engine draws
-/// in — and it goes under the pin rather than staying where it was: a window left over the listing
-/// is the pin's picture floating over it with no caption, and one the band is being taken from is
-/// the same window over the listing the pin just went behind. A film is moved by the placement that
-/// already inserts it below the pin (see `player_insert_after`), and is taken out of the topmost
-/// band first where it holds one; a page is put there here as well, because the engine's own
-/// placement is a message away and a page left in front of the listing for the length of it is the
-/// picture floating over the window the pin went behind. **A page is put in front of the pin rather
-/// than behind it**, so the window it goes under is the same one the pin went under and not the pin
-/// itself (see `Host::put_window`). The next raise puts both where the band asks for them again
-/// (see `place_pinned_siblings`).
+/// What stands in the pin's band goes under the pin too: a film is placed by
+/// `place_pinned_siblings` / `player_insert_after` after being taken out of the topmost band if
+/// it held one; an engine page is taken out of the band and inserted below the same `place`
+/// window (above the pin, not below it: a browser surface behind a layered window composites
+/// black; see `src/engines/webview_preview/host.rs::Host::put_window`). The next raise puts both
+/// back where the band asks (`place_pinned_siblings`).
 pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
-    // **A pin that is a window of its own is put behind by this road too, and here is why the Shell
-    // cannot be the one to do it.** The Shell puts an ordinary window behind the one a click activates,
-    // but a click in the window that is *already* active reorders nothing — and Explorer is the
-    // foreground window while the user works in it, so a press on its toolbar, its tree or the gap
-    // between its rows left the pin standing over the listing it follows. The press names no file, and
-    // the pin goes behind the window it was made in. That is recoverable rather than final: the pin's
-    // own window is one a click may activate, so a click on the pin brings it back (see
-    // `pin_set_focusable`).
-    // **A press that named no file ends the band a press took**, and the pin goes behind the window it
-    // was made in exactly as one that follows nothing: with `Always On Top` off, a pin over the listing
-    // the user is working in is the one thing the setting must never mean, and this press is the road
-    // that says so. What is kept here is the setting's band alone (see `pin_holds_the_band_to_follow` and
-    // `settle_the_following_band`, which is the same band given back on the press's own clock).
-    // **`Move To Top` is not asked here**: the press road already keeps a file press in a followed
-    // listing from asking for a lowering (`PIN_FOLLOWS_THE_LISTING` is about `Update Preview`), and a
-    // press that named no file or landed outside that listing lowers an ordinary pin whatever the row
-    // says (see `a_pin_follows_the_listings_picks`).
+    // Why this road handles own-window pins too: the Shell puts an ordinary window behind the one
+    // a click activates, but a click in the already-active window reorders nothing. Explorer is
+    // the foreground window while the user works in it, so a press on its toolbar, tree or row
+    // gap left the pin standing over the listing. The pin's own window is activatable, so a click
+    // on the pin brings it back (see `src/ui/preview_window/pin_model.rs::pin_set_focusable`).
+    // A press that named no file ends the band a press took: with `Always On Top` off, a pin over
+    // the listing the user is working in is what the setting must never mean. `Always On Top`
+    // keeps its setting band (early return above); `PIN_FOLLOWING_BAND` is cleared below and the
+    // tick gives the following band back on the press's own clock (`settle_the_following_band`).
+    // `Move To Top` is not asked here: the press road keeps a file press in a followed listing
+    // from lowering (`PIN_FOLLOWS_THE_LISTING` in `src/app/seam.rs` is about `Update Preview`),
+    // while a press that named no file or landed outside that listing lowers an ordinary pin
+    // whatever the row says (see `a_pin_follows_the_listings_picks`).
     if pin_is_collapsed() || pin_always_on_top() {
         note_the_place(hwnd, "lower: kept where it is by the settings and its box");
         return;
@@ -3508,23 +3214,21 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
         return;
     }
 
-    // **The window a press was made in is the frame the press landed in.** A click inside a listing
-    // is a click on a child of it, and a placement asked to put a window behind a child is a call the
-    // desktop does nothing with — the pin stayed over the listing the press was made in, which is the
-    // fault this road exists to answer (see `window_classes::the_frame_of`).
+    // GOTCHA: a press inside a listing lands on a child (tree, rows, toolbar); placing the pin
+    // behind a child is a no-op. Map to the frame first (`src/shell/window_classes.rs::the_frame_of`;
+    // an invalid handle returns itself).
     let window = crate::shell::window_classes::the_frame_of(window);
 
-    // A band held for a press is given back by this road whatever comes of the lowering, because a press
-    // that named no file has ended the answer the band was kept for — and every placement after it asks
-    // the setting again (see `PIN_BAND_HELD`).
+    // ORDER: `PIN_BAND_HELD` cleared here, after the collapsed / `Always On Top` /
+    // `window == hwnd` early returns and before any placement or `PIN_FRONT_OWED` decision below:
+    // a press that named no file ends the hold, and every later placement asks the setting again.
     PIN_BAND_HELD.store(false, Ordering::SeqCst);
 
     let topmost = window_holds_the_topmost_band(hwnd);
 
-    // A topmost window — the taskbar, a tooltip, another app's own band window — is not a place to
-    // go behind: a pin put under the taskbar is a pin over every ordinary window, which is the
-    // listing it was meant to go behind. The window to go behind is then the front-most ordinary
-    // one, which is the window the user is working in.
+    // A topmost window (taskbar, tooltip, another app's band window) is no place to go behind: a
+    // pin under the taskbar is still over every ordinary window, including the listing. Go behind
+    // the front-most ordinary window instead (`front_ordinary_window`).
     let pressed_topmost = !window.is_invalid() && window_holds_the_topmost_band(window);
     let place = if pressed_topmost {
         front_ordinary_window(hwnd)
@@ -3533,15 +3237,15 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
     };
 
     if !topmost && !pressed_topmost && (place.is_invalid() || !pin_stands_over(hwnd, place)) {
-        // Already behind it, or with no window to go behind at all: there is no band to give back,
-        // and asking for the front of the ordinary one would be the pin coming back over the
-        // listing by the road this is meant to take it away by.
+        // Already behind it, or no window to go behind at all: there is no band to give back, and
+        // requesting the front of the ordinary band would put the pin back over the listing.
         //
-        // **No window is the desktop's, and it is no place.** The tick hands it in as no window rather
-        // than as the desktop's own handle, whose bottom is below the wallpaper: a pin put there is a pin
-        // nobody can click back (see `event_loop`). So the press asks for nothing that is about a place,
-        // and the front a pick owed ends here instead — a front left owed is a grace ticking to undo a
-        // press that has already been answered.
+        // GOTCHA: a desktop press is handed in as a null `HWND`, not the desktop handle: the
+        // desktop sits below the wallpaper, so a pin put behind it cannot be clicked back. The
+        // callers map `Progman`/`WorkerW` to null (`PreviewMessage::PinNoPick` arm and the
+        // `take_the_pin_behind_ask` road in `src/ui/preview_window/event_loop.rs`).
+        // `PIN_FRONT_OWED` is cleared here too: a front left owed would tick a grace to undo a
+        // press already answered.
         PIN_FRONT_OWED.store(false, Ordering::SeqCst);
         note_the_place(hwnd, "lower: already behind it, or no window to go behind");
         return;
@@ -3549,10 +3253,9 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
 
     PIN_FRONT_OWED.store(false, Ordering::SeqCst);
     note_the_place(hwnd, "lower: going behind the window the user is in");
-    // The band is left before the place is asked for, and both are asked of the window of the pair
-    // that holds it: Windows carries the chrome with the host that owns it, so a pin put behind this
-    // window is the film and the chrome together rather than a chrome behind it and a film over it
-    // (see `pin_film_host::place_the_pin_in_the_band`).
+    // ORDER: band before place. Both are asked of the pair's band-holding window: Windows carries
+    // owned chrome with its host, so the film and chrome move together (see
+    // `pin_film_host::place_the_pin_in_the_band`).
     if topmost {
         unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST) };
     }
@@ -3567,10 +3270,9 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
         .and_then(|media| media.as_ref().map(|media| media.media_type));
     match kind {
         Some(MediaType::Video) => {
-            // A film that held the topmost band — the player's own `--ontop`, or the band the pin
-            // owed — is taken out of it before it is put under the pin: the place below an ordinary
-            // pin has no topmost window in it, and a film left in the band is the picture floating
-            // over the listing the pin just went behind.
+            // A film holding the topmost band (player `--ontop`, or the band the pin owed) is
+            // taken out first: the place below an ordinary pin has no topmost window in it, and a
+            // film left in the band floats over the listing the pin went behind.
             let film = VIDEO_HWND.load(Ordering::SeqCst);
             if film != 0 {
                 let film = HWND(film as *mut _);
@@ -3604,11 +3306,11 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
                 }
-                // Below the same window the pin went below, and asked for after it: inserting a
-                // window directly below `place` puts it directly above the pin, which is where a
-                // page stands. Below the *pin* would be the page blended through the band's hole —
-                // the black a browser's surface pays for standing behind a layered window (see
-                // `Host::put_window`).
+                // Below the same window the pin went below, asked after it, and only when `place`
+                // is valid: inserting a window directly below `place` puts it directly above the
+                // pin, where a page stands. Below the pin instead would blend the browser surface
+                // through the band's hole (black; see
+                // `src/engines/webview_preview/host.rs::Host::put_window`).
                 if !place.is_invalid() {
                     let _ = SetWindowPos(
                         page,
@@ -3626,83 +3328,75 @@ pub(super) unsafe fn lower_pinned_preview(hwnd: HWND, window: HWND) {
     }
 }
 
-/// The pick a pin still owes the front for: when its grace runs out, and the listing the click that
-/// made it was in.
+/// The front a pin still owes after a pick, take-up or restore: when the answer stops being owed
+/// (`until`), when the band the press took goes back (`band_until`), the listing the click was
+/// made in, and whether this debt carries an arrival hold.
 ///
-/// The listing travels with the grace rather than being read off the foreground on the tick, because
-/// the two are different windows and the answer is about the first one. The foreground is whatever
-/// the user has just moved to: another program where they went elsewhere, another folder window
-/// where they picked a second listing — and a pin raised over either is a pin with `Always On Top`
-/// off standing over a window the user chose, which is user story 10 exactly. Read where the press
-/// is, the window is the one the click landed in, and the click is what the raise answers for (see
-/// `PIN_RAISE_GRACE` and `keep_pin_at_the_front`).
+/// WHY the listing travels with the debt: the foreground on a later tick is whatever the user
+/// moved to (another program, another folder window), and a pin raised over a window the user
+/// chose is what `Always On Top` off must never do. The listing is the window the click landed
+/// in, recorded where the press was read (see `PIN_RAISE_GRACE` and `keep_pin_at_the_front`).
 ///
-/// **The band the press holds while this is owed is the grace's to give back, not the answer's.**
-/// What is owed is a front, and with the listing's activation still on its way the band is the only
-/// place a front can be kept; so the pick holds it, every road that ends the answer gives it back,
-/// and no road that ends it leaves it held (see `give_the_band_back`). The band's own deadline is the
-/// press's and is never extended, so a file that outlasts this grace is answered by a pin that is no
-/// longer over every program the user works in.
+/// CONTRACT: the band is the press's to give back, not the answer's. With the listing's
+/// activation still on its way, the band is the only place a front can be kept; the roads that
+/// end the debt in `keep_pin_at_the_front` release it through `give_the_band_back`, and a
+/// no-file press clears the debt and lowers through `lower_pinned_preview`.
+/// `extend_pin_front_owed` moves `until` only; `band_until` is moved only by the held pin-key
+/// tick during an arrival hold (`src/ui/preview_window/event_loop.rs`).
 #[derive(Clone, Copy)]
 pub(super) struct PinFrontOwed {
-    /// When the answer is no longer owed: set by the press, and moved on by every update that reaches
-    /// the window late (see `extend_pin_front_owed`).
+    /// When the answer stops being owed: press time + `PIN_RAISE_GRACE` for a pick, + the long
+    /// `A_PRESS_BAND_IS_HELD_FOR` for an arrival; moved on (max) by `extend_pin_front_owed`.
     pub(super) until: Instant,
-    /// When the band the press took goes back: set by the press too, and **never moved on**. A file's
-    /// read can outlast the grace it was picked in, and the answer owes the pin a front for as long as
-    /// that takes — but the band is the answer's answer, not the file's, and a hold that followed the
-    /// hand through a folder would be the pin over every program the user works in for as long as they
-    /// kept stepping (see `keep_pin_at_the_front` and `give_the_band_back`).
+    /// When the band the press took goes back: set with the press, `PIN_RAISE_GRACE` ahead of it
+    /// (an arrival also starts here, not on `until`). Never moved by `extend_pin_front_owed`; the
+    /// held pin-key tick pushes it forward during an arrival hold only (`the_pin_key_is_down` in
+    /// `src/ui/preview_window/event_loop.rs`). A file's read may outlast the grace, and the answer
+    /// keeps chasing after the band is gone, but the band never follows the hand through a folder
+    /// (see `keep_pin_at_the_front` and `give_the_band_back`).
     pub(super) band_until: Instant,
     pub(super) listing: HWND,
-    /// Whether this debt is the hold an arriving pin begins — the long clock of
-    /// `A_PRESS_BAND_IS_HELD_FOR` — rather than a pick's own grace (see `the_arrival_debt_at`).
-    ///
-    /// A pick's press never shortens the arrival hold while it runs: the press that raised
-    /// the pin and the pick it follows can share one hand (see `the_picks_press_debt_at`).
-    /// A press that names no file ends it like any other debt, so the pin goes behind the
-    /// listing the press was made in (see `PreviewMessage::PinNoPick`).
+    /// Whether this debt carries an arrival hold (long `until` = `A_PRESS_BAND_IS_HELD_FOR`)
+    /// rather than a pick's own grace; see
+    /// `src/ui/preview_window/event_loop.rs::the_arrival_debt_at` and `the_picks_press_debt_at`.
+    /// A pick's press never shortens a live arrival hold: `until` keeps the larger value and
+    /// `arriving` stays true (`the_picks_press_debt_at`). A press naming no file ends it like any
+    /// other debt, so the pin goes behind the press's window (`PreviewMessage::PinNoPick`).
     pub(super) arriving: bool,
 }
 
-/// Ask the grace a pick began to last another `PIN_RAISE_GRACE` from now, where the file it was
-/// raised for has only just reached the window: the read and the decode can outlast the grace the
-/// press began, and the click that answers for the listing may still be on its way (see
-/// `keep_pin_at_the_front`).
+/// Extend an owed grace to at least `PIN_RAISE_GRACE` from now: a late file reaches the window
+/// after the grace the press began, and the click answering for the listing may still be on its
+/// way (see `keep_pin_at_the_front`).
 ///
-/// A grace that is not owed is not begun here. An update with no press behind it — a file walked to
-/// with the keys, a hover where `Pin Mode → Update Preview → On Hover` asks for one — is a pick no
-/// click is to undo, and the raise the update makes stands on its own.
+/// CONTRACT: no debt -> nothing begun. An update with no press behind it (keys, hover) is a pick
+/// no click can undo, and its raise stands on its own.
 ///
-/// **The answer is extended and the band the press held is not.** What a late file asks for is another
-/// grace to be answered in; the front the press kept belongs to the click, and letting an update move it
-/// would make the pin over every program the user works in for as long as files kept being stepped
+/// WHY only `until`: the answer is extended; the band the press held is not. Moving the band's
+/// deadline with each file would hold the pin over every program while files keep being stepped
 /// through (see `PinFrontOwed`).
 pub(super) fn extend_pin_front_owed(owed: &mut Option<PinFrontOwed>) {
     if let Some(owed) = owed.as_mut() {
-        // **A clock is only ever moved on.** An arrival's `until` is the long hold of
-        // `A_PRESS_BAND_IS_HELD_FOR`, and a file that lands while it runs must not cut it down to a
-        // pick's grace: the click the hold answers for can still be on its way (see `PinFrontOwed`).
+        // GOTCHA: max, never overwrite. An arrival's `until` is the long `A_PRESS_BAND_IS_HELD_FOR`
+        // hold, and a file landing while it runs must not cut it down to a pick's grace: the click
+        // it answers for may still be on its way (see `PinFrontOwed`).
         owed.until = owed.until.max(Instant::now() + PIN_RAISE_GRACE);
     }
 }
 
-/// The window a pin's take-up was pressed in, as far as Windows will say: the foreground window when that
-/// is somebody else's, and the pin's own when it is not.
+/// The window a pin's take-up was pressed in, as far as Windows will say: the foreground window
+/// when that is somebody else's, else the pin's own.
 ///
-/// **Why the foreground is not read directly.** A take-up's press is read the instant the hook sees it, and
-/// the listing is mid-activation at that instant: a mouse press on a row leaves Explorer with *no*
-/// foreground window at all for a moment, which is a handle nothing can walk from. Armed on that, the debt
-/// the take-up owes is one `keep_pin_at_the_front` drops on its first tick as a listing that is no longer a
-/// window — the band goes back ahead of the very activation it was taken for, and the pin lands under the
-/// listing it was just taken up over. Measured over seven take-ups of one session: the four whose press was
-/// read with no foreground window at all landed behind, and the three whose press was read with
-/// `CabinetWClass` in hand stayed in front — the same file, the same listing, one race.
+/// GOTCHA: the foreground cannot be used raw. A take-up's press is read the instant the hook
+/// sees it, while the listing is mid-activation: a mouse press on a row can leave Explorer with
+/// no foreground window (`GetForegroundWindow()` null) for a moment. A debt armed with that null
+/// listing is dropped on `keep_pin_at_the_front`'s first tick (`!IsWindow(listing)`), releasing
+/// the band before the activation lands and leaving the pin behind the listing.
 ///
-/// **The pin's own window stands in for a listing nothing named.** `where_the_band_goes_back` reads it as
-/// nowhere else to go, so the band goes back to the front of the ordinary one — which is where a pin that has
-/// just come up belongs — and the walk has no listing to chase through, so nothing is raised over a window
-/// the press was not made in (see `PinFrontOwed`).
+/// CONTRACT: the pin itself stands in for a listing nothing named. `where_the_band_goes_back`
+/// treats `foreground == pinned_window()` as nowhere else to go, so the band returns to the
+/// front of the ordinary band, and `the_pair_stands_over` reads `listing == hwnd` as true, so no
+/// chase raises over a window the press was not made in (see `PinFrontOwed`).
 pub(super) fn the_listing_a_take_up_was_pressed_in(pin: HWND) -> HWND {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_invalid() || unsafe { foreground_is_ours(foreground) } {
@@ -3712,17 +3406,16 @@ pub(super) fn the_listing_a_take_up_was_pressed_in(pin: HWND) -> HWND {
     }
 }
 
-/// Answer, on each tick of the grace a pick began, for the front of the pin's band: hold the band a pick's
-/// press took until the grace it began has run out, and leave the pin where the answer belongs when it does
-/// — over the listing the click was made in, or behind the window the user moved to instead (see
-/// `PIN_RAISE_GRACE`, `where_the_band_goes_back` and `give_the_band_back`).
+/// Per-tick answer for the front a pick's press owes: hold the band the press took until its
+/// grace runs out, then leave the pin over the listing the click was made in or behind the
+/// window the user moved to (see `PIN_RAISE_GRACE`, `where_the_band_goes_back` and
+/// `give_the_band_back`).
 ///
-/// Nothing is asked once the grace has run out, and nothing of a pin that already stands where it was put — a
-/// tick costs the walk from that listing up to the pin and no more, which is a handful of calls rather than a
-/// reorder of the desktop. The listing is the one the owed answer carries rather than one read here, so the
-/// walk is asked of windows a test can make (see `PinFrontOwed`) — and `foreground` is the window the user is
-/// in, handed in for the same reason: a test process cannot make its own window the foreground, and the
-/// question the release is made on is whether that window is the listing.
+/// CONTRACT: no raise is made once the debt is dropped (`*owed = None`) or the pair already
+/// stands over the listing; a tick costs one `the_pair_stands_over` walk. `listing` comes
+/// from the debt and `foreground` is handed in because a test process cannot make its own
+/// window the foreground; the release question is whether `foreground` is the listing (see
+/// `PinFrontOwed`).
 pub(super) unsafe fn keep_pin_at_the_front(
     hwnd: HWND,
     owed: &mut Option<PinFrontOwed>,
@@ -3739,95 +3432,79 @@ pub(super) unsafe fn keep_pin_at_the_front(
         return;
     };
 
-    // **Nothing of the answer outlives the click.** What is owed here is the front of one pick: the band
-    // is held across the click that made it and given back on the press's own clock, never past the grace,
-    // and once the grace has run out — or a press that named no file has given the front back — nothing
-    // asks again (see `PIN_FRONT_OWED`, `raise_pinned_preview` and `give_the_band_back`).
+    // Nothing of the answer outlives the click: the band is held across the click that made the
+    // pick and released on the press's clock; once the grace runs out, or `PIN_FRONT_OWED` was
+    // cleared by a press naming no file, the debt is dropped (see `PIN_FRONT_OWED`,
+    // `raise_pinned_preview` and `give_the_band_back`).
     //
-    // **The chase is what is left of the grace once the band is out of it.** A raise is made where the
-    // pick arrives and the click that made it reaches the listing *after* that: the window the click
-    // landed in is activated a moment later, which is that window put over the pin again. A pin that is a
-    // window of its own is over it from that raise until `band_until` — the band leaves no window above it
-    // to be activated over (see `PIN_BAND_HELD`) — so the chase is the stand-in kinds' answer, and the
-    // answer of a real pin whose band was given back ahead of its clock (see
-    // `a_pick_chases_the_listing_when_the_activation_lands_after_its_raise`). Every raise the chase makes
-    // keeps the band only if one is still held, and takes and gives it back otherwise.
+    // The chase: the click reaches the listing after the pick's raise, and activating it puts the
+    // listing over the pin again. A pin of its own is over it from the raise until `band_until`
+    // (the band leaves no window above it to activate over; see `PIN_BAND_HELD`), so the chase
+    // covers stand-in kinds and own-window pins whose band was released early (see
+    // `a_pick_chases_the_listing_when_the_activation_lands_after_its_raise`). An own-window pin's
+    // chase passes `PIN_BAND_HELD` as `keep_the_band`, so it keeps the band only while one is
+    // still held and otherwise takes and gives it back; a stand-in goes through
+    // `put_pin_at_the_front`.
     //
-    // A pin that no longer owes the front has given it back: a press that named no file is the
-    // pin's own answer, and a raise here would be the grace putting it back over the listing the
-    // press just took it behind — the pin fighting the hand that moved it. That road's raise goes behind
-    // the window the user is in whether or not it is the listing, which is the one thing it differs in
-    // from every other road out of the grace (see `where_the_band_goes_back`).
+    // `PIN_FRONT_OWED` false means the front was given back (a press that named no file): a raise
+    // here would fight the hand that moved the pin. That road hands `foreground` straight to
+    // `give_the_band_back` as the window to go behind whether or not it is the listing, unlike
+    // every other release here (`where_the_band_goes_back`).
     //
-    // **The debt is what is asked, not the band.** A pick arms `PIN_FRONT_OWED` and a press that names
-    // no file clears it, and that flag is the whole of the promise this grace is; the band is the
-    // setting's and answers "no" with `Always On Top` off, which is every pin this grace exists for.
-    // Asked of the band, the grace ended on its first tick and the click that made the pick — reaching
-    // the listing *after* the raise, and activating it — was left to undo the pin's answer: the pin
-    // went back behind the listing it had just been raised over, which is the fault the user reported
-    // twice ("we have the same problem just like in fake windows").
+    // WHY the debt flag is asked and not the band: `PIN_FRONT_OWED` is the whole promise of the
+    // grace (set by `arm_pin_to_the_front`, cleared by a no-file press). The band is the
+    // setting's and answers no with `Always On Top` off — every pin this grace exists for — so
+    // asking it ended the grace on its first tick and let the click's activation undo the raise
+    // (pin behind the listing it was just raised over).
     if !PIN_FRONT_OWED.load(Ordering::SeqCst) {
         *owed = None;
         give_the_band_back(hwnd, foreground);
         return;
     }
 
-    // A grace that has run out, and one whose listing is no longer a window, are both answers this debt
-    // has nothing left to ask for — and a band held for it is given back here rather than left to the
-    // tick's own repair, since the repair has no way of knowing where the user is (see
-    // `give_the_band_back`).
+    // Grace expired: nothing left to ask; the band is given back here rather than left to the
+    // tick's own repair, which cannot know where the user is (see `give_the_band_back`).
     if now >= until {
         *owed = None;
         give_the_band_back(hwnd, where_the_band_goes_back(foreground, listing));
         return;
     }
 
-    // A listing that is no longer a window is a pick nothing more can happen to: the folder was
-    // closed inside the grace, and the activation that was to land is gone with it. So the debt goes
-    // with the window. The walk cannot answer for it either — `pin_stands_over` reads a window that
-    // is gone as one the pin does not stand over, since nothing above it ever reaches the pin — and
-    // asking it would raise the pin over whatever window the user had moved to instead, which is the
-    // one thing `Always On Top` off must never do (see `PinFrontOwed`).
+    // Listing gone (folder closed inside the grace): the debt ends with it. `pin_stands_over` and
+    // `the_pair_stands_over` return true for an invalid window, so the walk would never answer
+    // for it; ending here also releases the band now rather than waiting for `until`, behind the
+    // foreground when the user moved on (`give_the_band_back`).
     if !IsWindow(listing).as_bool() {
         *owed = None;
         give_the_band_back(hwnd, where_the_band_goes_back(foreground, listing));
         return;
     }
 
-    // **The band goes back on the press's clock, and nowhere else.** The last moment the click that made
-    // the pick can undo anything is a moment the press's grace covers, and asking the foreground whether
-    // the click has landed is a question Windows answers a moment too early: the activation sets the
-    // foreground before the window it names has been raised, so a release made on that answer could be
-    // undone by the raise it was waiting for — Explorer over the pin, which is the flash this exists to
-    // keep from being possible at all (see `PIN_BAND_HELD`).
+    // The band goes back on the press's clock, not on the foreground's word: Windows sets the
+    // foreground before raising the window it names, so a release made on that answer could be
+    // undone by the raise it was waiting for — Explorer over the pin, the flash this prevents
+    // (see `PIN_BAND_HELD`).
     //
-    // What is left at that moment is exactly the front the pick was owed. The user is in the listing the
-    // click activated, and `HWND_NOTOPMOST` puts the pin at the front of the ordinary band, which is over
-    // that listing: the band the press asked for and the activation that followed it settle into one
-    // window over the file the user picked, with nothing between them for the user to see. Anywhere else
-    // — the user moved to another program inside the grace — the pin goes behind the window they are in,
-    // which is what the setting asks of a pin left over somebody else's (see `give_the_band_back`).
+    // At that moment the user is in the listing the click activated: `HWND_NOTOPMOST` puts the
+    // pin at the front of the ordinary band, over that listing (the band the press asked for and
+    // the activation settle into one window over the picked file). Anywhere else — the user moved
+    // to another program inside the grace — `give_the_band_back` lowers the pin behind the
+    // foreground.
     //
-    // The answer goes with the band, for a pin that is a window of its own: the front it owed *was* the
-    // band, and a chase after it would be the pin put over a listing by a raise taken and given straight
-    // back — the very shape of the fault. The stand-in kinds have no band to hold and keep the chase they
-    // always had (see `PIN_RAISE_GRACE`).
-    // **The answer goes with the band, where there is a band to go with.** A band the desktop answered as
-    // made and did not make (see `raise_pinned_preview`) is no band this release can give back: the
-    // placement below is a no-op on a window that never left the ordinary band, and dropping the answer
-    // here would be a pin left behind the listing it followed — the very fault, on the one road the take
-    // is not trusted. What is left there is the stand-in kinds' road, the chase, which is bounded by the
-    // answer's own clock and reaches this branch again a tick later.
+    // Own-window pin at `band_until`: the band is released here, the debt is not dropped.
+    // GOTCHA: the `now >= until && (...)` guard inside this branch is unreachable — the earlier
+    // `now >= until` return already covers that case — so the debt survives until `until`, and
+    // `band_was_the_desktops` is read only by that dead guard. When the desktop never applied the
+    // band (see `raise_pinned_preview`), `give_the_band_back` returns at its own
+    // `!window_holds_the_topmost_band` check and the chase below re-raises without keeping a band.
     if pin_is_its_own_window() && now >= band_until {
         let band_was_the_desktops = window_holds_the_topmost_band(hwnd);
         give_the_band_back(hwnd, where_the_band_goes_back(foreground, listing));
-        // **The band's clock and the answer's are two clocks, and the answer's can be the longer one.**
-        // For a pick they are the same moment and nothing here changes. For a pin taken up by a mouse
-        // press they are not: the band is what a click landing before its release cannot undo, and what
-        // is left of the answer is the chase below — a listing Explorer activates *after* the band went
-        // back is a window put over the pin with nothing of this app's standing between them (see
-        // `A_PRESS_BAND_IS_HELD_FOR`). Nothing of it outlives the answer's own clock: `until` ends the
-        // debt two paragraphs down.
+        // Two clocks: `band_until` releases the band, `until` ends the debt. For a pick they are
+        // the same moment; for an arrival hold (or an extended pick grace) `until` is the later
+        // one, and what remains after the band goes is the chase below — a listing Explorer
+        // activates after the band is gone would otherwise land over the pin (see
+        // `A_PRESS_BAND_IS_HELD_FOR`). `until` is checked at the top of the function.
         if now >= until && (band_was_the_desktops || unsafe { the_pair_stands_over(hwnd, listing) })
         {
             *owed = None;
@@ -3836,8 +3513,8 @@ pub(super) unsafe fn keep_pin_at_the_front(
     }
 
     if !unsafe { the_pair_stands_over(hwnd, listing) } {
-        // The one line that says a click was dispatched late enough to be chased: what the pair is
-        // under, read off the z-order rather than inferred (see `pin_trace::what_is_above`).
+        // Trace the chase: the pair's z-order state above the listing, read off the desktop (see
+        // `pin_trace::what_is_above`).
         if pin_trace::wanted() {
             note_pin_trace!(
                 "chase: pair under the listing above={} listing={}",
@@ -3849,28 +3526,26 @@ pub(super) unsafe fn keep_pin_at_the_front(
     }
 }
 
-/// Where the band a pick's press held goes back to: the pin's own front when the user is in the listing the
-/// click was made in, and behind the window they moved to when they are anywhere else.
+/// Where the band a pick's press held goes back to: no window (front of the ordinary band) when
+/// the foreground is the listing the click was made in, the pin itself, a previewed listing, or
+/// the debt's listing is invalid; else the foreground window to go behind.
 ///
-/// **The two are one answer, not two roads.** The front of the band is where `HWND_NOTOPMOST` leaves a window
-/// anyway, and it is the answer for the listing because the pin is meant to stand over the file the user picked
-/// while they go on working in that listing — so releasing the band onto the user's own listing is not the pin
-/// going behind what it followed, it is the pin staying exactly where it was. Anywhere else the front of the
-/// band is the pin over a program the user chose, which is the one thing the setting forbids (see
-/// `give_the_band_back` and `lower_pinned_preview`).
+/// WHY one answer for the listing and the pin: the front of the band is where `HWND_NOTOPMOST`
+/// leaves a window, and standing over the picked file while the user works in that listing is
+/// the answer — releasing there is the pin staying where it was, not going behind what it
+/// followed. Anywhere else the front of the band would be the pin over a program the user chose
+/// (see `give_the_band_back` and `lower_pinned_preview`).
 fn where_the_band_goes_back(foreground: HWND, listing: HWND) -> HWND {
-    // **A listing is not somewhere else to go.** The press recorded the frame it was made in, and
-    // that recording can be missing for a click the shell was a moment behind: `0`, or a window of
-    // the listing's own that is not the frame. Reading "not the listing" as "the user moved on"
-    // then named the foreground — the listing itself — as the window to go behind, which lowered the
-    // pin behind the very window it was picked in and cleared the front it was owed. The keyboard
-    // road has no press at all and so never lowered the pin; the mouse road must land in the same
-    // place, which is the front of the band, wherever the user is still in a listing or in the pin
-    // (see `keep_pin_at_the_front`).
-    // Asked of the place the foreground is rather than of the debt: a dialog the user is in is that place,
-    // and `a_listing_is_previewed` is the answer the switch says — with `Preview Settings → General →
-    // Enable in Browse Dialogs` on, a dialog is a listing and the band stays in front of it; off, it is the
-    // other window the user moved to, and the band goes back as it did before a dialog was a listing.
+    // A listing is not somewhere else to go: the recorded listing may be missing (`0`) or not the
+    // foreground's frame, and reading "not the listing" as "the user moved on" lowered the pin
+    // behind the very listing it was picked in and cleared the front it was owed. The keyboard
+    // road has no press and never lowered; the mouse road must land in the same place — the
+    // front of the band — while the user is still in a listing or in the pin (see
+    // `keep_pin_at_the_front`).
+    // Asked of the foreground's place, not the debt: a dialog is a listing only while
+    // `a_listing_is_previewed` says so — with `Preview Settings → General → Enable in Browse Dialogs`
+    // on the band stays in front of it, off it is another window and the band goes back (see
+    // `src/app/seam.rs::a_listing_is_previewed`).
     let nowhere_else_to_go = listing.is_invalid()
         || foreground == listing
         || foreground == pinned_window()
@@ -3883,53 +3558,53 @@ fn where_the_band_goes_back(foreground: HWND, listing: HWND) -> HWND {
     }
 }
 
-/// Give back the topmost band a pick's press held across the listing's activation, and leave the pin where
-/// the user is.
+/// Give back the topmost band a pick's press held across the listing's activation, and leave the
+/// pin where the user is.
 ///
-/// A window in the topmost band is over every program the user works in, which with `Always On Top` off is
-/// the one thing a pin must never be — so the band is only ever held for the length of a pick's click, and
-/// every road out of the grace that held it gives it back here rather than leaving it to whichever road
-/// happens to place the window next (see `raise_pinned_preview` and `keep_pin_at_the_front`). A window that
-/// is not holding the band is left alone: this is no raise, and a pin standing where the user's own clicks
-/// put it is not one to move.
+/// CONTRACT: clears `PIN_BAND_HELD` first, always. When `PIN_FOLLOWING_BAND` is set the band is
+/// kept (re-placed `HWND_TOPMOST`) and the function returns. Otherwise only an own-window pin
+/// with `Always On Top` off that actually holds the topmost band is released; anything else is
+/// left alone (no raise, no move).
 ///
-/// **The band goes back where the user is, not where the pin was raised.** `HWND_NOTOPMOST` alone puts the
-/// window at the front of the ordinary band — over the program the user just moved to, which is the fault the
-/// hold was a fix for, one program along. Where the window the user is in is somebody else's, the pin goes
-/// below it, which is what the user's own click in that window would have done; where there is no such window
-/// to go behind — the activation road, the pin itself, the desktop — the front of the band is where it belongs
-/// (see `lower_pinned_preview` and `foreground_is_the_desktop`).
+/// WHY release here: a window in the topmost band is over every program, and with `Always On Top`
+/// off that is what a pin must never be. The band is held only across a pick's click; every road
+/// out of the grace releases it here rather than relying on the next placement (see
+/// `raise_pinned_preview` and `keep_pin_at_the_front`).
 ///
-/// **A window of this app's own is no exception**, though `pid_is_the_previews` is the question the tick asks
-/// about the foreground: the band is given back all the same. What that gate protects there is a pin put
-/// behind its own film for as long as the film is in front, which is a band the pin places again the moment it
-/// is drawn (see `band_place`) — while a band left held here is over every program the user works in until
-/// something else takes it, and nothing else does.
+/// ORDER: `HWND_NOTOPMOST` first, then `lower_pinned_preview(hwnd, behind)` when `behind` is a
+/// real window that is not the pin, not the desktop, and not invalid — otherwise the front of the
+/// ordinary band is where the pin stays. `HWND_NOTOPMOST` alone would put the pin at the front
+/// of the ordinary band, over the program the user just moved to (see `lower_pinned_preview` and
+/// `foreground_is_the_desktop`).
 ///
-/// **The band is given back whatever the settings say.** `Move To Top` is about a raise — whether a pick is
-/// owed the front of the band at all — and a band already held is not that question: it is a window over every
-/// program the user works in, and the setting being turned off under it is one more reason to take it away.
-/// Where the pin is placed after the band goes is the setting's, since that is a raise (see
-/// `lower_pinned_preview`).
+/// A window of this app's own is no exception, though the tick's demotion gate asks
+/// `pid_is_the_previews` (`foreground_is_ours`) about the foreground: that gate keeps a pin from
+/// being lowered behind its own film while the film is in front, but the band is released here
+/// all the same — a band left held would stay over every program until the tick's band repair
+/// (`src/ui/preview_window/event_loop.rs`).
 ///
-/// `behind` is the window the pin is to go below, or no window where the front of the band is the answer. It
-/// is handed in rather than read here for the same reason the grace is handed the window the user is in: a test
-/// process cannot make a window of its own the foreground, and the question is only ever which window that is.
+/// `Move To Top` is not asked: a held band is over every program whatever the setting says, and
+/// the setting being turned off is one more reason to release it. `Always On Top` pins keep
+/// their band (the setting's). Where the pin lands after release is `lower_pinned_preview`'s
+/// question.
+///
+/// `behind`: the window to go below, or 0 for the front of the band. Handed in rather than read
+/// here (a test process cannot make its own window the foreground; only which window it is
+/// matters).
 unsafe fn give_the_band_back(hwnd: HWND, behind: HWND) {
-    // Said first, whatever the window's band turns out to be: a hold that is over is over, and a
-    // placement after it asks the setting again (see `PIN_BAND_HELD`).
+    // ORDER: flag cleared first, whatever the band turns out to be: a hold that is over is over,
+    // and every placement after this asks the setting again (see `PIN_BAND_HELD`).
     PIN_BAND_HELD.store(false, Ordering::SeqCst);
 
-    // **A band a press is still answering is not this road's to give back.** What is owed here is the
-    // front of one press — the activation its own click ends in — and the pin following that listing owes
-    // the same front for as long as that answer is owed: giving it back is the pin the popup or the
-    // activation covers a tick before its own raise (see `PIN_FOLLOWING_BAND`).
+    // A band a press is still answering is not this road's to give back: the pin following the
+    // listing owes the same front for the length of that press's answer; releasing it is the pin
+    // the tooltip or the activation covers a tick before its own raise (see `PIN_FOLLOWING_BAND`).
     //
-    // **The flag is what is asked, and not the rule it was decided by.** A band taken for a listing is
-    // taken for the press that took it and given back on that press's own clock, so the question here is
-    // whether the hold still stands rather than whether the user is still in a listing — asked the other
-    // way, every give-back re-took the band the tick had just let go of, and the pin stayed over the
-    // listing it follows with `Always On Top` off (see `settle_the_following_band`).
+    // WHY the flag and not the rule it was decided by: a band taken for a listing belongs to the
+    // press that took it and goes back on that press's clock, so this asks whether the hold still
+    // stands. Asking whether the user is still in a listing re-took the band the tick had just
+    // released and left the pin over the listing with `Always On Top` off (see
+    // `settle_the_following_band`).
     if PIN_FOLLOWING_BAND.load(Ordering::SeqCst) {
         note_the_place(hwnd, "band kept: a press is still being answered for");
         unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, HWND_TOPMOST) };
@@ -3940,9 +3615,9 @@ unsafe fn give_the_band_back(hwnd: HWND, behind: HWND) {
         return;
     }
 
-    // The band goes first, whatever else this road does: the one thing it must never leave is a window in
-    // the topmost band with no debt left to ask about it (see `PinFrontOwed`). It is the pair's band — the
-    // host that owns the chrome gives it back and Windows takes the chrome out of it with the host (see
+    // ORDER: the band goes first, whatever follows: never leave a window in the topmost band with
+    // no debt asking about it (see `PinFrontOwed`). It is the pair's band: the host owning the
+    // chrome gives it back and Windows carries the chrome with the host (see
     // `pin_film_host::place_the_pin_in_the_band`).
     unsafe { pin_film_host::place_the_pin_in_the_band(hwnd, HWND_NOTOPMOST) };
 
@@ -3953,14 +3628,15 @@ unsafe fn give_the_band_back(hwnd: HWND, behind: HWND) {
     lower_pinned_preview(hwnd, behind);
 }
 
-/// Whether the pin stands over `window` in the z-order right now: whether walking up from that
-/// window reaches the pin. The question a pick's grace is answered with, and the same one the
-/// tests ask of two windows they made (see `keep_pin_at_the_front`).
+/// Whether the pin stands over `window` in the z-order right now: walking up via `GW_HWNDPREV`
+/// from `window` reaches `hwnd`. Used by the pick grace (`keep_pin_at_the_front`) and tests.
 ///
-/// It is asked rather than remembered because the answer is not this app's to keep: another window
-/// being activated is that window being put in front, and where the pin stands is read off the
-/// desktop rather than worked out from what this app last asked for. A pin that is put away, and one
-/// whose row is off, are owed nothing and answer yes.
+/// CONTRACT: true when the pin is collapsed or `Move To Top` is off (nothing owed), and true for
+/// an invalid `window` or `window == hwnd` (nothing to walk) — callers relying on false for a
+/// dead listing must check `IsWindow` themselves (see `keep_pin_at_the_front`).
+///
+/// WHY read the desktop instead of remembering: another window's activation puts it in front,
+/// and the pin's place is not this app's to record.
 pub(super) unsafe fn pin_stands_over(hwnd: HWND, window: HWND) -> bool {
     if pin_is_collapsed() || !pin_update_move_to_top() {
         return true;
@@ -3982,12 +3658,14 @@ pub(super) unsafe fn pin_stands_over(hwnd: HWND, window: HWND) -> bool {
     false
 }
 
-/// The front-most window a pin belongs behind: the first visible window in the z-order that is
-/// neither this app's own, nor topmost, nor the desktop.
+/// The front-most ordinary window a pin belongs behind: the first visible window in the z-order
+/// that is not `except`, not this process or its current player (`foreground_is_ours`), not
+/// topmost, and not the desktop (`Progman`/`WorkerW`, `foreground_is_the_desktop`).
 ///
-/// What a press in a topmost window — the taskbar, a tooltip, another app's band window — has to
-/// go behind. A pin put under such a window is still over every ordinary one, and the ordinary one
-/// the user is looking at is the listing it was taken behind.
+/// CONTRACT: walks at most 200 windows; returns 0 (`HWND(null)`) when none matches.
+/// WHY: a press in a topmost window (taskbar, tooltip, another app's band window) is no place to
+/// lower behind — the pin would still stand over every ordinary window — so the front-most
+/// ordinary window is the place the user is working in.
 pub(super) unsafe fn front_ordinary_window(except: HWND) -> HWND {
     let mut window = GetTopWindow(HWND(ptr::null_mut())).unwrap_or_default();
     let mut seen = 0;
@@ -4008,24 +3686,32 @@ pub(super) unsafe fn front_ordinary_window(except: HWND) -> HWND {
     HWND(ptr::null_mut())
 }
 
-/// Whether the window in front belongs to this app: the pin, the menu it opens, the page the engine
-/// draws, the bubble, the taskbar button that stands for the pin. A pin that owes the front owes it
-/// to the listing, and the front being the app's own is the app answering itself — the press that
-/// opened a menu, the click that took the pin's caption — which is not the user leaving the listing.
+/// Whether `window` belongs to this app: this process or the current player (`pid_is_the_previews`:
+/// app pid or `VIDEO_PID`). Covers the pin, its menu, the engine page, the bubble and the
+/// taskbar-button window.
+///
+/// CONTRACT: invalid `window` -> pid 0 -> false. A second player a step is replacing is not
+/// covered (`a_window_of_ours` adds `engine_processes::holds_a_player`).
+/// WHY: a pin that owes the front owes it to the listing; a foreground that is the app's own is
+/// the app answering itself (a menu, a press on the pin's caption), not the user leaving the
+/// listing.
 pub(super) unsafe fn foreground_is_ours(window: HWND) -> bool {
     let mut pid = 0u32;
     GetWindowThreadProcessId(window, Some(&mut pid));
     pid_is_the_previews(pid)
 }
 
-/// Whether `window` is a window of this app's own — one it draws in, or one of the players it began
-/// for a film, whether that player is the one showing now or the one a step is replacing.
+/// Whether `window` is a window of this app's own: this process, the current player, or any
+/// recorded player (`engine_processes::holds_a_player`), including a second player a step is
+/// replacing.
 ///
-/// **A player's window is one of ours**, which `foreground_is_ours` alone cannot say: it knows the
-/// app's own process and the player it is showing, and a step has two players alive at once (see
-/// `pid_is_the_previews` and `engine_processes::holds_a_player`). It is asked where a keyboard is
-/// about to be given to a window, and there the second player is exactly the wrong answer: it is
-/// ended by the close that is handing the keyboard back.
+/// CONTRACT: invalid window -> false.
+/// WHY wider than `foreground_is_ours` (`pid_is_the_previews`): a step has two players alive at
+/// once, and the outgoing one is exactly the wrong answer where a keyboard is about to be handed
+/// to a window — it is killed by the close doing the hand-back. Callers: `a_hand_back_goes_to`,
+/// `src/ui/preview_window/pin_window.rs::give_back_a_foreground_that_is_ours`, the out-of-focus
+/// close check (`src/ui/preview_window/event_loop.rs`), and the launch trace
+/// (`note_the_foreground_before_a_player`).
 pub(super) fn a_window_of_ours(window: HWND) -> bool {
     if window.is_invalid() {
         return false;
@@ -4036,28 +3722,28 @@ pub(super) fn a_window_of_ours(window: HWND) -> bool {
     pid_is_the_previews(pid) || crate::app::engine_processes::holds_a_player(pid)
 }
 
-/// The window in front when the last player was begun, and when that was: where that player's own
-/// window gives the foreground back to when it has taken it (see `give_the_foreground_back_from`).
+/// The window in front when the last player was begun, and when: where a player's own window
+/// hands the foreground back to when it has taken it (see `give_the_foreground_back_from`).
 ///
-/// **The moment is recorded with the window** because the window alone cannot say whether the ask is
-/// still a launch's own: a film plays for as long as it plays, and the monitor keeps asking the
-/// player's window to be styled for all of it — a front *that* window took an hour after the launch is
-/// not the activation this record is for, and handing it back is the app undoing whatever the user has
-/// done since (see `a_front_request_is_young_enough`).
+/// WHY the moment travels with the window: the monitor keeps styling the player's window for as
+/// long as the film plays, and a front that window takes long after the launch is not the
+/// activation this record is for — handing it back then would undo whatever the user did since
+/// (see `a_front_request_is_young_enough`).
 static FOREGROUND_BEFORE_A_PLAYER: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
 
-/// Remember the window in front before a player is begun, because a window this app begins is never
-/// the window the user is in.
+/// Remember the window in front before a player is begun, and trace it: a window this app
+/// begins is never the window the user is in.
 ///
-/// The player's window is created *activated* — `WS_EX_NOACTIVATE` is put on it afterwards, by the
-/// monitor's first pass (see `apply_noactivate_to_hwnd`) — so the launch takes the keyboard from
-/// whatever had it and nothing gives it back. Read here rather than at the give-back, because by
-/// then the window that had it is behind the player's own.
+/// WHY before the spawn: the player's window is created activated and only styled afterwards
+/// (`WS_EX_NOACTIVATE` via `apply_noactivate_to_hwnd` or the eager
+/// `style_the_window_before_the_show` pass in `src/ui/preview_window/ffplay_window.rs`), so the
+/// launch takes the keyboard from whatever had it. Read at the give-back instead, the recorded
+/// window would already be behind the player's own.
 ///
-/// **The window it recorded is written out**, because that window is what decides whose front the
-/// hand-back is: a window of this app's is the pin's, and a window of somebody else's is theirs (see
-/// `a_hand_back_goes_to`). A run that reads `foreground given back …` without the line before it
-/// cannot say whether the front came off the pin or off the listing.
+/// The trace line records the window and `a_window_of_ours` so a run can tell whether the
+/// hand-back target came off the pin or off the listing; the give-back's own line
+/// (`foreground given back ...`, `give_the_foreground_back_from`) is read beside it (see
+/// `a_hand_back_goes_to`).
 pub(super) fn note_the_foreground_before_a_player() {
     let front = unsafe { GetForegroundWindow() };
     if let Ok(mut before) = FOREGROUND_BEFORE_A_PLAYER.lock() {
@@ -4070,14 +3756,14 @@ pub(super) fn note_the_foreground_before_a_player() {
     );
 }
 
-/// Where the foreground goes when a player this app began has taken it: nowhere where it has not,
-/// and otherwise the window the keyboard belongs to (see `a_foreground_to_give_back`).
+/// Where the foreground goes when a player this app began holds it: `None` unless
+/// `front == player` (and `player` valid); else `Some(behind)` where `behind` is
+/// `a_foreground_to_give_back(before.0, player)`, only when valid and not `player`.
 ///
-/// A player's window holding the foreground is not a cosmetic fault. It is the window a low-level
-/// keyboard hook compares against the two handles the pin publishes
-/// (`key_input::pin_owns_caret`), so for as long as it holds it a standing pin answers **every**
-/// `Space` on the machine — the one pressed in the listing to pin a file, the one typed at a name —
-/// and a pin that is not Always On Top claims a keyboard nobody offered it.
+/// WHY a player window holding the foreground matters: the keyboard hook compares the foreground
+/// against the pin's published handles (`src/shell/key_input.rs::pin_owns_caret`), so while the
+/// player holds it a standing pin answers every `Space` on the machine — and a pin that is not
+/// `Always On Top` claims a keyboard nobody offered it.
 pub(super) fn a_players_foreground_goes_to(
     front: HWND,
     player: HWND,
@@ -4092,14 +3778,14 @@ pub(super) fn a_players_foreground_goes_to(
     (!behind.is_invalid() && behind != player).then_some(behind)
 }
 
-/// Whether a hand-back is still the launch's to make, **for the band the player belongs to**.
+/// Whether a hand-back is still the launch's to make, for the band the player belongs to:
+/// `!pinned || a_front_request_is_young_enough(before.1, now)`.
 ///
-/// **The bound is the pin's, and a hover keeps the road it has always had.** A pin is the window the
-/// user is working in, so a front asked for it long after the launch that would have put it there is
-/// the ask undoing a click the user has made since (see `a_front_request_is_young_enough`). A hover is
-/// not: it is put up under the pointer and taken down by it, nothing of the user's is in front of it,
-/// and the front its player takes is given back however long the player took to appear — which is what
-/// this road did before the pin's own staleness was asked about here.
+/// WHY the bound is the pin's only: a pin is the window the user is working in, so a front it
+/// asks for long after the launch is undoing a click the user made since (see
+/// `a_front_request_is_young_enough`). A hover is put up under the pointer and taken down by it,
+/// nothing of the user's is in front of it, and its player's front is given back however long
+/// the player took to appear.
 pub(super) fn the_hand_back_is_still_wanted(
     pinned: bool,
     before: (isize, Instant),
@@ -4108,7 +3794,7 @@ pub(super) fn the_hand_back_is_still_wanted(
     !pinned || a_front_request_is_young_enough(before.1, now)
 }
 
-/// The window the last player was begun in front of, and when — or nothing where no player has been
+/// The window the last player was begun in front of, and when; `None` where no player has been
 /// begun yet (see `FOREGROUND_BEFORE_A_PLAYER`).
 fn the_foreground_before_a_player() -> Option<(isize, Instant)> {
     FOREGROUND_BEFORE_A_PLAYER
@@ -4117,21 +3803,17 @@ fn the_foreground_before_a_player() -> Option<(isize, Instant)> {
         .and_then(|before| *before)
 }
 
-/// The window a player's window gives the foreground back to: the window the launch found in front,
-/// where that one is still there and is not itself a player, and the ordinary window behind the
-/// player where it has gone.
+/// Where a player's window hands the foreground back: the recorded window while it still exists
+/// and is not a player (`engine_processes::holds_a_player` false), else
+/// `front_ordinary_window(player)` (0 when none).
+/// CONTRACT: `recorded` invalid/gone or held by a recorded player -> the visible, non-topmost,
+/// non-ours, non-desktop window behind `player`.
 ///
-/// **A window of this app's own is allowed here, and it is the whole point of recording the window
-/// before the launch.** A step begins a player while the user is in the pin, and the window that had
-/// the keyboard a moment before the player was begun is the pin's own: giving it back there is what
-/// keeps an arrow walking the pin's folder after a step, where looking through it to the listing
-/// would take the pin's keyboard away each time it stepped. What is not allowed is a *player* — the
-/// outgoing film's window, which the launch found in front because it had taken the foreground
-/// itself, and which a hand-over may be about to end.
-///
-/// The ordinary window behind is what a launch with nothing recorded — or with a player recorded —
-/// leaves the keyboard with: the listing the user was working in, which is the window their own next
-/// click would have made the foreground anyway (see `the_window_behind`).
+/// WHY a window of this app's own is allowed here: a step begins a player while the user is in the
+/// pin, and the window recorded before the launch is the pin's own — giving the keyboard back
+/// there keeps an arrow walking the pin's folder after a step. A *player* window is rejected: the
+/// outgoing film, which the launch found in front because it had taken the foreground itself and
+/// which a hand-over may be ending (cf. `the_window_behind` for the keyboard hand-back's variant).
 fn a_foreground_to_give_back(recorded: isize, player: isize) -> isize {
     let recorded = HWND(recorded as *mut _);
     let a_player = |window: HWND| {
@@ -4147,27 +3829,21 @@ fn a_foreground_to_give_back(recorded: isize, player: isize) -> isize {
     unsafe { front_ordinary_window(HWND(player as *mut _)) }.0 as isize
 }
 
-/// Give the foreground back where a window this app began has taken it (see
-/// `a_players_foreground_goes_to`).
+/// Give the foreground back where a player window this app began holds it (`front == player`),
+/// asking for `a_hand_back_goes_to(taken_from, a_pin_that_stands())`.
 ///
-/// **The ask is kept, and a refusal is asked again rather than left standing.** The window the front
-/// was taken from is a window of somebody else's (the listing, a browser) and this process is not in
-/// front, so the first `SetForegroundWindow` is often refused outright — and what a refusal leaves is
-/// the front on the player's window, a window this app has just made invisible, so no visible window
-/// is active at all: Explorer paints no caption and no hover, Chrome stops painting its UI, until the
-/// user clicks something. A second ask with the window the front was recorded from is the one Windows
-/// honours here, because it is the window the user's own last click made active (see
-/// `a_hand_back_goes_to`).
-///
-/// Safety: `player` is a window this app began, and the window handed the foreground is read from
-/// the desktop rather than held by the caller.
+/// WHY the retry: a refused `SetForegroundWindow` leaves the front on the player's window, which
+/// this app has just made invisible — no visible window is active, Explorer paints no caption,
+/// Chrome stops painting its UI until clicked. When the first ask was redirected to the pin
+/// (`owed != taken_from`) and refused, ask again for `taken_from` (see `a_hand_back_goes_to`).
+/// SAFETY: `player` is a window this app began; the window handed the foreground is read from the
+/// desktop, not held by the caller.
 pub(super) unsafe fn give_the_foreground_back_from(player: HWND) {
     let front = GetForegroundWindow();
 
-    // **A request that has run out is a request nothing is coming for**, and the front it would give
-    // back is one the user has made since: a player's window is styled for as long as its film plays,
-    // so this road runs long after the launch that armed it, and the window that activation took the
-    // front from is not the window that is in front now (see `a_players_foreground_goes_to`).
+    // A stale request is one nothing is coming for: a player's window is styled for as long as its
+    // film plays, so this runs long after the launch that armed it (only the pin band is bounded;
+    // see `the_hand_back_is_still_wanted`). No recorded launch -> nothing to give back.
     let Some(before) = the_foreground_before_a_player() else {
         return;
     };
@@ -4184,16 +3860,14 @@ pub(super) unsafe fn give_the_foreground_back_from(player: HWND) {
         let mut behind = owed;
         let mut granted = unsafe { SetForegroundWindow(behind) }.as_bool();
         if !granted && owed != taken_from {
-            // **A front this app may not take for the pin is still owed to the window it came from.**
-            // Never left on a window the app has just made invisible: a window nobody can see is a
-            // window nobody has (see the note over this function).
+            // A front this app may not take for the pin is still owed to the window it came from
+            // (`taken_from`, the recorded window); never leave it on the window the app has just
+            // made invisible (see the note over this function).
             behind = taken_from;
             granted = unsafe { SetForegroundWindow(taken_from) }.as_bool();
         }
-        // The one line a run needs to say which window a player had taken the foreground from, where
-        // it went and whether it went: written only where one really was taken, so a run that reads
-        // the trace for the `Space` that toggled a pin out of the listing has the window that let it
-        // happen.
+        // One trace line per real hand-back (only inside the `Some`): player, window asked for,
+        // granted, front before/after — which window let e.g. a `Space` pin-out-of-listing happen.
         let after = unsafe { GetForegroundWindow() };
         note_pin_trace!(
             "foreground given back {:?} -> {:?} granted={} front_before={:?} front_after={:?}",
@@ -4206,31 +3880,26 @@ pub(super) unsafe fn give_the_foreground_back_from(player: HWND) {
     }
 }
 
-/// The pin's own window, where a pin stands in one — the window a step's hand-back goes to.
-///
-/// A pin drawn in the preview window, a hover and an audio pin stand in no window of their own, and
-/// there is nothing to prefer (see `pin_real_window::real_pin_window`). **A pin collapsed into a
-/// bubble is no window of the user's either**: the bubble is a stand-in on the desktop, and a front
-/// handed to the window standing behind it is a front handed to a window nobody is looking at.
+/// The pin's own window when one stands and is not collapsed — the window a step's hand-back
+/// prefers (`a_hand_back_goes_to`).
+/// `pinned() && !pin_is_collapsed()` && `pin_real_window::real_pin_window()`; `None` for a pin
+/// drawn in the preview window (audio, pictures, text), a hover, a collapsed bubble, or no pin.
 pub(super) fn a_pin_that_stands() -> Option<HWND> {
     (pinned() && !pin_is_collapsed())
         .then(pin_real_window::real_pin_window)
         .flatten()
 }
 
-/// The window a player's hand-back goes to, **by the window the front was taken from**.
+/// The window a player's hand-back goes to, by the window the front was taken from (`taken_from`)
+/// and the standing pin (`the_pin` = `a_pin_that_stands()`).
 ///
-/// **A window of this app's keeps the front it had.** A step is made in the pin, the pin is the window
-/// the keyboard belongs to, and the launch that steps it records the pin as the window the front came
-/// from — so the hand-back goes there rather than to the player's own window, and an arrow walking the
-/// pin's folder keeps working.
-///
-/// **A window of somebody else's gets its own front back.** A click in the listing is made in the
-/// listing, and the player a click begins takes the front off it. Handing that front to the pin is how
-/// the front was left on a window this app had just made invisible, bottom of the z-order and
-/// unclickable, with the topmost pin over it — no visible window active, no `WM_ACTIVATE` for Explorer
-/// or Chrome, and a browser that does not paint its UI until it is clicked again (see
-/// `give_the_foreground_back_from`).
+/// CONTRACT: a foreign `taken_from` (`!invalid && !a_window_of_ours`) gets itself back — it is the
+/// window the user's last click made active; a window of ours (`a_window_of_ours`: app process or
+/// any recorded player) goes to `the_pin`, else stays `taken_from`.
+/// WHY: a step made in the pin records the pin (or the player it replaced) as `taken_from`; the
+/// hand-back must land on the pin so an arrow walk of the pin's folder keeps working. Handing a
+/// foreign window's front to the pin asks from a process not in front and is often refused, which
+/// leaves the front on the player's invisible window (see `give_the_foreground_back_from`).
 pub(super) fn a_hand_back_goes_to(taken_from: HWND, the_pin: Option<HWND>) -> HWND {
     if !taken_from.is_invalid() && !a_window_of_ours(taken_from) {
         return taken_from;
@@ -4239,17 +3908,15 @@ pub(super) fn a_hand_back_goes_to(taken_from: HWND, the_pin: Option<HWND>) -> HW
     the_pin.unwrap_or(taken_from)
 }
 
-/// The window a keyboard belongs to where one of this app's own has it: the window that had the
-/// keyboard before it — `recorded` — and, where that one has gone or is one of ours, the ordinary
-/// window behind `ours`.
+/// The window a keyboard belongs to when one of ours holds it: `recorded` while it is valid, not
+/// `ours`, not a window of ours (`a_window_of_ours`), and still exists (`IsWindow`), else
+/// `front_ordinary_window(ours)`. CONTRACT: 0 when that finds no ordinary window.
 ///
-/// **A keyboard handed to a window that cannot take it is a keyboard nobody has.** The pin records
-/// where its keyboard came from when it takes it (`PinKeyboard { behind }`) and hands it back when
-/// it ends, and a step begins a player between the two: recorded as the window behind, the
-/// hand-back asks for a window the pin is about to kill, `SetForegroundWindow` is refused, and the
-/// foreground stays on a window of this app's — which publishes no pin, answers no pointer and
-/// hovers nothing until the user clicks the listing to make it the foreground again. Which is the
-/// whole of what "nothing at all, until I click Explorer" was.
+/// WHY windows of ours are rejected: the pin records where its keyboard came from at take-up
+/// (`PinKeyboard { behind }`) and hands it back at close, and a step begins a player between the
+/// two — a recorded player/preview window is one the close is about to kill, so
+/// `SetForegroundWindow` is refused and the foreground stays on a window of ours (publishes no
+/// pin, answers no pointer, hovers nothing until the user clicks the listing).
 pub(super) fn the_window_behind(recorded: isize, ours: isize) -> isize {
     let recorded = HWND(recorded as *mut _);
     if !recorded.is_invalid()
@@ -4268,30 +3935,26 @@ pub(super) fn the_window_behind(recorded: isize, ours: isize) -> isize {
     }
 }
 
-/// Whether a process is this app or the player it runs the film with.
+/// Whether `pid` is this app's own process or the one player it currently runs (`VIDEO_PID`:
+/// ffplay/mpv/f3d/audio; one player record per viewer).
 ///
-/// **A player's window is the preview's, though its process is not.** The film is drawn by ffplay or
-/// mpv — a window of somebody else's standing in the pin's media band — and what it is not is a
-/// program the user is working in. Read as one, the window is a foreground the pin owes nothing to:
-/// the tick put the pin behind its own film the moment that window came up in front, which is the
-/// pin going out of the band with the picture left over it, and a press that picked a file went the
-/// same way whenever the new film's window came up before the raise could land (see
-/// `foreground_is_ours`, which is the two questions this answers for the watch and for the window a
-/// demotion goes behind).
+/// A player's window is not a program the user is working in: read as one, the tick lowers a pin
+/// behind its own film when that window comes to the front (the picture left over the band), and
+/// a picking press whose new film's window lands before the raise follows the same road.
+/// `foreground_is_ours` asks this for the watch/demotion; `a_window_of_ours` adds
+/// `engine_processes::holds_a_player` for the second player a step may be replacing.
 pub(super) fn pid_is_the_previews(pid: u32) -> bool {
     pid != 0 && (pid == unsafe { GetCurrentProcessId() } || pid == VIDEO_PID.load(Ordering::SeqCst))
 }
 
-/// Whether the window in front is the desktop rather than a program: the shell's `Progman`, which is
-/// what a press on the wallpaper leaves in front, or the `WorkerW` an animated wallpaper is drawn
-/// in. The desktop's icons are a listing this app previews (see `explorer_hook::desktop`), so this is
-/// still not a window to lower a pin *behind*: the desktop is the bottom of the z-order.
+/// Whether `window` is the desktop shell: class `Progman` (a press on the wallpaper) or `WorkerW`
+/// (an animated wallpaper host). Desktop icons are a listing this app previews (see
+/// `src/shell/explorer_hook/desktop.rs`), and the desktop is the bottom of the z-order — never a
+/// window to lower a pin behind.
 ///
-/// A press on the desktop names no file, so the pin gives the front back (see
-/// `lower_pinned_preview`) — but not by going *below* the desktop: the desktop is the bottom of the
-/// desktop's own list, and a pin put under it is a pin behind the wallpaper. The band is given back
-/// and the place the pin stands in kept, which is what an ordinary window no other window was
-/// pressed over keeps.
+/// A press on the desktop names no file, so the pin gives the front back (`lower_pinned_preview`)
+/// but keeps its place: the band is given back and the pin stays where it stands, as an ordinary
+/// window no other window was pressed over keeps its place.
 pub(super) unsafe fn foreground_is_the_desktop(window: HWND) -> bool {
     let mut name = [0u16; 32];
     let len = GetClassNameW(window, &mut name).max(0) as usize;
@@ -4299,21 +3962,13 @@ pub(super) unsafe fn foreground_is_the_desktop(window: HWND) -> bool {
     class == "Progman" || class == "WorkerW"
 }
 
-/// Put the thing a pin leaves a band open for where that band is: the player's own window, or
-/// the browser's, each of which is a window standing in the hole the pinned window leaves — so
-/// that the picture is theirs and the caption is this app's (see `render_pinned_preview_at`).
+/// The box a pinned document's viewer is given: `content` (screen px) inset by
+/// `logical_px(dpi, PIN_DOCUMENT_MARGIN_PIXELS).max(1)` screen px on every side, width/height
+/// clamped to >= 1 (`engines::webview_preview::Area`, screen px).
 ///
-/// It is asked where a box changes — a pin taken up, a window maximized, restored, dragged or
-/// resized — and not once a tick: the tick has its own, slower re-assertion for the player's
-/// window, and a browser that is told the same bounds it already has every sixteen milliseconds
-/// is work nobody asked for.
-/// The box a pinned document's viewer is given: the pin's content band less the margin of the
-/// pin's own pixels kept around it (see `PIN_DOCUMENT_MARGIN_PIXELS`).
-///
-/// The margin is the whole of what keeps the pin a pin around a document: the viewer covers neither
-/// the window's edges, so a press on one is still a press on an edge, nor the caption above it. The
-/// band it is taken out of is the media's own box, so what the pin paints is the band and the
-/// margin is what is seen of it (see `render_pinned_preview_at`).
+/// The margin is what keeps the pin a pin around a document: the viewer covers neither the
+/// window's edges (a press there is still an edge press) nor the caption above; the pin paints
+/// the band and the margin is the frame seen of it (see `render_pinned_preview_at`).
 pub(super) fn the_documents_area(
     content: ScreenRegion,
     dpi: u32,
@@ -4328,15 +3983,14 @@ pub(super) fn the_documents_area(
     }
 }
 
-/// Whether the pin's band is a PDF's, which is placed by the same road a page is: the viewer is a
-/// window of its own standing in the band, and every road that raises, shows or re-boxes the pin has
-/// to put it there (see `place_pinned_siblings` and `engines::pdf_viewer`).
+/// Whether this pin is owed the Chromium PDF viewer in its band. CONTRACT: pin up and not
+/// collapsed (`pinned_content().is_some()`), `the_pinned_document_is_full()` (the pin's own mode,
+/// not the setting) and `CURRENT_MEDIA` is `MediaType::Pdf`.
 ///
-/// **And whether the pin hands a document to a browser at all**, which is the pin's own mode —
-/// `Document → Pin Mode → Full Mode` at its take-up, turned over per pin since (see
-/// `the_pinned_document_is_full`). Off for this pin, this answers no on every road it is asked — no viewer is asked for, and
-/// the one a pin is holding is let go of by the next placement — so a pinned document is the single
-/// page a hover of the same file is, drawn in the band by this app.
+/// Gates `open_the_pins_pdf_viewer` and the PDF half of `place_pinned_siblings`; when false a
+/// pinned document is the single page a hover of the same file is (static raster), and any viewer
+/// the pin holds is closed by `place_pinned_siblings`' else branch
+/// (`engines::pdf_viewer::close_the_pin`).
 pub(super) fn the_bands_pdf_viewer_is_owed() -> bool {
     pinned_content().is_some()
         && the_pinned_document_is_full()
@@ -4347,9 +4001,9 @@ pub(super) fn the_bands_pdf_viewer_is_owed() -> bool {
             == Some(MediaType::Pdf)
 }
 
-/// Whether the pin's band is a PDF's at all — the file rather than the row, which is what a placement
-/// asks when it is deciding whether a viewer standing in the band is one to let go of (see
-/// `the_bands_pdf_viewer_is_owed`).
+/// Whether the pin's band is a PDF file regardless of mode: pin up and not collapsed
+/// (`pinned_content().is_some()`) and `CURRENT_MEDIA` is `MediaType::Pdf`. `place_pinned_siblings`
+/// asks it to close a viewer when `the_bands_pdf_viewer_is_owed()` went false.
 fn the_band_is_a_pdfs() -> bool {
     pinned_content().is_some()
         && CURRENT_MEDIA
@@ -4359,10 +4013,11 @@ fn the_band_is_a_pdfs() -> bool {
             == Some(MediaType::Pdf)
 }
 
-/// **A pinned PDF is worked in rather than looked at**, so its band is handed to Chromium's own
-/// viewer at the take-up and every box change after it: what stands on screen until the document
-/// arrives — and for good where it never does — is the static raster the pin already holds (see
-/// `engines::pdf_viewer`).
+/// Hand a pinned PDF's band to Chromium's viewer (`engines::pdf_viewer::open`): owner =
+/// `pinned_window()`, box = `the_documents_area(content, dpi)`, mode = `the_pinned_document_is_full()`.
+/// No-op unless `kind == Some(MediaType::Pdf)` and the pin has a window; called only from
+/// `place_pinned_siblings` under `the_bands_pdf_viewer_is_owed()`. Until the document arrives (and
+/// where it never does) the band shows the static raster the pin already holds.
 pub(super) fn open_the_pins_pdf_viewer(
     kind: Option<MediaType>,
     path: &Path,
@@ -4387,29 +4042,23 @@ pub(super) fn open_the_pins_pdf_viewer(
     );
 }
 
-/// Whether the pair — the pin's band and the document that belongs in it — has come apart, which is a
-/// placement owed rather than one already made: the question the preview loop's tick asks (see
-/// `engines::pdf_viewer::a_placement_is_owed`).
+/// Whether this pin's band and its PDF viewer (or owed viewer) disagree — the tick's repair
+/// question (`engines::pdf_viewer::a_placement_is_owed`). False unless `CURRENT_MEDIA` is
+/// `MediaType::Pdf`, `pinned_content()` answers and `pinned_window()` is valid; box =
+/// `the_documents_area(content, dpi_at(content.0, content.1))`; mode = the pin's own
+/// `the_pinned_document_is_full()`.
 ///
-/// **The two moves are separate windows of two threads, and this is what tests that they agree.** A
-/// road that re-boxes a pin moves the pin's own window in one call and publishes the box for the
-/// document in another — a centring, a maximize, a restore, a step of a walk, a display change, a
-/// swap — and the second of them is a round trip into a thread that may be mid-navigation. What a
-/// lost placement leaves is a document standing beside the pin it belongs to, with nothing of the
-/// pin's left to ask again until a box change the hand has to cause.
+/// Both directions of the pin's mode: a false mode answers `a_placement_is_owed(.., false)` — true
+/// while a viewer is owed/up/arriving, which sends the tick to `place_pinned_siblings` to close it;
+/// a true mode asks for a placement (move if up, open if owed). The setting is read only at a
+/// take-up, never under a standing pin.
 ///
-/// **It is also the pin's own mode, both ways.** A pin whose own mode says the page — its own menu
-/// switched it, or its take-up began as the page — is owed the placement that lets go of a viewer,
-/// and one whose own mode says whole is owed the placement that asks for one: nothing of the pin's
-/// own is re-boxed for either. The setting itself is answered at a take-up and never under a pin that
-/// stands.
-///
-/// Asked of the band the pin has now, the box the document was last put at and the row, and of nothing
-/// else: a tick where they agree pays a handful of reads, and one where they do not is the tick that
-/// repairs the pair.
+/// WHY the tick asks: a re-boxing road moves the pin window and publishes the viewer's box in a
+/// second call into the viewer thread (a round trip that may be mid-navigation), so a lost
+/// placement leaves the viewer beside its pin until the next hand-driven box change. Reads only the
+/// band, the published viewer state and the pin's mode; a tick that agrees is cheap.
 pub(super) fn the_pins_document_is_not_where_it_belongs() -> bool {
-    // The file first, because it is the one question that costs a single read for every pin of every
-    // other kind: a pin whose media is not a page has no document on any road and asks nothing.
+    // Kind first: one CURRENT_MEDIA lock for any pin that is not a PDF and has no document to place.
     let kind = CURRENT_MEDIA
         .lock()
         .ok()
@@ -4438,24 +4087,29 @@ pub(super) fn the_pins_document_is_not_where_it_belongs() -> bool {
     )
 }
 
+/// Place what stands in the pinned window's band: the PDF viewer (`open_the_pins_pdf_viewer` /
+/// `pdf_viewer::place`), the film/model sibling (`ensure_pinned_sibling_box`), the engine page
+/// (`webview_preview::raise`) and the Shell's page thumbnail (`pin_page_thumbnail::the_page_was_placed`).
+/// The band is the hole the pinned window leaves, so the picture is theirs and the caption this
+/// app's (see `render_pinned_preview_at`).
+///
+/// Called on every box change (take-up, swap, walk step, maximize, restore, drag, resize, display
+/// change, band setting) and from the tick only when owed (`the_pin_owes_a_show`,
+/// `engines::pdf_viewer::is_arriving_for`, `the_pins_document_is_not_where_it_belongs`,
+/// `pin_page_thumbnail::the_band_is_owed_a_page`).
 pub(super) fn place_pinned_siblings() {
     let Some(content) = pinned_content() else {
         return;
     };
 
-    // **A pinned PDF's band is Chromium's, and this is the one road that knows both the window the
-    // pin stands in and the box it stands in**: a take-up, a swap, a walk, a maximize, a display
-    // change all arrive here, and the module answers one ask per file (see `open_the_pins_pdf_viewer`).
-    // The box is the band *less* the margin the pin keeps around the document, and it is asked for
-    // on every one of those roads rather than once: a viewer at a stale box is a viewer over the
-    // pin's own frame (see `the_documents_area`).
+    // PDF viewer: this road places it on every take-up/swap/walk/maximize/display change;
+    // `pdf_viewer::open` keeps one ask per (file, owner), box = band less the document margin
+    // (`the_documents_area`), mode = `the_pinned_document_is_full()`.
     let document_dpi = dpi_at(content.0, content.1);
 
-    // A viewer owed, up or arriving for this pin while its band is not a document's is a stray:
-    // the swap that moved the band off the document let go of it (see `take_down_pinned_media`),
-    // and this is the net under that road for the roads that reach here without it — a pin
-    // brought back from its bubble on another file, say. Asked before the branches so the close
-    // below is one road whichever of the two answers brought us here.
+    // Any viewer owed/up/arriving for this pin after the band stopped being a full-mode PDF is a
+    // stray (e.g. a swap's `take_down_pinned_media` did not run); asked once before the branches
+    // so the else close below is one road.
     let pin_window = pinned_window();
     let stray_viewer = !pin_window.is_invalid()
         && crate::engines::pdf_viewer::a_placement_is_owed(
@@ -4469,17 +4123,10 @@ pub(super) fn place_pinned_siblings() {
             open_the_pins_pdf_viewer(Some(MediaType::Pdf), &path, content, document_dpi);
         }
     } else if the_band_is_a_pdfs() || stray_viewer {
-        // **A band that has gone back to being a page rather than a document holds no viewer**, which
-        // is the pin's own mode saying the page — its menu turned it back, or its take-up began as the
-        // page: the window, the controller and the browser behind it are this road's to let go of, and
-        // the band is the single page this app draws from here rather than a document nothing asks about
-        // (see `engines::pdf_viewer::close_the_pin`). The paint that replaces it is owed on the change
-        // the viewer thread publishes as it closes.
-        //
-        // The stray half is the same close for a band that has moved on to another kind — a film or
-        // a picture picked in the listing while a document's viewer stood in the band: the swap's
-        // take-down is what lets go of it, and this net catches the roads that reach a placement
-        // without one, so no viewer is ever left standing over a file that is not a document.
+        // The band is no longer a full-mode PDF (mode switched to page, or media moved to another
+        // kind): `pdf_viewer::close_the_pin` drains this pin's asks and closes the viewer's
+        // controller/HWND; the WebView2 environment stays warm and the viewer thread publishes
+        // the change that repaints the band (`engines::pdf_viewer::close_the_pin`).
         let pin = pinned_window();
 
         if !pin.is_invalid() {
@@ -4487,8 +4134,8 @@ pub(super) fn place_pinned_siblings() {
         }
     }
 
-    // The pin's own window is the key: a viewer is placed for the pin that owns it, and a box of
-    // one pin is no box of another (see `engines::pdf_viewer::Place`).
+    // Owner key = the pin's own window: `pdf_viewer::place` is per-owner and a no-op unless a
+    // viewer is owed for it.
     let owner = pinned_window();
     if !owner.is_invalid() {
         crate::engines::pdf_viewer::place(
@@ -4501,26 +4148,22 @@ pub(super) fn place_pinned_siblings() {
         .lock()
         .ok()
         .and_then(|media| media.as_ref().map(|media| media.media_type));
-    // Read once, so that the window the ask moves and the rectangle the registration is pointed at are
-    // the same band of the same pin (see `engine_page_in_the_band`).
+    // Read once and reused for both the raise and the thumbnail registration, so the window
+    // `webview_preview::raise` moves and the band `the_page_was_placed` points at are one
+    // `(path, content)` of the same pin.
     let page = engine_page_in_the_band();
 
     match kind {
-        // **A model is the same kind of thing as a film here** — a picture in a window of the host's,
-        // which is the box the Shell stretches f3d's own window into — so its band is owed the same
-        // placement, and a hand carrying or pulling the pin leaves the picture behind without it (see
-        // `f3d_player`).
+        // Model: a picture in the host window (the box the Shell stretches f3d's window into) —
+        // same placement as a film; without it a hand carrying the pin leaves the picture behind
+        // (see `f3d_player`).
         Some(MediaType::Video) | Some(MediaType::Model) => ensure_pinned_sibling_box(content),
-        // A document is the same kind of thing — a window of somebody else's standing in the pin's
-        // band — and it is put back where it stands rather than asked for again: a page this
-        // engine holds is a window that moves with the box rather than a document to navigate to
-        // (see `webview_preview::raise`). The ask matters as much as the box does, because the pin
-        // may have just been raised over the window that was covering the page as well, and a page
-        // left behind would be a caption standing over the listing it was following.
-        //
-        // Where the ask puts the page is `Host::put_window`'s answer and not the band's alone: a page
-        // that runs is put in front of the pin, and a page the pin draws is a source at the bottom of the
-        // order that the pin shows through the Shell's thumbnail of it (see `pin_page_thumbnail`).
+        // Engine page (SVG/font): a window of somebody else's standing in the band; `raise` puts
+        // it back at the band and re-asks for it (a move, not a navigation) — the pin may just
+        // have been raised over the window covering the page too (`webview_preview::raise`).
+        // Where `Host::put_window` puts it: a running page in front of the pin; a drawn page as an
+        // invisible click-through source at the bottom of the z-order, shown through the Shell
+        // thumbnail (`pin_page_thumbnail`).
         Some(MediaType::EngineSvg) | Some(MediaType::EngineFont) => {
             if let Some((path, content)) = page.as_ref() {
                 webview_preview::raise(
@@ -4538,24 +4181,19 @@ pub(super) fn place_pinned_siblings() {
         _ => {}
     }
 
-    // **The Shell's thumbnail of the page is re-pointed with the band, and it is a rectangle's work.** The
-    // page's own window is placed by the ask above and not here, and what the pin draws of it is the
-    // registration — so this is the call a band change of any kind (a drag, a resize, a display move) is
-    // owed, and the one a step of a drag costs nothing of, the band being the same rectangle in the pin's
-    // client wherever the pin stands (see `pin_page_thumbnail`).
+    // Re-point the Shell thumbnail at the same band (`the_page_was_placed` is a rectangle's work:
+    // destination = band in pin client px, source = the page's whole client; the page window was
+    // placed above). A drag step with the band unchanged costs nothing here (`pin_page_thumbnail`).
     pin_page_thumbnail::the_page_was_placed(page.map(|(_, content)| content));
 }
 
-/// The engine-drawn page a pin of its own is framing, and the band it stands in: what every road
-/// that raises the pin asks before it decides what the band owes.
+/// The engine-drawn page a pin of its own is framing and its band: `Some((path, content))` iff
+/// `pin_is_its_own_window()`, `CURRENT_MEDIA` is `EngineSvg | EngineFont` (SVG, font specimen, or
+/// the HTML page handed as `EngineSvg`; see `engine_svg_media`), and `pinned_content()` /
+/// `pinned_media_owner()` both answer (pin up and not collapsed). `None` for every other kind.
 ///
-/// Some only for a pin that is up, not collapsed, standing in its own window and showing an
-/// engine-drawn page (an SVG, a font specimen, or the HTML page the engine is handed as
-/// `EngineSvg`, see `engine_svg_media`). Every other kind has nothing of the browser's in its band.
-///
-/// **Which of the two roads the page is on is `a_running_page_holds_the_band`'s answer**, not this one's:
-/// a page that runs is a window of the desktop's in front of the pin, and every other page is a source the
-/// pin draws through the Shell's thumbnail and never raises (see `pin_page_thumbnail`).
+/// Whether that page stands in front of the pin or is its thumbnail source is
+/// `a_running_page_holds_the_band`'s answer, not this one's (see `pin_page_thumbnail`).
 pub(super) fn engine_page_in_the_band() -> Option<(PathBuf, ScreenRegion)> {
     if !pin_is_its_own_window() {
         return None;
@@ -4575,30 +4213,27 @@ pub(super) fn engine_page_in_the_band() -> Option<(PathBuf, ScreenRegion)> {
     Some((path, content))
 }
 
-/// Whether the page in the pin's band stands **in front of** the pin: a page that runs is the user's to
-/// click, so its window keeps the band above the pin's and a press on the band never reaches the pin at
-/// all — the one thing a pin of a page owes the band dance every other pin does not (see
-/// `put_pin_at_the_front`).
+/// Whether the page in the pin's band stands in front of the pin: a running page
+/// (`webview_preview::the_shown_page_runs`) is the user's to click, so its window keeps the band
+/// above the pin's and a press on the band never reaches the pin — the one thing a pin of a page
+/// owes that other pins do not (see `put_pin_at_the_front`).
 ///
-/// Every other page is the pin's *picture*: a source at the bottom of the order, invisible and
-/// click-through, drawn into the pin by the Shell's thumbnail of it (see `pin_page_thumbnail`), so a press
-/// on it is the pin's own and the pin is raised by the click that landed on it like any other kind.
+/// Every other page is the pin's picture: an invisible click-through source at the bottom of the
+/// order drawn via the Shell thumbnail (see `pin_page_thumbnail`), so a press on it is the pin's
+/// own and raises the pin like any other kind.
 pub(super) fn a_running_page_holds_the_band() -> bool {
     engine_page_in_the_band().is_some() && webview_preview::the_shown_page_runs()
 }
 
-/// Whether the page a pin is standing on is on the screen, which is what a pin of an engine kind waits for
-/// before anything of it is raised.
+/// Whether the engine page a pin of an engine kind stands on is on screen — the gate before
+/// anything of such a pin is raised (see `show_pinned_window`).
 ///
-/// A page a pin is standing on is a window the browser draws, and the engine names its file only once the
-/// page is on the screen (`webview_preview::showing_path`), which is the same gate the hover road puts a
-/// document's window up by. A pin put up on a source that has presented nothing is a band the Shell fills
-/// with its own picture of that source — a window's icon, which is the system's default application
-/// pictogram for the engine's class — so the window is owed the page rather than the wait (see
-/// `show_pinned_window`).
-///
-/// Every other answer is yes: no pin at all, a pin of a kind the engine does not draw, and a pin whose file
-/// the engine has already published.
+/// CONTRACT: `true` when no pin is up or the pin's kind is not `is_engine()`; else
+/// `webview_preview::is_showing() && webview_preview::showing_path() == pinned_path()`.
+/// WHY: the engine publishes `showing_path` only once the page has presented; a pin raised on a
+/// source that has presented nothing is a band the Shell fills with that window's default icon
+/// (its class's application pictogram). The preview loop's hover reveal gates on the same
+/// `showing_path` match (`src/ui/preview_window/event_loop.rs`).
 pub(super) fn the_pins_page_is_on_the_screen() -> bool {
     if !pinned() || !current_media_type().is_some_and(|kind| kind.is_engine()) {
         return true;
@@ -4607,47 +4242,41 @@ pub(super) fn the_pins_page_is_on_the_screen() -> bool {
     webview_preview::is_showing() && webview_preview::showing_path() == pinned_path()
 }
 
-/// The media box of the pin that is up, or nothing when there is no pin or it is collapsed: a
-/// collapsed pin has no bands for anybody else's window to stand in.
+/// The media box (`ScreenRegion`, screen px) of a pin that is up and not collapsed; `None` with
+/// no pin or a collapsed one (a collapsed pin has no band for anybody else's window to stand in).
 pub(super) fn pinned_content() -> Option<ScreenRegion> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
     (!pin.collapsed).then_some(pin.content)
 }
 
-/// The card's own controls as they stand, read in one look and handed over rather than asked for
-/// under the media's own lock — see `MediaData::refresh_audio_card`.
+/// The sound card's controls (`CardChrome`) as they stand, snapshotted before `CURRENT_MEDIA` is
+/// held and handed to `MediaData::refresh_audio_card`; `None` with no pin or a collapsed pin.
 ///
-/// It is a function rather than a read of the pin inside that paint because both the paint and the
-/// relayout are reached with `CURRENT_MEDIA` already held, and a pin's lock asked from under it is
-/// a lock this thread may already own: `toggle_pinned_playback` reaches `CURRENT_MEDIA.lock()`
-/// from paths that have been near the pin's, so the two are taken in this order everywhere and
-/// never the other way round.
+/// ORDER: pin lock -> `CURRENT_MEDIA` (`pin_playback::toggle_pinned_playback` takes them that
+/// way); `refresh_audio_card`/`relayout_audio_card` run with `CURRENT_MEDIA` held (see
+/// `audio_engine::audio_card`), so the pin must be read here and passed in, never under that lock.
 ///
-/// `paused` is the loop's own record of where a player of this app's is being held, and is the
-/// only half of the play button's answer this side writes down: whether the engine is holding the
-/// sound is the engine's own, and is asked here (see `a_sound_that_is_held`).
+/// `paused` is the loop's own record of a held player of this app's (FFmpeg); the engine's own
+/// hold is asked here (`video_player::is_paused()`; see `a_sound_that_is_held`).
 pub(super) fn pinned_audio_chrome(paused: Option<f64>) -> Option<CardChrome> {
-    // The published flag rather than the state: this is asked on every tick that does a full
-    // media look, and a run with nothing pinned pays one atomic read for it.
+    // Published flag (`pin_is_up_here`) first: asked on every tick's full media look, and a run
+    // with nothing pinned pays one atomic load.
     if !pinned() {
         return None;
     }
 
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
-    // A collapsed pin has no card on screen, and a card with no window to press is a card with no
-    // controls — the same answer `audio_preview::Card::controls` gives a hover.
+    // A collapsed pin has no card on screen, and a card with no window to press has no controls —
+    // the `Card.controls == None` answer a hover card gives (`src/text/audio_preview/card.rs`).
     if pin.collapsed {
         return None;
     }
 
-    // Whether a player is running behind the card, which is what the play button's glyph says:
-    // the engine's own answer where the engine is the one holding the sound, and the hold a key
-    // wrote down for a player of this app's, which was ended to hold it (see
-    // `a_sound_that_is_held`). It is asked behind the kind the pin is showing, because this is
-    // asked on every tick with a pin of any kind up and a card that is not on screen has no
-    // button to draw one either.
+    // Play glyph: playing unless a sound card shows and `a_sound_that_is_held` says it is held —
+    // the engine's own `video_player::is_paused()` for a Native player, or `paused` for an FFmpeg
+    // player this app ended to hold. Asked only when a card shows (else true).
     let playing = if pin_shows_an_audio_card(pin) {
         let player = audio_track::playable(&pin.path)
             .map_or(Player::Ffmpeg, |track| playing_player(&pin.path, &track));
@@ -4661,9 +4290,8 @@ pub(super) fn pinned_audio_chrome(paused: Option<f64>) -> Option<CardChrome> {
         playing,
         volume: pin.volume.level,
         always_on_top: pin_always_on_top(),
-        // The card drawn in this process's window says what became of the window: a pin, or one
-        // that was handed to a process of its own and drew its own card from then on (see
-        // `app::detach`).
+        // A card drawn in this process's window says what became of the window: a pin, or a
+        // window handed off to its own process (see `app::detach`).
         detached: crate::app::detach::is_detached(),
         hovered: pin.audio_hovered,
         pressed: pin.audio_pressed,
@@ -4671,33 +4299,29 @@ pub(super) fn pinned_audio_chrome(paused: Option<f64>) -> Option<CardChrome> {
     })
 }
 
-/// Whether this pin is showing a sound's card, which is the one kind whose card carries its own
-/// controls — and the answer every question about one of them is gated on.
+/// Whether `pin` is showing a sound's card: `!pin.collapsed && !pin.transport_bar && !pin.overlay
+/// && pin.frame == PinFrame::None` — the four pin fields every sound-card question is gated on.
 ///
-/// It is asked of the pin's own three facts rather than of the media's kind, and that is the whole
-/// of why it is a function at all: a window procedure that had to take the media's lock to know
-/// what it was showing would be one that could be asked while that lock is held (see
-/// `MediaData::refresh_audio_card`), and the three facts are all settled at the take-up from the
-/// kind anyway. A sound is the only kind with no transport strip, no overlay chrome and no frame
-/// of its own to be resized within.
+/// WHY pin fields, not `CURRENT_MEDIA`'s kind: window procedures may ask this while the media lock
+/// is held (see `MediaData::refresh_audio_card`), and all four are settled at take-up from the kind.
+/// A sound is the only kind with no transport strip, no overlay chrome and no resizable frame.
 pub(super) fn pin_shows_an_audio_card(pin: &PinnedPreview) -> bool {
     !pin.collapsed && !pin.transport_bar && !pin.overlay && pin.frame == PinFrame::None
 }
 
-/// The box a pin of a sound is given, which is the box its hover was:
-/// the box of the card as it is drawn, at the share its frame was
-/// painted at, so a change to Audio Scaling that arrived while the
-/// hover was up does not resize the window pinning it.
+/// The box a pin of a sound is given: its hover's top-left corner (`rect.0`, `rect.1`) with the
+/// width/height `audio_preview::measure` returns for the pinned card (controls chrome, clock 0,
+/// `audio_options_of(scale)`), measured in `audio_box_room(work_area_at(rect.0, rect.1), scale, dpi)`.
+/// `scale` is the pin's remembered share (`PinnedPreview::audio_scale`, the hover frame's share,
+/// falling back to `current_audio_scale()` in `pin_install`), so an Audio Scaling change under the
+/// hover does not resize the pinning window.
 ///
-/// A pin's card carries its controls where a hover's does not, but it is not a different card:
-/// the buttons stand in the bar's own row and are carved out of the bar's width, so the card a pin
-/// measures is the card a hover measured — at the audio room, the same room the hover's own
-/// card is measured at (see `audio_box_room`) — and the window is the one the hover put up (see
-/// `audio_preview::bar_row`). The card is measured again all the same, with the controls it is
-/// going to carry on it and a clock at nothing — which button is lit is not part of the layout —
-/// and the hover's own top left corner is kept: where a window is put is the hover's place, and
-/// the clamp the take-up runs afterwards pulls a box the card would not fit back onto the display
-/// (see `pinned_caption_height` for the kind that has no caption above this one at all).
+/// CONTRACT: returns `rect` unchanged when `audio_card` or `measure` is `None`. The pinned card
+/// carries the control row where a hover's has none — the row sits in the bar's line, carved out
+/// of the bar's width rather than growing the hover card's height
+/// (`src/text/audio_preview/page.rs::bar_row`) — so the pin is re-measured at the same room the
+/// hover was (`audio_box_room`); the take-up's clamp afterwards pulls a box the card cannot fit
+/// back onto the display. A sound has no caption (`pinned_caption_height` returns 0).
 pub(super) fn pinned_audio_card_box(
     rect: ScreenRegion,
     path: &Path,
@@ -4708,8 +4332,8 @@ pub(super) fn pinned_audio_card_box(
         playing: false,
         volume: current_audio_volume(),
         always_on_top: pin_always_on_top(),
-        // A box measured for a pin that is about to stand: no mark's ink is part of a card's layout,
-        // so what the detach button would say is not asked here.
+        // A box measured for a pin about to stand: no mark's ink is part of a card's layout, so
+        // neither the detach button's state nor the play glyph is asked (`playing: false`).
         detached: false,
         hovered: None,
         pressed: None,
@@ -4738,25 +4362,22 @@ pub(super) fn pinned_audio_card_box(
     )
 }
 
-/// The options a pinned sound's card is drawn with: the ones its card
-/// was taken up with — the options the share it remembers names — kept
-/// beside the dpi and the box it was taken up at (see
-/// `PinnedPreview::audio_scale`), so the card's own arithmetic — the press,
-/// the seek, the volume popup's geometry, the window buttons' band — is
-/// answered against the layout the card is drawn in rather than the
-/// configuration's, and a change to Audio Scaling reaches the next take-up.
-/// A pin that remembers none — one that shows no sound's card — is answered
-/// with the configuration's.
+/// Options a pinned sound's card is drawn with: `audio_options_of(share)` from the pin's
+/// remembered `PinnedPreview::audio_scale` (theme/mark offset still read live), else
+/// `current_audio_options()` for a pin that remembers none (no sound card).
+/// CONTRACT: hit tests (press, seek, volume popup geometry, window-button band) use this, never
+/// the live config, so a press matches the layout the card is drawn in; an Audio Scaling change
+/// reaches the next take-up only.
 pub(super) fn pinned_audio_options(pin: &PinnedPreview) -> AudioPreviewOptions {
     pin.audio_scale
         .map(audio_options_of)
         .unwrap_or_else(current_audio_options)
 }
 
-/// The card's own control the pointer is over, asked of the card's own layout and answered in the
-/// window's own coordinates: the card fills the pin's media box and is drawn at the media band's
-/// own row, so the point is taken to the card the way a press on it is (see `media_point` and
-/// `pinned_band_rows`).
+/// The card control under window point `(x, y)`, or `None` when no sound card shows
+/// (`pin_shows_an_audio_card`). UNIT: card coords = window `y` less `pinned_media_band_rows(pin).0`
+/// (0 for a sound card: no caption/transport); card x/width = `pin.content` width; dpi/options =
+/// `pin.dpi` / `pinned_audio_options(pin)`. Same transform as `window_proc::media_point`.
 pub(super) fn pin_audio_control_at(pin: &PinnedPreview, x: i32, y: i32) -> Option<CardControl> {
     if !pin_shows_an_audio_card(pin) {
         return None;
@@ -4774,13 +4395,14 @@ pub(super) fn pin_audio_control_at(pin: &PinnedPreview, x: i32, y: i32) -> Optio
     )
 }
 
-/// Every one of those controls' boxes in screen coordinates, taken to the card the way
-/// `pin_audio_control_at` takes a point: the card fills the pin's media box and is drawn at the media
-/// band's own row, so only y is offset, and the pin's window box places the card on the screen.
+/// Every card control's hit box in screen coordinates (`None` unless a sound card shows):
+/// `audio_preview::control_hit_boxes` at the pin's width/dpi/options, offset by the media band
+/// top row and the window's `(left, top)` (the card fills the pin's media box; x is not offset).
 ///
-/// The window procedure answers a press on the card out of these boxes and so does the hook, which is
-/// the whole point of publishing them: a control laid out for a paint and hit-tested by another
-/// arithmetic answers a press in the middle of the facts line (see `audio_preview::control_hit_boxes`).
+/// Published for the Explorer hook only (`src/ui/preview_window.rs::publish_pin_button_boxes` ->
+/// `app::seam::pin_button_covers`, `src/shell/explorer_hook/pin_watch.rs`); the window procedure
+/// hit-tests presses itself with `audio_preview::control_at` (`pin_audio_control_at`), so both
+/// must be laid out with the same options/width/dpi (see `audio_preview::control_hit_boxes`).
 pub(super) fn pin_audio_control_rects(
     pin: &PinnedPreview,
 ) -> [Option<ScreenRegion>; audio_preview::CARD_CONTROL_BOXES] {
@@ -4811,13 +4433,12 @@ pub(super) fn pin_audio_control_rects(
     boxes
 }
 
-/// Whether the pointer is on the facts line of the card a pin is showing, which is the whole of what
-/// engages that line's scroll (see `NameScroll::set_engaged`).
+/// Whether window point `(x, y)` lies on the facts line of the pin's sound card — the input to
+/// `pin.audio_facts_hovered`, which `audio_facts_line_engaged` turns into `NameScroll::set_engaged`.
 ///
-/// The row is stored in the card's own pixels, taken at the take-up where the card's clock is (see
-/// `note_audio_facts_rect`), so the point is taken to the card the way a press on it is: the media
-/// band's own top row is the one thing between the window and the card (see `pin_audio_control_at`).
-/// Nothing for a pin showing no sound's card — and no line, and no box.
+/// `pin.audio_facts_rect` is stored in card px at take-up (`note_audio_facts_rect`); `y` is taken
+/// to card coords by subtracting `pinned_media_band_rows(pin).0` (= 0 for a sound card), as in
+/// `pin_audio_control_at`. `false` when no row was stored (non-audio pin, or no track).
 pub(super) fn pin_audio_facts_at(pin: &PinnedPreview, x: i32, y: i32) -> bool {
     let Some((left, top, right, bottom)) = pin.audio_facts_rect else {
         return false;
@@ -4829,9 +4450,10 @@ pub(super) fn pin_audio_facts_at(pin: &PinnedPreview, x: i32, y: i32) -> bool {
     x >= left && x < right && y >= top && y < bottom
 }
 
-/// Write down the row of the facts line the card a pin is showing is drawn in, asked of the card's own
-/// arithmetic at the one moment its clock is in hand — the take-up every install ends on, and the
-/// take-up a pin comes up at (see `event_loop`'s own `PreviewMessage::Pin` arm).
+/// Store the sound card's facts-line row (card px) in `pin.audio_facts_rect`, computed by
+/// `audio_engine::audio_facts_rect` at the moment the card clock is in hand: the
+/// `src/ui/preview_window/event_loop.rs::PreviewMessage::Pin` arm's Audio branch (both a first pin
+/// take-up and the take-up every install ends on).
 pub(super) fn note_audio_facts_rect(
     path: &Path,
     elapsed: Option<f64>,
@@ -4849,10 +4471,9 @@ pub(super) fn note_audio_facts_rect(
     }
 }
 
-/// Whether the facts line of the card on screen is to travel: a pin answers with the pointer resting
-/// on its line, which is asked on the move and on the tick (see `pin_audio_facts_at`), and a card with
-/// no pin behind it is a hover's, whose line travels as it always has — nobody's pointer is on a
-/// window nobody is in.
+/// Whether the facts line of the on-screen card is to travel (`NameScroll::set_engaged`): `true`
+/// when no pin is up (a hover's line always travels), else `pin.audio_facts_hovered`, set from
+/// `pin_audio_facts_at` on moves and on the tick; `true` if pin state cannot be read.
 pub(super) fn audio_facts_line_engaged() -> bool {
     if !pinned() {
         return true;
@@ -4863,14 +4484,14 @@ pub(super) fn audio_facts_line_engaged() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether the card's two window buttons are showing at the window's own point: the top band as
-/// tall as the buttons' own hit boxes (see `audio_preview::window_button_band`) *and* the columns
-/// from the leftmost button to the rightmost widened by a hand's margin (see
-/// `audio_preview::window_button_span`). Both axes are needed: the band alone spans the window's
-/// whole width, so a hand in the card's top-left would ask for buttons standing at its top-right.
+/// Whether window point `(x, y)` is in the reveal region of the card's four window buttons
+/// (AlwaysOnTop, Detach, Minimize, Close): both axes must hold —
+/// `y < audio_preview::window_button_band` and `left <= x < right` from
+/// `audio_preview::window_button_span` (leftmost/rightmost button plus the hand margin). The band
+/// alone spans the whole window width, so either axis alone accepts too much of the card.
 ///
-/// The x is the window's own, which is the card's own: the card fills the pin's media box and is
-/// drawn at the media band's row, so only y is offset (see `pin_audio_control_at`).
+/// `(x, y)` are window-local, which for a sound card are card coordinates (no caption or
+/// transport). GOTCHA: a failed layout returns band 0 / span `(0, 0)`, disabling the buttons.
 pub(super) fn pin_audio_window_buttons_at(pin: &PinnedPreview, x: i32, y: i32) -> bool {
     if y >= audio_preview::window_button_band(pin.dpi, pinned_audio_options(pin)) {
         return false;
@@ -4883,19 +4504,19 @@ pub(super) fn pin_audio_window_buttons_at(pin: &PinnedPreview, x: i32, y: i32) -
     x >= left && x < right
 }
 
-/// How far above and below the card's command bar a hand still asks it out, in logical pixels:
-/// the row's own rows are tight around a three-pixel track, and a hand aiming at the buttons
-/// stands a little outside them.
+/// Reveal margin above and below the card's command bar, in logical px (scaled by
+/// `logical_px(dpi, ...)` in `pin_audio_command_bar_band`): a hand aiming at the controls stands a
+/// little outside the tight bar row (3 logical px track, `src/text/audio_preview/card.rs::BAR_PIXELS`).
 pub(super) const AUDIO_COMMAND_BAR_REVEAL_PIXELS: f32 = 16.0;
 
-/// The rows of a pinned sound's card the pointer asks its command bar out from, in the window's
-/// own coordinates, or nothing where the pin is showing no card of a sound's.
-///
-/// The band is the row the card's own controls are drawn in — the bar's line together with the
-/// buttons standing on it, which reach above and below that line — widened by
-/// `AUDIO_COMMAND_BAR_REVEAL_PIXELS` on each side at the display's scale. A hand on the artwork's
-/// own rows is a hand on the picture and not on the bar, and a bar that came out for it would be a
-/// row of controls over the very thing the window is for (see `pin_audio_control_revealed`).
+/// The window-local row range `(top, bottom)` (half-open `bottom`) within which the pointer
+/// reveals the sound card's command bar, or `None` when `audio_preview::control_box` cannot lay
+/// the boxes out (no DC/metrics).
+/// Range = union of the `Seek` (bar band) and `Previous` (button) boxes, shifted by
+/// `pinned_media_band_rows(pin).0`, widened by
+/// `logical_px(pin.dpi, AUDIO_COMMAND_BAR_REVEAL_PIXELS)` on each side. WHY: a pointer on the
+/// artwork's own rows must not pop a row of controls over the picture (see
+/// `pin_audio_control_revealed`).
 pub(super) fn pin_audio_command_bar_band(pin: &PinnedPreview) -> Option<(i32, i32)> {
     let width = (pin.content.2 - pin.content.0).max(1) as u32;
     let options = pinned_audio_options(pin);
@@ -4911,10 +4532,9 @@ pub(super) fn pin_audio_command_bar_band(pin: &PinnedPreview) -> Option<(i32, i3
     ))
 }
 
-/// Whether a pointer at `y`, the window's own row, is near enough the card's command bar to light
-/// `control`: the row's controls only inside the bar's band, and the two window buttons wherever
-/// they are answered — they stand in a band of their own at the top of the card (see
-/// `pin_audio_command_bar_band` and `pin_audio_window_buttons_at`).
+/// Whether window row `y` is near enough the card's command bar to light `control`: `true` for
+/// the four window buttons (`AlwaysOnTop`, `Detach`, `Minimize`, `Close` — gated instead by
+/// `pin_audio_window_buttons_at`), else `y` inside `pin_audio_command_bar_band`.
 pub(super) fn pin_audio_control_revealed(
     pin: &PinnedPreview,
     y: i32,
@@ -4930,24 +4550,21 @@ pub(super) fn pin_audio_control_revealed(
     pin_audio_command_bar_band(pin).is_some_and(|(top, bottom)| y >= top && y < bottom)
 }
 
-/// Put a window of somebody else's — the player's — where a pinned window's media band is.
+/// Place the sibling windows of a pin's band for a film or model: the pin's film host when the
+/// player was begun in it (`pin_film_host::place_the_pin_film_host`), else the mpv player window
+/// (moved to `content` with the reorder `pin_holds_the_front` asks for), else
+/// `ensure_video_window_topmost` (FFmpeg player, f3d model, anything not mpv).
 ///
-/// **A film mpv draws travels with the band without ever changing the order.** Its window is
-/// topmost by itself (`--ontop`), and the pin stands over it; moving both with the order left
-/// alone keeps it that way — a raise of the film first puts it over the pin's own chrome for a
-/// frame, which is the blink, and a raise of the pin after it is a second reorder per pointer
-/// move, which is the drag's slowness. So the film is moved without a raise and the pin is not
-/// re-raised here at all (see `player_order`, whose hold-offs stand for mpv's film as they do
-/// for FFmpeg's).
-///
-/// **A band whose player is not on screen is left alone**: a collapsed pin has no band for
-/// anybody else's window to stand in.
+/// mpv: when the pin holds the front (`pin_holds_the_front`), a film already in the topmost band
+/// is moved with `SWP_NOZORDER` (no raise — raising first flashes it over the pin's chrome) and
+/// one not in it is placed directly below the pin (`HWND_TOPMOST` when the pin handle is invalid);
+/// when the pin does not hold the front, the film is put under the pin via `player_insert_after`
+/// (`src/ui/preview_window/video_playback.rs::put_player_under_the_pin`). A collapsed pin with
+/// no hosted player, or no live player window, is left alone.
 pub(super) fn ensure_pinned_sibling_box(content: ScreenRegion) {
-    // **A film host is placed at the band rather than moved with the pin's window.** A host of the
-    // desktop's is a window of its own at the band; a child host is moved by the compositor with the
-    // pin's window and is only re-measured inside it, which is what `place_the_pin_film_host` does
-    // for either (see `the_film_host_box`): the band it is placed at is the band the pin stands
-    // at, and the picture in it is the one placement's from there.
+    // A player begun in the pin's film host: the host is a top-level `WS_POPUP` window of its own
+    // (`pin_film_host::FILM_HOST_CLASS`) at the band; `place_the_pin_film_host` moves it to
+    // `the_film_host_box(content)` with no show/z-order change, re-points the thumbnail and strips.
     if pin_film_host::the_pinned_player_was_begun_in_the_host() {
         unsafe { pin_film_host::place_the_pin_film_host(content) };
         return;
@@ -4967,22 +4584,17 @@ pub(super) fn ensure_pinned_sibling_box(content: ScreenRegion) {
             if !IsWindow(hwnd).as_bool() {
                 return;
             }
-            // Moved without a raise: `SWP_NOZORDER` leaves the order alone, so the pin stays
-            // over the film it was standing over and no frame puts the film over the chrome.
-            //
-            // **And a pin that does not hold the front puts the film *under it* while it moves
-            // it.** The order still travels with the box — the pair keeps its place in the desktop
-            // — but the film is put directly below the pin, which is where the chrome is over it
-            // and where an mpv window adopted from a hover stops being a topmost one (see
-            // `put_player_under_the_pin`). A pin that holds the front keeps the old arrangement:
-            // its film holds its own band up and the pin stands over it.
+            // Pin holds the front: a film already in the topmost band is moved with
+            // `SWP_NOZORDER` (order left alone, no frame of the film over the chrome); a film not
+            // in the band is inserted right below the pin (`pin`) or at `HWND_TOPMOST` (no pin
+            // handle) in the same call. A pin that does not hold the front puts the film under it
+            // via `player_insert_after` (`put_player_under_the_pin`), which also drops an mpv
+            // window adopted from a hover out of the topmost band; the pair keeps its z-order place.
             if pin_holds_the_front() {
-                // A film already in the band is moved without a raise: `SWP_NOZORDER` leaves the
-                // order alone, and raising the film first is the band over the pin's chrome for a
-                // frame (see `place_player_window`). A film the band is being asked for — the pin
-                // owes the front again after a press gave it back, and the film was put under it
-                // then — is put in it below the pin itself, which is the same order the two keep
-                // once the film is in the band, and is one call rather than a raise of each.
+                // Already in the band: move with `SWP_NOZORDER` (raising the film first flashes
+                // it over the pin's chrome; see `place_player_window`). Otherwise insert right
+                // below the pin (`pin`), or at `HWND_TOPMOST` when no pin handle — one call, no
+                // separate raise of each.
                 let already = window_holds_the_topmost_band(hwnd);
                 let pin = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
                 let insert_after = if already || pin.is_invalid() {

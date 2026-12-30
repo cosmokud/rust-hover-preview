@@ -1,25 +1,26 @@
-//! Putting a loaded media into a pin: the answer off the worker thread, the relayout it asks
-//! for, and the install that gives it the window.
+//! Pinned-window media installs: `PinLoad` worker loads and answers, `swap_pinned_media` /
+//! `install_pinned_media` (with `PinSwapHold` for held first frames and player handover),
+//! refusal/failure marking, relayout (`PinRelayout`), and the pinned-window and cold-pin take-up
+//! roads.
 
 use super::pin_trace::note_pin_trace;
 use super::*;
 
-/// The wait a pinned window is in, in the form a repaint can draw: the millisecond its arc
-/// began turning at, counted from [`PIN_ARC_BASE`], and `0` for a window that is waiting for
-/// nothing.
+/// Published pinned-wait arc: `ms` since [`PIN_ARC_BASE`] at which the wait began (`PinArc::started`),
+/// or `0` for no wait (`pin_arc_set` stores at least 1, so `0` is unambiguous).
 ///
-/// It is a global rather than a field of the wait because a repaint is not the loop: the arc
-/// is drawn by whatever paint is asked for — a tick of the loop's own, or a window message
-/// from a hand that moved across the caption — and all a paint needs to know is whether one is
-/// up and how far round it has come. The wait itself belongs to the loop, which is what
-/// started it and what takes the answer (see `PinLoad` and `paint_pin_spinner`).
+/// WHY a global, not a `PinLoad` field: paints also run outside the loop tick (window messages
+/// from caption hover call `render_layered_preview` directly), and a paint only needs to know
+/// whether a wait is up and how far round it has come. The wait itself stays loop-owned
+/// (`PinLoad`); written by `pin_arc_set`, read by `pin_arc_angle` and drawn by `paint_pin_spinner`
+/// (`src/ui/preview_window/loading_paint.rs`).
 pub(super) static PIN_ARC: AtomicU64 = AtomicU64::new(0);
 
-/// What [`PIN_ARC`] counts from: this module's own first moment, so that a moment of a wait
-/// fits in the `u64` an atomic can hold rather than in an `Instant` it cannot.
+/// Epoch for [`PIN_ARC`]: lazy first-touch `Instant`, so wait starts cross threads as `u64` ms
+/// offsets (`Instant` cannot live in an atomic).
 pub(super) static PIN_ARC_BASE: Lazy<Instant> = Lazy::new(Instant::now);
 
-/// Cohesive install/pick coordination state (file in flight, active pick road, cold-pin debounce).
+/// Install/pick coordination: in-flight file, last pick `(sequence, road)`, cold-pin debounce time.
 struct PinInstallState {
     file_in_flight: Option<PathBuf>,
     pick: (u64, PickRoad),
@@ -43,17 +44,19 @@ pub(super) fn reset_pin_install_state() {
     crate::app::seam::publish_the_pin_file_in_flight(None);
 }
 
-/// Route pin install/swap surface presentation through the `PinWindow` seam.
+/// Test seam for pin surface install/swap: forwards `box_` to `PinWindow::install_pin_surface`
+/// (real impl ignores the box and calls `show_pinned_window`; `RecordedPinWindow` records it).
 #[allow(dead_code)]
 pub(super) fn install_pin_surface_on(window: &dyn PinWindow, box_: ScreenRegion) {
     window.install_pin_surface(box_);
 }
 
-/// Note the file the pin is now on its way to, or `None` where nothing is in flight any more.
+/// Record the file the pin is loading (`None` clears), in-process and in the cross-process
+/// `src/app/seam.rs::PIN_FILE_IN_FLIGHT` fingerprint (hash, not path: the Explorer hook asks
+/// lock-free and cannot allocate).
 ///
-/// Published to the Explorer hook as well as held here: the hook is what offers a pick, and the file one
-/// is already on its way to is the one it must not offer again. What crosses is the file's fingerprint
-/// rather than the file, because the hook may not allocate (see `app::seam::PIN_FILE_IN_FLIGHT`).
+/// Read by `src/shell/explorer_hook/pin_watch.rs` (offers no duplicate pick) and
+/// `src/ui/preview_window/requests.rs::show_pinned_file`.
 pub(super) fn note_the_pin_file_in_flight(path: Option<&Path>) {
     if let Ok(mut state) = PIN_INSTALL_STATE.lock() {
         state.file_in_flight = path.map(Path::to_path_buf);
@@ -62,7 +65,9 @@ pub(super) fn note_the_pin_file_in_flight(path: Option<&Path>) {
     crate::app::seam::publish_the_pin_file_in_flight(path);
 }
 
-/// The file the pin has already been asked for and is not showing yet, if there is one.
+/// File the pin has been asked for and is not showing yet, if any (in-process copy; cross-process
+/// readers use `app::seam::pin_is_on_its_way_to`). `requests.rs::show_pinned_file` drops a duplicate
+/// pick against it.
 pub(super) fn pin_file_in_flight() -> Option<PathBuf> {
     PIN_INSTALL_STATE
         .lock()
@@ -70,14 +75,13 @@ pub(super) fn pin_file_in_flight() -> Option<PathBuf> {
         .and_then(|state| state.file_in_flight.clone())
 }
 
-/// Which road asked the pin for the file it is being shown: a pick in the listing behind it
-/// (`PickUpdate`), or a step of the pin's own walk — a caption button, an arrow key, a film's end of
-/// file, a shuffle's next (`PickWalk`).
+/// How a pick reached the pin, for trace correlation only:
+/// `Update` = pick with no walk step (listing click, key, cold pin);
+/// `Walk` = a step of the pin's own playlist walk (`walk.is_some()` at the `event_loop.rs` pick
+/// arms).
 ///
-/// It is written where a pick is taken up and read where the file is swapped in and installed, so
-/// that a run can tell the two apart: the click road is the one the pin's picture had to be kept
-/// across, and every line of a swap carries the number of the press it belongs to (see
-/// `note_the_pick` and `install_pinned_media`).
+/// Written by `note_the_pick`; printed by `note_the_pick` / `swap_pinned_media` /
+/// `install_pinned_media` trace lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PickRoad {
     Update,
@@ -85,7 +89,7 @@ pub(super) enum PickRoad {
 }
 
 impl PickRoad {
-    /// The road, as a trace names it.
+    /// Trace label: `PickUpdate` / `PickWalk`.
     pub(super) fn as_str(self) -> &'static str {
         match self {
             PickRoad::Update => "PickUpdate",
@@ -94,11 +98,12 @@ impl PickRoad {
     }
 }
 
-/// The number of picks this run has seen: one per file the pin was asked for, so that a swap's own
-/// lines can be read against the press that caused them (see `note_the_pick`).
+/// Monotonic pick counter for trace correlation; `note_the_pick` takes the next number each call
+/// (a box-wait pick notes once while awaiting its box and again when the retried pick starts its
+/// load). `swap`/`install` trace lines for one load share a number via `the_pick`.
 static PICK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Note the pick the pin is being shown a file for, and answer its number.
+/// Record `road` as the active pick with the next sequence number, trace it, and return the number.
 pub(super) fn note_the_pick(road: PickRoad, path: &Path) -> u64 {
     let number = PICK_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut state) = PIN_INSTALL_STATE.lock() {
@@ -112,7 +117,7 @@ pub(super) fn note_the_pick(road: PickRoad, path: &Path) -> u64 {
     number
 }
 
-/// The pick the pin is being shown a file for, as the last one taken up noted it.
+/// Last `(sequence, road)` set by `note_the_pick`; `(0, PickRoad::Update)` if the lock is poisoned.
 pub(super) fn the_pick() -> (u64, PickRoad) {
     PIN_INSTALL_STATE
         .lock()
@@ -120,41 +125,35 @@ pub(super) fn the_pick() -> (u64, PickRoad) {
         .unwrap_or((0, PickRoad::Update))
 }
 
-/// Show a pinned window another file: what is on screen is taken down — the frame this app holds,
-/// the player it started, the browser another engine draws in — and the file that replaces it is
-/// put up in the box the pin's media occupies.
+/// Apply a loaded `PinAnswer` to a pinned window: `PinSwap::Ready(file)` installs now,
+/// `PinSwap::Holding` keeps the standing file/box until a first frame or player handover lands,
+/// `PinSwap::Refused` means no preview (`refuse_pinned_media` steps the walk or queues the mark).
 ///
-/// What this is handed is the whole of a load's answer, already loaded (`pin_media_load`): what is
-/// left here is everything that has to be asked of this thread, which is the browser a document is
-/// handed to, the media engine a video is played through, and the player a film or a sound is
-/// begun with — FFmpeg's player for a sound, and whichever engine the route named for a film (see
-/// `start_video_playback`). A load that has run for `spinner_delay_ms` puts an arc in the middle of
-/// the pin's media while it runs, so a file whose read or decode is slow is a wait the pin is painted
-/// for rather than a window frozen for as long as the disk takes (see `PinLoad` and
-/// `paint_pin_spinner`).
+/// Runs on the preview thread and does everything that cannot run on the worker:
+/// `subtitle_files::keep_extraction_for` for the incoming film, PDF viewer take-down/navigation
+/// (`take_the_pinned_media_down_for_a_swap`), WebView2 navigation/hide (`webview_preview::show` /
+/// `hide`), native-engine playback (`video_player::play`), external player start
+/// (`start_video_playback`: ffplay/mpv for `Video`, f3d for `Model`) and sound start
+/// (`start_audio_playback_at`: native engine or FFmpeg per `playing_player`).
 ///
-/// What is installed is put up by the take-up that follows, so a swap reaches the window by the
-/// same path a first pin does. Nothing is answered where the file cannot be shown: the pin keeps
-/// the file it is showing, which is the only other thing a window that is already up can do for a
-/// file that has no preview — and a step of the pin's own walk that lands on one is stepped over
-/// rather than stopped at (see `PinStep`).
+/// `media == None` -> `Refused` (unreadable/cloud-only/empty decode).
 ///
-/// A video the media engine plays is the one kind this does not finish: the engine's first frame
-/// is a tick of its own away, and installing the placeholder in the meantime is a flash of the
-/// backdrop the tray keeps for pictures every time a caption's **Next** steps onto a film. So
-/// that one is started here and held, and the file the pin is already showing keeps drawing
-/// until the engine has actually drawn something (see `PinSwapHold`).
+/// Holding:
+/// - `MediaType::NativeVideo`: started with `video_player::play`; `is_playing()` false ->
+///   take-down + `Refused`; else `Holding` until the engine draws. WHY: installing the dark-gray
+///   placeholder instead would flash it until the engine's first frame, a tick or more away.
+/// - `player_coming` (`pinned_player_is_coming`) and `keeping_the_picture`
+///   (`pin_film_host::the_picture_stands_to_keep`): the outgoing hosted film keeps drawing
+///   (paused in place via `mpv_ipc::set_paused` when `on_the_band != 0`), then is retired by
+///   `retire_replaced_player` once the incoming player is up; `Holding` makes the box change
+///   hands together with the picture (`PinSwapHold`). WHY: `the_thumbnail_box` crops/fills the
+///   host to the box shape, so resizing onto the old frame would keyhole or stretch it.
+/// - no picture kept: `take_the_pinned_media_down_for_a_swap` first (`showing` = `pinned_path()`,
+///   `coming` = the new path, so a browser can be navigated rather than closed; a collapsed pin
+///   skips the take-down), then the file installs via `install_pinned_media` like a first pin.
 ///
-/// **A film FFmpeg's player or mpv draws is held too, for the same reason and by a different
-/// question.** The picture standing on the pin is the Shell's thumbnail of the outgoing player's own
-/// window, and what the box is cropped to is that picture's shape: a box of the next film's shape
-/// over the previous film's frame is the frame cut to a keyhole where the picture is larger than the
-/// box, and — a box larger than the picture on either axis — the whole frame stretched into it, which
-/// is the previous film's last frame drawn as the next film's shape (see `the_thumbnail_box`). So a
-/// swap that keeps a picture standing is held until the incoming player's source has taken the host
-/// over, and the box and the picture go in together; a swap that took the picture down has nothing
-/// to keep and goes in at once, exactly as it always did (see `PinSwapHold` and
-/// `pin_film_thumbnail::hand_the_picture_over`).
+/// A load that lasts past `spinner_delay_ms` paints `PinArc` over the pin's media (`PinLoad`,
+/// `paint_pin_spinner`) instead of freezing the window.
 pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
     let PinAnswer {
         path,
@@ -169,9 +168,8 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
     let width = (content.2 - content.0).max(1);
     let height = (content.3 - content.1).max(1);
 
-    // **Every line this swap writes carries the press it belongs to**: the pick's number and the
-    // road it came by, so that a run can be read against the click or the key that caused it (see
-    // `PickRoad` and `note_the_pick`).
+    // Trace: this swap line carries the pick sequence + road of the press that caused it
+    // (`PickRoad`, `note_the_pick`).
     let (pick, road) = the_pick();
     note_pin_trace!(
         "swap {pick} by {} for {}",
@@ -179,9 +177,8 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
         pin_trace::path_name(&path)
     );
 
-    // A file nothing could read — not there, still in the cloud, a decode that came back with
-    // nothing at all — is a file the walk steps over, and there is no frame of it for any of
-    // what follows to be asked about (see `refuse_pinned_media`).
+    // No frame -> refusal: the walk steps over the file, or the mark replaces what is standing
+    // when the walk is spent (`refuse_pinned_media`).
     let Some(media) = media else {
         return PinSwap::Refused { path, walk };
     };
@@ -194,64 +191,50 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
         walk,
     };
 
-    // The pin is being shown another file, so the copy of the film it was showing is dropped:
-    // the pass reads the whole film, and the film the window is actually showing is the one
-    // worth that read (see `subtitle_files`). A copy for this same file is kept, which is what
-    // a pin taken up over a hover's own extraction needs.
+    // Keep only the extraction for this file: a running pass for the outgoing film is marked
+    // dropped (killed within `subtitle_files::EXTRACTION_POLL_MS`), while a running extraction for
+    // this same file stays (a pin taken up over a hover's own extraction relies on it).
     subtitle_files::keep_extraction_for(Some(&file.path));
 
-    // Whether a player of this app's is coming for this file decides how the file replaces the one
-    // on screen, and there are three answers.
-    //
-    // **A film that is the picture is not taken down at all.** It is the source the pin's host is
-    // drawing, so it keeps drawing while the incoming player opens its file, and the loop ends it
-    // once the new source has taken the picture over (see `retire_replaced_player`). Ending it here
-    // is the band the host's black shows through for the length of a decode, which is the flash this
-    // road exists to remove.
-    //
-    // **A video the media engine plays is held rather than installed**, which is the whole of what
-    // the hold below is for: its first frame is a tick or more away, and a swap that installed the
-    // placeholder would leave the window standing on nothing for the length of that wait. So its
-    // take-down is this call's and the frame in hand is the pin's until the engine draws.
-    //
-    // **Everything else takes the picture down first**, because for those the file that replaces it
-    // paints itself the moment this returns, and a player that would still be running behind it is
-    // a player playing over the file that replaced it.
+    // How the standing media is replaced depends on whether an external player is started for
+    // this file (`pinned_player_is_coming`) and whether a hosted picture stands:
+    // - keeping_the_picture: leave the outgoing player running (mpv paused in place when piped)
+    //   and retire it only after the incoming player starts; return `Holding` below so box +
+    //   picture swap together.
+    // - native video: `stop_pinned_player`, then `Holding` below while the engine draws.
+    // - every other kind: take the standing media down first, because the incoming file paints
+    //   itself as soon as this returns and a running player behind it would play over it.
     let player_coming = pinned_player_is_coming(file.media.media_type, &file.path);
-    // **The picture the pin keeps is the one the standing registration draws**, which is a question
-    // about the band rather than about `VIDEO_PID`: during a step's own wait the newest pid is the
-    // player that has not drawn anything yet, and the frame the user is looking at belongs to the
-    // one before it (see `pin_film_host::the_picture_stands_to_keep`). Asked of the newest pid — and
-    // recorded beside the host as the launched player — a second pick made while a step is still
-    // waiting read the step's own player as the picture, took nothing down, and left the film that
-    // was really on screen to be ended by nothing at all.
+    // The picture to keep is what the standing host registration draws, not what `VIDEO_PID` or
+    // the newest launched pid names: during a step's wait the newest pid is a replacement that has
+    // not drawn yet while the registration still draws the old film
+    // (`pin_film_host::the_picture_stands_to_keep`). A pid-based read would keep nothing and leave
+    // the player really on screen to be ended by nothing.
     let keeping_the_picture = player_coming && pin_film_host::the_picture_stands_to_keep();
-    // And the player that *is* that picture, which is what is held where it stands and retired once
-    // the incoming film has taken the band over (see `pin_film_host::the_player_on_the_band`). `0`
-    // is a still this app painted for a relaunch whose player it has already ended.
+    // Player whose window the standing registration draws: held paused, then retired once the
+    // incoming film takes the host over (`pin_film_host::the_player_on_the_band`). `0` = a still
+    // of an already-ended player (nothing to hold).
     let on_the_band = pin_film_host::the_player_on_the_band();
     if keeping_the_picture && on_the_band != 0 {
-        // **The picture the pin keeps is held where it is**, rather than left playing on under the
-        // incoming file's wait: mpv would draw the frames that follow the one the user stepped away
-        // from, and the last of them is not the frame the pin is meant to keep. The hold is mpv's
-        // own word, and a player with no pipe is not told anything (see `mpv_ipc::set_paused`).
+        // Pause the kept picture where it stands: mpv would otherwise draw later frames during
+        // the incoming file's wait instead of freezing on the frame the user stepped away from.
+        // No-op for a player without an IPC pipe (`mpv_ipc::set_paused`).
         mpv_ipc::set_paused(on_the_band, true);
     }
     if file.media.media_type.is_native_video() {
         stop_pinned_player();
     } else if !keeping_the_picture {
-        // The file the media on screen is of is the pin's own, which is still the outgoing one here:
-        // the two names are what says whether a browser standing in the band is navigated to this file
-        // rather than taken down for it (see `take_down_pinned_media`).
+        // Both names because the pin is still on the outgoing file (`pinned_path()`):
+        // `take_the_pinned_media_down_for_a_swap` passes them to `take_down_pinned_media` to decide
+        // whether a browser is navigated rather than taken down. Collapsed pins skip the take-down.
         let showing = pinned_path().unwrap_or_else(|| file.path.clone());
         take_the_pinned_media_down_for_a_swap(&showing, &file.path);
     }
 
     if file.media.media_type.is_engine() {
-        // A document or a specimen is drawn by the browser in a window of its own, and the engine
-        // the old document was in is the same engine: what it is told is another file and the box
-        // it goes in, which is a navigation rather than a browser started again (see
-        // `webview_preview` and `restore_pin`, which asks it the same way).
+        // Engine kinds (SVG/HTML/font specimen) draw in the shared WebView2 window: `show`
+        // navigates the existing engine thread to the new file/box, not a fresh browser
+        // (`restore_pin` asks it the same way).
         webview_preview::show(
             &file.path,
             webview_preview::Area {
@@ -263,15 +246,14 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
             engine_background(&file.path),
         );
     } else {
-        // Every other kind is drawn here, so a browser still up — a document the pin was showing
-        // before this file — comes down with the frame that replaces it.
+        // Non-engine kinds draw in this window here; hide the browser so a page left from a
+        // previous document cannot stand over the new frame.
         webview_preview::hide();
     }
 
     if file.media.media_type.is_native_video() {
-        // A video the media engine plays is started before it is shown, for the reason a hover
-        // starts one before its preview goes up: an engine that will not play the file is a file
-        // with no preview rather than a box of the placeholder pixels a video is loaded with.
+        // Native video: start the media engine before installing, as a hover does; a file it
+        // refuses is `Refused` (walk steps over) rather than a box of placeholder pixels.
         let (video_width, video_height) = (file.media.current_width(), file.media.current_height());
         video_player::play(
             &file.path,
@@ -283,13 +265,9 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
         );
 
         if !video_player::is_playing() {
-            // A refusal rather than a wait, and it is the refusal this has always given: the
-            // engine would not take the file at all, which is a file the walk steps over rather
-            // than one a frame is waited for. The standing file is still taken down first, exactly
-            // as it was before the hold existed — nothing was drawn in the meantime, so there is
-            // nothing to keep (see `refuse_pinned_media`) — and a *bubble* is the one pin that keeps
-            // what it has instead, because what it is showing is a frame of that very media (see
-            // `take_the_pinned_media_down_for_a_swap`).
+            // Engine refused the file (`is_playing()` false): no wait and no keep; take the
+            // standing file down as before the hold existed (a collapsed bubble skips it via
+            // `take_the_pinned_media_down_for_a_swap`) and refuse.
             let showing = pinned_path().unwrap_or_else(|| file.path.clone());
             take_the_pinned_media_down_for_a_swap(&showing, &file.path);
             return PinSwap::Refused {
@@ -298,20 +276,11 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
             };
         }
 
-        // And the file is not installed. What the load came back with is the buffer a video is
-        // always loaded with — of the right size, and holding nothing, which every frame the
-        // engine draws afterwards is written into, and out of which nothing is read until the
-        // engine has reported a frame of its own (see `take_native_video_frame`) — and the
-        // first of those arrives on a tick of its own. So the pin keeps the file it is
-        // showing, at the frame it had stopped on, and the loop's own per-tick take is kept off
-        // the standing file until the wait is over: a frame pulled into the media the pin is
-        // still showing is a frame of the *new* film in the *old* file's buffer at the old
-        // file's size, which is a worse thing to see than the flash this answers (see
-        // `PinSwapHold`).
-        //
-        // The arc is the load's own, carried into the hold rather than dropped with the load: the
-        // pin is still waiting for a file, and what the user is shown while it does is the file
-        // it already had with the arc turning over it.
+        // Hold instead of installing: the loaded buffer is the engine's placeholder (right size,
+        // not opaque; `take_native_video_frame` copies real frames into it on later ticks). Keep
+        // the standing file/frame on screen and keep the loop's per-tick native take off it —
+        // that take would write the new film into the old file's buffer at the old size
+        // (`PinSwapHold`). `arc` carries into the hold so the wait stays painted over the old file.
         return PinSwap::Holding(PinSwapHold {
             file,
             arc,
@@ -320,25 +289,20 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
     }
 
     if player_coming {
-        // FFmpeg's player or mpv draws it in a window of its own, which the take-up puts in the
-        // pin's media band — and a player that would not start is the same answer an engine that will not
-        // play gets: there is nothing of the file to show, so the pin keeps the file it has. The
-        // player of the file the pin was showing may have survived its own stop (a dropped handle,
-        // a kill nobody confirmed), and one of those playing over the file that replaces it is what
-        // the sweep before every other player start is for (see `start_audio_playback`).
-        //
-        // **A player that is the picture is not swept**: it is the source the pin's host is
-        // drawing, and it is retired by the loop once the player begun below has taken the picture
-        // over (see `retire_replaced_player`). `VIDEO_PID` is the one handle the sweep acts on, and
-        // until this start writes its own it names that player.
+        // External player road (`Video` -> ffplay/mpv, `Model` -> f3d). A player that will not
+        // start is `Refused` below; the pin keeps what it has.
+        // Sweep the standing FFmpeg player first unless it is the kept picture: a survivor (dropped
+        // handle, unconfirmed kill) would play over the replacement (`kill_stray_video_process`,
+        // same sweep as `audio_engine::start_audio_playback_at`). `VIDEO_PID` is what the sweep
+        // acts on and still names the kept picture until this start overwrites it, so a kept
+        // picture must not be swept.
         if !keeping_the_picture {
             kill_stray_video_process();
         }
 
-        // The track is the new file's own choice, which is the one the take-up that
-        // installs this file writes down beside it — so the player and the bar
-        // agree from the first frame rather than the bar being corrected by the
-        // first seek (see `PinTransport::subtitle`).
+        // Start with the new file's own chosen subtitle track (`video_subtitles(path).chosen()`),
+        // the same value the post-install take-up writes to `PinTransport::subtitle`, so player
+        // and bar agree from the first frame instead of after the first seek.
         let Some(process) = start_video_playback(
             &file.path,
             content.0,
@@ -351,13 +315,13 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
             video_subtitles(&file.path).chosen(),
             Some(file.media.media_type),
         ) else {
-            // A player that would not start is a file that never took the picture from the one on
-            // screen: the film standing on the pin is still its own, and the walk steps over this
-            // file (see `refuse_pinned_media`). A film this call paused goes on playing, and the
-            // band a step held goes back to the setting with nothing coming to take it.
+            // Launch failed (`None`): nothing of the new file is shown; `Refused` steps the walk
+            // over it (`refuse_pinned_media`). A kept picture this call paused resumes playing,
+            // and the step's TOPMOST band hold is released with no picture coming to take it.
             if keeping_the_picture && on_the_band != 0 {
                 mpv_ipc::set_paused(on_the_band, false);
             }
+            // SAFETY: preview-loop thread; releases only a step's band hold and re-places the pin's own window.
             unsafe { pin_lifecycle::give_the_step_band_back() };
             return PinSwap::Refused {
                 path: file.path,
@@ -365,27 +329,23 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
             };
         };
 
-        // **The player the pin was showing is retired rather than ended**, so the picture it draws
-        // stays on the pin until the source that replaces it has taken the host over (see
-        // `retire_replaced_player` and `pin_film_thumbnail::hand_the_picture_over`). It is the one
-        // on the band: a step that has not handed the picture over yet leaves `VIDEO_PID` naming a
-        // player that is not the picture at all.
+        // Retire (do not end) the player whose picture is being kept: it keeps drawing on the host
+        // until the incoming source takes the registration over (`retire_replaced_player`,
+        // `pin_film_thumbnail::hand_the_picture_over`). `on_the_band` is that player; `VIDEO_PID`
+        // may name a step's replacement that has not drawn yet.
         if keeping_the_picture && on_the_band != 0 {
             retire_replaced_player(on_the_band, process.id());
         }
 
         file.media.video_process = Some(process);
 
-        // **The box is held with the picture, and the picture is the host's.** The film standing on
-        // the pin is drawn through a registration over the outgoing player's window, and that
-        // registration is what the box crops: resizing the box now would crop — or stretch — the
-        // frame of the film being left behind into the shape of the one that has not drawn yet. So
-        // the file waits, at the box the pin is already at, until the incoming source has taken the
-        // host over (see `PinSwapHold` and `pin_film_thumbnail::hand_the_picture_over`).
+        // Hold the box with the picture: the host registration crops the standing frame to the
+        // box shape (`the_thumbnail_box`), so resizing before the incoming source is on the host
+        // would keyhole or stretch the old film into the new shape. Return `Holding`; box and
+        // picture change hands together (`PinSwapHold`, `pin_film_thumbnail::hand_the_picture_over`).
         //
-        // **Only where a picture is standing to keep.** A swap that took the media down has emptied
-        // the band, and a file installed into an empty band is installed exactly as it always was:
-        // there is no frame of the previous file for the new box to be the wrong shape for.
+        // Only when a picture is kept: after a take-down the band is empty, so the file installs at
+        // the new box at once (no old frame for the box to be the wrong shape for).
         if keeping_the_picture {
             return PinSwap::Holding(PinSwapHold {
                 file,
@@ -398,18 +358,14 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
         return PinSwap::Ready(file);
     }
 
-    // A sound is started here, the way it is started for a hover, and where it is started *from* is
-    // read the way the pin's own setting decides: the tray's `Volume → Pin Mode
-    // Audio Seek` decides, and a share of a length nothing has read yet is kept for
-    // the tick that can ask for it (see `audio_seek::start_position`). A sound no
-    // player will take is a card with no clock behind it, which is the same answer
-    // the load path gives one.
-    //
-    // At the level the plan was made with rather than at the tray's, which is the level a film two
-    // arms above is started at and the level the card is about to be drawn at: a knob moved on this
-    // window's own bar is a level the next sound is played at, and a player begun at the tray's
-    // under a card that says otherwise is a sound the card and the user's ear disagree about (see
-    // `PinVolume`).
+    // Sound: start position from the pin's own `Pin Mode Audio Seek`
+    // (`current_pin_mode_audio_seek`, not the hover's `audio_seek`), using the probed length when
+    // known (`audio_seek::start_position`). Unknown length + Middle/Random starts at 0 and records
+    // the pending share in `SwappedAudio::share` for the first tick a player reports duration.
+    // Level is the plan's `volume` (this pin's own `PinVolume`, same as the film road above).
+    // A player that will not start (`start_audio_playback_at` false) is `Refused`; unlike the
+    // hover load path, which hides the window and clears the media, the pin keeps its file and
+    // the walk steps over this one.
     if file.media.media_type.is_audio() {
         let seek = current_pin_mode_audio_seek();
         let length = audio_track::playable(&file.path).and_then(|track| track.duration);
@@ -422,17 +378,16 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
             };
         }
 
-        // A same-file swap through the native engine keeps its session (see the fast path
-        // in `start_audio_playback_at`): move it to this swap's start so the bar restarts
-        // rather than carrying on from where the old pass was.
+        // Native-engine sound (`video_process` None; FFmpeg sets it): seek to this swap's start.
+        // Needed for the same-file fast path in `start_audio_playback_at`, which returns true
+        // without restarting or seeking, so the bar restarts rather than continuing the old pass.
         if file.media.video_process.is_none() {
             video_player::seek(start);
         }
 
-        // What the loop's clock is written down from, read before the media is handed on: a sound
-        // is timed from the player this app started, and there is one to time from exactly where
-        // one was started — a file nothing would play, at any level, gets none, and a card whose
-        // clock ran anyway would be a sound it says is playing that is not.
+        // FFmpeg app-clock origin (`audio_clock`): `Some` only when FFmpeg's process exists
+        // (`video_process`); native-engine sounds leave it `None` and are timed from the engine's
+        // own position (`video_player::position`).
         let started = file.media.video_process.is_some().then(Instant::now);
 
         file.audio = Some(SwappedAudio {
@@ -450,46 +405,31 @@ pub(super) fn swap_pinned_media(answer: PinAnswer) -> PinSwap {
     PinSwap::Ready(file)
 }
 
-/// Whether a file of this kind is one a player of this app's is going to be put up for.
+/// Whether an external player will be started for this file by a swap:
+/// `Video` -> `video_route(path)` is `Ffplay` or `Mpv`; `Model` -> `f3d_render::available()`;
+/// all other kinds false.
 ///
-/// **A video, and only where the route names a player that is on this machine.** Both engines that
-/// draw such a film in a window of their own are answered for here — FFmpeg's player, and mpv where
-/// `Best` preferred it — and a file the route hands to neither has no player at all. It is why every
-/// road that depends on the answer asks this rather than the kind on its own: the start a step
-/// makes, and the take-down the file on screen is owed where there is no player coming for it.
-///
-/// The route is asked rather than FFmpeg's install alone, which is the difference a machine whose
-/// only player is mpv makes: a film there is begun as mpv is begun, and answering a machine-wide
-/// "no FFmpeg" for it took the road a file no player can play takes — no player begun, and a pin
-/// whose media is read as a player that is never coming (see `video_route`). The media engine's route is
-/// answered here too, and it is the one that has no player: its frames are drawn into this app's own
-/// surface and nothing is waited for.
-///
-/// It is asked once per road rather than carried across the ticks between them, so the two readings
-/// that must agree are the two sides of one decision — the start and the take-down — made together
-/// in `swap_pinned_media`. A later tick asking again and getting a different answer is a film being
-/// left behind by a pin whose player is never begun, which `pin_media_is_alive` reads as a player
-/// still on its way (see `reconcile_swap_take_up`).
+/// WHY ask the route, not FFmpeg's install alone: on an mpv-only machine a film starts as mpv, so
+/// a machine-wide "no FFmpeg" answer would take the no-player road while mpv was about to start;
+/// `VideoRoute::MediaEngine` draws in-process (no external player) and `NoPreview` starts none.
+/// Asked once per swap and reused for both keeping the picture and taking the standing media down
+/// (`swap_pinned_media`), so the two decisions cannot disagree.
 pub(super) fn pinned_player_is_coming(media_type: MediaType, path: &Path) -> bool {
     match media_type {
         MediaType::Video => matches!(video_route(path), VideoRoute::Ffplay | VideoRoute::Mpv),
-        // A model is drawn by a window of somebody else's on every road, and the pin's host is the
-        // window that shows it — so what decides whether a player is coming is whether there is a
-        // viewer to begin at all (see `f3d_player`).
+        // Model: f3d's own window is shown through the pin's host on every road, so a player is
+        // coming exactly when the f3d viewer is available (`f3d_player`).
         MediaType::Model => f3d_render::available(),
         _ => false,
     }
 }
 
-/// Whether FFmpeg's player is on this machine, the half of [`pinned_player_is_coming`] that is
-/// about the machine rather than about the file.
+/// Whether FFmpeg's player (`ffplay.exe`) is usable on this machine:
+/// `codecs::ffplay_available()`, overridable in tests via `stand_ffplay_in`.
 ///
-/// It is asked through here rather than inline so that a test can stand an answer in for it, and it
-/// has to be: the arm this exists for is one a machine with no FFmpeg takes every time and a machine
-/// with one never takes at all, so nothing on a machine this is developed on can reach it (see
-/// `stand_ffplay_in`). Standing the installs in is the half of a hermetic route that is about the
-/// machine; a test whose arm also needs the configured choice stands that in beside it (see
-/// `stand_video_engine_in`).
+/// WHY a wrapper: the no-FFmpeg arm cannot be reached on a machine that has FFmpeg, so tests must
+/// stand the installs in; a test that also depends on the configured engine choice stands that in
+/// too (`stand_video_engine_in`).
 pub(super) fn ffplay_is_here() -> bool {
     #[cfg(test)]
     if let Some(answer) = ffplay_stand_in() {
@@ -499,16 +439,13 @@ pub(super) fn ffplay_is_here() -> bool {
     codecs::ffplay_available()
 }
 
-/// Whether mpv is on this machine, the other half of [`pinned_player_is_coming`] and the answer the
-/// route's own preference is read through.
+/// Whether mpv is usable on this machine: `codecs::mpv_available()`, overridable in tests via
+/// `stand_mpv_in`.
 ///
-/// It is asked through here rather than inline for the same reason FFmpeg's player is, and for a
-/// second one on top of it: mpv is not installed on the machine this is developed on, so without a
-/// slot to stand one in the route mpv makes could not be asked about at all (see `stand_mpv_in`).
-/// Standing the installs in answers only what the machine has: the route is also asked of the
-/// configured choice, so a test whose arm needs mpv to win stands the choice in beside the
-/// installs, or it inherits whichever engine that run's `config.ini` names (see
-/// `stand_video_engine_in`).
+/// WHY a wrapper (same as `ffplay_is_here`): mpv routes must be testable on machines without mpv.
+/// The stand-in covers only the machine's installs; a test needing mpv to win the route must also
+/// stand the configured engine choice in (`stand_video_engine_in`), or the run's `config.ini`
+/// decides.
 pub(super) fn mpv_is_here() -> bool {
     #[cfg(test)]
     if let Some(answer) = mpv_stand_in() {
@@ -518,8 +455,8 @@ pub(super) fn mpv_is_here() -> bool {
     codecs::mpv_available()
 }
 
-/// Stand an answer for [`mpv_is_here`] in place of the machine's own, or give the machine's own
-/// answer back with `None` — the same one slot `stand_ffplay_in` keeps, put back the same way.
+/// Set or clear (`None`) the test stand-in for [`mpv_is_here`]; process-wide slot, restore after
+/// the test.
 #[cfg(test)]
 pub(super) fn stand_mpv_in(answer: Option<bool>) {
     if let Ok(mut held) = MPV_STAND_IN.lock() {
@@ -527,27 +464,24 @@ pub(super) fn stand_mpv_in(answer: Option<bool>) {
     }
 }
 
-/// The answer [`mpv_is_here`] is given while a test stands one in, read under the slot's lock.
+/// Test stand-in for [`mpv_is_here`] (`None` when unset or lock poisoned).
 #[cfg(test)]
 fn mpv_stand_in() -> Option<bool> {
     MPV_STAND_IN.lock().ok().and_then(|held| *held)
 }
 
-/// The answer [`mpv_is_here`] is given while a test stands one in (see `stand_mpv_in`).
+/// Test slot backing `stand_mpv_in` / `mpv_stand_in`.
 #[cfg(test)]
 static MPV_STAND_IN: Mutex<Option<bool>> = Mutex::new(None);
 
-/// The answer [`ffplay_is_here`] is given while a test stands one in, read under the slot's lock.
+/// Test stand-in for [`ffplay_is_here`] (`None` when unset or lock poisoned).
 #[cfg(test)]
 fn ffplay_stand_in() -> Option<bool> {
     FFPLAY_STAND_IN.lock().ok().and_then(|held| *held)
 }
 
-/// Stand an answer for [`ffplay_is_here`] in place of the machine's own, or give the machine's own
-/// answer back with `None`.
-///
-/// One slot for the whole process, so it is put back by the tests that set it rather than left to
-/// whichever test the runner reaches next.
+/// Set or clear (`None`) the test stand-in for [`ffplay_is_here`]; process-wide slot, restore
+/// after the test.
 #[cfg(test)]
 pub(super) fn stand_ffplay_in(answer: Option<bool>) {
     if let Ok(mut held) = FFPLAY_STAND_IN.lock() {
@@ -555,94 +489,81 @@ pub(super) fn stand_ffplay_in(answer: Option<bool>) {
     }
 }
 
-/// The answer [`ffplay_is_here`] is given while a test stands one in (see `stand_ffplay_in`).
+/// Test slot backing `stand_ffplay_in` / `ffplay_stand_in`.
 #[cfg(test)]
 static FFPLAY_STAND_IN: Mutex<Option<bool>> = Mutex::new(None);
 
-/// Where the player a sound's card is drawn against was started, read by the caller into the clock
-/// the loop draws that card from — the instant a player this app started began, the second of the
-/// file it was begun at, and a start that was a share of a length nothing has read yet, which is
-/// asked for on the first tick a player can answer (see `audio_clock`).
+/// Clock inputs for a sound swapped into a pin, installed into the loop's `audio_*` locals.
+/// `started`: FFmpeg app-clock origin (`None` for the native engine, which reports its own
+/// position); `from`: start second; `share`: deferred `Middle`/`Random` seek for an unknown length
+/// (resolved on the first tick `audio_clock` reports a duration; see `audio_clock`).
 pub(super) struct SwappedAudio {
     pub(super) started: Option<Instant>,
     pub(super) from: f64,
     pub(super) share: Option<AudioSeek>,
 }
 
-/// The loop's own bookkeeping about what a pinned window is showing, borrowed for the one tick
-/// that changes it.
+/// Loop locals a pinned-window install writes, borrowed for one `install_pinned_media` call.
 ///
-/// It is a struct of borrows rather than a list of `&mut` parameters because there are fifteen of
-/// them and a call that lists fifteen arguments is a call nobody can read. What an install writes
-/// is scattered across the loop's locals because each of them is a fact some *other* part of the
-/// tick reads — where a player's window belongs, the hover a take-down ends, the clock a sound's
-/// card is drawn against, the request that puts the window up — and none of them belongs to the
-/// swap. Bundling the borrows names the whole of what a swap reaches out of the loop, which is
-/// the one thing a reader of `install_pinned_media` cannot see from its own arguments and wants
-/// to know: a swap that looks like it returns a frame and nothing else is in fact rewriting a
-/// good deal of the loop.
+/// WHY a struct of borrows: an install scatters writes across loop locals because each is a fact
+/// some other part of the tick reads (player window box, shown hover record, sound-card clock,
+/// next `PreviewMessage::Pin` request). Bundling names the whole of what a swap reaches out of the
+/// loop — `install_pinned_media`'s own arguments cannot show that a swap rewrites much of the loop.
 ///
-/// It is put together by `pin_install` rather than written out as a literal at either call site,
-/// so that the list of what a swap touches is one list and not one per caller. There are two
-/// callers, and they are two because of the only interesting thing about a swap: one of them
-/// runs the tick a load answers on and the other runs the tick a held video's first frame lands
-/// on, and the install has to be the *same* install both times or a film reached by pressing
-/// **Next** is not the film a listing pick would have shown (see `PinSwapHold`).
+/// Built by `pin_install()` in field order rather than written as a struct literal at the call
+/// site, so the list is one list. Both swap outcomes (`PinSwap::Ready` on the answer tick, and a
+/// `PinSwapHold` settled on a later tick) run through the same install, so a film reached by
+/// pressing Next installs exactly like a listing pick (`PinSwapHold`).
 pub(super) struct PinInstall<'a> {
-    /// The walk a file that cannot be shown is stepped on from, and the walk the file being
-    /// installed came from is put back into as the walk behind what is on screen (see
-    /// `pin_step_off`).
+    /// The walk a refused file is stepped on from (`pin_step_off`), and the pin's held walk
+    /// updated via `install_walk(held, walk, path)` when this file is installed.
     pub(super) walk: &'a mut Option<PinStep>,
-    /// The load the mark for a file that could not be shown is queued as, which a refusal queues
-    /// one of where the walk has nothing left to offer (see `show_pin_failure`).
+    /// Slot for the failure mark `show_pin_failure` queues when a refusal leaves no walk; caller
+    /// skips queueing while a load is already in flight.
     pub(super) load: &'a mut Option<PinLoad>,
-    /// When the player behind what is on screen now was started, which is what tells a player
-    /// that is gone from a file that refused it rather than from a film that ended or a window
-    /// the user closed — and is `None` for every kind this app's own player does not draw (see
-    /// `pin_media_failed_before_a_frame`).
+    /// When the current file's external player started: `Some` only for `MediaType::Video`, used
+    /// by `pin_media_failed_before_a_frame` (`PIN_PLAYER_GIVE_UP`) to tell a refused file from a
+    /// film that ended; `None` for every other kind (native video, f3d models, in-app kinds).
     pub(super) player_started: &'a mut Option<Instant>,
-    /// Where the player a sound's card is drawn against was started.
+    /// FFmpeg sound clock origin (`None` = native-engine sound, which reports its own position);
+    /// see `audio_clock`.
     pub(super) audio_started: &'a mut Option<Instant>,
-    /// The second of the file that player was begun at.
+    /// Seconds into the file the sound's player was started (`from` in `audio_clock`).
     pub(super) audio_start_offset: &'a mut f64,
-    /// A seek asked for at a share of a length nothing has read yet, kept for the tick that can
-    /// ask for it (see `audio_seek::start_position`).
+    /// Deferred `Middle`/`Random` seek for an unknown length; resolved on the first tick
+    /// `audio_clock` reports a duration (`audio_seek::start_position`).
     pub(super) audio_share_seek: &'a mut Option<AudioSeek>,
-    /// Where a sound the user held was let go of, and for how long: a file swapped into the
-    /// window is not held, whatever the file it replaced was doing.
+    /// Seconds a key holds a pinned sound at (`None` = not held); install always writes `None` —
+    /// a hold belongs to the replaced file.
     pub(super) audio_paused: &'a mut Option<f64>,
-    /// When the card was last repainted, which a swap restarts so that the new card is drawn at
-    /// once rather than at the end of the old one's cadence.
+    /// Last card repaint instant; set to `Instant::now()` so the new card paints at the next
+    /// cadence check instead of waiting out the old cadence.
     pub(super) audio_repaint_at: &'a mut Instant,
-    /// The display the card is laid out for.
+    /// DPI the sound card is painted at (`PinUpdate::dpi`).
     pub(super) audio_card_dpi: &'a mut u32,
-    /// The marquee a name too long for its card scrolls across, which is the card's own box —
-    /// the frame that has just been loaded, rather than the one it replaced.
+    /// Name marquee scroll state built at the new media's width (`audio_preview::NameScroll::of`).
     pub(super) audio_name_scroll: &'a mut Option<audio_preview::NameScroll>,
-    /// The marquee a facts line the room the clock leaves has no place for scrolls across, which is
-    /// the same card's box (see `audio_preview::facts_scroll`).
+    /// Facts-line marquee scroll state at the same width (`audio_facts_marquee` ->
+    /// `audio_preview::facts_scroll`).
     pub(super) audio_facts_scroll: &'a mut Option<audio_preview::NameScroll>,
-    /// Where a player's window belongs while a pin is up: the pin's media band, which is what the
-    /// tick's own re-assertion of the order reads.
+    /// Player window box `(x, y, w, h)` in screen px while pinned: the pin's media band, re-asserted
+    /// each tick.
     pub(super) video_pos: &'a mut (i32, i32, i32, i32),
-    /// The file a player this app started is playing, which is the one whose window is put on top
-    /// again every tick.
+    /// File an external player started by this app is playing (`MediaType::Video` only); gates the
+    /// `video_start` reveal (drops a stale start) and names the film for topmost re-placement.
     pub(super) current_video_path: &'a mut Option<PathBuf>,
-    /// The hover the media behind the pin is the answer to, which a take-down ends and a walk is
-    /// matched against.
+    /// `HoverSession::current_show`: set to the installed file's `Show` so shown-path readers
+    /// (audio clock/pass ends, settings replay, `pin_what_is_on_screen`, kind-switch checks) follow
+    /// the pin's file.
     pub(super) current_show: &'a mut Option<PreviewMessage>,
-    /// The pin's own request for the next tick, which is the take-up of what is installed here.
+    /// Pin's own next-tick request: `PreviewMessage::Pin { path, rect: content, arriving: false }`,
+    /// the take-up of what this install wrote.
     pub(super) request: &'a mut Option<PreviewMessage>,
 }
 
-/// Borrow the loop's own bookkeeping about what the pin is showing, for one install or one
-/// refusal.
-///
-/// The sixteen arguments are the sixteen the struct carries and the order is the struct's, so
-/// that reading the two side by side is reading one list rather than two that have to be matched
-/// up by hand — which is the only way a list this long can be kept right when a swap grows
-/// another thing to write. Nothing is copied and nothing is read: every one of them is a mutable
-/// borrow of a local that outlives the call, and the borrow ends with it (see `PinInstall`).
+/// Bundle the loop locals a swap writes into `PinInstall`; arguments mirror struct field order
+/// one-to-one. Nothing is read or copied: each is a `&mut` borrow of a local that outlives the
+/// call, and the borrow ends with it (see `PinInstall`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pin_install<'a>(
     walk: &'a mut Option<PinStep>,
@@ -680,20 +601,19 @@ pub(super) fn pin_install<'a>(
     }
 }
 
-/// Put a file a pinned window is being shown another one into the window.
+/// Install `file` into the pinned window: the single install road for every swap.
 ///
-/// It is the one install there is, and both roads a swap can take run through it: the tick a load
-/// answers on for every kind but a video the media engine plays, and the tick that video's first
-/// frame lands on (see `PinSwapHold`). Anything the swap did to what it is not itself is done
-/// here — the arc comes down, the walk behind what is on screen is rewritten, a sound's card
-/// gets its clock — because the whole of what "the pin is showing this file now" means to the
-/// rest of the loop is written here and nowhere else, and two copies of it would be two files
-/// that drift apart over a run (see `PinInstall`).
+/// Both swap outcomes land here: `PinSwap::Ready` on the tick the swap settles, and a settled
+/// `PinSwapHold` (`settle_pin_swap` -> `PinSwap::Ready`) on the tick its first frame or player
+/// handover arrives. Everything that makes "the pin is showing this file now" true for the rest
+/// of the loop is written here once (`PinInstall`), never in two drifting copies.
 ///
-/// The media is installed last of the loop's own facts and before the request, so that the tick
-/// which takes the request up reads a loop that already agrees with the window: the request
-/// carries only the file and the box, and everything else about the file being on screen is
-/// state the take-up reads rather than state it is handed.
+/// ORDER: `reconcile_swap_take_up` -> pick trace + clear in-flight -> `pin_arc_set(None)` ->
+/// pin walk/path/info + published pinned path -> `close_pin_volume` -> sound clock/marquees ->
+/// `video_pos` / `current_video_path` / `player_started` -> scrub/index -> `CURRENT_MEDIA` ->
+/// taskbar mirror -> `current_show` -> `PreviewMessage::Pin` request. The request is last so the
+/// take-up it triggers reads loop state that already agrees with the window (it carries only path
+/// + rect).
 pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable) {
     let install_at = Instant::now();
     let PinInstallable {
@@ -705,13 +625,12 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     } = file;
     let PinUpdate { content, dpi, .. } = update;
 
-    // Everything a swap is taking up with, before this file's own facts are written over the
-    // loop's: a relaunch nothing will ever show is reaped here rather than left in flight, and a
-    // box request the outgoing file made is dropped (see `reconcile_swap_take_up`).
+    // Drop state belonging to the outgoing file before writing this file's: pin box request,
+    // frame-hold/drag aims, scrub/index frames, superseded relaunch (`reconcile_swap_take_up`).
     reconcile_swap_take_up();
 
-    // **The file the pin was on its way to is the file it is showing now**, so nothing is in flight
-    // any more: a pick after this one is a pick for another file (see `THE_FILE_IN_FLIGHT`).
+    // The file is now on screen, so nothing is in flight: clear the in-process state and the seam
+    // fingerprint (`PIN_FILE_IN_FLIGHT`) so a later pick of this file is not dropped.
     let (pick, road) = the_pick();
     note_pin_trace!(
         "install {pick} by {}: {}",
@@ -720,27 +639,19 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     );
     note_the_pin_file_in_flight(None);
 
-    // The pin is not waiting for a file any more, whatever the file it was waiting for turned
-    // out to be: an arc left up over a window showing a video is a spinner for a question nobody
-    // is asking, and one of them is on screen for as long as it is left there (see `pin_arc_set`).
+    // Wait over: clear the published arc (`pin_arc_set(None)`) — a leftover arc paints a spinner
+    // for a question nobody is asking.
     pin_arc_set(None);
 
-    // The walk that made the file now on screen becomes the pin's own, kept rather than
-    // spent with the load: an engine that takes this file and then never draws a frame of it
-    // says so a tick or three from here, with nothing left to step on. A file the user named
-    // in the walk's own folder keeps the playlist it joins instead (see `install_walk`).
-    //
-    // It is written to the pin rather than to a loop local because it is the pin's session and
-    // not this install's: the next press — or a film's end of file, or a sound's — steps the
-    // same walk, with the playlist in it (see `PinUp::walk`).
-    //
-    // And the file the window is showing is the file it was just shown: a press answers from
-    // it rather than from the file the pin was taken up on, and everything the pin reads its
-    // own file for — the caption, the hand-off buttons, the player behind it — reads this one
-    // (see `step_pinned_file`).
-    // The facts the caption says after the file's name, gathered for the file just installed from
-    // the directory entry and the probes the load already answered: the swap road never passes a
-    // take-up, so the pin's facts are written here beside its path.
+    // Walk/path/facts go on the pin itself (`PinUp::walk`, `pin.path`, `pin.info`), not loop
+    // locals: the walk is the pin's session (next press, film end, sound end all step it), an
+    // engine that never draws later fails with this walk to step on, and `step_pinned_file` reads
+    // the pin's own path. `install_walk` keeps the incoming walk, or the held playlist when the
+    // picked file is in its folder.
+
+    // Caption facts for the just-installed file: the swap never runs a take-up (which normally
+    // fills `pin.info`), so read directory facts and panel info here (`HoverFacts::read`,
+    // `capture_pin_info_for_panel`).
     let media_type = media.media_type;
     let hover = HoverFacts::read(&path);
     let info = capture_pin_info_for_panel(
@@ -758,31 +669,26 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
         if let Some(pin) = state.pin_mut() {
             pin.path = path.clone();
             pin.info = info;
-            // The file the window is showing is the one the side that asks what is pinned reads, and it
-            // is written here rather than at the install's end because a swap never passes through one
-            // (see `seam::publish_the_pinned_path`).
+            // Publish the visible pin's path for cross-process readers
+            // (`seam::publish_the_pinned_path`); done here because a swap never passes through
+            // `take_up_pinned_window`.
             crate::app::seam::publish_the_pinned_path(Some(pin.path.as_path()));
         }
     }
 
-    // A volume popup floating over the media belongs to the box it was opened over, and that box
-    // has just been given another file: it is put away rather than left where the hand left it
-    // (see the box change below, which does the same).
+    // Close a volume popup left open over the outgoing file's box (`close_pin_volume`; the loop's
+    // `PreviewMessage::PinBox` arm in `event_loop.rs` closes it on a box change too).
     close_pin_volume();
 
-    // A sound's card is drawn against the clock of the player this app started, and the clock is
-    // the loop's rather than the media's: where that player was started and from which second is
-    // read here the way the load path reads it, so a card swapped into a pin ticks like a card a
-    // hover put up (see `audio_clock`). The marquee its name needs is the card's own box, which
-    // is the frame that has just been loaded.
+    // Sound: fill the loop's clock locals and both marquees the way the hover load path does
+    // (`audio_clock`); marquee width is the new card's own width (`media.current_width()`).
     if let Some(start) = audio {
         let card_width = media.current_width();
 
         *install.audio_started = start.started;
         *install.audio_start_offset = start.from;
         *install.audio_share_seek = start.share;
-        // A file swapped into the window is not held, whatever the file it replaced was doing:
-        // the sound a card is drawn at belongs to the sound behind it.
+        // Incoming sound is never held: a hold belongs to the replaced file (`audio_paused = None`).
         *install.audio_paused = None;
         *install.audio_repaint_at = Instant::now();
         *install.audio_card_dpi = dpi;
@@ -792,16 +698,15 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
             dpi,
             current_audio_options(),
         ));
-        // And the facts line of that card, against the room the clock in it leaves: a file whose
-        // facts are wider than the card is scrolled by them rather than drawn without the tail of
-        // them (see `audio_preview::facts_scroll`).
+        // Facts marquee, measured against the room the clock leaves (`audio_facts_marquee` ->
+        // `audio_preview::facts_scroll`).
         let (elapsed, duration) = audio_clock(&path, start.started, start.from, None);
         *install.audio_facts_scroll =
             audio_facts_marquee(&path, elapsed, duration, card_width, dpi);
     }
 
-    // Where a player's window belongs while a pin is up is the pin's media band, which is what
-    // the tick's own re-assertion reads.
+    // Player window box = the pin's media band (screen px `x, y, w, h`); the tick's re-assertion
+    // and topmost checks read it.
     *install.video_pos = (
         content.0,
         content.1,
@@ -812,30 +717,23 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
         MediaType::Video => Some(path.clone()),
         _ => None,
     };
-    // When the player behind what is on screen now was started, which is what tells a player
-    // that is gone from a file that refused it rather than from a film that ended or a window
-    // the user closed (see `pin_media_failed_before_a_frame`).
+    // External-player failure clock: `Some` only for `MediaType::Video`
+    // (`pin_media_failed_before_a_frame`).
     *install.player_started = (media.media_type == MediaType::Video).then(Instant::now);
 
-    // The frames a picture that plays was taken up with are frames this pin can show again without
-    // walking the file: a drag that comes back to the part of the file that has been on screen is
-    // served from them (see `pin_scrub`).
+    // Keep the decoded run so a scrub-back drag is served without re-walking the file
+    // (`pin_scrub`).
     if media.media_type.is_animation() {
         pin_scrub::remember(&path, &media.frames);
     }
-    // And a picture whose every frame costs a walk to reach — a GIF's, an APNG's and an animated
-    // WebP's — is read once in the background, at the size this pin draws it, so that a hand on its
-    // track is shown whatever frame it names at once (see `pin_index`). A box change asks for it
-    // again on its own road, which is the one that knows the box the picture has been laid out at.
+    // Indexed pictures (GIF/APNG/WebP only, `is_an_indexed_picture`) get a background full-run
+    // index at the loaded frame size for instant track-drag frames (`pin_index`); a box change
+    // re-asks on its own road.
     //
-    // **Only a picture the index has frames for is asked for its run, and it is asked before
-    // anything else that reads the file.** The walk behind that answer reads the whole file up to
-    // the decode budget before it knows what the file is (`animation_frames::timeline`), so asking
-    // it of a film is a film read end to end on the thread that draws: measured on a cold 1080p
-    // episode, 4.3 seconds of a dead pin, on every install, for a question a film can never answer.
-    // And it is the three kinds an index is built for rather than every played picture, since a
-    // HEIF or a JXL sequence is held whole by the engine and the walk would be a read taken for a
-    // number nothing uses (see `is_an_indexed_picture`).
+    // Guard the whole-file `animation_frames::timeline` walk with `is_an_indexed_picture`: that
+    // walk reads the file to the decode budget before knowing the frame count (measured 4.3 s for
+    // a cold 1080p episode on the drawing thread), useless for films; HEIF/JXL sequences are held
+    // whole by the engine (`pin_index::start` also rejects them).
     if is_an_indexed_picture(Some(media.media_type)) {
         if let Some(total) =
             crate::formats::animation_frames::timeline(&path).map(|run| run.frames())
@@ -851,12 +749,12 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     if let Ok(mut current) = CURRENT_MEDIA.lock() {
         *current = Some(media);
     }
-    // Invalidate/refresh cached taskbar still so swaps while collapsed/minimized never keep stale aspect.
+    // Refresh/invalidate the cached taskbar still so a collapsed/minimized pin never shows a stale
+    // aspect (`pin_taskbar_mirror::invalidate_or_refresh_pin_picture`).
     pin_taskbar_mirror::invalidate_or_refresh_pin_picture();
 
-    // What the loop's own bookkeeping is about is the file on screen, and the pin is showing
-    // another one now: the card a sound is drawn from, the render tier's own record, and the
-    // hover a take-down ends are all read of this.
+    // Record this file as the shown hover (`HoverSession::current_show`): audio pass ends/clock,
+    // settings replay, kind-switch checks and `pin_what_is_on_screen` read it via `shown_path()`.
     *install.current_show = Some(PreviewMessage::Show(
         path.clone(),
         content.0,
@@ -867,43 +765,41 @@ pub(super) fn install_pinned_media(install: PinInstall<'_>, file: PinInstallable
     *install.request = Some(PreviewMessage::Pin {
         path,
         rect: content,
-        // A swap's install is a file stepping onto a pin that is up, never the pin arriving: the
-        // arrival is the file the key asked for, and it is the loop's own request (see
-        // `pin_what_is_on_screen` and `the_pin_takes_the_file_up`).
+        // Swap install = file stepping onto a pin already up (`arriving: false`); only the pin
+        // key's request (`pin_what_is_on_screen`) sets `true`. `the_pin_takes_the_file_up` refuses
+        // a non-arriving install when the pin ended mid-load.
         arriving: false,
     });
 
-    // **A swap's install is on the tick that draws, so its own cost is a hand's wait.** The
-    // take-up is asked for a tick or more after this, and a cold file is the one whose install does
-    // work a warm one's did not: a line here is which half of the wait the wait was (see `tick_at`
-    // in the loop and `pin_swap_awaits`).
+    // Trace installs >= 100 ms: install runs on the drawing tick, so pair this with the loop's
+    // tick trace split (`event_loop.rs`: `tick_at` -> `swap_at` -> now) to see which half cost the
+    // wait.
     if install_at.elapsed().as_millis() >= 100 {
         note_pin_trace!("install took {}ms", install_at.elapsed().as_millis());
     }
 }
 
-/// The answer a swap of a pinned window's file gives where there is nothing to show for it: the
-/// walk is asked for the next file rather than left standing on one that cannot be shown, and
-/// where the walk has nothing left to ask for, the mark for the file is what the window is left
-/// over.
+/// Handle `PinSwap::Refused` (no preview): step the walk to its next file, or queue the failure
+/// mark when the walk is spent and no load is in flight.
 ///
-/// It is a function rather than an `if let` at the call site for the same reason the install is
-/// one: a swap can be refused on the tick its load answers *or* on the tick a held video's wait
-/// is given up on, and the second is a road that did not exist before the hold did. A refusal on
-/// it is not a new answer — the file is installed the way it would have been, and the machinery
-/// that watches a video for a player that never drew a frame runs on afterwards exactly as it
-/// does for a swap that was never held (see `pin_media_failed_before_a_frame`).
+/// Refusals come from `swap_pinned_media`: `None` media, a native engine that would not start, a
+/// film/model player that would not launch, or a sound whose player would not start. Clears the
+/// published arc and in-flight file first; `pin_step_off` stores the next walk into `install.walk`
+/// (only if the walk has a next file); if no walk remains and `install.load` is `None`,
+/// `show_pin_failure` queues `PinLoad::answered` (a collapsed pin gets no mark:
+/// `pin_failure_plan()` returns `None`).
 ///
-/// The mark is not queued where something else is already on its way, which is the one
-/// condition: a load in hand is a read and a decode that have not been paid for yet, and putting
-/// the mark over it would throw that work away for a window that is about to be shown the file it
-/// was for (see `show_pin_failure`).
+/// Not the held-swap give-up road: an abandoned hold settles as `PinSwap::Ready`, and
+/// `pin_media_failed_before_a_frame` handles a player that never drew.
+///
+/// `install.load` is not overwritten while a load is in flight: that load's read/decode is unpaid
+/// work for a window about to show its file (`show_pin_failure`).
 pub(super) fn refuse_pinned_media(install: PinInstall<'_>, path: PathBuf, walk: Option<PinStep>) {
     pin_arc_set(None);
 
-    // Nothing is in flight for this file any more: the pin keeps what it has, and a pick of the
-    // same file again is a new press rather than a duplicate of one that never landed (see
-    // `THE_FILE_IN_FLIGHT`).
+    // Nothing is in flight for this file any more: the pin keeps what it has, and a later pick of
+    // the same file is a new press, not a duplicate (`PIN_FILE_IN_FLIGHT`,
+    // `pin_file_in_flight()`).
     note_the_pin_file_in_flight(None);
 
     pin_step_off(walk, install.walk);
@@ -915,44 +811,36 @@ pub(super) fn refuse_pinned_media(install: PinInstall<'_>, path: PathBuf, walk: 
 
 /// A file a pinned window is loading, and the wait it is.
 ///
-/// A load a hover waits for has a `PendingLoad`: the media is a thread's work, the window shows
-/// the spinner's own box at the hand that asked, and the answer is matched against a generation
-/// so that a load the pointer has left is dropped rather than shown. A pin has none of that — the
-/// file was picked rather than hovered, so there is no hand to put a spinner at and no generation
-/// to match against — but it has what the whole of that is for: the file on screen is a window
-/// with a caption, and a window that freezes for as long as a large decode takes says nothing at
-/// all. So the load is a thread's work here too, and what the wait shows is the arc in the middle
-/// of the pin's own media (see `paint_pin_spinner`).
+/// A hover load has `PendingLoad` (spinner at the pointer, generation matching for pointer
+/// motion); a pin has none of that — the file was picked or stepped, not hovered. What a pin
+/// needs is still a visible wait: the load runs on a worker (`pin_media_load`), the window keeps
+/// its current file, and after `PinArc::spinner_delay` the arc paints over the pin's media
+/// (`paint_pin_spinner`).
 ///
-/// The file the load is for, the box it was laid out for and the walk it is a step of are all
-/// kept, because the answer is taken up a tick or more after the load was started: what the answer
-/// is installed with is the plan made when the file was picked, and a file that could not be shown
-/// is a step the walk is asked to carry on from (see `PinStep`).
+/// Keeps the picked plan (`update`), walk (`walk`) and arc (`arc`) because the answer is taken up
+/// a tick or more later (`take_pin_load`); a `None` media answer is refused and the file stepped
+/// off via `walk` (`PinStep`).
 pub(super) struct PinLoad {
     pub(super) path: PathBuf,
-    /// The box the file's media is loaded for, and the level the pin plays it at — the plan the
-    /// pick was made with, kept rather than asked for again so that the answer and the plan can
-    /// never disagree.
+    /// Plan the pick was made with (media box, dpi, display height, pin level; `PinUpdate`),
+    /// stored rather than recomputed so load and answer cannot disagree.
     pub(super) update: PinUpdate,
-    /// The arc painted while this load runs.
+    /// Arc painted while this load runs (start may be carried from a box wait; see `PinArc`).
     pub(super) arc: PinArc,
-    /// The thread's answer, taken where it lands (see `take_pin_load`).
+    /// Worker's answer receiver, read non-blocking by `take_pin_load`.
     pub(super) answer: Receiver<Option<MediaData>>,
-    /// The walk this load is a step of, which is stepped on where the file cannot be shown.
+    /// Walk this load is a step of; stepped on if the file cannot be shown (`refuse_pinned_media`).
     pub(super) walk: Option<PinStep>,
-    /// The decode's own stop flag, set where this wait is put down without its answer being installed
-    /// (see [`PinLoadCancel`]).
+    /// Stop-flag guard for the decode, set on drop unless disarmed (`PinLoadCancel`).
     pub(super) cancel: Option<PinLoadCancel>,
 }
 
-/// The stop flag of a decode a pinned window is waiting for: **a wait put down unanswered is a decode
-/// nothing is waiting for any more**, and a picture that plays decodes on in a thread nobody will ever
-/// show — or parks in `await_frame_queue_room` behind a queue nobody drains — unless it is told to
-/// stop here (see `PinLoad`).
+/// Drop guard that stops a pinned-window decode when its wait is abandoned: an unanswered wait's
+/// media would otherwise keep decoding (animated pictures) or park in
+/// `animated::await_frame_queue_room` behind a queue nobody drains (`PinLoad`).
 ///
-/// It is a type with a `Drop` rather than a field the caller has to remember to clear, so that every
-/// road out of a wait — a window closed mid-load, a newer pick replacing it, a swap that lands first
-/// — stops the decode by the same line.
+/// Drop covers every exit — window closed mid-load, newer pick replacing the load, a swap landing
+/// first — without callers having to clear a flag; `disarm` is the answer-taken path.
 pub(super) struct PinLoadCancel(Option<Arc<AtomicBool>>);
 
 impl PinLoadCancel {
@@ -960,8 +848,8 @@ impl PinLoadCancel {
         Self(Some(cancel))
     }
 
-    /// Let go of the flag without setting it: an answer taken up is a media holding this same flag
-    /// as its own stream's stop, so a stop set here would stop the file it has just installed (see
+    /// Release the flag without setting it: a taken-up answer's media owns the same flag as its
+    /// stream cancel, so setting it here would stop the file just decoded (`take_pin_load`,
     /// `pin_media_load`).
     pub(super) fn disarm(mut self) {
         self.0.take();
@@ -977,16 +865,16 @@ impl Drop for PinLoadCancel {
 }
 
 impl PinLoad {
-    /// Start loading the file a pick was made for, and answer the wait it is.
+    /// Start the worker load for a picked file and return the `PinLoad` wait.
     ///
-    /// The thread is started here and the answer is left on a channel rather than handed over,
-    /// because the loop is what owns the window and everything installed into it: a frame read
-    /// on a thread of its own is installed by the thread that draws (see `take_pin_load`).
+    /// The answer comes back on a channel and is installed by the loop thread that owns the
+    /// window and everything in it (`take_pin_load`). Width/height come from `update.content`
+    /// (min 1 px); `PreviewScale::FitToScreen`, resume frame 0, `remember = true` (`pin_media_load`).
     pub(super) fn start(path: &Path, update: PinUpdate, walk: Option<PinStep>) -> Self {
         let width = (update.content.2 - update.content.0).max(1) as u32;
         let height = (update.content.3 - update.content.1).max(1) as u32;
-        // A take-up stands the pin on a file it has not been on, so nothing of a place carries onto
-        // it: the file is read from its first frame (see `pin_media_load`).
+        // New file: resume at frame 0 — no place from the outgoing file carries over
+        // (`pin_media_load`).
         let cancel = Arc::new(AtomicBool::new(false));
         let answer = pin_media_load(
             path,
@@ -1010,12 +898,13 @@ impl PinLoad {
         }
     }
 
-    /// A load that has already answered, for the mark a file that could not be shown is drawn as.
+    /// A `PinLoad` that has already answered, for the failure mark (`show_pin_failure`).
     ///
-    /// The channel is the one every load answers on, and it is answered before the load is
-    /// handed over rather than by a thread: there is no read and no decode behind a cross, so a
-    /// thread would be a wait for nothing, and `take_pin_load` reads the answer with `try_recv` —
-    /// which is what makes this one taken up on the tick it is queued on (see `show_pin_failure`).
+    /// Channel is pre-filled with `Some(unplayable_media(size))` and `cancel: None` — no thread,
+    /// no decode behind a cross. `take_pin_load`'s `try_recv` answers at once, so one queued
+    /// before the tick's `settle_pin_swap` (the tick-start `pin_media_failed_before_a_frame` check
+    /// in `event_loop.rs`) installs the same tick, before `pin_command_request` asks
+    /// `pin_media_is_alive`; one queued later (`refuse_pinned_media`) waits for the next tick.
     pub(super) fn answered(path: &Path, update: PinUpdate) -> Self {
         let (answer, answers) = channel();
         let _ = answer.send(Some(unplayable_media((
@@ -1029,25 +918,24 @@ impl PinLoad {
             update,
             answer: answers,
             walk: None,
-            // Nothing is being decoded behind a mark, so there is nothing to stop.
+            // No decode behind a failure mark: no cancel guard.
             cancel: None,
         }
     }
 }
 
-/// The arc a wait is painted on: when it began, how long before it is put up, and when it was
-/// last turned.
+/// Painted wait-arc state: when the wait began, the delay before the arc first shows, and when it
+/// was last turned.
 ///
-/// Whether a wait is due a paint: once it has run for the delay `spinner_delay_ms` names — the
-/// same moment a hover's own wait is given — and then once per turn of the arc for as long as it
-/// stands. The turn is the spinner's own cadence, the one `MediaType::Loading` advances at,
-/// because it is the same arc (see `MediaData::update_loading_frame`). It is measured from the
-/// last turn rather than from the start of the wait, so the moment the delay runs out is one
-/// paint and not one paint a tick until the cadence catches up with it.
+/// Due rule (`due`): before any turn, `started.elapsed() >= spinner_delay` (the hover's clamped
+/// `spinner_delay_ms`, read by `load_spinner_delay`); after a turn, elapsed-since-turn `>=
+/// SPINNER_TURN_MS` (33 ms, the same cadence as `MediaData::update_loading_frame` for
+/// `MediaType::Loading`). Measuring from the last turn makes the delay expiry paint once, not
+/// every tick until the cadence catches up.
 pub(super) struct PinArc {
     pub(super) started: Instant,
     pub(super) spinner_delay: Duration,
-    /// When the arc was last turned, and nothing while it has not been put up at all.
+    /// Time of the last turn; `None` until the arc has been published (`due` then `spun`).
     pub(super) turned: Option<Instant>,
 }
 
@@ -1067,38 +955,34 @@ impl PinArc {
         }
     }
 
-    /// Note that the arc has been turned, so that the next turn is a cadence away rather than
-    /// due at once.
+    /// Record a turn: `due` next answers true after one `SPINNER_TURN_MS` (33 ms).
     pub(super) fn spun(&mut self) {
         self.turned = Some(Instant::now());
     }
 }
 
-/// How often a pin load waiting on a whole-document conversion looks for it: the conversion
-/// runs on an engine thread of its own and answers in the document cache, so the wait is a
-/// cache read on this thread — often enough that the swap lands within a frame or so of the
-/// conversion, and no oftener than the hover's own wait for a page is floored at (see
-/// `engine_page_answer`).
+/// Poll interval for `wait_for_the_whole_document`, UNIT: ms.
+/// WHY: the conversion runs on the engine's worker thread and publishes into the document
+/// cache; each poll is a cheap artifact/refusal check, and 100 ms bounds the lag before the
+/// waiting load proceeds once the artifact lands or is refused.
 const WHOLE_PDF_POLL: Duration = Duration::from_millis(100);
 
-/// Wait, on a pin load's own thread, for the whole document a pin of `path` is owed — and
-/// answer whether the load goes on.
+/// Block a pin load's thread until the whole document owed for `path` is present or refused;
+/// `true` means the load may proceed, `false` means it was cancelled.
 ///
-/// A pin of a document whose engine ranges its hover owes the whole document where the row
-/// asks for it and the conversion has neither landed nor been turned down
-/// (`pdf_viewer::whole_pdf_is_owed`): the conversion is commissioned here, where the load is
-/// — one ask, on this thread, for every road a pin load starts on — and waited on in the
-/// cache it answers in. Landed, the load that follows answers the document and the swap is
-/// one step from what stood there to Chromium's page. Turned down, the wait ends the same
-/// way and the load that follows answers the hover's first page instead: the fallback is a
-/// page the pin already had or can read, never the mark for a file nothing could show.
+/// CONTRACT: gated by `pdf_viewer::whole_pdf_is_owed(path, the_pinned_document_is_full())`
+/// (the pin's own document mode, not the tray setting). While true: the first pass calls
+/// `pdf_viewer::request_the_whole_pdf(path)` once (the engine worker converts off-thread), then
+/// polls `whole_pdf_is_owed` every `WHOLE_PDF_POLL`. Once false, `load_media` decides the
+/// outcome: landed artifact -> Chromium placeholder (`a_documents_media`); refused -> fallback
+/// to the hover's first-page raster (`src/ui/preview_window/load_dispatch.rs`).
 ///
-/// `false` is a wait put down — the flag a dropped load sets (see `PinLoadCancel`): the
-/// thread answers nothing, because the receiver went with the load that set it.
+/// GOTCHA: `cancel` (`Acquire`) is checked each poll; a cancelled wait returns `false` without
+/// sending on the answer channel, so the dropped sender reads as no frame (`PinLoadCancel`,
+/// `PinRelayout::cancel`).
 fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
-    // The pin's own mode gates the wait as it gates the placement: a pin turned back to the
-    // page it draws itself is not waited on for a whole document nobody will open, however
-    // the setting stands (see `the_pinned_document_is_full`).
+    // Mode gate (pin's own `the_pinned_document_is_full`, re-read every poll): a pin in
+    // Preview Mode never waits for a whole document (`whole_pdf_is_owed`).
     if !crate::engines::pdf_viewer::whole_pdf_is_owed(path, the_pinned_document_is_full()) {
         return true;
     }
@@ -1117,19 +1001,20 @@ fn wait_for_the_whole_document(path: &Path, cancel: &AtomicBool) -> bool {
     }
 }
 
-/// Load the frame a pinned window is about to show, on a thread of its own.
+/// Read and decode the frame a pinned window is about to show on a worker thread; returns the
+/// answer channel.
 ///
-/// This is the whole of what a swap can be waited for: everything the file is drawn *by* — the
-/// browser a document hands to, the media engine a video is played through, FFmpeg's player — is
-/// this thread's and cannot be moved, and all of it is asked for once the frame is in hand
-/// (see `swap_pinned_media`). The read and the decode are not, and those are what a slow file
-/// spends its time on.
+/// Only the read/decode moves off the preview thread. The machinery that draws the file — the
+/// WebView2 browser, the media engine, mpv/ffplay — belongs to the preview side and is started
+/// only once the frame is in hand (`swap_pinned_media`). The pin's state is untouched while the
+/// worker runs, so the current file stays on screen (under `PinArc` if the wait paints) until
+/// the answer is taken up.
 ///
-/// The call is the one a hover's own load makes and the one a pin's own relayout makes, at the
-/// same box, so what is drawn is what any other preview of the file would be. Nothing of the pin
-/// is touched while it runs, which is what lets a wait be shown over the file the pin is still
-/// showing: the old file is the pin's until the new one has answered.
-#[allow(clippy::too_many_arguments)] // The box, the display's scales, the reader's size and the wait's place.
+/// CONTRACT: wraps `load_media` with the same call a hover loader makes at this box. `resume_at`
+/// is the 0-based `ImageFrame::file_index` to start decoding at (played pictures); `remember`
+/// stores newly built frames in the image cache (`load_static_image` is cache-first either way).
+/// GOTCHA: `reader_text_size()` is sampled before spawn, on the calling thread (see below).
+#[allow(clippy::too_many_arguments)] // Box, dpi/screen height, scale, resume index, cancel flag, cache policy.
 pub(super) fn pin_media_load(
     path: &Path,
     width: u32,
@@ -1143,34 +1028,29 @@ pub(super) fn pin_media_load(
 ) -> Receiver<Option<MediaData>> {
     let (answer, answers) = channel();
     let path = path.to_path_buf();
-    // The size the reader has put the page on screen to, where what is on screen is a page: a page's
-    // size is the pin's own rather than the configuration's, so a load asked for while one is up is
-    // asked at that size — the file that follows it in a walk as much as the box it is laid out again
-    // in. Read here rather than on the thread below, because the page it is read off is the one on
-    // screen now.
+    // Font scale of the pinned page on screen, if any (`reader_text_size`): a load started
+    // while a page is up (walk step or relayout) keeps the reader's size instead of the tray's.
+    // Sampled on the caller's thread because the page on screen may change before the worker runs.
     let reader_size = reader_text_size();
 
     std::thread::spawn(move || {
-        // The same apartment a hover's loader takes before its first load: a PDF page is
-        // rendered through Windows.Data.Pdf and a picture of a format this app has no decoder
-        // for is decoded by the codec Windows has, and this is a thread of its own either way.
+        // ORDER: the same MTA apartments the hover loader takes before its first load
+        // (`spawn_load_worker`): Windows.Data.Pdf (PDF pages) and WIC (codec-decoded pictures)
+        // both need one on this thread.
         pdf_preview::initialize_apartment();
         wic_image::initialize_apartment();
 
-        // **A document whose whole conversion a pin is owed waits for the whole document
-        // before it is loaded at all** (see `wait_for_the_whole_document`): what stands on
-        // screen until this load answers — the outgoing file on a walk, the stand-in arc on
-        // a cold pin, the hover's page behind a settled take-up's second wait — is the pin's
-        // until the answer lands, and the answer is then the document in one swap rather
-        // than a page followed by the document. Where the wait is put down, nothing is
-        // answered: the load it belonged to is gone with the flag that put it down.
+        // Whole-document wait before the read: what stands on screen until this load answers —
+        // the outgoing file on a walk step, the cold pin's stand-in arc, or a freshly taken-up
+        // pin's first page — stays the pin's, and the answer is then one swap to the whole
+        // document (or the hover page). A cancelled wait sends nothing: the receiver is gone
+        // with the load (`wait_for_the_whole_document`).
         if !wait_for_the_whole_document(&path, &cancel) {
             return;
         }
 
-        // A panic in a decoder is a file with no preview rather than a thread this app's own
-        // that takes the window down with it, which is what the hover's loader answers the same
-        // way (see `spawn_load_worker`).
+        // GOTCHA: a decoder panic must answer `None` (file with no preview), not take the thread
+        // down; the hover loader answers the same way (`spawn_load_worker`).
         let media = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             load_media(
                 &path,
@@ -1193,14 +1073,13 @@ pub(super) fn pin_media_load(
     answers
 }
 
-/// The font size the reader has put the page on screen to, where the pin is showing one.
+/// Font scale (`font_scale_percent`) the reader has put the pinned text page at, if one is on
+/// screen.
 ///
-/// It is the size a pinned page is drawn at — the reader's own rather than the configuration's — and
-/// what a load asked for while that page is up is asked at too: the box it is being laid out again
-/// in, and the file the walk goes on to (see `step_pinned_text_size` and `keep_text_place`). It is
-/// also the size a page already up is stepped from by the wheel and given up by the tray's own
-/// `Font Size` row (see `redraw_pinned_page`). A pin showing anything else has no page of its own to
-/// read a size off, and answers nothing at all.
+/// CONTRACT: reads `CURRENT_MEDIA` -> `text_state.options.font_scale_percent`; `None` when no
+/// text page is installed. `pin_media_load` passes it to `load_media` so a walk step or relayout
+/// box keeps the reader's size; `step_pinned_text_size` (Ctrl+wheel) steps it and
+/// `redraw_pinned_page` overrides it from the tray's `Font Size` row (see `keep_text_place`).
 pub(super) fn reader_text_size() -> Option<u32> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -1210,31 +1089,24 @@ pub(super) fn reader_text_size() -> Option<u32> {
     })
 }
 
-/// A pinned window's load, answered: the file, the plan it was loaded for, the frame, and the
-/// walk the load is a step of.
+/// A pinned window's load answer: file, plan, decoded frame and the walk the load was a step of.
 pub(super) struct PinAnswer {
     pub(super) path: PathBuf,
     pub(super) update: PinUpdate,
-    /// The frame the load came back with, or nothing at all for a file this app cannot read — a
-    /// file that is not there, a file still in the cloud, a file whose decode is nothing. It is
-    /// the walk that answers that, and not the pin: the file it is showing stays on screen
-    /// (see `PinStep`).
+    /// Decoded frame, or `None` when the file could not be read (missing, cloud-only, empty
+    /// decode). The walk handles `None`, not the pin: `swap_pinned_media` refuses it and the
+    /// step advances or leaves the failure mark (`PinStep`); the file on screen stays until then.
     pub(super) media: Option<MediaData>,
     pub(super) walk: Option<PinStep>,
-    /// The arc the load painted while it ran, carried out of the load with the answer rather than
-    /// dropped with it. It is the one part of the wait that is not over when the answer is: a
-    /// swap that is then held for a video's first frame is still a wait to the person looking at
-    /// the pin, and taking the arc down the moment the load answered is what left a frozen file
-    /// with nothing over it saying the window was still asking (see `PinSwapHold`).
+    /// Arc painted during the load, carried into `PinSwapHold` instead of dropped: a swap held
+    /// for a video's first frame is still a wait, so the arc stays over the old frame until the
+    /// held install clears it (`pin_arc_set`).
     pub(super) arc: PinArc,
 }
 
-/// What a decode thread has answered, or `None` where it has not answered yet — which is the
-/// ordinary case for the first ticks after a load is asked for, and what the pin keeps showing
-/// its own frame over until the answer lands.
-///
-/// A thread that is gone with nothing to say — a panic on the way out, a sender dropped — is
-/// answered as a file with no frame, which is what it is.
+/// Non-blocking read of a decode channel: `None` when there is no channel or no answer yet
+/// (`Empty` — the pin keeps showing its frame), `Some(media)` when answered, `Some(None)` when
+/// the sender is gone (panic/early exit) — read as a file with no frame.
 pub(super) fn answered(answer: Option<&Receiver<Option<MediaData>>>) -> Option<Option<MediaData>> {
     match answer?.try_recv() {
         Ok(media) => Some(media),
@@ -1243,16 +1115,14 @@ pub(super) fn answered(answer: Option<&Receiver<Option<MediaData>>>) -> Option<O
     }
 }
 
-/// Take a pinned window's load, where it has answered.
-///
-/// `None` is a load still running: what the pin is showing is the file it already had, and the
-/// arc is due for the wait or is up (see `PinLoad`).
+/// Take the answered load; `None` when there is no load or it is still running (the pin keeps
+/// its frame and the load's `PinArc` decides whether the wait paints).
 pub(super) fn take_pin_load(pin_load: &mut Option<PinLoad>) -> Option<PinAnswer> {
     let media = answered(pin_load.as_ref().map(|load| &load.answer))?;
     let mut load = pin_load.take()?;
-    // **The decode this wait was for has answered, and the flag it holds is the media's own now**: a
-    // stop set here would stop the file it just decoded, which is the same trap `PinRelayout` is
-    // written down for (see `PinLoadCancel`).
+    // Disarm before the cancel guard drops: the flag is now the installed media's own
+    // `stream_cancel`; setting it would stop the file just decoded (same trap as
+    // `PinRelayout::cancel`; see `PinLoadCancel`).
     if let Some(cancel) = load.cancel.take() {
         cancel.disarm();
     }
@@ -1266,53 +1136,49 @@ pub(super) fn take_pin_load(pin_load: &mut Option<PinLoad>) -> Option<PinAnswer>
     })
 }
 
-/// The pin a window is taken up with: the whole of what a `PreviewMessage::Pin` builds, from the
-/// media's own box to the window that stands around it.
-///
-/// It is a function rather than an arm of the loop's match for the reason `install_pinned_media` is
-/// one: it is the *only* place a pinned window's state is written from whole, and both roads that
-/// reach it — a pick out of the listing and a swap's own install — must build the same pin, or a
-/// window that has just been shown another file is a window with different geometry from one that
-/// has just been shown its first. A test that could not ask this question of it could only assert
-/// the arithmetic, which is why the state dump of a taken-up window is taken here (see
-/// `ws_m_frame_truth`).
-///
-/// `rect` is the media's own box: the hover's preview box for a first pin, and the box the swap
-/// laid the incoming file out in for the other road. Everything else is read off the machine and
-/// off the pin being replaced, and the caller publishes the result.
+/// Test-only take-up without hover facts: delegates to
+/// `take_up_pinned_window_with_facts(path, rect, None)`; used by
+/// `src/ui/preview_window/tests/ws_m_frame_truth.rs` for the frame-truth state dumps.
 #[cfg(test)]
 pub(super) fn take_up_pinned_window(path: &Path, rect: ScreenRegion) -> PinnedPreview {
     take_up_pinned_window_with_facts(path, rect, None)
 }
 
+/// Build the whole `PinnedPreview` for `path` at media box `rect`; the single production place
+/// a pin's state is written from scratch.
+///
+/// CONTRACT: every take-up road calls this — the `PreviewMessage::Pin` arm in
+/// `src/ui/preview_window/event_loop.rs` (hover pin-key arrival or the request
+/// `install_pinned_media` queues after a swap) and `take_up_a_cold_pin` — so a swapped-in file
+/// gets the same geometry and chrome as a first pin. `hover` is reused when its probe path
+/// equals `path`, else `HoverFacts::read(path)` runs here.
+///
+/// `rect`: media box — hover preview rect on arrival, the swap's measured content box for a swap,
+/// `a_cold_pins_box_of` output for a cold pin. Everything else is read from the machine
+/// (`dpi_at`, `screen_height_at`, `DESKTOPS`) and the standing pin (`pin_state()`,
+/// `pin_is_collapsed()`); the caller publishes the returned pin via `install(pin)`.
 pub(super) fn take_up_pinned_window_with_facts(
     path: &Path,
     rect: ScreenRegion,
     hover: Option<Arc<HoverFacts>>,
 ) -> PinnedPreview {
-    // **A picture a hand was holding on its frame is let go of with the pin that held it.** A pin
-    // taken down mid-drag never reaches the release that would let go, and the hold is a static
-    // rather than a field of the pin — so a hold left standing is a picture the next pin of that file
-    // stands on the frame the last hand left it on, and never plays again (see
-    // `hold_the_picture_on_its_frame`). Every take-up road passes here, the cold pin's included.
+    // Idempotent clear of the process-wide frame-hold flag (`PICTURE_HELD_ON_ITS_FRAME`, set by
+    // a drag on a picture's track; see `hold_the_picture_on_its_frame`). Every take-up runs
+    // here, including a swap onto a standing pin and the cold pin: a stale hold would freeze the
+    // new played picture on its first frame.
     hold_the_picture_on_its_frame(false);
 
-    // The mode this pin starts a document in: the setting's where no pin stands, the mode a
-    // repin asked this take-up to start in where the pin is being taken up again through its
-    // hover in the other mode, and the standing pin's own where a swap's install takes the
-    // same pin up again on the file it just installed (see `begin_a_take_up`). Every road
-    // that would load, place or paint this pin's document asks it from there rather than
-    // from the setting.
+    // ORDER: stamp this pin's document mode before anything reads it (`the_pinned_document_is_full`):
+    // takes a repin's one-shot ask if set, else the standing pin's mode, else the configured
+    // default (`src/ui/preview_window/pin_lifecycle.rs::begin_a_take_up`).
     begin_a_take_up();
 
     let hover = hover
         .filter(|facts| facts.probe.path() == path)
         .unwrap_or_else(|| Arc::new(HoverFacts::read(path)));
-    // The media's kind, and the share its sound's card frame was
-    // painted at, read in one look: the take-up is the moment a
-    // pin's card is first its own, and the pin remembers the share
-    // that moment painted at, so the pin's remembered share and
-    // its frame's are one value (see `PinnedPreview::audio_scale`).
+    // One look at `CURRENT_MEDIA`: kind, and the share its card frame was painted at
+    // (`MediaData::audio_scale`). The pin remembers that share for card layout/hit-testing
+    // (`PinnedPreview::audio_scale`, `pinned_audio_options`); both `None` with no media.
     let (kind, audio_scale) = CURRENT_MEDIA
         .lock()
         .ok()
@@ -1325,24 +1191,22 @@ pub(super) fn take_up_pinned_window_with_facts(
     let dpi = dpi_at(rect.0, rect.1);
     let screen_height = screen_height_at(rect.0, rect.1);
     let transport_bar = pin_transport_kind(kind);
-    // Asked only of the browser's two kinds, and only they read it: the question behind the
-    // overlay of an SVG or a specimen is whether the page in the band runs, and every other
-    // kind's answer is the kind's own (see `pin_overlay_chrome`).
+    // Only the two browser kinds read `page_runs` (whether WebView2's page runs decides overlay
+    // chrome); every other kind's `pin_overlay_chrome`/`pin_hides_chrome` answer comes from the
+    // kind, so `webview_preview::page_runs` is not asked.
     let page_runs = matches!(kind, Some(MediaType::EngineSvg | MediaType::EngineFont))
         && webview_preview::page_runs(path);
-    // `begin_a_take_up` above has just put the mode this pin starts in where the frame, the chrome
-    // and every road that asks whether the band is Chromium's read it from (see
-    // `the_pinned_document_is_full`).
+    // Works because `begin_a_take_up` just stamped PIN_DOCUMENT_FULL; frame, chrome and every
+    // road asking whether the band is Chromium's read it through `the_pinned_document_is_full`.
     let document_is_full = the_pinned_document_is_full();
     let overlay = pin_overlay_chrome(kind, page_runs, document_is_full);
     let hides_chrome = pin_hides_chrome(kind, page_runs, document_is_full);
     let caption = pinned_caption_height(dpi, kind);
 
-    // A sound's card is not the box its hover was: a hover's card carries no
-    // controls — a hover's own window is a window nobody is in — and the row of
-    // controls a pinned one carries is taller than the bar it stands in for, so
-    // a pin that took the hover's box would be a window with the bottom of the
-    // card cut off it (see `pinned_audio_card_box`).
+    // Sound card layout differs from the hover card: it carries the control row in the bar's
+    // line (`src/text/audio_preview/page.rs::bar_row`), so re-measure through
+    // `pinned_audio_card_box` at the remembered share rather than taking the hover's box
+    // (`rect` returned unchanged if the card cannot be measured).
     let rect = match kind {
         Some(MediaType::Audio) => pinned_audio_card_box(
             rect,
@@ -1353,13 +1217,9 @@ pub(super) fn take_up_pinned_window_with_facts(
         _ => rect,
     };
 
-    // The window is the media's box with the chrome around it, and it is the
-    // *window* that is held to the display rather than the media: a hover can
-    // sit flush against the top of the screen — the placement above it has
-    // nowhere else to go — and a caption drawn above that would be a caption
-    // off the top of the screen, with the buttons that close the pin on it.
-    // So the box the media is given is the media's box shifted back into the
-    // display by however much of the chrome fell off it.
+    // Clamp the *window* (media box + chrome) to the work area's top edge, then derive the
+    // media box from the clamped window (`content_box_of`): a hover media box can sit flush at
+    // the work-area top, where a caption above it (with the close button) would be off-screen.
     let window = clamp_pinned_box_within_top(
         pinned_window_box_of(rect, dpi, transport_bar, overlay, caption),
         dpi,
@@ -1367,48 +1227,29 @@ pub(super) fn take_up_pinned_window_with_facts(
     );
     let content = content_box_of(window, dpi, transport_bar, overlay, caption, 0);
 
-    // Whether the file this pin is coming up on is a sound, which is what says
-    // which of the tray's two level settings the level it plays at is read of:
-    // `Volume → Audio` for a sound, because that is the setting its preview was
-    // playing at, and `Volume → Video` for every other kind. From the moment the
-    // pin is up the level is this window's own, so it is asked of the pin where
-    // it is holding one and of the tray where it is not (see `pin_volume_taken_up`
-    // and `PinVolume`).
+    // `audio = true` for MediaType::Audio only. Selects the Volume → Audio vs Volume → Video
+    // level (`pin_level_for`) and tells `pin_volume_taken_up` whether the carried `PinVolume`
+    // belongs to this kind; once a pin holds one, `PinVolume` is that window's own.
     let audio_kind = matches!(kind, Some(MediaType::Audio));
 
-    // A pin taken up over another one — the file it was showing was picked by the
-    // pointer or the keyboard while it was up (see `PinUpdate`) — is the same
-    // window showing another file, so what belongs to the window rather than to
-    // the file is carried over: a maximized pin stays maximized and restores to
-    // the box it would have restored to, a level moved on its own bar stays where it
-    // was moved to, and chrome that is showing over a picture is not brought back as
-    // if the window had just arrived. A sound's card is the one kind that shows no
-    // maximize of its own — a card is its own size, offers no maximize to stay in
-    // (`PinFrame::None`) — but the state the window was in when the card arrived is
-    // the state the file after the card is laid out under, which is the box that
-    // file is fitted to (see `pin_update_content`); a walk through a sound that
-    // un-maximized the window would be a window the user maximized once and every
-    // file after the sound came at its own bound. There is nothing to carry for a
-    // first pin, which is why the take-up below reads exactly as it always did.
+    // Window-level state snapshotted from the standing pin (`None` on a first pin):
+    // `(restore, chrome, volume, overlay, hides_chrome, bound)`. Carried so a take-up over
+    // another pin keeps: maximize state (`restore`, which also keeps a maximized window
+    // maximized across a sound card whose `PinFrame::None` has no maximize — the file after the
+    // card is laid out as maximized, see `pin_update_content`), chrome visibility, per-kind
+    // volume and bound (see below); `overlay`/`hides_chrome` are compared to decide whether
+    // chrome is carried.
 
-    // The length the file plays is asked before the pin's own lock is taken: the answer
-    // comes from the geometry cache, which is a lock and the file's own metadata besides, and a
-    // take-up is no place to hold the pin across either (see `cached_video_geometry`).
-    //
-    // **A film's length is the file's rather than a player's, so it is answered with no player
-    // begun**, and on a machine with no FFmpeg it comes from the media stack's own read of the
-    // container (see `video_duration`). A route that reaches this with nothing measured — a film
-    // no header could be read for — is a bar with no length to draw a playhead against, which is
-    // the answer it always gave.
+    // Playback length from the probe cache only (`video_duration` -> `cached_video_geometry`:
+    // file-version metadata + geometry cache lock; no player started, no header read here; the
+    // probe's header pass filled it, ffprobe or media stack). `None` for an unmeasured film —
+    // the bar then has no total/playhead scale.
     let duration = video_duration(path);
 
-    // And the second the player has already got to, where this app has a clock for it: a pin
-    // taken up on a film the hover has been playing for a while is not a film at its beginning,
-    // and a bar — and every end of file read off its clock — started at zero would count the
-    // whole hover's stretch of the film again before the pass it is drawing was over. The clock
-    // is the loop's own, which is the one position a player that reports nothing can be read at
-    // (see `video_loop_playhead`), and it is clamped to the film's length so a film that has
-    // already ended takes the pin up at its end rather than somewhere past it.
+    // Already-played position from the app's loop clock (`video_loop_playhead(VIDEO_PID, path)`),
+    // clamped to `[0, duration]` when the length is known: a pin taken up on a film the hover
+    // has been playing starts its bar/clock at that second instead of 0. The loop clock is the
+    // only position for a player that reports none (`video_loop_playhead`).
     let reached = video_loop_playhead(VIDEO_PID.load(Ordering::SeqCst), path)
         .unwrap_or(0.0)
         .max(0.0);
@@ -1430,41 +1271,27 @@ pub(super) fn take_up_pinned_window_with_facts(
         })
     });
 
-    // A pin collapsed into its bubble is collapsed whatever file is installed in it: the bubble is
-    // a fact about the *window* rather than about the file, and the walk this take-up serves is the
-    // one road that reaches here with one up (see `pin_update_plan` and `show_pinned_window`).
+    // Collapse is a fact about the window, not the file: the pick arm in
+    // `src/ui/preview_window/event_loop.rs` lets a walk step through while collapsed, and
+    // `show_pinned_window` early-returns for a collapsed pin, leaving the bubble up on the new file.
     let collapsed = pin_is_collapsed();
 
-    // The two facts that have to be read before the pin's own lock is
-    // taken, because each of them is a read of the machine rather than of
-    // the state in hand: `pin_keeps_its_box` is
-    // answered by a content probe that takes `CONFIG` over a file read,
-    // and the Shell's own answer to "which program opens this" is two
-    // `AssocQueryStringW` calls. None of them belongs inside a guard
-    // that the window procedure takes for every mouse move, press,
-    // release and paint — a take-up holding `PINNED` across any of them
-    // is a window whose buttons stop answering for as long as the disk
-    // or the Shell takes. One that pumps or re-enters while the lock is
-    // held is worse still: the window procedure would be asking for a
-    // lock this thread already owns, which is not a wait but a stop (see
-    // `pin_media_is_alive` for the same rule, written down for the media).
-    //
-    // A take-up runs for every file a walk lands on rather than once per
-    // pin, so it is the arrow keys, the two step buttons and a pick in the
-    // listing alike that pay it.
+    // These two facts are cheap or off-thread: `pin_keeps_its_box_of` is a pure predicate over
+    // the `HoverFacts` resolved at the top (any file/CONFIG read happened there), and
+    // `ask_pin_open_with` only queues a planner job (Shell lookup runs later on the planner
+    // thread in `default_app_name`). Both run for every walked file, not once per pin.
+    // INVARIANT: no disk/probe/Shell work while a pin lock is held — the window proc takes the
+    // pin lock on every move/press/paint (see `pin_media_is_alive` / `src/ui/preview_window/pin_window.rs::pin_state`).
     let keeps_its_box = pin_keeps_its_box_of(&hover);
 
-    // The name the hand-off button says is asked of the planner rather
-    // than here, for the same reason and by the same rule: it is a
-    // question about the machine's own associations, and the pin is
-    // answered about the file it holds until it holds another one (see
-    // `PinTooltip`). The button is drawn without a name until the
-    // answer lands rather than the take-up waiting for it.
+    // Queue the OpenWith tooltip lookup on the pin planner thread: the button has no tooltip
+    // name until `PinPlanned::OpenWith` lands and writes `pin.tooltip.default_app`
+    // (`default_app_name` caches the Shell answer per format per run; see `PinTooltip`).
     ask_pin_open_with(path.to_path_buf());
 
-    // The bound the files after this one are fitted into, read once: a line writes it beside the one
-    // the window had before this take-up (see `pin_bound_after`).
-    // UseScalingSettings drops carried bound so pin.bound resets to the newly scaled content box.
+    // Bound later files are fitted into: `pin_bound_after` keeps the carried bound for
+    // `UntilResized`; `UseScalingSettings` passes `None` so the bound is recomputed from this
+    // take-up's freshly scaled `content` (stays `None` for kinds that keep their own box).
     let bound_before = match current_pin_scaling_mode() {
         PinScalingMode::UntilResized => carried.and_then(|(.., bound)| bound),
         PinScalingMode::UseScalingSettings => None,
@@ -1482,9 +1309,9 @@ pub(super) fn take_up_pinned_window_with_facts(
         pin_trace::a_bound(bound)
     );
 
-    // The facts the caption says after the name, gathered once here from what the hover and the
-    // layout already read: a take-up runs for every file a walk lands on, so nothing here may open
-    // the file again for the standard set (see `PinInfo`).
+    // Caption/panel facts, gathered once from the hover facts and already-probed caches
+    // (`capture_pin_info_for_panel`); standard mode only reads metadata/caches — verbose and
+    // extended capture are gated by the requested modes.
     let info = capture_pin_info_for_panel(
         path,
         Some(hover.as_ref()),
@@ -1498,67 +1325,48 @@ pub(super) fn take_up_pinned_window_with_facts(
         hover_facts: Some(hover),
         info,
         content,
-        // A pin taken up over another one keeps the bound the window has:
-        // what a swap is measured against is the size the window was given
-        // rather than the size the file it is showing came out at. A pin
-        // without one keeps none while the file on screen is drawn to its
-        // own box, and takes the longest side of the box the first file
-        // with a shape of its own came out at — which is where a pin taken
-        // up on a picture gets its bound too (see `pin_bound_after`).
+        // Bound for files after this one (`pin_bound_after`): a carried bound wins (window's own
+        // size, not this file's); with none, kinds that keep their own box (`pin_keeps_its_box_of`)
+        // stay `None`, and a shaped file sets the bound to the longest side of `content` — where a
+        // pin taken up on a picture gets its first bound.
         bound,
-        // A picture the wheel zooms arrives filling its window: every take-up is a whole window
-        // built around the file it landed on, so there is no view of another picture to carry — a
-        // walk from a zoomed-in photograph to the one beside it is the new file at the size the window
-        // was given, which is what a walk has always been (see `reset_pin_zoom`).
+        // Zoomable pictures always start filling the window on a take-up: no zoom view is
+        // carried across a swap, so a walk from a zoomed picture lands at the window's size
+        // (`reset_pin_zoom` does the same on box changes).
         zoom: kind
             .is_some_and(|kind| kind.is_zoomable_picture())
             .then(|| PinZoom::filling(content)),
         restore: carried.and_then(|(restore, ..)| restore),
         dpi,
         screen_height,
-        // The share the card was taken up at, which the card is
-        // drawn at for as long as this pin is up: written only for a
-        // sound, whose card is the one kind every repaint of it and
-        // every piece of its own control arithmetic asks the options
-        // of (see `pinned_audio_options`). A pin of another kind has
-        // no card to remember, and a take-up that finds no media in
-        // the slot has no share to remember either.
+        // Share this sound card was taken up at, kept for the pin's lifetime: card repaints and
+        // hit tests resolve options through it (`pinned_audio_options`), so an Audio Scaling
+        // config change reaches the next take-up only. Only Audio keeps a share; others get `None`.
         audio_scale: match kind {
             Some(MediaType::Audio) => audio_scale,
             _ => None,
         },
         transport_bar,
-        // Both kinds of video carry a bar that does something, and for
-        // opposite reasons: the engine answers every question the bar asks,
-        // and FFmpeg's player answers the two that are keys.
+        // Player-backed bar (`pin_transport_live`): true for Video (mpv/ffplay) and NativeVideo,
+        // false for played pictures, whose bar is this app's own (`transport_controllable`).
+        // Feeds `BarShape::interactive`.
         transport_live: pin_transport_live(kind),
         transport_animated: is_played_picture(kind),
-        // A picture that plays is paused by this app's own loop rather than by a player: its bar
-        // carries a button even though nothing behind it can be told anything (see
-        // `PinnedPreview::transport_controllable`).
+        // Played picture: the bar's play button is the app's own frame hold/release
+        // (`hold_the_picture_on_its_frame`), not a player command; see
+        // `PinnedPreview::transport_controllable`.
         transport_controllable: is_played_picture(kind),
         frame: pin_frame(kind, document_is_full),
         overlay,
         hides_chrome,
         caption,
         chrome: match carried {
-            // Chrome belongs to the kind it was drawn over: one kind's
-            // strip has nothing to say about another's, so a swap that
-            // changes it arrives as the new kind's own does. What is
-            // compared is whether the kind draws its chrome over its
-            // media and whether it can hide it at all — a picture's
-            // arrived-and-gone title bar is a strip of chrome, and a kind
-            // that keeps its chrome in bands has never shown one (see
-            // `pin_hides_chrome`).
-            //
-            // **A step of the same kind carries the chrome as it stands**,
-            // because the pointer is the one thing a step changes nothing
-            // about: a hand resting on the caption of the film just left is
-            // resting on the caption of the film that replaced it, and a
-            // strip that went down with the step and came back on the tick
-            // after it is a caption blinking out from under that hand. What
-            // is not carried is an arrival window: that belongs to the file
-            // the window arrived on, and a step is not an arrival.
+            // Carry chrome when the incoming kind has the same chrome mode: `overlay` ==
+            // `was_overlay` and `hides_chrome` == `was_hiding` (both derived from
+            // `pin_overlay_chrome`/`pin_hides_chrome`). A step inside that mode keeps the strip
+            // visibility unchanged (a pointer resting on a caption must not make it blink);
+            // `until` is cleared because a test-only arrival window belongs to the file the window
+            // arrived on.
             Some((_, chrome, _, was_overlay, was_hiding, _))
                 if was_overlay == overlay && was_hiding == hides_chrome =>
             {
@@ -1568,12 +1376,10 @@ pub(super) fn take_up_pinned_window_with_facts(
                 }
             }
             _ => {
-                // An install with no chrome of its own kind to carry — a first pin, a file of
-                // another kind, a relaunch — brings the chrome up hidden: there is no answer
-                // of the pointer's to carry, and a strip standing where a new picture arrives is
-                // a strip flashing over it. Only the pointer asks a strip back (see
-                // `refresh_pin_chrome`). A kind whose chrome is in bands around its media keeps
-                // its chrome, which is `PinChrome::always` and not an arrival.
+                // New chrome mode (first pin, kind with different overlay/hides_chrome, no
+                // carried chrome): nothing to carry from the pointer. Hides-chrome kinds start
+                // hidden so no strip flashes over the new picture; the pointer asks it back
+                // (`refresh_pin_chrome`). Band kinds (`!hides_chrome`) keep `PinChrome::always()`.
                 if hides_chrome {
                     PinChrome::hidden()
                 } else {
@@ -1587,23 +1393,15 @@ pub(super) fn take_up_pinned_window_with_facts(
         hovered: None,
         pressed: None,
         last_press: None,
-        // The name the hand-off button says. It is left empty here
-        // and filled in when the planner's answer lands, because
-        // the Shell is asked on a thread of its own and this
-        // take-up must not wait for it (see `ask_pin_open_with`).
-        // The name is still asked once per format per run, as it
-        // was below the lock before (see `default_app_name`).
+        // Tooltip empty until the planner answers: `ask_pin_open_with` queued `PinJob::OpenWith`,
+        // and `PinPlanned::OpenWith` writes `pin.tooltip.default_app` if the pin is still on this
+        // path (`default_app_name` caches per format per run).
         tooltip: PinTooltip::default(),
         dragging: None,
         transport: PinTransport {
-            // The length the probe read, and where a player this app
-            // started has got to: a video FFmpeg plays has been running
-            // since before the pin existed, and its own clock starts
-            // here — which is the best that can be said about a player
-            // that reports nothing at all (see `PinTransport`).
-            // The length the probe read, and — for a picture that plays — the length of its own
-            // run of frames, which is a walk of the container rather a watch of nothing: there is
-            // no player behind the bar to report one (see `animation_frames`).
+            // Length: video duration from the cached probe (`video_duration`); for a played
+            // picture from `animation_frames::timeline(path).seconds()` (cached container walk,
+            // no player behind the bar).
             duration: duration.or_else(|| {
                 is_played_picture(kind)
                     .then(|| {
@@ -1612,17 +1410,20 @@ pub(super) fn take_up_pinned_window_with_facts(
                     })
                     .flatten()
             }),
+            // Playback clock base `(now, reached)` for `MediaType::Video` only: an adopted
+            // hover player may already be part-way through, and the app's loop clock is the
+            // only position for a player that reports none (`PinTransport`); NativeVideo reports
+            // its own position and leaves this `None`.
             started: (kind == Some(MediaType::Video)).then_some((Instant::now(), reached)),
-            // Which subtitle track this pin opens on, which is the
-            // player's own choice for the file until a key says
-            // otherwise — written down rather than left unnamed, so that
-            // the first seek does not quietly replace it (see
-            // `video_subtitles`).
+            // Subtitle track this pin opens on: the probe's default subtitle stream
+            // (`video_subtitles(path).chosen()`; `None` when none, unprobed, or Subtitles off),
+            // recorded so the first relaunch/seek replays it instead of letting the player re-pick.
             subtitle: video_subtitles(path).chosen(),
             ..Default::default()
         },
-        // The file's own pace, read out of its frames before the window stands on it — the same
-        // walk the bar's track is measured by (see `animation_frames` and `PinFps`).
+        // Detected pace for a played picture from the cached container timeline
+        // (`animation_frames::timeline(path).rate()`, same walk as the bar length); 0.0 otherwise
+        // (`PinFps::pace` falls back to 1 fps).
         fps: PinFps {
             detected: is_played_picture(kind)
                 .then(|| {
@@ -1632,13 +1433,11 @@ pub(super) fn take_up_pinned_window_with_facts(
                 .unwrap_or(0.0),
             ..PinFps::default()
         },
-        // A level carried onto a file of the same kind is that file's
-        // own and is carried; one carried onto a file of another kind
-        // is that other kind's bar having been turned, and is not
-        // carried — the file arrives at the level the tray names for
-        // it, and the level walked off is kept so that walking back is
-        // answered by the pin rather than by the setting (see
-        // `pin_volume_taken_up`).
+        // Same-kind carry keeps the pin's own level (`PinVolume::audio == audio_kind`). A kind
+        // change calls `pin_volume_taken_up`: level is `pin_level_for` (a kept level when one was
+        // stored for the new kind and Remember Level is on for it, else the tray level for the new
+        // kind), and the old level is stored for a walk back only when Remember Level is on for
+        // the kind left.
         volume: match carried {
             Some((_, _, volume, ..)) if volume.audio == audio_kind => volume,
             carried => pin_volume_taken_up(carried.map(|(_, _, volume, ..)| volume), audio_kind),
@@ -1652,41 +1451,25 @@ pub(super) fn take_up_pinned_window_with_facts(
     }
 }
 
-/// Lay the pinned media out again for the box its window has been given — one it was maximized
-/// to, restored from, or resized to.
+/// Re-lay pinned media out for a box its window was given (resize, maximize, restore, display
+/// change) or rebuilt in (take-up, zoom); returns a pending `PinRelayout` decode when one is owed.
 ///
-/// What it costs is what a hover of the same file costs: the media is laid out at the size it
-/// is now drawn at, and a frame the image cache already holds is handed back rather than
-/// decoded, so a box that changed once is paid for once. For the kinds something else draws it
-/// is cheaper still: a player's window is resized and its picture scales with it, and a browser
-/// is told the new bounds of the page it is already showing.
+/// Runs on the preview thread: the engine session (`video_player::resize`), the WebView2
+/// placement ask (`webview_preview::place`) and the sound card (`relayout_audio_card`) all
+/// belong to the preview loop's state. A film's host is refitted by the caller's
+/// `place_pinned_siblings` -> `ensure_pinned_sibling_box`, so the Video arm returns None.
 ///
-/// It runs on the preview thread, and that is deliberate for everything a box change asks of
-/// *another* window — a player's window to move, a browser's to travel with the band, a card to be
-/// laid out again — because all of that is a message to a window this thread owns and nothing else
-/// can send it.
+/// Decoding is not done here: `pin_media_load` runs `load_media` (same call as a hover loader,
+/// cache-first for static pictures via `load_static_image`) on a worker thread, and
+/// `take_pin_relayout` installs the answer later; the band keeps scaling the held frame into the
+/// new box (`compose_media_into_band`).
+/// WHY: an inline decode froze the message pump and the drag under the hand.
 ///
-/// What it asks of this thread's own decoding is not, and is not asked here any more. A decode is
-/// the one thing in this function with no bound on it, and it was being run inline on the thread
-/// that pumps the pinned window's messages: a large picture or a long document resized on the
-/// loop is a tick that takes seconds, and a tick is a stretch of the loop in which no window
-/// message is dispatched at all — so the drag under the hand stops answering, the caption's
-/// buttons stop answering, and the window is the frozen one this function's own comment used to
-/// call a deliberate trade. It is the same wait a swap already waits on, and it is waited on the
-/// same way: the read and the decode go to a thread of their own and the loop installs what comes
-/// back (see `PinRelayout`). Nothing is lost by the frame not being there the instant the box
-/// changes, because the band is already filled from the frame that *is* there and scaled into the
-/// new box — the same answer a resized video is given for as long as the engine's next frame is
-/// on its way (see `compose_media_into_band`).
-///
-/// **`road` is what tells the kinds whose answer differs which of the roads is asking** (see
-/// `PinRelayoutRoad`): every other kind lays its media out again wherever the box came from, but a
-/// video's box change is a player being ended and begun again, and that is the one thing a take-up is
-/// not doing — and a page of text's box change owes no read at all, where its take-up is owed the one
-/// that draws it in full mode (see the arms below). It is also what says what the box is a box *of* —
-/// a window's own room, or the size a picture has been zoomed to — and so what scale the file is
-/// decoded at, which is read from `the_scale_a_road_lays_out_at` (its one exception is a picture
-/// that plays).
+/// CONTRACT: `road` (`PinRelayoutRoad`) selects the road-specific arms — BoxChange skips Text and
+/// paged Archive/Peazip (re-rendered in place by `relayout_text_for_the_box`), Zoom never decodes
+/// animations, and Video/NativeVideo never restart a player — and the decode scale via
+/// `the_scale_a_road_lays_out_at` (animations and Zoom `Percent(100)`, other TakeUp/BoxChange
+/// `FitToScreen`).
 pub(super) fn relayout_pinned_media(
     path: &Path,
     content: ScreenRegion,
@@ -1696,18 +1479,16 @@ pub(super) fn relayout_pinned_media(
 ) -> Option<PinRelayout> {
     let width = (content.2 - content.0).max(1) as u32;
     let height = (content.3 - content.1).max(1) as u32;
-    // The screen height the pin stands on, which a page of text's font size is a share of.
-    // A road with no pin behind it — the box test harnesses hand this function directly —
-    // is answered at the height the 100% size is anchored to, the same scale 96 DPI gave.
+    // Full pixel height of the display the pin is on (`pinned_screen_height`); a text/archive
+    // page's font scale is a share of it (`src/text/text_paint.rs::TEXT_FONT_REFERENCE_HEIGHT`).
+    // No standing pin (direct test calls) falls back to that 1080-px 100% anchor.
     let screen_height =
         pinned_screen_height().unwrap_or(crate::text::text_paint::TEXT_FONT_REFERENCE_HEIGHT);
 
-    // What is on screen, read in one look: what it is decides which arm answers below, how big its
-    // frame is decides whether this box owes it anything at all (see `box_is_covered`), and the place
-    // its playhead is at is where a decode asked for here begins — read once, at the ask, because a
-    // decode that lands is the place the *next* ask carries from the media installed by it (see
-    // `pin_media_load`). It is read before the scale because the scale is a question about the kind
-    // as well as the road.
+    // Snapshot `CURRENT_MEDIA` once: `kind` picks the match arm, `held` is the frame size
+    // `box_is_covered` tests, `place` is the current file frame index for resume
+    // (`current_frame_of_file`), `has_page` says whether an archive is already a text page
+    // (`text_state`). Read before the scale because the scale depends on kind as well as road.
     let (kind, held, place, has_page) = CURRENT_MEDIA
         .lock()
         .ok()
@@ -1717,29 +1498,24 @@ pub(super) fn relayout_pinned_media(
                     Some(media.media_type),
                     Some((media.current_width(), media.current_height())),
                     media.current_frame_of_file().unwrap_or(0),
-                    // Whether what is on screen is a page being worked in, which is what
-                    // decides the box-change arm for a listing below: an archive still
-                    // standing as its hover's painted tree has no page for the seat to
-                    // lay out, and its box change is owed the read like any frame's.
+                    // `text_state.is_some()`: a pinned archive/Peazip listing is a text page
+                    // (`load_archive_preview` pinned path); the hover's painted tree is not.
+                    // Only paged listings skip the BoxChange decode below.
                     media.text_state.is_some(),
                 )
             })
         })
         .unwrap_or((None, None, 0, false));
 
-    // What the box is a box *of*, which the road and the kind decide between them (see
-    // `the_scale_a_road_lays_out_at`). A zoom past the size the file holds has nothing left to
-    // decode, and a picture that plays — whose frames are *held* rather than one frame stretched —
-    // is read at its own size on every road, so a box change or a take-up of one is the band
-    // stretching the run it holds rather than a decode inventing the pixels above it.
+    // Decode scale (`the_scale_a_road_lays_out_at`): animations always decode at Percent(100)
+    // (intrinsic pixels, bounded stream budget) and Zoom also uses Percent(100) so it never
+    // decodes above the file's own pixels; other TakeUp/BoxChange use FitToScreen.
     let scale = the_scale_a_road_lays_out_at(road, kind);
 
-    // A box change carries the place, and so does a take-up of a picture that plays: the run the pin
-    // was playing is kept around the answer (see `keep_animation_place`), so the decode begins where
-    // the picture is rather than at the file's first frame — a place it would otherwise walk the file
-    // to reach, with the picture it was asked to unfreeze standing still until it did. Any other
-    // take-up is a file this window has not stood on, and a zoom is the one road a picture that plays
-    // takes without a decode at all (see `PinRelayoutRoad`).
+    // Resume place for the decode: BoxChange and an animation TakeUp carry the current file
+    // frame (`current_frame_of_file`) so `keep_animation_place`/`merge_the_run` continue the run
+    // instead of restarting at frame 0 (`keep_animation_place` leaves a different file's answer
+    // alone). Non-animation take-ups and Zoom pass 0 (non-animation loaders ignore `resume_at`).
     let place = match road {
         PinRelayoutRoad::TakeUp if kind.is_some_and(|kind| kind.is_animation()) => place,
         PinRelayoutRoad::BoxChange => place,
@@ -1747,39 +1523,23 @@ pub(super) fn relayout_pinned_media(
     };
 
     match kind {
-        // A film — FFmpeg's player's or mpv's — is drawn through a host of this app's, and the
-        // Shell stretches the source into whatever box the host reports. So the box that changed
-        // is one rectangle, and the picture follows it on the next frame; nothing is resized and
-        // nothing is begun again (see `pin_film_thumbnail`).
         Some(MediaType::Video) => {
-            // **A film is drawn through a host, and a box change is the host fitted to the new
-            // box — no player is ended for it.** The source was placed once at the film's own size
-            // and the Shell stretches it into whatever destination the pin's host reports, so a
-            // resize is a rectangle and the picture plays on through it (see `pin_film_thumbnail`
-            // and `ensure_pinned_sibling_box`).
-            //
-            // This is what a resize, a maximize and a take-up all are, and the restart the film
-            // used to take here — a player ended and another begun at the same second — is gone
-            // with the child-window film that needed it.
+            // Film (mpv/ffplay): drawn through the pin's film host; the Shell stretches the
+            // source into whatever destination box the host reports, so a box change is only
+            // the host refitted by the caller's sibling placement (`ensure_pinned_sibling_box`;
+            // see `pin_film_thumbnail`). No player is ended/re-begun and no decode is owed.
             None
         }
-        // The media engine draws into a surface of the size it was started at, and this window
-        // draws the frames it hands back: both are resized, and the picture follows.
+        // NativeVideo: resize the engine session/surface to the box (`video_player::resize`);
+        // the held frame buffer keeps its old dimensions — rewriting them would reinterpret
+        // pixels at the wrong stride and shear rows. The band scales the held frame until the
+        // next engine frame lands at the new size (`compose_media_into_band`).
         Some(MediaType::NativeVideo) => {
-            // What is deliberately *not* done here is redeclaring the frame to be the size of the
-            // box: the frame holds the pixels of the size it was drawn at, and a buffer of one
-            // width read as a buffer of another is a picture sheared a row at a time — the
-            // diagonal striping a resize used to flash for the moment before the engine handed
-            // the next frame over. The band is filled from the frame that is there, scaled, which
-            // is exactly what it is filled with while the edge is still under the hand, and the
-            // frame that lands on the next tick is the one at the size the window now is (see
-            // `compose_media_into_band`).
             video_player::resize(width, height);
             None
         }
-        // The browser draws in a window of its own, so the band that changed is a window that has
-        // to travel with the box: it is moved rather than only asked again — a document still on
-        // its way is moved too, by the want it will land on (see `webview_preview::place`).
+        // EngineSvg/EngineFont: move WebView2's window (or its pending want) to the new box
+        // (`webview_preview::place`); a page still arriving is moved by its want (`wanted_here`).
         Some(MediaType::EngineSvg) | Some(MediaType::EngineFont) => {
             webview_preview::place(
                 path,
@@ -1793,10 +1553,9 @@ pub(super) fn relayout_pinned_media(
             );
             None
         }
-        // A sound's card, which is a page of text laid out again rather than a file decoded —
-        // and the one kind whose layout needs something the loop holds rather than the media:
-        // where the player it started is, how far a name it had no room for has been scrolled,
-        // and where a key put it on hold (see `AudioCardClock`).
+        // Audio: the card is a painted page relaid out for the box using the loop-owned clock
+        // (`AudioCardClock`: player start/from, paused hold, name/facts marquee offsets, dpi,
+        // chrome snapshot) and repainted in `CURRENT_MEDIA` via `relayout_audio_card`.
         Some(MediaType::Audio) => {
             let clock = card?;
             let (elapsed, duration) = audio_clock(path, clock.started, clock.from, clock.paused);
@@ -1808,70 +1567,43 @@ pub(super) fn relayout_pinned_media(
             }
             None
         }
-        // **A page of text answers its own box, and the seat of the box change has already laid it
-        // out.** `relayout_text_for_the_box` draws the page again for the box the window has just
-        // been given, at the line the reader was on, keeping the selection and the size they put it
-        // to — and it runs on the same box before this question is answered. A read here would begin
-        // at the first line, because nothing carries `first_line` into a frame that is not the one
-        // being replaced, so the load is that page laid out a second time from the top;
-        // `keep_text_place` then copies the reader's line back onto a frame still showing the first
-        // one, and the next notch — which scrolls from the state's line — is the jump back to where
-        // they were. So the frame and the state are left alone instead, both of them the page the
-        // seat drew.
-        //
-        // The road is what decides this rather than the kind. A take-up still owes the read, because
-        // the pin is being built whole for a file it has not stood on, the page is drawn in full mode
-        // with the gutter, and the take-up's own arm asks for exactly that (see
-        // `PinRelayoutRoad::TakeUp`). And a zoom never reaches a page at all.
+        // Text BoxChange: no decode. The loop calls `relayout_text_for_the_box(content)` on the
+        // same box, re-rendering in place at the reader's `first_line`, selection and font size.
+        // A load here would render from line 0 (`first_line` is not a load input) and
+        // `keep_text_place` only restores state, not the drawn pixels, so the next scroll would
+        // jump. TakeUp still reads: the pin needs its own full-mode page with gutter
+        // (`current_text_options`). Zoom never reaches Text.
         Some(MediaType::Text) if matches!(road, PinRelayoutRoad::BoxChange) => None,
-        // An archive's listing in a pin is such a page now (see `load_archive_preview`), and
-        // takes this arm while it is one — its seat has laid it out for the box. Before its
-        // take-up read has landed it is still the hover's painted tree, which no seat lays
-        // out, so its box change falls through to the read below like any frame's.
+        // Archive/Peazip with a text page (`has_page`) follows Text and skips BoxChange. Before
+        // the pinned listing read lands, the hover media is a painted tree (`text_state: None`)
+        // and falls through to the decode.
         Some(MediaType::Archive | MediaType::Peazip)
             if has_page && matches!(road, PinRelayoutRoad::BoxChange) =>
         {
             None
         }
-        // **And a frame that plays is not laid out again by a zoom, whatever box the picture has
-        // been taken out to.** A decode begins the file at its first frame, so the frame a relayout
-        // installs over an animation is the animation *started again*: where it had got to is the
-        // whole of what it was showing, and a wheel turned a notch at a time puts it back at the
-        // beginning on every notch it settles at, rather than growing a picture that plays on. The
-        // band stretches the frame the pin already holds into the box the picture is drawn at,
-        // which is the answer a picture that fills its window is given and the one a still picture
-        // is drawn from while a decode of it is in flight (see `compose_media_into_band`).
-        //
-        // A box change is not this, and it is not the restart it used to be either. A box the frames
-        // in hand already cover — a pin dragged small, and every step of a drag back out until the
-        // box outgrows them — owes no decode at all (see `box_is_covered`): the band stretches the
-        // bigger frame down into the smaller box, which keeps the animation's place *and* the pixels
-        // the way back out is stretched from. And a box they do not cover is a decode that carries
-        // that place across, the frames of the new media being the same file's frames in the same
-        // order (see `keep_animation_place`). A take-up has no frame of this file to keep at all.
+        // Animation under Zoom: no decode — a decode starts at frame 0 and would restart the
+        // animation on every notch the wheel settles at; the band stretches the held frame into
+        // the zoomed box (`compose_media_into_band`). BoxChange differs: if `box_is_covered`
+        // (held frame >= box) no decode, keeping both animation place and the larger pixels later
+        // enlargement stretches from; otherwise the decode carries `place` across
+        // (`keep_animation_place`).
         Some(kind) if kind.is_animation() && matches!(road, PinRelayoutRoad::Zoom) => None,
-        // And a box change that the frame on screen already covers owes nothing at all: the band is
-        // the window's own box and stretches whatever frame is there into it, so a decode here would
-        // be paid to *replace* pixels the smaller box already has — and it is those pixels that
-        // every later enlargement is stretched from, which is what makes a window dragged small and
-        // opened again soft until a whole decode of the file lands (see `box_is_covered`).
-        //
-        // shortcut: a pin left smaller than its frame keeps the pixels it was decoded at, so a
-        // repaint copies a frame bigger than the box it fills; upgrade to a decode at the settled box
-        // if that ever shows as a stutter while an edge is under the hand.
+        // Covered box, any scaled kind: the band stretches whatever frame is there into the
+        // window box, so a decode would only replace pixels the smaller box already has (and
+        // decoding the small box leaves a small frame that later enlargement stretches soft; see
+        // `box_is_covered`). Trade-off: a pin left smaller than its decoded frame repaints by
+        // scaling a bigger frame down; upgrade to a settled-box decode if a drag ever stutters.
         Some(kind) if box_is_covered(kind, road, held, width, height) => None,
-        // **A pinned page owes no read here, whatever the row says.** `Document → Pin Mode → Full Mode` on, the
-        // box is Chromium's and the page is laid out by the browser: what this app holds is a kind and a
-        // pixel of no picture at all, so a decode is a whole file read for a frame nothing will paint
-        // (see `paint::the_document_holds_the_band` and `a_documents_media`). Off, it is the page this
-        // app draws and the arm below is the one that reads it.
+        // Full-mode document (`the_pinned_document_is_full`): Chromium's viewer holds the band
+        // and lays the page out; media is the 1x1 `a_documents_media` placeholder, so a decode
+        // would read the file for a frame nothing paints
+        // (`src/ui/preview_window/paint.rs::the_document_holds_the_band`).
+        // Preview-mode Pdf falls through to Some(_) and decodes the page raster.
         Some(MediaType::Pdf) if the_pinned_document_is_full() => None,
-        // A frame this app draws for itself: the media is read and decoded again at the box it
-        // is now shown in, which is the same call a hover's own load makes — and the same
-        // wait one is, on a thread of its own. The decode used to run here, inline, which
-        // put an unbounded stretch of unpumped loop in front of a window the hand was
-        // still dragging; it is now answered a tick or more later by `take_pin_relayout`,
-        // and the band is filled from the frame that is there until it lands.
+        // Everything else app-drawn (pictures, Pdf preview page, Office/Libre/Calibre pages,
+        // comics, Design/Magick/...): read + decode on a worker thread via `pin_media_load`,
+        // installed a tick or more later by `take_pin_relayout`; band scales the held frame meanwhile.
         Some(_) => {
             let cancel = Arc::new(AtomicBool::new(false));
             Some(PinRelayout {
@@ -1885,10 +1617,9 @@ pub(super) fn relayout_pinned_media(
                     scale,
                     place,
                     Arc::clone(&cancel),
-                    // A settled zoom frame is dead weight in the shared frame cache: while
-                    // the larger frame is held the next smaller box is already covered by
-                    // it (`box_is_covered`), and the hover, take-up and box-change frames
-                    // stay cached as they always were.
+                    // Cache policy: a settled Zoom frame is not stored in the shared image cache
+                    // (it is sized to the zoom box and the held frame already covers smaller boxes,
+                    // `box_is_covered`); hover/take-up/box-change frames stay cached.
                     !matches!(road, PinRelayoutRoad::Zoom),
                 ),
                 cancel: Some(cancel),
@@ -1899,25 +1630,23 @@ pub(super) fn relayout_pinned_media(
     }
 }
 
-/// Arm a picture that plays as the pin's own when the pin is taken up out of its hover.
+/// Take a hovered played picture up as the pin's own: keep its frames for scrubbing, start the
+/// background frame index for indexed kinds, and decode at the pin's box when the hover's run
+/// cannot serve the pin as-is.
 ///
-/// A hover hands a pin the media it was drawing, and everything that media was decoded for was the
-/// hover's: its box, its share of the display, and the `ANIMATION_RETAINED_BYTES` room every hover
-/// keeps its animation in. A pin draws the same picture in its own band and holds runs at its own
-/// budget, so the frames the hover decoded are kept for a hand on the track, the run a hand reads is
-/// built at the size the pin draws it, and a media the hover could not finish is decoded again at the
-/// pin's size (see `a_pinned_picture_needs_its_own_run` and `relayout_pinned_media`).
-///
-/// Answers the decode the pin owes for a media it cannot play as it stands, and nothing for one that
-/// is already the picture the pin would decode for itself.
+/// A hover's media was decoded for the hover's box and `ANIMATION_RETAINED_BYTES` room, and may
+/// have stopped short or released frames. Hover frames always go to `pin_scrub::remember`;
+/// GIF/APNG/WebP (`is_an_indexed_picture`) also call `pin_index::start` with the held frame
+/// size; `a_pinned_picture_needs_its_own_run` decides whether a TakeUp relayout is owed (`None`
+/// when the hover run is already what the pin would decode).
 pub(super) fn take_up_pinned_picture(
     path: &Path,
     content: ScreenRegion,
     dpi: u32,
 ) -> Option<PinRelayout> {
-    // Everything read in one look and the lock let go of before anything below takes it again: the
-    // frames are cloned rather than borrowed, because `pin_scrub` and `pin_index` each take locks of
-    // their own and one of them reads this very media back (see `pin_index::start`).
+    // Snapshot and clone under one CURRENT_MEDIA guard, then drop it before anything below:
+    // `pin_scrub::remember` takes SCRUB's lock and `pin_index::start` re-locks CURRENT_MEDIA
+    // (std::sync::Mutex is not reentrant); frames cloned so the guard can be released.
     let (kind, frames, held, stopped_short, released) =
         CURRENT_MEDIA.lock().ok().and_then(|media| {
             media.as_ref().map(|media| {
@@ -1934,9 +1663,9 @@ pub(super) fn take_up_pinned_picture(
         return None;
     }
 
-    // **The frames a hover decoded are frames this pin can show again without walking the file**, and
-    // a hand that comes back to one is served from them (see `pin_scrub`). The run a hand reads is the
-    // one this pin reads once in the background at the size it draws the picture (see `pin_index`).
+    // Keep hover frames for instant scrub-back (`pin_scrub::remember`); indexed kinds also
+    // start the background index walk at the held frame size (`pin_index::start` no-ops if the
+    // player already holds the whole run or the run fits the budget).
     pin_scrub::remember(path, &frames);
     if is_an_indexed_picture(Some(kind)) {
         if let Some(total) =
@@ -1955,17 +1684,13 @@ pub(super) fn take_up_pinned_picture(
     relayout_pinned_media(path, content, dpi, None, PinRelayoutRoad::TakeUp)
 }
 
-/// Whether a picture a pin has taken up from its hover has to be decoded again as the pin's own: its
-/// decode stopped short of the file, it gave frames back under the hover's smaller room, or its
-/// frames are smaller than the box the pin draws it in.
+/// Whether a hovered animation needs its own decode for the pin: its decode stopped short
+/// (`stopped_short`: stream finished before the whole file, so `advance_frame` holds the last
+/// frame waiting for frames that will never arrive), it released frames under the hover's room
+/// (`released`), or a held frame is smaller than the pin's `content` band on either axis.
 ///
-/// **All three are the same question** — is the media in hand the picture the pin would decode for
-/// itself — and each of them is a run the pin cannot play as it stands: a stopped pass is a run that
-/// holds the file's tail and waits for a frame nothing will deliver (see `MediaData::run_stopped_short`),
-/// a released run is one short of the frames the pin's own budget would have kept, and a frame
-/// smaller than the band is a picture drawn soft where the file has the pixels for it. A media that
-/// answers no to all three is the picture the pin would decode, at the size it would decode it, and
-/// a decode of it here would be the same frames paid for twice.
+/// CONTRACT: OR of the three; false only when the media is already the run the pin would decode
+/// at this size. `held`/`content` are pixels.
 pub(super) fn a_pinned_picture_needs_its_own_run(
     held: (u32, u32),
     content: (u32, u32),
@@ -1975,40 +1700,19 @@ pub(super) fn a_pinned_picture_needs_its_own_run(
     stopped_short || released || held.0 < content.0 || held.1 < content.1
 }
 
-/// Whether the frame the pin is already drawing covers the box it has just been given — which is a
-/// box change that owes no decode at all.
+/// Whether the frame already drawn covers the box a relayout was asked for, so no decode is owed.
 ///
-/// The frame answers this, not the cache and not the file. A pin's band is its own window's box and
-/// the media is stretched into it (see `render_pinned_preview_at` and `compose_media_into_band`), so
-/// a frame decoded for a bigger box is every pixel the smaller box would have been given.
+/// CONTRACT: true only for `BoxChange`/`Zoom` roads (never `TakeUp`: `CURRENT_MEDIA` still holds the
+/// file being left) and only for scaled kinds: all animated picture kinds, `StaticImage`, `Dds`,
+/// `Design`, `Magick`, `Pdf`, `Office`, `Libre`, `Calibre`, `Comic`. True when `held` (current media
+/// frame size) is `>=` both requested dimensions. Excluded: `Text`, `Archive`/`Peazip`, `Audio`
+/// (laid out to the box in `relayout_pinned_media`, not scaled) and every other kind.
 ///
-/// What that saves is not only the decode: it is the frame the *next* enlargement is stretched from.
-/// A window dragged small and opened again stays sharp, where decoding the smaller box would have
-/// left a thumbnail of it under a window the size of the display until a full decode of the file
-/// landed — the one road on which a frame smaller than its box is not merely cheaper to avoid.
-///
-/// The kinds are the ones a box gives another *size* rather than another page. A picture is one, and
-/// so is a page: a PDF, the page Office, the render engine or Calibre drew, and a plate out of a
-/// comic are each a page rasterized at the box it is shown in, and what that box decides is how many
-/// pixels the page is drawn at rather than what is on it — so the pixels a bigger frame already
-/// holds are every one the smaller box would have been given. What is left out is the kinds a box
-/// lays out again rather than scales, so that a frame of one stretched into a box it was not laid out
-/// for is a different pageful rather than the same one smaller. A page of text is the one of those
-/// that is not answered below: half the box is half the lines at the same size, and the seat of the
-/// box change has already drawn it at those lines, so no read is owed at all (see the arm above). A
-/// listing and a sound's card are the others, and each is laid out again as it always was — the card
-/// above, where its clock is, and the listing below.
-///
-/// **A frame that plays is one of these kinds too, and the one the rule matters most for.** Its
-/// frames are decoded at a box as a picture's are, so the frames a smaller box would be given are
-/// frames it already has — and every later enlargement is stretched from *those*, which is a pin
-/// dragged small and opened again played back out of a thumbnail for as long as it stands. What the
-/// decode it saves costs is more than sharpness too: a box they do not cover is a read of the file
-/// however faithfully it carries the place, and a box they do cover owes none at all (see
-/// `keep_animation_place`).
-///
-/// A *take-up* is never covered, whatever the frame says: the media on screen is the file the pin is
-/// leaving, and the size of its frame says nothing about the file arriving (see `PinRelayoutRoad`).
+/// WHY: the band stretches the held frame into the box (`render_pinned_preview_at`,
+/// `compose_media_into_band`); keeping the bigger frame preserves pixels the next enlargement
+/// stretches from (decoding the small box leaves a thumbnail until a full decode lands).
+/// GOTCHA: `Zoom` still pictures use `Percent(100)` (`the_scale_a_road_lays_out_at`); animated `Zoom`
+/// already returned earlier in `relayout_pinned_media`, so it never reaches this check.
 fn box_is_covered(
     kind: MediaType,
     road: PinRelayoutRoad,
@@ -2038,32 +1742,23 @@ fn box_is_covered(
             .is_some_and(|(held_width, held_height)| held_width >= width && held_height >= height)
 }
 
-/// The scale a relayout decodes at, read off the road that asked for it and the kind it is asked of.
+/// Decode scale for a relayout road and kind: `Percent(100)` for animations (every road) and for
+/// `Zoom`; `FitToScreen` for `TakeUp`/`BoxChange` of every other kind.
 ///
-/// **An animation's frames are paid for per frame**, so a decode past the file's own pixels is
-/// pixels it does not have bought at a price the file's authored delay cannot cover: the decoder
-/// streams a frame at a time through a queue with a bound on it (`ANIMATION_QUEUE_FRAMES`,
-/// `ANIMATION_RETAINED_BYTES`), and a window maximized on a large display asks it to invent
-/// millions per frame, so the playhead advances at the rate the decode keeps rather than at the
-/// delay the file wrote — an animation in slow motion, half speed above all on a high-DPI display.
-/// A box a frame is stretched into costs nothing: the band stretches the frame the pin already
-/// holds into whatever box the window is (see `compose_media_into_band`), which is the answer a
-/// still picture is drawn from while its decode is in flight. And it is the same sentence
-/// `PinRelayoutRoad::Zoom` already says, for the same reason.
-///
-/// `Percent(100)` is the fit of the file into the box, and never a scale above one (see
-/// `scale_in_room`), so a bigger box never invents pixels and a smaller one still shrinks it — which
-/// is also the answer a zoom has always given. Every other kind keeps the room the road gives it: a
-/// take-up is a file laid out for the display, and a box change of a page, a still picture, a listing,
-/// a card, a film or a sound is one laid out for the box its window is at.
+/// WHY animations never decode above `Percent(100)`: frames decode per frame through the bounded
+/// stream queue (`ANIMATION_QUEUE_FRAMES`, `ANIMATION_RETAINED_BYTES`); a maximized large-display box
+/// would ask for millions of pixels per frame and playback would advance at decode speed instead of
+/// the authored frame delay (slow motion, worst on high-DPI). The band stretches held frames into the
+/// box (`compose_media_into_band`), same answer as while a still decode is in flight.
+/// UNIT: `Percent(100)` = intrinsic pixels capped to fit (never above 1.0, shrinks when larger;
+/// `scale_in_room`), which is also what `Zoom` uses. Other kinds keep the road's room: `TakeUp` lays
+/// out for the display, `BoxChange` for the window's new box.
 pub(super) fn the_scale_a_road_lays_out_at(
     road: PinRelayoutRoad,
     kind: Option<MediaType>,
 ) -> PreviewScale {
-    // **A picture that plays is read at its own size whatever road it is laid out on.** A take-up is
-    // the same run of held frames a box change is, so it is the same answer: a window it arrives in,
-    // or was dragged out to, stretches the frames it holds rather than paying for a decode of them at
-    // that size (see `PinRelayoutRoad` and `compose_media_into_band`).
+    // Animation: intrinsic decode scale on every road (incl. TakeUp); held frames are stretched to the
+    // window (`PinRelayoutRoad`, `compose_media_into_band`).
     if kind.is_some_and(|kind| kind.is_animation()) {
         return PreviewScale::Percent(100);
     }
@@ -2073,88 +1768,59 @@ pub(super) fn the_scale_a_road_lays_out_at(
     }
 }
 
-/// Which of the roads asked for a relayout, for the kinds of media whose answer differs and for the one
-/// size it is asked at.
+/// Which road asked for a relayout; selects road-specific arms in `relayout_pinned_media` and the
+/// decode scale in `the_scale_a_road_lays_out_at`.
 ///
-/// Every kind lays its media out again in whatever box it is given, so for most of them the road
-/// decides nothing — a video needs it for the one *size* the file is decoded at, and a box change for
-/// a film is the host fitted to the new box and nothing else, no player ended for it (see
-/// `pin_film_thumbnail`). A page of text needs it for whether it is laid out here at all: the box
-/// change has already been drawn by its own seat, at the line the reader was on, and a take-up is the
-/// road that still owes the read (see `relayout_pinned_media`).
-///
-/// The box a zoom is laid out for is the other thing a road decides, and it is the only one the scale
-/// below is read from (see `relayout_pinned_media`).
+/// Most kinds relayout the same on every road; differences: `Text` and paged `Archive`/`Peazip` skip
+/// the decode on `BoxChange` (`relayout_text_for_the_box` redraws that page in place, so a read here
+/// would reset it to line 0); `Audio` rebuilds its card on `BoxChange`; `Video` is a host fitted to
+/// the box with no player ended (`pin_film_thumbnail`); `Zoom` decodes at `Percent(100)` and skips
+/// animations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PinRelayoutRoad {
-    /// A take-up: the pin is being built whole for a file this window has not stood on before. No
-    /// hand is in it and no player was killed.
+    /// Pin built/rebuilt for a file this window has not stood on: cold take-up, hover adoption, or
+    /// `PreviewMessage::Pin` for a walked-to Text/Archive/Peazip/Audio file. Never covered by
+    /// `box_is_covered`.
     TakeUp,
-    /// A box change: the window the pin stands in has been given another box — a resize, a
-    /// maximize, a reset. The film follows it as a thumbnail and no player is ended for it (see
-    /// `pin_film_thumbnail`).
+    /// Window box changed (`PinBox`: resize, maximize, restore, display change). Film host follows the
+    /// box, no player ended; covered kinds decode only if the held frame does not cover the box.
     BoxChange,
-    /// A zoom: the wheel has taken a picture past the box its window has, so what is laid out again is
-    /// not a window's own room but the size the picture is drawn at.
-    ///
-    /// It is the one road a *picture* takes without its window having changed size, and the one road on
-    /// which the box is not a box the window has but a box the picture has — which is why it is the road
-    /// that decides the scale the file is decoded at, rather than the kind (see `relayout_pinned_media`).
+    /// Wheel zoomed a picture past its window box; the box is the picture's drawn box
+    /// (`pin_zoom_oversize_box`), not the window's room, and the decode scale is `Percent(100)`
+    /// (`relayout_pinned_media`, `event_loop`).
     Zoom,
 }
 
-/// A relayout of a pinned window's own media, waited for on a thread of its own.
+/// A relayout decode of the pin's current media running on a worker thread, owned by the loop
+/// (`pin_relayout` in `src/ui/preview_window/event_loop.rs`).
 ///
-/// The wait is held by the loop rather than inside the tick that started it, for the reason a
-/// `PinLoad` is: the read and the decode are a thread's work, so the question is still out when
-/// the tick that asked it ends and the answer to it arrives on one of the next.
-///
-/// There is no arc for this wait, and no spinner, and that is deliberate rather than an
-/// oversight. A relayout answers a box the window has *already* been given: the file on screen is
-/// the right file at a size it is being taken to, so there is nothing to wait *for* as far as the
-/// person looking at it is concerned — the picture is there, scaled into the new box, and the frame
-/// that is drawn for that box arrives when it arrives. An arc over it would say a thing that is
-/// not true: that the window has nothing to show yet. It is the same answer a resized video is
-/// given while the media engine's next frame is on its way.
+/// No arc/spinner by design: the held frame stays on screen stretched into the new box until the
+/// answer installs (`compose_media_into_band`); an indicator would claim there is nothing to show.
 pub(super) struct PinRelayout {
-    /// The file being decoded, which is what the answer is installed over: a relayout left in
-    /// flight across a swap would otherwise install a frame of the file the pin has left behind,
-    /// at a box belonging to the one it is now showing.
+    /// File being decoded; `take_pin_relayout` installs only when `pinned_path()` still equals this
+    /// (a swap/close in between leaves a stale relayout).
     pub(super) path: PathBuf,
-    /// Where the answer arrives, asked for at the place the pin was at when the box changed.
+    /// Receiver from `pin_media_load`. Resume place is fixed at creation (`relayout_pinned_media`):
+    /// `BoxChange` and animation `TakeUp` pass `current_frame_of_file`; `Zoom` and other `TakeUp` pass 0.
     pub(super) answer: Receiver<Option<MediaData>>,
-    /// The decode's own stop flag: the answer sitting on a channel is a decode already done, and a
-    /// decode still running is told to stop here when the ask it belongs to is put down — a box
-    /// that changed a second time asks for a decode of its own, and one left walking the file for a
-    /// place nobody is asking about any more is a walk the whole relayout waits behind (see
-    /// `take_pin_relayout`).
-    ///
-    /// **It is taken away once the answer is installed, and it is an `Option` for exactly that.**
-    /// `pin_media_load` hands this same arc to the decoder thread *and* into the media it answers
-    /// with, as that media's `stream_cancel` — so the flag that stops a relayout nothing is waiting
-    /// for any more is the flag the installed media's own stream reads. A relayout that has answered
-    /// is dropped the moment its answer is taken out of it, and setting the flag there told the
-    /// media it had just installed to stop: a run no further frame ever arrived in, holding its
-    /// startup frames and marking itself fully loaded with no file's head among them, which is a
-    /// picture that holds its last frame for ever (see `MediaData::frame_of_file_start`).
+    /// Decoder stop flag also handed to `pin_media_load` and kept by animated media as
+    /// `stream_cancel`. MUST be taken before this relayout is dropped after install (`take_pin_relayout`):
+    /// otherwise `Drop` sets the flag and stops the stream of the media it just installed (run stays on
+    /// startup frames, never reaches end; see `MediaData::frame_of_file_start`).
+    /// While pending, replacing/dropping the relayout sets it so a decode no longer waited on stops.
     pub(super) cancel: Option<Arc<AtomicBool>>,
-    /// The answer, once it has arrived, kept here while it is behind the pin: the decode began at
-    /// the place the box change found the pin at, so it is a frame or three short of the place the
-    /// pin has played to by the time it lands, and what it is short of is waited for rather than
-    /// installed (see `take_pin_relayout`).
+    /// Answer once received, held while it trails the pin's playback place: `take_pin_relayout` pumps
+    /// `sync_shared_frames` and installs only when the run reaches the current media's file place.
     pub(super) decoded: Option<MediaData>,
 }
 
 impl Drop for PinRelayout {
-    /// A relayout put down unanswered is a decode nothing is waiting for any more — a newer box has
-    /// asked for one of its own, or the pin is gone. Its frames are a thread of this app's, so it is
-    /// told to stop here rather than left decoding for a window that no longer wants them.
+    /// Stop any decode/stream owned by a relayout not installed: set `cancel` if still present, then
+    /// `cancel_background_work` on an uninstalled `decoded` media. Installed answers have already taken
+    /// `cancel` out (`take_pin_relayout`).
     fn drop(&mut self) {
-        // A decode still in flight is stopped where it stands, and one that has answered has its
-        // stream stopped: either way nothing is left walking a file for a place nobody asked for.
-        //
-        // The flag is asked for rather than set, because an answer that was *installed* is an
-        // answer whose stream is the media's now and is taken away from here (see `PinRelayout`).
+        // `cancel` is Some only while pending (installed answers took it out); set it so a superseded
+        // decode exits. `decoded` is an answered run not installed; stop its background stream too.
         if let Some(cancel) = self.cancel.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -2164,38 +1830,26 @@ impl Drop for PinRelayout {
     }
 }
 
-/// Take a relayout that has answered, install it, and answer whether a frame was installed.
+/// Poll `pin_relayout`, install its answer when ready, and answer whether a frame was installed.
 ///
-/// One still running is the ordinary case for the first few ticks after a window is dragged to a
-/// new size: what is on screen is the frame already decoded, and this is where it is replaced by
-/// one drawn for the box the window is now at.
-///
-/// **The answer is what the caller paints on, and nothing else on the tick it lands is looking for
-/// one.** A frame that has just been installed is a frame the window has not drawn: a picture that is
-/// not moving has no frame to advance and no clock to repaint for, so a relayout no one repaints for
-/// is a sharper frame the user never sees — which is exactly what a picture settled at a size the
-/// wheel took it to would be (see `render_layered_preview`).
-///
-/// The frame is installed here, on the loop's own thread, because `CURRENT_MEDIA` is the loop's
-/// (see `swap_pinned_media` for the same rule on a swap's answer) — and `keep_text_place` is asked
-/// of the media being replaced *before* that lock is taken, for the reason it takes the lock
-/// itself: a lock this thread already holds is not a lock it can wait for.
+/// CONTRACT: true only when a new media was installed into `CURRENT_MEDIA`; caller must repaint
+/// (`render_layered_preview` in `src/ui/preview_window/event_loop.rs`), because a static picture has
+/// no other tick that draws the sharper frame.
+/// ORDER: runs on the loop thread (`CURRENT_MEDIA` is the loop's, same rule as `swap_pinned_media`
+/// answers). `keep_text_place`/`keep_animation_place` lock `CURRENT_MEDIA` internally to read the old
+/// media, so they run before the explicit install lock (a mutex held twice deadlocks; see
+/// `pin_media_is_alive`).
 pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
-    // The answer is taken out of the channel once and kept here while it is behind the pin, which is
-    // the other half of what a box change costs a picture that plays. The decode is asked for at the
-    // place the pin is at when the box changes and it lands a tick or more later, so the frame it
-    // holds is the frame the pin *was* on: installed the moment it arrived, it put the picture back
-    // by however long the decode took — a loop of those frames on every box the frames in hand did
-    // not cover, seen as a stutter while an edge was pulled out. So what is waited for is the place
-    // the pin has played to, which the answer's own stream decodes its way up to (see
-    // `keep_animation_place`).
+    // Poll the channel once; hold an answer in `decoded` while it trails the pin's playhead. The decode
+    // began at the place the box change found the pin at, so its first frames are where the pin *was*;
+    // installing immediately would rewind playback. Wait for the answer's stream to reach the place the
+    // pin has played to (`sync_shared_frames` below, `keep_animation_place`).
     let Some(pending) = relayout.as_mut() else {
         return false;
     };
     if pending.decoded.is_none() {
         match answered(Some(&pending.answer)) {
-            // Still a thread's work, and the frame on screen is the one drawn for the box until it
-            // answers (see `PinRelayout`).
+            // Empty: worker still decoding; current frame stays drawn for the new box (`PinRelayout`).
             None => return false,
             Some(None) => {
                 relayout.take();
@@ -2205,20 +1859,16 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
         }
     }
 
-    // The answer's own stream is filled in here, once a tick, while it waits: a decode is handed over
-    // as soon as it has its startup frames (see `load_animated_gif`), so an answer that lands after the
-    // pin has played on is behind the place below and only its own stream can reach it — and nothing
-    // else pumps it, the frames being nobody's until they are installed.
+    // Pump the answer's stream while it waits: streaming decoders hand over after
+    // `ANIMATION_STARTUP_FRAMES` frames (`load_animated_gif` etc.) and nothing else drains
+    // `shared_frames` until install, so `sync_shared_frames` must run here.
     if let Some(decoded) = pending.decoded.as_mut() {
         decoded.sync_shared_frames();
     }
 
-    // The place the pin has played to while this was out, and the size of the frame it is showing
-    // — both read in one look, before either lock below is taken. A frame that has not been answered
-    // for a place at all — a picture that does not play, a pin with no media — has nothing to catch up
-    // to. And whether that media is one the pin can play as it stands: a run whose decode stopped
-    // short or one that gave frames back is a picture the answer is *for*, however small it is (see
-    // `adds_nothing` below).
+    // Snapshot old media under one lock before the place-copy/install locks below: current playhead
+    // file place (`None` if no media/non-animation), current frame size, and whether that run is short
+    // (stopped short or released frames; such a run cannot continue the file, see `adds_nothing`).
     let (wanted, held, held_is_short) = CURRENT_MEDIA
         .lock()
         .ok()
@@ -2233,9 +1883,8 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
         })
         .unwrap_or((None, None, false));
 
-    // The answer is the one to install once it holds the place the picture has played to, or one
-    // past it — which is a frame skipped rather than a picture put back. Short of it, the frames on
-    // screen are still the ones drawn for the box, and the answer waits for its own stream.
+    // Installable once the answer holds the wanted place or a later one (forward skip, not rewind), or
+    // is non-animated / fully loaded / there is nothing to match. Otherwise wait for its stream.
     let caught_up = pending.decoded.as_ref().is_none_or(|decoded| {
         !decoded.media_type.is_animation()
             || decoded.is_fully_loaded()
@@ -2247,11 +1896,9 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
             })
     });
     if !caught_up {
-        // **A decode that has stopped short of the place the picture has played to will never reach
-        // it**, and waiting for it is the picture frozen on the frame the box change found it on — the
-        // answer holds the file's tail and nothing will deliver the places between. It is dropped, its
-        // thread stopped with it, and the run in hand is what the band goes on drawing until a decode
-        // the pin asks for itself lands (see `a_pinned_picture_needs_its_own_run`).
+        // Stream finished without loading the whole file (`stream_has_finished && !is_fully_loaded`) and
+        // still lacks the wanted place: no more frames will arrive. Drop the relayout (Drop sets cancel
+        // and stops the decoded media); the band keeps drawing the run in hand until a later ask.
         if pending
             .decoded
             .as_ref()
@@ -2269,29 +1916,21 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
         return false;
     };
 
-    // A relayout is only an answer while the pin is still standing on the file it was asked for.
-    // A swap that landed first, or a pin that has been closed, leaves it asking a question about
-    // a window that is no longer there, and its frame must not be installed over whatever is
-    // there now — and its frames are told to stop, nobody wanting them.
+    // Stale answer: pin moved to another file or closed (`pinned_path` mismatch). Cancel the media and
+    // return false; Drop stops the decoder. Never install over the current file.
     if pinned_path().as_deref() != Some(pending.path.as_path()) {
         let mut media = media;
         media.cancel_background_work();
         return false;
     }
 
-    // **An answer no bigger than the frame in hand is dropped rather than installed**, and that is
-    // what a box change asks of a picture that plays: the decode is at the file's own pixels (see
-    // `the_scale_a_road_lays_out_at`), so a window taken past those pixels — maximized, or carried to
-    // the other display — asks for frames it already has. Installing them put the picture back to the
-    // place the decode began at and started the file's stream over from there, which is the picture
-    // snapping back a few frames and stalling while the stream decodes its way up again. The band
-    // stretches the frames already playing into the box, which is the answer a resized video is given.
+    // Drop an animated answer no bigger than the frame in hand unless the held run is short: installing
+    // would rewind playback to the decode's start place and restart its stream (`keep_animation_place`),
+    // the snap-back/stall a box change past the file's pixels caused. The band stretches held frames
+    // (`compose_media_into_band`, same answer as resized video).
     //
-    // **A media the pin cannot play as it stands is not the frame in hand, however small it is.** A
-    // run whose decode stopped short holds the file's tail and waits for a frame nothing will
-    // deliver, and one that gave frames back is short of the picture the pin's own room would have
-    // kept: for either of them the answer is the run, size or no size — dropping it is a frozen
-    // picture the decode was asked for to unfreeze (see `a_pinned_picture_needs_its_own_run`).
+    // A short held run (`held_is_short`: stopped short or released frames) cannot continue the file;
+    // install the answer regardless of size (`a_pinned_picture_needs_its_own_run`).
     let adds_nothing = media.media_type.is_animation()
         && !held_is_short
         && held.is_some_and(|(held_width, held_height)| {
@@ -2304,28 +1943,22 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
         return false;
     }
 
-    // **The stop flag is taken away from the relayout here, and that is the whole of what
-    // installing an answer is.** The decode this answer came off holds this very flag as its
-    // stream's stop flag, and the relayout is dropped the moment its answer is taken out of it —
-    // so a flag left standing here is a media told to stop on the tick it was installed, which is
-    // a run that never grows past its startup frames and a picture stuck on the frame the box
-    // change found it on (see `PinRelayout`).
+    // Remove the cancel flag before the relayout is dropped: the same Arc is the installed media's
+    // `stream_cancel`, so leaving it would let Drop stop the stream just installed (run stuck on its
+    // startup frames; see `PinRelayout::cancel`).
     pending.cancel.take();
 
     let media = keep_text_place(media);
     let media = keep_animation_place(media);
-    // The frames this answer carries are frames of the file that can be shown again without walking
-    // it: a hand that comes back to a place it has already been is not walked there twice (see
-    // `pin_scrub`).
+    // Frames of this answer can serve later scrub seeks without re-walking the file (`pin_scrub::remember`).
     if media.media_type.is_animation() {
         pin_scrub::remember(&pending.path, &media.frames);
     }
     let Ok(mut current) = CURRENT_MEDIA.lock() else {
         return false;
     };
-    // A picture a hand paused stays paused across the decode a seek asked for: the answer is a new
-    // media, and the button at the bar's start is a state of the file rather than of the run the
-    // decode happened to land (see `hold_the_picture_itself`).
+    // `paused` is state of the picture/file, not of the replaced media run: carry it across the relayout
+    // decode (`hold_the_picture_itself`; the bar's play/pause state).
     let paused = current.as_ref().is_some_and(|existing| existing.paused);
     let mut media = media;
     media.paused = paused;
@@ -2339,15 +1972,10 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
         .map(|media| (media.current_width(), media.current_height()));
     drop(current);
 
-    // And the run the index reads is the run of the box the window has *now*: a box change is the
-    // same picture drawn at another size, and a run of the size it was is a run to read again (see
-    // `pin_index`). It answers nothing for a picture whose own run holds every place of the file —
-    // which is the ordinary case a resize leaves (see `keep_animation_place`) — and it is the run
-    // a hand reads for one too long to be held whole, which the merged run alone cannot be.
-    //
-    // **A kind that is not one an index is built for is asked nothing, for the reason the install
-    // gives where the same walk is asked of a file being put on the window**: the answer costs a read
-    // of the whole file, and a window being resized over a film is the last place to pay it.
+    // Refresh the pin index at the installed media's current box size: `pin_index::start` no-ops when
+    // the installed run already holds every file place (usual after `merge_the_run`); for runs too
+    // large to hold whole it builds the background index a scrub reads. Skip non-indexed kinds
+    // (`is_an_indexed_picture`): `timeline` reads the whole file, too costly on a resize over a film.
     if let (Some(total), Some(kind), Some(size)) = (
         is_an_indexed_picture(installed_kind)
             .then(|| {
@@ -2363,31 +1991,25 @@ pub(super) fn take_pin_relayout(relayout: &mut Option<PinRelayout>) -> bool {
     true
 }
 
-/// Carry where a page of text was up to — the line its frame starts at, what was selected, and the
-/// size the reader put it to — from the media being replaced onto the one that replaces it.
+/// Carry a pinned text page's reader place across a relayout media replacement: `first_line`,
+/// `selection`, and `options.font_scale_percent` from `CURRENT_MEDIA` onto `media`.
 ///
-/// A pinned text preview is still laid out again on the roads that are not a box — a take-up, and the
-/// walk or step onto another file, which takes one (see `PinRelayoutRoad`) — and each of those
-/// installs a page read from the first line of its document. A box no longer comes through here: the
-/// seat of the box change lays the page out for the new box itself, at the line the reader is on (see
-/// `relayout_text_for_the_box`). So without this a pin stepped onto another document would put the
-/// reader back at the top of it. The place and the selection survive being carried because they are
-/// places in the document rather than points on the screen (see `Selection`), and the size is carried
-/// because it is the reader's own rather than the file's — the next file of a walk is drawn at it
-/// too, and only closing the pin or picking the tray's own `Font Size` row gives it up (see
-/// `step_pinned_text_size` and `redraw_pinned_page`). The rest of the state — the lines, the
-/// scrollbar, what can be reached — belongs to the box the new media was laid out in.
+/// Callers: `take_pin_relayout` (TakeUp road: hover-to-pin, walk/step onto another document). A box
+/// change does not use this: `relayout_text_for_the_box` redraws the same media at the reader's line
+/// and keeps its state (`src/ui/preview_window/pointer.rs`), and `relayout_pinned_media` returns None
+/// for Text `BoxChange`. Without this carry a walked-to document would open at line 0.
+/// UNIT: `first_line`/`selection` are document places (`Selection`), not screen points; the font size
+/// is the reader's own (`step_pinned_text_size`), kept for the next file of a walk and given up only
+/// by closing the pin or the tray's `Font Size` row (`redraw_pinned_page`). Lines/scrollbar fields
+/// belong to the new box and stay from `media`.
 ///
-/// **What is deliberately not carried is the find bar.** A match is a place in the document that was
-/// searched, and the next file of a walk is another document: a bar standing over it at a query it
-/// never searched would say the reader had found something in a file they had not read yet. So the
-/// bar goes with the file it was opened on — the state the new media arrives with has it closed, at
-/// no query and no matches — and only a box change, which is the same document laid out again, keeps
-/// it (see `FindState` and `relayout_text_for_the_box`).
+/// Not carried on purpose: the find bar (`FindState`). A query/matches belong to the document they
+/// were searched in; new media arrives closed/empty. A box change keeps the same media, so
+/// `relayout_text_for_the_box` keeps the find bar.
 ///
-/// It takes the lock itself and is called *before* the one above is taken, for the reason the
-/// deadlock in `pin_media_is_alive` is written down as: a lock this thread already holds is not a
-/// lock it can wait for.
+/// Takes `CURRENT_MEDIA` internally; call before the explicit `CURRENT_MEDIA.lock()` in install
+/// (`std::sync::Mutex` is not reentrant; a lock this thread holds is a deadlock, see
+/// `pin_media_is_alive`).
 pub(super) fn keep_text_place(media: MediaData) -> MediaData {
     let Ok(current) = CURRENT_MEDIA.lock() else {
         return media;
@@ -2408,29 +2030,17 @@ pub(super) fn keep_text_place(media: MediaData) -> MediaData {
     media
 }
 
-/// Carry where a playing animation had got to — the frame it was on, and how much of that frame's
-/// wait it had already served — from the media being replaced onto the one that replaces it.
+/// Carry a playing animation's place and pace across a relayout media replacement: the current file
+/// place (`current_frame_of_file`), elapsed wait served (`last_frame_time.elapsed()`), hand-chosen
+/// pace (`AnimationPlayback::wanted`), merged old frames (`merge_the_run`) and known total frames.
 ///
-/// A decode used to begin every file at its opening frame, so the frame a box change installed was the
-/// animation *started again*: a pin put into another box is the same picture at another size, and the
-/// one thing the resize must not spend for it is where the picture had got to. A decode asked for by a
-/// box change now begins at the place the pin is at (see `pin_media_load`), and what this lands is the
-/// answer — the frame carrying the place, which is the answer's first frame down to a decoder that had
-/// nothing left to decode before it. A frame carries the index it has from the file's first frame
-/// (see `ImageFrame::file_index`), so the place is the same number whatever the decoder began at and
-/// whatever the player has given back behind it: a released window and a file decoded again from its
-/// first frame are the two halves of what a bare index among the frames in hand got wrong.
-///
-/// The clock carries beside the index because a frame's delay is the file's own. The new media arrives
-/// with `last_frame_time` at the instant it was decoded, which would hold the frame the pin is already
-/// showing for one of its delays again — a beat of the animation shown twice — so the wait that frame
-/// has already served is subtracted from it, and the next frame falls due when it would have without
-/// the resize. A frame the new media has not decoded yet is one the tick catches up on as it arrives,
-/// which is the road a streamed animation takes: the playhead is the frame the place names, and the
-/// rest of the file is skipped forward as it lands.
-///
-/// It takes the lock itself and is called *before* the one above is taken, for the reason
-/// `keep_text_place` is.
+/// Only when `media` is an animation and old media has the same `media_type`; otherwise returns
+/// `media` unchanged. Decode resumes at the pin's place (`pin_media_load`); `ImageFrame::file_index`
+/// identifies file places (frames may start mid-file or have released frames, so list index is not a
+/// place). New media starts with `last_frame_time = Instant::now()`; subtracting the served wait keeps
+/// the next frame due when it would have been without the resize (no frame delay shown twice).
+/// `current_frame` becomes the first merged frame with `file_index >= wanted` (or the last frame).
+/// Takes `CURRENT_MEDIA` internally; call before the explicit install lock (`keep_text_place` rule).
 pub(super) fn keep_animation_place(media: MediaData) -> MediaData {
     if !media.media_type.is_animation() {
         return media;
@@ -2446,26 +2056,18 @@ pub(super) fn keep_animation_place(media: MediaData) -> MediaData {
     };
     let wanted = old.current_frame_of_file();
     let served = old.last_frame_time.elapsed();
-    // **How long the file is survives the box change too**, which is what keeps a run that already
-    // holds every place of the file from stopping on its last frame while the pass that sharpens the
-    // file's head is still running: the answer's own decode may not have read the file to its end yet
-    // (see `known_frame_count` and `has_all_file_frames`).
+    // Preserve known file length: keeps a run already holding every file place from stopping on its
+    // last frame while the head-sharpening pass runs (`known_frame_count`, `has_all_file_frames`).
     let known_total = old.known_frame_count();
 
     let mut media = media;
-    // The pace a hand asked for travels with the place: a decode begun at a frame a hand chose is
-    // the same picture at the same pace, and a picture put back to its file's own pace on every
-    // scrub would be a slider that did nothing but snap (see `AnimationPlayback`).
+    // Carry the hand-chosen pace (`AnimationPlayback::wanted`): resetting to the file's pace on every
+    // scrubbed relayout would make the FPS control snap back.
     media.animation.wanted = old.animation.wanted;
-    // **The whole of the run the pin was playing survives the box change**, and the answer's own
-    // startup frames take the places in it they name. A decode asked for by a box change answers
-    // `ANIMATION_STARTUP_FRAMES` frames from the place the pin was at, which is a picture whose run
-    // begins four frames past where the file does and stops there until the rest arrives: a hand on
-    // the track then finds no frame for every place the file has but that little run does not, and
-    // the playhead put down on one of them names a place the run no longer holds. Held instead, the
-    // old frames are still the file's positions — the same file, the same order, another size — and
-    // the frames that arrive at this size take their places in it
-    // (see `MediaData::sync_shared_frames`).
+    // Merge the run the pin was playing with the answer's startup frames by `file_index`: old frames
+    // stay at places the answer lacks, answer frames replace matching places, sorted by `file_index`
+    // (`merge_the_run`, `MediaData::sync_shared_frames`). Without it the run starts at the resumed
+    // place with only `ANIMATION_STARTUP_FRAMES` frames and a scrub finds holes.
     merge_the_run(&mut media, &old.frames);
     media.known_total_frames = media.known_total_frames.or(known_total);
     media.current_frame = wanted.map_or(0, |wanted| {
@@ -2481,16 +2083,14 @@ pub(super) fn keep_animation_place(media: MediaData) -> MediaData {
     media
 }
 
-/// Hold the run the pin was playing around the answer a box change brought, and point the answer at
-/// the place inside it.
+/// Merge the run the pin was playing (`old`) around the relayout answer's `media.frames` by
+/// `file_index`, sorted by place.
 ///
-/// **A frame carries the place it has in the file and not its place in the list** (see
-/// `ImageFrame::file_index`), which is what lets one file's run be put together out of two decodes:
-/// the answer's frames are the file at the box the window now has, and the run it is put into is the
-/// same file at the box it had. What is kept is the finer of the two at every place — a frame drawn
-/// for a box the window has is the one the window is drawn at, and a frame drawn for the box before
-/// it is a picture of the size the window is no longer — and the playhead is left naming the place it
-/// was, rather than whichever of the two lists it happens to have landed among.
+/// CONTRACT: answer frames replace old frames with the same `file_index`; old frames stay at places
+/// the answer does not have. Duplicate old `file_index` is skipped. Caller sets `current_frame`
+/// afterward (`keep_animation_place`).
+/// GOTCHA: returns early when either side is empty, leaving `media.frames` as-is (does not retain
+/// `old` when the answer had no frames).
 fn merge_the_run(media: &mut MediaData, old: &[Arc<ImageFrame>]) {
     if old.is_empty() || media.frames.is_empty() {
         return;
@@ -2519,22 +2119,20 @@ fn merge_the_run(media: &mut MediaData, old: &[Arc<ImageFrame>]) {
     media.frames = frames;
 }
 
-/// How long one press is answered for.
+/// Cold-pin press debounce window, UNIT: ms. `take_the_cold_pins_file` drops a second take within
+/// this duration of the previous one.
 ///
-/// A press count the loop drains is a hook's, and a hook may write it twice for one hand — a key and the
-/// button bound beside it, or one edge read on two ticks — which would be two take-ups of one file: the
-/// window the first put up ended and another built in its place. It is shorter than any wait the loop has
-/// between two ticks, so a second press a hand really made is always a second press.
-///
-/// shortcut: a tick slower than this that read the same press bit twice would raise a second window; the
-/// waits it is compared against are `STATIC_PIN_WAIT_MS` and `PIN_TRANSPORT_REPAINT_MS`.
+/// WHY: the hook may count/publish one hand's press twice (key plus bound button, or one edge read on
+/// two ticks), which would raise two windows/loads for one press; a real second press is far slower.
+/// GOTCHA: 20 ms is not below every loop wait: `FRAME_WAIT_MS` is 16 ms (`src/ui/preview_window/tick.rs`);
+/// `STATIC_PIN_WAIT_MS` is 50 ms and `PIN_TRANSPORT_REPAINT_MS` is 250 ms.
 const A_COLD_PIN_PRESS_IS_ANSWERED_FOR: Duration = Duration::from_millis(20);
 
-/// The file a cold pin press named, taken from what the Explorer hook published: `None` where the press
-/// named nothing, or where this same press has already been answered.
-///
-/// It is taken rather than read, which is the whole of what makes the answer the press's (see
-/// `crate::app::seam::take_the_pointer_file`).
+/// Take the file a cold pin press named from the Explorer hook's published pointer path.
+/// Destructive (`crate::app::seam::take_the_pointer_file`): `None` when no path was published, or
+/// when this press was already answered within `A_COLD_PIN_PRESS_IS_ANSWERED_FOR` (debounce
+/// timestamp in `PIN_INSTALL_STATE.cold_pin_answered`).
+/// GOTCHA: the pointer path is taken before the debounce check, so a debounced duplicate consumes it.
 pub(super) fn take_the_cold_pins_file() -> Option<PathBuf> {
     let path = crate::app::seam::take_the_pointer_file()?;
 
@@ -2558,29 +2156,33 @@ pub(super) fn take_the_cold_pins_file() -> Option<PathBuf> {
     Some(path)
 }
 
-/// Whether a press of the pin key over a file is one that raises a window at all: it is, where no pin stands.
-///
-/// A pin that is up — standing, or put away as its bubble — is the window the press is about, and what a
-/// second press over it is owed is the answer every press over a standing pin gets rather than a second
-/// window built over the first (see `take_up_a_cold_pin` and the key's own arm in `event_loop`).
+/// Whether a cold pin press may raise a window: only when `!pinned()` (no pin standing or collapsed
+/// into its bubble). With a pin up the press belongs to it; see `take_up_a_cold_pin` and the
+/// `PinCold` arm in `src/ui/preview_window/event_loop.rs`.
 pub(super) fn a_cold_press_raises_a_window() -> bool {
     !pinned()
 }
 
-/// **A file the pin key names with nothing on screen to take up is the pin arriving on it**, and the box it
-/// arrives at is the pin's own, because there is no hover to have measured one.
+/// Take the pin up cold on `path`: no hover preview stands, so the pin is built whole at its own box
+/// (pin layout rules, not hover placement).
 ///
-/// `Preview Enabled` off is a run where no preview is ever raised, and `Pin Mode` is a setting of its own:
-/// the pin key pressed in one names the file under the hand, and what the user asked for is a window of it.
-/// The hover cannot be that window — it is the one thing the setting turned off — so nothing of it is sized,
-/// placed or painted: the box comes out of `a_cold_pins_box`, which is the rule every other take-up and swap
-/// is laid out by.
+/// Applies when `Preview Mode → Pin Mode Only` (hover gate off, `preview_enabled` false) or a press
+/// has no hover to take up: the pin key names the file under the hand and the user asked for a pin.
+/// Nothing of a hover is sized/placed/painted; the box comes from `a_cold_pins_box_of` (`pinned_room`
+/// plus `pin_update_box`, same rules as swaps).
 ///
-/// **Only a settled box raises a window.** A file an engine, a read or a probe still owes a box to is the
-/// wait, and the pin comes up where that answer lands (see `take_a_cold_pins_answer`): a window built around
-/// the wait's own box is a window the spinner's size, which is neither the file's shape nor its `Scaling`
-/// row. A file nothing here draws — no kind for it, or a kind whose engine this machine has not got — is a
-/// press on something nothing can show: no window, no cross (see `a_cold_pins_file_is_owed`).
+/// CONTRACT: only a settled box raises a window (`a_cold_pins_shape` requires `ColdPinOwed::TheFile`).
+/// `TheBox`/`Nothing` returns `None` without building a window (and clears any noted next-pin document
+/// mode); callers observe the wait through `waiting` (`pin_cold_wait`) and retry via
+/// `take_a_cold_pins_answer`. On success installs `CURRENT_MEDIA` (engine media from
+/// `pinned_engine_media` or `create_loading_media_of_kind`), takes the pin up with
+/// `take_up_pinned_window_with_facts`, shows it (`hold_the_band_for_the_arrival` before
+/// `show_pinned_window`), publishes the pointer hold and notes the file in flight and as a pick.
+///
+/// # Safety
+/// `hwnd` must be a live preview/pin window owned by the calling preview-loop thread; mutates global
+/// pin/`CURRENT_MEDIA` state and performs Win32 calls on `hwnd` (`pin_set_focusable`,
+/// `show_pinned_window`, `publish_pointer_hold`).
 pub(super) unsafe fn take_up_a_cold_pin(
     hwnd: HWND,
     path: &Path,
@@ -2596,8 +2198,7 @@ pub(super) unsafe fn take_up_a_cold_pin(
 
     let measured = media_dimensions_of(&hover, path, bounds, dpi, screen_height);
 
-    // What the file is owed, asked before anything is built: a box to wait for is no window at all, and
-    // nothing here draws it is the press that answers nothing (see `a_cold_pins_file_is_owed`).
+    // Decide what the file is owed before building anything: `TheBox` and `Nothing` both raise no window.
     let owed = a_cold_pins_file_is_owed_of(&hover, generation, room, measured, waiting);
 
     note_pin_trace!(
@@ -2611,15 +2212,10 @@ pub(super) unsafe fn take_up_a_cold_pin(
             .unwrap_or_else(|| "-".to_string())
     );
 
-    // A file still owed its box, and a file nothing here draws, are both the press that raises no window.
-    //
-    // The mode a repin noted for this take-up is given back on this refusal, here where the
-    // refusal is decided: no window is built, so no `begin_a_take_up` (inside
-    // `take_up_pinned_window_with_facts` below) ever takes it, and a note left standing
-    // would be taken by the next pin this process takes up — an ordinary pin coming up in
-    // a mode nobody asked for (see `clear_the_next_pins_document_mode`). The `PinCold`
-    // arm gives it back on the same refusal for its own road; the two clears are one
-    // answer, and this one also covers the cold-wait answer that calls here.
+    // Refusal (no shape): give back any document mode a repin noted for this take-up. No window is
+    // built, so the `begin_a_take_up` inside `take_up_pinned_window_with_facts` never consumes it; a
+    // leftover would apply to the next unrelated pin (`clear_the_next_pins_document_mode`). The
+    // `PinCold` arm clears on its own refusal; this also covers the cold-wait answer path.
     let Some(shape) = a_cold_pins_shape(measured, owed) else {
         clear_the_next_pins_document_mode();
         return None;
@@ -2638,15 +2234,12 @@ pub(super) unsafe fn take_up_a_cold_pin(
         shape.1
     );
 
-    // **A window of the engine's is the media's own, and a hover hands that kind over with the slot empty.**
-    // A pin taken up cold has no hover to have done it, and a pin with no media behind it is one the liveness
-    // read takes straight back down (see `pin_media_is_alive` and `pinned_engine_media`).
-    //
-    // Every other kind is stood in by a frame of this app's own carrying the file's kind and nothing of the
-    // file, so the take-up below asks its chrome — the caption, the bar, the band — of the file rather than
-    // of a spinner, and the arc turns in that band until the load lands (see
-    // `create_loading_media_of_kind` and `take_up_pinned_window`). The slot is written whole: what it held
-    // was the last hover's, and the box just measured is this file's.
+    // Engine-drawn kinds (SVG/HTML/font) have no frames: `pinned_engine_media` supplies their
+    // kind-only media here (same fallback a hover take-up makes,
+    // `src/ui/preview_window/event_loop.rs`); an empty/other slot would fail `pin_media_is_alive` and
+    // close the pin. Other kinds get `create_loading_media_of_kind` (arc frame carrying the anticipated
+    // kind; opaque fill when the kind is Some) so take-up reads this file's chrome until the load
+    // lands. Slot is overwritten whole: it held the previous hover's media.
     let stand_in = match pinned_engine_media(path) {
         Some(engine) => engine,
         None => create_loading_media_of_kind(
@@ -2667,29 +2260,28 @@ pub(super) unsafe fn take_up_a_cold_pin(
     arm_pin_to_the_front();
     pin_taskbar::refresh_pin_taskbar_title();
 
-    // A pin comes up under a pointer that may be anywhere, and it holds no keyboard until the hand presses
-    // it — the rule every take-up keeps (see `pin_set_focusable`).
+    // Make the loop's preview window activatable so a click can focus the pin (`pin_set_focusable`
+    // removes `WS_EX_NOACTIVATE`); it does not take focus until the hand presses it. A pin in its own
+    // window (`pin_is_its_own_window`) is already activatable (`src/ui/preview_window/pin_real_window.rs`).
     if !pin_is_its_own_window() {
         pin_set_focusable(hwnd, true);
     }
 
-    // The engine's own window is placed in the pin's band, which is the road that draws it (see
-    // `place_pinned_siblings`).
+    // Siblings (engine/player/host windows) are placed in the pin's band
+    // (`place_pinned_siblings`).
     //
-    // The window comes up at the press, on the stand-in above: opaque and arc-carrying for the
-    // kinds this app draws (see `create_loading_media_of_kind`), and held by `show_pinned_window`
-    // itself where an engine's page is the picture, until the page is on the screen. The load's
-    // install then swaps the real frame in — the press is answered at once, and at no point is
-    // the backdrop standing where the file belongs.
+    // The window comes up at the press on the stand-in: arc frame for app-drawn kinds
+    // (`create_loading_media_of_kind`); for an engine page `show_pinned_window` itself holds until the
+    // page is on screen (`the_pins_page_is_on_the_screen`). PinLoad/install swaps the real frame in.
     //
-    // **The arrival's band is held before the show.** `show_pinned_window` places the window in the
-    // band `band_place` names, and a hold taken only after it would leave the stand-in's first
-    // placement in the ordinary band — under the listing the press was made in — and raise it only
-    // once the show had returned (see `hold_the_band_for_the_arrival` and `note_the_pin_arrived`).
+    // ORDER: hold the arrival band before showing. `show_pinned_window` places the window in
+    // `band_place()`, which reads `PIN_BAND_HELD`; a hold taken after the show would leave the
+    // stand-in's first placement in the ordinary band, then raise it only later
+    // (`hold_the_band_for_the_arrival`, `note_the_pin_arrived`).
     hold_the_band_for_the_arrival();
     show_pinned_window(hwnd);
-    // A film adopted cold is told whose setting governs its window now, as a hover's is
-    // (see `settle_pinned_mpv_ontop`).
+    // Tell an adopted mpv whose setting governs its pin window now, as on a hover
+    // (`settle_pinned_mpv_ontop`).
     settle_pinned_mpv_ontop();
     place_pinned_siblings();
     publish_pointer_hold(pinned_window());
@@ -2700,9 +2292,8 @@ pub(super) unsafe fn take_up_a_cold_pin(
     Some(())
 }
 
-/// The shape a cold pin's file is taken up at, and nothing where it has no box to be taken up at: a box still
-/// being read, probed or drawn for, and a file nothing here draws, are both the press that raises no window
-/// (see `take_up_a_cold_pin`).
+/// Cold pin shape: `Some(measured)` only when `owed == ColdPinOwed::TheFile`; `None` for `TheBox` or
+/// `Nothing`, which raise no window (see `take_up_a_cold_pin`).
 pub(super) fn a_cold_pins_shape(
     measured: Option<(u32, u32)>,
     owed: ColdPinOwed,
@@ -2710,18 +2301,7 @@ pub(super) fn a_cold_pins_shape(
     measured.filter(|_| owed == ColdPinOwed::TheFile)
 }
 
-/// The box a cold pin's file is taken up at: the pin's own rule, and never the hover's.
-///
-/// A pin has the whole display to stand in rather than the wedge beside the hand, and what it gives the file
-/// is the work area with its own chrome taken off it (see `pinned_room`) and the file fitted into that at the
-/// share its kind's `Scaling` row names (see `effective_preview_scale`, which is the share a fresh take-up is
-/// given). A kind that holds no shape of its own — a page of text, a listing, a sound's card — is laid out
-/// in that room and centred on it, exactly as the `keeps-its-box` arm of a swap does (see
-/// `pin_update_content`); every other file is fitted into the room by `pin_update_box`.
-///
-/// The chrome is asked of the file's own kind (see `a_cold_pins_kind_of`), which is the whole of what makes a
-/// film's box a band short and a picture's not: a take-up's own chrome is read off `CURRENT_MEDIA`, which is
-/// the stand-in this box is measured for.
+/// Test wrapper: `a_cold_pins_box_of` on freshly read `HoverFacts`.
 #[cfg(test)]
 pub(super) fn a_cold_pins_box(
     path: &Path,
@@ -2732,6 +2312,15 @@ pub(super) fn a_cold_pins_box(
     a_cold_pins_box_of(&HoverFacts::read(path), shape, bounds, dpi)
 }
 
+/// Box a cold pin's file is taken up at: pin layout rule, not a hover placement.
+///
+/// `bounds` is the work area at the press/cursor display; room = `pinned_room` with chrome anticipated
+/// from `a_cold_pins_kind_of(hover)` (`pin_transport_kind`, `pin_overlay_chrome` with
+/// `the_take_ups_document_mode`, `pinned_caption_height`). `CURRENT_MEDIA` is not yet the stand-in
+/// here; the take-up later reads chrome from that stand-in, built with the same anticipated kind.
+/// Scale = `effective_preview_scale_of(hover, hover.scales)`; fits `shape` via `pin_update_box`. Kinds
+/// with `pin_keeps_its_box_of` (Text, Archive/Peazip listing, Audio card) are re-centred in the room at
+/// their fitted size (`centred_at`, matching `pin_update_content`).
 pub(super) fn a_cold_pins_box_of(
     hover: &HoverFacts,
     shape: (u32, u32),
@@ -2742,10 +2331,10 @@ pub(super) fn a_cold_pins_box_of(
     let kind = a_cold_pins_kind_of(hover);
     let page_runs = matches!(kind, Some(MediaType::EngineSvg | MediaType::EngineFont))
         && webview_preview::page_runs(path);
-    // The mode the take-up this box is measured for will start in: a cold pin's own take-up has
-    // not written `PIN_DOCUMENT_FULL` yet, so the answer is the next take-up's rather than a
-    // standing pin's (see `the_take_ups_document_mode`). A Preview Mode PDF is a shaped page while
-    // a Full Mode one is Chromium's viewer, and its room is chromed in bands accordingly.
+    // Anticipated document mode: a cold pin has not written PIN_DOCUMENT_FULL yet, so ask the next
+    // take-up's mode (`the_take_ups_document_mode`; no pin stands -> next take-up's). Full-mode Pdf is
+    // Free (chrome in bands, room minus caption); preview-mode Pdf is Shaped (chrome overlays, room =
+    // whole bounds).
     let document_is_full = the_take_ups_document_mode();
     let room = pinned_room(
         bounds,
@@ -2767,15 +2356,14 @@ pub(super) fn a_cold_pins_box_of(
     laid_out
 }
 
-/// The kind of media a cold pin's file will be drawn as, anticipated from the file itself: what a router
-/// refuses to name is answered with nothing, which is the spinner this app stands in with its default share
-/// and its no-chrome band.
+/// Anticipated `MediaType` of a cold pin's file, from `HoverFacts`/router without decoding: the
+/// stand-in kind for `create_loading_media_of_kind` and the chrome basis for `a_cold_pins_box_of`.
 ///
-/// It exists because **the take-up's chrome is read off the slot**, and a cold pin has no hover to have filled
-/// it (see `take_up_pinned_window`): a film put up with a spinner in the slot is a film with a caption and no
-/// transport bar, and a film's box is measured a bar's rows too tall for it. The kind named here is the
-/// stand-in's, and the ordinary `install_pinned_media` renews the pin with the media the loader really
-/// answered — so a wrong anticipation costs one take-up's chrome and is put right a tick later.
+/// `None` when `pinned_engine_media(path)` supplies engine media directly (Vector/Text/Fonts), when
+/// `hover.routed_kind()` is `None`, or when Fonts cannot be drawn by the engine (`engine_kind_of`
+/// None). The stand-in kind matters because take-up reads chrome from `CURRENT_MEDIA`, not the path;
+/// a wrong/absent kind measures the wrong room. `install_pinned_media` replaces the stand-in with the
+/// loader's real media, so a wrong anticipation costs one take-up's chrome.
 pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
     let path = hover.probe.path();
     if pinned_engine_media(path).is_some() {
@@ -2784,28 +2372,23 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
 
     let routed = hover.routed_kind()?;
 
-    // A picture that plays is the one kind a name cannot settle, and the goods are only worth the read when
-    // two shares differ at all (see `animated_scale_for`).
+    // Only read bytes when picture scales differ (`animated_scale_for` returns `Some` only if
+    // `scales.animated != scales.picture` and `image_is_animated`); the name cannot settle animation.
     if routed == PreviewType::Images && animated_scale_for(path, hover.scales).is_some() {
         return Some(MediaType::AnimatedGif);
     }
 
-    // A file the browser draws is the engine's kind, and the pin reads it the way a hover's handover leaves
-    // it (see `engine_kind_of`).
+    // Browser-drawn file: same engine-kind predicate as the hover handover (`engine_kind_of`).
     match engine_kind_of(path) {
         Some(PreviewType::Vector) | Some(PreviewType::Text) => return Some(MediaType::EngineSvg),
         Some(PreviewType::Fonts) => return Some(MediaType::EngineFont),
         _ => {}
     }
 
-    // A document or a book already converted whole is a page pin the load will answer with the
-    // kind alone (see `load_media_of_kind`), so the stand-in anticipates that kind rather than
-    // the engine's raster it will never carry: Full Mode off, or nothing converted yet, keeps
-    // the anticipation the match below names. A document whose whole conversion is still owed
-    // (see `pdf_viewer::whole_pdf_is_owed`) anticipates it too: the window rose on its first
-    // page, the load behind it waits for the whole document, and the band the document holds
-    // is the one the arc turns in meanwhile — a stand-in of the raster kind would be corrected
-    // at the swap either way, and the document's frame is the truer wait.
+    // Full-mode Document/Libre/Calibre: anticipate Pdf when a whole PDF exists (`viewer_pdf_for`) or is
+    // owed (`whole_pdf_is_owed`); the pin will be Chromium-drawn with kind-only media (not the engine
+    // raster) and the arc turns in the document's band while `wait_for_the_whole_document` waits.
+    // Preview mode or no whole owed falls through to the match below.
     if matches!(
         routed,
         PreviewType::Document | PreviewType::Libre | PreviewType::Calibre
@@ -2839,8 +2422,8 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
         PreviewType::Design => MediaType::Design,
         PreviewType::Vector => MediaType::Vector,
         PreviewType::Models => MediaType::Model,
-        // A specimen is the engine's on every road, and `engine_kind_of` above has already answered
-        // for every machine that draws one: a font this app will not draw is one nothing here draws.
+        // Fonts: `engine_kind_of` above returned `EngineFont` when the engine draws it; a font this
+        // machine cannot draw reaches here -> `None` (nothing here draws it).
         PreviewType::Fonts => return None,
         PreviewType::Images => {
             if dds_image::is_dds_file(path) {
@@ -2852,21 +2435,8 @@ pub(super) fn a_cold_pins_kind_of(hover: &HoverFacts) -> Option<MediaType> {
     })
 }
 
-///
-/// **It is a decision about the file rather than about the pin**, which is the whole of why it can be asked
-/// before there is a window: the box it measures is the file's own, wherever the pin would stand it (see
-/// `a_cold_pins_box`), so what is left is what the file owes — an engine's page, picture or listing
-/// (`page_is_on_the_way`, asked here through the same `request_engine_render` a hover uses), a video nothing
-/// has probed (`video_probe_due`), and a box whose read the measure has just started (`measure_waiting`).
-///
-/// `measured` is the box the measure came out at, and nothing at all is the one answer no reader of this
-/// app's can improve on: a file nothing here measures is a file nothing here draws.
-///
-/// `waiting` is the file the pin is standing on and has nothing of yet. It is written where something really
-/// is coming and left alone where nothing is — and a page the ask answers nothing for is the one case no
-/// reader of this app's can improve on: the tier is not installed or the kind's row is switched off, so
-/// nothing else here draws the file and the press is the no-window-no-cross a folder gets (see the hover's
-/// own `requested.is_none` arm).
+/// Path-based entry for a cold pin's file decision: reads `HoverFacts` and delegates to
+/// `a_cold_pins_file_is_owed_of`. Callers: `take_a_cold_pins_answer`, tests.
 pub(super) fn a_cold_pins_file_is_owed(
     path: &Path,
     generation: u64,
@@ -2881,6 +2451,19 @@ pub(super) fn a_cold_pins_file_is_owed(
     a_cold_pins_file_is_owed_of(&HoverFacts::read(path), generation, room, measured, waiting)
 }
 
+/// Decide what a cold pin's file is owed before a window exists: a file to load (`TheFile`), a box
+/// (`TheBox`), or nothing here can draw (`Nothing`), and record/clear the wait in `waiting`.
+///
+/// A file decision, not a pin decision: works before a window; `page_is_on_the_way` asks engine
+/// rendering (`request_engine_render`, same call a hover load makes), `video_probe_due` starts
+/// `spawn_video_probe`, `measure_waiting` reports a running measurement.
+/// ORDER: when `waiting == Some(path)` (this file's wait is already out) no probe/render request is
+/// repeated; a fresh ask has `waiting != Some(path)`. A page counts as owed when
+/// `paging && (asked || waiting == Some(path))`.
+/// `measured == None` -> `Nothing`, clears `waiting`. Otherwise `TheBox` for unprobed/reading/owing
+/// page; `paging` with no request taken -> `Nothing`; else `TheFile`. `waiting`: cleared for
+/// `TheFile`, set to `Some(path)` for every other outcome (including `Nothing` when `measured` was
+/// `Some`).
 pub(super) fn a_cold_pins_file_is_owed_of(
     hover: &HoverFacts,
     generation: u64,
@@ -2889,9 +2472,7 @@ pub(super) fn a_cold_pins_file_is_owed_of(
     waiting: &mut Option<PathBuf>,
 ) -> ColdPinOwed {
     let path = hover.probe.path();
-    // **No box is no window**, whatever the file is: a measure is what lays a preview out to stand a window
-    // in, and a file it measured nothing of — a name no list claims, a kind switched off, a reader with no
-    // box for the file — is the press on something nothing can show (see `take_up_a_cold_pin`).
+    // No measured box: `Nothing`, and clear waiting (no window can be built from no shape).
     if measured.is_none() {
         *waiting = None;
         return ColdPinOwed::Nothing;
@@ -2901,17 +2482,16 @@ pub(super) fn a_cold_pins_file_is_owed_of(
     let paging = page_is_on_the_way(path);
     let reading = measure_waiting(path);
 
-    // **Asked once per file while the wait is out**: a re-plan after every answer would ask the same engine
-    // for the same page again, which is a second launch for work already running. A fresh press — `waiting`
-    // naming no file — is the ask.
+    // Ask once per cold wait: skip probe/render requests while waiting already names this file, so
+    // answers do not relaunch work already running. A fresh press (waiting None/other) asks.
     let mut asked = false;
     if waiting.as_deref() != Some(path) {
         if unprobed {
             spawn_video_probe(path.to_path_buf(), generation);
         }
         if paging {
-            // Which reader owes the file its page is the router's answer, and the ask is the same call a
-            // hover makes at the moment its preview is raised (see `request_engine_render`).
+            // Router names the reader that owes the page; same request call a hover load makes
+            // (`request_engine_render`).
             asked = request_engine_render(path, generation, room).is_some();
         }
         note_pin_trace!(
@@ -2923,17 +2503,14 @@ pub(super) fn a_cold_pins_file_is_owed_of(
         );
     }
 
-    // **What a page already being written for is a wait, whichever reader is writing it.** `asked` is the
-    // ask this call made; where the wait is already out, the ask is the one that found it out — a file in
-    // `waiting` is one an engine has been asked for (see `take_up_a_cold_pin`).
+    // Page owed if this call asked it or the wait was already recorded for this path.
     let owing_a_page = paging && (asked || waiting.as_deref() == Some(path));
 
     let owed = if unprobed || reading || owing_a_page {
         ColdPinOwed::TheBox
     } else if paging {
-        // A page nothing here writes: a tier this machine has not got, or a kind whose row is switched off.
-        // No reader of this app's drew the file either, so nothing is coming and no window belongs over it —
-        // which is the answer the hover comes down on too (see `page_is_on_the_way`).
+        // Page routed but request took nothing (no installed reader / kind row off / not due): nothing is
+        // coming, so the cold press builds no window (`a_cold_pins_shape` in `take_up_a_cold_pin`).
         ColdPinOwed::Nothing
     } else {
         ColdPinOwed::TheFile
@@ -2953,26 +2530,24 @@ pub(super) fn a_cold_pins_file_is_owed_of(
     owed
 }
 
-/// What a cold pin's file is owed, in the three answers the window is built around: a file to load, a box
-/// to wait for, or nothing here can show.
+/// What a cold pin's file is owed, decided before a window exists (`a_cold_pins_file_is_owed_of`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ColdPinOwed {
-    /// Everything the file was owed for its box is in hand: it is loaded for the box the take-up gave it,
-    /// and every video and sound gets its player from the swap that follows (see `swap_pinned_media`).
+    /// Box in hand: take up the pin on a stand-in and start `PinLoad` (`a_cold_pins_plan`); video/audio
+    /// players start from the swap that follows (`swap_pinned_media`).
     TheFile,
-    /// An engine, a read or a probe still owes the file its box: the window stands on a stand-in until the
-    /// answer lands.
+    /// A measure, video probe or engine page still owes the box: no window yet; `waiting` holds the path
+    /// and the loop watches `pin_cold_wait` / answers through `take_a_cold_pins_answer`.
     TheBox,
-    /// Nothing here draws the file and nothing is coming for it: no window at all (see `take_up_a_cold_pin`).
+    /// Nothing draws the file and nothing is coming: no window, no failure cross (`take_up_a_cold_pin`).
     Nothing,
 }
 
-/// The plan a file whose box is in hand is loaded with, and nothing where there is no plan to be made.
-///
-/// The plan is the cold one — the plan a pick of that same file is given, with the refusal of the file on
-/// screen left out (see `plan_the_pin_file`). It is asked only once the pin is up on the file, because a plan
-/// for a file still waiting is the wait itself (see `pin_swap_awaits`), and it is asked of the pin by name
-/// rather than with `PinUpdate`, which is the road a hover's own message takes.
+/// Load plan for a cold pin whose box is in hand (`Some(PinUpdate)`), or `None` when the cold plan is
+/// `Awaiting`/absent.
+/// Uses `pin_cold_update_plan` (`plan_the_pin_file(path, false)`): a pick's plan without refusing the
+/// file already on screen (the cold pin already stands on its stand-in). Called after take-up installed
+/// the pin; `PinLoad::start` consumes the update.
 pub(super) fn a_cold_pins_plan(path: &Path) -> Option<PinUpdate> {
     match pin_cold_update_plan(&path.to_path_buf()) {
         Some(PinPlan::Show(update)) => Some(update),
@@ -2980,24 +2555,13 @@ pub(super) fn a_cold_pins_plan(path: &Path) -> Option<PinUpdate> {
     }
 }
 
-/// The answer whatever owed a cold pin's file its box has given, which is the pin arriving where the file really
-/// has a box.
+/// Outcome of a cold-wait answer (`take_a_cold_pins_answer`).
 ///
-/// `NotThisFiles` is an answer that was not this file's, and the caller goes on to treat it as a hover's.
-/// Otherwise the file is asked what it still owes — the same question the press asked (see
-/// `a_cold_pins_file_is_owed`), of the box the measure now answers with — and what comes of it is one of three
-/// things: still a wait, so nothing is built and the wait goes on; nothing here draws the file, so nothing is
-/// built either; or a box is in hand, and **the pin is taken up at it** and loaded for it on the next tick (see
-/// `take_up_a_cold_pin` and `PinLoad`).
-///
-/// **Nothing was stood up while the wait was out**, so what this raises is the pin's first window and never a
-/// second one over a wait's own: a press answered here is a press over nothing, which is what
-/// `a_cold_press_raises_a_window` says, and a press that raised a window some other way is left alone rather
-/// than built over.
-///
-/// The answer says whether it was this file's and whether it actually raised a window, so the loop can hold
-/// the band for an arrival that came off the wait as it does for one the press raised directly (see
-/// `note_the_pin_arrived`).
+/// `NotThisFiles`: `waiting` does not name this path; state untouched (caller leaves the answer to
+/// hover handling, e.g. `note_a_page_ready`).
+/// `Answered`: this file's wait was handled without a window (`!ok`, `TheBox`, `Nothing`, or a pin is
+/// already up).
+/// `Raised`: take-up built a pin; `answer_a_cold_wait` calls `note_the_pin_arrived` for the arrival.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ColdPinAnswer {
     NotThisFiles,
@@ -3015,6 +2579,16 @@ impl ColdPinAnswer {
     }
 }
 
+/// Handle a wait answer for a cold pin: `path` was waiting (`waiting == Some(path)`), with `ok` from
+/// the engine/measure/probe. Returns `NotThisFiles` without touching state when `waiting` names
+/// another path.
+///
+/// `!ok`: clears `waiting`; if a pin is up queues `end_pin_state(Reason::MediaGone)`; returns
+/// `Answered`. `ok`: reads the display at the cursor (`cursor_screen_point` fallback `(0, 0)`,
+/// `work_area_at`, `dpi_at`, `screen_height_at`), measures `media_dimensions(path)`, re-asks
+/// `a_cold_pins_file_is_owed(path, ...)`: `TheBox`/`Nothing` -> `Answered`; `TheFile` with
+/// `a_cold_press_raises_a_window()` -> `take_up_a_cold_pin(hwnd, path, at, generation, ...)` and
+/// `PinLoad::start` from `a_cold_pins_plan`, returning `Raised`; a pin already up -> `Answered`.
 pub(super) fn take_a_cold_pins_answer(
     hwnd: HWND,
     path: &Path,
@@ -3029,9 +2603,8 @@ pub(super) fn take_a_cold_pins_answer(
     }
 
     if !ok {
-        // An engine or a reader that turned the file down is the wait answered with nothing: no window is
-        // built for a file nothing here draws, and one a press raised some other way goes rather than turning
-        // an arc over an answered question (see `Reason::MediaGone`).
+        // Reader refused the file: clear the wait. A standing pin is ended with MediaGone rather than
+        // left showing an arc over an answered question (`Reason::MediaGone`).
         *waiting = None;
         if pinned() {
             *request = Some(end_pin_state(Reason::MediaGone));
@@ -3039,8 +2612,9 @@ pub(super) fn take_a_cold_pins_answer(
         return ColdPinAnswer::Answered;
     }
 
-    // The display the pin is taken up on, read the way the press read it: a point under the hand is the
-    // display's, and its room and its scale are what the file is laid out in (see `a_cold_pins_box`).
+    // Read the display at the current cursor (fallback point `(0, 0)`) with the same display helpers a
+    // cold press uses (`a_cold_pins_box_of`): work area/DPI/screen height feed `media_dimensions` and
+    // `a_cold_pins_file_is_owed`.
     let at = cursor_screen_point().unwrap_or_default();
     let bounds = work_area_at(at.0, at.1);
     let shape = media_dimensions(
@@ -3051,8 +2625,8 @@ pub(super) fn take_a_cold_pins_answer(
     );
 
     match a_cold_pins_file_is_owed(path, generation, bounds.room(), shape, waiting) {
-        // A second reader still owes its box, and the wait the loop watches for is already out (see
-        // `pin_cold_wait`).
+        // Another owner still owes the box; `a_cold_pins_file_is_owed` kept `waiting = Some(path)`, so
+        // the loop keeps polling `pin_cold_wait`.
         ColdPinOwed::TheBox => ColdPinAnswer::Answered,
         ColdPinOwed::Nothing => {
             if pinned() {
@@ -3061,16 +2635,15 @@ pub(super) fn take_a_cold_pins_answer(
             ColdPinAnswer::Answered
         }
         ColdPinOwed::TheFile => {
-            // A window that is already up is taken up by nothing: the take-up is the pin arriving, and one a
-            // press raised some other way while the wait was out is shown the file it has (see
-            // `a_cold_press_raises_a_window`).
+            // Only a press with no pin up takes up a cold pin (`a_cold_press_raises_a_window`); a pin
+            // already up is left as is.
             let raised_window = a_cold_press_raises_a_window().then(|| {
-                // Safety: the take-up is the loop's own and answers the window this message arrived with.
+                // SAFETY: `hwnd` is the loop's live preview window and this runs on the loop thread;
+                // `take_up_a_cold_pin` mutates loop pin state and calls Win32 on `hwnd`.
                 unsafe { take_up_a_cold_pin(hwnd, path, at, generation, bounds.room(), waiting) }
             });
 
-            // What is loaded next is for the box the take-up just installed, and the plan is the one a swap
-            // begins with (see `a_cold_pins_plan`).
+            // Take-up installed the pin at its box; start loading the file for that box with the cold plan.
             if matches!(raised_window, Some(Some(()))) {
                 *load = a_cold_pins_plan(path).map(|update| PinLoad::start(path, update, None));
                 ColdPinAnswer::Raised
@@ -3085,9 +2658,8 @@ pub(super) fn take_a_cold_pins_answer(
 mod tests {
     use super::*;
 
-    /// **Each `ColdPinAnswer` says whether the wait was answered and whether a window was
-    /// raised.** `NotThisFiles` leaves the answer for the hover the message belongs to;
-    /// `Answered` spends the wait without a window; `Raised` spends it and notes the arrival.
+    /// `ColdPinAnswer::{answered,raised}` truth table: `NotThisFiles` -> `(false, false)`, `Answered` ->
+    /// `(true, false)`, `Raised` -> `(true, true)`.
     #[test]
     fn cold_pin_answers_map_to_their_answered_and_raised_handling() {
         let cases = [
@@ -3105,12 +2677,10 @@ mod tests {
         }
     }
 
-    /// The wait a pin load spends on a whole document ends where the owing ends: a whole
-    /// conversion turned down (the `-full` mark) and a whole document already in hand both
-    /// let the load go on at once — to the document where it landed, to the hover's first
-    /// page where it was turned down — and neither asks the engine for anything. The file is
-    /// a LibreOffice kind's, whose whole artifact is the `-full` name here under test
-    /// (see `pdf_viewer::whole_pdf_is_owed`).
+    /// `wait_for_the_whole_document`: a `-full` artifact refused (`document_cache::refuse`) or present
+    /// (`document_cache::store` as `PageKind::Pdf`) makes `whole_pdf_is_owed` false, so the wait returns
+    /// `true` at once without requesting a conversion. Uses a LibreOffice `-full` name (`whole_engine`;
+    /// `pdf_viewer::whole_pdf_is_owed`).
     #[test]
     fn the_whole_document_wait_ends_where_the_owing_ends() {
         let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
