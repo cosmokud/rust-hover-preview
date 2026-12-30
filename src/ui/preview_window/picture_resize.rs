@@ -1,36 +1,45 @@
-//! Resampling a still picture into its preview box without the float intermediate `image` carries.
+//! Streaming Triangle resampler for 8-bit pictures: same bytes as `image::imageops::resize`
+//! (`FilterType::Triangle`) -> `into_rgba8` -> BGRA swap, without the `Rgba32FImage` intermediate.
 //!
-//! `image::imageops::resize` builds a `Rgba32FImage` of `source_width × target_height` — sixteen
-//! bytes a pixel, so a 24-megapixel photograph scaled to a 2160×1440 preview allocates 131.8 MB of
-//! floats to produce an 11.9 MB frame, and a 108-megapixel one 263.7 MB beside its 309 MB decode
-//! (measured). What is kept here is the same Triangle filter, the same weights,
-//! the same two passes in the same order and the same f32 accumulation and rounding, walked one
-//! target row at a time: the vertical pass of a row is held in one `source_width × 4` f32 row
-//! buffer (96 KB for a 6000-pixel-wide photograph) and the horizontal pass writes straight into
-//! the BGRA frame the preview composes, so the peak is the decoded picture plus the frame itself.
+//! `image::imageops::resize` builds a `Rgba32FImage` of `source_width x target_height` (16 b/px):
+//! a 24 MP photo (6000x4000) into a 2160x1440 preview allocates ~131.8 MiB of floats to produce
+//! an 11.9 MiB frame; a 108 MP one ~263.7 MiB beside its ~309 MiB decode (measured; MiB). Here
+//! one destination row is produced at a time: vertical pass in one `source_width x 4` f32 row
+//! buffer (93.75 KiB at 6000 px wide), horizontal pass writes straight into the BGRA frame, so
+//! peak = decoded picture + frame.
 //!
-//! The output is the same bytes `image`'s resize followed by `into_rgba8` and the BGRA swap gave
-//! (see the parity tests at the bottom). The 8-bit variants take this road; a 16-bit or float
-//! picture, which no camera or screenshot preview here reaches in numbers, falls back to `image`.
+//! PARITY: same Triangle weights, same two passes in the same order, same f32 accumulation and
+//! rounding (`clamp_round` matches `image`'s `FloatNearest` u8 conversion; see parity tests at
+//! the bottom). 8-bit variants (Rgb8/Rgba8/Luma8/LumaA8) take this road; 16-bit variants fall
+//! back to `image::DynamicImage::resize_exact` in `resize_picture_to_bgra`. Float HDR
+//! (Rgb32F/Rgba32F) is tone-mapped to `Rgba8` before resizing
+//! (`src/ui/preview_window/pixels.rs::tone_mapped_image` in `load.rs::sized_picture`), so it
+//! also takes the 8-bit road; a float image passed directly to the resizers falls back to
+//! `image`.
 
 use super::*;
 
-/// What one destination pixel's channels are written as.
+/// `MODE` selectors for `resample_triangle`/`output_pixel`: 0 RGB->BGRA opaque, 1 RGBA->BGRA,
+/// 2 luma->BGRA opaque, 3 luma+alpha->BGRA, 4 keep four channels in order (RGBA or BGRA).
 const OUT_BGRA_RGB: u8 = 0;
 const OUT_BGRA_RGBA: u8 = 1;
 const OUT_BGRA_LUMA: u8 = 2;
 const OUT_BGRA_LUMA_ALPHA: u8 = 3;
 const OUT_SAME_FOUR: u8 = 4;
 
-/// The source pixels one destination pixel samples, and the normalised weight each takes.
+/// One destination pixel's source span: `first` source index and per-source weights normalised
+/// to sum 1.0 (in increasing source order, `weights[i]` for `first + i`).
 struct Span {
     first: u32,
     weights: Vec<f32>,
 }
 
-/// The spans a Triangle scale of `source` pixels to `target` pixels takes, worked out as
-/// `image::imageops::sample` works them: ratio and support, the clamped left/right bounds, the
-/// kernel at `(i - centre) / sratio`, and one division by the f32 sum in order.
+/// Triangle spans mapping `source` -> `target` px, matching `image` 0.25.10
+/// `imageops::sample::{vertical_sample,horizontal_sample}`: `ratio = source/target`,
+/// `sratio = max(1, ratio)`, support `sratio`, `input = (out + 0.5) * ratio`, clamped
+/// `left`/`right` (`left` in `0..source-1`, `right` in `left+1..=source`), kernel
+/// `1 - |(i - (input - 0.5)) / sratio|`, weights divided by the f32 sum in `i` order.
+/// CONTRACT: weight order and sum must match exactly for byte parity.
 fn spans(source: u32, target: u32) -> Vec<Span> {
     let ratio = source as f32 / target as f32;
     let sratio = if ratio < 1.0 { 1.0 } else { ratio };
@@ -66,15 +75,18 @@ fn spans(source: u32, target: u32) -> Vec<Span> {
     spans
 }
 
+/// UNIT: clamp f32 to `0..=255` then `f32::round` (half away from zero) cast to u8, matching
+/// `image`'s `FloatNearest` u8 conversion.
 #[inline(always)]
 fn clamp_round(value: f32) -> u8 {
     value.clamp(0.0, 255.0).round() as u8
 }
 
-/// The vertical pass for one destination row, into a four-float buffer one entry per source
-/// column: source row `y` weighted by `weight` is added to every column, so each column's
-/// channels are accumulated in increasing source-row order, exactly as the crate's own
-/// `vertical_sample` accumulates one column at a time.
+/// Vertical pass contribution for one source row into a four-f32-per-column buffer (one entry
+/// per source column): adds source row `y` * `weight` for `CHANNELS` interleaved channels
+/// (`1`, `2`, `3`, else `4`).
+/// INVARIANT: callers call in increasing source-row order; this matches `image`'s
+/// `vertical_sample` per-column accumulation order (needed for byte parity).
 fn add_source_row<const CHANNELS: usize>(
     row_buffer: &mut [f32],
     source: &[u8],
@@ -116,8 +128,9 @@ fn add_source_row<const CHANNELS: usize>(
     }
 }
 
-/// One 8-bit picture resampled to `width × height` as `MODE` describes, in the exact arithmetic
-/// `image::imageops::resize` uses for `FilterType::Triangle` (see the module header).
+/// Resample an 8-bit `CHANNELS`-interleaved picture to `width x height` as `MODE`
+/// (`output_pixel`) with `image::imageops::resize(..., FilterType::Triangle)` arithmetic (see
+/// module doc). Returns an empty `Vec` if any dimension is 0.
 fn resample_triangle<const CHANNELS: usize, const MODE: u8>(
     source: &[u8],
     source_width: u32,
@@ -155,9 +168,9 @@ fn resample_triangle<const CHANNELS: usize, const MODE: u8>(
     out
 }
 
-/// The channels of one destination pixel as `MODE` writes them, from the four f32 channels the
-/// two passes accumulated; the mapping every mode applies is the one `image`'s pixels and
-/// `into_rgba8` apply to the same channels.
+/// Map one destination pixel's clamp-rounded `[a, b, c, d]` per `MODE` (see `OUT_*`): RGB/RGBA
+/// modes swap R/B to BGRA (`[c, b, a, 255]` / `[c, b, a, d]`), luma modes replicate `a` over
+/// RGB, `OUT_SAME_FOUR` keeps order; matches `image` + `into_rgba8` + BGRA swap.
 #[inline(always)]
 fn output_pixel<const MODE: u8>([a, b, c, d]: [u8; 4]) -> [u8; 4] {
     match MODE {
@@ -169,8 +182,10 @@ fn output_pixel<const MODE: u8>([a, b, c, d]: [u8; 4]) -> [u8; 4] {
     }
 }
 
-/// The horizontal pass of one destination row: the row buffer holds one `(f32 × 4)` value per
-/// oriented source column, and `columns` says which of them each destination pixel takes.
+/// Horizontal pass for one destination row: `row_buffer` holds four f32 channels per oriented
+/// source column (already vertically weighted); `columns` gives each destination pixel's span.
+/// Accumulates weights in increasing source-column order like `horizontal_sample`, then
+/// `clamp_round`s and writes `output_pixel::<MODE>` BGRA into `row_out`.
 fn write_sampled_row<const MODE: u8>(row_buffer: &[f32], columns: &[Span], row_out: &mut [u8]) {
     for (x, column_span) in columns.iter().enumerate() {
         let mut t0 = 0.0f32;
@@ -194,9 +209,10 @@ fn write_sampled_row<const MODE: u8>(row_buffer: &[f32], columns: &[Span], row_o
     }
 }
 
-/// Where an oriented pixel `(xo, yo)` came from in the stored picture of `width × height`:
-/// the EXIF orientation's inverse mapping, the one `image`'s `fliph`/`flipv`/`rotate90`/
-/// `rotate180`/`rotate270` apply in `oriented_image`.
+/// Inverse EXIF orientation map: oriented `(xo, yo)` -> stored `(sx, sy)` in a `width x height`
+/// picture (`width`/`height` are stored dimensions; 2..=8, else identity). Mirrors the `image`
+/// ops in `src/ui/preview_window/load.rs::oriented_image`: 2 fliph, 3 rotate180, 4 flipv,
+/// 5 rotate90+fliph, 6 rotate90, 7 rotate90+flipv, 8 rotate270; 5..=8 transpose axes.
 #[inline(always)]
 fn oriented_to_stored(xo: u32, yo: u32, width: u32, height: u32, orientation: u8) -> (u32, u32) {
     match orientation {
@@ -211,10 +227,11 @@ fn oriented_to_stored(xo: u32, yo: u32, width: u32, height: u32, orientation: u8
     }
 }
 
-/// One stored row added into the oriented row buffer with `weight`, the stored columns mapped by
-/// a horizontal flip where the orientation asks for one. The additions into any one column happen
-/// in the caller's increasing source-row order, just as `image`'s `vertical_sample` adds them one
-/// column at a time.
+/// Add one stored row into the oriented row buffer with `weight`, mapping oriented column `xo`
+/// to stored column `width - 1 - xo` when `flip_x` (orientations 2|3) else `xo`.
+/// INVARIANT: caller visits vertical weights in increasing oriented-row (`yo`) order, so each
+/// buffer column is summed in the same order as `vertical_sample` on the oriented picture
+/// (stored rows run in reverse when `flip_y`, orientations 3|4).
 fn add_oriented_row<const CHANNELS: usize>(
     row_buffer: &mut [f32],
     row: &[u8],
@@ -260,10 +277,13 @@ fn add_oriented_row<const CHANNELS: usize>(
     }
 }
 
-/// An oriented picture resampled in one streaming pass: the Triangle filter of
-/// `resample_triangle`, with the stored picture's pixels read through the orientation's inverse
-/// map instead of through a full-size rotated copy. The oriented row is the vertical pass's
-/// buffer, so the peak is the stored decode plus the BGRA frame — no rotated native picture.
+/// Resample an 8-bit `CHANNELS` picture to oriented `width x height` as `MODE` in one streaming
+/// pass: `resample_triangle`'s Triangle filter reading stored pixels through the inverse
+/// orientation map, no rotated copy.
+/// ORDER: zero dimension -> empty `Vec`; target == oriented size -> `copy_oriented_to_bgra`
+/// (no float pass); orientations 1..=4 -> vertical span then `add_oriented_row` (flips per
+/// `oriented_to_stored`); 5..=8 (transposed) -> per oriented column sum stored columns in
+/// increasing `yo` order, then `write_sampled_row`. Peak = stored decode + output frame.
 fn resample_oriented_triangle<const CHANNELS: usize, const MODE: u8>(
     source: &[u8],
     source_width: u32,
@@ -318,10 +338,10 @@ fn resample_oriented_triangle<const CHANNELS: usize, const MODE: u8>(
             );
         }
     } else {
-        // The oriented rows are stored columns: the vertical pass walks one stored row per
-        // oriented column and adds the span's few adjacent columns in increasing order, so each
-        // stored row is read once in cache order and every channel is summed in the crate's own
-        // i-increasing order.
+        // Transposed orientations (5..=8): oriented column xo is stored row sy (flip_sy 6|7);
+        // the vertical sum over oriented rows yo reads stored columns sx (flip_sx 7|8) of that
+        // row in increasing yo order, matching vertical_sample's i order; each stored row is
+        // touched once per output row.
         let flip_sx = matches!(orientation, 7 | 8);
         let flip_sy = matches!(orientation, 6 | 7);
         for (y, row_span) in rows.iter().enumerate() {
@@ -373,9 +393,9 @@ fn resample_oriented_triangle<const CHANNELS: usize, const MODE: u8>(
     out
 }
 
-/// An oriented picture whose box is its own size: every pixel copied through the orientation into
-/// the BGRA frame with no float pass at all (the answer `into_rgba8` and the BGRA swap gave the
-/// rotated picture). `width` and `height` are the oriented dimensions.
+/// Oriented picture resampled to its own size: copy every pixel through `oriented_to_stored`
+/// into the `MODE` output with no float pass. `width`/`height` are the oriented dimensions;
+/// matches `into_rgba8` + BGRA swap on the rotated picture.
 fn copy_oriented_to_bgra<const CHANNELS: usize, const MODE: u8>(
     source: &[u8],
     source_width: u32,
@@ -403,9 +423,11 @@ fn copy_oriented_to_bgra<const CHANNELS: usize, const MODE: u8>(
     out
 }
 
-/// The BGRA frame an 8-bit picture becomes when resampled to `width × height`, with the same
-/// bytes `image::DynamicImage::resize_exact(..., Triangle)` followed by `into_rgba8` and the BGRA
-/// swap produce. A variant this does not handle natively takes that road and its temporary.
+/// BGRA frame for an 8-bit `image::DynamicImage` resized to `width x height`: same bytes as
+/// `DynamicImage::resize_exact(width, height, Triangle)` -> `into_rgba8` -> BGRA swap.
+/// CONTRACT: Rgb8/Rgba8/Luma8/LumaA8 use `resample_triangle` (no float intermediate), with a
+/// direct copy/swizzle when source == target; any other variant (16-bit, or float passed
+/// directly) uses `resize_exact` + `into_rgba8` + `rgba_to_bgra_in_place`.
 pub(crate) fn resize_picture_to_bgra(
     image: &image::DynamicImage,
     width: u32,
@@ -497,11 +519,13 @@ pub(crate) fn resize_picture_to_bgra(
     }
 }
 
-/// The BGRA frame an 8-bit picture becomes when turned the way `orientation` says and resampled
-/// to `width × height` in one pass, without the native-size rotated copy `oriented_image` makes.
-///
-/// `None` is a picture variant this does not handle natively (a 16-bit or float picture), which the
-/// caller turns and resamples the old way; an orientation outside the EXIF table is the identity.
+/// BGRA frame for an 8-bit `image::DynamicImage`, turned per EXIF `orientation` and resized to
+/// `width x height` in one pass (`resample_oriented_triangle`), without the native-size rotated
+/// copy `oriented_image` makes.
+/// ORDER: `orientation <= 1 || > 8` -> identity, delegates to `resize_picture_to_bgra`; 2..=8 ->
+/// fused path. CONTRACT: `None` for a variant without a native 8-bit arm (16-bit; float if
+/// passed directly); caller (`load.rs::sized_picture`) then does `oriented_image` +
+/// `resize_picture_to_bgra`.
 pub(crate) fn resize_picture_oriented_to_bgra(
     image: &image::DynamicImage,
     orientation: u8,
@@ -552,9 +576,10 @@ pub(crate) fn resize_picture_oriented_to_bgra(
     Some(buffer)
 }
 
-/// An RGBA picture resampled to `width × height` with the same Triangle filter and arithmetic
-/// `image::imageops::resize` gives, without its float intermediate; a copy where the sizes match,
-/// which is what the crate's own resize answers for the same box.
+/// Resize an `RgbaImage` to `width x height` with `image::imageops::resize(..., Triangle)`
+/// parity and no float intermediate; exact-size returns `image.clone()` (what the crate's resize
+/// answers). CONTRACT: output length `width * height * 4`; `from_raw` cannot fail on the
+/// resampler's own length.
 pub(crate) fn resize_rgba_image(
     image: &image::RgbaImage,
     width: u32,
@@ -575,9 +600,10 @@ pub(crate) fn resize_rgba_image(
         .expect("a resample of the source's own length")
 }
 
-/// A BGRA buffer resampled to `width × height`, its channel order untouched: the same linear
-/// combination gives the same bytes on a swapped order, so a taskbar picture is resized without
-/// being copied into an `RgbaImage` first (see `pin_taskbar_mirror`).
+/// Resize a 4-channel BGRA buffer to `width x height` via `resample_triangle::<4,
+/// OUT_SAME_FOUR>` (channel order untouched; exact-size copies). Caller:
+/// `src/ui/preview_window/pin_taskbar_mirror.rs::pin_picture_within_the_shells_box` avoids an
+/// `RgbaImage` copy.
 pub(crate) fn resize_bgra_pixels(
     pixels: &[u8],
     source_width: u32,
@@ -595,8 +621,9 @@ pub(crate) fn resize_bgra_pixels(
 mod tests {
     use super::*;
 
-    /// A deterministic spread of 8-bit samples: every value and every channel order pattern
-    /// appears, so a weighting or a rounding difference cannot hide in a flat patch.
+    /// Deterministic LCG bytes (seed `0x1234_5678`, multiplier `1_664_525`, increment
+    /// `1_013_904_223`) for `width x height x channels`: random-looking so a weighting or rounding
+    /// difference cannot hide in a flat patch.
     fn samples(width: u32, height: u32, channels: usize) -> Vec<u8> {
         let mut state = 0x1234_5678u32;
         (0..width as usize * height as usize * channels)
@@ -607,8 +634,8 @@ mod tests {
             .collect()
     }
 
-    /// The bytes `image::DynamicImage::resize_exact` then `into_rgba8` and the BGRA swap gave,
-    /// which is what the app composed before this module existed.
+    /// Reference bytes of the old road: `DynamicImage::resize_exact(width, height, Triangle)`
+    /// -> `into_rgba8` -> `rgba_to_bgra_in_place`.
     fn the_crates_bgra(image: &image::DynamicImage, width: u32, height: u32) -> Vec<u8> {
         let mut rgba = image
             .resize_exact(width, height, image::imageops::FilterType::Triangle)
@@ -721,8 +748,9 @@ mod tests {
         }
     }
 
-    /// The picture `oriented_image` would have turned, turned by the crate's own operations so the
-    /// parity test compares against exactly the bytes the old road composed.
+    /// The crate's own ops reproducing `src/ui/preview_window/load.rs::oriented_image`'s EXIF
+    /// turns (`fliph`/`rotate180`/`flipv`/`rotate90` + flip/`rotate270`); parity test compares
+    /// against exactly the bytes the old road composed.
     fn the_crates_oriented(image: &image::DynamicImage, orientation: u8) -> image::DynamicImage {
         match orientation {
             2 => image.fliph(),
