@@ -1,17 +1,19 @@
-//! Hover and preview session state machine.
+//! Hover session state machine: active hover target, cached [`HoverFacts`] / [`HoverScales`], and
+//! replay/wait/failure flags that span ticks.
 //!
-//! Owns the active hover target, its resolved [`HoverFacts`] / [`HoverScales`] snapshot, and the
-//! replay/wait/failure flags that span ticks so repeated `Show`, `Hide`, file switches,
-//! `ConfigChanged`, and pin handoffs obey one set of invariants without stale-flag drift.
+//! INVARIANT: hover flags (`page_upgrade`, `video_replay`, `measure_replay`, `engine_failed`) are
+//! cleared by `on_show`/`on_hide`; pin wait flags (`pin_awaiting_box`, `pin_cold_wait`,
+//! `pin_page_shown`) are separate and cleared only by `clear_pin_waits`/`clear_pin_waits_for_pick`
+//! (`on_hide` leaves them alone).
 
 use super::*;
 
-/// Result of transitioning [`HoverSession`] on a `Show` / `ShowKeyboard` message.
+/// Outcome of `HoverSession::on_show` for a `Show`/`ShowKeyboard` message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShowOutcome {
-    /// Already showing or replaying this file: keep window/frame/spinner in place and upgrade.
+    /// Same file already showing or a replay/upgrade flag armed: keep window/frame/spinner and upgrade.
     KeepAndUpgrade,
-    /// New file or fresh preview: replace whatever was previously on screen.
+    /// New file or fresh preview: replace what was on screen.
     Replace,
 }
 
@@ -75,7 +77,8 @@ impl HoverSession {
         self.scales
     }
 
-    /// Inherit the active hover's resolved `HoverFacts` if it matches `path`.
+    /// Cached `HoverFacts` when its probe path equals `path`, else `None` (pin take-up then falls
+    /// back to a fresh read; `src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`).
     pub(super) fn facts_for(&self, path: &Path) -> Option<Arc<HoverFacts>> {
         self.facts
             .as_ref()
@@ -83,18 +86,22 @@ impl HoverSession {
             .cloned()
     }
 
-    /// Return the active hover's `HoverFacts` when `path` matches, or read from disk as fallback.
+    /// Test-only helper: cached facts on path match, else `HoverFacts::read(path)`.
     #[cfg(test)]
     pub(super) fn facts_or_read(&self, path: &Path) -> Arc<HoverFacts> {
         self.facts_for(path)
             .unwrap_or_else(|| Arc::new(HoverFacts::read(path)))
     }
 
-    /// Transition on `Show` / `ShowKeyboard` after layout succeeds.
+    /// Transition on `Show`/`ShowKeyboard` after layout succeeded.
     ///
-    /// Repeated `Show` for the file already on screen (or matching a pending replay/upgrade flag)
-    /// returns [`ShowOutcome::KeepAndUpgrade`]; switching to another file clears stale failure
-    /// state and returns [`ShowOutcome::Replace`]. Replay flags are always consumed atomically.
+    /// CONTRACT:
+    /// - `upgrading` = (`same_file` and (pending load is this path, or no pending load and
+    ///   `media_is_ready`)) OR any replay flag names `path` -> `KeepAndUpgrade`; else `Replace`.
+    /// - Always clears `page_upgrade`, `video_replay`, `measure_replay` (replay flags consumed).
+    /// - Clears `engine_failed` only when the shown path changes.
+    /// - `snapshot == Some` replaces `current_show`; `None` keeps it. `facts == Some` replaces cache
+    ///   and `scales`; `facts == None` keeps the cache on the same file and clears it on a switch.
     pub(super) fn on_show(
         &mut self,
         snapshot: Option<PreviewMessage>,
@@ -137,8 +144,8 @@ impl HoverSession {
 
     /// Transition on `Hide`, abandoned load, or unpreviewable `Show`.
     ///
-    /// Atomically clears hover target, cached `HoverFacts`, and all hover replay/failure flags,
-    /// returning the departed path (if any) so callers can notify engine render caches.
+    /// Clears `current_show`, cached `HoverFacts`, and all hover replay/failure flags; pin wait flags
+    /// are untouched. Returns the departed path for `office_render::hover_ended`.
     pub(super) fn on_hide(&mut self) -> Option<PathBuf> {
         let departed = self.shown_path().map(Path::to_path_buf);
         self.current_show = None;
@@ -150,11 +157,13 @@ impl HoverSession {
         departed
     }
 
-    /// Transition on live config reload (`ConfigChanged` or generation bump).
+    /// Transition on live config reload (`PreviewMessage::ConfigChanged` or generation bump).
     ///
-    /// Invalidates cached `HoverFacts` when scales changed so pin take-ups never inherit stale
-    /// scales, and returns the active `Show` message to replay if a non-pinned hover replay is in
-    /// flight.
+    /// Always stores `new_scales`. When `scales_changed` (caller passes `diff.scales_changed ||
+    /// diff.metadata_changed` in `src/ui/preview_window/event_loop.rs::apply_config_reload_diff`),
+    /// clears cached `HoverFacts` so pin take-ups never inherit stale scales; if also `!is_pinned &&
+    /// has_pending_replay()` returns `current_show.clone()` for the caller to replay. Replay flags
+    /// are not consumed here (the replayed `Show` consumes them in `on_show`).
     pub(super) fn on_config_changed(
         &mut self,
         scales_changed: bool,
@@ -197,8 +206,8 @@ impl HoverSession {
         self.engine_failed = None;
     }
 
-    /// Consume `engine_failed` when it matches the active non-pinned hover, returning its `Show`
-    /// message for replay.
+    /// Consume `engine_failed` when it matches the active shown file and `!is_pinned`, returning
+    /// `current_show` for replay; pinned hover leaves the flag armed for the next pin.
     pub(super) fn take_engine_failure_replay(&mut self, is_pinned: bool) -> Option<PreviewMessage> {
         let matches_shown = !is_pinned
             && self
@@ -250,7 +259,7 @@ impl HoverSession {
         &mut self.pin_cold_wait
     }
 
-    /// Record that `path` was raised on the pin window; returns `true` only on transition.
+    /// Record `path` as raised on the pin window; `true` only on transition (path differs from stored).
     pub(super) fn note_pin_page_shown(&mut self, path: PathBuf) -> bool {
         if self.pin_page_shown.as_deref() != Some(path.as_path()) {
             self.pin_page_shown = Some(path);
@@ -264,14 +273,14 @@ impl HoverSession {
         self.pin_page_shown = None;
     }
 
-    /// Clear all pin wait/page flags when no pin is standing.
+    /// Clear all three pin wait/page flags when no pin is standing.
     pub(super) fn clear_pin_waits(&mut self) {
         self.pin_awaiting_box = None;
         self.pin_cold_wait = None;
         self.pin_page_shown = None;
     }
 
-    /// Clear outstanding box/cold waits when a new pin pick supersedes them.
+    /// Clear box/cold waits for a new pin pick; leaves `pin_page_shown` intact.
     pub(super) fn clear_pin_waits_for_pick(&mut self) {
         self.pin_awaiting_box = None;
         self.pin_cold_wait = None;

@@ -1,107 +1,64 @@
-//! The machine's own account of a player's sound: whether Windows has an audio session for the
-//! player at all, the state that session is in, the slider the mixer is showing beside the level the
-//! player is at, and the endpoint the session is on against the endpoint the room is listening through.
+//! Windows audio-session evidence for a playback pid, plus the guarded-player mute cure.
 //!
-//! **Why the OS is asked at all.** A traced run captured the fault, and every answer the player could
-//! give said the film had its sound: mpv's own `ao=v` log records the device it selected
-//! (`Speakers (Realtek(R) Audio)`), `Trying stereo float (32/32 bits) @ 48000hz (shared) -> ok`, a
-//! buffer allocated, and no error, no retry and no `null` anywhere after it; its `aid` names a track,
-//! its `current-ao` is `wasapi` with params beside it, and its own `volume` is 100 with `mute` off —
-//! byte for byte the six answers of twelve launches in that same run the user did hear. And the user
-//! reported that Windows' Volume Mixer listed **no session for the player** while the film was silent.
+//! WHY the OS is asked: the player's own answers (`playback_trace`: aid, audio-device, current-ao,
+//! audio-out-params, volume, mute) can all say sound while the stream is silent. Captured run: 2 of
+//! 18 players had their Windows session muted (`ISimpleAudioVolume`) while mpv reported
+//! `volume 94 mute no`; both read `mixer 1.000` and `channels 1.000 1.000`; one silent film's mixer
+//! showed the user no session for the player. The OS view is the only evidence that separates the
+//! silences the pipe cannot: no session, expired session, muted session, slider at 0, channel at 0,
+//! wrong endpoint.
 //!
-//! The player's opinion is therefore exhausted; what is left is the OS's view of the stream, which
-//! nothing in this app read until now. It is a different kind of evidence from anything on the
-//! player's pipe, and it is the only kind that can tell the two silences apart: a stream that never
-//! reached an endpoint at all, and one an endpoint took and then dropped under the player.
+//! One walk (`each_session`) collects, for `pid`:
+//! 1. Session presence: every active render endpoint (`eRender`, `DEVICE_STATE_ACTIVE`), every
+//!    session matched by `IAudioSessionControl2::GetProcessId` (players here are child processes,
+//!    whose sessions carry the child pid). The count is written even when 0 (`found N of M`,
+//!    `session none`); on a miss only, `children` counts listed session pids that are direct
+//!    children of `pid` (`the_children_among`): the mixer may group a child's session under its
+//!    parent, so `children 0` makes `none` mean nothing the player started reached an endpoint.
+//! 2. Identity (`Identity`): `GetSessionIdentifier` + `GetSessionInstanceIdentifier` whole (the
+//!    keys Windows remembers per-app volume/mute by), the `.exe` tail (`the_executable_named`,
+//!    keeps device paths out of the log), and the pid's image path
+//!    (`src/app/engine_processes.rs::image_path_of`).
+//! 3. State: `Active` / `Inactive` / `Expired` / `Unknown`. An `Expired` session under a player
+//!    that believes it opened its device is the prime datum: the OS says the stream is over.
+//! 4. Mixer hands: `ISimpleAudioVolume::GetMasterVolume` (share 0.0..=1.0; different scale from
+//!    mpv's own percent `volume`, hence the word `mixer`), `GetMute`, and per-channel volumes
+//!    (`IChannelAudioVolume`, `Channels`), where a driver-level handover shows up. A stream at
+//!    `mixer 1.000` with a channel at 0 is silent while every player answer says sound.
+//! 5. Endpoint (`on`, name + id) vs default render endpoint (`default`) read at the top of the
+//!    walk: equal pairs = stream on the room's device; different = another device, or the default
+//!    was swapped underneath it. mpv's default `--softvol=no` leaves the level it was given outside
+//!    the player: `volume` on the engine line is mpv's own property, while `mixer` (session slider)
+//!    and `channels` (per-channel volumes) are what the stream actually carries.
 //!
-//! **The five questions one walk answers, and what each is for:**
+//! Missing values are words, never silent gaps: `-` unread, `unknown` state, `refused` interface
+//! absent, `none` zero channels, `session refused pid P why W` unmakeable walk (`Refusal::word`).
 //!
-//! 1. **Is there a session for this pid on this machine's render endpoints?** Every active render
-//!    endpoint is walked and every session on each is asked its process id, because a session
-//!    belongs to the process that made it — a child process's session is the child's own pid, and the
-//!    players here are children. The count found is written whether or not it is one, so `session
-//!    none` is a first-class answer rather than an absence (see `the_line`). **And a miss is counted
-//!    against the player's own tree before it is written**: the mixer can group a child process's
-//!    session under its parent, so the sessions of processes the player itself started are counted
-//!    too, and `children 0` is what makes `none` mean nothing was ever started rather than something
-//!    was started where this walk did not look (see [`the_children_among`]).
-//! 2. **The session identifier**, which is what says whether the session is the player's own or one
-//!    inherited from a process that made it first (see [`the_executable_named`], which is also where
-//!    the machine's own directory layout is kept out of the file).
-//! 3. **The session's state** — `Active`, `Inactive` or `Expired`. **An `Expired` session under a
-//!    player that believes it opened its device is the single most valuable datum this whole
-//!    investigation can produce**: it is the OS saying the stream is over while the player is still
-//!    writing to it, which is a fault no answer on the player's own pipe can express.
-//! 4. **The mixer's own slider and mute switch**, which are the mixer's and not the player's: mpv at
-//!    `volume=100 mute no` says nothing at all about a session whose `ISimpleAudioVolume` is at
-//!    nothing or muted. The two are written with two different words — `mixer` here and `volume` on
-//!    the engine's line — because they are two numbers on two scales (a share of full against mpv's
-//!    percent), and a film can be at 100 on one and at nothing on the other. **And the per-channel
-//!    volumes beside it** (see [`Channels`]): the same session exposes `IChannelAudioVolume`, which is
-//!    where a level handed to the driver shows up rather than a level applied inside the player.
-//! 5. **The endpoint it is on, by name and id, beside the default endpoint read at that same
-//!    instant.** Two equal pairs say the stream is on the device the user is listening through; two
-//!    different ones say it landed on a device nobody is listening to, or that the default endpoint
-//!    was swapped underneath it — both of which are silent films that every other line calls sound.
+//! Identity + neighbours for mute-carrier investigation: a `session` line names the player's session
+//! beside every other listed session (`Neighbours`, cap `NEIGHBOURS_WRITTEN`, remainder counted as
+//! `neighbours W of L`); a `Neighbour` carries pid, image tail, state, mute, slider and `dead` for a
+//! session whose process has ended (the likely carrier). Both fields are gathered only when
+//! `playback_trace::asked()`; an untraced walk reads neither (`each_session` takes `Option`).
 //!
-//! **The level the driver was handed is a third number again, and it is the one nothing in this app
-//! read before.** mpv's default is `--softvol=no`, so the level it was given is not applied inside the
-//! player: it is handed down to the driver as a per-stream volume, and the `volume` on the engine's
-//! line is mpv's own property rather than what the stream is at. The session's slider (`mixer`) is one
-//! hand on that number and its per-channel volumes (`channels`) are the other, and a stream with the
-//! slider at full and a channel at nothing is a silent film every other answer calls sound.
+//! Cure (`look_and_cure`, called by `src/ui/preview_window/audio_guard.rs::spawn_probe` on every
+//! probe read, traced or not): when `the_warrant` returns `TakeItOff`, writes `SetMute(false, null)`
+//! — the only write on this path; no master volume, no per-channel volume, no `IAudioEndpointVolume`.
+//! WHY: a muted session at `mixer 1.000` is the fault the run found; a slider at ~0 is the user's
+//! hand (`Warrant::LeaveIt` / `Cure::TurnedDown`) and is never restored. Custom preview has its own
+//! write path: `apply_custom_preview_volume` -> `custom_mixing_thread` writes `SetMasterVolume` +
+//! `SetMute` for its owned PIDs.
 //!
-//! **Nothing here is silent about a gap.** A value the OS would not give is `-`, a state this build has
-//! no word for is `unknown`, an interface that would not be had is `refused`, a session that reports no
-//! channel at all is `none`, and a walk that could not be made is `session refused` with the word for
-//! what stopped it. The line exists to be read where nobody can reproduce the fault, so an answer that
-//! is missing is written as missing rather than passed over.
+//! COM apartments: `look_and_cure` and `watch_the_mixer` take `COINIT_MULTITHREADED` and
+//! `CoUninitialize` inside the same call; the long-lived `the_mixing_thread` and `custom_mixing_thread`
+//! take it once for their life and exit if refused. Never take one on the preview loop thread: it
+//! already holds one for the drawing engines (`src/ui/preview_window/event_loop.rs::run_preview_window`
+//! -> `src/readers/pdf_preview.rs::initialize_apartment`).
 //!
-//! **What a line adds when the question is which session carries a mute.** The `session` line names the
-//! player's session beside the other sessions the endpoints listed (see [`Neighbours`]), and both carry
-//! the whole of who a session is rather than a name: `GetSessionIdentifier` and
-//! `GetSessionInstanceIdentifier` entire — the two strings Windows keys its per-app volume and mute
-//! memory by, so two sessions of one executable that are remembered differently are two identifiers that
-//! differ somewhere in the middle — the image the pid is really running beside them, and, for each
-//! neighbour, its pid, its image, its state, its mute and its slider. **A session a new one inherits a
-//! mute from has to be on the same line as the victim**, and the one that matters most is a session whose
-//! process has ended: it is written `dead` and never dropped (see [`Neighbour`]). A cured session is
-//! written with the same identity and the same neighbours, so a fault and a clean film are compared field
-//! for field inside one run (see `a_cure_line`). **Both additions are gathered only where the trace asked
-//! for them**: an untraced walk reads no identity and no neighbour, so a run nobody is diagnosing pays
-//! nothing for the field (see `each_session`).
-//!
-//! **What this was built as a reader for, the run proved, and it is a fault with a cure.** Of eighteen
-//! players in one captured run, two had a session whose `ISimpleAudioVolume` was **muted** while mpv
-//! reported `volume 94 mute no` — two switches, and the player can see only its own. Both of those
-//! sessions were at `mixer 1.000` with `channels 1.000 1.000`: nothing a hand could have moved was
-//! down, the film had no sound, and the mixer showed the user no audible session for it. So a mute
-//! switch found on under a player this app launched and is guarding is **taken off** (see
-//! `look_and_cure`), and it is the only write this module makes: no master volume, no per-channel
-//! volume and no `IAudioEndpointVolume` is ever set, because a level the user set is not this app's
-//! to put back.
-//!
-//! **A slider at nothing is a hand, and the mute beside it is part of that hand.** `mixer 0.000` is
-//! somebody's deliberate setting in Windows' own mixer, and restoring it would overwrite a decision
-//! this app has no business with — so that session is written down and left exactly as it is (see
-//! `Warrant::LeaveIt`). The line this module draws is the mute switch, which a captured run found on
-//! under a player that could not see it, against the slider, which is the user's.
-//!
-//! **COM here is this thread's own apartment, and nowhere else.** The preview loop already holds an
-//! apartment for the engines that draw into it (see `pdf_preview::initialize_apartment` and the head
-//! of `run_preview_window`), and the trace's other thread reads a player's pipe and holds none — so
-//! the probe begins a thread of its own, and the guard's look takes an apartment on the probe thread
-//! it is called from (`look_and_cure`): both take `COINIT_MULTITHREADED` and give it back in the same
-//! call, and neither touches the loop's, which holds one for the engines that draw into it.
-//!
-//! **The line is what `RHP_PLAYBACK_TRACE` asks for; the cure is not.** A traced launch begins a
-//! thread and walks the mixer once to write down what it found (see `watch_the_mixer`); a **guarded**
-//! player's session is looked at for every read the playback guard already makes — after the same
-//! engine ask, on the same probe thread, at no other time and for no other player — and that look runs
-//! whether or not the variable is set, because the trace is the recorder and this is the fix (see
-//! `audio_guard::spawn_probe`). A run with neither a trace nor a guarded player pays a read of an
-//! atomic and nothing else.
+//! Entry points: `watch_the_mixer` (traced launches only: `playback-mixer` thread, `MIXER_SETTLING`
+//! delay, up to `MIXER_WALKS` walks, `the_line`); `ask_the_mixer` (`MIXER_ASK` single slot, last
+//! request wins, `mixer-level` thread); `apply_custom_preview_volume`; `look_and_cure` ->
+//! `a_cure_line` / `the_session_word`. Without `RHP_PLAYBACK_TRACE` and without a guarded player
+//! the module costs one `playback_trace::asked` atomic read.
 
 use once_cell::sync::Lazy;
 use std::sync::{Arc, Condvar, Mutex};
@@ -123,56 +80,49 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use super::playback_trace::{self, Verdict};
 use super::video_launch::Engine;
 
-/// How long a launched player is given before the mixer is first walked.
+/// Delay before the first traced mixer walk (`watch_the_mixer`).
 ///
-/// **A session exists from the moment a stream is activated, and a player activates it after it has
-/// opened its file**, so a walk made at the launch would answer `none` about a player that is simply
-/// not there yet — a false finding is worse here than a late one. It is the same kind of wait the
-/// trace gives the player's own answers and a little longer, because the session is made after the
-/// output that needs it (see `playback_trace::ENGINE_SETTING_UP`).
+/// A session exists only once a stream is activated, which a player does after opening its file, so a
+/// walk at launch would report a false `none`. Longer than `playback_trace::ENGINE_SETTING_UP`
+/// because the session is created after the output that needs it.
 const MIXER_SETTLING: Duration = Duration::from_millis(700);
 
-/// How many times the mixer is walked, and how long between two walks.
+/// Walk cap and delay between walks for `watch_the_mixer`: 3 walks, 2 waits worst case.
 ///
-/// **Bounded the way the pipe reads are**, and for the same reason: a walk happens once and its
-/// answer is written, so the worst case is this many walks and two waits. The walks stop as soon as
-/// one finds the player's session, and a machine whose mixer really does not list it is given the
-/// whole of the wait before `none` is written — a miss is worth being sure about.
+/// Walks stop as soon as one finds the player's session; a mixer that still lists nothing gets all 3
+/// walks before `session none` is written (a miss is worth being sure about).
 const MIXER_WALKS: usize = 3;
 const BETWEEN_WALKS: Duration = Duration::from_millis(300);
 
-/// How many of a session's channels are written out.
+/// Cap on channel volumes written per session (`the_channels_of` reads `0..min(count, CHANNELS_WRITTEN)`).
 ///
-/// A stereo stream is two and the widest layout Windows plays is eight; a session that reports more
-/// than this has the rest of them counted rather than written (`channels … of <count>`), so one line
-/// stays one line on any machine while saying that there are more channels than it names.
+/// Wider sessions are summarized by `the_channels_word` as `channels … of {count}`: the full count is
+/// kept, the extra volumes are not read, and one line stays one line on any machine.
 const CHANNELS_WRITTEN: u32 = 8;
 
-/// How many of the sessions listed beside the player's are written out.
+/// Cap on neighbours written per line (`the_neighbours_word` prints `neighbours {written} of {listed}`).
 ///
-/// A machine with a handful of players on it lists a handful; one with every application the user has
-/// open lists more, and a line that named all of them would be a page rather than a line. **What the cap
-/// leaves out is counted rather than dropped silently** (`neighbours 8 of 14`), so a carrier can never be
-/// hidden by it without the line saying so; the ones written are the first the endpoints listed, in the
-/// walk's own order, which is the order every other field of the line is read in.
+/// The written ones are the first `NEIGHBOURS_WRITTEN` in walk order; the rest are counted, never
+/// dropped silently (`neighbours 8 of 14`), so a mute carrier cannot be hidden by the cap.
 const NEIGHBOURS_WRITTEN: usize = 8;
 
-/// How long the mixing thread keeps looking for a session that has not been listed yet, and how long
-/// between two looks.
+/// Retry window and interval for `the_mixing_thread` when a requested session is not listed yet.
 ///
-/// **A session exists from the moment a player activates a stream**, which is after it has opened its
-/// file (see `MIXER_SETTLING`), so a write asked for at the spawn is a write to nothing. The thread
-/// retries until the session appears or a newer request supersedes this one, and gives up silently at
-/// the end of this window: a player that never made a session is a player Windows is not playing.
+/// A session exists only after the player activates its stream (see `MIXER_SETTLING`), so a write
+/// requested at spawn can hit nothing. The thread retries `set_the_mixer_level` every
+/// `MIXER_ASK_RETRY` until it succeeds, a newer request supersedes it, or `MIXER_ASK_PATIENCE` ends
+/// (giving up silently: a player that never made a session is not playing).
 const MIXER_ASK_PATIENCE: Duration = Duration::from_millis(2500);
 const MIXER_ASK_RETRY: Duration = Duration::from_millis(100);
 
-/// The app's level on the mixer's own scale: `0..=100` as a share of full, `0.0..=1.0`.
+/// Map app level percent (`0..=100`, clamped at 100) to the WASAPI mixer scale `0.0..=1.0`.
+/// UNIT: input percent, output share of full.
 pub(super) fn mixer_level(level: u32) -> f32 {
     level.min(100) as f32 / 100.0
 }
 
-/// Convert `CustomPreset.volume` (`0..=100`) to WASAPI `(scalar 0.0..=1.0, mute)`.
+/// Convert `CustomPreset.volume` (`0..=100`, clamps at 100 via `mixer_level`) to WASAPI
+/// `(scalar 0.0..=1.0, mute)`; mute is on only at volume 0.
 pub(super) fn custom_preview_volume_params(volume: u32) -> (f32, bool) {
     (mixer_level(volume), volume == 0)
 }
@@ -193,7 +143,12 @@ static CUSTOM_MIXER_ASK: Lazy<Arc<(Mutex<Option<CustomVolumeRequest>>, Condvar)>
         slot
     });
 
-/// Non-blocking WASAPI volume + mute application for a custom preview's owned PIDs.
+/// Queue WASAPI volume + mute for a custom preview's owned PIDs; non-blocking, last request wins.
+///
+/// Writes one `CUSTOM_MIXER_ASK` slot and wakes the `custom-mixer-level` thread, which applies
+/// `SetMasterVolume(scalar)` + `SetMute(volume == 0)` to every listed session whose pid is in `pids`.
+/// Empty `pids` is a no-op. Callers: `src/ui/preview_window/custom_preview.rs` at window attach and
+/// on the periodic volume poll.
 pub(super) fn apply_custom_preview_volume(pids: Vec<u32>, volume: u32) {
     if pids.is_empty() {
         return;
@@ -205,7 +160,12 @@ pub(super) fn apply_custom_preview_volume(pids: Vec<u32>, volume: u32) {
     }
 }
 
+/// Custom-preview mixer thread: takes `COINIT_MULTITHREADED` once for its life and exits if refused.
+///
+/// Drains the single `CUSTOM_MIXER_ASK` slot and, for a listed session whose pid is in `req.pids`,
+/// writes `SetMasterVolume(scalar)` + `SetMute(volume == 0)`; lock poisoning also exits the thread.
 fn custom_mixing_thread(slot: Arc<(Mutex<Option<CustomVolumeRequest>>, Condvar)>) {
+    // SAFETY: this thread takes its own apartment before any COM call and holds it for its life.
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
         return;
     }
@@ -226,6 +186,8 @@ fn custom_mixing_thread(slot: Arc<(Mutex<Option<CustomVolumeRequest>>, Condvar)>
         };
         let (scalar, mute) = custom_preview_volume_params(req.volume);
         let mut no_neighbours: Option<Neighbours> = None;
+        // SAFETY: apartment taken at the top of this thread; `each_session` drops every interface
+        // before returning.
         unsafe {
             each_session(
                 &mut None,
@@ -246,17 +208,17 @@ fn custom_mixing_thread(slot: Arc<(Mutex<Option<CustomVolumeRequest>>, Condvar)>
     }
 }
 
-/// One level still to be written, and the player it belongs to.
+/// Pending mixer write: target session `pid` + app level percent (`0..=100`, mapped by `mixer_level`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct MixerRequest {
     pid: u32,
     level: u32,
 }
 
-/// The one level waiting to be written, and the signal the mixing thread waits on.
+/// Single-slot request mailbox for `the_mixing_thread` (mutex + condvar).
 ///
-/// **One slot, so the last request wins**: a knob dragged is a hundred requests and a queue of them
-/// would be a film heard at every level it passed through, long after the hand stopped.
+/// One slot, so the last request wins: a dragged knob produces many requests, and a queue would make
+/// the film pass through every intermediate level long after the hand stopped.
 struct MixerAsk {
     slot: Arc<(Mutex<Option<MixerRequest>>, Condvar)>,
 }
@@ -270,11 +232,13 @@ static MIXER_ASK: Lazy<MixerAsk> = Lazy::new(|| {
     MixerAsk { slot }
 });
 
-/// Ask Windows' mixer to put the session `pid` owns at `level`, on a thread of its own.
+/// Queue app level `level` (`0..=100`) for the Windows mixer session owned by `pid`; non-blocking.
 ///
-/// **Never the preview loop**: the walk blocks on the audio service and the thread needs an apartment
-/// of its own, so what this does is leave the request where that thread finds it. A level of nothing
-/// is a slider at `0.0` and never a mute (see `set_the_mixer_level`).
+/// Never called on the preview loop: the `mixer-level` thread holds its own apartment and the walk
+/// blocks on the audio service, so this only leaves the request in `MIXER_ASK` (last wins). `pid == 0`
+/// is ignored. Level 0 is a `0.0` slider, never a mute (`set_the_mixer_level`). Callers:
+/// `src/ui/preview_window/video_playback.rs`, `audio_engine.rs::start_audio_player`,
+/// `ffplay_window.rs`.
 pub(super) fn ask_the_mixer(pid: u32, level: u32) {
     if pid == 0 {
         return;
@@ -287,14 +251,14 @@ pub(super) fn ask_the_mixer(pid: u32, level: u32) {
     }
 }
 
-/// The thread that writes the waiting level, for as long as this app runs.
+/// The `mixer-level` thread: takes `COINIT_MULTITHREADED` once for its life and exits if refused.
 ///
-/// **The apartment is taken once, here, and given back only where it was refused**: the walk of
-/// `each_session` needs one, and a thread that took one per request would pay for it on every step of
-/// a drag. A refusal is silent — a machine whose audio service will not start is a machine with no
-/// level to move — and leaves the thread waiting rather than spinning.
+/// Never releases the apartment (the thread lives as long as the app; taking one per request would
+/// pay for it on every step of a drag). For each request it retries `set_the_mixer_level` every
+/// `MIXER_ASK_RETRY` until the write succeeds, a newer request is waiting in the slot, or
+/// `MIXER_ASK_PATIENCE` elapses. Lock poisoning also exits the thread.
 fn the_mixing_thread(slot: Arc<(Mutex<Option<MixerRequest>>, Condvar)>) {
-    // Safety: this thread's own apartment, taken before anything is walked and held for its life.
+    // SAFETY: this thread's own apartment, taken before any COM call and held for its life.
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
         return;
     }
@@ -333,19 +297,20 @@ fn the_mixing_thread(slot: Arc<(Mutex<Option<MixerRequest>>, Condvar)>) {
     }
 }
 
-/// The one write this module makes to a slider: the master volume of the session `request.pid` owns.
+/// Write `SetMasterVolume(mixer_level(request.level))` on the first session owned by `request.pid`.
 ///
-/// **The session is found the way the probe finds it**, by the same walk (see `each_session`), so the
-/// writer and the reader cannot disagree about which session is a player's. **Nothing else is touched**:
-/// the mute switch is the guard's cure and a hand's, and the per-channel volumes are nobody's here (see
-/// `the_cure_of`). The first session of the pid is the one, the same answer `look_and_cure` gives, and
-/// an answer of `false` is a session not listed yet rather than a refusal.
+/// Uses the same `each_session` walk as the probe and guard, so writer and reader cannot disagree
+/// about which session is a player's (first match, as `walk_the_mixer` and `look_on_this_apartment`
+/// pick). CONTRACT: `true` only if the `ISimpleAudioVolume` cast and `SetMasterVolume` succeeded;
+/// `false` means the session is not listed yet or the write failed (`the_mixing_thread` retries up to
+/// `MIXER_ASK_PATIENCE`). Touches neither mute nor channels (`the_cure_of` owns `SetMute(false)` for
+/// guarded players; `custom_mixing_thread` writes slider + mute for custom-preview PIDs).
 fn set_the_mixer_level(request: MixerRequest) -> bool {
     let mut written = false;
     let mut no_neighbours: Option<Neighbours> = None;
 
-    // Safety: the caller's thread holds an apartment, which in this module is the mixing thread's
-    // own, and the session found is dropped with the walk.
+    // SAFETY: the caller's thread holds an apartment (the mixing thread's own), and the session
+    // found is dropped with the walk.
     unsafe {
         each_session(
             &mut None,
@@ -369,10 +334,12 @@ fn set_the_mixer_level(request: MixerRequest) -> bool {
     written
 }
 
-/// Read the mixer's side of a launched film, on a thread of its own, and write what it says.
+/// Spawn the `playback-mixer` thread to walk the mixer for a launched film and write `the_line`.
 ///
-/// Nothing at all happens where the trace is not asked for (see the module note): no thread, no
-/// apartment and no COM, which is what makes this free on a run nobody is diagnosing.
+/// Untraced (`!playback_trace::asked()`): no thread, no apartment, no COM, no cost. Callers:
+/// `src/ui/preview_window/playback_trace.rs::watch_the_engine` and
+/// `src/ui/preview_window/video_playback.rs`. CONTRACT: writes exactly one trace line; an apartment
+/// refusal is written as `session refused pid P why apartment default -` and returns.
 pub(super) fn watch_the_mixer(pid: u32) {
     if !playback_trace::asked() {
         return;
@@ -381,9 +348,9 @@ pub(super) fn watch_the_mixer(pid: u32) {
     let _ = std::thread::Builder::new()
         .name("playback-mixer".to_string())
         .spawn(move || {
-            // **The apartment is taken here and nowhere else** (see the module note). A refusal is an
-            // answer like any other and is written as one; a thread that already has an apartment
-            // must still give it back below, so only a refusal skips the `CoUninitialize`.
+            // Apartment taken on this `playback-mixer` thread (`CoInitializeEx` returns an `HRESULT`;
+            // S_FALSE = already initialized is not `is_err()`, so only a refused init skips the
+            // `CoUninitialize` below). A refusal is written as its own `session refused` line.
             let taken = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if taken.is_err() {
                 let refused = Probe {
@@ -398,10 +365,10 @@ pub(super) fn watch_the_mixer(pid: u32) {
 
             let mut probe = walk_the_mixer(pid);
             for _ in 1..MIXER_WALKS {
-                // **A walk that found the player's session has the answer**, and a thread with no
-                // apartment will not have one on the next walk either — both are done. A walk that
-                // could not reach the audio service is walked again, because that is exactly the case
-                // a second walk can answer differently: the service is coming up with the player.
+                // ORDER: stop at the first walk that found the player's session; otherwise retry — a
+                // walk refused by the audio service (`Enumerator`/`Endpoints`) may succeed once the
+                // service comes up with the player. `Refusal::Apartment` is handled before this loop
+                // (`walk_the_mixer` never yields it; the check is defensive).
                 if probe.theirs.is_some() || probe.refused == Some(Refusal::Apartment) {
                     break;
                 }
@@ -411,163 +378,142 @@ pub(super) fn watch_the_mixer(pid: u32) {
 
             playback_trace::write(&the_line(pid, &probe));
 
-            // Safety: this thread's apartment is the one taken at the top of it, and nothing of the
-            // walk outlives the function that made it — every interface is dropped inside
-            // `walk_the_mixer`, before this line.
+            // SAFETY: this thread's apartment is the one taken at the top of it; every COM interface
+            // was dropped inside `walk_the_mixer` before this line.
             unsafe { CoUninitialize() };
         });
 }
 
-/// What one walk of the machine's render endpoints said about a player.
+/// One walk's result for `pid`, built by `walk_the_mixer` and read by `the_line`.
 ///
-/// Every part of it is something the line can be written from, and nothing of it holds an interface:
-/// the walk is over before this is handed on, so the thread's apartment is still the only COM state
-/// anything here depends on.
+/// Holds no COM interface: the walk is over before it is handed on.
 #[derive(Default)]
 struct Probe {
-    /// How many sessions the machine's render endpoints listed between them, whoever they belong to.
+    /// Sessions enumerated across all active render endpoints, any owner (`Walked::sessions`).
     sessions: usize,
-    /// How many of those belonged to the player's pid.
+    /// How many of those had `GetProcessId == pid`.
     matching: usize,
-    /// The process each listed session belonged to, where one could be read: what a miss is counted
-    /// against the player's own tree by (see [`the_children_among`]).
+    /// Pids of every session whose pid could be read (all owners, walk order); input to
+    /// [`the_children_among`] on a miss.
     listed: Vec<u32>,
-    /// How many of those sessions belong to a process the player itself started, counted only where
-    /// none of them is the player's own (see [`the_children_among`]).
+    /// Direct children of `pid` appearing in `listed`; set only when `matching == 0`
+    /// ([`the_children_among`]).
     children: usize,
-    /// The first of those that is the player's, and the only one whose facts are written.
+    /// First matching session's facts; only this one is written while all matches are counted.
     theirs: Option<Theirs>,
-    /// The sessions the endpoints listed beside the player's, which is what a mute a new session
-    /// inherits would have come from (see [`Neighbours`]).
+    /// Non-player sessions listed beside the player's (`Neighbours`); empty unless the walk passed
+    /// `Some` (traced walks only).
     neighbours: Neighbours,
-    /// The default render endpoint at the instant of the walk, which is the half the session's own
-    /// endpoint is compared against.
+    /// Default render endpoint (`GetDefaultAudioEndpoint(eRender, eConsole)`) read at the top of the
+    /// walk; `None` if unavailable. Compared against a session's own `endpoint`.
     default: Option<Endpoint>,
-    /// What made the walk impossible, where something did — COM refused, the enumerator refused, or
-    /// no endpoint could be listed at all.
+    /// Why the walk stopped: `Enumerator`/`Endpoints` from `each_session`, `Apartment` from
+    /// `watch_the_mixer` before any walk.
     refused: Option<Refusal>,
 }
 
-/// What one session says about the player it belongs to.
+/// Facts of one matching session, read by `the_session` from the session interface and its endpoint.
 struct Theirs {
-    /// `Active`, `Inactive` or `Expired`, as the OS reports it.
+    /// `Active` / `Inactive` / `Expired` as reported; `Unknown` when `GetState` fails or is unmapped.
     state: State,
-    /// Who the session is, whole, rather than the name at the end of one of its identifiers (see
-    /// [`Identity`]).
+    /// Whole session identity ([`Identity`]); read unconditionally by `the_session` (only
+    /// `walk_the_mixer` calls it, and only when traced).
     identity: Identity,
-    /// The mixer's own slider, as a share of full — **not** the level the player was given.
+    /// Mixer slider (`ISimpleAudioVolume::GetMasterVolume`) as a share of full `0.0..=1.0`, NOT the
+    /// level the player was given; `None` when unread.
     volume: Option<f32>,
-    /// The per-channel volumes of the stream, which is where a level handed to the driver shows up.
+    /// Per-channel volumes (`the_channels_of`), where a driver-level handover shows up.
     channels: Channels,
-    /// The mixer's own mute switch, which silences a film at any level at all and is the player's
-    /// own mute's independent twin.
+    /// Mixer mute switch (`GetMute`); independent of the player's own `mute`; `None` when unread.
     mute: Option<bool>,
-    /// The endpoint the session was listed on.
+    /// The endpoint the session was listed on (`the_endpoint`).
     endpoint: Endpoint,
 }
 
-/// **Who Windows believes a session is, which is the whole of what its remembered volume and mute are
-/// keyed by.**
+/// Whole Windows session identity: what the mixer keys per-app remembered volume and mute by.
 ///
-/// The mixer keeps a session's slider and its mute per application, and it reads an application off these
-/// two identifiers rather than off the executable's name: two sessions of one `mpv.exe` that are
-/// remembered differently are two identifiers that differ somewhere in the middle — a device path, or the
-/// instance's own guid — which is exactly the difference a line that printed only `mpv.exe` could never
-/// show. So both are written entire, and the image the pid is actually running beside them, so that an
-/// identifier can be read against a real file rather than against Windows' own device spelling of one.
-///
-/// **Nothing here is a write and nothing here is required**: a session that will not hand over an
-/// identifier has `-` where it would be, and the line keeps the rest.
+/// The mixer keys a session's slider and mute on `GetSessionIdentifier` + `GetSessionInstanceIdentifier`,
+/// not on the executable name: two `mpv.exe` sessions remembered differently differ mid-identifier (a
+/// device path or the instance GUID), a difference an `mpv.exe`-only line could never show. Both are
+/// written whole beside the pid's real image path, so an identifier can be read against a real file.
+/// Nothing here is a write or required: an unread half is `None` (rendered `-`).
 #[derive(Default, Clone, PartialEq, Debug)]
 pub(super) struct Identity {
-    /// The executable the session identifier ends in, where it names one (see [`the_executable_named`])
-    /// — the word the line carried before there was an identity to carry.
+    /// `.exe` tail of `session` (`the_executable_named`), or `None` when it names no program.
     identifier: Option<String>,
-    /// `IAudioSessionControl2::GetSessionIdentifier` as Windows gave it, whole.
+    /// `IAudioSessionControl2::GetSessionIdentifier` verbatim; `None` if unread.
     session: Option<String>,
-    /// `IAudioSessionControl2::GetSessionInstanceIdentifier` as Windows gave it, whole — the same
-    /// endpoint and image with the instance's own guid beside them.
+    /// `IAudioSessionControl2::GetSessionInstanceIdentifier` verbatim: endpoint + image + instance
+    /// GUID.
     instance: Option<String>,
-    /// The executable the session's pid is running, by its whole path (see
-    /// `app::engine_processes::image_path_of`).
+    /// Running image path of the session's pid (`src/app/engine_processes.rs::image_path_of`).
     image: Option<String>,
 }
 
-/// One of the sessions the endpoints listed beside the player's own.
+/// One session listed beside the player's own (`Neighbours`).
 ///
-/// **Named and not described**, because the hypothesis this is written for is a negative one: a session
-/// left behind by a process that has ended, still muted, is what a new session inherits from — so the one
-/// neighbour that matters most is the one an ordinary walk would skip, and the word for it is `dead` (see
-/// `the_neighbour_word`). Nothing is read of a neighbour that a line does not say.
+/// WHY `dead` matters: the carrier hypothesis is a session left behind by an ended process, still
+/// muted, that a new session inherits from; `the_neighbour_word` writes it `dead` rather than skipping
+/// it.
 #[derive(Clone, PartialEq, Debug)]
 struct Neighbour {
-    /// The pid the mixer listed the session under.
+    /// Pid the mixer listed the session under.
     pid: u32,
-    /// The executable its identifier names, where it names one — the tail, as the player's own line
-    /// writes it.
+    /// `.exe` tail of its session identifier (`the_identifier_of`), or `None`.
     identifier: Option<String>,
-    /// `Active`, `Inactive` or `Expired`, as the OS reports it.
+    /// `Active` / `Inactive` / `Expired`, or `Unknown` when `GetState` fails or is unmapped.
     state: State,
-    /// The mixer's own mute switch for that session.
+    /// Mixer mute switch for that session (`GetMute`); `None` when unread.
     mute: Option<bool>,
-    /// The mixer's own slider for it, as a share of full.
+    /// Mixer slider for it, share of full `0.0..=1.0`; `None` when unread.
     volume: Option<f32>,
-    /// Whether the process the session was listed under still exists: `Some(false)` where the mixer
-    /// lists a session for a pid that has ended, and `None` where the machine would not list its
-    /// processes at all.
+    /// `Some(true)` = pid absent from the `engine_processes::running` snapshot (process ended, written
+    /// `dead`); `Some(false)` = still running; `None` = snapshot unread (`running()` returned `None`).
     gone: Option<bool>,
 }
 
-/// The sessions the endpoints listed beside the player's own, which is what a new session inherits a mute
-/// from if anything does.
+/// Non-player sessions listed beside the player's own, built only when `each_session` gets `Some`
+/// (traced walks: `walk_the_mixer`, `look_on_this_apartment`).
 ///
-/// **A carrier has to be visible on the same line as the victim**, which is the whole of why this is
-/// gathered: `found 1 of 3` says a player was listed among others and says nothing about who they were.
-/// Nothing here is read where no trace asked for it (see `each_session`), so a guarded player's look on a
-/// run nobody is diagnosing pays nothing for the field.
+/// A mute carrier must be visible on the same line as the victim: `found 1 of 3` says nothing about
+/// who the others were. Untraced walks read none of this.
 #[derive(Default, Clone, PartialEq, Debug)]
 pub(super) struct Neighbours {
-    /// How many sessions the endpoints listed beside the player's, whoever they belong to — the count
-    /// the cap above is written against, and the whole of it where the cap left any out.
+    /// Every non-player session listed, however many (the cap applies only to `written`).
     listed: usize,
-    /// The first [`NEIGHBOURS_WRITTEN`] of them, in the order the walk listed them.
+    /// First [`NEIGHBOURS_WRITTEN`] neighbours, in walk order.
     written: Vec<Neighbour>,
 }
 
-/// The per-channel volumes a session reports, which are the ones a driver-level handover moves.
+/// Per-channel session volumes (`the_channels_of`), where a driver-level handover moves the level.
 ///
-/// **Why this is a number apart from the session's slider**: mpv runs at `--softvol=no` by default, so
-/// the level this app hands it is not applied inside the player at all — it goes down to the driver as
-/// a per-stream volume, and neither mpv's own `volume` nor the mixer's slider is that number. A stream
-/// whose slider reads full with one of its channels at nothing is a silent film whose every other
-/// answer says sound.
-///
-/// **An interface that would not be had is a word of its own** rather than a missing field: `refused`
-/// says the per-stream level was not read, and it can never be mistaken for a stream at nothing.
+/// WHY separate from the session slider: mpv's default `--softvol=no` means the level it was given is
+/// not applied inside the player; neither mpv's `volume` nor the mixer slider is the per-stream value,
+/// and a full slider with one channel at nothing is a silent film every other answer calls sound.
+/// `refused` is a word of its own so an unread interface can never be mistaken for a stream at nothing.
 enum Channels {
-    /// One share of full per channel the session reported, and `None` for a channel it would not
-    /// answer for; `count` is how many it says it has, which can be more than were asked for.
+    /// One share of full per channel read (`0..min(count, CHANNELS_WRITTEN)`); `None` for a channel the
+    /// mixer would not answer for. `count` is the full reported count and may exceed `volumes.len()`.
     Read {
         volumes: Vec<Option<f32>>,
         count: u32,
     },
-    /// The session would not hand over `IChannelAudioVolume`, or would not say how many channels it
-    /// has, so the per-stream level is unread.
+    /// `IChannelAudioVolume` cast failed or `GetChannelCount` failed: per-stream level unread.
     Refused,
 }
 
-/// One endpoint as a line names it: the name Windows shows the user, and the id the mixer keys its
-/// sessions on.
+/// One endpoint as a line names it: `name` = `PKEY_DEVICE_FRIENDLY_NAME` (`the_name_of`), `id` =
+/// `IMMDevice::GetId` (`the_id_of`, the id the mixer keys sessions on).
 #[derive(Default)]
 struct Endpoint {
     name: Option<String>,
     id: Option<String>,
 }
 
-/// The state a session is in, as this app reads it.
+/// Session state as this app reads it (`State::of`).
 ///
-/// A value of its own rather than the crate's `AudioSessionState`, because the reading of it is the
-/// part worth testing and a test should not have to build a COM type to say what `Expired` is.
+/// Own enum rather than the crate's `AudioSessionState` so tests can name `Expired` without building
+/// a COM type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     Active,
@@ -577,7 +523,7 @@ enum State {
 }
 
 impl State {
-    /// The state the OS reported, and `Unknown` for a value this build has no word for.
+    /// Map the OS state value; anything unrecognized -> `Unknown`.
     fn of(state: AudioSessionState) -> Self {
         if state == AudioSessionStateActive {
             Self::Active
@@ -591,21 +537,20 @@ impl State {
     }
 }
 
-/// What stopped a walk from being made at all, which is written down rather than passed over: a probe
-/// that says nothing about its own failure reads as a machine with no session, and those are two
-/// different findings (see the module note).
+/// Why a walk could not be made; written down rather than passed over as `session none` (a silent
+/// failure would read as a machine with no session, a different finding).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Refusal {
-    /// The thread could not take an apartment, so no COM call was ever made.
+    /// `CoInitializeEx` failed on the probing thread; no COM call was made.
     Apartment,
-    /// The device enumerator itself could not be made.
+    /// `CoCreateInstance(MMDeviceEnumerator)` failed.
     Enumerator,
-    /// The render endpoints could not be listed.
+    /// `EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)` failed.
     Endpoints,
 }
 
 impl Refusal {
-    /// The word a line names a refusal by.
+    /// Line word for a refusal: `apartment` / `enumerator` / `endpoints`.
     fn word(self) -> &'static str {
         match self {
             Self::Apartment => "apartment",
@@ -615,48 +560,43 @@ impl Refusal {
     }
 }
 
-/// Where a slider stops being a hand's and starts being this app's fault.
+/// Slider threshold below which a muted session is a user's hand, not a fault to cure.
 ///
-/// **A session muted with its slider at nothing is a setting somebody made** in the mixer's own
-/// window, and the mute beside it is part of that setting rather than a fault under a player that
-/// cannot see it. The line writes a slider to three places (see `the_mixer_word`), so a slider that
-/// would be written `0.000` is one at nothing, and it is a hand.
+/// A session muted with its slider at (near) nothing is a deliberate setting in Windows' mixer; the
+/// mute beside it belongs to that setting. `the_mixer_word` prints three decimals, so anything below
+/// `A_SLIDER_UP` renders `0.000`; `the_warrant` returns `Warrant::LeaveIt` there. UNIT: share 0.0..=1.0.
 const A_SLIDER_UP: f32 = 0.0005;
 
-/// What a muted session warrants, which is the whole of the rule this module writes by.
-///
-/// **A pure function of three answers** — the mixer's slider, the mixer's mute switch, and the launch
-/// that began the player — so that what this module will and will not write can be read and tested with
-/// no mixer on the machine (see `the_warrant`).
+/// What a muted session warrants (`the_warrant`): pure function of slider, mute switch, launch level
+/// and engine, so the write rule is testable with no mixer on the machine.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Warrant {
-    /// Nothing: the switch is off, the session would not say which way it is, or the launch asked for
-    /// no audio at all — a silence the setting chose is not a fault to heal.
+    /// No write: mute is not `Some(true)`, or `launched_without_audio(engine, asked)` (mpv at level 0
+    /// gets `--aid=no`: a silence the launch chose is not a fault to heal).
     Nothing,
-    /// The switch is on with the slider up: the fault a captured run proved, and the one write this
-    /// cure makes.
+    /// Mute on, slider up or unread: the fault the captured run proved; `the_cure_of` writes
+    /// `SetMute(false)`.
     TakeItOff,
-    /// The switch is on with the slider at nothing: a hand, written down and left (see
-    /// [`A_SLIDER_UP`]).
+    /// Mute on with slider below [`A_SLIDER_UP`]: a hand, recorded and left (`Cure::TurnedDown`).
     LeaveIt,
 }
 
-/// What came of one look at a session's mute switch, in the words a line is read by.
+/// Outcome of `the_cure_of` on one session; `word()` supplies the read-back clause suffix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Cure {
-    /// Nothing was written, because nothing was warranted.
+    /// No write warranted (`Warrant::Nothing`), or the session's volume interface was unavailable.
     Nothing,
-    /// The mute was on and the mixer took `SetMute(false)`.
+    /// Mute on and `SetMute(false)` succeeded (`Warrant::TakeItOff`).
     Unmuted,
-    /// `SetMute(false)` was refused, or the session went before it could be asked — **a failure that is
-    /// written down rather than swallowed**, since the film is still silent.
+    /// `SetMute(false)` failed (write refused or session gone); written down, not swallowed, since the
+    /// film is still silent.
     Refused,
-    /// The mute is a hand's, at a slider that is down: written down and left as it was.
+    /// Mute on with slider down (`Warrant::LeaveIt`): recorded and left untouched.
     TurnedDown,
 }
 
 impl Cure {
-    /// The word a read-back names a cure by, and nothing at all where nothing was warranted.
+    /// Clause suffix in `the_session_word`: `cured` / `cure-failed` / `left-alone`; "" for `Nothing`.
     fn word(self) -> &'static str {
         match self {
             Self::Nothing => "",
@@ -667,34 +607,34 @@ impl Cure {
     }
 }
 
-/// What one look at a guarded player's session came to (see `look_and_cure`).
+/// Outcome of one guarded-player look (`look_and_cure` -> `look_on_this_apartment`).
 ///
-/// **Not `Copy` any more, and it is the identity that made it so**: the two identifiers and the sessions
-/// beside a player are strings and a list, and the look is moved into the report rather than handed about.
+/// Not `Copy`: `identity` and `neighbours` hold `String`s and a `Vec`, and the look is moved into
+/// `audio_guard`'s report.
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum Seen {
-    /// No session for this pid on any of the machine's render endpoints.
+    /// Walk ran, no session for this pid on any active render endpoint.
     Absent,
-    /// Windows would not list its sessions at all, so the question was never put to one.
+    /// Walk could not be made (`Refusal`); distinct from `Absent`.
     Refused(Refusal),
-    /// The player's session, the mixer's slider and mute switch as they stood, and what that switch
-    /// warranted.
+    /// Found a session of `pid`: mixer slider, mute switch, cure, and (traced only) identity +
+    /// neighbours.
     There {
         mixer: Option<f32>,
         mute: Option<bool>,
         cure: Cure,
-        /// The whole of who the session is, which is what a mute remembered against it is keyed by —
-        /// read where a trace asked for it and left empty where none did (see [`Identity`]).
+        /// Whole session identity; read only when `playback_trace::asked()`, else
+        /// `Identity::default()` (see [`Identity`]).
         identity: Identity,
-        /// The sessions the endpoints listed beside this one, which is where a mute the player cannot see
-        /// would have come from (see [`Neighbours`]).
+        /// Sessions listed beside this one; filled only when traced, else `Neighbours::default()` (see
+        /// [`Neighbours`]).
         neighbours: Neighbours,
     },
 }
 
 impl Seen {
-    /// A look that found the player's session in the state given, with the identity and the neighbours
-    /// still to be filled in by the walk that found it (see `look_on_this_apartment`).
+    /// Build `There` with empty identity/neighbours; `look_on_this_apartment` fills them through
+    /// `with_identity_and_neighbours`.
     pub(super) fn there(mixer: Option<f32>, mute: Option<bool>, cure: Cure) -> Self {
         Self::There {
             mixer,
@@ -705,10 +645,8 @@ impl Seen {
         }
     }
 
-    /// **The same look with the two answers only the end of the walk can give**: the whole identity of
-    /// the session, and the sessions the endpoints listed beside it. They are attached here rather than
-    /// read into the look where the session was found, because the neighbour list is still being filled
-    /// for as long as the walk is running.
+    /// Attach identity + neighbours gathered at the end of the walk; no-op unless `self` is `There`.
+    /// WHY attached late: the neighbour list is still being filled while `look` runs.
     fn with_identity_and_neighbours(mut self, identity: Identity, neighbours: Neighbours) -> Self {
         if let Self::There {
             identity: theirs,
@@ -723,18 +661,14 @@ impl Seen {
         self
     }
 
-    /// **What a player's verdict comes to with the machine's own answer beside it**: the third
-    /// silence, and the reason this module is asked at every read.
+    /// Fold the OS session answer into the player's verdict (`Verdict`); the third silent-film road.
     ///
-    /// A session that is muted and still muted is `Verdict::SessionMuted` — the film every answer on
-    /// the player's pipe calls sound. A session whose mute the cure took off is `Heard`, because that
-    /// is what the film is now: the write was the whole of what was wrong with it. And a look that
-    /// said nothing about a mute — no session, a walk that refused, a switch the mixer would not read —
-    /// leaves the player's own verdict exactly as it was, which is the rule
-    /// `EngineAnswers::an_output_opened` keeps for an unknown, and for the same reason.
-    ///
-    /// **A player that is already a fault of its own keeps it**: `no-track`, `no-device` and the
-    /// player's own `silent` are the ladder's road, and a session cannot soften one of them.
+    /// CONTRACT: any `engine != Verdict::Heard` passes through unchanged (`NoTrack` / `NoDevice` /
+    /// `Silent` are the ladder's road; a session cannot soften one). For `Heard`: `There { mute:
+    /// Some(true), cure != Cure::Unmuted }` -> `Verdict::SessionMuted` (muted and still muted, or left
+    /// alone, or cure failed); `Cure::Unmuted` stays `Heard` (the write fixed the film). `Absent`,
+    /// `Refused` and `mute: None` leave `Heard` unchanged, the same rule `EngineAnswers::an_output_opened`
+    /// keeps for an unknown.
     pub(super) fn the_verdict_of(&self, engine: Verdict) -> Verdict {
         if engine != Verdict::Heard {
             return engine;
@@ -753,14 +687,11 @@ impl Seen {
 
 /// What a session's mute switch warrants, given the launch that began the player.
 ///
-/// **The launch's form is half the rule**, for the reason it is half the verdict: only mpv at a level
-/// of zero is handed no track at all (see `video_launch::launched_without_audio`), so there is no
-/// session of this app's making to have muted — and a mute on a player begun without audio is
-/// nobody's but the mixer's. FFmpeg's player keeps its track at every level and is at a slider the
-/// app moved, so a mute on that session is still the fault this cure exists for.
-///
-/// **A mute the mixer would not report is not a mute**, and neither is a session whose slider could
-/// not be read at all: a switch this build cannot read is not a switch to throw.
+/// CONTRACT: `Nothing` when `launched_without_audio(engine, asked)` (only mpv at level 0 gets no track,
+/// `--aid=no`: no session of this app's making to have muted; ffplay keeps its track at every level and
+/// is turned down at the mixer, so its mute still warrants) or `mute != Some(true)` (unread mute is not
+/// a mute). `LeaveIt` when `mixer < A_SLIDER_UP` (user hand). Otherwise `TakeItOff`, including
+/// `mixer == None` (an unread slider is not the hand's `0.000`).
 fn the_warrant(mixer: Option<f32>, mute: Option<bool>, asked: u32, engine: Engine) -> Warrant {
     if super::video_launch::launched_without_audio(engine, asked) || mute != Some(true) {
         return Warrant::Nothing;
@@ -773,44 +704,34 @@ fn the_warrant(mixer: Option<f32>, mute: Option<bool>, asked: u32, engine: Engin
     Warrant::TakeItOff
 }
 
-/// The key Windows keeps an endpoint's user-visible name under.
+/// Windows property key for an endpoint's user-visible name (`PKEY_Device_FriendlyName`).
 ///
-/// The crate binds this key only behind a feature this app has no other use for
-/// (`Devices_FunctionDiscovery`), so it is written out here by the set's canonical id and the
-/// property id Windows documents — the way the listing's own four columns are (see
-/// `explorer_hook::view_sort`).
+/// The `windows` crate binds it only under feature `Win32_Devices_FunctionDiscovery`, which this app
+/// does not enable, so it is restated from the canonical fmtid/pid — same pattern as the shell listing
+/// columns in `src/shell/explorer_hook/view_sort.rs::PKEY_ITEM_NAME_DISPLAY`.
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
     pid: 14,
 };
 
-/// Every session the machine's render endpoints list, handed to `look` with the pid it belongs to and
-/// the endpoint it was listed on.
+/// Walk every active render endpoint and hand each session's `(pid, control, device)` to `look`.
 ///
-/// **One walk and two questions**: the probe line (see `walk_the_mixer`) and the guard's look (see
-/// `look_and_cure`) are the same enumeration with a different reader behind it, and it is written once
-/// so that neither can drift from the other — a session found for one is found for both, and the
-/// endpoints are walked in the same order for a line as for a write.
+/// One enumeration shared by probe (`walk_the_mixer`) and guard (`look_on_this_apartment`), so both
+/// find the same sessions in the same order. Every endpoint is walked, not only the default, so a
+/// stream on a device nobody listens to is visible. `*default` is filled with
+/// `GetDefaultAudioEndpoint(eRender, eConsole)` (mapped by `the_endpoint`) before enumeration, `None`
+/// if unavailable, so a line compares the session endpoint against the room's device at that instant.
 ///
-/// **Every endpoint and not only the default one**, because a stream that landed on a device the user
-/// is not listening to is one of the answers this module exists to give, and a walk of the default
-/// endpoint alone could never see one. `default` is filled with the default render endpoint as it
-/// stood at the top of the walk, before anything is enumerated, so that what a line says about it is
-/// the device the room was listening through at that instant.
+/// `look` returns `true` to end the walk immediately; a tracing look keeps returning `false` so
+/// `neighbours` is complete. Returns `Walked { sessions, refused }` for all owners.
 ///
-/// `look` answers whether it has found what it came for: a `true` ends the walk where it stands, which
-/// is what a look for one player wants, and is why a look that is also tracing goes on — the sessions
-/// beside the player's are half of what its line says (see [`Neighbours`]). The count of sessions the
-/// endpoints listed is handed back whoever they belong to, and so is what stopped the walk.
+/// `neighbours == Some` (traced walks only): every non-player session is counted in `listed` and the
+/// first [`NEIGHBOURS_WRITTEN`] are read via `the_neighbour`; `None` reads no process snapshot and no
+/// neighbour fields. Sessions whose `IAudioSessionControl2` cast or `GetProcessId` fails are counted
+/// in `sessions` but never handed to `look` (so never in `listed` or `neighbours`).
 ///
-/// **`neighbours` is `Some` only where a line will name them**, and `None` is the untraced walk this
-/// module has always made: no process is listed, no identifier read and no session asked anything it was
-/// not asked before. Where it is `Some`, every session the endpoints list that is not the player's own
-/// is counted, and the first [`NEIGHBOURS_WRITTEN`] of them are read for the five answers a neighbour is
-/// written with.
-///
-/// Safety: the caller's thread must hold an apartment, and nothing `look` keeps may outlive the call —
-/// every interface here is dropped before this returns.
+/// SAFETY: the caller's thread must hold a COM apartment, and nothing `look` keeps may outlive the
+/// call — every interface created here is dropped before return.
 unsafe fn each_session(
     default: &mut Option<Endpoint>,
     pid: u32,
@@ -843,12 +764,10 @@ unsafe fn each_session(
 
     let count = endpoints.GetCount().unwrap_or(0);
 
-    // **The processes the machine is running, read once for the whole walk** — and only where a line
-    // asked to name the sessions beside the player's, which is after the endpoints were listed so that a
-    // walk that stops here has paid nothing for them. A session listed under a pid that has ended is the
-    // neighbour a mute is inherited from, and it is asked of one snapshot rather than of a handle per
-    // session: an id this app may not open is not a process that has ended (see
-    // `app::engine_processes::running`).
+    // ORDER: one `engine_processes::running()` snapshot per walk, and only when `neighbours` is `Some`
+    // (traced); it runs after the endpoint list so a walk refused at Enumerator/Endpoints pays nothing.
+    // WHY snapshot, not OpenProcess per session: pids this app may not open still appear in the
+    // ToolHelp snapshot, so a missing pid means the process ended (`src/app/engine_processes.rs::running`).
     let live = if neighbours.is_some() {
         super::engine_processes::running()
     } else {
@@ -870,15 +789,10 @@ unsafe fn each_session(
             };
             walked.sessions += 1;
 
-            // **`GetProcessId` is the whole of the match**, and it is the second generation of the
-            // interface that answers it: a session belongs to the process that made it whatever its
-            // identifier says, and a session a process inherited from its parent carries the parent's
-            // pid as readily as the parent's image (see `the_executable_named`, which is the
-            // identifier's half of the same question).
-            //
-            // **It is read for every session and not only for a match**, because a miss counts the
-            // sessions the player's own children made (see `the_children_among`), and because a look
-            // for a player cannot be answered by a session whose pid is not said.
+            // Match key: `IAudioSessionControl2::GetProcessId` (the identifier half is
+            // `the_executable_named`). Read for EVERY session, not only matches: a miss needs the pid
+            // for `the_children_among`, and `neighbours` needs non-player pids too. Sessions failing
+            // this cast or `GetProcessId` are skipped before `look` (still counted in `sessions`).
             let Ok(theirs) = control.cast::<IAudioSessionControl2>() else {
                 continue;
             };
@@ -886,9 +800,9 @@ unsafe fn each_session(
                 continue;
             };
 
-            // **The sessions beside the player's, read here so that both walks say them the same way**,
-            // and never the player's own: they are put down before the look is handed the session, so a
-            // look that ends the walk at the player cannot cut the list short.
+            // Non-player sessions only, recorded before `look` is called so a `look` that stops the
+            // walk cannot drop the current session's neighbour entry; only the first
+            // `NEIGHBOURS_WRITTEN` are read via `the_neighbour`, `gone` from the `live` snapshot.
             if session_pid != pid {
                 if let Some(neighbours) = neighbours.as_mut() {
                     let gone = live.as_deref().map(|live| !live.contains(&session_pid));
@@ -910,28 +824,30 @@ unsafe fn each_session(
     walked
 }
 
-/// What one walk of the machine's endpoints came to, whoever its sessions belong to.
+/// What `each_session` returned: sessions enumerated across all owners, and the refusal that stopped
+/// the walk.
 #[derive(Default)]
 struct Walked {
-    /// How many sessions the render endpoints listed between them.
+    /// Sessions whose `GetSession(at)` succeeded, all owners.
     sessions: usize,
-    /// What stopped the walk, where something did.
+    /// `Enumerator` or `Endpoints` (never `Apartment`; see `Refusal`).
     refused: Option<Refusal>,
 }
 
-/// Walk every render endpoint this machine has and answer what the mixer says about one player.
+/// Walk every active render endpoint for `pid` and return the `Probe` for `the_line`.
 ///
-/// **Every read it makes is a read** (see `each_session`): the probe describes and never writes. The two
-/// writes this module makes are the guard's, by `look_and_cure` on a session it found for a player this
-/// app is standing behind, and the app's level, by the mixing thread alone (see `set_the_mixer_level`).
+/// Read-only: the probe never writes to a session. Module writes live elsewhere — `the_cure_of`
+/// (`SetMute(false)` on a guarded player's session), `set_the_mixer_level` (`SetMasterVolume` for the
+/// app level on `the_mixing_thread`) and `custom_mixing_thread` (`SetMasterVolume` + `SetMute` for
+/// custom-preview PIDs). `neighbours` gathered only when `playback_trace::asked()`; `children` only on
+/// a miss.
 fn walk_the_mixer(pid: u32) -> Probe {
     let mut probe = Probe::default();
-    // **The sessions beside the player's only where a line will name them**, which is what the trace is
-    // (see `each_session`).
+    // Neighbours only where a line will name them (`playback_trace::asked()`); untraced passes None.
     let mut neighbours = playback_trace::asked().then(Neighbours::default);
 
-    // Safety: every interface the walk holds is one `each_session` makes and drops before it returns,
-    // on a thread whose apartment its caller took. Nothing here is written to a session.
+    // SAFETY: every interface the walk holds is made and dropped inside `each_session`; the calling
+    // thread holds an apartment (`watch_the_mixer` takes its own). Nothing here writes to a session.
     unsafe {
         let walked = each_session(
             &mut probe.default,
@@ -949,8 +865,8 @@ fn walk_the_mixer(pid: u32) -> Probe {
                     probe.theirs = Some(the_session(control, device, session_pid));
                 }
 
-                // **Every session of this pid is counted and the first one's facts are the ones
-                // written**, so the walk goes on to the count rather than stopping at the first match.
+                // INVARIANT: every session of this pid is counted (`matching`), but only the first
+                // match's facts are read into `theirs`; the closure returns false so the walk runs on.
                 false
             },
         );
@@ -960,8 +876,8 @@ fn walk_the_mixer(pid: u32) -> Probe {
 
     probe.neighbours = neighbours.unwrap_or_default();
 
-    // **A miss is counted against the player's own tree before it is written**, and only a miss: a
-    // session that is the player's own already answers the question the count is for.
+    // `children` is filled only on a miss (`matching == 0`): a match already answers what the count
+    // is for (`the_children_among`).
     if probe.matching == 0 {
         probe.children = the_children_among(&probe.listed, pid);
     }
@@ -969,29 +885,25 @@ fn walk_the_mixer(pid: u32) -> Probe {
     probe
 }
 
-/// **Look at the session Windows has for one guarded player, and take its mute off where the rule says
-/// a mute is this app's business.**
+/// Look at the Windows audio session for one guarded player, and un-mute it where `the_warrant` says
+/// the mute is this app's fault.
 ///
-/// It is called for every read the playback guard already makes and for no other reason, so a run
-/// without a trace walks the mixer exactly as often as it reads a player — which is the whole of what
-/// the cure costs (see `audio_guard::spawn_probe`), and why nothing here is on a schedule of its
-/// own. **A traced look reads one thing more and writes nothing more**: it goes on past the session it
-/// found until the endpoints are walked out, so that the sessions beside the player's can be written on
-/// the line a cure makes, and it reads a session's whole identity while that session is still in hand
-/// (see [`Identity`] and [`Neighbours`]) — the writes it makes are the same one, or none.
+/// Caller: `src/ui/preview_window/audio_guard.rs::spawn_probe` only, once per probe read, on the
+/// `audio-guard` thread straight after `playback_trace::ask_the_engine` — no schedule of its own.
+/// Runs whether or not `RHP_PLAYBACK_TRACE` is set: an untraced look still cures; a traced look also
+/// reads `Identity` and `Neighbours` for the line (`a_cure_line`), with the same writes either way.
 ///
-/// **The apartment is the calling thread's and lasts for this call.** The preview loop holds one of its
-/// own for the engines that draw into it, so the only thread this may be called on is a probe thread of
-/// the guard's; nothing of the walk outlives the call, and nothing here touches an interface another
-/// thread's apartment made.
+/// ORDER: takes `COINIT_MULTITHREADED` on the calling thread, walks, `CoUninitialize`s before
+/// returning. Guard probe thread only — never the preview loop thread, which already holds its own
+/// apartment for the drawing engines (`src/ui/preview_window/event_loop.rs::run_preview_window` ->
+/// `src/readers/pdf_preview.rs::initialize_apartment`). No COM interface outlives the call.
 ///
-/// A look that finds no session for the pid answers `Seen::Absent` rather than nothing, and one that
-/// could not be made at all answers the part of the walk that refused — because a look that said
-/// nothing would read as a film with no session, and those are two different findings.
+/// CONTRACT: `Seen::Absent` = walk ran, no session for `pid`; `Seen::Refused(why)` = walk could not
+/// be made. Kept distinct: a silent result would read as a film with no session.
 pub(super) fn look_and_cure(pid: u32, asked: u32, engine: Engine) -> Seen {
-    // Safety: the apartment is taken here and given back at the end of this same call, whatever the
-    // walk found — the pattern `watch_the_mixer` keeps on its own thread, and for the same reason. A
-    // thread that already has an apartment still gives this one back, so only a refusal skips it.
+    // SAFETY: apartment taken here and returned before this fn exits, whatever the walk found;
+    // `CoInitializeEx` yields an `HRESULT` (S_FALSE = already initialized is not `is_err()`), so only
+    // a refused init skips the `CoUninitialize`.
     let taken = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if taken.is_err() {
         return Seen::Refused(Refusal::Apartment);
@@ -999,15 +911,19 @@ pub(super) fn look_and_cure(pid: u32, asked: u32, engine: Engine) -> Seen {
 
     let seen = unsafe { look_on_this_apartment(pid, asked, engine) };
 
-    // Safety: this thread's apartment is the one taken five lines up, and nothing of the walk outlives
-    // the call that made it.
+    // SAFETY: the apartment taken at the top of this fn; `Seen` holds no COM interface, so nothing
+    // of the walk outlives the call.
     unsafe { CoUninitialize() };
     seen
 }
 
 /// The walk and the one write, on an apartment its caller has already taken.
 ///
-/// Safety: this thread must hold an apartment, and the session found is dropped with the walk.
+/// CONTRACT: `Seen::There` carries `Identity::default()` and empty `Neighbours` unless
+/// `playback_trace::asked()` — the untraced look cures but reads neither.
+///
+/// SAFETY: the calling thread must hold an apartment (`each_session` CoCreates an enumerator); every
+/// interface is dropped before this returns.
 unsafe fn look_on_this_apartment(pid: u32, asked: u32, engine: Engine) -> Seen {
     let traced = playback_trace::asked();
     let mut found = None;
@@ -1023,16 +939,15 @@ unsafe fn look_on_this_apartment(pid: u32, asked: u32, engine: Engine) -> Seen {
                 return false;
             }
 
-            // **The first session of this pid is the one the player's sound is on**, and it is the one
-            // this module finds the player by everywhere (see `walk_the_mixer`). A walk nobody traces
-            // ends there; one a trace is reading goes on, because the sessions beside this one are half
-            // of what its line says (see [`Neighbours`]).
+            // INVARIANT: the first session of this pid is the player's — `walk_the_mixer` and
+            // `set_the_mixer_level` pick the same one. Untraced: `true` ends the walk here; traced:
+            // `false` keeps going for `Neighbours`.
             if found.is_some() {
                 return !traced;
             }
 
-            // **Who the session is, read while it is still in hand and only where a line will say it**
-            // (see [`Identity`]).
+            // Read only traced, and only for the first match (later matches hit the `found.is_some()`
+            // return above); grabbed now while the session interface is still in hand.
             if traced {
                 identity = the_identity_of(control, session_pid);
             }
@@ -1051,20 +966,21 @@ unsafe fn look_on_this_apartment(pid: u32, asked: u32, engine: Engine) -> Seen {
     }
 }
 
-/// One session as the cure reads it: the mixer's slider, its mute switch, and what that switch
-/// warranted — with the one write this cure makes, where the rule asks for it.
+/// Read one session the way the cure does: `ISimpleAudioVolume` slider + mute switch, the `Warrant`
+/// they come to, and the `SetMute(false)` write where it says `TakeItOff`.
 ///
-/// **`SetMute(false)` and nothing else**: not `SetMasterVolume` — that is the app's level, written by
-/// the mixing thread alone (see `set_the_mixer_level`) — and not `IChannelAudioVolume` or
-/// `IAudioEndpointVolume`. The slider and the per-channel volumes are a hand's or a handover's, and the
-/// mute switch is the one a captured run found on under a player that answered `mute no` — two
-/// switches, and the film had no sound through the half the player could not see.
+/// CONTRACT: the only write is `SetMute(false, null)` (null event context = no completion
+/// notification waited on). NEVER `SetMasterVolume` (owned by `the_mixing_thread` /
+/// `custom_mixing_thread`), any `IChannelAudioVolume` setter, or `IAudioEndpointVolume`. WHY: slider
+/// and channels are the user's or a driver handover's; the mixer mute switch is the second mute a
+/// captured run found on under an mpv reporting `mute no`.
 ///
-/// **An interface that would not be had is `Cure::Nothing`** rather than a guess: a session this build
-/// cannot read the mute of is not a session to throw a switch on, and the line says `mute -`.
+/// CONTRACT: `ISimpleAudioVolume` cast failure -> `Seen::there(None, None, Cure::Nothing)` (no write,
+/// `mixer - mute -`). `GetMute` failure -> `mute: None` -> `the_warrant` `Nothing` (no write, `mute
+/// -`). `GetMasterVolume` failure -> `mixer: None` -> still `TakeItOff` when mute is `true` (an
+/// unread slider is not the hand's 0.000; see `the_warrant`), rendered `mixer -`.
 ///
-/// Safety: the session must be one this thread holds, on the apartment its caller took. The write is
-/// made with no event context, which is what a write nobody waits on the mixer's answer for uses.
+/// SAFETY: `control` must be a session this thread holds, on an apartment its caller took.
 unsafe fn the_cure_of(control: &IAudioSessionControl, asked: u32, engine: Engine) -> Seen {
     let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
         return Seen::there(None, None, Cure::Nothing);
@@ -1084,26 +1000,25 @@ unsafe fn the_cure_of(control: &IAudioSessionControl, asked: u32, engine: Engine
     Seen::there(mixer, mute, cure)
 }
 
-/// The session manager of one endpoint, which is where its sessions are listed from.
+/// Activate an endpoint's `IAudioSessionManager2` and return its session enumerator.
 ///
-/// Safety: `device` must be an endpoint this thread holds; the manager is activated for the length of
-/// the walk and dropped with the enumerator it came from.
+/// SAFETY: `device` must be an endpoint this thread holds; the manager is local and dropped on
+/// return — only the enumerator outlives this call.
 unsafe fn the_sessions_of(device: &IMMDevice) -> windows::core::Result<IAudioSessionEnumerator> {
     device
         .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
         .and_then(|manager| manager.GetSessionEnumerator())
 }
 
-/// Read everything one session says about the player it belongs to.
+/// Read every field of `Theirs` from one session and the endpoint it was listed on.
 ///
-/// **Nothing here is required**: an identifier the OS would not give, a mixer that refuses its slider, a
-/// per-stream level that could not be had and a state this build has no word for are each written as
-/// `-`, `refused` or `unknown` rather than ending the line, because half of this answer is worth more
-/// than none of it, and a session that names its level and not its state is a line a reader can still
-/// use.
+/// CONTRACT: nothing is required — a failed state / slider / mute / channel query becomes
+/// `State::Unknown` / `None` / `Channels::Refused` (rendered `unknown` / `-` / `refused`) rather than
+/// dropping the session. `identity` is read unconditionally: the only caller, `walk_the_mixer`, runs
+/// traced.
 ///
-/// Safety: the session and the endpoint must both be ones this thread holds; the two volume interfaces
-/// are asked of the session itself, which is the one object that has them, and are dropped with it.
+/// SAFETY: `control` and `device` must be interfaces this thread holds; `ISimpleAudioVolume` and
+/// `IChannelAudioVolume` are cast from `control` inside this call and dropped with it.
 unsafe fn the_session(control: &IAudioSessionControl, device: &IMMDevice, pid: u32) -> Theirs {
     let volume = control.cast::<ISimpleAudioVolume>().ok();
 
@@ -1122,12 +1037,14 @@ unsafe fn the_session(control: &IAudioSessionControl, device: &IMMDevice, pid: u
     }
 }
 
-/// **The whole of who a session is**: both identifiers Windows keys its remembered volume and mute by,
-/// and the image the session's pid is really running (see [`Identity`]).
+/// Read both session identifiers whole (as Windows returns them), the executable tail of the session
+/// identifier, and the running image path of `pid` (see `Identity`).
 ///
-/// Safety: the session must be one this thread holds; each identifier is read and freed here, before the
-/// string it was copied into is handed on, and the process is one the caller has no right to anything but
-/// its path.
+/// CONTRACT: a missing half is `None`; `image` comes from `src/app/engine_processes.rs::image_path_of`
+/// (opens and closes its own `PROCESS_QUERY_LIMITED_INFORMATION` handle).
+///
+/// SAFETY: `control` must be a session this thread holds; each `PWSTR` is copied and freed inside
+/// `the_string_of` before this returns.
 unsafe fn the_identity_of(control: &IAudioSessionControl, pid: u32) -> Identity {
     let theirs = control.cast::<IAudioSessionControl2>().ok();
     let session = theirs
@@ -1145,11 +1062,11 @@ unsafe fn the_identity_of(control: &IAudioSessionControl, pid: u32) -> Identity 
     }
 }
 
-/// One of the sessions the endpoints listed beside the player's, read for the five answers a line names
-/// it by and nothing else (see [`Neighbour`]).
+/// Read one neighbour session's identifier tail, state, mute and slider; `pid` and `gone` are passed
+/// in from `each_session` (see `Neighbour`).
 ///
-/// Safety: the session must be one this thread holds; its identifier is read and freed inside
-/// [`the_identifier_of`] and no read here is a write.
+/// SAFETY: `control` must be a session this thread holds; `the_identifier_of` copies and frees the
+/// identifier; nothing here writes.
 unsafe fn the_neighbour(control: &IAudioSessionControl, pid: u32, gone: Option<bool>) -> Neighbour {
     let volume = control.cast::<ISimpleAudioVolume>().ok();
 
@@ -1168,14 +1085,14 @@ unsafe fn the_neighbour(control: &IAudioSessionControl, pid: u32, gone: Option<b
     }
 }
 
-/// The per-channel volumes of one session, which is the level the driver was handed.
+/// The per-channel volumes of one session: `GetChannelCount`, then `GetChannelVolume` for
+/// `0..min(count, CHANNELS_WRITTEN)`; `Channels::Read.count` keeps the full reported count.
 ///
-/// `IChannelAudioVolume` is asked of the session object itself, as `ISimpleAudioVolume` is: the stream's
-/// own interface is reachable only through the `IAudioClient` of the process that opened it, which this
-/// app has no handle on, and the session is the object the OS exposes to anybody who can enumerate one.
+/// WHY via the session object: a stream's own `IAudioClient` lives in the player's process and this
+/// app has no handle on it; `IChannelAudioVolume` is what the OS exposes to any session enumerator.
 ///
-/// Safety: the session must be one this thread holds; the interface is dropped with it and nothing of it
-/// is written — `GetChannelCount` and `GetChannelVolume` are reads, and no `Set` on it is ever called.
+/// SAFETY: `control` must be a session this thread holds; both calls are reads (no `Set*` on it is
+/// ever called) and the interface is dropped with this call.
 unsafe fn the_channels_of(control: &IAudioSessionControl) -> Channels {
     let Ok(channels) = control.cast::<IChannelAudioVolume>() else {
         return Channels::Refused;
@@ -1192,16 +1109,14 @@ unsafe fn the_channels_of(control: &IAudioSessionControl) -> Channels {
     }
 }
 
-/// How many of the sessions the endpoints listed belong to a process the player itself started.
+/// Count listed session pids whose parent pid is `player` (direct children only).
 ///
-/// **The mixer can group a child process's session under its parent**, so a player whose stream was made
-/// by something it spawned leaves a session that belongs to its tree rather than to the pid that was
-/// asked about. Counting those is what makes a miss unambiguous: `children 1` says something this player
-/// is part of did reach an endpoint, and `children 0` says nothing of it ever did — two different faults
-/// that were one word until now (see `the_line`).
+/// WHY: the mixer can group a child process's session under its parent, so a miss on `player`'s pid
+/// may still be a session something it spawned made — `children 1` vs `children 0` separates "a child
+/// reached an endpoint" from "nothing of the player's did" (see `the_line`).
 ///
-/// It is walked from the machine rather than read from a record, because what a pid started is not
-/// anything this app keeps (see `app::engine_processes::children_of`).
+/// XREF: `src/app/engine_processes.rs::children_of` — one `ToolHelp` snapshot, raw
+/// `th32ParentProcessID` (no record of children is kept; a reused parent pid counts as a child).
 fn the_children_among(listed: &[u32], player: u32) -> usize {
     let children = super::engine_processes::children_of(player);
 
@@ -1211,10 +1126,11 @@ fn the_children_among(listed: &[u32], player: u32) -> usize {
         .count()
 }
 
-/// The executable a session identifier names, where it names one.
+/// The `.exe` tail of `GetSessionIdentifier`, or `None` where it names no program (see
+/// `the_executable_named`).
 ///
-/// Safety: the identifier is read off a session this thread holds and freed here, before the string it
-/// was copied into is handed on.
+/// SAFETY: `control` must be a session this thread holds; `the_string_of` copies and frees the
+/// identifier before this returns.
 unsafe fn the_identifier_of(control: &IAudioSessionControl) -> Option<String> {
     let theirs = control.cast::<IAudioSessionControl2>().ok()?;
     let identifier = the_string_of(|| theirs.GetSessionIdentifier())?;
@@ -1222,10 +1138,13 @@ unsafe fn the_identifier_of(control: &IAudioSessionControl) -> Option<String> {
     the_executable_named(&identifier)
 }
 
-/// One string Windows hands over in a block the caller owns, copied out and freed.
+/// Copy a Windows-allocated string into a `String` and free the block with `CoTaskMemFree`.
 ///
-/// Safety: `read` must be a call that hands back a `PWSTR` in the caller's task allocator — every
-/// identifier and endpoint id in this module does — and that block is freed here, before this returns.
+/// CONTRACT: `None` if `read` fails or the UTF-16 is invalid; a returned block is freed in both
+/// outcomes. `read` must return a `PWSTR` from the task allocator (every identifier and endpoint id
+/// here does).
+///
+/// SAFETY: `read` must hand back a task-allocator `PWSTR` this call then owns and frees.
 unsafe fn the_string_of(read: impl FnOnce() -> windows::core::Result<PWSTR>) -> Option<String> {
     let raw = read().ok()?;
     let text = raw.to_string().ok();
@@ -1234,18 +1153,16 @@ unsafe fn the_string_of(read: impl FnOnce() -> windows::core::Result<PWSTR>) -> 
     text
 }
 
-/// The executable a session identifier names, and nothing where it names none.
+/// The `.exe` file name a session identifier names, or `None` where it names no program.
 ///
-/// **A session identifier is the endpoint's id, a `|#`, and the image the session is keyed to**:
-/// `…|#\Device\HarddiskVolume4\…\mpv.exe%b{…}`. The file name at the end of that image is the whole of
-/// what a line needs from it — a session keyed to `mpv.exe` is the player's own, and one keyed to the
-/// player's parent was inherited from it — and **the device path before it is not written at all**: a
-/// machine's own directory layout is not a fact a diagnostic log has any use for, and the log is a file
-/// that gets sent to somebody. It is the same rule a film's own name keeps (see
-/// `pin_trace::path_name`).
+/// UNIT: session identifier = endpoint id + `|#` + image + `%b{guid}`, e.g.
+/// `…|#\Device\HarddiskVolume4\…\mpv.exe%b{…}`. Keeps only the last `\`/`/` segment cut at the first
+/// `%`, trimmed, and only when it ends in `.exe` (ASCII case-insensitive; original case returned).
+/// WHY: the device path before the image must never reach the log (the log is sent out); same rule
+/// as `src/ui/preview_window/pin_trace.rs::path_name`.
 ///
-/// An identifier that names no program at all — the machine's own sounds, or a session grouped under an
-/// application's own id — answers nothing, and the line writes `-` for it.
+/// CONTRACT: `None` for machine sounds and grouped sessions with no image (`…|#%b{}`); the line
+/// writes `-`.
 fn the_executable_named(identifier: &str) -> Option<String> {
     let tail = identifier.rsplit(['\\', '/']).next()?;
     let name = tail.split('%').next().unwrap_or_default().trim();
@@ -1257,10 +1174,10 @@ fn the_executable_named(identifier: &str) -> Option<String> {
     }
 }
 
-/// Read one endpoint's name and id.
+/// Read one endpoint's user-visible name and mixer id.
 ///
-/// Safety: `device` must be an endpoint this thread holds; the id comes back in a block this function
-/// frees, and the name out of a property store that is dropped with it.
+/// SAFETY: `device` must be an endpoint this thread holds; `the_id_of` frees the id `PWSTR`, and the
+/// property store + `PROPVARIANT` are locals dropped in `the_name_of`.
 unsafe fn the_endpoint(device: &IMMDevice) -> Endpoint {
     Endpoint {
         name: the_name_of(device),
@@ -1268,9 +1185,11 @@ unsafe fn the_endpoint(device: &IMMDevice) -> Endpoint {
     }
 }
 
-/// The name Windows shows the user for an endpoint, which is what the user read in the mixer.
+/// `PKEY_DEVICE_FRIENDLY_NAME` of an endpoint (what the mixer shows the user), trimmed; empty ->
+/// `None`.
 ///
-/// Safety: the store and the property are both the endpoint's own and are released here.
+/// SAFETY: `device` must be an endpoint this thread holds; the `IPropertyStore` and its
+/// `PROPVARIANT` (cleared on `Drop`) are released before this returns.
 unsafe fn the_name_of(device: &IMMDevice) -> Option<String> {
     let store = device.OpenPropertyStore(STGM_READ).ok()?;
     let value = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok()?;
@@ -1284,11 +1203,10 @@ unsafe fn the_name_of(device: &IMMDevice) -> Option<String> {
     }
 }
 
-/// The id the mixer keys an endpoint's sessions on, which is the half of the pair a locale cannot
-/// change.
+/// The id the mixer keys an endpoint's sessions on: the locale-independent half of the pair.
 ///
-/// Safety: the string comes back in a block this function allocated through the caller's task
-/// allocator, and is freed here after it has been copied out.
+/// SAFETY: `device` must be an endpoint this thread holds; `GetId` allocates the `PWSTR` in the task
+/// allocator and this fn frees it with `CoTaskMemFree` after copying it out.
 unsafe fn the_id_of(device: &IMMDevice) -> Option<String> {
     let raw = device.GetId().ok()?;
     let id = raw.to_string().ok();
@@ -1296,7 +1214,7 @@ unsafe fn the_id_of(device: &IMMDevice) -> Option<String> {
     id
 }
 
-/// The word a session's state is written as — **`expired` being the one this probe was built for**.
+/// The word a session's state is written as (`expired` is the datum this probe was built for).
 fn the_state_word(state: State) -> &'static str {
     match state {
         State::Active => "active",
@@ -1306,19 +1224,17 @@ fn the_state_word(state: State) -> &'static str {
     }
 }
 
-/// The mixer's slider as a share of full, to three places, or `-` where the mixer would not say.
+/// The mixer's slider as a share of full to three decimals, or `-` when unread.
 ///
-/// A share and not a percent, deliberately: the engine's line writes mpv's own level as the percent it
-/// is, and a session at `0.000` must never be read as the `0` of a player at `volume 0` — nor a player
-/// at `100` as a mixer fully up.
+/// UNIT: share 0.0..=1.0, never percent — the engine line's `volume` is mpv's own percent, so
+/// `0.000` here is not `volume 0`, nor `1.000` a `volume 100`.
 fn the_mixer_word(volume: Option<f32>) -> String {
     volume.map_or_else(|| "-".to_string(), |volume| format!("{volume:.3}"))
 }
 
-/// A value Windows handed over, written in quotes so that the spaces inside a path stay inside the field
-/// — **and not through `Debug`**, which would double every backslash of the one string an identity is read
-/// for. A quote of Windows' own would end the field, so it is written as an apostrophe; neither an
-/// identifier nor an image path has ever held one.
+/// Quote a `Some` value as `"…"` (inner `"` mapped to `'` so it cannot end the field); `None` -> `-`.
+///
+/// WHY not `{:?}`: Debug escapes every `\` of the identity / image paths, which must stay readable.
 fn the_quoted(value: Option<&str>) -> String {
     match value {
         Some(value) => format!("\"{}\"", value.replace('"', "'")),
@@ -1326,13 +1242,12 @@ fn the_quoted(value: Option<&str>) -> String {
     }
 }
 
-/// **The whole of who a session is**, written after the `identifier` the line has always carried: both
-/// identifiers Windows keys its remembered volume and mute by, entire, and the image the session's pid is
-/// really running (see [`Identity`]).
+/// The whole identity word: `session-id "…" instance-id "…" image "…"` (see `Identity`,
+/// `the_quoted`), written after the `identifier` tail on every session-bearing line.
 ///
-/// The short name stays where it was, so a run is still grepped for `identifier mpv.exe`; the two
-/// identifiers beside it are what says whether two sessions of that one executable are the same session to
-/// the mixer, which is the difference a line could not show before.
+/// WHY: the tail `identifier mpv.exe` stays for greps; the two full identifiers are what the mixer
+/// keys remembered per-app volume and mute by, so same-exe sessions remembered differently differ
+/// inside them.
 fn the_identity_word(identity: &Identity) -> String {
     format!(
         "session-id {} instance-id {} image {}",
@@ -1342,13 +1257,12 @@ fn the_identity_word(identity: &Identity) -> String {
     )
 }
 
-/// One neighbour as a field of its own: pid, the executable its identifier names, its state, its mute and
-/// its slider — and **`dead` where the process the mixer listed it under has ended**, which is the
-/// neighbouring session this whole addition exists to catch.
+/// One neighbour as `[pid image state mute {flag} slider]`, plus `dead` when its process has ended
+/// (`gone == Some(true)`), nothing when alive (`Some(false)`), `-` when the process list was unread
+/// (see `Neighbour`).
 ///
-/// A neighbour whose process is still there says nothing about it, and one the machine would not list its
-/// processes for is `-`: the same word every unread value on this line gets, and the only one that can
-/// never be mistaken for a session left behind.
+/// WHY `dead`: a session left behind by an ended process with its mute still on is the carrier this
+/// list exists to catch.
 fn the_neighbour_word(neighbour: &Neighbour) -> String {
     let mut fields = vec![
         neighbour.pid.to_string(),
@@ -1366,12 +1280,12 @@ fn the_neighbour_word(neighbour: &Neighbour) -> String {
     format!("[{}]", fields.join(" "))
 }
 
-/// The sessions listed beside the player's: how many were written out of how many there were, and each of
-/// the ones written as a field of its own.
+/// The neighbours word: `neighbours {written} of {listed}`, then each written neighbour as
+/// `[pid image state mute flag slider]` (see `the_neighbour_word`).
 ///
-/// **The elision is written, never silent**: `neighbours 8 of 14` is six that were not named, so the cap
-/// can never read as a machine that had only eight sessions on it (see [`NEIGHBOURS_WRITTEN`]).
-/// `neighbours 0 of 0` is a player whose session was alone on every endpoint — an answer, and not a gap.
+/// CONTRACT: `written.len() == min(listed, NEIGHBOURS_WRITTEN)` as built by `each_session`; the
+/// elision is always stated (`8 of 14`), so the list never reads as the whole machine.
+/// `neighbours 0 of 0` = player alone on every endpoint.
 fn the_neighbours_word(neighbours: &Neighbours) -> String {
     let written = neighbours
         .written
@@ -1392,11 +1306,9 @@ fn the_neighbours_word(neighbours: &Neighbours) -> String {
     }
 }
 
-/// **The two additions a line that names a session carries**: its whole identity, and the sessions the
-/// endpoints listed beside it.
-///
-/// Both are on every such line — the probe's and a cure's — so that a victim, a cured session and a film
-/// that never had the fault are compared field for field inside one run.
+/// `<identity word> <neighbours word>` — the two trailing fields every session-bearing line carries
+/// (probe line via `the_line`, cure lines via `a_cure_line`), so a victim, a cured session and a
+/// clean film compare field for field in one run.
 fn the_identity_and_neighbours(identity: &Identity, neighbours: &Neighbours) -> String {
     format!(
         "{} {}",
@@ -1405,12 +1317,12 @@ fn the_identity_and_neighbours(identity: &Identity, neighbours: &Neighbours) -> 
     )
 }
 
-/// The per-channel volumes of a stream, written one after another in the mixer's own channel order.
+/// The channels word: `refused` (`Channels::Refused`), `none` (zero channels), else each channel's
+/// slider (`-` for one the mixer would not answer) space-joined, plus ` of {count}` when
+/// `volumes.len() < count` (see `CHANNELS_WRITTEN`).
 ///
-/// **`refused` is the word for an interface that would not be had**, and it is not `-`: the per-stream
-/// level was not read at all, which is a fact about this probe, where a `-` in the row is a channel the
-/// mixer would not answer for. `none` is a session that says it has no channel at all, and `of <count>`
-/// is written where the stream has more channels than the line names (see `CHANNELS_WRITTEN`).
+/// CONTRACT: `refused` != `-` — `refused` means the level was never read at all (a fact about this
+/// probe); `-` is one channel the mixer would not answer for.
 fn the_channels_word(channels: &Channels) -> String {
     let Channels::Read { volumes, count } = channels else {
         return "refused".to_string();
@@ -1432,15 +1344,12 @@ fn the_channels_word(channels: &Channels) -> String {
     word
 }
 
-/// One endpoint written as `"<name>" <id>`, or `-` where Windows would not name it at all.
+/// One endpoint as `"<name>" <id>`, or a single `-` when Windows gave neither half.
 ///
-/// The name is quoted because it is the machine's own sentence and holds the spaces and parentheses it
-/// likes (`Speakers (Realtek(R) Audio)`); the id beside it is what a run is compared by, since the name
-/// is a locale's and the id is not.
-///
-/// **An endpoint neither half of which could be read is one `-`**, not two: it is the same word a
-/// machine with no endpoint at all gets, because both are the same answer to a reader — nothing was
-/// said about a device — and only an endpoint that answered one half is written as a pair.
+/// CONTRACT: name via `{:?}` (quoted; friendly names like `Speakers (Realtek(R) Audio)` hold spaces
+/// and parentheses); id raw, locale-independent, the half a run is compared by. A missing half
+/// prints `-`, so a one-half endpoint still prints a pair; an all-missing endpoint shares the `-` a
+/// machine with no endpoint gets.
 fn the_endpoint_word(endpoint: Option<&Endpoint>) -> String {
     let Some(endpoint) = endpoint else {
         return "-".to_string();
@@ -1459,21 +1368,20 @@ fn the_endpoint_word(endpoint: Option<&Endpoint>) -> String {
     format!("{name} {id}")
 }
 
-/// The session's half of a read-back: the mixer's slider and mute switch for one player, and what the
-/// switch warranted where it warranted anything (see `Seen`).
+/// The `session ...` clause appended to a guard read-back (`audio_guard::a_read_back`):
+/// `session none` | `session unreadable {why}` | `session mixer {mixer} mute {flag}` plus optional
+/// ` {cure word}` (`cured` / `cure-failed` / `left-alone`; omitted for `Cure::Nothing`).
 ///
-/// **It is where the three silences are told apart on one line.** `verdict session-muted` with
-/// `session mixer 1.000 mute yes` is Windows silencing a player that reports itself unmuted — the fault
-/// a captured run proved, and the one the look takes off. `session mixer 0.000 mute yes left-alone` is
-/// a hand on the mixer's own slider, written down and not restored. And `verdict silent` beside
-/// `session mixer 1.000 mute no` is the player's own `volume 0` or its own `mute yes`, which is the
-/// ladder's level rung; `no-device` beside a clear session is a device that never opened. The verdict
-/// says what was found and this clause says what it was found in, so neither has to be guessed at.
+/// The verdict word says what was found, this clause what it was found in: `verdict session-muted`
+/// plus `session mixer 1.000 mute yes` = muted, no write warranted (`Cure::Nothing`, e.g.
+/// `launched_without_audio` after the held level moved to 0 on mpv); the same clause with
+/// `cure-failed` = `SetMute(false)` refused; `session mixer 0.000 mute yes left-alone` = the user's
+/// slider, never touched; `verdict silent` + `session mixer 1.000 mute no` = the player's own
+/// `volume 0` / `mute yes`; `verdict no-device` + a clear session = a device that never opened.
 ///
-/// The three words a look can fail in are words of their own: `session none` is the mixer answering and
-/// the player not in it, and `session unreadable <why>` is the machine not answering at all — a silent
-/// probe would read as the first of those, which is a finding about the player rather than about this
-/// question (see `Refusal`).
+/// CONTRACT: `Refusal::word()` supplies the three failure words (`apartment` / `enumerator` /
+/// `endpoints`); `session none` (mixer answered, player not in it) must never read as
+/// `session unreadable <why>` (machine did not answer) — see `Refusal`.
 pub(super) fn the_session_word(seen: &Seen) -> String {
     match seen {
         Seen::Absent => "session none".to_string(),
@@ -1496,24 +1404,22 @@ pub(super) fn the_session_word(seen: &Seen) -> String {
     }
 }
 
-/// The line a look at a session writes of its own, where it wrote to the mixer or found a mute it
-/// deliberately did not write to — **so that a cure is never silent and a failure is never swallowed**.
+/// The trace line a look writes of its own: when it wrote to the mixer, declined a hand's mute
+/// (`Cure::TurnedDown`), or could not be made at all (`Seen::Refused`).
 ///
-/// **It is written where the read-back is not.** A read that found a mute and took it off goes back as
-/// `Heard` (see `Seen::the_verdict_of`), so the read-back says the film has its sound and nothing of
-/// what it cost — and a cure written only on the read-back would leave no trace at all in the log it is
-/// read from, which is exactly the line a run of this needs: the second mute switch, the one the player
-/// cannot see, being taken off.
+/// WHY its own line where the read-back already has a clause: a cured session goes back as `Heard`
+/// (see `Seen::the_verdict_of`), so the read-back records the film as sound and nothing of the write
+/// — this line is the only record of the second mute switch being taken off.
 ///
-/// **A look that found nothing writes nothing here**: the read-back's clause carries it, and a line per
-/// read about a machine whose mixer lists no session for a film is noise rather than evidence — the
-/// more so for a player that has said nothing, which is asked again until it speaks (see
-/// `audio_guard::ASKS_OF_A_SILENT_PLAYER`).
-///
-/// **A look that could not be made at all is a failure and is written as one**, because the cure it might
-/// have been needed for was never attempted: a thread with no apartment, an enumerator that would not be
-/// had and endpoints that would not be listed each get a line of their own, once per read, which is the
-/// rate the read-back itself keeps (see `Refusal`).
+/// CONTRACT: `None` for `Seen::Absent` and `Cure::Nothing` (the read-back clause carries a missing
+/// session or a clear film; a line per read would be noise, worse for a silent player re-asked up to
+/// `audio_guard::ASKS_OF_A_SILENT_PLAYER`). One line per probe read, the read-back's own rate.
+/// Formats: `session unmuted pid P mixer X was mute <identity> <neighbours>`;
+/// `session unmute failed pid P mixer X mute {flag} <identity> <neighbours>`;
+/// `session turned down pid P mixer X mute {flag} left alone <identity> <neighbours>`;
+/// `session look refused pid P why {word}`. An untraced look's identity/neighbours are the empty
+/// defaults (`-`, `neighbours 0 of 0`), and `note_playback_trace!` drops the line unless `asked()`
+/// (or a test).
 pub(super) fn a_cure_line(pid: u32, seen: &Seen) -> Option<String> {
     let Seen::There {
         mixer,
@@ -1533,9 +1439,8 @@ pub(super) fn a_cure_line(pid: u32, seen: &Seen) -> Option<String> {
     };
 
     let mixer = the_mixer_word(*mixer);
-    // **A cure carries the identity and the neighbours of the session it was written to**, so the cured
-    // session and a clean one are compared field for field in the same run (see
-    // `the_identity_and_neighbours`).
+    // A cure line carries the same identity and neighbours as the probe line, so a cured session and
+    // a clean one compare field for field in one run (see `the_identity_and_neighbours`).
     let beside = the_identity_and_neighbours(identity, neighbours);
     match cure {
         Cure::Nothing => None,
@@ -1553,48 +1458,38 @@ pub(super) fn a_cure_line(pid: u32, seen: &Seen) -> Option<String> {
     }
 }
 
-/// The line one walk of the mixer is written as — **the pure half of this module**, and the whole of
-/// what a run is read from.
+/// The probe line for `pid`, built by `watch_the_mixer` from one `Probe`: pure over its arguments
+/// and the whole of what a traced walk is read from.
 ///
-/// **A session that is there is written as the state the mixer reports it in, and a session that is not
-/// is a sentence of its own.** `session none` is a finding rather than an absence: it is what the user's
-/// Volume Mixer showed while the film was silent, and `found 0 of 3` beside it says the mixer was
-/// answering — three other sessions were listed — which is a different fault from `found 0 of 0`.
+/// CONTRACT: three shapes —
+/// `session refused pid {pid} why {word} default {endpoint}`;
+/// `session none pid {pid} found {matching} of {sessions} children {children} default {endpoint}`;
+/// `session {state} pid {pid} found {matching} of {sessions} identifier {tail} mixer {mixer}
+/// channels {channels} mute {flag} on {endpoint} default {endpoint} {identity} {neighbours}`.
 ///
-/// **`expired` is the datum this line exists for.** It is the OS saying the stream ended while the
-/// player still believes it is playing, and no answer on the player's own pipe can say so.
+/// `session none` is a finding, not an absence: `found 0 of 3` = mixer answering, three other
+/// sessions listed; `found 0 of 0` = nothing to enumerate. `children` is on the miss line only: the
+/// mixer can group a child's session under its parent, so `children 1` says something the player
+/// started reached an endpoint and `children 0` says nothing of its did (see `the_children_among`).
 ///
-/// **`mixer` is the mixer's slider and `volume` on the engine line is the player's own level**: they are
-/// different numbers on different scales, and a film at `volume 100 mute no` whose session is at
-/// `mixer 0.000` or `mute yes` is a silence this app never caused and no read of mpv can see.
+/// `expired` is the datum this line exists for: the OS says the stream ended while the player still
+/// believes it is playing — no answer on the player's pipe can say so.
 ///
-/// **`channels` is the third hand on that number, and the one a driver-level handover moves.** mpv at its
-/// default `--softvol=no` does not apply the level this app gave it: the driver does, through the
-/// per-stream volume, and a stream whose slider is at full with a channel at nothing is a silent film
-/// that every answer on the player's own pipe calls sound (see `Channels`).
+/// `mixer` (share 0.0..=1.0) and the engine line's `volume` (mpv percent) are different numbers on
+/// different scales: `volume 100 mute no` with `mixer 0.000` or `mute yes` is a silence no mpv read
+/// can see. `channels` is the third hand, the one a driver-level handover moves: mpv's default
+/// `--softvol=no` leaves the app level to the driver per-stream volume, so a full slider with a
+/// channel at nothing is silent while every player answer says sound (see `Channels`).
 ///
-/// **`children` is written on the miss line and only there**, because a miss is the one answer that
-/// needs qualifying: the mixer can group a child process's session under its parent, so `children 1`
-/// says something the player started did reach an endpoint and `children 0` says nothing it is part of
-/// ever did (see `the_children_among`).
+/// `on` is the endpoint the session was listed on; `default` is the default render endpoint read at
+/// the top of the walk (`each_session`), written on every shape including refusals and misses. Equal
+/// pairs = stream on the room's device; different = landed on another, or the default was swapped
+/// under it.
 ///
-/// **The endpoint pair is the whole of the fifth question**, and it is written on every line that could
-/// read one: `on` is where the session was listed and `default` the device the room is listening
-/// through at that same instant. Two equal pairs say the stream is on the right device; two different
-/// ones say it landed on another, or that the default was swapped under it.
-///
-/// **And two additions the run that proved the fault asked for** (see the module note): `session-id`,
-/// `instance-id` and `image` are the whole of who the session is rather than the name it ends in, and
-/// `neighbours` names the sessions the endpoints listed beside it — each with its pid, image, state,
-/// mute and slider, and `dead` on one whose process has ended (see `the_identity_word` and
-/// `the_neighbour_word`). They are written on the session line and on a cure's, and nowhere else: the
-/// miss line is about a session that is not there, and the refusal line about a walk that was never
-/// made. **Neither is read on a run nobody is tracing**, and a session that will not name itself writes
-/// `-` where an identifier would be: `neighbours 0 of 0` is a player alone on every endpoint, which is an
-/// answer rather than a gap.
-///
-/// A walk that could not be made says so: `session refused` with the word for what stopped it, because a
-/// silent probe would read as `session none` and those are two different findings.
+/// Trailing `{identity} {neighbours}` (see `the_identity_word`, `the_neighbour_word`) appear on the
+/// session line only and only on a traced walk; an unnamed identifier writes `-`; `neighbours 0 of
+/// 0` = player alone on every endpoint. A walk that could not be made says `session refused`, never
+/// silently `session none`.
 fn the_line(pid: u32, probe: &Probe) -> String {
     if let Some(refused) = probe.refused {
         return format!(
@@ -1630,7 +1525,7 @@ fn the_line(pid: u32, probe: &Probe) -> String {
 mod tests {
     use super::*;
 
-    /// An endpoint as a machine names one, for the lines below.
+    /// Endpoint fixture: name + id.
     fn an_endpoint(name: &str, id: &str) -> Endpoint {
         Endpoint {
             name: Some(name.to_string()),
@@ -1638,8 +1533,7 @@ mod tests {
         }
     }
 
-    /// The speakers a captured run played through, by the name the user saw and the id the mixer keys
-    /// its sessions on.
+    /// Captured run's output endpoint: user-visible name + locale-independent id.
     fn the_speakers() -> Endpoint {
         an_endpoint(
             "Speakers (Realtek(R) Audio)",
@@ -1647,7 +1541,7 @@ mod tests {
         )
     }
 
-    /// The same machine's other device, which is the one a film can land on with nobody listening.
+    /// The same machine's other endpoint, where a film can land with nobody listening.
     fn the_headset() -> Endpoint {
         an_endpoint(
             "Headphones (2- USB Audio)",
@@ -1655,8 +1549,7 @@ mod tests {
         )
     }
 
-    /// The two channels of a stereo stream at full, which is what a player that opened its device
-    /// cleanly reports through the per-stream volume.
+    /// Stereo stream at full: what a player that opened its device cleanly reports per channel.
     fn stereo() -> Channels {
         Channels::Read {
             volumes: vec![Some(1.0), Some(1.0)],
@@ -1664,9 +1557,8 @@ mod tests {
         }
     }
 
-    /// **Who Windows keys a player's session by**: the endpoint and the image, both identifiers entire —
-    /// the two of them differing only in the guid an instance of the same application carries — and the
-    /// image the pid is really running.
+    /// Identity fixture: both identifiers whole (same endpoint + image, different instance guid) plus
+    /// the running image path.
     fn an_identity(image: &str) -> Identity {
         let keyed = format!(r"\Device\HarddiskVolume4\Program Files\Players\{image}");
 
@@ -1682,9 +1574,8 @@ mod tests {
         }
     }
 
-    /// One session as the endpoints listed it beside a player's: a pid, the executable its identifier
-    /// names, its state, its mute and its slider — and what the machine said about the process it was
-    /// listed under.
+    /// Neighbour fixture: `pid`, identifier tail, `state`, `mute`, `volume`, and `gone`
+    /// (`Some(false)` alive, `Some(true)` ended, `None` process list unread).
     fn a_neighbour(
         pid: u32,
         image: Option<&str>,
@@ -1703,8 +1594,8 @@ mod tests {
         }
     }
 
-    /// The sessions a captured run had beside a player's: the user's browser, and one left behind by a
-    /// process that has ended with its mute still on — the carrier the line is written to name.
+    /// Neighbours fixture: a live browser and an ended session still muted (the carrier); `listed: 4`
+    /// with 2 written exercises the `2 of 4` elision.
     fn some_neighbours() -> Neighbours {
         Neighbours {
             listed: 4,
@@ -1729,15 +1620,13 @@ mod tests {
         }
     }
 
-    /// The identity and the neighbours word a player's session line carries, as the fixtures above make
-    /// them — written once, so that the probe's line and a cure's line are held to the same field.
+    /// Expected `<identity> <neighbours>` suffix shared by the probe-line and cure-line tests.
     fn the_mpv_beside() -> String {
         the_identity_and_neighbours(&an_identity("mpv.exe"), &some_neighbours())
     }
 
-    /// What a player's session says on a machine whose mixer is answering: a state, who the session is,
-    /// the mixer's own slider, the stream's own channels, its mute, the endpoint it was listed on, and the
-    /// sessions that stood beside it.
+    /// `Probe` fixture of a listed session: `matching: 1` of `3`, full identity, stereo channels,
+    /// speakers on both `on` and `default`, `some_neighbours()` beside it.
     fn a_session(state: State, volume: Option<f32>, mute: Option<bool>) -> Probe {
         Probe {
             sessions: 3,
@@ -1757,12 +1646,8 @@ mod tests {
         }
     }
 
-    /// **The line a healthy film writes, which is the record a silent one is compared against.** The
-    /// state the mixer reports, the count it was found among, the image its identifier names, the
-    /// mixer's own slider, the per-stream channel volumes, its mute, and the endpoint pair — the session
-    /// on the same device as the default one, written twice so a swap is the difference between two
-    /// words on one line. And the two additions every session line carries: the whole of who the session
-    /// is, and the sessions that stood beside it (see `the_identity_and_neighbours`).
+    /// CONTRACT: the full healthy-session line, baseline for every silent-run comparison — field
+    /// order, `found 1 of 3`, `on`/`default` both the speakers, then identity and `neighbours 2 of 4`.
     #[test]
     fn a_session_that_is_there_is_written_with_its_state_level_and_both_endpoints() {
         let line = the_line(9504, &a_session(State::Active, Some(0.75), Some(false)));
@@ -1785,11 +1670,8 @@ mod tests {
         );
     }
 
-    /// **Who Windows believes a session is, written whole and never shortened to the name at the end of
-    /// it.** Both identifiers are what the mixer's per-app volume and mute are remembered against, so two
-    /// sessions of one `mpv.exe` that are remembered differently differ somewhere inside them — and the
-    /// image the pid is really running is written beside them, so that an identifier can be read against
-    /// a file rather than against Windows' own device spelling of one.
+    /// CONTRACT: `the_identity_word` writes both identifiers whole between quotes and ends with the
+    /// running image path — never shortened to the `.exe` tail.
     #[test]
     fn a_session_is_written_with_the_whole_identity_windows_keys_it_by() {
         let word = the_identity_word(&an_identity("mpv.exe"));
@@ -1811,18 +1693,15 @@ mod tests {
             "and the image the pid is running, by a path a reader can look at: {word}"
         );
 
-        // A session that will name neither identifier is three `-`s rather than a gap: a field this
-        // build could not read is written as missing, in the same way as every other unread value here.
+        // An all-`None` `Identity` writes three `-` (session-id, instance-id, image), not a gap.
         assert_eq!(
             the_identity_word(&Identity::default()),
             "session-id - instance-id - image -"
         );
     }
 
-    /// **The sessions beside a player's, each with the five answers that would name a carrier**: its pid,
-    /// the executable its identifier names, its state, its mute and its slider — and **`dead` where the
-    /// process the mixer listed it under has ended**, which is the neighbouring session this whole line
-    /// exists to catch: a session left behind with its mute still on is what a new one inherits from.
+    /// CONTRACT: `the_neighbours_word` writes each neighbour as `[pid image state mute flag slider]`
+    /// and appends `dead` only for an ended process; an unread neighbour writes `-` in every gap.
     #[test]
     fn a_neighbour_is_written_with_its_pid_image_state_mute_and_slider() {
         assert_eq!(
@@ -1831,8 +1710,7 @@ mod tests {
              [1204 mpv.exe expired mute yes 0.000 dead]"
         );
 
-        // A neighbour that answered nothing is still a field of its own: a session that will not name an
-        // image, will not say its mute or its slider, and whose process the machine would not list.
+        // Missing image, unknown state, unread mute / slider / process list: every gap is `-`.
         assert_eq!(
             the_neighbour_word(&a_neighbour(7, None, State::Unknown, None, None, None)),
             "[7 - unknown mute - - -]",
@@ -1840,10 +1718,8 @@ mod tests {
         );
     }
 
-    /// **The cap is counted against what there was, and never silently.** A machine with fourteen
-    /// sessions on it and eight written says six were left out, so the list can never be read as the
-    /// whole machine; and a player whose session was alone on every endpoint is a count of nothing
-    /// rather than a gap.
+    /// CONTRACT: the written count is capped at `NEIGHBOURS_WRITTEN` while the full `listed` count is
+    /// shown (`8 of 14`); an empty list is `neighbours 0 of 0`.
     #[test]
     fn a_neighbour_list_that_was_cut_says_how_many_were_left_out() {
         let many = Neighbours {
@@ -1875,9 +1751,8 @@ mod tests {
         );
     }
 
-    /// **The datum the probe was built for.** A player that believes it opened its device, with an
-    /// output and params of its own, and a session the OS has already expired: the state word is the
-    /// whole of the evidence, it is at the front of the line, and no read of mpv could produce it.
+    /// `State::Expired` with mixer and channels still at 1.0 and mute off: the state word leads the
+    /// line, and no mpv answer could produce it.
     #[test]
     fn an_expired_session_says_the_stream_ended_under_a_player_that_still_thinks_it_is_playing() {
         let line = the_line(9504, &a_session(State::Expired, Some(1.0), Some(false)));
@@ -1892,9 +1767,8 @@ mod tests {
         );
     }
 
-    /// **The mixer is a second hand on the same volume**: a player at `volume 100 mute no` whose session
-    /// is at nothing, or whose session is muted, is a silence nothing on the player's pipe describes —
-    /// and the two are written with words of their own so a reader cannot take one for the other.
+    /// `the_mixer_word` is a share (0.000 / 0.500 / 1.000), `-` when unread; slider and mute are
+    /// written apart from the player's own level.
     #[test]
     fn the_mixers_own_slider_and_mute_are_written_apart_from_the_players_level() {
         assert_eq!(the_mixer_word(Some(0.0)), "0.000");
@@ -1917,10 +1791,9 @@ mod tests {
         );
     }
 
-    /// **The per-stream level is a third number again, and the one a driver-level handover moves.**
-    /// mpv at its default `--softvol=no` does not apply the level inside the player, so a stream whose
-    /// mixer slider is at full and whose channel is at nothing is the silent film this probe exists to
-    /// catch — and an interface the session would not hand over is `refused` rather than a gap.
+    /// CONTRACT: `channels` is independent of `mixer` — a full slider over a 0.000 channel and an
+    /// unread one (`-`); more channels than `CHANNELS_WRITTEN` adds ` of {count}`; `Channels::Refused`
+    /// -> `refused`, zero channels -> `none`.
     #[test]
     fn the_streams_own_channels_are_written_beside_the_mixers_slider() {
         let handed_down = Probe {
@@ -1945,8 +1818,7 @@ mod tests {
             "a slider at full over a channel at nothing, and a channel that would not answer: {line}"
         );
 
-        // A stream with more channels than the line names says how many it has rather than pretending
-        // to have named them all.
+        // More channels reported than CHANNELS_WRITTEN are named: volumes clamped, count suffix added.
         let wide = Channels::Read {
             volumes: vec![Some(1.0), Some(1.0)],
             count: 12,
@@ -1968,9 +1840,8 @@ mod tests {
         );
     }
 
-    /// **A stream on a device nobody is listening to is visible as two different pairs.** The default
-    /// endpoint was read at the same instant as the walk, so a session listed on the headset while the
-    /// room listens through the speakers is the finding itself rather than a silence nobody can place.
+    /// CONTRACT: a session on the headset while the default endpoint is the speakers writes two
+    /// different `on`/`default` pairs — the inequality the line is read for.
     #[test]
     fn a_session_on_another_endpoint_is_written_beside_the_default_one() {
         let probe = Probe {
@@ -2009,9 +1880,8 @@ mod tests {
         );
     }
 
-    /// **A miss is a finding, not an absence.** No session for the player while the mixer lists three
-    /// others is exactly what the user reported, and it is a sentence of its own — `session none` — with
-    /// the count that says the mixer was answering.
+    /// CONTRACT: no matching session -> `session none ... found 0 of 3 children 0 default <endpoint>`;
+    /// nothing enumerated -> `found 0 of 0 ... default -`.
     #[test]
     fn a_player_with_no_session_is_written_as_none_rather_than_left_out() {
         let nobody = Probe {
@@ -2028,8 +1898,7 @@ mod tests {
              {0.0.0.00000000}.{1e4b6c1d-0f2a-4b8b-9c3d-5a6f7e8d9c0b}"
         );
 
-        // And a machine with nothing to enumerate at all is the same sentence with nothing found,
-        // which is a different fault from a mixer that listed sessions and not this one.
+        // Nothing enumerated at all: same sentence, `found 0 of 0`, `default -`.
         let no_endpoint = Probe {
             sessions: 0,
             matching: 0,
@@ -2043,10 +1912,7 @@ mod tests {
         );
     }
 
-    /// **A miss is qualified before it is written.** The mixer can group a child process's session under
-    /// its parent, so a session something the player started made is a different finding from a machine
-    /// on which nothing this player is part of ever reached an endpoint — and `children` is what says
-    /// which of the two a `none` is.
+    /// CONTRACT: the miss line carries `children {n}` from `Probe.children` (`found 0 of 3 children 1`).
     #[test]
     fn a_miss_says_whether_a_process_the_player_started_made_a_session() {
         let grouped = Probe {
@@ -2066,9 +1932,8 @@ mod tests {
         );
     }
 
-    /// **A probe that could not be made says so.** A silent failure would read as `session none`, which
-    /// is a finding about the player rather than about this question — so each way the walk can fail is
-    /// its own word, and the default endpoint is written where one could be read before it failed.
+    /// CONTRACT: each `Refusal` has its own word in `session refused pid P why W default D`; a
+    /// default endpoint read before the failure is still printed (`Refusal::Endpoints`).
     #[test]
     fn a_walk_that_could_not_be_made_says_which_part_of_it_refused() {
         for (refused, word) in [
@@ -2087,8 +1952,7 @@ mod tests {
             );
         }
 
-        // A walk that got as far as the default endpoint and then lost the endpoints still carries the
-        // pair, so the line says which device the machine had at that instant.
+        // Refusal after the default endpoint was read still prints its pair.
         let half_way = Probe {
             refused: Some(Refusal::Endpoints),
             default: Some(the_speakers()),
@@ -2097,9 +1961,8 @@ mod tests {
         assert!(the_line(9504, &half_way).contains("default \"Speakers (Realtek(R) Audio)\""));
     }
 
-    /// **The identifier is read for the image it names and for nothing else.** It is the one answer that
-    /// says whether a session is the player's own or was inherited, and the device path Windows writes
-    /// beside the image is the machine's own business rather than a log's.
+    /// CONTRACT: `the_executable_named` keeps only the `.exe` tail — `.exe` tested case-insensitively
+    /// and original case returned, a bare image accepted, no path or `%b{…}` suffix, `None` otherwise.
     #[test]
     fn a_session_identifier_is_read_for_the_executable_it_names() {
         assert_eq!(
@@ -2131,8 +1994,7 @@ mod tests {
         assert_eq!(the_executable_named("-"), None);
     }
 
-    /// **The app's level as the mixer's slider**: a share of full, `0..=100` onto `0.0..=1.0`, and a
-    /// level past the top clamped to the top rather than asked for beyond the scale.
+    /// CONTRACT: `mixer_level` maps 0..=100 onto 0.0..=1.0 (clamped at 100) and keeps 1 -> 0.01.
     #[test]
     fn the_apps_level_is_a_mixer_slider_between_nothing_and_full() {
         assert_eq!(mixer_level(0), 0.0);
@@ -2146,8 +2008,8 @@ mod tests {
         );
     }
 
-    /// The four states a session can be read in, each with the word the line carries — a state this
-    /// build has no value for being `unknown` rather than nothing.
+    /// CONTRACT: each known `AudioSessionState` maps to its lowercase word; any other value is
+    /// `unknown`, not dropped.
     #[test]
     fn every_state_the_mixer_can_report_has_a_word() {
         assert_eq!(the_state_word(State::of(AudioSessionStateActive)), "active");
@@ -2166,9 +2028,8 @@ mod tests {
         );
     }
 
-    /// A session that answered nothing at all is still a line: the state it could not be asked, the
-    /// mixer's `-` pair, the stream's level refused rather than guessed at, and the endpoint it was
-    /// listed on.
+    /// CONTRACT: a session where every read failed is still a line — `unknown`, `-` for identifier /
+    /// mixer / mute / endpoints, `channels refused`, an empty identity and the neighbours fixture.
     #[test]
     fn a_session_that_answered_nothing_is_written_as_nothing_rather_than_dropped() {
         let silent = Probe {
@@ -2193,10 +2054,8 @@ mod tests {
         );
     }
 
-    /// **The rule the cure is written by, and the three answers it turns on.** A muted session under a
-    /// launch that asked for a level is the fault a captured run proved, and it is taken off. A switch
-    /// that is already off is nothing to do — and so is one the mixer would not report, because a
-    /// switch this build cannot read is not a switch to throw.
+    /// CONTRACT: muted + slider up, or muted + slider unread (`None`) -> `TakeItOff`; mute off or
+    /// unread -> `Nothing`. A switch this build cannot read is never thrown.
     #[test]
     fn a_muted_session_under_a_launch_that_asked_for_a_level_is_taken_off() {
         assert_eq!(
@@ -2227,11 +2086,8 @@ mod tests {
         );
     }
 
-    /// **A launch that asked for no audio is never cured**, and the form is half the rule for the
-    /// reason it is half the verdict: only mpv at a level of nothing was begun without a track (see
-    /// `video_launch::launched_without_audio`), so a mute on a session it does not have is nobody's
-    /// but the mixer's — and a film the setting silenced is not a fault to heal. FFmpeg's player is
-    /// never that case.
+    /// CONTRACT: `launched_without_audio` (mpv at level 0) makes even a muted session `Nothing`;
+    /// ffplay at 0 still warrants `TakeItOff` and is unmuted at mixer 0.0.
     #[test]
     fn a_launch_that_asked_for_no_audio_never_unmutes_a_session() {
         assert_eq!(
@@ -2250,9 +2106,8 @@ mod tests {
         );
     }
 
-    /// **A hand on the mixer's own slider is written down and not restored.** The same muted session at
-    /// `mixer 0.000` is somebody's deliberate setting, and putting the slider back would overwrite a
-    /// decision this app has no business with — so the look records it and the write it makes is none.
+    /// CONTRACT: mute on with slider below `A_SLIDER_UP` (including a value that renders `0.000`) is
+    /// the user's hand -> `LeaveIt` / `Cure::TurnedDown` / `turned down ... left alone` line.
     #[test]
     fn a_session_muted_with_its_slider_at_nothing_is_left_as_a_hand_left_it() {
         assert_eq!(
@@ -2284,10 +2139,9 @@ mod tests {
         );
     }
 
-    /// **The cure is written down, and so is the cure that failed.** A mute taken off is the line a run
-    /// of this is read from — the second switch, the one the player cannot see — and a `SetMute` the
-    /// mixer refused is written as a failure rather than swallowed, because the film is still silent
-    /// and the next read will try again.
+    /// CONTRACT: `Cure::Unmuted` -> `session unmuted ... was mute <beside>` + session word `cured`
+    /// (verdict stays `Heard`); `Cure::Refused` -> `session unmute failed ... mute yes <beside>` +
+    /// `cure-failed`; `Cure::Nothing` -> no line and session word `session mixer 1.000 mute no`.
     #[test]
     fn a_cure_and_a_cure_that_failed_are_each_written_down() {
         let muted = Seen::there(Some(1.0), Some(true), Cure::Unmuted)
@@ -2321,16 +2175,14 @@ mod tests {
             "session mixer 1.000 mute yes cure-failed"
         );
 
-        // And a session that needed nothing says so on the read-back and writes no line of its own,
-        // which is what keeps a healthy film's log to the one line it opened with.
+        // Clear session: read-back clause only, no cure line.
         let clear = Seen::there(Some(1.0), Some(false), Cure::Nothing);
         assert_eq!(a_cure_line(23724, &clear), None);
         assert_eq!(the_session_word(&clear), "session mixer 1.000 mute no");
     }
 
-    /// **An unreadable session is nothing done to it, and the line says which part of the walk
-    /// refused**: a look that found no session, and one whose walk could not be made, are two
-    /// findings that must never read as each other.
+    /// CONTRACT: `Seen::Absent` -> `session none` and no cure line; `Seen::Refused(w)` ->
+    /// `session unreadable {w}` and `session look refused pid P why {w}`.
     #[test]
     fn a_session_that_could_not_be_looked_at_is_never_written_to() {
         assert_eq!(the_session_word(&Seen::Absent), "session none");
@@ -2354,11 +2206,9 @@ mod tests {
         }
     }
 
-    /// **The third silence, and what it folds into a verdict.** A session still muted under a player
-    /// that says it is heard is `session-muted` — the word a log is read for — and a session whose mute
-    /// the cure took off is `heard`, because that is what the film is now. A look that said nothing
-    /// about a mute leaves the player's own verdict exactly as it was, and a fault of the player's own
-    /// is never softened by a session.
+    /// CONTRACT: `the_verdict_of` only touches `Verdict::Heard`: muted + `Cure::Unmuted` -> `Heard`;
+    /// muted + `Nothing`/`Refused`/`TurnedDown` -> `SessionMuted`; non-`Heard` engine verdicts pass
+    /// through unchanged.
     #[test]
     fn a_muted_session_reads_as_session_muted_and_never_as_heard() {
         let muted = |cure| Seen::there(Some(1.0), Some(true), cure);

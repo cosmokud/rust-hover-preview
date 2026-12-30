@@ -1,126 +1,115 @@
-//! A preview drawn by a program of the user's own: the custom preview's hover.
+//! Custom previews: a preset's program draws the hover in its own window and a DWM thumbnail of
+//! that window is composited into a host window of this app's.
 //!
-//! **What a custom preview is.** A preset in `config.ini` names a program and the extensions it
-//! claims (`config::config::custom_presets`), and a file it claims is not decoded, read or drawn
-//! by this app at all: the program is started with the file and its window is what the hover
-//! shows. The preset outranks every list this app ships, so a name it claims never reaches a
-//! reader or an engine.
+//! CONTRACT: a preset in `config.ini` names a program and the extensions it claims
+//! (`src/config/config/custom_presets.rs`); a file it claims is not decoded, read or drawn by
+//! this app. `custom_preset_for` is asked before every built-in kind list, but
+//! `config.excludes(path)` and `custom_preview_enabled == false` outrank presets
+//! (`src/formats/routing.rs::custom_preset_for`).
 //!
-//! **Why the picture is a thumbnail and not a capture.** The window belongs to another process,
-//! and a window of another process cannot be composited into a layered window of this app's —
-//! so the picture is the Shell's: the program's window is stripped of its frame, parked past the
-//! right edge of every display at the box the preview is drawn at, and registered into a host
-//! window of this app's with `DwmRegisterThumbnail`. The compositor draws it, live, at whatever
-//! rate the program presents — which is the whole of why this is not a `PrintWindow` capture: a
-//! captured frame is one frame, it costs a copy per tick, and a program that draws with the GPU
-//! answers a capture with black. It is the road a film of this app's own already takes (see
-//! `pin_film_host` and `pin_film_thumbnail`), used here for a window nothing of this app's owns.
+//! WHY a DWM thumbnail and not `PrintWindow`: a window of another process cannot be composited
+//! into this app's layered window, so the Shell composites it: the program's window is stripped
+//! of its frame, parked off-screen or staged, and registered into the host window with
+//! `DwmRegisterThumbnail`. The compositor draws it live at the program's present rate; a capture
+//! is one frame, costs a copy per tick, and answers a GPU-drawn program with black. Same road as
+//! `src/ui/preview_window/pin_film_host.rs` and `src/ui/preview_window/pin_film_thumbnail.rs`,
+//! here for a window nothing of this app's owns.
 //!
-//! **Which window is the program's.** Not simply the launched process's: a packaged program —
-//! Windows 11's Paint among them — is begun by an activator that hands the file to a process of
-//! its own, so the window that is the picture belongs to a process this app never started, and a
-//! search by the launched id alone finds the activator's stub instead: an empty host beside the
-//! program's real window, standing on the desktop where nobody put it. So the window is the
-//! **new** one — one that was not on the desktop when the program was begun — whose process is
-//! either in the launched tree or running the same image as the preset's program (see `census`),
-//! and of those the one the program actually *shows*: the window the user would have seen, which
-//! is the only window a program can be assumed to draw its document in. A window that is never
-//! shown (the launch asked for that) is taken after a moment on the same terms.
+//! Which window is the picture (`census`, `classify_candidate`, `select_the_picture`):
+//! - Candidate = not in `Launch::windows_before` and its pid belongs to the launch: launched tree
+//!   (`child_scope.depth()`) or active job pids; on the broker road
+//!   (`broker_fallback_allowed`: preset `broker_fallback` opt-in) also a same-image-name pid or a
+//!   new pid inside the preset's safe install dir. A packaged program (e.g. Windows 11 Paint) is
+//!   begun by an activator that hands the file to a process this app never started, so the stub's
+//!   pid finds no picture.
+//! - Ranking `CandidateRank` derives `Ord` over `(tier, visible, area)`:
+//!   `Main > HiddenOwner > UntitledVisible > ToolWindow`, then visible > hidden, then area.
+//!   `Main`: titled, unowned (`!strictly_owned`), non-tool, not a hidden strip, area >=
+//!   `THE_SMALLEST_PICTURE` (64*64). `HiddenOwner`: titled, non-blocking owner
+//!   (`owner_is_blocking`), non-tool, not a hidden strip, area >= floor. `UntitledVisible`:
+//!   visible, non-blocking owner, non-tool, area >= floor. `ToolWindow`: visible, non-blocking
+//!   owner, tool, area >= `TOOLWINDOW_FALLBACK_MIN_AREA` (160*120).
+//! - A hidden candidate (`!visible`) whose min side is < `THE_SMALLEST_SIDE` (64) is a strip and
+//!   is rejected regardless of area (`WindowSize::a_strip`); visible windows skip that rule.
+//!   VLC puts up a titled 136x39 `Static` before its media window: 5304 px2 clears the area floor
+//!   but 39 < 64 rejects it (it was adopted and the hover was an empty white box).
+//! - `Picture Window` row (`CustomPictureWindow`): `Largest` takes the best `CandidateRank`;
+//!   `NewestComparable` (default) fixes the best tier+visibility class, keeps candidates with
+//!   area >= `COMPARABLE_AREA_PERCENT` (60) % of the class's largest, and takes the latest
+//!   first-seen (`Sightings::seen_at`). A hidden winner returns `None` until
+//!   `Sightings::has_settled` (`NEWEST_HIDDEN_SETTLE` = 350 ms after the last new candidate).
+//! - Winit example (PhotoCraft 0.23.1): `Winit Thread Event Target` is 16x16 at 0,0, untitled,
+//!   and the only window visible at birth because the launch passes `SW_HIDE`; the real
+//!   `Window Class` (2580x1059, titled `PhotoCraft`) is born hidden. Area/title rules reject the
+//!   event target; ranking prefers a hidden `Main` over a visible `UntitledVisible`.
 //!
-//! **And it is a document window rather than every window a program owns.** A window with no
-//! title, or one the frame makes a few pixels square, is a handle a program's thread is woken on
-//! rather than a place a document is drawn: winit — the window library PhotoCraft is written on —
-//! makes a `Winit Thread Event Target` of 16 pixels at 0,0 and **that is the only one of its
-//! windows that is visible at birth**, the real `Window Class` window being born hidden because
-//! this app's launch asked it to be. A picture taken by visibility alone was that event target:
-//! the hover drew a blank 16-pixel window while the photograph's own window was never adopted at
-//! all. So the picture is a titled, unowned, non-tool window of a document's size (see
-//! `THE_SMALLEST_PICTURE`), and where the program has several, the largest is the one it draws
-//! its file in.
+//! Program lifetime: `show()` launches the program; a repeated `show()` for the same
+//! path + exe (case-insensitive) + arguments reuses it (`the_same_program`) and only updates
+//! `WANT`. `hide()` (`PreviewMessage::Hide`) and a different file's `show()` call
+//! `end_the_program()` immediately; there is no linger. `open_fully` (pin key) promotes the live
+//! window (`try_detach_active_preview`) or starts a fresh detached process.
 //!
-//! **Why the program outlives the hover.** A program makes its own window and shows it at its own
-//! size, and it does so *after* this app has started it — so for the first moment of its life a
-//! window of somebody else's stands on the desktop, and often under the hand that asked for the
-//! preview. That is a window the pointer has left the file for: the hook takes the hover down, and
-//! a hover that killed its program on the way down would start it again on the way back up, and
-//! again, and again — a preview that blinks instead of one that is read, and a program killed
-//! before it ever opens the file it was given. So the two lifetimes are not the same one: the
-//! *host* goes with the hover at once, and the *program* is kept for [`LINGER`] after it, so that
-//! a hover the pointer gives back is the same program shown again rather than a second launch. It
-//! is ended when the moment passes, when another file is hovered, or when the pin opens it.
+//! Hidden/staged before seen (ORDER): the launch passes `SW_HIDE`, and `OffscreenStaged` /
+//! `InProcessHook` start at `offscreen_staged_startup_origin` = `(vscreen.right + 2000,
+//! vscreen.top)` with `STARTF_USEPOSITION | STARTF_USESIZE` (`launch_startup_info_for`). A
+//! program that ignores `SW_HIDE` is handled at CREATE/SHOW events: `preposition_hidden_candidate`
+//! places hidden candidates at `Launch::provisional`; `PreCloakTracker::try_cloak` cloaks
+//! matching windows (`DWMWA_CLOAK`) when `sibling_windows.cloaks()` and the requested capture is
+//! not `DirectWindow`; `OffscreenStaged` stages matches at `(STAGE_COORD, STAGE_COORD)`
+//! (`stage_candidate_offscreen`). A maximized/iconic window is restored via
+//! `SetWindowPlacement` (`rcNormalPosition`), never resized by `SetWindowPos`: changing a
+//! maximized window's rect changes its restored size and leaves it covering its display.
+//! A window is made visible only where it verifiably stands off the desktop (`park_offscreen` at
+//! `parking_origin` = `(vscreen.right + 1000, vscreen.top)` clamped to `-30_000..=30_000`,
+//! `FALLBACK_PARKING` = -20000 retry; or `STAGE_COORD` = -10000 staging): a window this app could
+//! not move must never sit in front of the user. The window keeps its own size; `the_picture_in`
+//! composes it into the box.
 //!
-//! **And why it is hidden before it is ever seen, and parked before it is ever drawn.** The launch
-//! carries `SW_HIDE` in its `STARTUPINFO` (the road a model's viewer already takes, see
-//! `never_shown`), and a program that shows its window anyway — one that calls `ShowWindow` itself
-//! with a state of its own — is hidden again on every poll of the wait, every 10 ms, from the
-//! moment its first window exists. A window that opens maximized is *restored* rather than
-//! resized: a `SetWindowPos` on a maximized window changes the size it would have been restored to
-//! and leaves it covering the display it is maximized on. And it is shown only where it
-//! **verifiably stands off the desktop at the parking corner** (see `park`): a window this app could
-//! not move is one it must not put in front of the user, because a frame of somebody's program over
-//! the listing is worse than no picture at all. The window may stand there at a size of its own —
-//! the corner is what says it is off the desktop, and its size is what `the_picture_in` composes
-//! into the box.
+//! Box shape/size (`Where`, `layout_for`, `provisional_rect_for`): placement is
+//! `compute_mouse_layout` (`Where::Pointer`) or `compute_keyboard_layout` (`Where::Item`), which
+//! read `Tray -> Placement` (position mode, standoff, `Avoid`) and the hover display's work area
+//! and DPI. Shape = the file's own (`base_size`: SVG/PDF/image/video/design/vector dimensions) or,
+//! when the file declares none (document, archive, sound), the program's restored box read once
+//! before parking (`own_size`: `rcNormalPosition` when both sides >= 64, else window rect, else
+//! 800x600): parking writes the parked box into the window's placement (`rcNormalPosition`), so
+//! a second reading would be the last preview's shape. Size = preset `scaling` through
+//! `resolve_scale`/`fit_reduced` (`Override` keeps share-of-room semantics; `FollowTray` reads the
+//! tray scale for the file kind): `100%` / `Fit to Screen` = whole room cut to the file's shape,
+//! `75%` = three quarters. Example: 1024x1024 picture on a 1440-tall display -> 1440x1440 box.
 //!
-//! **Where the box is, and how big.** The placement is the one every other preview takes: the
-//! pointer's own (`compute_mouse_layout`) or the focused item's (`compute_keyboard_layout`),
-//! which is what reads `Tray → Placement` — the position mode, the pointer standoff and the
-//! `Avoid` region — and the room of the display the hover is on. The **shape** of the box is the
-//! file's own: a picture says how wide and how tall it is in its own header, so a picture that is
-//! taller than it is wide is a tall box (see `base_size`). Its **size** is the preset's `scaling`,
-//! a share of the room the placement leaves — `100%` is the whole of that room cut to the file's
-//! shape, `75%` three quarters of it, `Fit to Screen` the same as `100%` — which is the rule the
-//! preset's own window states in its `Screen 100%`/`Screen 75%` rows (see `layout_for`). A
-//! 1024x1024 picture on a 1440-tall display is a 1440x1440 box, whatever program draws it, which
-//! is what makes a hover a preview of the file rather than a picture at its own pixel size.
-//! **And the box a picture's shape cuts is one a window may refuse.** A window is not obliged to
-//! draw itself in the box a preview asks for: Windows 11's Paint answers `WM_GETMINMAXINFO` with a
-//! floor of 704x500 and takes anything smaller as 704x500 — measured with its frame stripped, as it
-//! is here, and by a `SetWindowPlacement` as well as by a `SetWindowPos` — so a tall picture's box,
-//! narrow by its shape, is refused, and a window that stands at its floor inside that box has a
-//! shape of its own: composed into the box as it stands it left the picture in a band of background
-//! above and below it. So the window is asked again for the box's own shape at the smallest size it
-//! will take (see `the_ask_for`), and composed into the box at exactly that shape (see
-//! `the_picture_in`): the hover is the size the preset's `scaling` says it is, and the program's
-//! picture fills it. It is one rule for every program rather than a list of programs: what the window
-//! will take is read off the window.
-//! **And the box is a client, while the picture is the whole frame around it.** A program draws its
-//! document in its *client*; the caption above it and the resize border round it are the frame, and
-//! a preview composed from the whole window gives the document only the box *minus* that frame — a
-//! player handed a client 4 % wider than the film's own shape fills the height and draws the rest as
-//! black bars either side. So the hover is **the box grown by the program's own frame** (see
-//! `the_host_for`), the window is placed so that its *visible frame* — the client plus that frame — is
-//! that grown rect (see `the_ask_for_host` and `behind_host_window_rect`), and the host is that rect
-//! too: the client lands on the box, the caption keeps the strip the hover grew by, and the picture
-//! is composed into the whole of the host rather than fitted into part of it. The frame is read off
-//! the window on every poll (`chrome_now`), so a program that restyles itself is followed, and a
-//! `Borderless` preset — whose frame is stripped — has none and is exactly the box it always was.
-//! **A program's window is not that size**: it opens at whatever size it was last left at — one
-//! left maximized is the whole display — so a box read off it is the size of the last file
-//! somebody opened with the program, and a tall picture is shown in a wide window that fills the
-//! screen. A file that declares no size of its own — a document, an archive, a sound — is the one
-//! case where the program's window is the only shape there is, and that shape is read **once**,
-//! before the window is parked, because parking writes the parked box into the window's own
-//! placement and a second reading would be the shape of the last preview rather than of the
-//! program. The room its share is of is the same room every preset's is (see `layout_for`): such a
-//! file is cut to the window's shape where a picture is cut to its own.
-//! `background` is what the host paints where the program's window is smaller than the box.
-//! `volume` is kept in the preset and written back; a program of the user's own is not told what
-//! level to play at — there is no portable way to set another process's audio — so it is a setting
-//! a future engine-backed preset can use and nothing on this road reads it.
+//! GOTCHA: the box a picture's shape cuts may be below a window's minimum: Windows 11 Paint
+//! answers `WM_GETMINMAXINFO` with a floor of 704x500 and takes anything smaller as 704x500 (with
+//! its frame stripped, by `SetWindowPlacement` or `SetWindowPos`). `the_ask_for` re-asks for the
+//! box's shape at the smallest client the window takes (`the_client_ask_for`) plus `extra_w` /
+//! `extra_h`; `the_picture_in` composes the picture into the result so the picture fills the box.
 //!
-//! **Why the host is a window of the hover's own.** The preview window paints a card and must
-//! never take the focus; the host is the same shape as a hovered film's (`hover_film_host`):
-//! a borderless, non-activating, topmost window that is shown only once the Shell has the picture
-//! composed in it, and taken down with the hover. It is disabled, so a press on it is the hover's
-//! press and lands on the listing behind it. It is made once and kept hidden between hovers:
-//! making it again for every hover is a second window where one will do, and one more thing that
-//! can flicker.
+//! GOTCHA: the box is a client while the picture is the whole visible frame (client + caption +
+//! resize border). `chrome_now` reads `(left, top, extra_w, extra_h)` off the window every poll
+//! (`chrome_of` on `DWMWA_EXTENDED_FRAME_BOUNDS` minus client); `the_host_for` grows the box by it
+//! so the client lands on the box; `the_ask_for_host` / `behind_host_window_rect` convert between
+//! visible-frame rect and outer window rect (Win11 invisible insets via `dwm_frame_insets`). A
+//! `Borderless` preset has chrome `(0, 0, 0, 0)` and is exactly the box.
 //!
-//! **And the pin is not a pin.** Pressing the pin key on one of these does not freeze a picture
-//! of the program: it starts the program properly, with its own frame, at its own place on the
-//! desktop, and this app's preview goes away — the user asked for the file, not for a picture of
-//! it (see [`open_fully`]).
+//! Legacy `background=` preset keys are ignored (`src/config/config/custom_presets.rs`); the host
+//! paints `HOST_BACKDROP` (`COLORREF(0x0020_2020)`) where the picture does not fill the client
+//! (`host_proc` `WM_ERASEBKGND`). `volume`: when `preset.volume_enabled`, `show` passes
+//! `Some(preset.volume)` to `run_it`, which calls
+//! `audio_session::apply_custom_preview_volume` for the owned PIDs at attach and every >= 500 ms
+//! (`UNIT`: percent 0..=100; 100 clamps to full scale, 0 mutes).
+//!
+//! Why the host is a window of the hover's own: it must never take the focus and is a borderless,
+//! non-activating, topmost, disabled, click-through (`WS_EX_TRANSPARENT`) window, so a press on
+//! it lands on the listing behind it (same shape as `src/ui/preview_window/hover_film_host.rs`).
+//! `ensure_host` creates it lazily (`HOST_CLASS`, `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+//! WS_EX_TOPMOST | WS_EX_TRANSPARENT`, `WS_POPUP | WS_CLIPCHILDREN`, 1x1, DWM transitions
+//! disabled, `EnableWindow(false)`); `release_the_idle_host` destroys it after
+//! `IDLE_SURFACES_AFTER` (5 s) of empty screen and the next hover makes a new one.
+//!
+//! Pin is not a pin: `open_fully` resolves the preset and runs `dispatch_open_fully` with
+//! `preset.promotion_technique`. `DirectPromotion` promotes the live window in place via
+//! `try_detach_active_preview`, else ends the preview and spawns `spawn_detached_normal`;
+//! `OpenAsNewProcess` clears the want, hides the host, ends the preview and spawns a fresh
+//! detached process.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -229,60 +218,62 @@ use crate::config::config::{
 use crate::readers::{pdf_preview, svg_preview, video_player};
 use crate::CONFIG;
 
-/// The class a custom preview's host is made from.
+/// Window class name for the custom preview host (`host_proc`, registered once via
+/// `CLASS_REGISTERED` in `ensure_host`).
 const HOST_CLASS: windows::core::PCWSTR = w!("RustHoverPreviewCustomPreviewHost");
 
-/// The host's own message: the program's window is drawing, so the host may be shown.
+/// Host message (`WM_APP + 41`): the picture is composed; `host_proc` shows the host with
+/// `ShowWindow(SW_SHOWNOACTIVATE)`.
 const WM_THE_PICTURE_IS_READY: u32 = WM_APP + 41;
-/// The host's own message: the program made no window to draw, or the hover is gone, so the host
-/// leaves the screen.
+/// Host message (`WM_APP + 42`): the host leaves the screen (`host_proc`
+/// `ShowWindow(SW_HIDE)`); posted by `hide_the_host`, sent (50 ms timeout) by
+/// `try_detach_active_preview`.
 const WM_THERE_IS_NOTHING_TO_SHOW: u32 = WM_APP + 42;
-/// The host's own message: nothing is on screen and will not be, so the hidden host destroys
-/// itself rather than holding a window the next hover makes again.
+/// Host message (`WM_APP + 43`): `host_proc` calls `DestroyWindow` (`WM_NCDESTROY` clears
+/// `HOST` via compare-exchange); posted by `release_the_idle_host` after
+/// `IDLE_SURFACES_AFTER` (5 s) of empty screen.
 const WM_THE_HOST_IS_NOT_NEEDED: u32 = WM_APP + 43;
 
-/// How long the program is given to make its window, and how often it is asked.
-///
-/// A program that takes longer than this is one whose preview never appears — a slow launch is
-/// not a preview, and the hover has moved on by then. The wait runs on the worker thread, so
-/// nothing of this app's is held by it. The cadence is the one a window is *hidden* at: a program
-/// shows its own window the moment it has one, and every poll is a poll a window can be hidden on.
+/// Deadline (6 s) for a discovery wait to find the program's window
+/// (`wait_for_a_window`, `wait_for_a_window_in_process_hook`,
+/// `wait_for_a_window_offscreen_staged`); each returns its own timeout fallback (`None` /
+/// `first_candidate` / `first_hidden`). Runs on the worker thread only.
 const WINDOW_WAIT: Duration = Duration::from_secs(6);
 
-/// How often the launched process's own tree is read again while its window is looked for: a
-/// program that hands its file to a process of its own is a window under that process's id.
+/// Refresh interval (200 ms) for the process tree (`discovery_processes`) and job PIDs
+/// (`refresh_job_pids`) inside the discovery waits: a program that hands its file to another
+/// process is a window under that process's pid.
 const TREE_POLL: Duration = Duration::from_millis(200);
 
-/// How small a window of the program's may be and still be the picture: a helper window is a
-/// handle a program's thread is woken on, not a place a document is drawn.
+/// Minimum area (px2) of a candidate window: `64 * 64 = 4096`; below it a window is a helper
+/// or event target, not a document. Enforced by `classify_candidate`, `validate_captured_hwnd`
+/// and `select_hook_or_census_candidate`.
 ///
-/// Measured on PhotoCraft 0.23.1: its `Window Class` window is 2580x1059 and titled `PhotoCraft`,
-/// and its `Winit Thread Event Target` is 16 pixels square at 0,0 with no title at all — and of
-/// the two it is the event target that is visible at birth, because the launch hides the other.
+/// Measured on PhotoCraft 0.23.1: `Window Class` is 2580x1059 and titled `PhotoCraft`; `Winit
+/// Thread Event Target` is 16x16 at 0,0, untitled, and the only window visible at birth because
+/// the launch passes `SW_HIDE`.
 const THE_SMALLEST_PICTURE: i64 = 64 * 64;
 
-/// The smallest a window may be, in either direction, and still be a picture **when it has never been
-/// seen visible**.
+/// Minimum side (px) of a hidden candidate: `!visible && min(w, h) < 64` is a strip and is
+/// rejected by `classify_candidate` (`WindowSize::a_strip`) regardless of area; visible
+/// windows skip the rule.
 ///
-/// A hidden candidate is a guess: nothing of it has been composited, so its rectangle is all there is
-/// to judge it by, and an area alone cannot tell a document from a program's own furniture — **VLC
-/// puts up a top-level `Static` window titled `VLC ghk 3.0.24` at 136x39 before its media window
-/// exists**, and at 5304 px² that cleared 64x64 and was adopted as the picture: the hover became a
-/// white box while the real 1936x1192 window arrived 150 ms later, which is exactly the empty box a
-/// VLC preset showed. Its 39-pixel height is what says it is a strip of text rather than a place a
-/// picture is drawn, and the floor leaves the windows that already worked alone: mpv's first hidden
-/// window is 136x100, and 100 clears this.
+/// WHY: a hidden window is judged by its rectangle alone, and area cannot tell a document from
+/// a program's furniture. VLC puts up a top-level `Static` titled `VLC ghk 3.0.24` at 136x39
+/// before its media window: 136*39 = 5304 px2 clears `THE_SMALLEST_PICTURE` (4096) but 39 < 64
+/// rejects it (it was adopted and the hover was an empty white box until the real 1936x1192
+/// window arrived ~150 ms later). mpv's first hidden window is 136x100 (100 >= 64).
 const THE_SMALLEST_SIDE: i32 = 64;
 
-/// What a window's rectangle is worth to the ranking: the area it is drawn in, and whether either of
-/// its sides is too thin for a picture (see `THE_SMALLEST_SIDE`).
-///
-/// Carried rather than recomputed because `classify_candidate` has to answer from the shape as well as
-/// the size, and a caller holding a `window_rect` has both already.
+/// A window rectangle reduced to what ranking needs: `area` (px2) and `a_strip` (a side below
+/// `THE_SMALLEST_SIDE`). Built once per candidate in `Census::visit` (`WindowSize::of`, or
+/// area 0 / strip on `GetWindowRect` failure) so `classify_candidate` judges shape and size
+/// from the same reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct WindowSize {
     area: i64,
-    /// True where a side is thinner than a picture's: a tooltip, a status strip, an event target.
+    /// True when `min(width, height) < THE_SMALLEST_SIDE` (64); only hidden windows are rejected
+    /// for it (`classify_candidate`: `a_strip = !visible && size.a_strip`).
     a_strip: bool,
 }
 
@@ -297,9 +288,10 @@ impl WindowSize {
     }
 }
 
-/// How often the program's window is looked at again, and kept at the box if the program moved
-/// itself: a window shown again by its own program, or restored by it, is one the Shell would
-/// compose at the place the program chose rather than at the hover's.
+/// Poll interval (40 ms) of the placement loop once the window is placed (`run_it`,
+/// `forced_poll_duration` when not forced): re-checks `keep_source_invisible` /
+/// `place_behind_host` / `park_offscreen` because a program can re-show, restore or move its
+/// own window.
 const KEEP_POLL: Duration = Duration::from_millis(40);
 const FORCED_POLL: Duration = Duration::from_millis(8);
 const FORCED_STEADY_POLL: Duration = Duration::from_millis(16);
@@ -309,45 +301,51 @@ const FORCED_SETTLE_CAP: Duration = Duration::from_millis(1200);
 const FORCED_CURSOR_STANDOFF_PX: i32 = 12;
 const HOOK_FALLBACK_OWN_SIZE: (u32, u32) = (1280, 800);
 
-/// Neutral dark backdrop painted on the host where the target window does not fill the box.
+/// Host backdrop brush color: neutral dark gray `COLORREF(0x0020_2020)`, painted in
+/// `host_proc` `WM_ERASEBKGND` where `the_picture_in` does not cover the client.
 const HOST_BACKDROP: COLORREF = COLORREF(0x0020_2020);
 
-/// Grace period before allowing image-name fallback for brokered/packaged apps whose launcher
-/// process has not exited yet.
+/// Grace period (150 ms) before broker fallback (`broker_fallback_allowed`) opens the
+/// image-name / install-dir discovery road while the launcher process is still alive;
+/// `packaged_broker` uses `Duration::ZERO` instead.
 const BROKER_FALLBACK_GRACE: Duration = Duration::from_millis(150);
 
-/// Clock slack (2s in 100ns FILETIME ticks) when validating brokered process creation time.
+/// Creation-time slack (2 s in 100 ns FILETIME ticks = `2 * 10_000_000`) allowed by
+/// `belongs_to_preview`: `created >= launch_filetime - slack`.
 const PROCESS_TIME_SLACK_100NS: u64 = 2 * 10_000_000;
 
-/// Fallback off-screen parking coordinate when positive off-screen X is clamped by the target app.
-/// Kept well inside i16 (-32768..32767) so WM_MOVE lParam never wraps.
+/// Second off-screen parking coordinate (`-20000`) tried when a program clamps the positive
+/// `parking_origin` X back on-screen (`should_try_fallback_parking`, `park_offscreen`); fits
+/// i16 (`-32768..=32767`) so `WM_MOVE` lParam never wraps.
 const FALLBACK_PARKING: i32 = -20000;
 
-/// Off-screen staging coordinate for `CustomCaptureTechnique::OffscreenStaged`.
+/// Off-screen staging coordinate (`-10000`) for `OffscreenStaged` and `InProcessHook` / hook
+/// init staging (`hook_init_for`, `run_offscreen_staged_settle_and_reveal`,
+/// `run_in_process_hook_settle_and_reveal`); `is_at_stage_coord` tolerates +-64 px.
 const STAGE_COORD: i32 = -10_000;
 
-/// 1/255 alpha: keeps DWM compositing the source for `DwmRegisterThumbnail` while invisible on screen.
+/// Layered alpha value `1` (1/255): the source stays compositable by DWM for
+/// `DwmRegisterThumbnail` while effectively invisible on screen (`make_source_invisible`,
+/// `keep_source_invisible`).
 const INVISIBLE_ALPHA: u8 = 1;
 const DIRECT_EX_STYLE: u32 = WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
 const INVISIBLE_EX_STYLE: u32 = WS_EX_LAYERED.0 | DIRECT_EX_STYLE;
 
-/// What a hover of a custom preview is asked to be drawn at: the pointer's own placement, or the
-/// focused item's.
-///
-/// It is the whole of what the hover knows about *where* the preview goes, and it is read on the
-/// worker thread rather than here because the box cannot be worked out before the program's
-/// window exists: the size the box is cut from is the file's own where it declares one, and the
-/// window's only where it does not (see the module note).
+/// Where the hover goes: pointer placement (`Where::Pointer`) or focused-item placement
+/// (`Where::Item`). Stored in `Want::at` (and passed to `show`); read by `layout_for` on the
+/// worker (via `current_want_snapshot`) and by `show` / `run_it` for the provisional rect
+/// (`provisional_rect_for`): the final box cannot be laid out until the window's own size is
+/// known when the file declares none (`own_size`).
 #[derive(Clone, Copy)]
 pub(super) enum Where {
-    /// A pointer's hover: where the hand is, and the region the `Avoid` setting keeps a preview
-    /// off.
+    /// Pointer hover: cursor position (screen px) and the `Avoid` region (`HoverPlacement::avoid`)
+    /// passed to `compute_mouse_layout`.
     Pointer {
         cursor: (i32, i32),
         avoid: Option<AvoidRegion>,
     },
-    /// A keyboard hover: the focused item's box, the region kept off, and whether its text is
-    /// drawn as a row of its view (see `KeyboardPlacement`).
+    /// Keyboard hover: focused item's screen rect, optional `Avoid` region, and whether its text
+    /// is laid out in columns (`KeyboardPlacement` fields passed to `compute_keyboard_layout`).
     Item {
         rect: ScreenRegion,
         avoid: Option<ScreenRegion>,
@@ -355,19 +353,25 @@ pub(super) enum Where {
     },
 }
 
-/// Where the hover on screen is to be drawn. `None` is no hover.
+/// The hover's current request (`at` + `placement`); `None` when no custom hover is wanted.
+/// Set by `show` (new launch and reuse), cleared by `end_the_program` /
+/// `try_detach_active_preview`; `is_showing()` is `WANT.is_some()`.
 struct Want {
     at: Where,
     placement: CustomPlacement,
 }
 
-/// Per-preview Job Object with `KILL_ON_JOB_CLOSE` while previewing; `detach()` clears the flag
-/// before closing so promoted windows outlive `rust-hover-preview.exe`.
+/// Per-preview Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: reaps the launched
+/// program and its job children on crash or app exit; `detach()` clears the flag before
+/// closing on promote. `Drop` closes the handle (killing remaining job members unless
+/// detached).
 struct PreviewJob {
     handle: HANDLE,
 }
 
-// SAFETY: Win32 Job Object handles are process-wide and safe to transfer across threads.
+// SAFETY: a Job Object `HANDLE` is a process-wide kernel handle value; `CloseHandle` /
+// `QueryInformationJobObject` / `SetInformationJobObject` are thread-safe, so ownership may
+// move to another thread.
 unsafe impl Send for PreviewJob {}
 
 impl PreviewJob {
@@ -401,7 +405,10 @@ impl PreviewJob {
         }
     }
 
-    /// Query live process IDs assigned to this Job Object, retrying once on `ERROR_MORE_DATA`.
+    /// Live pids assigned to this Job Object via `QueryInformationJobObject`
+    /// (`JobObjectBasicProcessIdList`). Retries once on `ERROR_MORE_DATA` with a larger buffer
+    /// (`needed.max(cap * 2).min(4096)`). CONTRACT: excludes pid 0, own pid and duplicates
+    /// (`parse_job_process_id_list`); empty on invalid handle or query error.
     fn process_ids(&self) -> Vec<u32> {
         if self.handle.is_invalid() || self.handle.0.is_null() {
             return Vec::new();
@@ -443,10 +450,10 @@ impl PreviewJob {
         Vec::new()
     }
 
-    /// Clear `KILL_ON_JOB_CLOSE` before closing so the process survives independently on promote.
-    ///
-    /// Answers the job back on failure and leaves its handle open: closing a job whose kill-on-close
-    /// flag could not be cleared would immediately terminate the process being promoted.
+    /// Clear `KILL_ON_JOB_CLOSE` and close the job so the promoted process outlives this app.
+    /// CONTRACT: `Err(self)` keeps the handle open (invalid handle or `SetInformationJobObject`
+    /// failure): closing a kill-on-close job would terminate the process being promoted.
+    /// On success `Ok(())` with the handle closed.
     fn detach(mut self) -> Result<(), Self> {
         if self.handle.is_invalid() || self.handle.0.is_null() {
             return Err(self);
@@ -486,8 +493,9 @@ impl Drop for PreviewJob {
     }
 }
 
-/// The program this app started, while it is up: the file it was begun for, the program itself,
-/// and the process it is.
+/// The running program of the active custom hover (`PROGRAM` slot), written by `show` and
+/// taken by `end_the_program` / `try_detach_active_preview`: the launch facts teardown and
+/// promote need without holding a `Launch`.
 struct Program {
     path: PathBuf,
     exe: String,
@@ -497,62 +505,89 @@ struct Program {
     pid: u32,
     job: Option<PreviewJob>,
     processes_before: Vec<u32>,
-    /// The preset's `Child Processes` row as it stood when this program was begun: how far the
-    /// teardown sweep may walk to end what it started.
+    /// `Child Processes` row as read at launch: teardown walks the launched tree to
+    /// `child_scope.depth()`, ignores job pids when `Disabled` and adopts the source tree only
+    /// when `!= Disabled` (`end_the_program`).
     child_scope: CustomChildScope,
 }
 
-/// What one launch is: the process it began, the image that program runs under, and the windows
-/// and processes that were on the machine before it — which is what tells the program's own
-/// window from everything else, and the process it may end from the ones that are the user's.
+/// Immutable record of one `show` launch: pid/exe/args, pre-launch desktop snapshots
+/// (`windows_before`, `processes_before`), timing (`launch_filetime`, `launched_at`), preset
+/// rows copied at launch (`placement`, `requested_capture`, `child_scope`, `broker_fallback`,
+/// `sibling_windows`, `picture_window`) and `id` (compared by `is_current` against `LAUNCH`).
 struct Launch {
-    /// The file the program was begun for: the size the box is cut to is the file's own, and it is
-    /// read on the worker rather than here (see `base_size`).
+    /// File the program was launched for: `base_size(path)` pre-reads its intrinsic dimensions
+    /// into `initial_own` in `show`; the worker uses `initial_own.unwrap_or_else(own_size)` and
+    /// `resolve_scale(&launch.path, scaling)`.
     path: PathBuf,
-    /// Intrinsic file dimensions pre-read before launch when known, avoiding a duplicate header read.
+    /// `base_size(path)` result pre-read in `show` (SVG/PDF/image/video/design/vector intrinsic
+    /// dimensions, each filtered nonzero); `None` -> worker falls back to `own_size(source)`.
     initial_own: Option<(u32, u32)>,
-    /// Provisional target rect `(x, y, w, h)` known at launch, used for pre-positioning hidden windows.
+    /// Provisional target box `(x, y, w, h)` computed in `show` (`at` + `initial_own` +
+    /// `resolve_scale`); stored as `hook_provisional`, so Hook placement falls back to
+    /// `HOOK_FALLBACK_OWN_SIZE` (1280x800). Used by `preposition_hidden_candidate` and
+    /// `hook_init_for`.
     provisional: Option<(i32, i32, i32, i32)>,
-    /// True when launched exe resides under a standard Windows `WindowsApps` MSIX/alias directory.
+    /// True when the resolved exe path has a `WindowsApps` parent component
+    /// (`is_packaged_broker_path`: MSIX / AppExecutionAlias activator layout);
+    /// `broker_fallback_allowed` uses zero grace for it.
     packaged_broker: bool,
-    /// Retained handle to the spawned child process for `WaitForInputIdle`.
+    /// Retained handle to the launched child process (`Arc<OwnedHandle>` shared with
+    /// `Program`): `WaitForInputIdle` (`launch.process.as_raw_handle()`), `TerminateProcess` on
+    /// teardown / `ensure_host` failure, and process-exit checks in `broker_fallback_allowed`.
     process: Arc<OwnedHandle>,
-    /// The process this app began.
+    /// Pid returned by `CreateProcessW`.
     pid: u32,
-    /// Initial primary thread id of the spawned process (`0` if unavailable).
+    /// Initial primary thread id: `PROCESS_INFORMATION.dwThreadId` when launched via
+    /// `launch_with_hook`, `0` from plain `launch`.
     tid: u32,
-    /// The preset program's own file name, lowercased: what a process the program hands its file
-    /// to is running, however it was begun.
+    /// Preset program's file name lowercased (`exe_file` from the resolved exe);
+    /// `belongs_to_preview` compares process image names case-insensitively against it on the
+    /// broker road.
     exe: String,
-    /// Foreground window before launch (e.g. Explorer), restored if the spawned app steals focus.
+    /// `GetForegroundWindow()` before launch; `restore_foreground` /
+    /// `restore_foreground_on_teardown` return focus to it when the spawned app steals it.
     previous_foreground: isize,
-    /// Every top-level window there was before the launch, so that the program's own are the ones
-    /// that were not.
+    /// `top_level_windows()` snapshot (HWND as isize) taken before launch; `Census::visit` skips
+    /// these windows and `drain_settle_events` ignores their CREATE/SHOW events.
     windows_before: Vec<isize>,
-    /// Every process there was before the launch, so that one the program started is the only one
-    /// this app may end (see `end_the_program`).
+    /// `engine_processes::running()` snapshot taken before launch; a pid in it is pre-existing:
+    /// `source_is_new` is false for it, `belongs_to_preview` still matches it by exe name on the
+    /// broker road, and `merge_owned_pids_to_end` drops it except the launched pid.
     processes_before: Vec<u32>,
-    /// System FILETIME (100ns ticks) captured immediately before `CreateProcessW`.
+    /// `current_filetime_u64()` (100 ns FILETIME ticks) sampled just before `CreateProcessW`;
+    /// `belongs_to_preview` allows creation >= this minus `PROCESS_TIME_SLACK_100NS`.
     launch_filetime: u64,
-    /// Monotonic timestamp captured immediately before `CreateProcessW`.
+    /// `Instant::now()` sampled just before `CreateProcessW`; drives the forced settle cap /
+    /// fast-poll window (1500 ms) and `JobChildPreHook`'s 150 ms fast window.
     launched_at: Instant,
-    /// Preset placement mode (`FollowTray`, `Forced`, or `Hook`).
+    /// `CustomPlacement` row copied at launch (`FollowTray` / `Forced` / `Hook`);
+    /// `enforces_placement` = `Forced | Hook`, `uses_hook_enforcement` = `Hook`. The worker reads
+    /// `WANT.placement` when present (`current_want_snapshot`, `placement_ctx_from_want`).
     placement: CustomPlacement,
-    /// Capture technique originally requested by the preset (before 32-bit hook fallback).
+    /// Capture technique the preset asked for, before fallback: `show` records
+    /// `InProcessHook -> InvisibleLayered` in the effective `capture_technique` when no hook
+    /// session was made; this field still names the request (`PreCloakTracker::new`,
+    /// `launch_startup_info_for`).
     requested_capture: CustomCaptureTechnique,
-    /// How far past `pid` discovery may look — the preset's `Child Processes` row, read once at
-    /// launch so a config change mid-hover cannot half-move a window that is already adopted.
+    /// `Child Processes` row read once at launch: bounds `discovery_processes` (walk depth),
+    /// `discovery_job_pids` (`Disabled` -> empty) and the adopted-source tree walk (`owned_pids_for`
+    /// skips it when `LaunchedOnly`).
     child_scope: CustomChildScope,
-    /// Whether a brokered/stub-handoff process may be adopted by image name or install folder.
+    /// Preset `broker_fallback` row: opt-in gate for discovery Pass 2 (image-name / install-dir
+    /// matching) via `broker_fallback_allowed`.
     broker_fallback: bool,
-    /// What happens to the program's other windows while one of them is the picture.
+    /// `CustomSiblingWindows` row: `cloaks()` enables pre-cloaking (except `DirectWindow`),
+    /// `hides()` enables companion suppression after adoption (`Census` `hide_others`).
     sibling_windows: CustomSiblingWindows,
-    /// Which of the program's windows is the picture, read once at launch for the same reason the
-    /// rows beside it are: a preset edited mid-hover cannot half-change what is already adopted.
+    /// `CustomPictureWindow` row read once at launch: `Largest` vs `NewestComparable` (default);
+    /// `Census::the_picture` / `select_the_picture` pick the winner.
     picture_window: CustomPictureWindow,
-    /// Dedicated install directory of the launched executable when safe for stub fallback matching.
+    /// Launch exe's parent directory when `is_safe_app_install_dir` accepts it; Pass 2 discovery
+    /// adopts new pids whose exe path is strictly inside it (`full_path_matches_install_dir`).
     install_dir: Option<PathBuf>,
-    /// Which launch this is, so that a worker begun for an earlier one stands down.
+    /// Monotonic launch id (`LAUNCH.fetch_add(1) + 1`); `is_current(id)` turns false once a newer
+    /// launch, `try_detach_active_preview` or `end_the_program` bumps `LAUNCH` (worker stands down).
     id: u64,
 }
 
@@ -595,7 +630,11 @@ fn active_job_pids(launch_id: u64) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// True only when `dir` is a dedicated application folder rather than a shallow or shared system/user container.
+/// True only when `dir` is a dedicated application folder fit for stub-fallback matching.
+/// CONTRACT: >= 3 `Normal` components, no `CurDir`/`ParentDir`, and the last `Normal` component
+/// (lowercased) is not a generic container (`windows`, `system32`, `syswow64`, `program files`,
+/// `program files (x86)`, `programdata`, `local`, `locallow`, `roaming`, `programs`, `desktop`,
+/// `downloads`, `documents`, `temp`, `tmp`, `users`, `bin`, `winapps`, `windowsapps`).
 fn is_safe_app_install_dir(dir: &Path) -> bool {
     let mut count = 0usize;
     let mut last = None;
@@ -673,7 +712,9 @@ fn normalized_path_components(path: &Path) -> Option<Vec<String>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Case-insensitive path-component prefix check (`exe_path` strictly inside `install_dir`).
+/// True when `exe_path` is strictly inside `install_dir` (more components, prefix equal),
+/// compared per lowercased path component (`normalized_path_components`: disk/UNC prefixes
+/// lowercased; `None` on `ParentDir` or empty path).
 fn exe_is_inside_install_dir(exe_path: &Path, install_dir: &Path) -> bool {
     let (Some(exe_comps), Some(dir_comps)) = (
         normalized_path_components(exe_path),
@@ -684,16 +725,20 @@ fn exe_is_inside_install_dir(exe_path: &Path, install_dir: &Path) -> bool {
     exe_comps.len() > dir_comps.len() && exe_comps.starts_with(&dir_comps)
 }
 
+/// True for placements that enforce `Tray -> Placement` in-process: `Forced` or `Hook`.
 #[inline]
 fn enforces_placement(placement: CustomPlacement) -> bool {
     matches!(placement, CustomPlacement::Forced | CustomPlacement::Hook)
 }
 
+/// True only for `CustomPlacement::Hook` (injected DLL enforcement; no hook DLL otherwise).
 #[inline]
 fn uses_hook_enforcement(placement: CustomPlacement) -> bool {
     placement == CustomPlacement::Hook
 }
 
+/// Hook shared-memory `forced_mode`: 0 `FollowTray`, 1 `Forced`, 2 `Hook`; mirrors
+/// `crates/custom-preview-hook/src/lib.rs` `FORCED_*` constants.
 #[inline]
 fn sh_forced_mode(placement: CustomPlacement) -> u8 {
     match placement {
@@ -703,6 +748,8 @@ fn sh_forced_mode(placement: CustomPlacement) -> u8 {
     }
 }
 
+/// Hook shared-memory `z_order_mode`: `ZORDER_TOPMOST` (1) for `DirectWindow`, `ZORDER_BOTTOM`
+/// (0) for every other technique; mirrors `crates/custom-preview-hook/src/lib.rs` `ZORDER_*`.
 #[inline]
 fn z_order_mode_for(capture_technique: CustomCaptureTechnique) -> u8 {
     match capture_technique {
@@ -711,8 +758,9 @@ fn z_order_mode_for(capture_technique: CustomCaptureTechnique) -> u8 {
     }
 }
 
-/// Concrete `Tray -> Placement` target rect for hook initialization (`Hook` mode uses fallback size
-/// when the file declares no intrinsic dimensions so `HCBT_CREATEWND` always receives `w, h > 0`).
+/// Concrete `Tray -> Placement` target rect for hook init (Hook placement only): `provisional`
+/// when present, else `provisional_rect_for(at, HOOK_FALLBACK_OWN_SIZE, ...)` so
+/// `HCBT_CREATEWND` always receives `w, h > 0` even when the file declares no intrinsic size.
 fn hook_provisional_rect(
     at: Where,
     path: &Path,
@@ -731,70 +779,115 @@ fn hook_provisional_rect(
     })
 }
 
-/// The host window, made once and kept off the screen between hovers.
+/// HWND (isize) of the custom preview host window, or 0 when none stands; created lazily by
+/// `ensure_host`, cleared by `release_the_idle_host` (`swap(0)` before the destroy message) and
+/// by `host_proc` `WM_NCDESTROY` compare-exchange.
 static HOST: AtomicIsize = AtomicIsize::new(0);
-/// Whether the host is on the screen.
+/// True while the host is on screen: stored true on the reveal paths and false by
+/// `hide_the_host` / `end_the_program`.
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// True while `try_detach_active_preview` is promoting `SOURCE` behind `HOST`; suppresses premature `hide_the_host()`.
+/// True while `try_detach_active_preview` promotes `SOURCE` behind `HOST` (`DetachGuard` resets
+/// it); suppresses `hide()`, `hide_the_host()`, `has_live_preview`, `is_forced_settling` and
+/// `publish_thumbnail` so nothing hides the host early.
 static DETACHING: AtomicBool = AtomicBool::new(false);
-/// The program's window registered into it, while one is.
+/// HWND (isize) of the program's adopted window registered into the host, or 0; stored by
+/// `run_it` after discovery, cleared by `end_the_program` / `try_detach_active_preview`.
 static SOURCE: AtomicIsize = AtomicIsize::new(0);
-/// The process that window belongs to, which is not the launched one where the program is
-/// packaged.
+/// Pid of `SOURCE` (`GetWindowThreadProcessId`); not the launched pid for brokered / packaged
+/// programs; `SOURCE_IS_NEW` says whether the launch created it.
 static SOURCE_PID: AtomicU32 = AtomicU32::new(0);
-/// Whether that process is one the launch made, which is the only kind this app ends.
+/// True when `SOURCE_PID` is not in `Launch::processes_before` (created by this launch):
+/// teardown includes its process tree and ends it; a reused source is only detached/uncloaked
+/// and sent `WM_CLOSE` (`end_the_program`).
 static SOURCE_IS_NEW: AtomicBool = AtomicBool::new(false);
-/// True while active `SOURCE` is in `PlacementMode::InvisibleLayered` (1/255 alpha on-monitor).
+/// True while `SOURCE` is in `PlacementMode::InvisibleLayered` (`WS_EX_LAYERED` +
+/// `LWA_ALPHA = INVISIBLE_ALPHA` 1/255 on-monitor); `window_is_visible_on_screen` treats it as
+/// hidden; `try_detach_active_preview` restores alpha/styles from it.
 static SOURCE_INVISIBLE_LAYERED: AtomicBool = AtomicBool::new(false);
-/// Saved on-screen rect for `OffscreenStaged` reused non-owned windows so teardown never leaves them at `STAGE_COORD`.
+/// Saved on-screen rect of the source written by `run_offscreen_staged_settle_and_reveal`
+/// (current non-off-screen / non-stage window rect, else `initial_target`, else 800x600 at
+/// (100, 100); stored for any source). `end_the_program` applies it only when
+/// `should_restore_on_teardown(source_is_new, cur, vscreen)` = `!source_is_new &&
+/// (off_screen || at STAGE_COORD)`.
 static SOURCE_RESTORE_RECT: Mutex<Option<RECT>> = Mutex::new(None);
-/// Active `InProcessHook` shared-memory control handle so `hide()` cloaks synchronously before hiding `host`.
+/// `Arc<HookSharedView>` of the active hook session, published by `run_it` once the source is
+/// adopted; `end_the_program` and `try_detach_active_preview` take it to call
+/// `clear_locks_for_detach` (and `detach_sync` on promote) without owning the session;
+/// `InProcessHookSession::drop` clears the slot when it still points at that view (`Arc::ptr_eq`).
 static ACTIVE_HOOK_CONTROL: Mutex<Option<Arc<HookSharedView>>> = Mutex::new(None);
-/// Last screen rect `(x, y, w, h)` of the active preview host, used by `open_fully` to promote in-place.
+/// Last screen rect `(x, y, w, h)` of the active preview host (`the_host_for` box, or the actual
+/// shifted rect for forced `DirectWindow` via `shifted_direct_host_rect`), written by `run_it` /
+/// placement paths, read by `cursor_is_over_preview` (Check 1) and `try_detach_active_preview`
+/// (promote in place); cleared on teardown.
 static LAST_HOST_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
-/// Saved `GWL_STYLE` & `GWL_EXSTYLE` of `SOURCE` before preview styling so promote restores a normal window.
+/// `GWL_STYLE` of `SOURCE` sampled before preview styling (`run_it`);
+/// `try_detach_active_preview` restores it for `CustomWindowMode::Borderless`; cleared on teardown.
 static SOURCE_ORIGINAL_STYLE: Mutex<Option<isize>> = Mutex::new(None);
+/// `GWL_EXSTYLE` of `SOURCE` sampled before preview styling; `try_detach_active_preview`
+/// restores it (or strips `INVISIBLE_EX_STYLE` / `DIRECT_EX_STYLE` when absent); cleared on
+/// teardown.
 static SOURCE_ORIGINAL_EX_STYLE: Mutex<Option<isize>> = Mutex::new(None);
+/// Effective capture technique of the active preview (`show`; updated by `run_it` when a
+/// pre-attached hook session promotes it back to `InProcessHook`), read by promote.
 static ACTIVE_CAPTURE_TECHNIQUE: Mutex<CustomCaptureTechnique> =
     Mutex::new(CustomCaptureTechnique::InProcessHook);
+/// `CustomWindowMode` (`Normal` / `Borderless`) of the active preview, written by `show`,
+/// read by `try_detach_active_preview` to restore styles/alpha.
 static ACTIVE_WINDOW_MODE: Mutex<CustomWindowMode> = Mutex::new(CustomWindowMode::Normal);
-/// The thumbnail registration the Shell is drawing through, while one stands.
+/// `DwmRegisterThumbnail` registration the Shell draws through for the current preview, or 0;
+/// written by `publish_thumbnail`, taken and unregistered by `end_the_program` /
+/// `try_detach_active_preview` / `release_local_thumbnail`.
 static THUMBNAIL: Mutex<isize> = Mutex::new(0);
-/// The hover on screen, while there is one.
+/// Active hover request (`Where` + placement) while a custom hover is wanted; `None` otherwise.
 static WANT: Mutex<Option<Want>> = Mutex::new(None);
-/// The program this app started for it, active while the hover is live.
+/// Running program of the active custom hover, while one is held (see `Program`).
 static PROGRAM: Mutex<Option<Program>> = Mutex::new(None);
-/// Lock-free flag indicating a custom preview launch/hover is live (set in `show`, cleared in
-/// `end_the_program` / `try_detach_active_preview`).
+/// Lock-free flag: a custom preview launch/hover is live. Stored true in `show` (new launch and
+/// reuse), false in `end_the_program` / `try_detach_active_preview`; `has_live_preview` ANDs it
+/// with `!DETACHING`.
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// Lock-free flag indicating a `CustomPlacement::Forced` launch is in its initial settle/snap window.
+/// Lock-free flag: an enforced placement (`Forced` or `Hook`, `enforces_placement`) is in its
+/// initial settle/snap window. Stored in `show`; cleared by `run_it` once stable (>= 200 ms off
+/// cursor, or `FORCED_SETTLE_CAP` 1200 ms) or by teardown/detach.
 static FORCED_SETTLING: AtomicBool = AtomicBool::new(false);
-/// Whether the live preview has been presented at least once (host shown, or direct window
-/// placed); the hover loop only keeps its frame cadence while one has not.
+/// True once the live preview has been presented (host shown, direct window placed, or hook /
+/// staged reveal); `is_settling` keeps the hover loop's fast cadence while `!REVEALED` or
+/// `FORCED_SETTLING`.
 static REVEALED: AtomicBool = AtomicBool::new(false);
-/// Launched child PID for the currently active custom preview.
+/// Pid this app launched for the active custom preview (0 when none); owned-pid checks
+/// (`is_active_owned_pid`) and teardown include it.
 static LAUNCHED_PID: AtomicU32 = AtomicU32::new(0);
-/// Newly-created PIDs owned by the active custom preview (updated by `run_it`, cleared on teardown/detach).
+/// Pids owned by the active custom preview: initialised in `show` to `[pid]` (pid != 0 and !=
+/// own pid), refreshed by `run_it` via `update_owned_pids_if_current` (`owned_pids_for`),
+/// cleared by teardown/detach.
 static OWNED_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-/// How many programs have been begun: a worker that was begun for an earlier one is one whose
-/// program has been ended, and it neither places nor shows anything.
+/// Launch counter: `show` does `fetch_add(1)` and stores the new id; a worker compares with
+/// `is_current(id)` (`LAUNCH == id`) and stands down once a newer `show`, `open_fully` promotion
+/// or `end_the_program` bumps it.
 static LAUNCH: AtomicU64 = AtomicU64::new(0);
+/// Registers `HOST_CLASS` once per process (`RegisterClassExW` in `ensure_host`); the class
+/// registration outlives window destruction, so a new host after `release_the_idle_host` needs
+/// no re-register.
 static CLASS_REGISTERED: Once = Once::new();
-/// Serializes teardown (`end_the_program`) and promotion (`try_detach_active_preview`) so they
-/// never half-take the one global preview state at once.
+/// Serializes teardown (`end_the_program`) and promotion (`try_detach_active_preview`) so the
+/// process-wide preview state is never half-taken twice; `take_teardown` uses `try_lock` on the
+/// worker thread and a blocking lock elsewhere.
 static TEARDOWN: Mutex<()> = Mutex::new(());
 
-/// The thread running the current launch's `run_it`, with the signal it has left.
+/// The thread running the current launch's `run_it` (`thread_id`) and the `(Mutex<bool>,
+/// Condvar)` it signals when done (`WorkerDone`).
 struct Worker {
     thread_id: std::thread::ThreadId,
     done: Arc<(Mutex<bool>, Condvar)>,
 }
 
-/// The current launch's worker, while one has been begun.
+/// Current launch's `Worker`, while one has been spawned; replaced by each `show`, waited on by
+/// `wait_for_the_worker`.
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 
-/// Signals the worker's `done` flag when the thread leaves — normally, early or by panic — after
-/// `run_it` has returned, and with it the hook session it owns.
+/// Guards the worker closure: on drop (normal return, early exit or unwind) sets the worker's
+/// `done` flag and notifies the condvar, after `run_it` has returned and dropped its
+/// `InProcessHookSession` (hooks/subclasses released).
 struct WorkerDone(Arc<(Mutex<bool>, Condvar)>);
 
 impl Drop for WorkerDone {
@@ -815,8 +908,9 @@ fn worker_is_current_thread() -> bool {
         .unwrap_or(false)
 }
 
-/// Wait until the worker of the current launch has left. Called by teardown and promotion (never
-/// by the worker itself) so no window, cloak, thumbnail or hook outlives the call.
+/// Block until the current launch's worker has left (`done` is true); no-op when no worker is
+/// recorded or it already finished. Called by `end_the_program` (skipped on the worker itself)
+/// and `try_detach_active_preview` so no window, cloak, thumbnail or hook outlives the call.
 fn wait_for_the_worker() {
     let done = WORKER
         .lock()
@@ -834,8 +928,9 @@ fn wait_for_the_worker() {
     }
 }
 
-/// Take the teardown serialization, without blocking when this is the worker calling teardown on
-/// itself: the teardown already holding the lock is the one this call would re-enter.
+/// Take the teardown serialization (`TEARDOWN`): blocking lock with poison recovery off the
+/// worker thread; on the worker thread an unheld `try_lock`, `None` when another thread already
+/// holds it (that teardown/promotion does the work, so the worker returns instead of re-entering).
 fn take_teardown() -> Option<std::sync::MutexGuard<'static, ()>> {
     if worker_is_current_thread() {
         TEARDOWN.try_lock().ok()
@@ -848,24 +943,25 @@ fn take_teardown() -> Option<std::sync::MutexGuard<'static, ()>> {
     }
 }
 
-/// Whether a custom preview is on screen.
+/// True while a custom hover is wanted (`WANT.is_some()`), set by `show` before the window is
+/// found and cleared by teardown/detach.
 pub(super) fn is_showing() -> bool {
     WANT.lock().map(|want| want.is_some()).unwrap_or(false)
 }
 
-/// Lock-free check whether a custom preview is currently live (and not being promoted/detached).
+/// Lock-free live check: `!DETACHING && LIVE`.
 pub(super) fn has_live_preview() -> bool {
     !DETACHING.load(Ordering::Acquire) && LIVE.load(Ordering::Acquire)
 }
 
-/// Lock-free check whether a `Forced`-placement custom preview is currently settling/snapping.
+/// Lock-free check: `!DETACHING && FORCED_SETTLING` (enforced placement settling).
 pub(super) fn is_forced_settling() -> bool {
     !DETACHING.load(Ordering::Acquire) && FORCED_SETTLING.load(Ordering::Acquire)
 }
 
-/// Whether the hover loop owes a live custom preview its fast cadence: only while it is settling
-/// into place or inside its forced settle window. A preview at rest is moved and redrawn by its
-/// own worker, and the hover loop wakes on the messages that show or hide it.
+/// True while the hover loop owes a live custom preview its fast cadence:
+/// `has_live_preview() && (FORCED_SETTLING || !REVEALED)`. A revealed, settled preview is moved
+/// and redrawn by its own worker and the loop wakes on messages.
 pub(super) fn is_settling() -> bool {
     has_live_preview()
         && (FORCED_SETTLING.load(Ordering::Acquire) || !REVEALED.load(Ordering::Acquire))
@@ -896,8 +992,10 @@ fn is_rect_visible_on_screen(rect: RECT, vscreen: RECT) -> bool {
         && !is_off_screen(&rect, vscreen)
 }
 
-/// True when `hwnd` is visible, uncloaked, non-zero-alpha, and positioned on the virtual screen
-/// (excludes hidden, cloaked, invisible-layered, and offscreen-staged helper/preview windows).
+/// True when `hwnd` is live, `IsWindowVisible`, not iconic, not `DWMWA_CLOAKED`, not the
+/// `SOURCE_INVISIBLE_LAYERED` source, not a layered window whose `LWA_ALPHA` alpha is 0, and
+/// its window rect is on the virtual screen and not at `STAGE_COORD`
+/// (`is_rect_visible_on_screen`).
 fn window_is_visible_on_screen(hwnd: HWND) -> bool {
     if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
         return false;
@@ -953,15 +1051,21 @@ fn is_active_owned_pid(pid: u32, my_pid: u32) -> bool {
         .is_some_and(|pids| pids.contains(&pid))
 }
 
-/// True when cursor `pt` hits the visible custom preview `HOST` rect, visible uncloaked `SOURCE`
-/// rect (handles `WS_EX_TRANSPARENT` / `DirectWindow`), or any visible uncloaked window owned by
-/// the spawned custom `.exe` / its newly created PIDs.
+/// True when cursor `pt` is over the live custom preview:
+/// - Check 1: `SHOWN` host hit (`LAST_HOST_RECT` contains `pt`, or visible on-screen `HOST`
+///   rect contains `pt`).
+/// - Check 2: visible on-screen `SOURCE` whose `visible_frame_rect` contains `pt` (covers
+///   `DirectWindow` and startup flashes).
+/// - Check 3: `WindowFromPoint(pt)` or its `GA_ROOT` is the shown `HOST`, the visible `SOURCE`,
+///   or a visible window whose pid is an active owned pid (`is_active_owned_pid`).
+///
+/// Checks 2 and 3 are skipped while `FORCED_SETTLING`; false when `!has_live_preview()`.
 pub(super) fn cursor_is_over_preview(pt: POINT) -> bool {
     if !has_live_preview() {
         return false;
     }
 
-    // Check 1: Visible HOST rect (handles WS_EX_TRANSPARENT where WindowFromPoint skips HOST).
+    // Check 1: shown HOST rect (WindowFromPoint skips the WS_EX_TRANSPARENT / disabled host).
     if SHOWN.load(Ordering::Acquire) {
         if let Ok(guard) = LAST_HOST_RECT.lock() {
             if guard.is_some_and(|r| point_in_xywh(pt, r)) {
@@ -979,12 +1083,14 @@ pub(super) fn cursor_is_over_preview(pt: POINT) -> bool {
         }
     }
 
-    // Check 2 & 3 (SOURCE / OWNED_PIDS) are deferred while Forced placement is settling its window off cursor.
+    // ORDER: Check 1 runs first; Checks 2/3 are deferred while FORCED_SETTLING (enforced
+    // placement still moving the source off cursor).
     if FORCED_SETTLING.load(Ordering::Acquire) {
         return false;
     }
 
-    // Check 2: Visible uncloaked on-screen SOURCE rect (catches DirectWindow and startup flashes).
+    // Check 2: visible uncloaked on-screen SOURCE visible frame (catches DirectWindow and
+    // startup flashes).
     let source_raw = SOURCE.load(Ordering::Acquire);
     if source_raw != 0 {
         let source_hwnd = HWND(source_raw as *mut _);
@@ -995,7 +1101,8 @@ pub(super) fn cursor_is_over_preview(pt: POINT) -> bool {
         }
     }
 
-    // Check 3: WindowFromPoint and its GA_ROOT ancestor against HOST, SOURCE, and owned PIDs.
+    // Check 3: WindowFromPoint + GA_ROOT against HOST/SOURCE and active owned PIDs
+    // (is_active_owned_pid).
     let wfp = unsafe { WindowFromPoint(pt) };
     if !wfp.is_invalid() && !wfp.0.is_null() {
         let root = unsafe { GetAncestor(wfp, GA_ROOT) };
@@ -1036,7 +1143,7 @@ pub(super) fn cursor_is_over_preview(pt: POINT) -> bool {
     false
 }
 
-/// Active hovered custom preview path (`WANT` is `Some` and `PROGRAM` is held).
+/// Active custom hover path: `Some` only when `WANT` is `Some` and `PROGRAM` holds a program.
 pub(super) fn active_path() -> Option<PathBuf> {
     let wanting = WANT.lock().ok().is_some_and(|want| want.is_some());
     if !wanting {
@@ -1048,19 +1155,23 @@ pub(super) fn active_path() -> Option<PathBuf> {
         .and_then(|held| held.as_ref().map(|p| p.path.clone()))
 }
 
-/// Whether a hovered custom preview is currently active.
+/// True when `active_path().is_some()`; test-facing probe (`#[allow(dead_code)]` outside tests).
 #[allow(dead_code)]
 pub(super) fn is_active() -> bool {
     active_path().is_some()
 }
 
-/// Pin message for an active hovered custom preview, routing through `PinCold` -> `open_fully`.
+/// `PreviewMessage::PinCold { path }` for the active custom hover, else `None`; the loop routes
+/// `PinCold` to `open_fully` so a custom preview is opened by its program rather than pinned.
 pub(super) fn pin_request_if_active() -> Option<super::PreviewMessage> {
     active_path().map(|path| super::PreviewMessage::PinCold { path })
 }
 
-/// Env-gated diagnostic trace (`RHP_CUSTOM_PREVIEW_TRACE`) writing to `%TEMP%\rhp-custom-preview-trace.log`.
-/// Truncates once per process via `STARTED: Once` and incurs only an `AtomicBool` load when unset.
+/// Env-gated diagnostic trace: `RHP_CUSTOM_PREVIEW_TRACE` non-empty, not `"0"` and not
+/// `"false"` (case-insensitive) enables it; `enabled()` caches the first reading (`READ` Once +
+/// `ASKED`) for the process. `record` appends `{unix_secs}.{millis:03} {line}` lines to
+/// `%TEMP%\rhp-custom-preview-trace.log`, truncated once via `STARTED`, serialized by
+/// `FILE_LOCK`, flushed per line.
 mod trace {
     use std::ffi::OsStr;
     use std::fs::{File, OpenOptions};
@@ -1287,8 +1398,9 @@ fn window_is_blocking_owner(owner: HWND) -> bool {
     owner_rect_is_blocking(true, owner_visible, owner_wh)
 }
 
-/// True only when `hwnd` has an owner that is both visible and non-tiny (`w > 1 && h > 1`).
-/// Hidden/1x1 helper owners such as Delphi `TApplication` or WinForms owners are non-blocking.
+/// True when `hwnd` has a `GW_OWNER` that is visible and larger than 1x1 in both dimensions
+/// (`owner_rect_is_blocking`); hidden/1x1 helper owners (Delphi `TApplication`, WinForms
+/// owners) are non-blocking; `GetWindowRect` failure counts as non-blocking.
 fn owner_is_blocking(hwnd: HWND) -> bool {
     unsafe { GetWindow(hwnd, GW_OWNER) }
         .ok()
@@ -1303,10 +1415,10 @@ fn classify_candidate(
     visible: bool,
     size: WindowSize,
 ) -> Option<CandidateTier> {
-    // **A window never seen visible is held to a picture's *shape* as well as its size**, because its
-    // rectangle is all that is known about it: a program's tooltip is a titled, unowned, non-tool
-    // window too, and VLC's is 136x39 (see `THE_SMALLEST_SIDE`). One that has been seen is judged as
-    // before, so a small program's window is a small picture rather than no picture at all.
+    // Hidden candidates (!visible) must also pass the strip rule: a titled, unowned, non-tool
+    // window can still be a tooltip (VLC's 136x39 Static, see THE_SMALLEST_SIDE); visible
+    // windows skip the strip rule so a small program's window stays a small picture.
+    // a_strip = !visible && size.a_strip; area floor = THE_SMALLEST_PICTURE (64*64).
     let a_strip = !visible && size.a_strip;
     let area = size.area;
     if titled && !strictly_owned && !tool_window && !a_strip && area >= THE_SMALLEST_PICTURE {
@@ -1334,45 +1446,38 @@ fn select_best_candidate<T: Copy>(candidates: &[(CandidateRank, T)]) -> Option<(
 }
 
 thread_local! {
-    /// What this launch's discovery has watched appear, on the thread doing the watching.
-    ///
-    /// **One worker thread per launch**, so a thread-local is a per-launch record without a parameter
-    /// threaded through every census call: `show` spawns the worker that adopts the window, and it is
-    /// that thread which walks the desktop (see `run_it`).
+    /// Per-launch discovery sightings on the worker thread doing the watching: `show` spawns one
+    /// worker per launch (`run_it`) and `Census::visit` records into this thread-local so the
+    /// parameter need not be threaded through every census call. Cleared at the start of each
+    /// discovery wait by `forget_sightings`.
     static SIGHTINGS: RefCell<Sightings> = RefCell::new(Sightings::default());
 }
 
-/// Forget every sighting, at the start of a discovery wait.
+/// Clear `SIGHTINGS` at the start of each discovery wait (`wait_for_a_window`,
+/// `wait_for_a_window_in_process_hook`, `wait_for_a_window_offscreen_staged`).
 fn forget_sightings() {
     let _ = SIGHTINGS.try_with(|held| held.borrow_mut().clear());
 }
 
-/// How long the program is watched for a *new* candidate before a hidden winner is taken, where the
-/// preset's `Picture Window` row asks for the window made last **and more than one candidate is of
-/// the same size class**.
+/// Settle time (350 ms) after the last new candidate sighting before `NewestComparable` may
+/// take a hidden winner (`Sightings::has_settled`; `select_the_picture`).
 ///
-/// **The wait is the point of the row, not a cost of it.** A program that puts up a helper first and
-/// its document second is a program that is still making windows while the helper is the largest one
-/// there is; taking the last window made means knowing the program has stopped making them. Measured
-/// on MPV Player's `mpv.exe`: the `mpv smtc` helper is born at 25–50 ms and the film's window at
-/// 195–280 ms, so a settle shorter than that adopts the helper anyway and the row does nothing.
-///
-/// **What it costs a program that is not MPV Player**: two thirds of a second before a preview that
-/// appears after a hidden window has stood still, because until the program stops making windows
-/// there is no telling the last one from the next one. A window the program *shows* skips the wait.
+/// WHY: the row picks the window the program made last, so it must know the program stopped
+/// making windows. MPV Player's `mpv.exe` (win32-smtc) creates the `mpv smtc` helper at
+/// ~25-50 ms and the film window at ~195-280 ms; skipping the wait for a lone hidden candidate
+/// adopts the helper at 26 ms, waiting adopts the film at 578 ms. A visible winner skips the
+/// wait. Cost: a hidden-only program waits 350 ms after its last new candidate before the
+/// preview appears.
 const NEWEST_HIDDEN_SETTLE: Duration = Duration::from_millis(350);
 
-/// What the census has watched appear, so that "the window the program made last" is a fact about
-/// the launch rather than a guess about the z-order.
-///
-/// One per discovery wait, owned by the wait and handed to every census it takes: a census is one
-/// look at the desktop, and which window arrived when is the one thing a look cannot answer.
+/// First-seen record for one discovery wait (`SIGHTINGS` thread-local): which candidate arrived
+/// when. A census is one look at the desktop and cannot answer arrival order.
 #[derive(Default)]
 struct Sightings {
-    /// When each candidate window was first seen.
+    /// First instant each candidate HWND was seen (`Instant::now()` in `note`).
     first_seen: HashMap<isize, Instant>,
-    /// The instant a candidate was last seen for the first time: the program's own last word on the
-    /// subject, and the clock the hidden settle is measured from.
+    /// Instant the last new candidate was first seen (`note` updates it for each new HWND);
+    /// `has_settled` measures `NEWEST_HIDDEN_SETTLE` from it.
     last_new: Option<Instant>,
 }
 
@@ -1396,22 +1501,22 @@ impl Sightings {
         self.last_new = None;
     }
 
-    /// Whether the program has stopped making candidate windows for long enough that the last one it
-    /// made can be taken as its last word.
+    /// True when no new candidate was seen for `NEWEST_HIDDEN_SETTLE` (350 ms), or none was seen;
+    /// the hidden-winner gate in `select_the_picture`.
     fn has_settled(&self) -> bool {
         self.last_new
             .is_none_or(|at| at.elapsed() >= NEWEST_HIDDEN_SETTLE)
     }
 }
 
-/// The picture among `candidates`, on the terms the preset's `Picture Window` row names.
-///
-/// `Largest` is the ranking this app has always had. `NewestComparable` fixes the best tier and
-/// visibility first — a window the program *shows* still beats one it keeps hidden — and then, of the
-/// windows whose area is within [`COMPARABLE_AREA_PERCENT`] of the largest there, prefers the one made
-/// last. The margin is what keeps a toast from being mistaken for a document; the settle is what keeps
-/// the first of a program's own two windows from being mistaken for its last (see
-/// `NEWEST_HIDDEN_SETTLE`).
+/// Pick the picture among `candidates` for `mode` (`CustomPictureWindow`).
+/// CONTRACT: `Largest` (not `prefers_the_newest()`) returns `select_best_candidate` (max
+/// `CandidateRank`). `NewestComparable`: `largest` = max `CandidateRank`; restrict to the same
+/// `tier` and `visible` as `largest`; keep those with `area >= biggest *
+/// COMPARABLE_AREA_PERCENT / 100` (60 %); take the latest `Sightings::seen_at` (a later slice
+/// candidate wins a tie; an unseen candidate defaults to `Instant::now()` and so wins). A
+/// hidden winner (`!rank.visible`) returns `None` until `sightings.has_settled()` (350 ms after
+/// the last new candidate), even when it is the only candidate.
 fn select_the_picture(
     candidates: &[(CandidateRank, HWND)],
     sightings: &Sightings,
@@ -1439,13 +1544,10 @@ fn select_the_picture(
         }
     }
     let (rank, item, _) = best?;
-    // **A hidden winner waits for the program to stop making windows, whatever it looks like.** A
-    // window that is up is the program's own answer and is taken at once; a window nobody has seen
-    // is a guess, and the guess this row exists to correct is exactly the case where *one* bigger
-    // window is already there and the right one is still to come — MPV Player's helper is alone on
-    // the desktop from 25 ms to 250 ms, so "one candidate is nothing to choose" is what adopted it.
-    // Measured: skipping this wait for a single hidden candidate adopts `mpv smtc` at 26 ms, and
-    // waiting adopts the film at 578 ms.
+    // Hidden winner waits for the program to stop making windows regardless of candidate count:
+    // a visible candidate is the program's own answer, a hidden one is a guess. Measured:
+    // skipping this wait for a single hidden candidate adopts `mpv smtc` at 26 ms; waiting adopts
+    // the film at 578 ms. MPV's helper is alone on the desktop from ~25 ms to ~250 ms.
     if !rank.visible && !sightings.has_settled() {
         return None;
     }
@@ -1611,16 +1713,17 @@ fn maybe_trace_300ms_no_match(
     }
 }
 
-/// Show `path` in the program its preset names, at the box that preset's scale and the tray's
+/// Show `path` in the program its preset names, at the box the preset's scale and the tray's
 /// placement ask for.
-///
-/// It answers whether a custom preview is what this hover is: `false` means no preset claims the
-/// file and the caller goes on to lay out and load it the way it always would.
+/// CONTRACT: `true` when a resolving preset claims `path` and a launch/worker was started (or
+/// an existing identical program reused); `false` when no preset claims `path` (hiding any
+/// standing custom preview first) or when launch / `ensure_host` / thread spawn failed - the
+/// caller then lays out and loads the file on the built-in preview road.
 pub(super) fn show(path: &Path, at: Where) -> bool {
     let Some((preset, exe)) = the_preset_that_draws(path) else {
-        // A file no preset claims is not this road's, and one a preset no longer claims — a
-        // preset deleted while its preview was up, or a program that is no longer installed —
-        // takes the preview down with it and leaves the hover to whatever else this app draws.
+        // No resolving preset claims `path`: not this road's file. A standing custom preview whose
+        // preset was deleted or whose program no longer resolves is taken down; the caller falls back
+        // to the built-in preview.
         if is_showing() {
             hide();
         }
@@ -1631,9 +1734,9 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
     let arguments = preset.arguments.clone();
     let path_method = preset.path_method;
 
-    // **The same program is not begun twice.** A hover of this file that this app's program is
-    // already drawing is put back up wherever the hand now is — which is the whole of what keeps
-    // the program's own first window from being a launch loop (see the module note).
+    // Same program reuse: when `PROGRAM` holds this path + exe (case-insensitive) + arguments,
+    // update `WANT` (at, placement) and LIVE without a second launch; the running worker keeps
+    // drawing.
     let the_same_program = PROGRAM
         .lock()
         .ok()
@@ -1665,12 +1768,13 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
         return true;
     }
 
-    // A different file: the program that drew the last hover is not the one this one is, and it
-    // goes now rather than at the end of its linger.
+    // Different file/program: end the previous program now (before snapshotting the desktop) so
+    // the new launch sees a clean `windows_before` / `processes_before`.
     end_the_program();
 
-    // **The desktop is read before the program is begun**, so that the windows it puts up are the
-    // ones that were not there, and the process it hands the file to is one this app may end.
+    // ORDER: snapshot `previous_foreground`, `windows_before` and `processes_before` (and sample
+    // `launch_filetime` / `launched_at` just below) before `CreateProcessW`, so the program's own
+    // windows are the new ones and a process it creates is distinguishable from the user's.
     let previous_foreground = unsafe { GetForegroundWindow() }.0 as isize;
     let windows_before = top_level_windows();
     let processes_before = engine_processes::running().unwrap_or_default();
@@ -1755,8 +1859,9 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
             pid
         );
         drop(hook_session);
-        // The per-preview job's `KILL_ON_JOB_CLOSE` ends the launched program and anything it
-        // already started when the handle goes; without one the retained handle is the process.
+        // `ensure_host` failed: drop the hook session and the preview job (`KILL_ON_JOB_CLOSE` kills
+        // the child and anything it already started), then TerminateProcess the launched pid as
+        // fallback.
         if let Some(job) = job {
             drop(job);
         }
@@ -1774,10 +1879,11 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
         .parent()
         .filter(|dir| is_safe_app_install_dir(dir))
         .map(Path::to_path_buf);
-    // Per-preview detachable Job Object: crash-reaps while previewing, detaches cleanly on promote.
-    // The program is owned by its own job, never by the global `KILL_ON_JOB_CLOSE` job: a process
-    // in that job cannot be un-assigned on promote and would die with this app. Only the rare
-    // launch where no PreviewJob could be made falls back to the engine record.
+    // Per-preview detachable Job Object: crash-reaps the program while previewing and detaches
+    // cleanly on promote (`PreviewJob::detach`). The program is never put in `engine_processes`'
+    // global `KILL_ON_JOB_CLOSE` job, because a process assigned to a job cannot be removed from it
+    // and would die with this app. Only when no PreviewJob could be made (`job == None`) does the
+    // launch fall back to `engine_processes::record_player` (disk record + global job adoption).
     if job.is_none() {
         engine_processes::record_player(&exe, pid);
     }
@@ -1813,8 +1919,8 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
         *slot = window_mode;
     }
 
-    // Read after the launch is written down, so a worker begun for it is current exactly when it
-    // is the program on screen.
+    // Read after PROGRAM/WANT/LAUNCHED_PID are written, so `is_current(id)` is true for exactly
+    // the launch that is on screen; the worker thread name uses it too.
     let id = LAUNCH.fetch_add(1, Ordering::SeqCst) + 1;
     let prev_fg_class = if trace::enabled() && previous_foreground != 0 {
         hwnd_class_name(HWND(previous_foreground as *mut _))
@@ -1867,8 +1973,8 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
         install_dir,
         id,
     };
-    // The window is carried as a number: `HWND` is a pointer and a pointer is not `Send`, and
-    // what the worker does with it is a placement the Shell answers for either way.
+    // HWND is a pointer and not `Send`: carry it as `isize` into the worker thread and rebuild
+    // `HWND` there; all placement calls are Shell-answered either way.
     let host = host.0 as isize;
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let worker_done = Arc::clone(&done);
@@ -1903,14 +2009,15 @@ pub(super) fn show(path: &Path, at: Where) -> bool {
     true
 }
 
-/// Take the hover down immediately: tears down the host and spawned preview program unless a
-/// promote/detach is currently in flight.
+/// Take the hover down now: no-op while `DETACHING`; fast-paths out when no atomics/`WANT`/
+/// `PROGRAM` say a preview exists, else calls `end_the_program()`.
 pub(super) fn hide() {
     if DETACHING.load(Ordering::Acquire) {
         return;
     }
-    // The Hide message reaches the loop for every hover that ends, most of them with no custom
-    // preview to take down: an idle hide answers from the atomics without locking any state.
+    // `PreviewMessage::Hide` fires for every hover ending, most with no custom preview: check the
+    // lock-free atomics first; if none fired, confirm `is_showing()` and `PROGRAM` (both lock)
+    // before returning.
     let active_atomics = LIVE.load(Ordering::Acquire)
         || SHOWN.load(Ordering::Acquire)
         || FORCED_SETTLING.load(Ordering::Acquire)
@@ -1924,17 +2031,10 @@ pub(super) fn hide() {
     end_the_program();
 }
 
-/// Open the file with the program its preset names, as the program's own window — the whole of
-/// what the pin key means for a custom preview.
-///
-/// **Nothing of this app's stands in front of it.** A pin is a window this app draws and walks a
-/// folder with; a file a preset claims is not this app's to draw, so a pin of one is the program
-/// itself, started the way the listing would start it: its own frame, its own place, its own
-/// taskbar button. The preview goes away with it.
-///
-/// It answers whether a preset claimed the file, so that the caller knows the pin was answered
-/// here rather than by a window of this app's.
-/// Clamp promoted window `(x, y, w, h)` to monitor work area so it never lands half off-screen.
+/// Clamp promoted window `(x, y, w, h)` to `work`: size clamped to work size (min 1), then
+/// origin clamped into `[work.left, work.right - w]` x `[work.top, work.bottom - h]`.
+/// UNIT: screen px; used by `promoted_window_rects`, `visible_clamp_delta` and
+/// `try_detach_active_preview`.
 fn clamp_rect_to_work_area(rect: (i32, i32, i32, i32), work: RECT) -> (i32, i32, i32, i32) {
     let work_w = (work.right - work.left).max(1);
     let work_h = (work.bottom - work.top).max(1);
@@ -1974,8 +2074,11 @@ fn monitor_rect_for(rect: (i32, i32, i32, i32)) -> RECT {
 
 type WindowBox = (i32, i32, i32, i32);
 
-/// Clamp visible `host_rect` to `monitor` (not `rcWork`) BEFORE adding invisible DWM border insets
-/// so edge-touching / fit-to-screen previews never shrink by taskbar height or DWM border width.
+/// Fit `host_rect` to `monitor` before adding DWM invisible insets: `visible =
+/// clamp_rect_to_work_area(host_rect, monitor)`, `outer = behind_host_window_rect(visible,
+/// insets)`. `monitor` is `monitor_rect_for` (`rcMonitor`; work-area fallback), not `rcWork`,
+/// so edge-touching / fit-to-screen previews never shrink by taskbar height or border width.
+/// UNIT: px; `insets = (left, top, right, bottom)`.
 fn promoted_window_rects(
     host_rect: WindowBox,
     insets: WindowBox,
@@ -1986,6 +2089,9 @@ fn promoted_window_rects(
     (visible, outer)
 }
 
+/// True when `actual_visible` matches `target` `(x, y, w, h)` within 1 px on each of left, top,
+/// width and height; used after placement to detect `WM_DPICHANGED` resizes or changed DWM
+/// insets.
 fn visible_rect_matches_target(actual_visible: RECT, target: (i32, i32, i32, i32)) -> bool {
     let aw = actual_visible.right - actual_visible.left;
     let ah = actual_visible.bottom - actual_visible.top;
@@ -1995,7 +2101,9 @@ fn visible_rect_matches_target(actual_visible: RECT, target: (i32, i32, i32, i32
         && (ah - target.3).abs() <= 1
 }
 
-/// Shift `(dx, dy)` to keep `actual_visible` inside `bounds` without shrinking or clipping DWM borders.
+/// Delta `(dx, dy)` that moves `actual_visible` into `bounds` by clamping
+/// `(left, top, w.max(1), h.max(1))` with `clamp_rect_to_work_area` and returning the origin
+/// shift; callers apply it with `SWP_NOSIZE` so DWM borders are not clipped.
 fn visible_clamp_delta(actual_visible: RECT, bounds: RECT) -> (i32, i32) {
     let w = (actual_visible.right - actual_visible.left).max(1);
     let h = (actual_visible.bottom - actual_visible.top).max(1);
@@ -2004,6 +2112,7 @@ fn visible_clamp_delta(actual_visible: RECT, bounds: RECT) -> (i32, i32) {
     (fx - actual_visible.left, fy - actual_visible.top)
 }
 
+/// Clears `DETACHING` when dropped (normal exit or early return).
 struct DetachGuard;
 impl Drop for DetachGuard {
     fn drop(&mut self) {
@@ -2011,8 +2120,14 @@ impl Drop for DetachGuard {
     }
 }
 
-/// Raise `source` to top of normal Z-order (strictly above Explorer, strictly below `host` if visible).
-/// Uses TOPMOST -> NOTOPMOST so Win32 lifts a HWND_BOTTOM window above Explorer even when foreground lock rejects SetForegroundWindow.
+/// Raise `source` to the top of normal Z-order, strictly above Explorer and strictly below
+/// `host` when the host is visible. ORDER: lift `host` to `HWND_TOPMOST` (if visible), place
+/// `source` at `insert_after` with `extra_flags | SWP_SHOWWINDOW | SWP_NOACTIVATE`, then send
+/// `source` to `HWND_NOTOPMOST`.
+/// WHY TOPMOST -> NOTOPMOST: Win32 lifts a `HWND_BOTTOM` window above Explorer even when the
+/// foreground lock rejects `SetForegroundWindow`.
+/// SAFETY: no pointer/output preconditions; stale HWNDs make the `SetWindowPos` calls fail
+/// harmlessly.
 unsafe fn raise_source_above_explorer(
     source_hwnd: HWND,
     host_hwnd: Option<HWND>,
@@ -2057,9 +2172,17 @@ unsafe fn raise_source_above_explorer(
     );
 }
 
-/// Detach & promote an active live custom preview for `path` in-place; returns `true` if detached.
+/// Detach and promote the live custom preview for `path` in place (pin `DirectPromotion`).
+/// CONTRACT: `false` (no state changed) when `take_teardown()` returns `None`, `PROGRAM` does
+/// not hold `path`, `SOURCE` is 0 or not a window, or clearing `KILL_ON_JOB_CLOSE` fails
+/// (program and job put back). On success: bumps `LAUNCH`, clears locks/hook, waits out the
+/// worker, restores styles/alpha, moves `source` to the outer rect from
+/// `promoted_window_rects(host_rect, insets, monitor)` raised above Explorer (re-applies once on
+/// DPI/inset change, slides top-left if clamped), flushes paint/DWM, hides the host, unregisters
+/// the thumbnail,
+/// foregrounds `source`; returns `true`.
 fn try_detach_active_preview(path: &Path) -> bool {
-    // One teardown or promotion at a time: the state below is process-wide.
+    // Serialize with teardown/promotion; `None` on worker re-entry means another teardown holds it.
     let Some(_teardown) = take_teardown() else {
         return false;
     };
@@ -2076,9 +2199,10 @@ fn try_detach_active_preview(path: &Path) -> bool {
         return false;
     }
 
-    // Detach the preview's job before taking any state apart. On failure the job handle is kept
-    // open (closing it would kill the program being promoted), ownership is put back untouched,
-    // and the caller's own teardown ends the preview rather than promoting a doomed window.
+    // ORDER: detach the preview job before taking any state apart. On failure the job handle stays
+    // open (closing it would kill the program being promoted), `PROGRAM` is restored untouched and
+    // the caller (`dispatch_open_fully` `DirectPromotion`) ends the preview and spawns a new
+    // process instead of promoting a doomed window.
     let Some(mut program) = PROGRAM.lock().ok().and_then(|mut held| held.take()) else {
         return false;
     };
@@ -2092,8 +2216,9 @@ fn try_detach_active_preview(path: &Path) -> bool {
         }
     }
 
-    // Hold DETACHING until `source` is positioned, raised, and DWM-flushed behind `host` so neither
-    // `run_it()` nor `hide()` can hide `host` early and cause a flash.
+    // Hold `DETACHING` (reset by `DetachGuard`) until `source` is positioned, raised and
+    // DWM-flushed behind `host`: keeps `run_it` / `hide` / `hide_the_host` / `publish_thumbnail`
+    // from hiding the host early and flashing.
     DETACHING.store(true, Ordering::SeqCst);
     let detach_guard = DetachGuard;
 
@@ -2103,9 +2228,9 @@ fn try_detach_active_preview(path: &Path) -> bool {
         (raw != 0 && unsafe { IsWindow(hwnd) }.as_bool()).then_some(hwnd)
     };
 
-    // Bump LAUNCH first so `run_it` stops touching `source` and leaves its loop; wait for the
-    // worker to finish (dropping its hook session: subclasses detached, hooks removed, DLL let go)
-    // before promotion moves or restores anything it was mutating.
+    // ORDER: bump `LAUNCH` first so `run_it` stops touching `source` and leaves its loop; wait for
+    // the worker (it drops its hook session: subclasses detached, hooks removed, DLL released)
+    // before promoting or moving anything the worker was mutating.
     LAUNCH.fetch_add(1, Ordering::SeqCst);
     FORCED_SETTLING.store(false, Ordering::Release);
     REVEALED.store(false, Ordering::Release);
@@ -2150,7 +2275,8 @@ fn try_detach_active_preview(path: &Path) -> bool {
         .map(|g| *g)
         .unwrap_or(CustomWindowMode::Normal);
 
-    // Detach hook subclass BEFORE SetWindowPos so rhp_subclass_proc never overrides Z-order or rect.
+    // ORDER: send `CMD_DETACH` (`detach_sync`) before any `SetWindowPos`: `rhp_subclass_proc`
+    // must stop enforcing Z-order and rect first (crates/custom-preview-hook/src/lib.rs).
     if let Some(ctrl) = hook_ctrl {
         let _ = ctrl.detach_sync(source_hwnd);
     }
@@ -2214,8 +2340,8 @@ fn try_detach_active_preview(path: &Path) -> bool {
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
         }
-        // Re-apply once on target monitor if WM_DPICHANGED resized `source` or DWM insets changed
-        // after moving off STAGE_COORD / restoring frame styles.
+        // Re-apply the outer rect once if `WM_DPICHANGED` resized `source` or DWM insets changed after
+        // leaving `STAGE_COORD` / restoring frame styles (`visible_rect_matches_target` 1 px check).
         let insets_after = dwm_frame_insets(source_hwnd);
         let needs_reapply = insets_after != insets
             || visible_frame_rect(source_hwnd)
@@ -2234,7 +2360,8 @@ fn try_detach_active_preview(path: &Path) -> bool {
                 )
             };
         }
-        // Slide top-left only if app's WM_GETMINMAXINFO pushed visible bounds past monitor edges.
+        // Slide top-left only (SWP_NOSIZE) when an app's WM_GETMINMAXINFO pushed the visible frame past
+        // the monitor edges (`visible_clamp_delta`).
         if let (Some(vis), Some(actual)) =
             (visible_frame_rect(source_hwnd), window_rect(source_hwnd))
         {
@@ -2282,7 +2409,8 @@ fn try_detach_active_preview(path: &Path) -> bool {
         }
     }
 
-    // Flush paint & DWM composition while `host` still covers `source` for a zero-flicker reveal.
+    // Flush paint and DWM composition while `host` still covers `source`; then the guard drops,
+    // the host hides and the thumbnail unregisters for a zero-flicker reveal.
     let _ = unsafe { InvalidateRect(source_hwnd, None, false) };
     let _ = unsafe { UpdateWindow(source_hwnd) };
     let _ = unsafe { DwmFlush() };
@@ -2324,8 +2452,10 @@ fn clear_want() {
     }
 }
 
-/// Spawn a completely untouched, detached process for `exe` + `arguments` + `path`
-/// (with `CREATE_NO_WINDOW`, null stdio handles, no job, no hooks, no STARTUPINFO).
+/// Spawn a fresh unrelated process for `exe` +
+/// `build_launch_args_with(arguments, path, method)`: `CREATE_NO_WINDOW`, null
+/// stdin/stdout/stderr, cwd = exe parent when non-empty and a directory; no job, no hooks;
+/// spawn result ignored.
 fn spawn_detached_normal(exe: &str, arguments: &str, path: &Path, method: CustomPathMethod) {
     let mut cmd = Command::new(exe);
     cmd.args(build_launch_args_with(arguments, path, method));
@@ -2342,6 +2472,10 @@ fn spawn_detached_normal(exe: &str, arguments: &str, path: &Path, method: Custom
     let _ = cmd.spawn();
 }
 
+/// Dispatch `technique` for `open_fully`: `DirectPromotion` calls `try_detach(path)` and
+/// returns `true` on success; otherwise ends the preview, spawns `spawn_new(...)` and returns
+/// `true`. `OpenAsNewProcess` clears `WANT`, hides the host, ends the preview, spawns
+/// `spawn_new(...)` and returns `true`. Always `true` (the file is claimed).
 fn dispatch_open_fully<D, S>(
     technique: CustomPromotionTechnique,
     path: &Path,
@@ -2374,6 +2508,15 @@ where
     }
 }
 
+/// Open the file with the program its preset names as the program's own window - what the pin
+/// key means for a custom preview (a custom preview is never pinned as a picture of this
+/// app's).
+/// CONTRACT: returns whether a resolving preset claimed the file and the open was dispatched;
+/// `false` -> caller handles the pin normally. Dispatches `preset.promotion_technique` through
+/// `dispatch_open_fully`: `DirectPromotion` promotes the live window in place
+/// (`try_detach_active_preview`), else ends the preview and spawns `spawn_detached_normal`;
+/// `OpenAsNewProcess` clears the want, hides the host, ends the preview and spawns a fresh
+/// detached process.
 pub(super) fn open_fully(path: &Path) -> bool {
     let Some((preset, exe)) = the_preset_that_draws(path) else {
         return false;
@@ -2402,6 +2545,10 @@ struct OwnedPidInputs<'a> {
     my_pid: u32,
 }
 
+/// Union of pids this launch owns, deduped in insertion order: `launched_pid` + `launched_tree`
+/// (when `launched_pid != 0`), `job_pids`, `source_pid` + `source_tree` (only when
+/// `source_is_new`), `tracked_owned`. CONTRACT: drops `0`, own pid (`my_pid`), and any pid in
+/// `processes_before` except `launched_pid` (always kept) or a tree pid equal to it.
 fn merge_owned_pids_to_end(inputs: OwnedPidInputs<'_>) -> Vec<u32> {
     let OwnedPidInputs {
         launched_pid,
@@ -2448,15 +2595,24 @@ fn merge_owned_pids_to_end(inputs: OwnedPidInputs<'_>) -> Vec<u32> {
     pids
 }
 
-/// End the program, its window's registration, and the hover it was drawing.
+/// Tear down the active custom preview: stop its worker, close `SOURCE`, end owned processes,
+/// unregister the thumbnail, hide the host and restore the previous foreground.
+/// CONTRACT: no-op when `take_teardown()` returns `None` (worker re-entry while a teardown holds
+/// the lock). ORDER: bump `LAUNCH`, clear LIVE/FORCED_SETTLING/REVEALED/LAUNCHED_PID/SHOWN/WANT,
+/// wait for the worker (skipped on the worker itself), take `PROGRAM` / `OWNED_PIDS` / `SOURCE`
+/// and state; reused (`!source_is_new`) source: `detach_sync` + uncloak + restore rect when
+/// `should_restore_on_teardown`; every source gets `WM_CLOSE`; end merged owned pids
+/// (`merge_owned_pids_to_end` + `OwnedProcess::end`, plus `TerminateProcess` on the launched
+/// handle); unregister `THUMBNAIL`; `hide_the_host`; `restore_foreground_on_teardown`.
 fn end_the_program() {
-    // One teardown or promotion at a time. A worker calling teardown on itself does not re-enter
-    // a teardown already holding the lock: that teardown is the one doing this work.
+    // Serialize with promotion; a worker calling teardown does not block on a lock another teardown
+    // holds - `take_teardown` returns None and that teardown does the work.
     let Some(_teardown) = take_teardown() else {
         return;
     };
 
-    // First, so that a worker still waiting on the program's window stops placing and showing.
+    // ORDER: bump `LAUNCH` and clear the live atomics first so a worker waiting on the program's
+    // window stops placing/showing and `hide()` / `is_settling` see a dead preview.
     LAUNCH.fetch_add(1, Ordering::SeqCst);
     FORCED_SETTLING.store(false, Ordering::Release);
     REVEALED.store(false, Ordering::Release);
@@ -2468,9 +2624,9 @@ fn end_the_program() {
         *want = None;
     }
 
-    // The worker sees the launch superseded (or the want gone) within its poll slice and leaves;
-    // wait for it before touching source windows, the thumbnail or the hook session it owns. The
-    // worker itself skips this so it can finish the teardown it began.
+    // The worker sees the bumped launch (or cleared `WANT`) within its poll slice and leaves; wait
+    // for it before touching source windows, the thumbnail or the hook session it owns. The worker
+    // itself skips the wait so it can finish the teardown it began.
     if !worker_is_current_thread() {
         wait_for_the_worker();
     }
@@ -2483,10 +2639,11 @@ fn end_the_program() {
         .map(|mut held| std::mem::take(&mut *held))
         .unwrap_or_default();
 
-    // **The window this app asked for is closed, and the process that opened it is ended only
-    // where the launch is what made it.** A packaged program's window belongs to a process this
-    // app never started, and that process may be one the user had open before the hover: its
-    // window is the document this app asked for, so the window goes and the process stays.
+    // The window this app asked for is closed (`WM_CLOSE`), but its process is ended only when the
+    // launch created it (`source_is_new`): a packaged/brokered program's window belongs to a process
+    // this app never started (possibly one the user already had open), so the window goes and the
+    // process stays. A reused source is detached (`detach_sync`), uncloaked, and restored to
+    // `SOURCE_RESTORE_RECT` when `should_restore_on_teardown` says it is off-screen or staged.
     let source = SOURCE.swap(0, Ordering::SeqCst);
     let source_pid = SOURCE_PID.swap(0, Ordering::SeqCst);
     let source_is_new = SOURCE_IS_NEW.swap(false, Ordering::SeqCst);
@@ -2610,7 +2767,8 @@ fn end_the_program() {
             let _ = unsafe { TerminateProcess(HANDLE(program.process.as_raw_handle()), 1) };
             engine_processes::forget(program.pid);
         }
-        // Dropping `program` drops `PreviewJob` (triggering `KILL_ON_JOB_CLOSE`).
+        // Dropping `program` drops its `PreviewJob`; closing a job that still has `KILL_ON_JOB_CLOSE`
+        // ends any process left in it (the launched pid was just TerminateProcess'd).
     }
     for target in &targets {
         let _ = target.end();
@@ -2627,9 +2785,12 @@ fn end_the_program() {
     restore_foreground_on_teardown(previous_foreground, fg_before, &pids_to_end);
 }
 
-/// One process this app may end, with the identity it had when the list was taken: the image it
-/// runs and the moment it started. A pid alone is not proof — ids are handed out again — so
-/// every end is checked against these facts by `engine_processes::terminate_verified`.
+/// One process this app may end, captured with the identity it had when the list was taken: image
+/// file name and start time. A pid alone is not proof (ids are reused), so `end` verifies both via
+/// `engine_processes::terminate_verified`.
+/// CONTRACT: `capture` skips pid 0, own pid, unreadable start time (`0`) and unreadable image;
+/// `end` requires a matching image file name (case-insensitive) and exact start time, and returns
+/// `true` only when `TerminateProcess` succeeded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OwnedProcess {
     pid: u32,
@@ -2664,7 +2825,8 @@ fn capture_owned_processes(pids: &[u32]) -> Vec<OwnedProcess> {
         .collect()
 }
 
-/// Take the host off the screen, on the thread that made it.
+/// Take the host off the screen on its owning thread: no-op while `DETACHING`, clears `SHOWN`,
+/// then posts `WM_THERE_IS_NOTHING_TO_SHOW` so `host_proc` calls `ShowWindow(SW_HIDE)`.
 fn hide_the_host() {
     if DETACHING.load(Ordering::SeqCst) {
         return;
@@ -2681,13 +2843,13 @@ fn hide_the_host() {
     }
 }
 
-/// Destroy the hidden host once the preview has been off the screen long enough that the next
-/// hover will make its own: a host kept hidden between hovers is a window the desktop keeps for
-/// nothing, and `ensure_host` makes a new one lazily on the next show.
+/// Destroy the hidden host; the caller (`src/ui/preview_window/event_loop.rs`) runs it once the
+/// screen has been empty for `IDLE_SURFACES_AFTER` (5 s). The next show calls `ensure_host` to make
+/// a new one. No-op while a preview shows (`is_showing`, `has_live_preview`, `SHOWN`).
 ///
-/// The handle comes out of `HOST` first, so a show that lands before the destroy message is
-/// dispatched makes a host of its own rather than sharing one that is being destroyed — and
-/// `host_proc`'s `WM_NCDESTROY` only clears the slot while it still names the window it is.
+/// ORDER: `HOST.swap(0)` happens before `WM_THE_HOST_IS_NOT_NEEDED` is posted, so a show landing
+/// before the destroy message is dispatched makes its own host rather than sharing the dying one;
+/// `host_proc`'s `WM_NCDESTROY` clears `HOST` only while it still names that window (`compare_exchange`).
 pub(super) fn release_the_idle_host() {
     if is_showing() || has_live_preview() || SHOWN.load(Ordering::SeqCst) {
         return;
@@ -2702,22 +2864,23 @@ pub(super) fn release_the_idle_host() {
     }
 }
 
-/// Whether a custom preset claims `path` and can draw it: a cold press of such a file is
-/// answered by the cold road's `open_fully` rather than by a synthetic hover the preset's
-/// program claims before the hover can settle. A preset whose program does not resolve on this
-/// machine claims nothing here, matching `show`: the press takes the built-in hover road and the
-/// file falls back to the built-in preview in every mode.
+/// Whether a custom preset claims `path` and its program resolves on this machine
+/// (`the_preset_that_draws(path).is_some()`).
+/// CONTRACT: a cold press of a claimed file skips the synthetic hover (`a_cold_press_raises_a_synthetic_hover`
+/// in `src/ui/preview_window/event_loop.rs`) and goes to `PinCold` -> `open_fully`; a preset whose
+/// program does not resolve claims nothing here, so the hover/built-in preview road runs instead.
 pub(super) fn a_preset_claims(path: &Path) -> bool {
     the_preset_that_draws(path).is_some()
 }
 
-/// The preset that claims `path` and the full path of the program that draws it: the one question
-/// `show`, `open_fully` and `a_preset_claims` all ask, so a preset whose program is missing falls
-/// back to the built-in preview on every road rather than claiming a file it cannot draw.
+/// The preset that claims `path` and the full path of the program that draws it: the single
+/// predicate `show`, `open_fully` and `a_preset_claims` all ask, so a missing program falls back to
+/// the built-in preview on every road rather than claiming a file it cannot draw.
+/// XREF: `src/formats/routing.rs::resolve_a_custom_presets_program`, `src/config/config/custom_presets.rs::preset_for`
+/// (aliased `custom_preset_for` in `src/config/config.rs`).
 fn the_preset_that_draws(path: &Path) -> Option<(CustomPreset, String)> {
-    // Snapshot the claiming preset under the configuration lock and resolve its program after
-    // releasing it: the program lookup reads the filesystem and walks `PATH`, which is no work
-    // to hold the configuration's lock for.
+    // Snapshot the claiming preset under the CONFIG lock and resolve its program after releasing
+    // it: the lookup reads the filesystem and walks `PATH`, too much work to hold the lock for.
     let preset = CONFIG
         .lock()
         .ok()
@@ -2730,7 +2893,7 @@ fn the_preset_that_draws(path: &Path) -> Option<(CustomPreset, String)> {
     drawn
 }
 
-/// The preset that claims `path` in `config`, with its program resolved through `resolve`.
+/// Test twin of `the_preset_that_draws`: same predicate over `config` with an injected `resolve`.
 #[cfg(test)]
 fn the_preset_that_draws_with(
     config: &AppConfig,
@@ -2746,8 +2909,9 @@ fn the_preset_that_draws_with(
     drawn
 }
 
-/// Whether the tray's `Placement → Position` follows the pointer rather than choosing the
-/// roomiest side of it, which is the one setting a placement is made by.
+/// `CONFIG.follow_cursor`: tray `Placement` -> `Position`; `false` = `Best Position` (roomiest
+/// side), `true` = `Follow Cursor` (`DEFAULT_FOLLOW_CURSOR` = false).
+/// GOTCHA: a poisoned `CONFIG` lock falls back to `true` (`unwrap_or(true)`), not to the default.
 fn follow_cursor() -> bool {
     CONFIG
         .lock()
@@ -2755,8 +2919,12 @@ fn follow_cursor() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether the tray's `Scaling → Bypass Placement` is on: the box then takes the whole room on
-/// the cursor's free side, whatever the preset's own scale asks, as every other preview's does.
+/// `CONFIG.bypass_placement`: tray `Scaling` -> `Bypass Placement` (default `false`).
+/// CONTRACT: hover placement skips Position and Avoid rules — pointer hover is sized against the
+/// whole work area and placed in the largest cursor-free half-plane at least `POINTER_STANDOFF_PIXELS`
+/// from the pointer; keyboard hover is centred in the work area; pins unaffected.
+/// XREF: `src/config/config/setting_types.rs::DEFAULT_BYPASS_PLACEMENT`,
+/// `src/ui/preview_window/layout.rs::{compute_mouse_layout, compute_keyboard_layout}`.
 fn bypass_placement() -> bool {
     CONFIG
         .lock()
@@ -2764,22 +2932,22 @@ fn bypass_placement() -> bool {
         .unwrap_or(false)
 }
 
-/// The program as the desktop's own loader wants it: **a full path**.
+/// Resolve a preset's program string to the full path `CreateProcessW` wants as
+/// `lpApplicationName` (that parameter is a path, never a `PATH` search).
 ///
-/// `CreateProcessW` is handed the program as `lpApplicationName`, and a name there is a place and
-/// never a search — so a preset that says `mspaint.exe` is a launch the desktop refuses, which is
-/// a preview with nothing on screen. The search `Command` would have done is done here instead,
-/// so a preset that names a program is a preset that runs.
+/// CONTRACT: trims whitespace and surrounding `"` pairs (Explorer Copy as path paste, e.g.
+/// `"<folder>\app.exe"`); an existing file path is returned as-is; a path with more than one
+/// component that is not a file returns `None`; a bare name gets `.exe` when it has no extension
+/// and is searched on `PATH` (first existing file), `None` if not found or `PATH` is unset.
 pub(crate) fn resolved(exe: &str) -> Option<String> {
-    // **Trimmed of the quotes a paste brings.** The field is written as it was pasted — Ctrl+Shift+C
-    // hands over `"C:\Program Files\IrfanView\i_view64.exe"` — and nothing compared here is a path
-    // while the quotes are still around it.
+    // Trim whitespace and the quotes a Copy as path paste brings (e.g. `"<folder>\app.exe"`):
+    // nothing compared below is a path while whitespace or quotes still wrap it.
     let exe = exe.trim().trim_matches('"');
     let named = Path::new(exe);
     if named.is_file() {
         return Some(exe.to_string());
     }
-    // A path with a folder in it is a path: one that is not there is not a program to look for.
+    // More than one path component is a path: if it is not a file, do not search `PATH` for it.
     if named.components().count() > 1 {
         return None;
     }
@@ -2800,7 +2968,8 @@ fn wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Quote one argument per Win32 CRT / `CommandLineToArgvW` rules (always wrapped in `"`).
+/// Append one quoted argument to `out` per Win32 `CommandLineToArgvW` / CRT rules (always wrapped
+/// in `"`): backslashes before a `"` and trailing backslashes are doubled.
 fn quote_win32_arg(arg: &OsStr, out: &mut Vec<u16>) {
     const QUOTE: u16 = b'"' as u16;
     const BACKSLASH: u16 = b'\\' as u16;
@@ -2832,7 +3001,8 @@ fn quote_win32_arg(arg: &OsStr, out: &mut Vec<u16>) {
     out.push(QUOTE);
 }
 
-/// Build NUL-terminated UTF-16 command line `"exe" ...args...` for `CreateProcessW`.
+/// Build a NUL-terminated UTF-16 command line `"exe" arg...` for `CreateProcessW`; args come from
+/// `src/config/config/custom_presets.rs::build_launch_args_with(arguments, path, method)`.
 fn build_command_line(
     exe: &Path,
     arguments: &str,
@@ -2849,7 +3019,8 @@ fn build_command_line(
     line
 }
 
-/// Process creation flags used when launching custom-preview processes (always silent: `CREATE_NO_WINDOW`).
+/// Process creation flags for custom-preview launches: always `CREATE_NO_WINDOW`, plus
+/// `CREATE_SUSPENDED` when `suspended` (`launch` passes `true` so the job is assigned before resume).
 fn preview_creation_flags(suspended: bool) -> PROCESS_CREATION_FLAGS {
     if suspended {
         CREATE_SUSPENDED | CREATE_NO_WINDOW
@@ -2874,7 +3045,8 @@ fn provisional_rect_for(
     ))
 }
 
-/// `STARTUPINFOW` hinting `SW_HIDE` and (when known) provisional preview rect.
+/// `STARTUPINFOW` with `SW_HIDE` and, when `provisional` is `Some`, `STARTF_USEPOSITION |
+/// STARTF_USESIZE` with x/y clamped `>= 0` and w/h >= 1 (`dwX`/`dwY`/sizes are `u32`).
 fn launch_startup_info(provisional: Option<(i32, i32, i32, i32)>) -> STARTUPINFOW {
     let mut si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -2892,12 +3064,16 @@ fn launch_startup_info(provisional: Option<(i32, i32, i32, i32)>) -> STARTUPINFO
     si
 }
 
-/// Safe positive off-screen `STARTUPINFOW` origin (`dwX`/`dwY` are `u32`).
+/// Positive off-screen `STARTUPINFOW` origin for staged starts: `(vscreen.right + 2000,
+/// vscreen.top)`, each clamped `>= 0` (`dwX`/`dwY` are `u32`). UNIT: screen pixels.
 fn offscreen_staged_startup_origin(vscreen: RECT) -> (i32, i32) {
     ((vscreen.right + 2000).max(0), vscreen.top.max(0))
 }
 
-/// `STARTUPINFOW` tailored for `capture_technique`; existing 4 techniques delegate unchanged.
+/// `STARTUPINFOW` for `capture_technique`: `OffscreenStaged` and `InProcessHook` start at
+/// `offscreen_staged_startup_origin(vscreen)` with `SW_HIDE` + `STARTF_USEPOSITION | STARTF_USESIZE`
+/// and the provisional w/h (fallback 800x600); the other four variants (`InvisibleLayered`,
+/// `BehindHost`, `OffScreen`, `DirectWindow`) return `launch_startup_info(provisional)` unchanged.
 fn launch_startup_info_for(
     provisional: Option<(i32, i32, i32, i32)>,
     capture_technique: CustomCaptureTechnique,
@@ -2925,8 +3101,9 @@ fn launch_startup_info_for(
     }
 }
 
-/// Open `NUL` read+write with `HANDLE_FLAG_INHERIT` so console-subsystem preview targets (e.g.
-/// `mpv.exe`) never inherit/touch an open terminal/console handle.
+/// Open `NUL` read+write and set `HANDLE_FLAG_INHERIT` on it, so `launch` can point the child's
+/// stdio at it via `attach_nul_stdio`: console-subsystem targets (e.g. `mpv.exe`) then get NUL
+/// instead of the parent's console handles. `None` if the open or `SetHandleInformation` fails.
 fn open_inheritable_nul() -> Option<std::fs::File> {
     let nul = std::fs::OpenOptions::new()
         .read(true)
@@ -2938,7 +3115,8 @@ fn open_inheritable_nul() -> Option<std::fs::File> {
     Some(nul)
 }
 
-/// Point `hStdInput`, `hStdOutput`, and `hStdError` at `nul_handle` and set `STARTF_USESTDHANDLES`.
+/// Point `hStdInput`, `hStdOutput` and `hStdError` at `nul_handle` and set `STARTF_USESTDHANDLES`
+/// so the child inherits only that handle when `bInheritHandles` is true.
 fn attach_nul_stdio(si: &mut STARTUPINFOW, nul_handle: HANDLE) {
     si.dwFlags |= STARTF_USESTDHANDLES;
     si.hStdInput = nul_handle;
@@ -2946,8 +3124,14 @@ fn attach_nul_stdio(si: &mut STARTUPINFOW, nul_handle: HANDLE) {
     si.hStdError = nul_handle;
 }
 
-/// Spawn target via `CreateProcessW` with `CREATE_NO_WINDOW` and `NUL` stdio redirection
-/// (`STARTF_USESTDHANDLES`), its exe folder as cwd, and `STARTUPINFOW` `SW_HIDE` + provisional position/size hints.
+/// Spawn the preset's program and return `(process, pid, job)`.
+///
+/// `CreateProcessW(lpApplicationName = exe, cmdline from build_command_line, cwd = exe parent when
+/// non-empty, flags = CREATE_SUSPENDED | CREATE_NO_WINDOW, STARTUPINFOW from
+/// launch_startup_info_for)`; NUL stdio via `STARTF_USESTDHANDLES` when `open_inheritable_nul`
+/// succeeds. ORDER: `PreviewJob::create_and_assign(pid)` runs while the main thread is still
+/// suspended, then `ResumeThread(pi.hThread)` and `CloseHandle(pi.hThread)`; `hProcess` is wrapped
+/// in `OwnedHandle`; `None` if `CreateProcessW` fails.
 fn launch(
     exe: &str,
     arguments: &str,
@@ -2991,11 +3175,13 @@ fn launch(
     };
     drop(nul);
     created.ok()?;
-    // SAFETY: `pi.hProcess` is uniquely owned by this call and closed on `OwnedHandle` drop.
+    // SAFETY: after `CreateProcessW` succeeds, `pi.hProcess` is a valid handle owned uniquely by
+    // this call; `OwnedHandle` closes it on drop.
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
     let pid = pi.dwProcessId;
-    // The per-preview job is assigned before the target's main thread is resumed, so everything
-    // it starts from its first instruction is born inside the job and crash cleanup reaches it.
+    // ORDER: the per-preview job is assigned before `ResumeThread(pi.hThread)`, so every process
+    // the target starts from its first instruction is born inside the job and `KILL_ON_JOB_CLOSE`
+    // reaches it.
     let job = PreviewJob::create_and_assign(pid);
     let _ = unsafe { ResumeThread(pi.hThread) };
     let _ = unsafe { CloseHandle(pi.hThread) };
@@ -3033,8 +3219,8 @@ unsafe extern "system" fn host_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
-            // Only clear the slot while it still names this window: a host destroyed after its
-            // successor was made must not clear the new host's handle.
+            // Compare-exchange so a host destroyed after its successor was stored cannot clear the
+            // new host's `HOST` slot.
             let _ = HOST.compare_exchange(hwnd.0 as isize, 0, Ordering::SeqCst, Ordering::SeqCst);
             super::surfaces::forget_layered_surface(hwnd.0 as isize);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3043,10 +3229,13 @@ unsafe extern "system" fn host_proc(
     }
 }
 
-/// The host, made once and kept off the screen between hovers.
+/// The hidden host window: `HOST` when that handle is still a live window, else (re)created lazily
+/// and stored in `HOST` (`release_the_idle_host` swaps `HOST` to 0 and destroys it after idle).
 ///
-/// Safety: makes a window of this process's and asks the desktop about it; the handle is kept in
-/// `HOST` for the life of the run.
+/// `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT`, `WS_POPUP |
+/// WS_CLIPCHILDREN`, title `custom preview`, 1x1, DWM transitions disabled, then `EnableWindow(false)`.
+/// SAFETY: no caller precondition; touches this process's module handle and Win32 window APIs only;
+/// the returned HWND is owned by `HOST`, not by the caller.
 unsafe fn ensure_host() -> Option<HWND> {
     let existing = HOST.load(Ordering::SeqCst);
     if existing != 0 {
@@ -3073,9 +3262,9 @@ unsafe fn ensure_host() -> Option<HWND> {
     });
 
     let hinstance = unsafe { GetModuleHandleW(None) }.ok()?;
-    // Borderless, never activated, kept above the listing, and skipped by a press
-    // (`WindowFromPoint`) because it is disabled: a press on the picture is the hover's press
-    // and belongs to the file behind it (see the module doc).
+    // Borderless, never activated, topmost, tool window (no taskbar) and click-through; disabled so
+    // `WindowFromPoint` skips it and a press on the picture belongs to the file behind it (see the
+    // module doc).
     let host = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(
@@ -3110,7 +3299,8 @@ unsafe fn ensure_host() -> Option<HWND> {
     Some(host)
 }
 
-/// Whether the program this worker was begun for is still the one on screen.
+/// Whether `LAUNCH` still names `id`: false once a newer `show` launch, `open_fully` detach or
+/// `end_the_program` bumps `LAUNCH`.
 fn is_current(id: u64) -> bool {
     LAUNCH.load(Ordering::SeqCst) == id
 }
@@ -3137,11 +3327,11 @@ fn update_owned_pids_if_current(launch: &Launch, pids: &[u32]) {
     }
 }
 
-/// End `launch.pid` and any newly spawned descendants or active job processes, excluding pre-launch and self PIDs.
-///
-/// **Depth is the preset's `Child Processes` row here too**, so a preset that asked for the
-/// launched pid alone leaves the processes it started running — which is what a user who gated the
-/// walk is asking for, and why the gate is the same one discovery reads rather than a second switch.
+/// End `launch.pid`, its `child_scope` process tree and active job pids, excluding pid 0, own pid
+/// and `processes_before` (except `launch.pid` itself), each through `OwnedProcess::end`.
+/// CONTRACT: tree depth is `launch.child_scope.depth()` and `discovery_job_pids` is empty for
+/// `CustomChildScope::Disabled`, so a preset set to the launched pid alone (the default) leaves the
+/// processes it started running — the same gate discovery reads, not a second switch.
 fn sweep_launch_tree(launch: &Launch) {
     let my_pid = std::process::id();
     let mut to_end = Vec::new();
@@ -3166,8 +3356,10 @@ fn sweep_launch_tree(launch: &Launch) {
     }
 }
 
-/// Clean up a newly discovered `source` window (and its new process tree if newly spawned) when
-/// a launch is aborted concurrently by `hide()` / `end_the_program()`.
+/// Clean up a discovered `source` when a launch is aborted concurrently by `hide()` /
+/// `end_the_program()` or the source is no longer wanted: uncloak it when not new, post `WM_CLOSE`;
+/// when `source_is_new` and `child_scope != Disabled`, end its tree (excluding `processes_before`,
+/// pid 0 and own pid) through `OwnedProcess::end`; always call `sweep_launch_tree(launch)` after.
 fn cleanup_aborted_source(source: HWND, launch: &Launch) {
     let my_pid = std::process::id();
     let mut source_pid = 0u32;
@@ -3195,9 +3387,10 @@ fn cleanup_aborted_source(source: HWND, launch: &Launch) {
     sweep_launch_tree(launch);
 }
 
-/// Store `registration` as the thumbnail this launch draws through, only while the launch is
-/// still current and not being promoted: a registration made concurrently with teardown is let go
-/// by the caller instead of being stored as a live handle nothing would unregister.
+/// Store `registration` in `THUMBNAIL` only while `launch_id` is current, `DETACHING` is false (no
+/// promote/detach in flight) and the mutex is not poisoned.
+/// CONTRACT: `false` means the caller must `DwmUnregisterThumbnail(registration)` itself — a
+/// registration made concurrently with teardown is never stored as a handle nothing would free.
 fn publish_thumbnail(registration: isize, launch_id: u64) -> bool {
     if registration == 0 {
         return false;
@@ -3212,8 +3405,11 @@ fn publish_thumbnail(registration: isize, launch_id: u64) -> bool {
     true
 }
 
-/// Unregister a registration this worker made when the global slot still names it, so an early
-/// return never leaves a thumbnail alive for a teardown that has already been past it.
+/// Unregister the thumbnail this worker registered (`*registered`, reset to 0) when the `THUMBNAIL`
+/// slot still holds that registration, clearing the slot; used on every early return so a teardown
+/// that already ran past the slot is not left a live thumbnail.
+/// CONTRACT: slot holds a different registration -> no unregister (the other launch owns it);
+/// poisoned `THUMBNAIL` lock -> unregister anyway (`unwrap_or(true)`).
 fn release_local_thumbnail(registered: &mut isize) {
     let registration = std::mem::replace(registered, 0);
     if registration == 0 {
@@ -3235,8 +3431,8 @@ fn release_local_thumbnail(registered: &mut isize) {
     }
 }
 
-/// Find the program's window and keep the box and the picture in step with the hover until the
-/// hover ends.
+/// Find the program's window, settle and reveal it for the hover, then keep the box and the
+/// picture in step with the hover until superseded, the window is destroyed, or `WANT` is cleared.
 fn run_it(
     host: HWND,
     launch: Launch,
@@ -3264,9 +3460,9 @@ fn run_it(
             capture_technique,
             hook_session.as_ref().map(|s| s.view.hook_hits())
         );
-        // A program that made no window is a preview with nothing to show: it goes, and the host
-        // is already off the screen. Even if `hide()`/`end_the_program()` already invalidated this
-        // launch concurrently, sweep `launch.pid` so children spawned during the final sleep cannot leak.
+        // No window means nothing to show: end the program when this launch is still current
+        // (`end_the_program` bumps `LAUNCH` and clears `WANT`), and always sweep `launch.pid`'s tree
+        // so children spawned while waiting cannot leak even if teardown already ran concurrently.
         if is_current(launch.id) {
             end_the_program();
         }
@@ -3314,7 +3510,8 @@ fn run_it(
         *ex = Some(unsafe { GetWindowLongPtrW(source, GWL_EXSTYLE) });
     }
 
-    // Lock ownership strictly to our launched tree (+ active job PIDs + adopted brokered tree if newly spawned).
+    // Lock ownership to `owned_pids_for`: launched tree + active job pids + the new source pid's
+    // tree (`source_is_new && depth != LaunchedOnly`); excludes pid 0 and own pid.
     let mut processes = owned_pids_for(&launch, launch.pid, source_pid, source_is_new);
     update_owned_pids_if_current(&launch, &processes);
     if let Some(vol) = volume {
@@ -3322,8 +3519,9 @@ fn run_it(
     }
     let mut last_volume_apply = Instant::now();
 
-    // If discovery pre-attached `custom_preview_hook.dll` directly onto the 64-bit grandchild,
-    // promote `capture_technique` back to `InProcessHook` BEFORE checking `tries_invisible_layered`.
+    // If discovery pre-attached `custom_preview_hook.dll` directly onto the 64-bit grandchild
+    // (`hook_session.pid == source_pid` with hooks), promote `capture_technique` back to
+    // `InProcessHook` before `tries_invisible_layered` is checked below.
     if launch.requested_capture == CustomCaptureTechnique::InProcessHook
         && capture_technique != CustomCaptureTechnique::InProcessHook
         && hook_session
@@ -3336,8 +3534,8 @@ fn run_it(
         }
     }
 
-    // Visible app (ignored `SW_HIDE`): make 1/255 invisible BEFORE any style/size/move changes
-    // when technique is `InvisibleLayered`.
+    // Visible app (ignored `SW_HIDE`) on `InvisibleLayered`: make it 1/255 alpha (`INVISIBLE_ALPHA`)
+    // before any style/size/move changes; record whether it took in `SOURCE_INVISIBLE_LAYERED`.
     let was_hidden = !unsafe { IsWindowVisible(source) }.as_bool();
     let mut invisible_layered = if !was_hidden && tries_invisible_layered(capture_technique) {
         let ok = make_source_invisible(source.0 as isize);
@@ -3348,7 +3546,8 @@ fn run_it(
         false
     };
 
-    // Read intrinsic shape once before any placement mutates `rcNormalPosition`.
+    // Read the intrinsic shape once (the window's restored box) before placement mutates
+    // `rcNormalPosition`.
     let own = launch.initial_own.unwrap_or_else(|| own_size(source));
     let scale = resolve_scale(&launch.path, scaling);
 
@@ -3412,9 +3611,10 @@ fn run_it(
         provisional_rect_for(at, own, scale, follow_cursor(), bypass_placement())
     };
 
-    // Ensure hook covers secondary UI threads and child/brokered PIDs (including 64-bit
-    // grandchildren spawned by 32-bit stubs) BEFORE modifying window styles, and register the
-    // active SHM handle for detach/hide.
+    // ORDER: extend/attach the hook session (secondary UI threads, child/brokered PIDs including
+    // 64-bit grandchildren of 32-bit stubs) and publish `ACTIVE_HOOK_CONTROL` for detach/hide; runs
+    // after the visible `InvisibleLayered` alpha pass above and before `strip_the_frame` /
+    // `apply_direct_window_style` below.
     let wants_hook_session = uses_hook_enforcement(launch.placement)
         || launch.requested_capture == CustomCaptureTechnique::InProcessHook;
     if wants_hook_session {
@@ -3551,7 +3751,7 @@ fn run_it(
         );
     }
 
-    // Normal mode keeps target chrome/styles untouched; Borderless strips frame chrome.
+    // Normal keeps target chrome/styles; Borderless strips the frame (and re-keeps invisible alpha).
     if window_mode == CustomWindowMode::Borderless {
         strip_the_frame(source);
         if invisible_layered {
@@ -3630,8 +3830,10 @@ fn run_it(
             return;
         }
     } else {
-        // Scoped WinEvent hook during settle: re-snaps `source` in <1ms on LOCATIONCHANGE and
-        // suppresses owned splash/companion windows on CREATE/SHOW without blocking on WaitForInputIdle.
+        // Scoped WinEvent hook during settle: `win_event_proc` queues CREATE/SHOW/LOCATIONCHANGE for
+        // this thread in `WINEVENT_EVENTS`; `drain_settle_events` re-snaps on source LOCATIONCHANGE
+        // and suppresses companion windows of `processes` on CREATE/SHOW (not in `windows_before`),
+        // without a blocking `WaitForInputIdle`.
         WINEVENT_EVENTS.with(|q| q.borrow_mut().clear());
         let settle_hook = unsafe {
             SetWinEventHook(
@@ -3648,8 +3850,8 @@ fn run_it(
 
         let hook_view = hook_session.as_ref().map(|session| &*session.view);
         if was_hidden {
-            // App honored `SW_HIDE`: atomically position + reveal via `SetWindowPlacement` so it never
-            // flashes at its old saved coordinates.
+            // App honored `SW_HIDE`: atomically position + reveal via `SetWindowPlacement`
+            // (`SW_SHOWNOACTIVATE`) so it never flashes at its old saved coordinates.
             if let Some(box_) = current_target_rect() {
                 let chrome = chrome_now(source, window_mode);
                 let target_rect = the_host_for(box_, chrome);
@@ -3755,7 +3957,8 @@ fn run_it(
                             );
                             PlacementMode::InvisibleLayered
                         } else {
-                            // Re-read DWM invisible border insets now that `source` is visible for exact alignment.
+                            // `source` is visible now: re-read DWM invisible-border insets for exact
+                            // alignment of the non-layered fallback.
                             let insets2 = if window_mode == CustomWindowMode::Normal {
                                 dwm_frame_insets(source)
                             } else {
@@ -3817,7 +4020,7 @@ fn run_it(
             let chrome = chrome_now(source, window_mode);
             let target_rect = the_host_for(box_, chrome);
             let ctx = placement_ctx_from_want(&launch, &processes, None, hook_view);
-            // App ignored `SW_HIDE`: apply the selected capture technique immediately.
+            // App ignored `SW_HIDE`: place immediately with the selected capture technique.
             placed_mode = Some(if invisible_layered {
                 place_invisible_layered(
                     source,
@@ -3846,7 +4049,8 @@ fn run_it(
             expected_rect = window_rect(source);
         }
 
-        // Immediately suppress any already-visible companion windows strictly in `processes`.
+        // Suppress already-visible companion windows of `processes` (OwnedOnly: no image-name or
+        // install-dir matching; `census` also gates on `launch.sibling_windows.hides()`).
         census(
             &launch,
             &processes,
@@ -3886,9 +4090,9 @@ fn run_it(
                 }
                 return;
             };
-            // Everything that places `source` wants the frame its picture will be composed from — the
-            // box grown by the program's own caption and border (see `the_host_for`) — while the ask
-            // is a question about the box itself. One reading of the frame answers both.
+            // Every placement wants the frame its picture will be composed from — the box grown by
+            // the program's own caption and border (`the_host_for`) — while the ask is about the
+            // box; one `chrome_now` reading answers both.
             let chrome = chrome_now(source, window_mode);
             let target_rect = the_host_for(box_, chrome);
 
@@ -3898,7 +4102,8 @@ fn run_it(
                 apply_direct_window_style(source);
             }
 
-            // Ignore self-triggered LOCATIONCHANGE from our own SetWindowPos.
+            // Ignore self-triggered LOCATIONCHANGE from our own SetWindowPos: a source event counts
+            // as movement only when `window_rect(source) != expected_rect`.
             let raw_source_moved = drain_settle_events(source, &launch, &processes);
             let source_moved = raw_source_moved && window_rect(source) != expected_rect;
             let ctx = placement_ctx_from_want(&launch, &processes, None, hook_view);
@@ -3958,7 +4163,8 @@ fn run_it(
             // Exit settle promptly once BehindHost is aligned so host covers source right away.
             let behind_host_ready = placed_mode == Some(PlacementMode::BehindHost)
                 && aligned_behind_host(source, target_rect);
-            // Visible InvisibleLayered apps get a short quiet window so startup WindowFit finishes while 1/255 invisible.
+            // Visible `InvisibleLayered` apps wait a 60 ms quiet window (`last_activity`) so startup
+            // WindowFit settles while the window is 1/255 invisible.
             let invisible_quiet = placed_mode == Some(PlacementMode::InvisibleLayered)
                 && (was_hidden || last_activity.elapsed() >= Duration::from_millis(60));
             let ready_to_probe = if placed_mode == Some(PlacementMode::InvisibleLayered) {
@@ -4104,8 +4310,8 @@ fn run_it(
                 launch.id,
                 source.0 as usize
             );
-            // A program that closed its own window has nothing left to draw, and nothing left to
-            // keep: it is ended here rather than left running behind a hover that shows nothing.
+            // The program closed its own window: nothing left to draw or keep, so end it here
+            // rather than leave it running behind a hover that shows nothing.
             if is_current(launch.id) {
                 end_the_program();
             }
@@ -4118,7 +4324,8 @@ fn run_it(
                 launch.id,
                 source.0 as usize
             );
-            // Re-check after reading WANT: open_fully/end_the_program bump LAUNCH before clearing WANT.
+            // Re-check `is_current` after reading `WANT`: `open_fully`/`end_the_program` bump `LAUNCH`
+            // before clearing `WANT`, so a stale want read cannot end a superseded launch's successor.
             if is_current(launch.id) {
                 end_the_program();
             }
@@ -4131,7 +4338,8 @@ fn run_it(
             .flatten();
         let cursor_pt = where_cursor(at);
 
-        // Hide secondary splash/dialog windows belonging strictly to `processes` (never by exe name).
+        // Hide secondary splash/dialog windows belonging strictly to `processes` every poll
+        // (OwnedOnly: never by exe name or install dir; gated by `launch.sibling_windows.hides()`).
         census(
             &launch,
             &processes,
@@ -4226,11 +4434,11 @@ fn run_it(
         was_layout_none = false;
         let (x, y) = (layout.pos_x, layout.pos_y);
         let (width, height) = (layout.preview_w as i32, layout.preview_h as i32);
-        // **The hover is the box plus the chrome the program draws around its picture.** The box is the
-        // room cut to the file's shape, and the picture — the program's client — is what goes on it; a
-        // player composed from its whole window instead gets the box *minus* its caption and border,
-        // which is a client wider than the film and the black bars down the sides that follow from it
-        // (see `chrome_of`). Read every poll, because a program that restyles itself restyles this.
+        // The hover is the box plus the chrome the program draws around its picture: the box is the
+        // room cut to the file's shape and the program's client goes on it; composing a player from
+        // its whole window instead gives the client the box minus caption and border, wider than the
+        // film, with black bars down the sides (see `chrome_of`). Read every poll: a program that
+        // restyles itself restyles this.
         let chrome = chrome_now(source, window_mode);
         let host_rect = the_host_for((x, y, width, height), chrome);
         if !(forced
@@ -4636,7 +4844,8 @@ fn run_it(
         }
 
         if !uses_dwm_host(capture_technique) {
-            // DirectWindow shows `source` directly as HWND_TOPMOST; never register thumbnail or show host.
+            // DirectWindow shows `source` itself as HWND_TOPMOST; never registers a thumbnail or
+            // shows `host` (continues the poll loop below).
             let direct_shown = placed_mode == Some(PlacementMode::DirectWindow);
             if direct_shown {
                 REVEALED.store(true, Ordering::Release);
@@ -4691,14 +4900,12 @@ fn run_it(
             continue;
         }
 
-        // Only after `source` is settled and aligned: size `host`, bind thumbnail, and show `host`.
+        // Only after `source` is settled and aligned: size `host`, bind the thumbnail, show `host`.
         //
-        // **The host is the whole of `host_rect`, not the box.** The picture a thumbnail composes is
-        // the program's visible frame — the client *and* the caption above it — so a host the size of
-        // the box alone is a host whose client is smaller than the picture, and the picture is then
-        // fitted into it with the background showing either side: bars drawn by the host rather than
-        // by the player. Placed at the grown rect the client is the picture exactly, and
-        // `the_picture_in` answers with the whole of it.
+        // The host is the whole of `host_rect`, not the box: a thumbnail composes the program's
+        // visible frame (client plus caption), so a host the size of the box alone has a client
+        // smaller than the picture and shows background bars the player did not draw. Sized to the
+        // grown rect the client is the picture exactly and `the_picture_in` returns the whole of it.
         if box_of_the_host != Some(host_rect) {
             let _ = unsafe {
                 SetWindowPos(
@@ -4744,8 +4951,9 @@ fn run_it(
         if registered != 0 {
             let mut client = RECT::default();
             let _ = unsafe { GetClientRect(host, &mut client) };
-            // Prefer DWM's own reported source size in Normal mode (matches exact composited frame
-            // without Win11 invisible-border mismatch); fall back to window/client rect.
+            // Normal mode prefers DWM's reported source size (`DwmQueryThumbnailSourceSize`, the
+            // composited visible frame, avoiding the Win11 invisible-border mismatch) when cx/cy > 0,
+            // else window rect; Borderless always uses `source_size` (client rect).
             let picture = if window_mode == CustomWindowMode::Normal {
                 unsafe { DwmQueryThumbnailSourceSize(registered) }
                     .ok()
@@ -4832,7 +5040,8 @@ fn thumbnail_properties(
 
 fn resolve_scale(path: &Path, scaling: CustomScaling) -> PreviewScale {
     match scaling {
-        // Explicit preset overrides keep "share of room" semantics (Screen 100%/75%/50%, Fit, Custom %).
+        // Explicit preset overrides keep "share of room" semantics (Screen 100%/75%/50%, Fit,
+        // Custom %) via `fit_reduced`; `FollowTray` reads the tray scale for the file's kind.
         CustomScaling::Override(scale) => fit_reduced(scale),
         CustomScaling::FollowTray => tray_scale_for(path),
     }
@@ -4927,11 +5136,11 @@ fn layout_for(
     }
 }
 
-/// The chrome a program draws around its picture **now**, read off the window itself: `(left, top,
-/// extra_w, extra_h)` as [`chrome_of`] defines it, and zeros for a window whose frame is stripped.
-///
-/// A window that will not say where its client stands — destroyed, or not yet made — is answered with
-/// no chrome, which is the box as it stands: the hover is then exactly as it was before this was read.
+/// Chrome a program draws around its picture right now, read off the window: `(left, top, extra_w,
+/// extra_h)` as `chrome_of` defines it.
+/// CONTRACT: `(0, 0, 0, 0)` for `Borderless` mode, or when `visible_frame_rect`, `GetClientRect` or
+/// `ClientToScreen` fails (destroyed or not-yet-made window -> the box as it stands, as before this
+/// read). Otherwise `chrome_of(visible_frame, client_origin, client_size)`.
 fn chrome_now(window: HWND, window_mode: CustomWindowMode) -> (i32, i32, i32, i32) {
     if window_mode != CustomWindowMode::Normal {
         return (0, 0, 0, 0);
@@ -4954,41 +5163,36 @@ fn chrome_now(window: HWND, window_mode: CustomWindowMode) -> (i32, i32, i32, i3
     )
 }
 
-/// The size the program's window is asked for: the host rect — the box grown by the frame the program
-/// draws around its picture — raised to the smallest client the window will take at the box's shape.
+/// Visible-frame size the program's window is asked for: the box's shape raised to the smallest
+/// client the window will take at that shape, plus the frame's `extra_w`/`extra_h`.
 ///
-/// **A window that will not take the box is asked for a bigger box of the same shape.** The box is
-/// the room cut to the file's shape, so a tall picture's box is a narrow one — narrower than a
-/// program is obliged to draw itself: Windows 11's Paint takes 704x500 as its floor and answers a
-/// smaller ask with that, a shape of its own rather than the box's. Composed into the box as it
-/// stands the picture was letterboxed in the host's background, and grown to the size it took the
-/// hover was the window's shape rather than the file's. So the window is asked for the box's shape
-/// at the smallest size that clears the least it will take (see `the_ask_for`), and it is
-/// composed into the box at exactly that shape (see `the_picture_in`): the hover is the size the
-/// setting says it is and the program's picture fills it, the window being off every display where
-/// it stands.
-/// **The ask is the frame the picture is composed from, and `taken_client` is a client.** A caller
-/// places the window so that this rect is its *visible frame* (see `behind_host_window_rect`),
-/// because the visible frame is what a DWM thumbnail composes and what the host is the size of. So
-/// the two halves are in one space each: the box and what the window took are clients, and the frame
-/// is added on the outside. Measured in different spaces — a window rect taken against a frame read
-/// off the visible one — the ask grew by its own invisible border on every poll, which left the
-/// program's client wider than the box and the player letterboxing the film inside it.
+/// A window that will not take the box (Windows 11's Paint answers `WM_GETMINMAXINFO` with a floor
+/// of 704x500 whatever the ask) would otherwise be composed as its own shape inside the box,
+/// letterboxed in the host backdrop. Instead `the_client_ask_for` grows the box's shape to cover
+/// `taken_client`, `extra_w`/`extra_h` are added outside (left/top are `the_host_for` /
+/// `behind_host_window_rect` business), and `the_picture_in` composes the picture into the result.
+///
+/// CONTRACT: the ask is in visible-frame space — callers convert it to a window rect with
+/// `behind_host_window_rect(insets)`; `box_` and `taken_client` are client-space `(w, h)`.
+/// GOTCHA: measuring a window rect against a visible frame grew the ask by its invisible border
+/// every poll, leaving the client wider than the box and the film letterboxed inside it.
 fn the_ask_for(
     box_: (i32, i32),
     taken_client: (u32, u32),
     chrome: (i32, i32, i32, i32),
 ) -> (i32, i32) {
-    // **The ask is a frame and the box is a client**, so the frame is added to what the box is asked
-    // for (see `chrome_of`). A `Borderless` program has none, and the two halves of this are the
-    // identity.
+    // Ask is a visible frame and box is a client: only `extra_w`/`extra_h` are added here; left/top
+    // belong to `the_host_for`/`the_box_of`. `Borderless` chrome is all zeros -> identity.
     let extra = (chrome.2.max(0) as u32, chrome.3.max(0) as u32);
     let client = the_client_ask_for(box_, taken_client);
     (client.0 + extra.0 as i32, client.1 + extra.1 as i32)
 }
 
-/// [`the_ask_for`] in client space: the box's own shape, raised to the smallest client the window will
-/// take at that shape.
+/// Client-space ask for `box_` (at least 1x1) given the window's current client `taken`:
+/// UNIT: px; `shape = box_.0 / box_.1`;
+/// `width = max(taken.0, ceil(taken.1 * shape), box_.0)`; `height = max(1, ceil(width / shape))`.
+/// CONTRACT: width >= box_.0 and >= taken.0; height preserves the box's aspect ratio and covers
+/// `taken`; `taken == (0, 0)` falls back to the box's width/shape.
 fn the_client_ask_for(box_: (i32, i32), taken: (u32, u32)) -> (i32, i32) {
     let box_ = (box_.0.max(1), box_.1.max(1));
     let shape = box_.0 as f32 / box_.1 as f32;
@@ -5001,14 +5205,15 @@ fn the_client_ask_for(box_: (i32, i32), taken: (u32, u32)) -> (i32, i32) {
     (width, height)
 }
 
-/// [`the_ask_for`] for a window that is standing, given the box it is to be composed on: the client
-/// and the frame are read off the window, which is what every caller inside a placement has.
+/// `the_ask_for` for a standing window, given the box it is composed on: reads the client
+/// (`client_size`) and the frame (`chrome_now`) off the window.
 fn the_ask_for_window(window: HWND, box_: (i32, i32), window_mode: CustomWindowMode) -> (i32, i32) {
     the_ask_for(box_, client_size(window), chrome_now(window, window_mode))
 }
 
 /// Fast intrinsic dimensions of `path` (SVG, PDF, image, video, design, vector) without spawning
-/// external tools; returns `None` when the file declares no dimensions so `own_size` is used.
+/// external tools: SVG measure, PDF page, image header, cached/probed video geometry, MF header,
+/// design/vector dimensions, each filtered to nonzero dims; `None` -> caller falls back to `own_size`.
 fn base_size(path: &Path) -> Option<(u32, u32)> {
     let valid = |dims: (u32, u32)| dims.0 > 0 && dims.1 > 0;
     if svg_preview::is_svg_file(path) {
@@ -5040,15 +5245,12 @@ fn base_size(path: &Path) -> Option<(u32, u32)> {
         .filter(|&d| valid(d))
 }
 
-/// The size the program's own window opens at: the shape of a file that declares none of its own.
+/// The program's own window shape, used when `base_size` returns `None` (file declares no shape).
 ///
-/// It is the fallback [`base_size`] leaves, and it is a shape of the program's rather than of the
-/// file's, which is the whole reason it is the fallback.
-///
-/// It is the window's *restored* box and not the one it is showing at, because a program that
-/// remembers being maximized is showing at the whole display — and the display is what the fit is
-/// for, not what the shape means. A window that never had a restored box is measured where it
-/// stands.
+/// UNIT: px. Reads `GetWindowPlacement().rcNormalPosition` (restored box) and returns it when both
+/// sides are >= 64, not the current rect: a maximized program shows at the whole display, which is
+/// not its shape. Falls back to `GetWindowRect` size (each side max 1) when placement fails or the
+/// restored box is too small, then to `(800, 600)`.
 fn own_size(window: HWND) -> (u32, u32) {
     let mut placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -5074,7 +5276,8 @@ fn own_size(window: HWND) -> (u32, u32) {
     (800, 600)
 }
 
-/// The size of the client `window` draws its document in: the box a preview puts it on.
+/// Client size of `window` (`GetClientRect`), each side clamped `>= 0`; `(0, 0)` when the call
+/// fails. UNIT: px.
 fn client_size(window: HWND) -> (u32, u32) {
     let mut rect = RECT::default();
     if unsafe { GetClientRect(window, &mut rect) }.is_err() {
@@ -5086,7 +5289,8 @@ fn client_size(window: HWND) -> (u32, u32) {
     )
 }
 
-/// Captured size of `window`: full window rect in `Normal` mode, client rect in `Borderless` mode.
+/// Captured size of `window`: full window rect (`GetWindowRect`) in `Normal` mode, client rect
+/// (`GetClientRect`) in `Borderless`; `(0, 0)` on failure, each side clamped `>= 0`.
 fn source_size(window: HWND, window_mode: CustomWindowMode) -> (u32, u32) {
     let mut rect = RECT::default();
     let ok = match window_mode {
@@ -5102,20 +5306,20 @@ fn source_size(window: HWND, window_mode: CustomWindowMode) -> (u32, u32) {
     )
 }
 
-/// The chrome a program draws around its picture, as `(left, top, extra_w, extra_h)`: where its client
-/// sits inside the frame the user sees, and how much of that frame the chrome takes altogether.
+/// Chrome a program draws around its picture, `(left, top, extra_w, extra_h)`: where its client sits
+/// inside the visible frame, and how much of that frame the chrome takes (caption + resize border).
+/// UNIT: px; `left = max(0, client_origin.x - visible.left)`, `top = max(0, client_origin.y -
+/// visible.top)`, `extra_w = max(0, visible_w - max(0, client_w))`, `extra_h = max(0, visible_h -
+/// max(0, client_h))`.
 ///
-/// **This is the whole of the black-bar fault, and it is a fact about the window rather than about the
-/// file.** A program's *client* is where it draws the document; the caption, the resize border and the
-/// invisible Win11 shadow margins are the frame around it. A preview composited from the whole window
-/// therefore gives the document only the box *minus* the frame — and a player handed a box 4 % wider
-/// than the film's own shape fills the height and draws the remainder as black bars either side.
-/// Measured on MPV Player: a 1200x675 box composed as a whole window is a 1184x636 client, a shape of
-/// 1.861 against the film's 1.778, and 27 px of black sit at each side of a 16:9 film. The same window
-/// with a *client* of 1200x675 draws no bars at all.
-///
-/// So the host is grown by this and the client is put on the box (see [`the_host_for`]): the caption
-/// keeps its strip at the top of the hover and the picture fills everything under it.
+/// A preview composited from the whole window gives the client only the box minus the frame: a
+/// 1200x675 box composed as a whole window measured a 1184x636 client on MPV Player (1.861 against
+/// the 16:9 film's 1.778), leaving 27 px of black at each side; the same window with a 1200x675
+/// client draws no bars. So `the_host_for` grows the box by this and `the_ask_for` asks for client +
+/// extra, putting the client on the box and the caption in the strip the hover grew.
+/// XREF: `chrome_now` (`visible` = `visible_frame_rect`, `DWMWA_EXTENDED_FRAME_BOUNDS` with
+/// `GetWindowRect` fallback; Win11 invisible border insets are applied separately by
+/// `dwm_frame_insets`/`behind_host_window_rect`).
 fn chrome_of(visible: RECT, client_origin: POINT, client: (i32, i32)) -> (i32, i32, i32, i32) {
     let left = (client_origin.x - visible.left).max(0);
     let top = (client_origin.y - visible.top).max(0);
@@ -5124,11 +5328,10 @@ fn chrome_of(visible: RECT, client_origin: POINT, client: (i32, i32)) -> (i32, i
     (left, top, extra_w, extra_h)
 }
 
-/// The host a box is drawn in: the box's own rectangle, grown by the chrome the program draws around
-/// its picture — so the picture lands exactly on the box and the caption lands beside it (see
-/// [`chrome_of`] for why the box alone is the box a player letterboxes in).
-///
-/// `Borderless` is a program with its frame stripped, and `(0, 0, 0, 0)` leaves it exactly the box.
+/// Host rect for `box_`: the box grown by `chrome` — origin shifted by `-left`/`-top`, size grown
+/// by `extra_w`/`extra_h` (clamped `>= 1`) — so the client lands on the box and the caption sits
+/// above it (see `chrome_of`).
+/// CONTRACT: `Borderless` chrome `(0, 0, 0, 0)` returns the box (sizes still clamped `>= 1`).
 fn the_host_for(box_: (i32, i32, i32, i32), chrome: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
     let (left, top, extra_w, extra_h) = chrome;
     (
@@ -5139,7 +5342,8 @@ fn the_host_for(box_: (i32, i32, i32, i32), chrome: (i32, i32, i32, i32)) -> (i3
     )
 }
 
-/// [`the_host_for`] backwards: the box a host rect was grown from.
+/// `the_host_for` backwards: box = host origin shifted by `+left`/`+top`, size minus
+/// `extra_w`/`extra_h` (clamped `>= 1`).
 fn the_box_of(
     host_rect: (i32, i32, i32, i32),
     chrome: (i32, i32, i32, i32),
@@ -5153,19 +5357,13 @@ fn the_box_of(
     )
 }
 
-/// [`the_ask_for`] for a host that is standing: the host rect is the frame the picture is composed
-/// from, so the box is read back out of it (see [`the_box_of`]) and the ask is that same frame raised
-/// to the smallest client the program will take.
+/// `the_ask_for` for a standing window and its host rect: un-grows `host_rect` by `chrome`
+/// (`the_box_of`), then asks `the_ask_for` for that box with the window's client and `chrome`.
 ///
-/// This is where the two spaces meet, and the black-bar fault lived in the meeting: the host is the
-/// box grown by the frame ([`the_host_for`]) and the ask is that same rect again, so a program that
-/// takes the ask has its client on the box and its picture on the host — nothing is fitted, and no
-/// bar is drawn by anyone. A caller that hands this the *box* rather than the host asks for the box
-/// and nothing more, which is what a placement that has not read the frame yet wants.
-///
-/// `chrome` is handed in rather than read again, so that the host rect and the ask are one reading of
-/// the frame: read twice they can answer differently — a window being restyled reports its caption a
-/// tick after it has one — and the ask then lands beside the host by the difference.
+/// ORDER/INVARIANT: `chrome` is passed in, not re-read, so host rect and ask come from one reading
+/// of the frame; a second reading can differ (a window being restyled reports its caption a tick
+/// after it has one) and the ask lands beside the host by the difference.
+/// XREF: box-taking form is `the_ask_for_window`; callers here pass a `the_host_for` host rect.
 fn the_ask_for_host(
     window: HWND,
     host_rect: (i32, i32, i32, i32),
@@ -5175,16 +5373,12 @@ fn the_ask_for_host(
     the_ask_for((box_w, box_h), client_size(window), chrome)
 }
 
-/// The rectangle in the host's client the program's window is drawn in: the window's own client at
-/// the size it has where that fits, and its own shape fitted into the client where it does not.
-///
-/// **The box and the window are the same shape normally**, because the window is asked for the box's
-/// own shape at the smallest size it will take (see `the_ask_for`), and this is then the host's whole
-/// client with the program's picture filling it. They part where the program would not take that ask
-/// either — its floor larger than the display, the room beside the text a hover keeps off — and a
-/// preview that shows the program at its own shape inside the box says more than one that shows
-/// nothing. The window is never stretched: the shape it is drawn at is its own, and `background` is
-/// what the host paints in the letterbox.
+/// Destination rect in the host's client where the program's picture is drawn, centered.
+/// UNIT: px in client space. Picture fits client (both dims) -> own size; else scaled by
+/// `min(cw/pw, ch/ph)`, rounded and clamped to `1..=client` (aspect kept, never stretched). The host
+/// paints `HOST_BACKDROP` behind it (`host_proc` `WM_ERASEBKGND`).
+/// CONTRACT: picture and client normally share the box's shape (`the_ask_for`), so the result is the
+/// whole client; they part when the program refused that ask too (floor larger than the display).
 fn the_picture_in(client_width: i32, client_height: i32, picture: (i32, i32)) -> RECT {
     let client_width = client_width.max(1);
     let client_height = client_height.max(1);
@@ -5192,9 +5386,8 @@ fn the_picture_in(client_width: i32, client_height: i32, picture: (i32, i32)) ->
     let picture_height = picture.1.max(1);
 
     let (width, height) = if picture_width <= client_width && picture_height <= client_height {
-        // The window is no bigger than the box: it is drawn at its own size, which is the case
-        // every program that takes the box is in — and a window smaller than the box is a picture
-        // at its own size with the background around it rather than one stretched to fill it.
+        // Window no bigger than the box: draw at its own size (the normal case for a program that
+        // took the box); a smaller window is centered with the host backdrop around it.
         (picture_width, picture_height)
     } else {
         let scale = (client_width as f32 / picture_width as f32)
@@ -5232,7 +5425,9 @@ fn uses_dwm_host(technique: CustomCaptureTechnique) -> bool {
     technique != CustomCaptureTechnique::DirectWindow
 }
 
-/// Ensure click-through, no-taskbar, non-activating extended styles for `DirectWindow` mode.
+/// Add `DIRECT_EX_STYLE` (`WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`: click-through,
+/// no taskbar button, non-activating) to `window` when any bit is missing, then send
+/// `SWP_FRAMECHANGED`; no-op when all bits are already set.
 fn apply_direct_window_style(window: HWND) {
     let ex = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) };
     if (ex as u32 & DIRECT_EX_STYLE) != DIRECT_EX_STYLE {
@@ -5271,8 +5466,13 @@ fn work_area_rect(pt: POINT) -> RECT {
     }
 }
 
-/// If `actual` overlaps `cursor`, pick the nearest shifted `(x, y)` inside `work` that keeps
-/// `actual`'s size clear of `cursor` by `standoff` pixels. Returns `None` if already clear or unshiftable.
+/// If `cursor` lies inside `actual`, return the nearest top-left `(x, y)` (Manhattan distance from
+/// `actual`'s origin) for a same-size rect that does not contain `cursor`, clamped inside `work`.
+/// Candidates: right `(cursor.x + standoff, y)`, left `(cursor.x - standoff - aw, y)`, below
+/// `(x, cursor.y + standoff)`, above `(x, cursor.y - standoff - ah)` (unused axis at `actual`'s
+/// clamped origin); candidates whose clamped rect still contains `cursor` are dropped.
+/// CONTRACT: `None` when the cursor is already outside, or no candidate survives (e.g. full-screen
+/// `actual`); `standoff` is not re-checked after clamping.
 fn shift_rect_off_cursor(
     actual: RECT,
     cursor: POINT,
@@ -5488,8 +5688,10 @@ fn force_place_window(
     restore_foreground(ctx.previous_foreground, ctx.processes);
 }
 
-/// Compute `LAST_HOST_RECT` after forced `DirectWindow` placement: keep `host_rect` when
-/// unshifted, or adopt the actual placed/shifted window rect when moved off-target/off-cursor.
+/// `LAST_HOST_RECT` for forced `DirectWindow`: `host_rect` when the placed window's left/top still
+/// equal `intended_outer.0/1`; otherwise the actual placed/shifted rect with sizes clamped `>= 1`.
+/// CONTRACT: only left/top are compared; a shifted window (cursor standoff / app floor) is recorded
+/// at its actual rect so a promotion opens where the hover was.
 fn shifted_direct_host_rect(
     intended_outer: (i32, i32, i32, i32),
     actual_window_rect: RECT,
@@ -5507,7 +5709,12 @@ fn shifted_direct_host_rect(
     }
 }
 
-/// Place `window` directly at `host_rect` as `HWND_TOPMOST` click-through (no DWM host/thumbnail).
+/// Place `window` itself at `host_rect` as `HWND_TOPMOST` click-through, with no DWM host/thumbnail:
+/// converts to a window rect via `behind_host_window_rect(host_rect, dwm_frame_insets)` (zeros in
+/// `Borderless`); when `ctx.forced`, applies via `apply_hook_rect_now` + `force_place_window`, shows
+/// with `SW_SHOWNOACTIVATE` if hidden, then syncs the hook (`sync_hook_if_shifted`) and
+/// `LAST_HOST_RECT` (`shifted_direct_host_rect`); otherwise restores placement if zoomed/iconic,
+/// `SetWindowPos(HWND_TOPMOST)`, shows if hidden; ends with `InvalidateRect` + `UpdateWindow`.
 fn place_direct_window(
     window: HWND,
     host_rect: (i32, i32, i32, i32),
@@ -5575,8 +5782,9 @@ fn place_direct_window(
     let _ = unsafe { UpdateWindow(window) };
 }
 
-/// True when `WS_EX_LAYERED` + `LWA_ALPHA = 1` is safe for a window with `ex_style`.
-/// Rejects DirectComposition/WinUI 3 (`WS_EX_NOREDIRECTIONBITMAP`) and `UpdateLayeredWindow` windows.
+/// True when `WS_EX_LAYERED` + `LWA_ALPHA = 1` can hide a window with `ex_style`.
+/// CONTRACT: false for `WS_EX_NOREDIRECTIONBITMAP` (DirectComposition/WinUI 3) or existing
+/// `WS_EX_LAYERED` with `layered_attr_ok == Some(false)` (e.g. `UpdateLayeredWindow`); true otherwise.
 fn can_use_invisible_layered(ex_style: u32, layered_attr_ok: Option<bool>) -> bool {
     if (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0 {
         return false;
@@ -5598,13 +5806,15 @@ fn layered_alpha_flags(source: HWND) -> Option<(u8, LAYERED_WINDOW_ATTRIBUTES_FL
     .then_some((alpha, flags))
 }
 
-/// Apply `WS_EX_LAYERED` + `LWA_ALPHA = 1` on a visible source; reverts immediately if rejected.
+/// Hide a visible `source` with `INVISIBLE_EX_STYLE` + `LWA_ALPHA = 1` at `HWND_BOTTOM`, verifying the attributes.
+/// CONTRACT: false for 0/invalid/invisible, `can_use_invisible_layered` false, or `SetLayeredWindowAttributes`/
+/// verification failure; on failure restores `GWL_EXSTYLE` + `SWP_FRAMECHANGED` immediately.
 fn make_source_invisible(source: isize) -> bool {
     if source == 0 {
         return false;
     }
     let hwnd = HWND(source as *mut _);
-    // Must be visible first: applying LWA_ALPHA before first show can be ignored by Windows.
+    // GOTCHA: must be visible first; applying `LWA_ALPHA` before first show can be ignored by Windows.
     if !unsafe { IsWindow(hwnd) }.as_bool() || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return false;
     }
@@ -5640,7 +5850,7 @@ fn make_source_invisible(source: isize) -> bool {
         && layered_alpha_flags(hwnd)
             .is_some_and(|(alpha, flags)| (flags.0 & LWA_ALPHA.0) != 0 && alpha == INVISIBLE_ALPHA);
     if !verified {
-        // Revert immediately to prevent black-band artifact on windows that reject LWA_ALPHA.
+        // GOTCHA: revert immediately; keeping `INVISIBLE_EX_STYLE` after `LWA_ALPHA` rejection can leave black bands.
         let _ = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original_ex) };
         let _ = unsafe {
             SetWindowPos(
@@ -5658,7 +5868,9 @@ fn make_source_invisible(source: isize) -> bool {
     true
 }
 
-/// Re-assert `INVISIBLE_EX_STYLE` + `LWA_ALPHA = 1` + `HWND_BOTTOM` if the app stripped or reset them.
+/// Re-assert invisibility on a live `source`: missing `INVISIBLE_EX_STYLE` bits -> restore style +
+/// `HWND_BOTTOM` (`SWP_FRAMECHANGED`); only missing `LWA_ALPHA = 1` -> `HWND_BOTTOM` (`SWP_ASYNCWINDOWPOS`);
+/// then `SetLayeredWindowAttributes`. No-op for 0/invalid or when style + alpha already match.
 fn keep_source_invisible(source: isize) {
     if source == 0 {
         return;
@@ -5704,8 +5916,12 @@ fn keep_source_invisible(source: isize) {
     let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), INVISIBLE_ALPHA, LWA_ALPHA) };
 }
 
-/// Position `window` on-monitor at `(host_x, host_y, ask_w, ask_h)` in `InvisibleLayered` mode.
-/// Never flings off-screen even if min-size floor exceeds `host_rect`.
+/// Place `window` on-monitor for `InvisibleLayered` at `host_rect`: re-assert style, position the
+/// visible frame via `behind_host_window_rect(host_rect, insets)`, then if `the_ask_for_host` differs
+/// from `the_ask` (app floor refused it) resize to that ask and update `the_ask` (`None` if equal to
+/// host size); shows with `SW_SHOWNOACTIVATE` if hidden. `ctx.forced` writes SHM rect
+/// (`apply_hook_rect_now`) + `force_place_window` at `HWND_BOTTOM`, then `sync_hook_if_shifted`.
+/// CONTRACT: never parks off-screen (`park_offscreen`/`FALLBACK_PARKING`); oversized ask stays at `(hx - il, hy - it)`.
 fn place_invisible_layered(
     window: HWND,
     host_rect: (i32, i32, i32, i32),
@@ -5754,11 +5970,10 @@ fn place_invisible_layered(
         let _ = unsafe { SetWindowPos(window, HWND_BOTTOM, wx, wy, ww, wh, SWP_NOACTIVATE) };
     }
 
-    // If the program's floor refused `(tw, th)`, resize on-monitor to the ask, keeping the box's shape.
-    //
-    // The ask is taken from `host_rect` and not from `(hw, hh)` as a box: the host rect is already the
-    // box grown by the frame, and growing it again by the same frame is what made the ask climb by a
-    // caption on every poll (see `the_ask_for_host`).
+    // If the app's floor refused the previous `(tw, th)`, re-ask from `host_rect`, keeping the box's shape.
+    // GOTCHA: `the_ask_for_host` un-grows `host_rect` by `chrome` (`the_box_of`) before re-adding it;
+    // passing `(hw, hh)` as the box would grow the already-grown host rect by `chrome` every poll (a
+    // caption per poll; see `the_ask_for_host`).
     let ask = the_ask_for_host(window, host_rect, chrome);
     if ask != (tw, th) {
         *the_ask = (ask != (hw, hh)).then_some(ask);
@@ -5816,8 +6031,9 @@ fn virtual_screen() -> RECT {
     }
 }
 
-/// Invisible Win11 DWM border insets `(left, top, right, bottom)` between `GetWindowRect` and
-/// `DWMWA_EXTENDED_FRAME_BOUNDS` (zeros if unavailable).
+/// DWM invisible-border insets `(left, top, right, bottom)` px: `GetWindowRect` minus
+/// `DWMWA_EXTENDED_FRAME_BOUNDS` per side, each clamped >= 0; `(0, 0, 0, 0)` if either query fails
+/// or the extended frame is empty (`right <= left` or `bottom <= top`).
 fn dwm_frame_insets(window: HWND) -> (i32, i32, i32, i32) {
     let mut wr = RECT::default();
     if unsafe { GetWindowRect(window, &mut wr) }.is_err() {
@@ -5844,7 +6060,8 @@ fn dwm_frame_insets(window: HWND) -> (i32, i32, i32, i32) {
     )
 }
 
-/// Visible frame rect via `DWMWA_EXTENDED_FRAME_BOUNDS`, falling back to `GetWindowRect`.
+/// Visible frame rect: `DWMWA_EXTENDED_FRAME_BOUNDS` when `DwmGetWindowAttribute` succeeds with a
+/// positive-size rect, else `GetWindowRect` (`None` if that query fails).
 fn visible_frame_rect(window: HWND) -> Option<RECT> {
     let mut ef = RECT::default();
     if unsafe {
@@ -5865,7 +6082,9 @@ fn visible_frame_rect(window: HWND) -> Option<RECT> {
     unsafe { GetWindowRect(window, &mut wr) }.ok().map(|()| wr)
 }
 
-/// Outer window rect `(x, y, w, h)` so visible frame aligns pixel-for-pixel inside `host_rect`.
+/// Outer window rect `(x, y, w, h)` so the visible frame lands on `host_rect`.
+/// UNIT: `insets = (left, top, right, bottom)` px; returns
+/// `(hx - il, hy - it, max(1, hw + il + ir), max(1, hh + it + ib))`.
 fn behind_host_window_rect(
     host_rect: (i32, i32, i32, i32),
     insets: (i32, i32, i32, i32),
@@ -5887,7 +6106,9 @@ fn window_rect(window: HWND) -> Option<RECT> {
         .map(|()| rect)
 }
 
-/// Drain queued WinEvents; suppress owned companion windows and report `source` location changes.
+/// Drain posted thread messages, then this thread's `WINEVENT_EVENTS`.
+/// CONTRACT: true only when `source` had `EVENT_OBJECT_LOCATIONCHANGE`; non-`source` CREATE/SHOW not in
+/// `launch.windows_before` calls `suppress_companion_window` when the pid is in `processes`.
 fn drain_settle_events(source: HWND, launch: &Launch, processes: &[u32]) -> bool {
     let mut msg = MSG::default();
     while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -5916,7 +6137,8 @@ fn drain_settle_events(source: HWND, launch: &Launch, processes: &[u32]) -> bool
 
 const ALIGN_TOLERANCE: i32 = 4;
 
-/// True when `actual_visible` fits inside `host_rect` (+4px DPI rounding tolerance).
+/// CONTRACT: positive area and every `actual_visible` edge within `ALIGN_TOLERANCE` (4 px) of
+/// `host_rect` (`left >= hx - 4`, `top >= hy - 4`, `right <= hx + hw + 4`, `bottom <= hy + hh + 4`); smaller contained rects pass.
 fn is_aligned_behind_host(actual_visible: RECT, host_rect: (i32, i32, i32, i32)) -> bool {
     let (hx, hy, hw, hh) = host_rect;
     let aw = actual_visible.right - actual_visible.left;
@@ -5936,7 +6158,8 @@ fn aligned_behind_host(window: HWND, host_rect: (i32, i32, i32, i32)) -> bool {
         && !unsafe { IsIconic(window) }.as_bool()
 }
 
-/// Convert screen rect to `WINDOWPLACEMENT::rcNormalPosition` workspace coordinates.
+/// Translate a screen rect into `WINDOWPLACEMENT::rcNormalPosition` workspace coordinates by
+/// subtracting `(work.left - monitor.left, work.top - monitor.top)`; no scaling.
 fn screen_to_workspace_rect(screen: RECT, monitor: RECT, work: RECT) -> RECT {
     let dx = work.left - monitor.left;
     let dy = work.top - monitor.top;
@@ -5961,8 +6184,10 @@ fn workspace_rect_for_screen(screen: RECT) -> RECT {
     }
 }
 
-/// Place `window` 100% on-monitor directly behind `host` at `HWND_BOTTOM` without `SWP_FRAMECHANGED`
-/// or `RDW_ERASE` so classic GDI apps (IrfanView) repaint natively. Returns true if it fits inside `host`.
+/// Place `window` behind `host` at `HWND_BOTTOM` via `behind_host_window_rect(host_rect, insets)`,
+/// without `SWP_FRAMECHANGED`/`RDW_ERASE` so classic GDI apps (IrfanView) repaint natively; forced
+/// path writes SHM rect + `force_place_window` (cursor shift disabled).
+/// CONTRACT: returns `aligned_behind_host(window, host_rect)` (frame inside host +- 4 px, visible, not zoomed/iconic).
 fn place_behind_host(
     window: HWND,
     host_rect: (i32, i32, i32, i32),
@@ -6030,14 +6255,16 @@ fn place_behind_host(
     aligned_behind_host(window, host_rect)
 }
 
-/// Off-screen parking origin past virtual screen's right edge (clamped to i16 range).
+/// Off-screen parking origin `(vscreen.right + 1000, vscreen.top)`, each coordinate clamped to
+/// `-30_000..=30_000` (stays inside i16 so `WM_MOVE` lParam never wraps).
 fn parking_origin(vscreen: RECT) -> (i32, i32) {
     let x = (vscreen.right + 1000).clamp(-30000, 30000);
     let y = vscreen.top.clamp(-30000, 30000);
     (x, y)
 }
 
-/// True when `rect` is completely outside `vscreen`.
+/// True when `rect` shares no area with `vscreen`: edge-touching counts as off-screen
+/// (`left >= vscreen.right`, `right <= vscreen.left`, `top >= vscreen.bottom`, or `bottom <= vscreen.top`).
 fn is_off_screen(rect: &RECT, vscreen: RECT) -> bool {
     rect.left >= vscreen.right
         || rect.right <= vscreen.left
@@ -6057,7 +6284,7 @@ fn parked(window: HWND) -> bool {
         && !unsafe { IsIconic(window) }.as_bool()
 }
 
-/// True when `window` is either DWM-cloaked by the hook or non-topmost (strictly behind topmost `host`).
+/// True when `window` is cloaked (`cloaked`) or lacks `WS_EX_TOPMOST` (assumes topmost `host`); used by `should_repark_offscreen`.
 fn is_window_behind_host(window: HWND, cloaked: bool) -> bool {
     if cloaked {
         return true;
@@ -6066,10 +6293,10 @@ fn is_window_behind_host(window: HWND, cloaked: bool) -> bool {
     (ex & WS_EX_TOPMOST.0) == 0
 }
 
-/// True when an `OffScreen`-placed window needs another offscreen park attempt.
-/// Avoids 8ms `STAGE_COORD` <-> monitor-clamp ping-pong when the app already clamped the previous
-/// park attempt on-screen at `expected_rect`, off-cursor (or handled by caller nudge), and
-/// cloaked or behind `host`.
+/// True when an `OffScreen`-placed window needs another park attempt.
+/// CONTRACT: true if `needs_window_restore`; false if `cur_rect` is Some and off-screen; else false only
+/// when `cur_rect == expected_rect` (Some), `cloaked_or_behind_host`, and `(forced || cursor_pt is None ||
+/// cursor outside cur_rect)`; true otherwise. WHY: avoids `STAGE_COORD` <-> clamped-rect ping-pong on 8 ms `FORCED_POLL`.
 fn should_repark_offscreen_state(
     needs_window_restore: bool,
     cur_rect: Option<RECT>,
@@ -6114,8 +6341,11 @@ fn should_repark_offscreen(
     )
 }
 
-/// If an off-screen parking attempt was clamped onto the monitor and now overlaps `cursor_pt`,
-/// shift `window` once off cursor at `HWND_BOTTOM` without bouncing back to `STAGE_COORD`.
+/// If `window` is on-screen and `cursor_pt` lies inside it, shift once clear via
+/// `shift_rect_off_cursor(actual, cursor, work, FORCED_CURSOR_STANDOFF_PX)` (12 px): writes SHM rect
+/// when `view` is present, `SetWindowPos(HWND_BOTTOM)` with `SWP_NOSIZE | SWP_NOACTIVATE |
+/// SWP_NOOWNERZORDER | SWP_NOSENDCHANGING`, then restores foreground.
+/// CONTRACT: no move when off-screen, no cursor/rect, already clear, or unshiftable; never moves to `STAGE_COORD`.
 fn nudge_clamped_offscreen_off_cursor(
     window: HWND,
     view: Option<&HookSharedView>,
@@ -6156,8 +6386,10 @@ fn nudge_clamped_offscreen_off_cursor(
     restore_foreground(previous_foreground, processes);
 }
 
-/// True only when primary parking `SetWindowPos` failed or primary coords overlap `vscreen`.
-/// Never fling to `FALLBACK_PARKING` when the app clamped the window onto the monitor.
+/// True when primary parking retries at `FALLBACK_PARKING`: `SetWindowPos` failed, primary origin
+/// overlaps `vscreen` (half-open), or `actual_rect` is `None`. Off-screen actual -> false; any on-screen
+/// actual also -> false (the trailing horizontal-overlap test is redundant after `is_off_screen`).
+/// WHY: never fling to `FALLBACK_PARKING` when the app clamped the window onto the monitor.
 fn should_try_fallback_parking(
     primary_swp_ok: bool,
     primary_origin: (i32, i32),
@@ -6184,7 +6416,9 @@ fn should_try_fallback_parking(
     !clamped_onto_monitor
 }
 
-/// Fast off-screen move preserving size (used on `hide()` / `LINGER` so `source` never stays visible).
+/// Fast off-screen move preserving size: `SetWindowPos` at `parking_origin(vscreen)` with `SWP_NOSIZE`,
+/// retrying at `(FALLBACK_PARKING, FALLBACK_PARKING)` when `should_try_fallback_parking`. Callers guard
+/// `!is_window_offscreen` (`run_it` layout-None path; hook-degrade in `run_in_process_hook_settle_and_reveal`).
 fn push_offscreen(window: HWND) {
     let vscreen = virtual_screen();
     let (px, py) = parking_origin(vscreen);
@@ -6215,7 +6449,10 @@ fn push_offscreen(window: HWND) {
     }
 }
 
-/// Fallback off-screen park when `window`'s minimum size exceeds `host`.
+/// Sized off-screen park at `parking_origin(vscreen)` with `(width, height)` for `OffScreen` and
+/// `place_behind_host` fallbacks; handles zoomed/iconic `WINDOWPLACEMENT` (non-forced), retries via
+/// `should_try_fallback_parking`, shows `SW_SHOWNOACTIVATE` if hidden. Forced path: SHM rect +
+/// `force_place_window` (no shift), re-place if `ShowWindow` clamps on-screen, `nudge_clamped_offscreen_off_cursor`.
 fn park_offscreen(window: HWND, width: i32, height: i32, ctx: PlacementContext<'_>) {
     let vscreen = virtual_screen();
     let (px, py) = parking_origin(vscreen);
@@ -6321,7 +6558,10 @@ enum SnapAction {
     TryBehindHost,
 }
 
-/// Decide placement action for `technique`; never bounce `InvisibleLayered` or `OffScreen` through `BehindHost`.
+/// Pick `SnapAction` for `technique` from `current_mode`, `is_parked`, `prev_host_rect`, `target_rect`.
+/// CONTRACT: `DirectWindow` -> `PlaceDirectWindow`; `OffScreen` -> Keep/Repark by `is_parked`; DWM-host
+/// techniques: `current_mode == InvisibleLayered` -> `KeepInvisibleLayered`; `current_mode == OffScreen`
+/// without host growth (`prev_host_rect` Some and w or h grew) -> Keep/Repark; else `TryBehindHost`.
 fn decide_snap_action(
     technique: CustomCaptureTechnique,
     current_mode: Option<PlacementMode>,
@@ -6360,7 +6600,9 @@ fn decide_snap_action(
     }
 }
 
-/// Snap `source` according to `technique` and restore focus.
+/// Snap `source` to `target_rect` per `decide_snap_action` and restore foreground after moves.
+/// CONTRACT: `KeepOffScreen` leaves the window untouched; `ReparkOffScreen` stores `the_ask` + `park_offscreen`;
+/// `TryBehindHost` clears `the_ask` on success, else stores `the_ask_for_host` + `park_offscreen`.
 #[allow(clippy::too_many_arguments)]
 fn snap_source(
     source: HWND,
@@ -6419,7 +6661,8 @@ fn wait_for_input_idle_handle(process: HANDLE, timeout_ms: u32) {
 }
 
 fn is_input_idle_now(process: HANDLE) -> bool {
-    // `WAIT_TIMEOUT` means still starting; 0 (idle) or `WAIT_FAILED` (exited/no GUI) means done.
+    // GOTCHA: `WaitForInputIdle(0)` returns `WAIT_TIMEOUT` while the process is still starting / not
+    // idle; 0 (idle) or `WAIT_FAILED` (exited/no GUI) is treated as done.
     let status = unsafe { WaitForInputIdle(process, 0) };
     status != WAIT_TIMEOUT.0
 }
@@ -6433,11 +6676,13 @@ fn open_process_for_idle(pid: u32) -> Option<OwnedHandle> {
         )
     }
     .ok()?;
-    // SAFETY: `process` is uniquely owned and closed on `OwnedHandle` drop.
+    // SAFETY: `process` is a valid owned `HANDLE` from `OpenProcess`; `OwnedHandle::from_raw_handle`
+    // takes ownership and closes it on drop (it is never used again).
     Some(unsafe { OwnedHandle::from_raw_handle(process.0) })
 }
 
-/// Restore previous foreground window (e.g. Explorer) if the spawned app stole focus.
+/// If the current foreground window's pid is in `processes`, bring `previous` back with
+/// `SetForegroundWindow`; no-op for `previous == 0`, invalid/invisible/disabled `previous`, or already foreground.
 fn restore_foreground(previous: isize, processes: &[u32]) {
     if previous == 0 {
         return;
@@ -6481,8 +6726,10 @@ fn should_restore_foreground_on_teardown(
             || dying_pids.contains(&fg_pid_after))
 }
 
-/// Restore previous foreground window when closing/terminating a preview that held foreground,
-/// preventing Windows from auto-raising another window (such as an already-open terminal).
+/// Restore `previous` to the foreground on teardown when a dying preview process held it (prevents
+/// Windows auto-raising another window). CONTRACT: no-op unless `previous != 0`, `dying_pids` non-empty,
+/// `previous` valid/visible/non-iconic, `fg_after != previous`, and either (`fg_before != previous` and
+/// `pid_of(fg_before)` in `dying_pids`) or `pid_of(fg_after)` in `dying_pids` (`should_restore_foreground_on_teardown`).
 fn restore_foreground_on_teardown(previous: isize, fg_before: HWND, dying_pids: &[u32]) {
     if previous == 0 || dying_pids.is_empty() {
         return;
@@ -6519,8 +6766,10 @@ fn restore_foreground_on_teardown(previous: isize, fg_before: HWND, dying_pids: 
     }
 }
 
-/// Take the frame off the window, and keep it out of the taskbar and out of the focus: what the
-/// user asked to see is the program's picture, not its title bar and not its button.
+/// Strip the frame for `CustomWindowMode::Borderless`: clears `WS_CAPTION`, `WS_THICKFRAME`,
+/// `WS_SYSMENU`, `WS_MINIMIZEBOX`, `WS_MAXIMIZEBOX`, `WS_CHILD` from `GWL_STYLE`; adds
+/// `WS_EX_TOOLWINDOW` (keeps it out of the taskbar) and `WS_EX_NOACTIVATE` (keeps focus); applies
+/// `SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE`.
 fn strip_the_frame(window: HWND) {
     let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
     let stripped = style
@@ -6548,7 +6797,8 @@ fn strip_the_frame(window: HWND) {
     };
 }
 
-/// True when `exe` lives under a standard Windows MSIX / AppExecutionAlias `WindowsApps` folder.
+/// True when any normal component of `exe`'s parent directory equals `WindowsApps`
+/// case-insensitively (MSIX / AppExecutionAlias packaged-app layout).
 fn is_packaged_broker_path(exe: &Path) -> bool {
     exe.parent().is_some_and(|dir| {
         dir.components().any(|c| match c {
@@ -6560,7 +6810,9 @@ fn is_packaged_broker_path(exe: &Path) -> bool {
     })
 }
 
-/// Suppress a visible secondary/companion window of `processes`; owned `#32770` dialogs get `WM_CLOSE`.
+/// Suppress a companion window of the preview: a `#32770` dialog whose owner is `keep` gets
+/// `PostMessageW(WM_CLOSE)`; any other visible window not owned by `keep` gets `ShowWindow(SW_HIDE)`;
+/// owned non-dialog windows and `hwnd == keep`/null are left alone.
 fn suppress_companion_window(hwnd: HWND, keep: isize) {
     if hwnd.0 as isize == keep || hwnd.0.is_null() {
         return;
@@ -6568,8 +6820,8 @@ fn suppress_companion_window(hwnd: HWND, keep: isize) {
     let owner_hwnd = unsafe { GetWindow(hwnd, GW_OWNER) }
         .ok()
         .filter(|o| !o.0.is_null());
-    // Never SW_HIDE an owned #32770 modal dialog: hiding leaves `source` WS_DISABLED
-    // (white/frozen + Windows ding). Dismiss via WM_CLOSE instead.
+    // GOTCHA: never SW_HIDE a `#32770` dialog owned by `keep` (the source): hiding a modal dialog
+    // leaves its owner WS_DISABLED (white/frozen + Windows ding); dismiss it with WM_CLOSE instead.
     let owned_by_keep = owner_hwnd.is_some_and(|o| o.0 as isize == keep);
     if owned_by_keep && is_dialog_class(hwnd) {
         let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -6580,13 +6832,18 @@ fn suppress_companion_window(hwnd: HWND, keep: isize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnershipMode {
-    /// Discovery phase: match `owned_pids` first; allow image-name fallback only for brokered apps.
+    /// Discovery phase: `owned_pids` first (`DiscoveryMatch::TreeOrJob`); when
+    /// `allow_image_fallback` (broker road), also matches same-exe PIDs via `belongs_to_preview` and
+    /// new PIDs under the preset's safe install dir (`full_path_matches_install_dir`).
     Discover { allow_image_fallback: bool },
-    /// Post-adoption phase: match strictly `owned_pids`, never by image name.
+    /// Post-adoption phase: `owned_pids` only; no image-name or install-dir fallback.
     OwnedOnly,
 }
 
-/// Pure ownership predicate deciding if `pid` belongs to the active preview.
+/// Pure ownership predicate: false for `pid == 0`; true if `pid` is in `owned_pids`; else only in
+/// `OwnershipMode::Discover { allow_image_fallback: true }` when `launch_exe` is non-empty and
+/// `image_name == Some(launch_exe)`, true when `processes_before` contains `pid` or
+/// `process_creation_time >= launch_filetime - PROCESS_TIME_SLACK_100NS` (2 s in 100 ns FILETIME ticks).
 #[allow(clippy::too_many_arguments)]
 fn belongs_to_preview(
     pid: u32,
@@ -6701,13 +6958,13 @@ fn discovery_processes(launch: &Launch) -> Vec<u32> {
     found
 }
 
-/// The launched tree, walked only as far as the preset's `Child Processes` row allows.
+/// Launched pid plus descendants walked to `launch.child_scope.depth()` via `process_tree_to`.
 fn discovery_tree(launch: &Launch) -> Vec<u32> {
     process_tree_to(launch.pid, launch.child_scope.depth())
 }
 
-/// The job's own members — which are processes the preset asked for only where it asked for
-/// children at all.
+/// Active Job Object PIDs (`active_job_pids(launch.id)`); empty when
+/// `launch.child_scope == CustomChildScope::Disabled` (no job PID discovery).
 fn discovery_job_pids(launch: &Launch) -> Vec<u32> {
     if launch.child_scope == CustomChildScope::Disabled {
         return Vec::new();
@@ -6731,13 +6988,10 @@ fn refresh_job_pids(launch: &Launch, processes: &mut Vec<u32>) -> Vec<u32> {
     job_pids
 }
 
-/// Whether a pid the launched tree never yielded may still be adopted: the preset asked for the
-/// broker road, and the launcher has either exited or had its grace.
-///
-/// **Off unless the preset asks for it.** A packaged program (Windows 11's Paint) is begun by an
-/// activator that hands the file to a pid this app never started, and a Squirrel/Velopack or NSIS
-/// stub exits as soon as it has begun the real program — so the road exists, it is just not one a
-/// preview takes without being told to, because the pid it adopts is one the user never named.
+/// CONTRACT: true iff `launch.broker_fallback` and (launcher exited or `launched_at.elapsed() >= grace`);
+/// grace is `Duration::ZERO` for `packaged_broker`, else `BROKER_FALLBACK_GRACE` (150 ms).
+/// WHY opt-in: packaged apps (e.g. Windows 11 Paint) are handed off by an activator pid, and
+/// Squirrel/Velopack/NSIS stubs exit once the real program starts; the adopted pid was never named by the user.
 fn broker_fallback_allowed(launch: &Launch) -> bool {
     if !launch.broker_fallback {
         return false;
@@ -6796,7 +7050,8 @@ fn nt_get_next_thread_fn() -> Option<NtGetNextThreadFn> {
     *FN.get_or_init(|| unsafe {
         let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
         let proc = GetProcAddress(ntdll, PCSTR(c"NtGetNextThread".as_ptr().cast()))?;
-        // SAFETY: `NtGetNextThread` exported by ntdll.dll matches `NtGetNextThreadFn` ABI.
+        // SAFETY: `NtGetNextThread` exported by ntdll.dll has signature
+        // `NTSTATUS(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, PHANDLE)`, matching `NtGetNextThreadFn`.
         Some(std::mem::transmute::<
             unsafe extern "system" fn() -> isize,
             NtGetNextThreadFn,
@@ -6892,10 +7147,10 @@ impl PreCloakTracker {
         requested_capture: CustomCaptureTechnique,
         sibling_windows: CustomSiblingWindows,
     ) -> Self {
-        // **Two things have to be true before a window is cloaked from the outside**: the preset
-        // asked for it (`Sibling Windows` is not `Disabled`) and the technique can survive it. A
-        // window that is meant to stand on screen is the one a stray cloak kills outright, which
-        // is why `DirectWindow` keeps its carve-out whatever the preset says.
+        // CONTRACT: `enabled = sibling_windows.cloaks() && requested_capture != CustomCaptureTechnique::DirectWindow`.
+        // WHY: `Cloak`/`CloakAndHide` ask for pre-cloak, but `DirectWindow` shows the window itself
+        // (no DWM host/thumbnail), so a stray cloak kills the preview; the carve-out applies even
+        // when the preset asks.
         Self {
             enabled: sibling_windows.cloaks()
                 && requested_capture != CustomCaptureTechnique::DirectWindow,
@@ -6939,8 +7194,10 @@ impl Drop for PreCloakTracker {
     }
 }
 
-/// Pre-attaches `custom_preview_hook.dll` onto 64-bit `PreviewJob` child processes during
-/// discovery so stub-spawned grandchildren are hooked & cloaked before `CreateWindowExW` runs.
+/// Pre-attaches `custom_preview_hook.dll` into 64-bit `PreviewJob` child processes during discovery
+/// (skips pid 0, `launch.pid`, own pid, WOW64) so stub-spawned grandchildren are hooked and cloaked
+/// before creating windows. Holds at most one `pre_hook` session. GOTCHA: first attempt per child is a
+/// tight 60 ms enum/attach retry; later polls do one single-pass enum/attach and log non-87 errors once per `(pid, tid, err)`.
 struct JobChildPreHook {
     enabled: bool,
     dll_missing: bool,
@@ -6956,9 +7213,10 @@ struct JobChildPreHook {
 
 impl JobChildPreHook {
     fn new(launch: &Launch, effective_capture: CustomCaptureTechnique) -> Self {
-        // **The gate on writing this app's DLL into another process.** A job child is a pid this
-        // app never began, so the pre-attach is a `Child Processes` question and not only a
-        // capture-technique one: a preset that asked for the launched pid alone gets no injector.
+        // CONTRACT: `enabled = (requested_capture == InProcessHook || uses_hook_enforcement(placement)) && child_scope != Disabled`.
+        // WHY: a job child is a pid this app never began, so pre-attaching this app's DLL is a
+        // `Child Processes` question as well as a capture/placement one; `Disabled` gets no injector.
+        // `desired_capture` stays `InProcessHook` when requested, else `effective_capture`.
         let wants_hook = (launch.requested_capture == CustomCaptureTechnique::InProcessHook
             || uses_hook_enforcement(launch.placement))
             && launch.child_scope != CustomChildScope::Disabled;
@@ -7130,7 +7388,7 @@ impl JobChildPreHook {
                     );
                 }
                 Err((stage, err)) => {
-                    // err=87 (`ERROR_INVALID_PARAMETER`) means USER32 is not initialized yet; retry next tick.
+                    // GOTCHA: err=87 (`ERROR_INVALID_PARAMETER`) = USER32 not initialized yet; skip logging (retried next poll).
                     if err != 87 && self.logged_errs.insert((pid, tid, err)) {
                         cp_trace!(
                             "pre_attach_job_child: err id={} pid={} tid={} stage={} err={}",
@@ -7186,7 +7444,10 @@ impl Drop for JobChildPreHook {
     }
 }
 
-/// Owned PID set after adoption: launched tree union active job PIDs union adopted brokered tree (only if newly spawned).
+/// Owned PID set after adoption: deduped union of `process_tree_to(launch_pid, depth)` (depth =
+/// `child_scope.depth()`), `discovery_job_pids(launch)` (empty when `Disabled`), and, when
+/// `source_is_new && source_pid != 0 && depth != CustomChildDepth::LaunchedOnly`,
+/// `process_tree_to(source_pid, depth)` (adopted broker tree); excludes pid 0 and own pid.
 fn owned_pids_for(
     launch: &Launch,
     launch_pid: u32,
@@ -7214,23 +7475,28 @@ fn owned_pids_for(
     owned
 }
 
-/// One look at the desktop: every window the program has put up since it was begun.
+/// One `EnumWindows` look at the desktop for `launch`: skips `keep`, null hwnds, pid 0,
+/// non-matching pids, and `windows_before`; classifies other windows via `classify_candidate`;
+/// optionally suppresses visible companions (see `hide_others`).
 struct Census<'a> {
     launch: &'a Launch,
     processes: &'a [u32],
     images: &'a mut ProcessImages,
     creation_times: &'a mut HashMap<u32, Option<u64>>,
-    /// The window this app has already adopted, which is the picture and not to be hidden.
+    /// Window already adopted (the picture): never hidden or re-candidated.
     keep: isize,
-    /// Hide visible non-`keep` windows only after `source` is adopted (never during discovery).
+    /// Caller request to hide other visible windows; effective only when also
+    /// `launch.sibling_windows.hides()` (`census` init). Callers pass true only after adoption;
+    /// discovery passes pass false.
     hide_others: bool,
     mode: OwnershipMode,
-    /// Candidate windows ranked by tier (`Main > HiddenOwner > UntitledVisible > ToolWindow`),
-    /// then visibility, then area.
+    /// Candidate windows with `CandidateRank`; `select_best_candidate` takes the max (derived `Ord`:
+    /// tier `Main > HiddenOwner > UntitledVisible > ToolWindow`, then `visible > hidden`, then area).
     candidates: Vec<(CandidateRank, HWND)>,
 }
 
-/// Look at the desktop once, on the terms `Census` states.
+/// Enumerate top-level windows once (`EnumWindows` -> `Census::visit`) and return the populated
+/// `Census`; `hide_others` is gated by `launch.sibling_windows.hides()`.
 fn census<'a>(
     launch: &'a Launch,
     processes: &'a [u32],
@@ -7252,9 +7518,9 @@ fn census<'a>(
         images,
         creation_times,
         keep,
-        // **The preset's `Sibling Windows` row, and only where the caller asked at all.** A
-        // caller that says `false` (every discovery pass) still hides nothing, and a preset that
-        // says so hides nothing either — the two are one gate because they are one question.
+        // CONTRACT: hide gate = `hide_others && launch.sibling_windows.hides()`:
+        // discovery callers pass `hide_others = false`; `Cloak`/`Disabled` presets have
+        // `hides() == false`; both gates must pass.
         hide_others: hide_others && launch.sibling_windows.hides(),
         mode,
         candidates: Vec::new(),
@@ -7268,15 +7534,16 @@ impl Census<'_> {
         select_best_candidate(&self.candidates)
     }
 
-    /// Whether this look found anything a picture could be drawn in at all, settled or not. The
-    /// distinction matters where the row asks for the newest: a census that has candidates and has
-    /// not settled yet is *about* to answer, and a latch adopted in the meantime is the wrong window.
+    /// True when the look found at least one ranked candidate, regardless of `the_picture()`/settle.
+    /// Hook callers set `the_latch_has_no_say = prefers_the_newest() && has_candidates()`: an unsettled
+    /// census with candidates is about to answer, so a latch would be the wrong window (`select_hook_or_census_candidate`).
     fn has_candidates(&self) -> bool {
         !self.candidates.is_empty()
     }
 
-    /// The picture among what this look found, on the terms the preset's `Picture Window` row names,
-    /// measured against what this launch has watched appear (see `select_the_picture`).
+    /// Winner among this look's candidates: `select_best_candidate` for `Largest`; for
+    /// `NewestComparable` (`mode.prefers_the_newest()`), `select_the_picture` against this thread's
+    /// `SIGHTINGS` (first-seen order + hidden settle); `None` if `SIGHTINGS` is unavailable or not settled.
     fn the_picture(&self) -> Option<(CandidateRank, HWND)> {
         let mode = self.launch.picture_window;
         if !mode.prefers_the_newest() {
@@ -7296,7 +7563,7 @@ impl Census<'_> {
         if owner == 0 || !self.belongs(owner) {
             return;
         }
-        // Not a window the program put up: it was on the desktop before the program was begun.
+        // Pre-existing window (`windows_before`): on the desktop before this launch, never a candidate.
         if self.launch.windows_before.contains(&(hwnd.0 as isize)) {
             return;
         }
@@ -7328,9 +7595,8 @@ impl Census<'_> {
             visible,
             size,
         ) {
-            // **When it was first seen, recorded by the look that first saw it.** The ranking is a
-            // separate question (see `select_the_picture`); this is the one fact a single look at the
-            // desktop cannot answer, kept by the launch's own record rather than in the rank.
+            // Record first sighting in thread-local `SIGHTINGS` (one worker thread per launch; `note` keeps
+            // the first instant and updates `last_new`); `select_the_picture` reads it, `CandidateRank` stays sighting-agnostic.
             let _ = SIGHTINGS.try_with(|held| held.borrow_mut().note(hwnd));
             self.candidates.push((
                 CandidateRank {
@@ -7359,17 +7625,18 @@ impl Census<'_> {
         .is_some()
     }
 
-    /// Nothing is read out of the census: what it did is the hiding, and what it found is what the
-    /// caller asked for (see `wait_for_a_window`).
+    /// No-op consumer: candidate collection and `suppress_companion_window` already ran in `EnumWindows`; read results before `take`.
     fn take(self) {}
 }
 
 thread_local! {
-    /// Top-level `(event, HWND)` pairs reported by WinEvent hooks on the worker thread.
+    /// Thread-local worker queue of `(event, HWND)` for top-level (`OBJID_WINDOW`, `CHILDID_SELF`)
+    /// CREATE/SHOW/LOCATIONCHANGE WinEvents; `win_event_proc` pushes, `drain_settle_events` / wait loops drain.
     static WINEVENT_EVENTS: RefCell<Vec<(u32, isize)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// RAII guard ensuring `UnhookWinEvent` always runs when a WinEvent hook scope exits.
+/// RAII guard: `Drop` calls `UnhookWinEvent` when the hook is valid and clears this thread's
+/// `WINEVENT_EVENTS`.
 struct WinEventGuard(HWINEVENTHOOK);
 
 impl Drop for WinEventGuard {
@@ -7409,8 +7676,9 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
-/// Pre-position a newly created hidden top-level candidate at `provisional` while still hidden so
-/// apps that ignore `SW_HIDE` and call `ShowWindow(SW_SHOW)` appear directly at target rect.
+/// Pre-position a newly created hidden top-level candidate at `provisional` while hidden
+/// (`SetWindowPos(HWND_BOTTOM)`) so apps that ignore `SW_HIDE` and call `ShowWindow(SW_SHOW)` first
+/// appear at the target rect. No-op if invalid, already visible, owned, or `WS_EX_TOOLWINDOW`.
 fn preposition_hidden_candidate(hwnd: HWND, provisional: (i32, i32, i32, i32)) {
     if !unsafe { IsWindow(hwnd) }.as_bool() || unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return;
@@ -7460,7 +7728,8 @@ fn should_restore_on_teardown(source_is_new: bool, rect: RECT, vscreen: RECT) ->
     !source_is_new && (is_off_screen(&rect, vscreen) || is_at_stage_coord(rect))
 }
 
-/// Immediately stage a newly created or shown top-level candidate at `(STAGE_COORD, STAGE_COORD)`.
+/// Immediately stage a newly created or shown top-level candidate at `(STAGE_COORD, STAGE_COORD)`
+/// with size `(w.max(1), h.max(1))` at `HWND_BOTTOM`; no-op if invalid, owned, or `WS_EX_TOOLWINDOW`.
 fn stage_candidate_offscreen(hwnd: HWND, w: i32, h: i32) {
     if !unsafe { IsWindow(hwnd) }.as_bool() {
         return;
@@ -7488,8 +7757,11 @@ fn stage_candidate_offscreen(hwnd: HWND, w: i32, h: i32) {
     };
 }
 
-/// Non-blocking window discovery for `OffscreenStaged`: never calls `WaitForInputIdle`, stages
-/// candidates at `(STAGE_COORD, STAGE_COORD)` on CREATE/SHOW, adopts hidden candidates after 40ms.
+/// Non-blocking discovery for `OffscreenStaged`: no `WaitForInputIdle`; WinEvent hook
+/// (`CREATE..LOCATIONCHANGE`) + `MsgWaitForMultipleObjectsEx` loop up to `WINDOW_WAIT` (6 s), staging
+/// CREATE/SHOW matches at `STAGE_COORD`. CONTRACT: visible `the_picture` returns at once; hidden one after
+/// 40 ms from the first hidden picture (timer not reset on winner change; `NewestComparable` first waits
+/// `NEWEST_HIDDEN_SETTLE`); tree census first, broker census only if `broker_fallback_allowed`; timeout returns `first_hidden`.
 fn wait_for_a_window_offscreen_staged(
     launch: &Launch,
     effective_capture: CustomCaptureTechnique,
@@ -7774,8 +8046,12 @@ fn placement_ctx_from_want<'a>(
     }
 }
 
-/// Strictly isolated stage -> settle at `(STAGE_COORD, STAGE_COORD)` -> reveal phase for `OffscreenStaged`.
-/// Returns `false` if launch was superseded or `source` was destroyed.
+/// Stage -> settle -> reveal for `OffscreenStaged`. ORDER: save `SOURCE_RESTORE_RECT`; stage at
+/// `STAGE_COORD` (`stage_now`); suppress companions (`census` `OwnedOnly`, `hide_others = true`); settle
+/// up to 550 ms (break after >= 100 ms quiet + answered `WM_NULL` + unchanged rect; skipped when
+/// `stage_refused`); then Branch A (`make_source_invisible` + `place_invisible_layered`) or Branch B DWM
+/// thumbnail (`place_behind_host` else off-screen fallback). CONTRACT: false on superseded launch,
+/// destroyed `source`/vanished target (ends program when current), or `publish_thumbnail` failure; true otherwise.
 #[allow(clippy::too_many_arguments)]
 fn run_offscreen_staged_settle_and_reveal(
     host: HWND,
@@ -7797,7 +8073,8 @@ fn run_offscreen_staged_settle_and_reveal(
         .flatten();
     let vscreen = virtual_screen();
     let initial_target = current_target_rect();
-    // Save an on-screen restore rect for reused non-owned windows so teardown never leaves them at STAGE_COORD.
+    // Save restore rect for reused (`!source_is_new`) windows: current on-screen non-stage rect, else
+    // `initial_target`, else 100,100 800x600; `end_the_program` applies it only when `should_restore_on_teardown`.
     let saved_restore = window_rect(source)
         .filter(|r| !is_off_screen(r, vscreen) && !is_at_stage_coord(*r))
         .or_else(|| {
@@ -7874,7 +8151,8 @@ fn run_offscreen_staged_settle_and_reveal(
     };
 
     if was_hidden {
-        // Reveal atomically at `(STAGE_COORD, STAGE_COORD)` so zero pixels ever appear on-screen.
+        // WHY: reveal hidden source via `SetWindowPlacement(rcNormalPosition = stage_workspace_rect, SW_SHOWNOACTIVATE)`
+        // then `stage_now()`; it appears off-screen, never at its saved old coordinates.
         let placement = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             flags: WINDOWPLACEMENT_FLAGS(0),
@@ -7898,7 +8176,8 @@ fn run_offscreen_staged_settle_and_reveal(
         stage_now();
     }
 
-    // Suppress any owned companion windows strictly in `processes`.
+    // Suppress already-visible companion windows of `processes` (OwnedOnly; still gated by
+    // `launch.sibling_windows.hides()` inside `census`); `keep` = `source`.
     census(
         launch,
         processes,
@@ -7912,7 +8191,7 @@ fn run_offscreen_staged_settle_and_reveal(
 
     let _ = drain_settle_events(source, launch, processes);
     let mut staged_expected = window_rect(source);
-    // If app immediately clamped our first move back onto the monitor, don't fight it in a loop.
+    // If the app clamped the first stage move back on-screen, skip the settle loop instead of fighting it each tick.
     let stage_refused = staged_expected.is_some_and(|r| !is_off_screen(&r, vscreen));
 
     let settle_start = Instant::now();
@@ -8004,7 +8283,7 @@ fn run_offscreen_staged_settle_and_reveal(
         }
         return false;
     };
-    // The host is the box grown by the frame the program draws around its picture (see `the_host_for`).
+    // Host rect = box (`box_`) grown by the frame read now (`chrome_now` -> `the_host_for`).
     let chrome = chrome_now(source, window_mode);
     let host_rect = the_host_for(box_, chrome);
     if let Ok(mut slot) = LAST_HOST_RECT.lock() {
@@ -8014,14 +8293,16 @@ fn run_offscreen_staged_settle_and_reveal(
 
     let ctx = placement_ctx_from_want(launch, processes, None, active_hook);
 
-    // Branch A: try `WS_EX_LAYERED` + `LWA_ALPHA = 1` WHILE STILL AT `(STAGE_COORD, STAGE_COORD)`.
+    // Branch A: try `WS_EX_LAYERED` + `LWA_ALPHA = 1` while still at `(STAGE_COORD, STAGE_COORD)`.
+    // On success `place_invisible_layered` moves it onto `host_rect` and records InvisibleLayered;
+    // on failure fall through to Branch B.
     if make_source_invisible(source.0 as isize) {
         *state.invisible_layered = true;
         SOURCE_INVISIBLE_LAYERED.store(true, Ordering::SeqCst);
         place_invisible_layered(source, host_rect, chrome, window_mode, state.the_ask, ctx);
         if window_rect(source).is_some_and(|r| is_off_screen(&r, vscreen)) {
-            // The ask is the frame the picture is composed from, so the window is put where that
-            // frame — and not the window rect — lands on the host (see `the_ask_for_host`).
+            // GOTCHA: `the_ask` is a visible-frame size (see `the_ask_for_host`), so place the
+            // frame with `behind_host_window_rect((hx, hy, aw, ah), insets)`, not by window rect.
             let (aw, ah) = state.the_ask.unwrap_or((hw, hh));
             let insets = if window_mode == CustomWindowMode::Normal {
                 dwm_frame_insets(source)
@@ -8054,8 +8335,9 @@ fn run_offscreen_staged_settle_and_reveal(
         return true;
     }
 
-    // Branch B: `WS_EX_NOREDIRECTIONBITMAP` GPU/Avalonia/WinUI apps.
-    // 1. Resize while still at `(STAGE_COORD, STAGE_COORD)`.
+    // Branch B: DWM thumbnail path when `make_source_invisible` failed (e.g.
+    // `WS_EX_NOREDIRECTIONBITMAP` GPU/Avalonia/WinUI apps, or `LWA_ALPHA` rejected).
+    // 1. Resize while still at `(STAGE_COORD, STAGE_COORD)` to `behind_host_window_rect(host_rect, insets)`.
     let insets = if window_mode == CustomWindowMode::Normal {
         dwm_frame_insets(source)
     } else {
@@ -8080,8 +8362,9 @@ fn run_offscreen_staged_settle_and_reveal(
         )
     };
 
-    // 2. Size `host`, bind DWM thumbnail, update properties, and SHOW `host` FIRST synchronously
-    // so our opaque topmost host already covers `(hx, hy, hw, hh)` before `source` moves on-screen.
+    // 2. Size `host` at `host_rect`, bind DWM thumbnail (if new), set properties (opacity 255, fVisible);
+    // when that succeeds mark SHOWN/REVEALED and send `WM_THE_PICTURE_IS_READY` synchronously (`host_proc`
+    // -> `ShowWindow(SW_SHOWNOACTIVATE)`) so opaque topmost host covers `host_rect` before `source` moves on-screen.
     let _ = unsafe {
         SetWindowPos(
             host,
@@ -8139,7 +8422,9 @@ fn run_offscreen_staged_settle_and_reveal(
         }
     }
 
-    // 3. Move `source` straight onto real screen behind the already-visible `host`.
+    // 3. Move `source` on-screen behind the shown `host` via `place_behind_host`; if that fails
+    // (app floor larger than host), stay off-screen at `STAGE_COORD` with `the_ask_for_host` (forced
+    // path uses SHM rect + `force_place_window`, no cursor shift) and set `PlacementMode::OffScreen`.
     let mode = if place_behind_host(source, host_rect, window_mode, ctx) {
         PlacementMode::BehindHost
     } else {
@@ -8205,6 +8490,11 @@ const ZORDER_TOPMOST: u8 = 1;
 const ZORDER_KEEP: u8 = 2;
 const HOOK_CONTROL_MSG_NAME: PCWSTR = w!("RhpCustomPreviewHookControl");
 
+/// Cross-process shared memory state for `InProcessHook` / `CustomPlacement::Hook`.
+/// CONTRACT: `#[repr(C)]` layout mirrors `crates/custom-preview-hook/src/lib.rs::HookSharedState`
+/// (56 bytes on x64; `forced_placement` at offset 52, `z_order_mode` at 53; no compile-time
+/// cross-crate check). Header fields (`magic`, `version`, `target_pid`, `uncloak_msg`) are written
+/// once by `HookSharedView::create` before hooks attach; all following fields are cross-process atomics.
 #[repr(C)]
 struct HookSharedState {
     magic: u32,
@@ -8259,14 +8549,18 @@ fn hook_init_for(
     }
 }
 
-/// Shared memory mapping for `InProcessHook` & `CustomPlacement::Hook`; safe to clone across `hide()` and worker thread.
+/// Host view of the `Local\RhpCustomPreviewHook_<pid>` mapping created in `HookSharedView::create`;
+/// shared via `Arc` across `hide()` (`ACTIVE_HOOK_CONTROL`) and the worker thread (not `Clone`).
+/// `_mapping` keeps the mapping alive until `Drop` unmaps `view`; layout XREF `crates/custom-preview-hook/src/lib.rs::HookSharedState`.
 struct HookSharedView {
     _mapping: OwnedHandle,
     view: *mut HookSharedState,
     uncloak_msg: u32,
 }
 
-// SAFETY: `view` points to a process-wide file mapping whose fields are atomics / immutable header.
+// SAFETY: `view` points at this struct's own file mapping (per-pid `Local\RhpCustomPreviewHook_<pid>`),
+// kept alive by `_mapping` until `Drop` unmaps it; header fields are immutable after `create`
+// returns and every mutable field is an atomic, so `&HookSharedView` may cross threads (`Arc`).
 unsafe impl Send for HookSharedView {}
 unsafe impl Sync for HookSharedView {}
 
@@ -8434,8 +8728,9 @@ impl HookSharedView {
         s.rect_locked.store(1, Ordering::Release);
     }
 
-    /// Synchronously cloak via `SendMessageTimeoutW`; `WH_CALLWNDPROC` never sees `PostMessageW`.
-    /// Returns `true` only if `rhp_callwnd_proc` actually handled `CMD_CLOAK` on `hwnd`'s thread.
+    /// Synchronously cloak `hwnd` via `SendMessageTimeoutW(uncloak_msg, CMD_CLOAK)` (50 ms, `SMTO_ABORTIFHUNG`);
+    /// `WH_CALLWNDPROC` never sees `PostMessageW`. CONTRACT: stores `cloak_enabled = 1` first; true only
+    /// when the send succeeded and `hook_hits()` increased (`rhp_callwnd_proc` handled `CMD_CLOAK` on `hwnd`'s thread).
     fn cloak_sync(&self, hwnd: HWND) -> bool {
         self.state().cloak_enabled.store(1, Ordering::Release);
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
@@ -8498,7 +8793,11 @@ impl HookSharedView {
         }
     }
 
-    /// Synchronously ensure subclass installation and snap `hwnd` to locked SHM rect from in-process.
+    /// Synchronously ensure `rhp_subclass_proc` is installed and snap `hwnd` to the locked SHM rect via
+    /// `SendMessageTimeoutW(uncloak_msg, CMD_ENFORCE_NOW)` (100 ms, `SMTO_ABORTIFHUNG`). CONTRACT: stores
+    /// `rect_locked = 1` first; false on `DETACHING` (early, or post-store race -> `clear_locks_for_detach`),
+    /// null/invalid `hwnd`, failed send, or unchanged `hook_hits()`.
+    /// XREF: `crates/custom-preview-hook/src/lib.rs::rhp_callwnd_proc` / `rhp_subclass_proc`.
     fn enforce_now_sync(&self, hwnd: HWND) -> bool {
         if DETACHING.load(Ordering::Acquire) {
             cp_trace!(
@@ -8557,7 +8856,8 @@ impl HookSharedView {
         sent && hits_after > hits_before
     }
 
-    /// Clear cloak + rect and forced-placement locks before promotion moves or restores `hwnd`.
+    /// Zero SHM `cloak_enabled`, `forced_placement`, `rect_locked` so `rhp_subclass_proc` stops enforcing and removes itself on its next non-control message.
+    /// ORDER: runs before `CMD_DETACH`/unhook and before promotion moves or restores the window (XREF `crates/custom-preview-hook/src/lib.rs::rhp_subclass_proc`).
     fn clear_locks_for_detach(&self) {
         let s = self.state();
         s.cloak_enabled.store(0, Ordering::Release);
@@ -8565,7 +8865,8 @@ impl HookSharedView {
         s.rect_locked.store(0, Ordering::Release);
     }
 
-    /// Clear cloak + locks and synchronously remove the in-process subclass hook (`CMD_DETACH`).
+    /// Clear locks, then synchronously send `CMD_DETACH` to `hwnd` (`SendMessageTimeoutW` 100 ms, `SMTO_ABORTIFHUNG`).
+    /// CONTRACT: true only when delivered and `hook_hits()` rose, i.e. the hook proc handled it on `hwnd`'s thread.
     fn detach_sync(&self, hwnd: HWND) -> bool {
         self.clear_locks_for_detach();
         if hwnd.0.is_null() || !unsafe { IsWindow(hwnd) }.as_bool() {
@@ -8596,8 +8897,8 @@ struct InProcessHookSession {
     dll_module: HMODULE,
 }
 
-// SAFETY: `HHOOK` and `HMODULE` are process-wide Win32 handles; `UnhookWindowsHookEx` / `FreeLibrary`
-// are safe to call from the worker thread on teardown.
+// SAFETY: session is moved to the worker thread for teardown only; `HHOOK`/`HMODULE` are process-wide
+// Win32 handles (not thread-affine), and `UnhookWindowsHookEx`/`FreeLibrary` are legal from any thread.
 unsafe impl Send for InProcessHookSession {}
 
 impl InProcessHookSession {
@@ -8639,10 +8940,9 @@ impl InProcessHookSession {
     }
 }
 
-/// Detach every in-process subclass this session installed in `pid` and clear the shared locks
-/// so no new one is installed while the window list is walked. A subclass left installed points
-/// into a DLL the target unmaps when the last hook is removed, so this runs before the hooks are
-/// unhooked and the DLL let go. Answers whether every live window acknowledged.
+/// Clear the SHM locks (no new subclass installs mid-walk), then `SendMessageTimeoutW(CMD_DETACH)` (100 ms, `SMTO_ABORTIFHUNG`) to every top-level window of `pid` (`EnumWindows`).
+/// CONTRACT: true when `pid == 0`/own pid, or when every target received the message (a window destroyed mid-send counts as detached).
+/// GOTCHA: false can leave a subclass installed in a live thread, which points into this DLL; `Drop for InProcessHookSession` then keeps hooks + DLL loaded instead of unmapping its code.
 fn detach_hook_subclasses(pid: u32, view: &HookSharedView) -> bool {
     view.clear_locks_for_detach();
     if pid == 0 || pid == std::process::id() {
@@ -8703,8 +9003,8 @@ impl Drop for InProcessHookSession {
             }
         }
         if !subclasses_detached {
-            // A live window's thread did not acknowledge `CMD_DETACH`: keeping the hooks and the
-            // DLL loaded keeps its stale subclass pointing at mapped code rather than freed memory.
+            // GOTCHA: a live window's thread did not ack `CMD_DETACH`; returning early keeps the hooks and
+            // the DLL loaded so its stale subclass still points at mapped code, not freed memory.
             cp_trace!(
                 "hook_detach: subclass not confirmed removed pid={} keeping hooks and dll loaded",
                 self.pid
@@ -8725,18 +9025,14 @@ impl Drop for InProcessHookSession {
     }
 }
 
-/// The hook DLL this build would load, if the machine has one (see [`crate::paths::hook_dll`]).
-///
-/// It is the path module's search rather than this one's, because the configuration asks the same
-/// question about the same file: a preset's `Placement` row reads whether the hook can be used, and
-/// a fresh preset's default is the hook where it can be. One search, so "the DLL is there" cannot
-/// mean two things in two places.
+/// Hook DLL path from `crate::paths::hook_dll` (one search: exe dir, parent dir, user folder); `None` when no candidate `is_file()`.
+/// WHY delegate: `CustomPlacement::default_on_this_machine` (`src/config/config/custom_presets.rs`) and the settings editor ask the same file-exists question; one search keeps "DLL present" consistent.
 fn find_hook_dll() -> Option<PathBuf> {
     crate::paths::hook_dll()
 }
 
-/// Whether a launch would find the hook DLL, read once for the preset editor's Capture Technique
-/// row. The DLL does not move while this app runs, and a hover searches for it again anyway.
+/// `OnceLock` cache of `find_hook_dll().is_some()` for the settings editor's `hook_dll` flag (`src/ui/custom_preview_settings.rs::capture_technique_choice`, `placement_choice`).
+/// GOTCHA: first call wins for the process lifetime; `load_hook_dll` re-runs `crate::paths::hook_dll()` per launch/attach and can disagree if the DLL appears or vanishes mid-run.
 pub(crate) fn hook_dll_present() -> bool {
     *HOOK_DLL_PRESENT.get_or_init(|| find_hook_dll().is_some())
 }
@@ -8748,7 +9044,7 @@ fn hook_procs_from_module(hmod: HMODULE) -> Option<(HOOKPROC, HOOKPROC)> {
     let cwp_raw = unsafe { GetProcAddress(hmod, PCSTR(c"rhp_callwnd_proc".as_ptr().cast())) };
     match (cbt_raw, cwp_raw) {
         (Some(cbt_fn), Some(cwp_fn)) => {
-            // SAFETY: Both exported functions match Win32 `HOOKPROC` (`extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT`).
+            // SAFETY: `rhp_cbt_proc` and `rhp_callwnd_proc` (`crates/custom-preview-hook/src/lib.rs`) are `unsafe extern "system" fn(i32, usize, isize) -> isize`, ABI-identical to Win32 `HOOKPROC`.
             let cbt_proc: HOOKPROC = Some(unsafe {
                 std::mem::transmute::<
                     unsafe extern "system" fn() -> isize,
@@ -8835,7 +9131,8 @@ fn try_attach_thread_hooks_result(
     }
 }
 
-/// Attach a hook session directly onto `(pid, tid)` for child/brokered processes or late threads.
+/// Create a hook session on `(pid, tid)` for a child/brokered PID, or for a hook-enforced source whose launch session is absent (`run_it` call site).
+/// CONTRACT: `None` when `pid`/`tid` is 0, the target is WOW64, or DLL load / SHM map / `WH_CBT`+`WH_CALLWNDPROC` attach fails; a module loaded before the failure is released with `FreeLibrary`.
 fn attach_dynamic_hook_session(
     pid: u32,
     tid: u32,
@@ -8901,8 +9198,8 @@ fn attach_dynamic_hook_session(
 
 const IN_PROCESS_HOOK_SHOW_CMD: u16 = SW_HIDE.0 as u16;
 
-/// What `launch_with_hook` answers: the spawned process handle, its pid and starting thread, the
-/// hook session when the DLL attached, and the per-preview job that owns the process.
+/// `launch_with_hook` result: `(process, pid, tid, session, job)`.
+/// CONTRACT: `tid` is 0 in the no-DLL fallback (`launch` does not report it) and the real initial thread id otherwise; `session` is `Some` only when the DLL loaded, SHM mapped and both hooks attached on `pid`/`tid` (WOW64 gets `None`); `job` is `PreviewJob` with `KILL_ON_JOB_CLOSE`.
 type HookedLaunch = (
     OwnedHandle,
     u32,
@@ -8911,9 +9208,8 @@ type HookedLaunch = (
     Option<PreviewJob>,
 );
 
-/// Spawn target with `CREATE_SUSPENDED | CREATE_NO_WINDOW`, initialize per-PID shared memory,
-/// and attach `WH_CBT` + `WH_CALLWNDPROC` before/immediately after `ResumeThread`. Falls back to `None` session
-/// if DLL is missing or hook cannot attach.
+/// Spawn with `CREATE_SUSPENDED | CREATE_NO_WINDOW` (`preview_creation_flags(true)`), `SW_HIDE` startup, inheritable NUL stdio (when `open_inheritable_nul` succeeds) and exe-dir cwd; assign `PreviewJob` while suspended; map per-PID SHM (`Local\\RhpCustomPreviewHook_<pid>`); try `WH_CBT`+`WH_CALLWNDPROC` on the initial thread pre-resume, then post-resume retry.
+/// CONTRACT: `None` only when `CreateProcessW` (or fallback `launch`) fails; missing DLL falls back to `launch` (`InProcessHook` -> `InvisibleLayered`, `tid == 0`); WOW64 target resumes unhooked; hook attach failure leaves the process running with `session == None`.
 fn launch_with_hook(
     exe: &str,
     arguments: &str,
@@ -8991,8 +9287,7 @@ fn launch_with_hook(
     let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess.0) };
     let pid = pi.dwProcessId;
     let tid = pi.dwThreadId;
-    // The per-preview job is assigned while the target is still suspended, before `ResumeThread`
-    // lets it run: everything it starts is born inside the job and crash cleanup reaches it.
+    // ORDER: `PreviewJob::create_and_assign(pid)` runs while the target is still suspended (before any `ResumeThread`), so it and everything it starts are in the job; `KILL_ON_JOB_CLOSE` reaps the tree if the host crashes; `PreviewJob::detach` clears the flag on promote.
     let job = PreviewJob::create_and_assign(pid);
     let wow64 = process_is_wow64(HANDLE(process.as_raw_handle()));
     cp_trace!(
@@ -9022,9 +9317,10 @@ fn launch_with_hook(
     let uncloak_msg = unsafe { RegisterWindowMessageW(HOOK_CONTROL_MSG_NAME) };
     let view = HookSharedView::create(pid, init, uncloak_msg).map(Arc::new);
 
-    // Attempt hook install before `ResumeThread`; if Win11 rejects a suspended thread before
-    // `W32THREAD` init (`ERROR_INVALID_THREAD_ID`), spin-yield 30ms (sub-0.1ms attach; avoids
-    // 15.6ms timer-tick sleep) then sleep(1ms) up to 200ms.
+    // Hook install is attempted before `ResumeThread`; Win11 can reject a suspended thread before its
+    // `W32THREAD` init, so if the pre-resume attach failed, retry after `ResumeThread` until 200 ms:
+    // `yield_now` for the first 30 ms (attach succeeds sub-ms once the thread runs; avoids ~15.6 ms
+    // timer-tick sleep), then 1 ms sleeps; stops early if the process exits.
     let mut hooks = if view.is_some() {
         match try_attach_thread_hooks_result(hmod, cbt_proc, cwp_proc, tid) {
             Ok((cbt, cwp)) => {
@@ -9120,7 +9416,8 @@ fn launch_with_hook(
     Some((process, pid, tid, session, job))
 }
 
-/// Validate a `captured_hwnd` candidate: live, non-blocked owner, non-toolwindow, and titled or >= 64x64.
+/// Validate SHM-latched `captured_hwnd`; returns `(area, titled, hwnd)`.
+/// CONTRACT: rejects non-window, blocking owner (`owner_is_blocking`), `WS_EX_TOOLWINDOW`, hidden strips (`!visible && size.a_strip`, min side < `THE_SMALLEST_SIDE` = 64), and untitled windows with area < `THE_SMALLEST_PICTURE` (64*64 px2).
 fn validate_captured_hwnd(hwnd: HWND) -> Option<(i64, bool, HWND)> {
     if !unsafe { IsWindow(hwnd) }.as_bool() {
         return None;
@@ -9143,8 +9440,8 @@ fn validate_captured_hwnd(hwnd: HWND) -> Option<(i64, bool, HWND)> {
     };
     let titled = unsafe { GetWindowTextLengthW(hwnd) } > 0;
     let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    // The rule a census candidate is held to, and the letter of it: a titled window that has never
-    // been seen and is a strip is a tooltip rather than a picture (see `THE_SMALLEST_SIDE`).
+    // GOTCHA: hidden strip reject (`!visible && a_strip`, min side < `THE_SMALLEST_SIDE` = 64) mirrors `classify_candidate`'s `a_strip`;
+    // without it VLC's titled 136x39 tooltip (5304 px2 >= `THE_SMALLEST_PICTURE`) passes as a picture.
     if !visible && size.a_strip {
         return None;
     }
@@ -9162,12 +9459,13 @@ fn select_hook_or_census_candidate(
     hidden_settle: Duration,
     the_latch_has_no_say: bool,
 ) -> Option<HWND> {
-    // **The hook's latched handle is a guess at the picture, not the picture.** It is whatever the
-    // DLL saw first — the first window whose `WM_WINDOWPOSCHANGING` carried `SWP_SHOWWINDOW`, or one
-    // 64 pixels across with a caption — which for a program that makes a helper before its document
-    // is the helper. Where the preset asks for the window made last and the census found candidates
-    // of its own, the census is what answers; the latch is left for a look that found nothing it
-    // could classify.
+    // WHY: the hook latch (`captured_hwnd`) is the first qualifying window `rhp_callwnd_proc` saw (CAS from 0;
+    // `WM_SHOWWINDOW` wparam != 0, `WINDOWPOS` `SWP_SHOWWINDOW`, or `cx/cy >= 64` + `WS_CAPTION`, only while cloaked or `FORCED_HOOK`),
+    // so a helper born before the document wins it (XREF `crates/custom-preview-hook/src/lib.rs::rhp_callwnd_proc`).
+    // CONTRACT: `the_latch_has_no_say` forces `valid_captured = None` (callers pass `picture_window.prefers_the_newest() && census.has_candidates()`).
+    // Visible `best`: latch wins only when titled and `cap_area > rank.area`. Hidden `best`: larger area wins (census if `rank.area > cap_area`;
+    // latch only when `cap_area >= THE_SMALLEST_PICTURE`, else `None`); a hidden `best` with no titled latch waits `hidden_settle` from first
+    // sighting (`first_candidate`, overwritten with the latest `best_hwnd`). No `best`: titled latch answers only when `cap_area >= THE_SMALLEST_PICTURE`.
     let valid_captured = if the_latch_has_no_say {
         None
     } else {
@@ -9207,8 +9505,8 @@ fn select_hook_or_census_candidate(
     }
 }
 
-/// Fast discovery for `InProcessHook`: validates `session.captured_hwnd` alongside `census` and
-/// prefers a larger titled main window in `processes` when one exists.
+/// Window discovery for `InProcessHook`: poll every 5 ms up to `WINDOW_WAIT` (6 s) over `discovery_processes` (`TREE_POLL` 200 ms refresh), using broker image fallback only when `best` is `None` and `broker_fallback_allowed(launch)`.
+/// CONTRACT: each look validates `session.view.captured_hwnd()` and picks with `select_hook_or_census_candidate(..., hidden_settle = 40 ms, the_latch_has_no_say = prefers_the_newest() && looked)`; returns `DiscoveredWindow { hwnd, hook_session: None, pre_cloaked: false }`; on timeout returns `first_candidate` or delegates to `wait_for_a_window(launch, effective_capture)`.
 fn wait_for_a_window_in_process_hook(
     launch: &Launch,
     session: &InProcessHookSession,
@@ -9360,8 +9658,8 @@ fn reveal_in_process_hook(
     if let Ok(mut slot) = LAST_HOST_RECT.lock() {
         *slot = Some(host_rect);
     }
-    // One reading of the frame answers every ask below, so a window that is still being restyled
-    // cannot have the ask land beside the host it was grown from.
+    // WHY: one `chrome_now` reading feeds every `the_ask_for_host` below; re-reading mid-reveal could split
+    // host rect and ask (a restyling window reports its caption a tick late).
     let chrome = chrome_now(source, window_mode);
     let ctx = placement_ctx_from_want(launch, processes, None, Some(&session.view));
     cp_trace!(
@@ -9375,7 +9673,8 @@ fn reveal_in_process_hook(
         ctx.forced,
         session.view.is_cloaked()
     );
-    // Late-hooked fallback (`hook_hits == 0`): source is not cloaked; use InvisibleLayered if active.
+    // Late-hooked fallback: `hook_hits() == 0` means `rhp_callwnd_proc`/subclass handled nothing on any hooked thread; when `*state.invisible_layered` is set,
+    // place via `place_invisible_layered` (clears SHM `cloak_enabled`, uncloaks `pre_cloaked`, restores foreground, records `PlacementMode::InvisibleLayered`).
     if session.view.hook_hits() == 0 && *state.invisible_layered {
         session
             .view
@@ -9415,7 +9714,8 @@ fn reveal_in_process_hook(
     };
     let (wx, wy, ww, wh) = behind_host_window_rect(host_rect, insets);
 
-    // Stage & size at `(STAGE_COORD, STAGE_COORD)` while cloaked before moving anything on-screen.
+    // ORDER: write SHM rect `(STAGE_COORD, STAGE_COORD, ww, wh)` and cloak (`cloak_sync`; failure ignored) before any on-screen move;
+    // stage via `force_place_window` (forced) or `SetWindowPlacement` + `SetWindowPos(HWND_BOTTOM)`.
     session.view.set_rect(STAGE_COORD, STAGE_COORD, ww, wh);
     if !session.view.is_cloaked() {
         let _ = session.view.cloak_sync(source);
@@ -9465,7 +9765,8 @@ fn reveal_in_process_hook(
         let _ = unsafe { ShowWindow(source, SW_SHOWNOACTIVATE) };
     }
 
-    // Check fit using off-screen dimensions so `source` never touches the monitor before `host`.
+    // Fit check on the staged (still off-screen) window: visible frame <= host + `ALIGN_TOLERANCE * 2` in each dimension, shown, not zoomed/iconic;
+    // keeps `source` off-monitor until `host` is composed.
     let stage_vis = visible_frame_rect(source);
     let stage_win = window_rect(source);
     let stage_shown = unsafe { IsWindowVisible(source) }.as_bool();
@@ -9535,7 +9836,8 @@ fn reveal_in_process_hook(
         }
     }
 
-    // Size `host`, register thumbnail, and show opaque topmost `host` FIRST.
+    // ORDER: size `host`; register DWM thumbnail (if new) and `DwmUpdateThumbnailProperties` (opacity 255, `fVisible`); then send
+    // `WM_THE_PICTURE_IS_READY` so `host_proc` shows topmost `host` with `SW_SHOWNOACTIVATE`; all before `DwmFlush` and any move/uncloak of `source`.
     if *state.box_of_the_host != Some(host_rect) {
         let host_ok = unsafe {
             SetWindowPos(
@@ -9644,7 +9946,7 @@ fn reveal_in_process_hook(
         }
     }
 
-    // Wait for DWM to physically composite opaque `host` on screen before moving/uncloaking `source`.
+    // ORDER: `DwmFlush` before moving/uncloaking `source` so DWM has composited the opaque topmost `host` first.
     let _ = unsafe { DwmFlush() };
 
     let mode = if fits_host {
@@ -9875,8 +10177,9 @@ fn run_in_process_hook_settle_and_reveal(
         }
     }
 
-    // Confirm hook actually ran on `source`'s thread; if late-hooked / secondary-thread UI,
-    // attempt one synchronous cloak, else degrade immediately to InvisibleLayered or OffScreen.
+    // Confirm the hook ran for `source`: `hook_hits() == 0` means `rhp_callwnd_proc`/subclass handled nothing, and `cloak_sync(source)` returns
+    // false when `source`'s thread is not hooked (late-hooked / secondary-thread UI). Degrade: `make_source_invisible` (InvisibleLayered)
+    // if it succeeds, else `push_offscreen` (OffScreen) when on-screen; `SOURCE_INVISIBLE_LAYERED` mirrors `state.invisible_layered`.
     if session.view.hook_hits() == 0 && !session.view.cloak_sync(source) {
         let ok = make_source_invisible(source.0 as isize);
         *state.invisible_layered = ok;
@@ -9903,7 +10206,10 @@ fn run_in_process_hook_settle_and_reveal(
     )
     .take();
 
-    // Settle while `source` is cloaked (`DWMWA_CLOAK = 1`) and rect-locked at `(STAGE_COORD, STAGE_COORD)`.
+    // Settle loop (deadline 500 ms, 10 ms poll) while `source` is cloaked (`DWMWA_CLOAK = 1` via SHM `cloak_enabled`) and rect-locked at `(STAGE_COORD, STAGE_COORD, ww, wh)`.
+    // CONTRACT: each tick rewrites SHM `ww/wh` from `behind_host_window_rect(the_host_for(box, chrome_now(...)), insets)`; rect change / zoomed
+    // (forced) / hook snap mismatch -> `enforce_now_sync` (hook_mode) and `SetWindowPos(... SWP_NOSENDCHANGING)` (forced), resetting `last_change`;
+    // breaks "stable" when >= 100 ms unchanged, `WM_NULL` is answered and rect still matches; false on superseded/destroyed/want cleared.
     let settle_start = Instant::now();
     let settle_deadline = settle_start + Duration::from_millis(500);
     let mut last_rect = window_rect(source);
@@ -10055,8 +10361,8 @@ fn run_in_process_hook_settle_and_reveal(
         }
         return false;
     };
-    // The host is the box grown by the frame, and the reveal places the program's window so that
-    // frame lands on it (see `the_host_for` and `reveal_in_process_hook`).
+    // `host_rect` = `the_host_for(box_, chrome_now(...))` (visible frame = box grown by frame); `reveal_in_process_hook` places the
+    // program window so its visible frame lands on it (XREF `the_host_for`, `the_ask_for_host`, `behind_host_window_rect`).
     let host_rect = the_host_for(box_, chrome_now(source, window_mode));
     reveal_in_process_hook(
         host,
@@ -10071,8 +10377,8 @@ fn run_in_process_hook_settle_and_reveal(
     true
 }
 
-/// The program's window, waited for within [`WINDOW_WAIT`] via out-of-context WinEvent hook
-/// (`EVENT_OBJECT_CREATE`..`EVENT_OBJECT_SHOW`) with a 5ms `MsgWaitForMultipleObjectsEx` fallback.
+/// Discovery without a live hook session: waits up to `WINDOW_WAIT` (6 s) via out-of-context WinEvent hook (`EVENT_OBJECT_CREATE`..`EVENT_OBJECT_SHOW`, `WINEVENT_SKIPOWNPROCESS`) and a `MsgWaitForMultipleObjectsEx` loop.
+/// CONTRACT: pump timeout = `min(deadline remaining, pre_hook.wait_cap_ms(launch))`: 1 ms while `JobChildPreHook` is enabled without a session and `launched_at` < 150 ms, else 5 ms; `check_now` each iteration; `TREE_POLL` 200 ms tree refresh; `JobChildPreHook::poll` pre-attaches the hook DLL to job children.
 fn wait_for_a_window(
     launch: &Launch,
     effective_capture: CustomCaptureTechnique,
@@ -10117,7 +10423,9 @@ fn wait_for_a_window(
      -> Option<HWND> {
         let valid_captured = pre_hook.captured_hwnd().and_then(validate_captured_hwnd);
 
-        // Pass 1: ALWAYS check process_tree(launch.pid) + job PIDs first; never adopt sibling PIDs when tree/job has a window.
+        // Pass 1: census over `processes` only (`allow_image_fallback: false` -> `discovery_match_for_pid` matches `processes` = tree + job PIDs).
+        // Non-hook path: visible best returns immediately; hidden best waits `wait_for_input_idle_handle` 250 ms then re-censuses.
+        // Hook path: `select_hook_or_census_candidate`; a hidden candidate still in its 40 ms settle returns None and falls through to Pass 2 (not a hard tree/job-has-a-window gate).
         let tree_only = OwnershipMode::Discover {
             allow_image_fallback: false,
         };
@@ -10169,8 +10477,8 @@ fn wait_for_a_window(
             return chosen;
         }
 
-        // Pass 2: Brokered/packaged app + same-install-dir stub fallback ONLY when tree/job has
-        // no window AND launcher exited or grace elapsed.
+        // Pass 2: reached only when Pass 1 returned no window and `broker_fallback_allowed(launch)` (preset `broker_fallback` && (launcher exited || elapsed >= grace; grace 0 for packaged broker, else `BROKER_FALLBACK_GRACE` 150 ms)).
+        // Census with `allow_image_fallback: true` adds same-image-name PIDs (`belongs_to_preview`) and new PIDs whose exe is inside the safe install dir.
         if !fallback_allowed(launch) {
             return None;
         }
@@ -10384,7 +10692,7 @@ fn filetime_to_u64(ft: FILETIME) -> u64 {
 }
 
 fn current_filetime_u64() -> u64 {
-    // Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks.
+    // UNIT: 100 ns ticks between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01) = 134774 days * 86400 s * 10^7.
     const WINDOWS_EPOCH_OFFSET_100NS: u64 = 116_444_736_000_000_000;
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -10421,20 +10729,17 @@ unsafe fn process_creation_time(pid: u32) -> Option<u64> {
     ok.then(|| filetime_to_u64(created))
 }
 
-/// The process and everything it started, as deep as the machine's own parent links go.
+/// Process tree rooted at `pid` to `CustomChildDepth::WholeTree` (bounded by `THE_LOOKUPS` = 8 `children_of` lookups).
 ///
-/// A program that hands its file to a process of its own — a launcher and the window it puts up,
-/// a viewer and its renderer — is a program whose window is not the one the launched id owns, and
-/// the tree is what finds it.
+/// WHY: a launcher/viewer that hands its file to another process (launcher + its window, viewer + renderer) puts the picture under a pid the launched id does not own; this walk finds it.
 fn process_tree(pid: u32) -> Vec<u32> {
     process_tree_to(pid, CustomChildDepth::WholeTree)
 }
 
-/// The same walk, to the depth a preset's `Child Processes` row asks for.
+/// Process tree rooted at `pid`, limited by `depth`; `pid == 0` -> empty, `LaunchedOnly` -> `[pid]`.
 ///
-/// **`LaunchedOnly` is the whole of the gate on discovery**: no pid past the launched one is
-/// returned, so `discovery_processes`, `owned_pids_for` and the teardown sweeps — every reader of
-/// this walk — are bounded by it without knowing it exists.
+/// INVARIANT: `LaunchedOnly` is the gate: `process_tree_to(_, LaunchedOnly)` returns `[pid]`, so `discovery_processes`, `owned_pids_for` and teardown sweeps that pass `child_scope.depth()` never see a pid past `pid`; `owned_pids_for` also skips the adopted-source tree when depth is `LaunchedOnly`. `OneLevel` = `[pid]` + direct children; `WholeTree` widens via the 8-lookup BFS.
+/// XREF: `src/app/engine_processes.rs::children_of` (parent links from a snapshot; no creation-time filtering).
 fn process_tree_to(pid: u32, depth: CustomChildDepth) -> Vec<u32> {
     if pid == 0 {
         return Vec::new();
@@ -10442,8 +10747,7 @@ fn process_tree_to(pid: u32, depth: CustomChildDepth) -> Vec<u32> {
     if depth == CustomChildDepth::LaunchedOnly {
         return vec![pid];
     }
-    /// How many processes are looked up: a tree is a handful, and a bound keeps a snapshot walk
-    /// that cannot end a walk that does.
+    /// Cap on `children_of` calls (one per expanded pid): the BFS expands at most 8 pids; children discovered by the 8th lookup stay in the result unexpanded.
     const THE_LOOKUPS: usize = 8;
 
     let mut found = vec![pid];
@@ -10458,8 +10762,7 @@ fn process_tree_to(pid: u32, depth: CustomChildDepth) -> Vec<u32> {
                 found.push(child);
             }
         }
-        // One level is the launched pid and what it started directly, which is the first pass of
-        // this loop and nothing after it.
+        // OneLevel: break after the first pass (pid's direct children added); children are not expanded.
         if depth == CustomChildDepth::OneLevel && at >= 1 {
             break;
         }
@@ -10474,14 +10777,14 @@ fn is_dialog_class(hwnd: HWND) -> bool {
     len == 6 && String::from_utf16_lossy(&buf[..len]) == "#32770"
 }
 
-/// The window's process.
+/// Process id owning `window`; 0 when the window has no owner (invalid handle).
 fn pid_of(window: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
     pid
 }
 
-/// Every top-level window on the desktop, as handles a `Send` fact can hold.
+/// All top-level HWNDs as `isize` (`EnumWindows` snapshot for `Launch::windows_before`; avoids `HWND` in `Send` state).
 fn top_level_windows() -> Vec<isize> {
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let found = unsafe { &mut *(lparam.0 as *mut Vec<isize>) };
@@ -10494,7 +10797,7 @@ fn top_level_windows() -> Vec<isize> {
     found
 }
 
-/// Full image path of `pid` (cached once per discovery/launch).
+/// Full image path of `pid` via `process_image_path`, cached in `images` (including `None` failures) for the caller's map lifetime.
 fn image_path_of(pid: u32, images: &mut ProcessImages) -> Option<PathBuf> {
     if let Some(known) = images.get(&pid) {
         return known.clone();
@@ -10509,18 +10812,15 @@ fn image_name_from_path(path: &Path) -> Option<String> {
         .map(|name| name.to_string_lossy().to_lowercase())
 }
 
-/// The image a process is running, as its file name and lowercased, or nothing where the machine
-/// will not say.
-///
-/// Asked once per process per launch: the answer does not change while the process lives, and
-/// every window on the desktop is asked about on every look.
+/// Lowercased image file name of `pid` (via `image_path_of`), or `None` when the machine will not say.
+/// WHY cached: every look visits all top-level windows; a living process's image path does not change.
 fn image_name_of(pid: u32, images: &mut ProcessImages) -> Option<String> {
     image_path_of(pid, images)
         .as_deref()
         .and_then(image_name_from_path)
 }
 
-/// Safety: opens the process for the query alone and closes it again; nothing is dereferenced.
+/// SAFETY: no preconditions; opens `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, queries the Win32 image path, closes the handle; nothing is dereferenced.
 unsafe fn process_image_path(pid: u32) -> Option<PathBuf> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buffer = [0u16; 1024];
@@ -10551,10 +10851,8 @@ mod tests {
         }
     }
 
-    /// **A preset claims a file only when its program resolves on this machine.** The hover
-    /// (`show`) and the cold press routing (`a_preset_claims`) ask the one `the_preset_that_draws`
-    /// predicate, so a preset whose exe is missing falls back to the built-in preview on both
-    /// rather than claiming the file and opening nothing.
+    /// A preset claims a file only when its program resolves on this machine.
+    /// CONTRACT: `show` and `open_fully` call `the_preset_that_draws`, cold-press routing (`src/ui/preview_window/event_loop.rs`) calls `a_preset_claims` (same predicate); a missing exe falls back to the built-in preview instead of claiming the file. Test drives `the_preset_that_draws_with` with an injected resolver.
     #[test]
     fn a_preset_claims_only_when_its_program_resolves() {
         let mut preset = CustomPreset::named("Art");
@@ -10818,7 +11116,7 @@ mod tests {
         };
         assert!(is_aligned_behind_host(exact_visible, host));
 
-        // Smaller contained window and up to 4px DPI rounding tolerance still aligned.
+        // INVARIANT: any positive-size rect contained in host passes; `ALIGN_TOLERANCE` = 4 px slack on each edge (next case: exactly 4 px outside host each side).
         let smaller_contained = RECT {
             left: 220,
             top: 140,
@@ -10835,7 +11133,7 @@ mod tests {
         };
         assert!(is_aligned_behind_host(dpi_rounded, host));
 
-        // Window refusing to shrink (e.g. Paint min size 704x500 > host 640x480) triggers fallback.
+        // Overflow (right/bottom past host + tolerance, e.g. Paint min 704x500 > host 640x480) -> unaligned -> fallback.
         let too_big = RECT {
             left: 200,
             top: 120,
@@ -10844,7 +11142,7 @@ mod tests {
         };
         assert!(!is_aligned_behind_host(too_big, host));
 
-        // Drifted window (recentered by app) is detected as unaligned.
+        // Drifted window (left/top inside, right 940 > 840 + 4) -> unaligned.
         let drifted = RECT {
             left: 300,
             top: 120,
@@ -10857,7 +11155,7 @@ mod tests {
     #[test]
     fn offscreen_mode_never_bounces_through_behind_host_unless_host_grew() {
         let host = (200, 120, 640, 480);
-        // Already parked OffScreen -> no-op.
+        // OffScreen + is_parked -> KeepOffScreen.
         assert_eq!(
             decide_snap_action(
                 CustomCaptureTechnique::BehindHost,
@@ -10868,7 +11166,7 @@ mod tests {
             ),
             SnapAction::KeepOffScreen
         );
-        // OffScreen drifted on-screen -> re-park directly, never bounce through BehindHost.
+        // OffScreen + !is_parked (drifted on-screen) -> ReparkOffScreen; never bounces through BehindHost.
         assert_eq!(
             decide_snap_action(
                 CustomCaptureTechnique::BehindHost,
@@ -10879,7 +11177,7 @@ mod tests {
             ),
             SnapAction::ReparkOffScreen
         );
-        // Host moved without growing -> stay OffScreen.
+        // Host moved (position ignored) and did not grow in w/h -> KeepOffScreen.
         assert_eq!(
             decide_snap_action(
                 CustomCaptureTechnique::BehindHost,
@@ -10890,7 +11188,7 @@ mod tests {
             ),
             SnapAction::KeepOffScreen
         );
-        // Host grew larger -> retry BehindHost.
+        // Host width 800 > 640 -> host_grew -> TryBehindHost.
         assert_eq!(
             decide_snap_action(
                 CustomCaptureTechnique::BehindHost,
@@ -10901,7 +11199,7 @@ mod tests {
             ),
             SnapAction::TryBehindHost
         );
-        // Initial or BehindHost -> try BehindHost.
+        // current_mode None or BehindHost -> TryBehindHost.
         assert_eq!(
             decide_snap_action(CustomCaptureTechnique::BehindHost, None, false, None, host),
             SnapAction::TryBehindHost
@@ -10927,7 +11225,7 @@ mod tests {
             bottom: 1080,
         };
         let primary = parking_origin(vscreen);
-        // App clamped right-edge off-screen move back onto right edge of monitor -> do NOT fling to -20000.
+        // App clamped the off-screen move onto the monitor right edge (1120..1920) -> clamped_onto_monitor -> false: do NOT try FALLBACK_PARKING (-20000).
         let clamped_right = RECT {
             left: 1120,
             top: 0,
@@ -10940,7 +11238,7 @@ mod tests {
             Some(clamped_right),
             vscreen
         ));
-        // Already off-screen -> no fallback needed.
+        // Actual rect already off-screen -> is_off_screen -> false (no fallback).
         let offscreen = RECT {
             left: primary.0,
             top: primary.1,
@@ -10953,14 +11251,14 @@ mod tests {
             Some(offscreen),
             vscreen
         ));
-        // Primary SetWindowPos failed -> try fallback.
+        // primary_swp_ok == false -> true (try fallback).
         assert!(should_try_fallback_parking(
             false,
             primary,
             Some(clamped_right),
             vscreen
         ));
-        // Primary origin overlaps virtual screen -> try fallback.
+        // primary origin (500,100) inside vscreen -> true (try fallback).
         assert!(should_try_fallback_parking(
             true,
             (500, 100),
@@ -11039,10 +11337,8 @@ mod tests {
 
     #[test]
     fn a_window_is_asked_for_the_shape_of_the_box_it_will_not_take() {
-        // The box is cut to the picture's 4:3 shape and Paint will not be smaller than 704x500, so
-        // it is asked for the box's shape at the smallest size that clears the floor it answered
-        // with. No chrome: this is the `Borderless` window, and the two halves of `the_ask_for` are
-        // then the identity.
+        // Borderless (chrome 0): box 80x60 (4:3) vs floor 704x500 (Paint min) -> ask keeps 4:3 at the least size clearing
+        // the floor: width = max(704, ceil(500 * 4/3), 80) = 704, height = ceil(704 * 3/4) = 528 (`the_ask_for`'s chrome half is identity).
         let asked = the_ask_for((80, 60), (704, 500), (0, 0, 0, 0));
         assert_eq!(
             asked,
@@ -11057,9 +11353,9 @@ mod tests {
             "and the window fills that box, with none of the background around it"
         );
 
-        // A tall box is asked for at its own shape too, tall past the floor's own height. This is
-        // the reported hover: a 2135x6012 picture's box refused its width was a window in a band of
-        // background above and below the picture.
+        // Regression (reported hover: 2135x6012 picture, box 490x1380, window refused width -> taken 704x1380):
+        // ask keeps the box shape, height = ceil(704 * 1380 / 490) = 1983, so the picture scaled into 490x1380 fills it
+        // instead of leaving background bands above/below.
         let asked = the_ask_for((490, 1380), (704, 1380), (0, 0, 0, 0));
         assert_eq!(
             asked,
@@ -11073,10 +11369,8 @@ mod tests {
             "so the picture fills the box rather than standing letterboxed in it"
         );
 
-        // **And the frame a program draws around its picture is counted.** MPV Player's window takes
-        // a 16x32 frame over its client, so a 1200x675 box is a window asked for 1216x707 — which is
-        // the whole of the black-bar fix: the *client* is the box's shape, so the player draws no
-        // bars in it (see `chrome_of`).
+        // `the_ask_for` adds only `extra_w`/`extra_h` (`chrome.2`/`chrome.3`); left/top are for `the_host_for`/`the_box_of`.
+        // MPV frame extra 16x32: 1200x675 box asks 1216x707, so client = ask - extra = box exactly (the black-bar fix, XREF `chrome_of`).
         let chrome = (8, 31, 16, 32);
         let asked = the_ask_for((1200, 675), (1200, 675), chrome);
         assert_eq!(
@@ -11090,8 +11384,7 @@ mod tests {
             "and the client inside that ask is the box exactly"
         );
 
-        // A window that took the box is asked for nothing more, and one that will not say what it
-        // took leaves the box it was asked for.
+        // INVARIANT: taken == box -> ask unchanged; taken (0,0) (client rect unavailable) -> box unchanged; width >= box_.0 and height keeps box shape.
         assert_eq!(
             the_ask_for((600, 400), (600, 400), (0, 0, 0, 0)),
             (600, 400)
@@ -11101,9 +11394,9 @@ mod tests {
 
     #[test]
     fn the_ask_is_the_host_rect_so_the_client_lands_on_the_box_and_the_picture_on_the_host() {
-        // MPV Player's frame as measured on the running app: the client stands 1 px in and 31 px
-        // down from the visible frame, which is 2 x 32 larger than it — and Win11's invisible shadow
-        // border puts another 7 px round the window rect, so all three rects are different.
+        // MPV Player measured: client sits 1 px in / 31 px down from visible frame; visible frame is 2 wider / 32 taller than client;
+        // Win11 invisible shadow insets (left, top, right, bottom) = (7, 0, 7, 7) grow visible frame -> window rect, so
+        // window rect, visible frame and client are three different rects.
         let chrome = (1, 31, 2, 32);
         let insets = (7, 0, 7, 7);
         let box_ = (300, 200, 1200, 675);
@@ -11116,7 +11409,7 @@ mod tests {
             "the ask is the host rect: the frame the picture is composed from"
         );
 
-        // Put the window where the ask says, and read back the three rects a placement sees.
+        // Place outer window for host (x, y, w, h) + insets -> visible frame == host; client = visible - chrome -> box_.
         let (wx, wy, ww, wh) = behind_host_window_rect((host.0, host.1, asked.0, asked.1), insets);
         let visible = (
             wx + insets.0,
@@ -11139,8 +11432,8 @@ mod tests {
             "and its client is the box exactly, which is the shape the player needs"
         );
 
-        // The picture is that visible frame and the host's client is the whole of it: drawn 1:1,
-        // with no letterbox for either the player or the host to draw.
+        // DWM Normal-mode thumbnail source is the whole visible frame; host client size == visible frame size -> destination fills
+        // the host client 1:1 (no letterbox for player or host).
         let picture = (visible.2, visible.3);
         let destination = the_picture_in(host.2, host.3, picture);
         assert_eq!(
@@ -11154,8 +11447,8 @@ mod tests {
             "the whole of the host's client is the picture, and none of the background shows"
         );
 
-        // The box a host rect was grown from is read back out of it, which is how a placement handed
-        // the host rect asks for the box it stands on.
+        // `the_box_of` inverts `the_host_for`: host (x, y, w, h) + chrome -> box (adds left/top, subtracts extra_w/extra_h, min 1);
+        // `the_ask_for_host` uses it to recover the box from a host rect. Zero chrome -> identity.
         assert_eq!(the_box_of(host, chrome), box_);
         assert_eq!(
             the_box_of(host, (0, 0, 0, 0)),
@@ -11166,10 +11459,9 @@ mod tests {
 
     #[test]
     fn the_ask_is_a_fixed_point_once_the_window_has_taken_it() {
-        // The reported hover: a 2406x1353 box on a 1920x1080 film. The ask is the visible frame, so
-        // the client inside it is the box — and asking again with that client answers the same
-        // thing. Taking the *window* rect for the client instead is what made the ask grow by its own
-        // frame on every poll, leaving the player's client wider than the box.
+        // Reported hover: 2406x1353 box, taken client 1936x1119, chrome (1,31,2,32) -> ask (2408,1385) = box + extra.
+        // INVARIANT: client = ask - extra = box, so `the_ask_for(box, client, chrome) == ask` (fixed point); using the window
+        // rect as `taken_client` instead grew the ask by its own frame each poll, leaving the player's client wider than the box.
         let chrome = (1, 31, 2, 32);
         let box_ = (2406, 1353);
         let first = the_ask_for(box_, (1936, 1119), chrome);
@@ -11190,8 +11482,9 @@ mod tests {
 
     #[test]
     fn the_host_is_the_box_grown_by_the_chrome_and_the_client_lands_on_the_box() {
-        // A player's frame: the client stands 8 px in and 31 px down from the visible frame, and the
-        // frame is 16 x 32 larger than the client — the numbers measured on MPV Player.
+        // MPV Player frame: client sits (8, 31) inside the visible frame. `the_host_for(box 1200x675, chrome (8,31,16,32))`
+        // -> host (292,169,1216,707) whose client is exactly box_. `chrome_of(visible 1200x675 at (300,200), client origin
+        // (308,231), client 1184x636)` = (8, 31, 16, 39) (right/bottom insets 8).
         let chrome = (8, 31, 16, 32);
         let box_ = (300, 200, 1200, 675);
         let host = the_host_for(box_, chrome);
@@ -11211,11 +11504,10 @@ mod tests {
             "and the client is the box exactly, which is the shape the player needs"
         );
 
-        // A `Borderless` program has no frame, so the host is the box and nothing moves.
+        // Borderless: chrome (0,0,0,0) -> `the_host_for` returns box_ unchanged.
         assert_eq!(the_host_for(box_, (0, 0, 0, 0)), box_);
 
-        // `chrome_of` is the other half: where the client stands inside the frame, and how much of it
-        // the frame takes.
+        // `chrome_of` is the inverse view: (left, top, extra_w, extra_h) = where client sits in visible frame and how much frame takes.
         let visible = RECT {
             left: 300,
             top: 200,
@@ -11462,23 +11754,23 @@ mod tests {
         let other = 0x5678isize;
         let dying = [4001u32, 4002];
 
-        // Dying process held foreground before teardown -> restore even if Windows moved fg to another window.
+        // Dying proc (4001) held foreground before teardown -> restore though Windows moved fg to 9999.
         assert!(should_restore_foreground_on_teardown(
             prev, 0x9999, 4001, other, 9999, &dying
         ));
-        // Dying process still holds foreground after teardown -> restore.
+        // Dying pid (4002) holds foreground after teardown -> restore.
         assert!(should_restore_foreground_on_teardown(
             prev, prev, 100, 0x9999, 4002, &dying
         ));
-        // Already back on previous foreground -> no-op.
+        // fg_after == previous -> no-op.
         assert!(!should_restore_foreground_on_teardown(
             prev, 0x9999, 4001, prev, 100, &dying
         ));
-        // User had switched to unrelated app before teardown -> do not steal focus.
+        // User switched to unrelated app (9999 not dying) before teardown -> false; do not steal focus.
         assert!(!should_restore_foreground_on_teardown(
             prev, other, 9999, other, 9999, &dying
         ));
-        // Zero previous handle -> no-op.
+        // previous == 0 -> no-op.
         assert!(!should_restore_foreground_on_teardown(
             0, 0x9999, 4001, other, 9999, &dying
         ));
@@ -11512,7 +11804,7 @@ mod tests {
         assert_eq!(with_rect.dwXSize, rect.2 as u32);
         assert_eq!(with_rect.dwYSize, rect.3 as u32);
 
-        // Negative multi-monitor coordinates and zero/negative sizes clamp safely.
+        // UNIT: dwX/dwY clamp to >= 0 and dwXSize/dwYSize to >= 1 for negative multi-monitor coords/zero sizes.
         let clamped = launch_startup_info(Some((-120, -40, 0, -10)));
         assert_eq!(clamped.dwX, 0);
         assert_eq!(clamped.dwY, 0);
@@ -11528,7 +11820,7 @@ mod tests {
             right: 940,
             bottom: 630,
         };
-        // Primary monitor with bottom taskbar: work origin equals monitor origin.
+        // Bottom taskbar: rcWork.left/top == rcMonitor.left/top -> dx=dy=0, rect unchanged.
         let primary_mon = RECT {
             left: 0,
             top: 0,
@@ -11546,7 +11838,7 @@ mod tests {
             screen
         );
 
-        // Primary monitor with top taskbar (48px) and left dock (64px): shifts by (-64, -48).
+        // Top taskbar 48px + left dock 64px: dx=dy=64/48 subtracted -> shift (-64, -48).
         let top_left_bar = RECT {
             left: 64,
             top: 48,
@@ -11563,7 +11855,7 @@ mod tests {
             }
         );
 
-        // Secondary monitor to the left (-1920..0) with 40px top taskbar.
+        // Secondary monitor left of primary (-1920..0), rcWork.top=40 -> dy=40 subtracted.
         let secondary_mon = RECT {
             left: -1920,
             top: 0,
@@ -11599,7 +11891,7 @@ mod tests {
         let owned = [1001u32, 1002];
         let before = [500u32];
 
-        // Post-adoption (`OwnedOnly`): manually-launched sibling PID with same exe is NEVER matched.
+        // CONTRACT: OwnedOnly matches only owned_pids; sibling PID 2005 (same exe, newer creation) never matches.
         assert!(belongs_to_preview(
             1001,
             &owned,
@@ -11621,7 +11913,7 @@ mod tests {
             Some(launch_ft + 5_000_000),
         ));
 
-        // Discovery pass 1 (`allow_image_fallback: false`): sibling PID is NEVER matched.
+        // Discover{allow_image_fallback:false}: only owned_pids match -> sibling PID 2005 false.
         assert!(!belongs_to_preview(
             2005,
             &owned,
@@ -11635,8 +11927,8 @@ mod tests {
             Some(launch_ft + 5_000_000),
         ));
 
-        // Discovery pass 2 (`allow_image_fallback: true` for brokered apps):
-        // - Newly spawned brokered process (>= launch_ft - 2s) matches.
+        // Discover{allow_image_fallback:true} (brokered apps): newly spawned sibling
+        // (creation >= launch_ft - PROCESS_TIME_SLACK_100NS = 2 s) matches.
         assert!(belongs_to_preview(
             3001,
             &owned,
@@ -11649,7 +11941,7 @@ mod tests {
             Some("mspaint.exe"),
             Some(launch_ft - 5_000_000),
         ));
-        // - Unrelated process started well before launch (> 2s earlier, not in processes_before) rejected.
+        // Creation older than launch_ft - 2 s and not in processes_before -> rejected.
         assert!(!belongs_to_preview(
             3002,
             &owned,
@@ -11662,7 +11954,7 @@ mod tests {
             Some("mspaint.exe"),
             Some(launch_ft - PROCESS_TIME_SLACK_100NS - 1),
         ));
-        // - Existing single-instance packaged host in `processes_before` matches (gated by windows_before).
+        // PID in processes_before matches on image name; its pre-existing HWNDs are filtered separately by `Launch::windows_before` (`Census::visit`).
         assert!(belongs_to_preview(
             500,
             &owned,
@@ -11675,7 +11967,7 @@ mod tests {
             Some("mspaint.exe"),
             None,
         ));
-        // - Wrong exe name rejected.
+        // image_name mismatch (notepad.exe != mspaint.exe) -> rejected.
         assert!(!belongs_to_preview(
             3003,
             &owned,
@@ -11710,7 +12002,7 @@ mod tests {
 
     #[test]
     fn can_use_invisible_layered_rejects_noredirectionbitmap_and_update_layered_window() {
-        // DirectComposition / WinUI 3 (WS_EX_NOREDIRECTIONBITMAP) must be rejected.
+        // WS_EX_NOREDIRECTIONBITMAP (DirectComposition/WinUI 3) rejected regardless of layered flags.
         assert!(!can_use_invisible_layered(
             WS_EX_NOREDIRECTIONBITMAP.0,
             None
@@ -11719,9 +12011,9 @@ mod tests {
             WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_LAYERED.0,
             Some(true)
         ));
-        // Already WS_EX_LAYERED via UpdateLayeredWindow (GetLayeredWindowAttributes fails) rejected.
+        // WS_EX_LAYERED with layered_attr_ok=Some(false) (UpdateLayeredWindow: GetLayeredWindowAttributes fails) rejected.
         assert!(!can_use_invisible_layered(WS_EX_LAYERED.0, Some(false)));
-        // Normal window and LWA_ALPHA-compatible layered window accepted.
+        // Plain window, WS_EX_TOOLWINDOW, and WS_EX_LAYERED with Some(true) accepted.
         assert!(can_use_invisible_layered(0, None));
         assert!(can_use_invisible_layered(WS_EX_TOOLWINDOW.0, None));
         assert!(can_use_invisible_layered(WS_EX_LAYERED.0, Some(true)));
@@ -11765,7 +12057,7 @@ mod tests {
     #[test]
     fn capture_technique_dispatches_host_and_snap_actions_accurately() {
         let host = (200, 120, 640, 480);
-        // Only InvisibleLayered attempts WS_EX_LAYERED; only DirectWindow skips DWM host.
+        // tries_invisible_layered only for InvisibleLayered; uses_dwm_host false only for DirectWindow.
         assert!(tries_invisible_layered(
             CustomCaptureTechnique::InvisibleLayered
         ));
@@ -11780,7 +12072,7 @@ mod tests {
         assert!(uses_dwm_host(CustomCaptureTechnique::OffScreen));
         assert!(!uses_dwm_host(CustomCaptureTechnique::DirectWindow));
 
-        // OffScreen technique always parks/keeps off-screen, even if host grew.
+        // OffScreen: is_parked -> KeepOffScreen, else ReparkOffScreen regardless of host growth.
         assert_eq!(
             decide_snap_action(CustomCaptureTechnique::OffScreen, None, false, None, host),
             SnapAction::ReparkOffScreen
@@ -11796,7 +12088,7 @@ mod tests {
             SnapAction::KeepOffScreen
         );
 
-        // DirectWindow always places directly without BehindHost/OffScreen.
+        // DirectWindow always -> PlaceDirectWindow (never BehindHost/OffScreen).
         assert_eq!(
             decide_snap_action(
                 CustomCaptureTechnique::DirectWindow,
@@ -11840,7 +12132,7 @@ mod tests {
         assert_eq!(si.dwXSize, 900);
         assert_eq!(si.dwYSize, 700);
 
-        // Existing techniques remain delegated unchanged to launch_startup_info.
+        // CONTRACT: launch_startup_info_for delegates non-OffscreenStaged/InProcessHook techniques to launch_startup_info unchanged (dwX/dwY = 200/150 here).
         let legacy = launch_startup_info_for(
             Some((200, 150, 900, 700)),
             CustomCaptureTechnique::InvisibleLayered,
@@ -11849,7 +12141,7 @@ mod tests {
         assert_eq!(legacy.dwX, 200);
         assert_eq!(legacy.dwY, 150);
 
-        // Stage rect sits at (-10000, -10000) and is completely off-screen.
+        // UNIT: stage_rect origin = STAGE_COORD (-10_000); 640x480 -> right/bottom -9360/-9520; is_off_screen and is_at_stage_coord.
         let st = stage_rect(640, 480);
         assert_eq!(
             (st.left, st.top, st.right, st.bottom),
@@ -11858,8 +12150,8 @@ mod tests {
         assert!(is_off_screen(&st, vscreen));
         assert!(is_at_stage_coord(st));
 
-        // Anti-stuck teardown guard restores reused non-owned windows when off-screen/staged,
-        // and never touches newly spawned windows (terminated) or already on-screen windows.
+        // CONTRACT: should_restore_on_teardown = !source_is_new && (off-screen || at STAGE_COORD):
+        // restores reused (non-owned) windows; newly spawned (source_is_new) are terminated; on-screen reused not restored.
         assert!(should_restore_on_teardown(false, st, vscreen));
         assert!(!should_restore_on_teardown(true, st, vscreen));
         let on_screen = RECT {
@@ -11873,8 +12165,8 @@ mod tests {
 
     #[test]
     fn the_hook_dll_is_sought_beside_the_executable_before_the_user_folder() {
-        // The portable zip and the installer both carry the DLL beside the exe, so that copy wins
-        // over whatever a lone executable's folder holds.
+        // XREF: src/paths.rs::hook_dll_candidates; probe order = exe dir (portable zip + installer
+        // ship the DLL here), parent dir (target/<profile> for test binaries), user folder.
         let dir = Path::new(r"C:\apps\rhp");
         let user = PathBuf::from(r"C:\users\u\AppData\Local\rust-hover-preview");
         let candidates = crate::paths::hook_dll_candidates(dir, Some(user));
@@ -11887,22 +12179,22 @@ mod tests {
                     .join("custom_preview_hook.dll"),
             ]
         );
-        // No local-appdata folder on the machine is two candidates rather than a panic.
+        // user_folder=None -> 2 candidates (exe dir, parent); no panic.
         assert_eq!(crate::paths::hook_dll_candidates(dir, None).len(), 2);
     }
 
     #[test]
     fn in_process_hook_dll_exports_shm_layout_and_thread_hook_attachment() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // 1. Companion DLL must exist beside the test binary (or parent target dir) and export both hooks.
+        // 1. `load_hook_dll()` (XREF `src/paths.rs::hook_dll`) must find the DLL (test exe dir, parent `target/<profile>`, or user folder) and export `rhp_cbt_proc` + `rhp_callwnd_proc`.
         let (hmod, cbt_proc, cwp_proc) = load_hook_dll().expect(
             "custom_preview_hook.dll must be built and export rhp_cbt_proc + rhp_callwnd_proc",
         );
 
-        // 2. Verify shared memory creation and exact 56-byte C field layout.
+        // 2. CONTRACT: `HookSharedView::create` maps `Local\\RhpCustomPreviewHook_<pid>`; `HookSharedState` is `#[repr(C)]`, 56 bytes, forced_placement @52, z_order_mode @53 (mirrors `crates/custom-preview-hook/src/lib.rs::HookSharedState`).
         let pid = std::process::id();
         let msg = unsafe { RegisterWindowMessageW(HOOK_CONTROL_MSG_NAME) };
         assert_ne!(msg, 0);
@@ -11937,7 +12229,7 @@ mod tests {
         assert_eq!(view.state().w.load(Ordering::Acquire), 640);
         assert_eq!(view.state().h.load(Ordering::Acquire), 480);
 
-        // Off-screen positive STARTUPINFOW for InProcessHook (u32-safe).
+        // launch_startup_info_for(InProcessHook): origin = (vscreen.right + 2000, vscreen.top) = (5840, 0), positive so u32-safe; SW_HIDE, 640x480.
         let vscreen = RECT {
             left: -1920,
             top: 0,
@@ -11955,8 +12247,9 @@ mod tests {
         assert_eq!(hook_si.dwXSize, 640);
         assert_eq!(hook_si.dwYSize, 480);
 
-        // 3. Empirical Win11 check: spawn a benign suspended process (`cmd.exe /c exit 0`) and test
-        //    whether `SetWindowsHookExW(WH_CBT | WH_CALLWNDPROC, ..., tid)` succeeds before vs after `ResumeThread`.
+        // 3. Empirical Win11 probe: spawn suspended `cmd.exe /c exit 0`, try
+        //    SetWindowsHookExW(WH_CBT/WH_CALLWNDPROC) on its tid while suspended; result only printed
+        //    (launch_with_hook retries after ResumeThread when pre-resume attach fails); no assertion.
         let cmd_exe = std::env::var_os("ComSpec").expect("ComSpec must be set on Windows");
         let app_w = wide_null(OsStr::new(&cmd_exe));
         let mut cmdline = wide_null(OsStr::new("cmd.exe /c exit 0"));
@@ -11989,9 +12282,9 @@ mod tests {
             let _ = unsafe { UnhookWindowsHookEx(cwp) };
         }
 
-        // Also verify attaching to a running thread (current thread, guaranteed W32THREAD-ready),
-        // SW_HIDE launch default, cloak_sync delivery through WH_CALLWNDPROC, and captured_hwnd
-        // ignoring 0x0 hidden helper windows while latching a real titled/captioned window.
+        // Also: hook attaches to live current thread; IN_PROCESS_HOOK_SHOW_CMD == SW_HIDE; cloak_sync
+        // delivers CMD_CLOAK via WH_CALLWNDPROC (hook_hits++); captured_hwnd ignores a 0x0 hidden
+        // helper and latches a 320x240 WS_CAPTION window.
         assert_eq!(IN_PROCESS_HOOK_SHOW_CMD, SW_HIDE.0 as u16);
 
         let current_tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
@@ -12064,7 +12357,7 @@ mod tests {
             "real captioned window >= 64x64 must be latched into captured_hwnd"
         );
 
-        // Reveal: update shared memory rect to target and move cleanly on-screen.
+        // Reveal: SHM set_rect(120, 80, 320, 240) then SetWindowPos -> window at (120, 80); stage_offscreen() resets SHM x/y to STAGE_COORD.
         view.set_rect(120, 80, 320, 240);
         let _ = unsafe { SetWindowPos(main_hwnd, HWND_BOTTOM, 120, 80, 320, 240, SWP_NOACTIVATE) };
         let revealed_rect = window_rect(main_hwnd).expect("revealed main_hwnd rect");
@@ -12077,7 +12370,7 @@ mod tests {
         assert_eq!(view.state().x.load(Ordering::Acquire), STAGE_COORD);
         assert_eq!(view.state().y.load(Ordering::Acquire), STAGE_COORD);
 
-        // CMD_DETACH clears cloak_enabled + forced_placement + rect_locked and removes the subclass hook.
+        // detach_sync: clear_locks_for_detach() zeroes cloak_enabled/forced_placement/rect_locked, then CMD_DETACH uncloaks + removes subclass; window moves freely afterwards.
         assert!(
             view.detach_sync(main_hwnd),
             "detach_sync must deliver CMD_DETACH synchronously and increment hook_hits"
@@ -12103,8 +12396,10 @@ mod tests {
             "detached window must move freely with zero leftover subclass rect-lock"
         );
 
-        // Test CustomPlacement::Hook (forced_placement = 2, ZORDER_TOPMOST, invisible owner,
-        // WM_GETMINMAXINFO override, SWP_NOSENDCHANGING re-snap via WM_WINDOWPOSCHANGED, and CMD_DETACH).
+        // CustomPlacement::Hook (forced_placement=2 FORCED_HOOK, ZORDER_TOPMOST, hidden 0x0 owner;
+        // XREF crates/custom-preview-hook/src/lib.rs::{rhp_cbt_proc, rhp_subclass_proc}): HCBT_CREATEWND
+        // clamps origin/size + strips WS_MAXIMIZE; WM_GETMINMAXINFO allows shrink to 110x90;
+        // SWP_NOSENDCHANGING move re-snaps in WM_WINDOWPOSCHANGED; detach_sync frees move/resize.
         let hook_view = HookSharedView::create(
             pid,
             HookSharedInit {
@@ -12197,8 +12492,9 @@ mod tests {
             "WM_WINDOWPOSCHANGED must snap back even when SWP_NOSENDCHANGING bypasses CHANGING"
         );
 
-        // Cursor-shift in force_place_window must update SHM BEFORE SetWindowPos(SWP_NOSENDCHANGING)
-        // so WM_WINDOWPOSCHANGED never pulls the shifted window back onto the cursor.
+        // ORDER: force_place_window's cursor shift writes SHM (view.set_rect) BEFORE
+        // SetWindowPos(SWP_NOSENDCHANGING); subclass WM_WINDOWPOSCHANGED then re-enforces the shifted
+        // rect instead of snapping back to the old SHM rect (XREF crates/custom-preview-hook/src/lib.rs::rhp_subclass_proc).
         let cursor_on_hook = POINT { x: 200, y: 160 };
         force_place_window(
             hook_hwnd,
@@ -12227,7 +12523,7 @@ mod tests {
             shifted_hook.top
         );
 
-        // enforce_now_sync must never re-lock SHM while DETACHING is active.
+        // INVARIANT: enforce_now_sync returns false and leaves rect_locked=0 while DETACHING (early check + post-store race recheck via clear_locks_for_detach); DetachGuard resets DETACHING on drop.
         hook_view.clear_locks_for_detach();
         DETACHING.store(true, Ordering::SeqCst);
         let detach_guard = DetachGuard;
@@ -12308,7 +12604,7 @@ mod tests {
         let pid = child.id();
         let job = PreviewJob::create_and_assign(pid).expect("create per-preview job");
         assert!(job.detach().is_ok(), "detach must clear KILL_ON_JOB_CLOSE");
-        // Child must still be alive after detached job is closed.
+        // CONTRACT: PreviewJob::detach() clears KILL_ON_JOB_CLOSE; closing the job leaves the child alive (try_wait None).
         std::thread::sleep(Duration::from_millis(50));
         assert!(
             child.try_wait().expect("try_wait").is_none(),
@@ -12340,8 +12636,8 @@ mod tests {
 
     #[test]
     fn active_path_tracks_want_and_program_and_clears_on_hide() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("sample.custom");
@@ -12354,7 +12650,7 @@ mod tests {
         if let Ok(mut p) = PROGRAM.lock() {
             *p = Some(dummy_program(path.clone()));
         }
-        // Program without WANT must not report active.
+        // PROGRAM set, WANT None -> active_path() None, is_active() false.
         assert_eq!(active_path(), None);
         assert!(!is_active());
 
@@ -12369,7 +12665,7 @@ mod tests {
         assert!(is_active());
         assert!(has_live_preview());
 
-        // Pin-press routing must emit PinCold for the active custom preview path.
+        // pin_request_if_active() -> PreviewMessage::PinCold { path } for the active custom preview.
         assert!(matches!(
             pin_request_if_active(),
             Some(super::super::PreviewMessage::PinCold { path: routed }) if routed == path
@@ -12387,8 +12683,8 @@ mod tests {
 
     #[test]
     fn hide_while_detaching_preserves_promoted_state_and_owned_pid_cleanup_excludes_preexisting() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         end_the_program();
@@ -12408,7 +12704,7 @@ mod tests {
             *owned = vec![4001, 4002];
         }
 
-        // While DETACHING is true, hide() must return immediately without touching state.
+        // While DETACHING: hide() returns early (state untouched) and has_live_preview() == false (LIVE gated on !DETACHING).
         DETACHING.store(true, Ordering::SeqCst);
         assert!(!has_live_preview());
         hide();
@@ -12418,13 +12714,13 @@ mod tests {
         DETACHING.store(false, Ordering::SeqCst);
         assert!(has_live_preview());
 
-        // Once DETACHING clears, hide() tears down immediately.
+        // DETACHING cleared -> hide() runs end_the_program: PROGRAM/WANT/OWNED_PIDS cleared, has_live_preview false.
         hide();
         assert!(!has_live_preview());
         assert!(PROGRAM.lock().unwrap().is_none());
         assert!(OWNED_PIDS.lock().unwrap().is_empty());
 
-        // Owned PID merge must include launched/job/new source trees + tracked PIDs, and never pre-existing or own PID.
+        // CONTRACT: merge_owned_pids_to_end includes launched_pid + launched_tree/job_pids/source_pid+source_tree (source_is_new only) + tracked_owned, deduped; drops 0, my_pid, and processes_before except launched_pid.
         let merged_new = merge_owned_pids_to_end(OwnedPidInputs {
             launched_pid: 100,
             launched_tree: &[100, 101, 500, 999],
@@ -12438,7 +12734,7 @@ mod tests {
         });
         assert_eq!(merged_new, vec![100, 101, 150, 151, 200, 201, 300]);
 
-        // Reused broker (!source_is_new) must NEVER terminate source_pid or its tree.
+        // source_is_new=false (reused broker): source_pid/source_tree excluded from owned PIDs -> teardown never ends them.
         let merged_reused = merge_owned_pids_to_end(OwnedPidInputs {
             launched_pid: 100,
             launched_tree: &[100, 101],
@@ -12455,8 +12751,8 @@ mod tests {
 
     #[test]
     fn custom_preview_rect_and_visibility_helpers_filter_staging_and_offscreen() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         end_the_program();
@@ -12512,7 +12808,7 @@ mod tests {
             vscreen
         ));
 
-        // cursor_is_over_preview matches visible HOST rect (SHOWN + LAST_HOST_RECT) and ignores invisible/staged SOURCE.
+        // Check 1 (SHOWN + LAST_HOST_RECT): inside host rect -> true; outside -> false; point at STAGE_COORD -> false while SOURCE is hidden/staged (SOURCE_INVISIBLE_LAYERED).
         let bounds = work_area_at(0, 0);
         let hx = bounds.left + 300;
         let hy = bounds.top + 200;
@@ -12550,15 +12846,15 @@ mod tests {
             x: hx - 5,
             y: hy + 10
         }));
-        // Staging coordinates must not trigger cursor_is_over_preview.
+        // STAGE_COORD point outside LAST_HOST_RECT -> false.
         assert!(!cursor_is_over_preview(POINT {
             x: STAGE_COORD + 10,
             y: STAGE_COORD + 10
         }));
 
-        // During FORCED_SETTLING, Check 1 (visible HOST rect) STILL triggers immediately, while
-        // SOURCE / OWNED_PIDS (Checks 2 & 3) are deferred until settling finishes.
-        // Place on_screen_hwnd disjoint from LAST_HOST_RECT ([hx..hx+400, hy..hy+300]) inside bounds.
+        // ORDER: Check 1 (HOST rect) runs before the FORCED_SETTLING gate; SOURCE rect (Check 2) and
+        // WindowFromPoint/owned PIDs (Check 3) are deferred while FORCED_SETTLING. on_screen_hwnd is
+        // visible and disjoint from LAST_HOST_RECT (hx..hx+400, hy..hy+300).
         let sx = bounds.left + 40;
         let sy = hy;
         let on_screen_pt = POINT {
@@ -12615,7 +12911,7 @@ mod tests {
         };
         let cursor = POINT { x: 500, y: 400 };
 
-        // Already clear of cursor -> returns None.
+        // Cursor outside rect -> None.
         let clear = RECT {
             left: 520,
             top: 200,
@@ -12624,7 +12920,7 @@ mod tests {
         };
         assert_eq!(shift_rect_off_cursor(clear, cursor, work, 12), None);
 
-        // App enforced wide minimum width overlapping cursor from the left -> shifts cleanly off cursor.
+        // Cursor inside 550x400 rect: nearest valid candidate x = cursor.x + standoff = 512, inside work area.
         let overlapping = RECT {
             left: 200,
             top: 300,
@@ -12643,7 +12939,7 @@ mod tests {
         assert!(shifted.left >= work.left && shifted.right <= work.right);
         assert!(shifted.top >= work.top && shifted.bottom <= work.bottom);
 
-        // Work-area-filling minimum size -> cannot move off cursor, returns None gracefully.
+        // Rect == work area: no candidate clears the cursor -> None.
         let fullscreen = work;
         assert_eq!(shift_rect_off_cursor(fullscreen, cursor, work, 12), None);
     }
@@ -12651,7 +12947,7 @@ mod tests {
     #[test]
     fn forced_direct_window_syncs_last_host_rect_and_offscreen_avoids_stage_oscillation() {
         let host_rect = (300, 200, 360, 240);
-        // Unshifted rect preserves exact host_rect; shifted rect adopts actual placed coords.
+        // CONTRACT: shifted_direct_host_rect compares only actual left/top vs intended: equal -> host_rect unchanged; moved -> actual rect (w/h >= 1).
         assert_eq!(
             shifted_direct_host_rect(
                 host_rect,
@@ -12679,7 +12975,7 @@ mod tests {
             (720, 200, 400, 300)
         );
 
-        // End-to-end forced DirectWindow overlapping cursor shifts off-cursor and updates LAST_HOST_RECT.
+        // Forced DirectWindow + cursor inside host: place_direct_window shifts off-cursor and LAST_HOST_RECT adopts the actual rect.
         let bounds = work_area_at(0, 0);
         let hx = bounds.left + 300;
         let hy = bounds.top + 200;
@@ -12733,7 +13029,7 @@ mod tests {
         );
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
 
-        // HookSharedView::clear_locks_for_detach immediately zeroes cloak, forced_placement, and rect_locked.
+        // clear_locks_for_detach() zeroes cloak_enabled, forced_placement, rect_locked.
         let msg = unsafe { RegisterWindowMessageW(w!("RhpDetachLocksUnitTest")) };
         let view = HookSharedView::create(
             0xDEAD_BEEF,
@@ -12760,7 +13056,9 @@ mod tests {
         assert_eq!(view.state().forced_placement.load(Ordering::Acquire), 0);
         assert_eq!(view.state().rect_locked.load(Ordering::Acquire), 0);
 
-        // Verify Hook placement helpers across capture techniques and non-media provisional fallback.
+        // Hook placement helpers: z_order_mode_for (DirectWindow TOPMOST, others ZORDER_BOTTOM);
+        // hook_init_for (staged rect for OffscreenStaged/InProcessHook, cloak only InProcessHook);
+        // hook_provisional_rect fallback is non-zero.
         assert_eq!(
             z_order_mode_for(CustomCaptureTechnique::DirectWindow),
             ZORDER_TOPMOST
@@ -12815,7 +13113,8 @@ mod tests {
         .expect("Hook placement must compute concrete non-zero fallback rect");
         assert!(fallback_rect.2 > 0 && fallback_rect.3 > 0);
 
-        // Offscreen clamp guard avoids 8ms STAGE_COORD oscillation when already settled off-cursor behind host.
+        // CONTRACT: should_repark_offscreen_state false while cur_rect is off-screen and when cur == expected,
+        // on-screen, cloaked/behind host, and (off_cursor || forced); avoids 8 ms FORCED_POLL STAGE_COORD <-> monitor-clamp ping-pong.
         let vscreen = RECT {
             left: 0,
             top: 0,
@@ -12853,7 +13152,7 @@ mod tests {
             off_cursor,
             true,
         ));
-        // Drifted rect, zoomed/hidden, or uncloaked+topmost must still repark.
+        // Repark true: rect drifted from expected, needs_window_restore (zoomed/iconic/hidden), or cloaked_or_behind_host=false (topmost).
         assert!(should_repark_offscreen_state(
             false,
             Some(RECT {
@@ -12894,17 +13193,17 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        // Off-screen staged coordinates clamp cleanly onto work area.
+        // STAGE_COORD rect -> clamped to work origin (0, 0).
         assert_eq!(
             clamp_rect_to_work_area((STAGE_COORD, STAGE_COORD, 400, 300), work),
             (0, 0, 400, 300)
         );
-        // Right/bottom overflow slides back inside work area.
+        // Right/bottom overflow 180/40 -> x=1420, y=640.
         assert_eq!(
             clamp_rect_to_work_area((1700, 900, 500, 400), work),
             (1420, 640, 500, 400)
         );
-        // Oversized dimensions clamp to work area bounds.
+        // w/h above work area clamp to 1920x1040, position (0,0).
         assert_eq!(
             clamp_rect_to_work_area((100, 100, 3000, 2000), work),
             (0, 0, 1920, 1040)
@@ -12921,8 +13220,8 @@ mod tests {
         };
         let insets = (7, 0, 7, 7);
 
-        // Fit-to-screen preview touching top and bottom of work area (1040px) or full monitor (1080px):
-        // visible rect must NOT shrink, and outer rect must include invisible DWM border overhang.
+        // promoted_window_rects clamps visible host rect to rcMonitor (not rcWork): fit-to-screen
+        // 1000x1040 stays; outer = visible grown by insets (7,0,7,7) -> left -7, width +14, height +7.
         let (vis_work, outer_work) = promoted_window_rects((300, 0, 1000, 1040), insets, monitor);
         assert_eq!(vis_work, (300, 0, 1000, 1040));
         assert_eq!(outer_work, (293, 0, 1014, 1047));
@@ -12931,7 +13230,7 @@ mod tests {
         assert_eq!(vis_full, (0, 0, 1920, 1080));
         assert_eq!(outer_full, (-7, 0, 1934, 1087));
 
-        // Edge-aligned visible frame needs zero clamp shift; overflowing min-size frame slides cleanly.
+        // visible_clamp_delta: edge-aligned frame -> (0,0); overflow right 180/bottom 40 -> (-180,-40).
         assert_eq!(
             visible_clamp_delta(
                 RECT {
@@ -12957,7 +13256,7 @@ mod tests {
             (-180, -40)
         );
 
-        // Post-move size verification catches WM_DPICHANGED / stale-inset shrink.
+        // visible_rect_matches_target tolerance is 1 px on left/top/w/h; used post-move to detect WM_DPICHANGED resize or changed insets.
         assert!(visible_rect_matches_target(
             RECT {
                 left: 300,
@@ -12980,8 +13279,8 @@ mod tests {
 
     #[test]
     fn open_fully_detach_clears_state_so_subsequent_hide_is_noop() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("promote.custom");
@@ -13049,7 +13348,7 @@ mod tests {
             "promoted window must move off STAGE_COORD onto monitor, got {promoted_rect:?}"
         );
 
-        // Subsequent hide() on hover-away must be a 100% no-op on the promoted window.
+        // CONTRACT: hide() after successful try_detach_active_preview is a no-op; promoted rect unchanged.
         hide();
         let after_hide_rect = window_rect(hwnd).expect("rect after hide");
         assert_eq!(
@@ -13062,8 +13361,8 @@ mod tests {
 
     #[test]
     fn promote_lifts_bottom_window_above_sibling_without_staying_topmost() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("zorder.custom");
@@ -13127,7 +13426,7 @@ mod tests {
             *r = Some((x, y, 320, 240));
         }
 
-        // Verify hide_the_host() is suppressed while DETACHING is set.
+        // CONTRACT: hide_the_host() returns early while DETACHING -> SHOWN stays true.
         SHOWN.store(true, Ordering::SeqCst);
         DETACHING.store(true, Ordering::SeqCst);
         hide_the_host();
@@ -13147,7 +13446,7 @@ mod tests {
             "promoted window must be demoted to HWND_NOTOPMOST"
         );
 
-        // Walk downward from `source` via GW_HWNDNEXT; `sibling` must appear strictly below `source`.
+        // Z-order check: walk GW_HWNDNEXT down from source; sibling must appear below it.
         let mut cursor = source;
         let mut sibling_below = false;
         while let Ok(next) =
@@ -13173,13 +13472,13 @@ mod tests {
 
     #[test]
     fn open_fully_dispatch_respects_promotion_technique() {
-        // The preview state these tests stand on is one set for the whole process, and the window
-        // tests of the other modules stand on the same one: the room is what keeps them apart.
+        // ORDER: `the_room_to_itself()` (`src/ui/preview_window/tests.rs`;
+        // `pin_window::PIN_TESTS_ONE_AT_A_TIME`) before `TEST_STATE_LOCK`; tests mutate global preview state/windows.
         let _room = super::super::tests::the_room_to_itself();
         let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = PathBuf::from("dispatch.custom");
 
-        // DirectPromotion: uses try_detach first and skips spawning when active detach succeeds.
+        // DirectPromotion: try_detach(path) first; true -> returns true without spawning (spawned stays false).
         let mut detached = false;
         let mut spawned = false;
         assert!(dispatch_open_fully(
@@ -13198,7 +13497,7 @@ mod tests {
         assert!(detached);
         assert!(!spawned);
 
-        // DirectPromotion fallback when cold/inactive: falls through to normal detached spawn.
+        // DirectPromotion fallback: try_detach false -> end_the_program() then spawn_new(exe, args, path, method) with preset args/method.
         let mut detached = false;
         let mut spawned = false;
         assert!(dispatch_open_fully(
@@ -13222,7 +13521,7 @@ mod tests {
         assert!(detached);
         assert!(spawned);
 
-        // OpenAsNewProcess: never detaches; clears WANT/SHOWN/SOURCE and spawns a fresh process.
+        // OpenAsNewProcess: never calls try_detach; clear_want() + hide_the_host() + end_the_program() then spawn_new -> WANT/SHOWN cleared.
         if let Ok(mut w) = WANT.lock() {
             *w = Some(Want {
                 at: Where::Pointer {
@@ -13296,10 +13595,11 @@ mod tests {
         assert!(lines[1].ends_with(" second line"));
     }
 
-    /// The walk the `Child Processes` row stands for: the launched pid, one level, or the tree.
+    /// The walk the user-facing `Child Processes` row stands for (`CustomChildScope::depth`): the
+    /// launched pid, one level, or the bounded tree. XREF: src/config/config/custom_presets.rs::CustomChildScope.
     #[test]
     fn child_scope_depth_bounds_the_process_walk() {
-        // Nothing is walked for a pid of zero, at any depth.
+        // pid 0 -> empty for every CustomChildDepth.
         for depth in [
             CustomChildDepth::LaunchedOnly,
             CustomChildDepth::OneLevel,
@@ -13309,14 +13609,12 @@ mod tests {
         }
 
         let me = std::process::id();
-        // `LaunchedOnly` is the whole of the gate: the answer is the pid asked about and nothing
-        // else, whatever the machine says is below it.
+        // LaunchedOnly returns only the queried pid; no child enumeration.
         assert_eq!(
             process_tree_to(me, CustomChildDepth::LaunchedOnly),
             vec![me]
         );
-        // One level is the launched pid first, exactly as the whole tree begins, so a caller that
-        // reads the head of either gets the pid it started from.
+        // ORDER: OneLevel and WholeTree both start with the launched pid; OneLevel is a prefix of WholeTree.
         let one = process_tree_to(me, CustomChildDepth::OneLevel);
         let whole = process_tree_to(me, CustomChildDepth::WholeTree);
         assert_eq!(one.first(), Some(&me));
@@ -13327,7 +13625,7 @@ mod tests {
         );
         assert_eq!(process_tree(me), whole);
 
-        // `process_tree_to` is monotone in depth, which is what lets the row be a widening.
+        // CONTRACT: process_tree_to is monotone in depth (LaunchedOnly <= OneLevel <= WholeTree); CustomChildScope::depth maps Disabled/Children/ChildrenAndGrandchildren to them.
         let scope_depths = [
             CustomChildScope::Disabled.depth(),
             CustomChildScope::Children.depth(),
@@ -13345,7 +13643,7 @@ mod tests {
 
     #[test]
     fn tiered_candidate_classification_and_ranking() {
-        // Owner blocking logic: only visible owners larger than 1x1 block candidates.
+        // owner_rect_is_blocking = owner_present && owner_visible && w > 1 && h > 1; null owner (owner_is_blocking) -> false.
         assert!(!owner_rect_is_blocking(false, false, None));
         assert!(!owner_rect_is_blocking(true, false, Some((800, 600))));
         assert!(!owner_rect_is_blocking(true, true, Some((0, 0))));
@@ -13357,8 +13655,8 @@ mod tests {
         assert!(owner_rect_is_blocking(true, true, Some((800, 600))));
         assert!(!owner_is_blocking(HWND::default()));
 
-        // Tier classification rules, asked in the shape a window was found in: VLC's own two
-        // windows are the cases this is written against.
+        // classify_candidate(titled, strictly_owned, owner_blocking, tool_window, visible, size);
+        // cases cover VLC's 136x39 Static and mpv's 136x100 hidden window.
         let size = |w: i32, h: i32| WindowSize {
             area: i64::from(w) * i64::from(h),
             a_strip: w.min(h) < THE_SMALLEST_SIDE,
@@ -13375,25 +13673,24 @@ mod tests {
             Some(CandidateTier::HiddenOwner)
         );
 
-        // **A window never seen visible is held to a picture's shape.** VLC puts up a titled,
-        // unowned, non-tool `Static` at 136x39 (`VLC ghk 3.0.24`) before its media window exists, and
-        // adopting it was the white box: at 5304 px² it cleared 64x64 and lost to nothing.
+        // Hidden candidate judged by shape too: a_strip = !visible && min(w,h) < THE_SMALLEST_SIDE (64).
+        // VLC creates titled, unowned, non-tool 136x39 Static (`VLC ghk 3.0.24`) before its media
+        // window: area 5304 >= THE_SMALLEST_PICTURE (4096) but 39 < 64 -> None (was the white-box adoption).
         assert_eq!(
             classify_candidate(true, false, false, false, false, size(136, 39)),
             None,
             "VLC's own `VLC ghk 3.0.24` static is a strip, not a picture"
         );
-        // The tooltip clears the *old* floor (it is 5304 px2, and 64x64 is 4096), which is the whole
-        // of why it used to win; what stops it now is its 39-pixel height.
+        // UNIT: 136*39 = 5304 px2 >= 64*64 = 4096 (old area-only floor); min side 39 < 64 rejects it now.
         let tooltip = size(136, 39);
         assert!(tooltip.area >= THE_SMALLEST_PICTURE);
         assert!(tooltip.a_strip);
-        // The windows that already worked are untouched: mpv's first hidden window is 136x100.
+        // Regression: mpv's first hidden window 136x100 (min side 100 >= 64, area 13600) still -> Main.
         assert_eq!(
             classify_candidate(true, false, false, false, false, size(136, 100)),
             Some(CandidateTier::Main)
         );
-        // Seen visible, a small window is a small picture rather than no picture at all.
+        // visible=true skips the strip rule: 136x39 visible -> Main; hidden untitled 640x480 -> None; small toolwindow < 160x120 -> None.
         assert_eq!(
             classify_candidate(true, false, false, false, true, size(136, 39)),
             Some(CandidateTier::Main)
@@ -13435,7 +13732,8 @@ mod tests {
             None
         );
 
-        // Priority ranking: Tier 1 > Tier 2 > Tier 3 > Tier 4; within tier: visible > hidden; then area.
+        // CONTRACT: CandidateRank Ord = tier (Main > HiddenOwner > UntitledVisible > ToolWindow),
+        // then visible > hidden, then area; select_best_candidate picks the max.
         let ranked = vec![
             (
                 CandidateRank {
@@ -13504,12 +13802,12 @@ mod tests {
         );
     }
 
-    /// The row that answers MPV Player: a helper window born first and 1.4 % larger must not win when
-    /// the preset asks for the window the program made last.
+    /// Regression for `Picture Window = NewestComparable` (default): a helper window born first and
+    /// 1.4 % larger must not win over the film's later window.
     ///
-    /// The two handles stand for `mpv smtc` (1976x1112, created first) and the film's own window
-    /// (1936x1119, created second): the same tier, both unseen, and the helper the larger of the two —
-    /// which is exactly the case measured on `C:\Program Files\MPV Player\mpv.exe`.
+    /// UNIT: helper = `mpv smtc` 1976x1112 (seen first), film 1936x1119 (seen second): same tier,
+    /// both hidden, helper 1.4 % larger -- the stock MPV Player measurement (ARCHITECTURE.md
+    /// `Picture Window`; XREF `CustomPictureWindow::NewestComparable`).
     #[test]
     fn the_newest_comparable_picture_is_the_film_and_not_the_helper_before_it() {
         let helper = HWND(0x10 as *mut _);
@@ -13524,13 +13822,13 @@ mod tests {
         let candidates = vec![
             (rank(1976 * 1112), helper),
             (rank(1936 * 1119), film),
-            // A splash of a different size class: comparable on tier, not on size, so it never
-            // competes on creation order however late it arrives.
+            // Toast 320x200 (64,000 px2) is below 60% of the largest 1976x1112 -> excluded from
+            // NewestComparable by COMPARABLE_AREA_PERCENT even though it is seen newest (100 ms ago).
             (rank(320 * 200), toast),
         ];
 
-        // A record where the helper was seen first and the film second, long enough ago that the
-        // program has stopped making windows.
+        // settled: helper first_seen 700 ms ago, film 400 ms ago, last_new 400 ms ago >=
+        // NEWEST_HIDDEN_SETTLE (350 ms) -> has_settled true.
         let now = Instant::now();
         let settled = Sightings {
             first_seen: HashMap::from([
@@ -13559,8 +13857,8 @@ mod tests {
             "the film's window is the one made last of the same size class"
         );
 
-        // **A program still making windows has not said which is its last.** With a window born
-        // 20 ms ago, the hidden picture waits instead of adopting the helper.
+        // unsettled: last_new = Instant::now() (< NEWEST_HIDDEN_SETTLE 350 ms) -> hidden film is not
+        // returned yet (None) instead of adopting the helper.
         let unsettled = Sightings {
             first_seen: settled.first_seen.clone(),
             last_new: Some(Instant::now()),
@@ -13575,9 +13873,8 @@ mod tests {
             "a hidden winner waits for the program to stop making windows"
         );
 
-        // **A lone hidden candidate is still a guess**, and the case this row exists for has exactly
-        // one candidate for the first 200 ms: MPV Player's helper stands alone until the film's
-        // window arrives. So one is enough to make the wait necessary.
+        // One hidden candidate is still a guess: MPV's helper stands alone for the first ~200 ms
+        // before the film window arrives, so unsettled -> None; once settled -> Some(helper).
         let alone = vec![(rank(1976 * 1112), helper)];
         assert_eq!(
             select_the_picture(&alone, &unsettled, CustomPictureWindow::NewestComparable),
@@ -13590,7 +13887,7 @@ mod tests {
             Some(helper)
         );
 
-        // A window the program *shows* is its own answer and is taken at once, settle or not.
+        // Visible winner skips the settle wait (unsettled): newest visible same-class window (film) returned.
         let visible = vec![
             (
                 CandidateRank {
@@ -13613,8 +13910,8 @@ mod tests {
             Some(film)
         );
 
-        // The size class is the largest candidate's, so a splash well under it is not a candidate
-        // for "the last window the program made" even when it arrived last of all.
+        // `only_big` omits the toast: same_class = largest tier+visibility, comparable floor =
+        // biggest * COMPARABLE_AREA_PERCENT(60) / 100; late toast sighting (10 ms ago) has no effect -> film.
         let only_big = vec![(rank(1976 * 1112), helper), (rank(1936 * 1119), film)];
         let late_toast = Sightings {
             first_seen: HashMap::from([
@@ -13634,7 +13931,6 @@ mod tests {
             Some(film)
         );
 
-        // Nothing at all is still nothing.
         assert_eq!(
             select_the_picture(&[], &settled, CustomPictureWindow::NewestComparable),
             None
@@ -13643,7 +13939,7 @@ mod tests {
 
     #[test]
     fn safe_app_install_dir_rejects_shallow_and_generic_containers() {
-        // Shallow paths (< 3 normal components beyond root/prefix) are rejected.
+        // Rejected: < 3 Normal components, or any CurDir (`.\...`) / ParentDir (`..\...`) component.
         assert!(!is_safe_app_install_dir(Path::new(r"\")));
         assert!(!is_safe_app_install_dir(Path::new(r"\myapp")));
         assert!(!is_safe_app_install_dir(Path::new(r"\apps\myapp")));
@@ -13653,7 +13949,8 @@ mod tests {
             r"\apps\vendor\..\myapp"
         )));
 
-        // Generic/system/shared containers rejected case-insensitively regardless of depth.
+        // Leaf (last Normal component) matched case-insensitively against the generic list;
+        // intermediate generic names are allowed (see `\Program Files\Vendor\MyApp` below).
         for generic in [
             "windows",
             "System32",
@@ -13682,7 +13979,8 @@ mod tests {
             );
         }
 
-        // Dedicated application folders (>= 3 normal components, non-generic leaf) accepted.
+        // Accepted: >= 3 Normal components with non-generic leaf; UNC needs >= 3 Normal after
+        // `\\server\share` (2 -> rejected, 3 -> accepted).
         assert!(is_safe_app_install_dir(Path::new(r"\apps\vendor\MyApp")));
         assert!(is_safe_app_install_dir(Path::new(
             r"\Program Files\Vendor\MyApp"
@@ -13702,7 +14000,8 @@ mod tests {
     fn exe_is_inside_install_dir_checks_components_case_insensitively_and_rejects_prefix_traps() {
         let dir = Path::new(r"\apps\vendor\SomeApp");
 
-        // Direct and nested Squirrel/Velopack subdirectories accepted case-insensitively.
+        // exe_is_inside_install_dir: case-insensitive component prefix; exe strictly below dir
+        // (direct child, nested `current\`, forward slashes) accepted.
         assert!(exe_is_inside_install_dir(
             Path::new(r"\apps\vendor\SomeApp\worker.exe"),
             dir
@@ -13716,7 +14015,7 @@ mod tests {
             dir
         ));
 
-        // Sibling prefix trap MUST be rejected (`SomeApp2` != `SomeApp`).
+        // Sibling prefix traps rejected: SomeApp2, SomeApp-updater are not under SomeApp.
         assert!(!exe_is_inside_install_dir(
             Path::new(r"\apps\vendor\SomeApp2\other.exe"),
             dir
@@ -13726,7 +14025,7 @@ mod tests {
             dir
         ));
 
-        // Directory itself, parent traversal, and unrelated directories rejected.
+        // Rejected: exe == dir (must be strictly inside), ParentDir (normalized -> None), unrelated dir.
         assert!(!exe_is_inside_install_dir(dir, dir));
         assert!(!exe_is_inside_install_dir(
             Path::new(r"\apps\vendor\SomeApp\..\OtherApp\app.exe"),
@@ -13737,13 +14036,13 @@ mod tests {
             dir
         ));
 
-        // Verbatim UNC vs standard UNC normalizes identically.
+        // normalized_path_components folds VerbatimUNC + UNC to the same `unc:server:share` prefix.
         assert!(exe_is_inside_install_dir(
             Path::new(r"\\?\UNC\server\share\apps\SomeApp\current\app.exe"),
             Path::new(r"\\server\share\apps\someapp"),
         ));
 
-        // `full_path_matches_install_dir` strictly requires newly spawned PID and `Some(install_dir)`.
+        // CONTRACT: full_path_matches_install_dir = pid_is_new && install_dir.is_some() && full_path.is_some() && exe_is_inside_install_dir.
         assert!(full_path_matches_install_dir(
             true,
             Some(dir),
@@ -13768,13 +14067,13 @@ mod tests {
 
     #[test]
     fn preview_job_process_ids_queries_job_and_filters_pid_list_buffer() {
-        // Default/invalid job returns empty cleanly.
+        // PreviewJob::process_ids: null/invalid handle -> empty Vec.
         let invalid = PreviewJob {
             handle: HANDLE::default(),
         };
         assert!(invalid.process_ids().is_empty());
 
-        // Fresh unassigned job returns empty cleanly.
+        // Unassigned job object: empty list from QueryInformationJobObject -> empty Vec.
         let empty_handle =
             unsafe { CreateJobObjectW(None, PCWSTR::null()) }.expect("create empty job object");
         let empty_job = PreviewJob {
@@ -13782,7 +14081,7 @@ mod tests {
         };
         assert!(empty_job.process_ids().is_empty());
 
-        // Assigned child process appears in process_ids(); 0 and self PID are excluded.
+        // Assigned child pid appears; 0 and current process pid filtered out.
         let mut child = engine_processes::hidden_command("cmd.exe")
             .args(["/C", "ping -n 6 127.0.0.1 >nul"])
             .spawn()
@@ -13800,7 +14099,7 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
 
-        // Buffer parser filters 0, self PID, duplicates, out-of-u32 entries, and clamps to buffer len.
+        // parse_job_process_id_list: count = min(NumberOfProcessIdsInList, slots from buf len); drops 0, my_pid, duplicates, raw > u32::MAX (64-bit).
         let header_size = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
         let ptr_size = std::mem::size_of::<usize>();
         let header_usizes = header_size.div_ceil(ptr_size);
@@ -13812,15 +14111,15 @@ mod tests {
         {
             let list = unsafe { &mut *(buf.as_mut_ptr() as *mut JOBOBJECT_BASIC_PROCESS_ID_LIST) };
             list.NumberOfAssignedProcesses = 10;
-            list.NumberOfProcessIdsInList = 999; // deliberately larger than buffer slots
+            list.NumberOfProcessIdsInList = 999; // count 999 > 6 slots: parser clamps to buffer slots
         }
         let slots = &mut buf[offset_usizes..];
         slots[0] = 0;
-        slots[1] = 777; // my_pid
+        slots[1] = 777; // == my_pid
         slots[2] = 4201;
-        slots[3] = 4201; // duplicate
+        slots[3] = 4201; // duplicate of slot 2
         slots[4] = 4202;
-        slots[5] = usize::MAX; // non-u32 on 64-bit; or 0xFFFF_FFFF on 32-bit
+        slots[5] = usize::MAX; // filtered on 64-bit (> u32::MAX); accepted as u32::MAX on 32-bit
         let parsed = parse_job_process_id_list(&buf, 777);
         let expected = if usize::BITS > 32 {
             vec![4201, 4202]
@@ -13847,7 +14146,7 @@ mod tests {
             "threads_of_process(self) {my_tids:?} must include current thread {my_tid}"
         );
 
-        // Today's behaviour is `CloakAndHide`, which cloaks everything but `DirectWindow`.
+        // CustomSiblingWindows::CloakAndHide: PreCloakTracker enabled for every technique except DirectWindow (carve-out).
         let direct_tracker = PreCloakTracker::new(
             CustomCaptureTechnique::DirectWindow,
             CustomSiblingWindows::CloakAndHide,
@@ -13864,8 +14163,7 @@ mod tests {
         );
         assert!(layered_tracker.enabled);
 
-        // The preset's own row: nothing is cloaked at all where it says so, and `Cloak` alone is
-        // still enough to cloak.
+        // Sibling Windows row: Disabled -> pre-cloak off; Cloak (or CloakAndHide) -> on (`cloaks()` = != Disabled).
         assert!(
             !PreCloakTracker::new(
                 CustomCaptureTechnique::InProcessHook,
@@ -13911,8 +14209,8 @@ mod tests {
                     id: 1,
                 }
             };
-        // A launch as the tests below have always read it: the walk on, which is where the two
-        // rows were absent and the behaviour was today's.
+        // Baseline launch for the tests below: whole-tree walk (ChildrenAndGrandchildren) +
+        // PictureWindow::Largest -> pre-`Child Processes`/`Picture Window`-row behaviour.
         let dummy_launch = |requested_capture: CustomCaptureTechnique| -> Launch {
             dummy_launch_with(
                 requested_capture,
@@ -13924,7 +14222,8 @@ mod tests {
                 dummy_launch_with(requested_capture, scope)
             };
 
-        // Wait cap shrinks from 5ms to 1ms for the first 150ms when waiting for a 64-bit job child.
+        // wait_cap_ms: 1 ms while enabled && pre_hook.is_none() && launched_at.elapsed() < 150 ms;
+        // else 5 ms. OffScreen launch -> disabled -> 5 ms; InProcessHook -> enabled -> 1 ms.
         let offscreen_launch = dummy_launch(CustomCaptureTechnique::OffScreen);
         let offscreen_pre =
             JobChildPreHook::new(&offscreen_launch, CustomCaptureTechnique::OffScreen);
@@ -13935,8 +14234,9 @@ mod tests {
         assert!(pre.enabled);
         assert_eq!(pre.wait_cap_ms(&hook_launch), 1);
 
-        // `Child Processes = Disabled` is the gate on writing this app's DLL into a pid it never
-        // began, so the pre-attach does not happen however the capture method is set.
+        // CONTRACT: JobChildPreHook::new enabled = (requested_capture == InProcessHook ||
+        // uses_hook_enforcement(placement)) && child_scope != Disabled; Disabled blocks DLL pre-attach
+        // regardless of capture technique.
         let no_children_launch = dummy_launch_with_scope(
             CustomCaptureTechnique::InProcessHook,
             CustomChildScope::Disabled,
@@ -13945,7 +14245,7 @@ mod tests {
             !JobChildPreHook::new(&no_children_launch, CustomCaptureTechnique::InProcessHook)
                 .enabled
         );
-        // ... and a hook-enforced placement does not route around it either.
+        // Hook placement (uses_hook_enforcement true) + OffScreen capture + Disabled scope -> still disabled.
         let mut hook_placement_launch = dummy_launch_with_scope(
             CustomCaptureTechnique::OffScreen,
             CustomChildScope::Disabled,
@@ -13955,7 +14255,7 @@ mod tests {
             !JobChildPreHook::new(&hook_placement_launch, CustomCaptureTechnique::OffScreen)
                 .enabled
         );
-        // A preset that asked for children at all keeps the pre-attach.
+        // child_scope != Disabled (Children) + InProcessHook -> enabled.
         let children_launch = dummy_launch_with_scope(
             CustomCaptureTechnique::InProcessHook,
             CustomChildScope::Children,
@@ -13964,8 +14264,8 @@ mod tests {
             JobChildPreHook::new(&children_launch, CustomCaptureTechnique::InProcessHook).enabled
         );
 
-        // `select_hook_or_census_candidate` immediately adopts a titled captured HWND >= 64x64
-        // when no larger visible Census window is present.
+        // select_hook_or_census_candidate: best=None + titled latch with area >= THE_SMALLEST_PICTURE
+        // -> latch adopted at once; a larger visible census candidate (5096 > 4096) beats a 4096 latch.
         let cap_hwnd = HWND(0x1000 as *mut _);
         let census_hwnd = HWND(0x2000 as *mut _);
         let mut first_cand = None;
@@ -13997,9 +14297,9 @@ mod tests {
             Some(census_hwnd)
         );
 
-        // **Where the preset asks for the window made last, the latch does not get a say.** The
-        // hook's handle is whatever the DLL saw first, so a census that has candidates wins even
-        // where the latch is the larger of the two — the case MPV Player's `mpv smtc` helper is.
+        // NewestComparable + census candidates (the_latch_has_no_say=true): the hook latch is ignored
+        // even when larger (9096 > 5096); census window wins after hidden settle -- the MPV `mpv smtc`
+        // helper case.
         let hidden_census = Some((
             CandidateRank {
                 tier: CandidateTier::Main,
@@ -14009,7 +14309,7 @@ mod tests {
             census_hwnd,
         ));
         let bigger_latch = Some((THE_SMALLEST_PICTURE + 5000, true, cap_hwnd));
-        // A hidden winner still settles for 40 ms, which is the wait this branch has always had.
+        // Hidden census winner waits hidden_settle (40 ms at every call site): elapsed 0 -> None.
         let mut first_cand = None;
         assert_eq!(
             select_hook_or_census_candidate(
@@ -14021,7 +14321,7 @@ mod tests {
             ),
             None
         );
-        // And once it has, the census's window is the one taken — not the larger latch.
+        // Settled (first_cand aged 45 ms >= 40 ms) -> census_hwnd returned, not the larger latch.
         let settled = Some((Instant::now() - Duration::from_millis(45), census_hwnd));
         let mut first_cand = settled;
         assert_eq!(
@@ -14034,8 +14334,8 @@ mod tests {
             ),
             Some(census_hwnd)
         );
-        // With the row at its default, the same two windows give the latch, which is what every
-        // preset did before the row existed.
+        // the_latch_has_no_say=false (`Largest` in production; pre-row behaviour): larger titled
+        // latch (9096) beats the hidden 5096 census candidate.
         let mut first_cand = settled;
         assert_eq!(
             select_hook_or_census_candidate(
@@ -14047,9 +14347,8 @@ mod tests {
             ),
             Some(cap_hwnd)
         );
-        // And where the look found nothing to classify at all, the caller passes `false` and the
-        // latch is still what answers — a program whose only window is one the census refuses is not
-        // left with no preview.
+        // No census candidates: caller passes the_latch_has_no_say = prefers_the_newest() && looked =
+        // false; a titled latch with area >= THE_SMALLEST_PICTURE answers so the hover still gets a preview.
         let mut first_cand = None;
         assert_eq!(
             select_hook_or_census_candidate(
@@ -14084,8 +14383,8 @@ mod tests {
             "the launched pid must be a member of the job from the start"
         );
 
-        // Dropping the job closes its only handle with `KILL_ON_JOB_CLOSE` set: the child it owns
-        // goes with it, while a retained process handle is still open.
+        // Drop closes PreviewJob's only handle with KILL_ON_JOB_CLOSE still set -> the child dies even
+        // though the test still holds the process handle.
         drop(job);
         assert!(
             engine_processes::wait_until_gone(pid, created, Duration::from_secs(3)),
@@ -14164,9 +14463,9 @@ mod tests {
 
     #[test]
     fn a_failed_job_detach_hands_the_handle_back_instead_of_closing_it() {
-        // A valid handle that is not a job makes `SetInformationJobObject` fail: the job must be
-        // returned with its handle still open, because closing a job that still carries
-        // `KILL_ON_JOB_CLOSE` would terminate the process the promotion was trying to keep.
+        // PreviewJob::detach on a valid non-job handle (event): SetInformationJobObject fails ->
+        // Err(self) returned with handle still open; PreviewJob::drop then closes it once. Closing a
+        // real job still carrying KILL_ON_JOB_CLOSE would kill the process promotion keeps.
         let not_a_job = unsafe {
             windows::Win32::System::Threading::CreateEventW(None, true, false, PCWSTR::null())
         }
@@ -14180,7 +14479,7 @@ mod tests {
             "the failed detach owns the handle back instead of closing it"
         );
         assert!(!returned.handle.is_invalid());
-        drop(returned); // Drop closes the event handle once
+        drop(returned); // PreviewJob::drop closes the handle once
     }
 
     #[test]

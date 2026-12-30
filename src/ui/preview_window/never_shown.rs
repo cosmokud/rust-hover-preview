@@ -1,25 +1,23 @@
-//! Beginning a viewer whose window is never on a screen: `CreateProcessW` with a `STARTUPINFO`
-//! that says so, and the pipe its own loading report arrives on.
+//! Launch a viewer (f3d) whose window is never shown by the OS: `CreateProcessW` with a
+//! `STARTUPINFO` carrying `SW_HIDE`, plus the pipe its loading report arrives on.
 //!
-//! **Why the launch is this module's and not `Command`'s.** f3d's window is born visible —
-//! measured on 4.0.1: at 180 ms it stands at 0,0, 316x339, decorated and black, and about 30 ms
-//! later it is moved to `--position`/`--resolution` — so `--position` cannot keep it off the screen,
-//! the position being applied after the window is created and shown. What does, measured, is
-//! `SW_HIDE` in the `STARTUPINFO` the process is begun with: no window of the process is visible at
-//! birth, after the move to the parking origin, or for the whole run, and once this app shows the
-//! window itself the client has real content (sampled `0x333333`, `0x323232`, `0x656566`, where a
-//! never-shown window's DC reads `0xFFFFFF`). `Command` cannot carry one — `CommandExt::show_window`
-//! is unstable in this toolchain (`windows_process_extensions_show_window`, issue #127544) — so the
-//! first `ShowWindow` in that window's life is `f3d_player::show_the_window`'s.
+//! WHY not `std::process::Command`: f3d's window is born visible and shown before `--position` is
+//! applied (measured on 4.0.1: at 180 ms it stands at 0,0 — 300x300 client, 316x339 decorated, black
+//! — and ~30 ms later moves to `--position`/`--resolution`), so only `SW_HIDE` in `STARTUPINFO`
+//! keeps it off screen. Measured: no window is visible at birth, after the move to the parking
+//! origin, or for the whole run; once this app shows it, the client has real content (sampled
+//! `0x333333`, `0x323232`, `0x656566`, where a never-shown window's DC reads `0xFFFFFF`).
+//! GOTCHA: `CommandExt::show_window` is unstable in this toolchain
+//! (`windows_process_extensions_show_window`, issue #127544), so the first `ShowWindow` in that
+//! window's life is `f3d_player::show_the_window`'s.
 //!
-//! **And the argv is still the launch's**: `f3d_player::launch` builds its `std::process::Command`
-//! exactly as every other launch does, and this reads the program, the arguments and the creation
-//! flags off it — so the command line the tests read back is the command line begun.
+//! CONTRACT: program and arguments come from the `Command` built by `f3d_player::launch` (from
+//! `engine_processes::hidden_command`); creation flags are NOT read from it — `CreateProcessW` gets
+//! `engine_processes::CREATE_NO_WINDOW` directly.
 //!
-//! **The report is the one handle of this app's the child is given**, besides the `NUL` device on
-//! stdin and stderr: `STARTF_USESTDHANDLES` means every handle the child is to see is named here,
-//! and a pipe is the only way the loading marker reaches a reader that is not the console (see
-//! `f3d_load`).
+//! The report pipe is the one non-NUL handle of this app's that the child is given:
+//! `STARTF_USESTDHANDLES` names stdout = pipe write end and stdin/stderr = `NUL`; the pipe is the
+//! only way f3d's loading marker reaches a reader other than the console (`f3d_load`).
 
 use super::*;
 use std::ffi::OsStr;
@@ -32,33 +30,31 @@ use windows::Win32::System::Threading::{
     STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
-/// The quote a command line's argument is wrapped in, and the escape the CRT reads back.
+/// `"` (UTF-16): wraps a quoted argument.
 const QUOTE: u16 = b'"' as u16;
-/// What an odd count of is a quote being escaped, and an even one a literal backslash.
+/// `\` (UTF-16): CRT escape char; runs are doubled before a quote or closing quote.
 const BACKSLASH: u16 = b'\\' as u16;
-/// The two characters that make an argument one that has to be quoted at all.
+/// Characters that force quoting (as do an empty argument or a quote; `quoted`).
 const SPACE: u16 = b' ' as u16;
 const TAB: u16 = b'\t' as u16;
 
-/// A viewer begun by hand: the process this app holds, the id it is booked in under, and the read
-/// end of the pipe its own report arrives on.
+/// A viewer begun by hand: owned process handle, its booked pid, and the read end of its report
+/// pipe.
 ///
-/// The process is an owned handle rather than a `Child` — there is no `Child` to be had from a
-/// `CreateProcessW` — which is what says the handle is closed once, here, on every road that ends
-/// with this struct dropped (see `video_playback::PlayerProcess`).
+/// The process is an `OwnedHandle` (no `Child` can be built from `CreateProcessW`), so the handle is
+/// closed exactly once when this struct drops (`src/ui/preview_window/video_playback.rs::PlayerProcess`).
 pub(super) struct NeverShown {
     pub(super) process: OwnedHandle,
     pub(super) pid: u32,
-    /// Handed to the report's own reader once, and read by it for as long as the viewer writes
-    /// (see `f3d_load::drain_it`).
+    /// Report pipe read end; taken once (`take_the_report_stream`) and read until EOF by
+    /// `f3d_load::drain_it`.
     pub(super) report: Option<std::fs::File>,
 }
 
 impl NeverShown {
-    /// Whether the process has ended, asked with a wait of nothing and answered by its exit code.
-    ///
-    /// `ExitStatus::from_raw` is what makes this the same answer `Child::try_wait` gives, and it is
-    /// the stable half of a `Child` this road has none of.
+    /// Poll whether the process ended (`WaitForSingleObject(handle, 0)`); anything other than
+    /// `WAIT_OBJECT_0` (including `WAIT_FAILED`) returns `Ok(None)`. On exit, `GetExitCodeProcess` ->
+    /// `ExitStatus::from_raw`, matching `Child::try_wait` without a `Child`.
     pub(super) fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         use std::os::windows::process::ExitStatusExt;
 
@@ -71,7 +67,8 @@ impl NeverShown {
         Ok(Some(std::process::ExitStatus::from_raw(code)))
     }
 
-    /// End the process, on the terms `Child::kill` does: a terminate request, and nothing waited on.
+    /// Terminate with exit code 1 and return immediately (nothing waited on); takes `&self`, unlike
+    /// `Child::kill`.
     pub(super) fn kill(&self) -> std::io::Result<()> {
         unsafe { TerminateProcess(self.handle(), 1) }.map_err(a_win32_error)
     }
@@ -81,29 +78,32 @@ impl NeverShown {
     }
 }
 
-/// A Win32 failure as the `io::Error` the `Child` road would have answered with.
+/// Map a Win32 error to the `io::Error` a `Child` call would return (`from_raw_os_error`).
 fn a_win32_error(error: windows::core::Error) -> std::io::Error {
     std::io::Error::from_raw_os_error(error.code().0)
 }
 
-/// Begin `command` with a `STARTUPINFO` that says its window is never to be shown, and answer the
-/// process, its id, and the read end of the pipe it reports on (see the module note).
+/// Begin `command` with `STARTUPINFO` hiding its window; returns the process, pid and read end of
+/// the report pipe, or `None` if any setup step fails (see the module note).
 ///
-/// The program is given as `lpApplicationName` rather than only as the command line's first token,
-/// so a path with spaces in it is a path and not two arguments; the command line carries it anyway,
-/// because that is the `argv[0]` the viewer reads back. **It is a path and not a name**: a name is
-/// searched for on `PATH` by `Command` and never by `lpApplicationName`, and what is handed in here
-/// is what `f3d_render::program` resolved — one of three paths.
+/// `lpApplicationName` gets the program path (not a PATH-searched name: `Command` resolves it, and
+/// `f3d_render::program` supplies one of three paths — configured `f3d_path`, a `find_program` hit,
+/// or the `%ProgramFiles%` install; `src/formats/f3d_render.rs::program`), while the command line
+/// also carries it as `argv[0]` for the viewer.
 ///
-/// Safety: nothing here is unsound, but the calls are Win32's: the handles this creates are the
-/// only ones the child inherits, and every one of them is closed on every path out of here.
+/// HANDLES: every handle created here is closed on error paths; on success `NUL` closes with its
+/// `File` local, the pipe write end is closed right after `CreateProcessW`, the thread handle is
+/// closed, and the process handle + pipe read end move into `NeverShown`.
+/// GOTCHA: `bInheritHandles` is `TRUE`, so the child inherits every inheritable handle in this
+/// process, not only the three named in `STARTUPINFO`; this call makes only `NUL` and the pipe write
+/// end inheritable (the read end's inherit bit is cleared).
 pub(super) fn spawn(command: &mut std::process::Command) -> Option<NeverShown> {
     let program = command.get_program();
     let application = wide(program);
     let mut line = a_command_line(program, command.get_args());
 
-    // **`NUL`, made inheritable by hand**: a handle this app opens is opened without
-    // `HANDLE_FLAG_INHERIT`, and a child named a handle it cannot inherit reads and writes nowhere.
+    // GOTCHA: Rust opens handles without `HANDLE_FLAG_INHERIT`; a handle named in `STARTUPINFO` that
+    // the child cannot inherit is useless, so set the inherit bit by hand.
     let nul = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -120,8 +120,8 @@ pub(super) fn spawn(command: &mut std::process::Command) -> Option<NeverShown> {
     let mut read = HANDLE::default();
     let mut write = HANDLE::default();
     unsafe { CreatePipe(&mut read, &mut write, Some(&inheritable), 0) }.ok()?;
-    // **The read end is this app's alone**: a child holding it is a pipe a reader of the child's
-    // own could never see close — and a pipe that cannot be said to be this app's is no launch.
+    // INVARIANT: only this app holds the read end (clear its inherit bit), or the parent's reader
+    // would never see the pipe close. On failure close both ends.
     if unsafe { SetHandleInformation(read, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }.is_err() {
         let _ = unsafe { CloseHandle(read) };
         let _ = unsafe { CloseHandle(write) };
@@ -137,8 +137,9 @@ pub(super) fn spawn(command: &mut std::process::Command) -> Option<NeverShown> {
             None,
             None,
             BOOL(1),
-            // The creation flags the launch asked for — `CREATE_NO_WINDOW`, the one every engine of
-            // this app's is begun with (see `engine_processes::hidden_command`).
+            // GOTCHA: hardcoded, NOT read from `command`; matches `engine_processes::CREATE_NO_WINDOW`,
+            // which `engine_processes::hidden_command` sets on every engine launch (`f3d_player::launch`
+            // starts from it).
             PROCESS_CREATION_FLAGS(engine_processes::CREATE_NO_WINDOW),
             None,
             PCWSTR::null(),
@@ -146,15 +147,15 @@ pub(super) fn spawn(command: &mut std::process::Command) -> Option<NeverShown> {
             &mut begun,
         )
     };
-    // **The write end is the child's from here, on every path**: a write end this app still held
-    // would keep the pipe open past the viewer's end, and its reader would wait for a close that
-    // cannot come. The `NUL` handle goes with this function's scope, which is the same every path.
+    // INVARIANT: close the write end on every path here; keeping it in this app would hold the pipe
+    // open past the viewer and its reader would wait for a close that cannot come. `NUL` closes with
+    // the function scope.
     let _ = unsafe { CloseHandle(write) };
     if started.is_err() {
         let _ = unsafe { CloseHandle(read) };
         return None;
     }
-    // Nothing of this app's waits on the thread, and the handle would outlive the one use it has.
+    // Thread handle closed: nothing waits on it, and it would leak otherwise.
     let _ = unsafe { CloseHandle(begun.hThread) };
 
     Some(NeverShown {
@@ -165,8 +166,8 @@ pub(super) fn spawn(command: &mut std::process::Command) -> Option<NeverShown> {
     })
 }
 
-/// The `STARTUPINFO` a viewer is begun with: **the one pair of flags that keeps its window off every
-/// screen** (see the module note), the show state it names, and the three handles it hands over.
+/// Build the `STARTUPINFO` naming `wShowWindow = SW_HIDE` and the three std handles: stdin/stderr =
+/// `NUL`, stdout = `report` pipe (`spawn`).
 fn a_startup_info(nul: HANDLE, report: HANDLE) -> STARTUPINFOW {
     STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
@@ -179,8 +180,8 @@ fn a_startup_info(nul: HANDLE, report: HANDLE) -> STARTUPINFOW {
     }
 }
 
-/// The command line `CreateProcessW` is handed: the program and then every argument, each quoted as
-/// the CRT reads it back (see `quoted`).
+/// NUL-terminated UTF-16 command line: `program` then each argument, separated by a space, each
+/// quoted by `quoted`.
 fn a_command_line<'a>(program: &'a OsStr, args: impl Iterator<Item = &'a OsStr>) -> Vec<u16> {
     let mut line: Vec<u16> = Vec::new();
     for argument in std::iter::once(program).chain(args) {
@@ -193,15 +194,12 @@ fn a_command_line<'a>(program: &'a OsStr, args: impl Iterator<Item = &'a OsStr>)
     line
 }
 
-/// One argument as the CRT's own parser reads it back, quoted the way it expects.
+/// Quote one argument the way the Windows CRT parses a command line back.
 ///
-/// The rules are the ones every Windows program's `main` is given its arguments by: an argument
-/// that is empty, or holds a space, a tab or a quote, is wrapped in quotes; a run of backslashes
-/// before a quote is doubled and one more added, so the quote is the escaped one; and a run at the
-/// end of an argument is doubled, so the closing quote is not escaped. Anything else is itself.
-///
-/// What this is for is the one thing a model's launch cannot lose: **a model's path with a space in
-/// it is one argument**, and a path that reached f3d as two is a file it cannot open.
+/// CONTRACT: an empty argument, or one containing space/tab/quote, is wrapped in `"..."`; a run of
+/// `n` backslashes before a `"` becomes `2n + 1` backslashes + `"`; a trailing run of `n` becomes
+/// `2n`; anything else is emitted verbatim.
+/// WHY: a model path with a space must reach f3d as one argv element; split in two it cannot open.
 fn quoted(argument: &OsStr) -> Vec<u16> {
     let units: Vec<u16> = argument.encode_wide().collect();
     let plain = !units.is_empty()
@@ -235,13 +233,13 @@ fn quoted(argument: &OsStr) -> Vec<u16> {
     quoted
 }
 
-/// One string as the UTF-16 a Win32 call takes, terminated.
+/// NUL-terminated UTF-16 for a Win32 wide-string argument.
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
 }
 
-/// A process this app can begin in a test and be sure ends: the machine's own command processor,
-/// told to leave with a code a test can read back.
+/// Test stand-in process that ends with exit code 3: `%COMSPEC% /c exit 3` via
+/// `engine_processes::hidden_command`.
 #[cfg(test)]
 pub(super) fn a_stand_in_process() -> std::process::Command {
     let shell = std::env::var_os("COMSPEC").expect("a machine has a command processor");
@@ -254,7 +252,7 @@ pub(super) fn a_stand_in_process() -> std::process::Command {
 mod tests {
     use super::*;
 
-    /// A command line as the string the desktop would see it as.
+    /// Decode a NUL-terminated UTF-16 command line for assertions.
     fn the_line(line: &[u16]) -> String {
         assert_eq!(line.last(), Some(&0), "a command line is a terminated one");
         String::from_utf16(&line[..line.len() - 1]).expect("the line is what was put in it")
@@ -265,9 +263,8 @@ mod tests {
         the_line(&a_command_line(OsStr::new(program), args.into_iter()))
     }
 
-    /// **A model's path with a space in it is one argument**, and so is a path with a quote, a run
-    /// of backslashes before one, and a trailing one: every rule the CRT's own parser reads a
-    /// command line back by, on the one line a model's launch hands it (see `quoted`).
+    /// CONTRACT (`quoted`): a path with a space, a quote, backslashes before a quote, or a trailing
+    /// run survives the CRT command-line parse as one argument; the program is quoted like any arg.
     #[test]
     fn a_path_with_a_space_survives_the_command_line() {
         assert_eq!(
@@ -322,9 +319,9 @@ mod tests {
         );
     }
 
-    /// **The viewer is begun with a show state and not a placement**: the window is hidden from the
-    /// first instruction it runs, and the three handles it is given are the `NUL` device on both
-    /// ends nothing reads and the pipe its report arrives on (see `a_startup_info`).
+    /// CONTRACT (`a_startup_info`): `cb` = `size_of::<STARTUPINFOW>()`, flags include
+    /// `STARTF_USESHOWWINDOW` + `STARTF_USESTDHANDLES`, `wShowWindow = SW_HIDE`, stdout = report pipe,
+    /// stdin/stderr = `NUL`.
     #[test]
     fn a_viewer_is_begun_hidden_and_told_which_handles_it_has() {
         let nul = HANDLE(0x1000 as *mut _);
@@ -359,11 +356,9 @@ mod tests {
         );
     }
 
-    /// **A viewer begun by hand is begun for real**: the pipe it is given is one this app holds the
-    /// read end of, and it closes when the viewer does — a write end this app kept would keep it open
-    /// past the end of the process, and the report's reader would wait on a close that cannot come
-    /// (see `spawn`). The rest of what the launch is asked is `video_playback`'s own test, which is
-    /// where the `PlayerProcess` it becomes is asked whether it has ended.
+    /// CONTRACT (`spawn`): the pipe's read end stays in this app and reaches EOF once the child exits
+    /// (write end closed in `spawn`); `PlayerProcess::NeverShown`'s wait/exit questions are covered
+    /// by `src/ui/preview_window/video_playback.rs::a_hand_begun_player_answers_the_questions_a_player_is_asked`.
     #[test]
     fn a_hand_begun_viewer_is_given_a_pipe_that_closes_with_it() {
         let mut command = a_stand_in_process();

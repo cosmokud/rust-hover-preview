@@ -1,26 +1,27 @@
-//! How big a file wants to be: every box and dimension question, the room a preview has to
-//! fit into, and the size a renderer is asked for at the scale of the display.
+//! Preview dimension queries: per-kind file boxes, the room a preview fits into, and the
+//! wait boxes placed while a measure, probe or engine page is pending.
 
 use super::*;
 use crate::text::text_paint::TextMetrics;
 
-/// The size of the picture a design document is previewed from: the page an installed
-/// render engine drew for it, the document's own size for a Photoshop file, and the size of
-/// the picture a project container, a CorelDRAW document or a PostScript one holds.
+/// Source size of a design document's preview picture, in layout units.
 ///
-/// What is neither of those is either a CorelDRAW document of the older shape — a RIFF
-/// container holding a bitmap rather than a zip holding a file — or the encapsulated
-/// PostScript a document was saved as before Illustrator wrote PDFs, and each reader
-/// answers for what a file is rather than for what it is called.
+/// ORDER (first matching reader answers, even with `None`):
+/// `src/engines/libreoffice_render.rs::rendered_page` present ->
+/// `src/readers/pdf_preview.rs::page_dimensions`; `is_psd_file` ->
+/// `src/readers/psd_image.rs::dimensions` (PSD/PSB merged image); else
+/// `src/readers/project_image.rs::dimensions` (zip preview member: Krita, OpenRaster, Procreate)
+/// -> `src/readers/eps_image.rs::dimensions` (embedded EPS preview of a local `.ai` saved without
+/// PDF compatibility; a `.ai` with a PDF header routes Ebook first,
+/// `src/formats/routing.rs::claim_ebook`).
 ///
-/// A file none of them will answer for reports no size, which is how a design document
-/// this app has no reader for comes to show nothing at all rather than a picture of some
-/// other format's making.
+/// CONTRACT: `None` when no reader answers; the design preview is dropped rather than drawn from
+/// another format. GOTCHA: `.cdr` is not a design document (RIFF CorelDRAW routes to `[libre]`;
+/// `src/formats/lists/built_ins.rs::DEFAULT_DESIGN_EXTENSIONS`).
 pub(super) fn design_dimensions(path: &Path) -> Option<(u32, u32)> {
-    // The page the engine drew is measured first, where there is one: what it holds is the
-    // document drawn — a page, sharp at whatever size the preview is shown at — rather than
-    // a picture of the document that its application kept at some smaller size. Nothing is
-    // asked of the engine here: a page it has not drawn is the preview loop's to ask for.
+    // The already-rendered engine page comes first: it is the document rendered at preview
+    // size, not a smaller picture the application embedded. Nothing is requested from the
+    // engine here; an undrawn page is the preview loop's to ask for.
     if let Some(page) = libreoffice_render::rendered_page(path) {
         return pdf_preview::page_dimensions(&page);
     }
@@ -32,13 +33,12 @@ pub(super) fn design_dimensions(path: &Path) -> Option<(u32, u32)> {
     project_image::dimensions(path).or_else(|| eps_image::dimensions(path))
 }
 
-/// The box a design document is placed at, read off the preview thread: what a document is
-/// measured from is its own header or the picture its format keeps of the whole thing, and both
-/// are reads of the file rather than of its directory entry (see `measured_off_the_tick`).
+/// Box a design document is placed at, measured off the preview thread (`MeasureScope::File`,
+/// wait `(WAITING_BOX, WAITING_BOX)`; see `src/ui/preview_window/hover_facts.rs::measured_off_the_tick`).
 ///
-/// The measure itself is `design_dimensions`, which the loader also asks for the source size of
-/// the picture it is about to draw: that one has to have an answer, so it is not asked through
-/// this (see `load_media`).
+/// XREF: measure is `design_dimensions`, also called synchronously for the source size by
+/// `src/ui/preview_window/load.rs::load_design_preview` and
+/// `src/ui/preview_window/custom_preview.rs::base_size`, which need an answer now.
 pub(super) fn design_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -50,19 +50,15 @@ pub(super) fn design_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The box a comic is placed at: the first plate's own size, and nothing at all for a container
-/// with no plate in it.
+/// Box a comic is placed at: the first plate's own size, or `None` for a container with no plate
+/// (layout drops the hover: no preview, no engine started).
 ///
-/// It is the one box of the book kind that is read out of the file rather than out of a page
-/// something drew: the plate is inside the container and this side is the reader, so the two
-/// answers are the size of that plate and nothing at all — and nothing is a hover that shows no
-/// preview and starts no engine, which is what a box of text under a comic's name gets (see
-/// `comic_preview`).
-///
-/// The size is read once per version of the comic, because it costs a walk of the container's
-/// own table of contents and a read of the plate it names rather than a header read of a file.
-/// Both of those are felt on a comic of any size, so the read is taken off the preview thread
-/// and the hover is laid out as the wait for it (see `measured_off_the_tick`).
+/// Ebook kind has two halves: PDF (`pdf_page_box`, page 1 size from the PDF engine) and comic
+/// (`comic_box`, name-routed via `previewed_as(Ebook)`). The plate lives inside the container,
+/// so the read costs a walk of the archive table of contents plus a read of the named plate
+/// (`src/readers/comic_preview.rs::dimensions`, memoized per path+mtime+len) and runs off the
+/// preview thread (`measured_off_the_tick`, `MeasureScope::File`); the hover is laid out as the
+/// wait and replayed when the answer lands.
 pub(super) fn comic_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -74,8 +70,10 @@ pub(super) fn comic_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The size a drawing asks to be shown at: what the preview inside an `.eps` is of, or what
-/// a metafile's own header declares.
+/// Size a vector drawing asks to be shown at: an `.eps` embedded preview or a metafile's declared
+/// extent. ORDER: `metafile_image::is_metafile_name` asks `metafile_image::dimensions` first,
+/// else `eps_image::dimensions` first; the other reader is the fallback (mirrors
+/// `src/ui/preview_window/load.rs::load_vector_preview`).
 pub(super) fn vector_dimensions(path: &Path) -> Option<(u32, u32)> {
     if metafile_image::is_metafile_name(path) {
         return metafile_image::dimensions(path).or_else(|| eps_image::dimensions(path));
@@ -84,56 +82,47 @@ pub(super) fn vector_dimensions(path: &Path) -> Option<(u32, u32)> {
     eps_image::dimensions(path).or_else(|| metafile_image::dimensions(path))
 }
 
-/// The box a video hover is placed at.
+/// Box a video hover is placed at, from the probe cache only (the probe's external processes,
+/// `src/ui/preview_window/video_probe.rs::probe_video_geometry`, must not run on the preview
+/// thread).
 ///
-/// A video is measured by a probe — `ffprobe` and a cropdetect pass, two external
-/// processes — and the probe is what a hover waits for when its file has not been
-/// measured yet: the answer then is the waiting box, which is the box every wait is shown
-/// in, and the layout that follows the probe's own replay reads the size here instead
-/// (see `video_probe_due`). What the probe answered when it does answer is one of two
-/// things, and the file's own lack of an answer is neither: a shape is the shape, and a
-/// file with nothing to measure is placed at the 16:9 box a player is handed a
-/// file it could not measure at — while a file the media engine would not open is answered
-/// with no size at all, which is how the layout drops it rather than putting up a box
-/// nothing would be drawn into. That is the only case the engine's answer is read for here,
-/// and it is a case only a machine with no FFmpeg on it reaches.
+/// ORDER/CONTRACT: `Measured(geometry)` -> `(width, height)` (displayed shape, crop applied);
+/// `Unmeasurable` -> `(1920, 1080)` 16:9 fallback for `VideoRoute::Ffplay | VideoRoute::Mpv`,
+/// `None` for `VideoRoute::MediaEngine | VideoRoute::NoPreview` (nothing to draw: engine declined
+/// or no player takes the file); cache `None` (unprobed) -> `(WAITING_BOX, WAITING_BOX)` (hover is
+/// the wait for the probe and replays on `VideoProbed`; see `video_probe_due`).
 pub(super) fn video_box(path: &Path) -> Option<(u32, u32)> {
     match cached_video_geometry(path) {
         Some(ProbedGeometry::Measured(geometry)) => Some((geometry.width, geometry.height)),
         Some(ProbedGeometry::Unmeasurable) => match video_route(path) {
             VideoRoute::Ffplay | VideoRoute::Mpv => Some((1920, 1080)),
-            // No player will take the file: the engine has turned it down on a machine where
-            // it was the only player there is, or the name is one only the `[ffmpeg]` list
-            // carries on such a machine. That is a file with no preview at all, and the layout
-            // is answered with no size so the hover is dropped rather than laid out into a box
-            // nothing would be drawn into (see `video_route`).
+            // No preview: `MediaEngine` did not open the file (its probe header failed too), and
+            // `NoPreview` has no installed player for it. `None` lets layout drop the hover rather
+            // than place a box nothing would be drawn into.
             VideoRoute::MediaEngine | VideoRoute::NoPreview => None,
         },
-        // Not probed yet: the wait for the probe, which is the box the hover is placed
-        // in until the answer lands and the hover is replayed.
+        // Not probed yet: the wait box until the probe answers and the hover replays.
         None => Some((office_preview::WAITING_BOX, office_preview::WAITING_BOX)),
     }
 }
 
-/// The picture a video's preview is drawn from: the size the file is shown at, and the part of
-/// the frame that picture is cut from where the probe settled on a crop, in the frame's own
-/// pixels.
+/// Picture a video preview draws from: displayed size plus the probe's crop (raw-frame pixels).
 ///
-/// It is the one answer both players are given, each in its own terms — FFmpeg's player as a
-/// filter on its command line, and the media engine as the source rectangle of its frame
-/// transfer, which is what it is normalized over here (see `video_player::Picture`) — and it is
-/// also what settles who scales a preview shown above 100%: the picture is what the engine is
-/// asked for at its own size, and the box is what this side scales it into (see
-/// `video_player::play`). The box is placed at the picture's shape, so a whole frame drawn into
-/// one is scaled down to fit and padded with the engine's border colour on the sides the file's
-/// own bars leave over — which is the black bar a preview of a file with a crop was growing
-/// down two of its edges.
+/// CONTRACT: `Measured(geometry)` -> `video_player::Picture` with `width/height` = displayed
+/// shape and `crop` wrapped in `video_player::Crop` (carries `frame_width/frame_height`, so
+/// `video_player::source_rect` normalizes over the raw frame); any other cache state (unprobed or
+/// `Unmeasurable`) -> `(width, height)` with no crop, i.e. the caller's box as the picture
+/// (nothing for either side to scale).
 ///
-/// It is read from the cache and never probed for, for the reason `video_box` reads a shape
-/// from there: this is asked on the preview thread, where the probe's two processes are the one
-/// wait that must not happen. A file the cache has no answer for is handed the box itself as its
-/// picture, which is a picture the size of the preview: nothing for either side to scale, and the
-/// arrangement every video had before this side could scale one.
+/// Both players get it in their own terms: FFmpeg's player via the `vf` chain in pixels
+/// (`src/ui/preview_window/video_playback.rs::the_video_chain`), the media engine via
+/// `source_rect` as a normalized fraction. `scales_here` compares the box against the picture: a
+/// box larger by `ENLARGEMENT_WORTH_RESAMPLING` (> 2%) on either axis -> this side resamples,
+/// else the engine fills the box (`src/readers/video_player/playback.rs::play`).
+///
+/// WHY cache read only: called on the preview thread. The box is placed at the picture's
+/// displayed shape (`video_box` reads the same `geometry.width/height`), so ordinary previews
+/// fill their own edges; only a later-reshaped pin box is padded with `BORDER` (opaque black).
 pub(super) fn probed_picture(path: &Path, width: u32, height: u32) -> video_player::Picture {
     match cached_video_geometry(path) {
         Some(ProbedGeometry::Measured(geometry)) => video_player::Picture {
@@ -156,13 +145,13 @@ pub(super) fn probed_picture(path: &Path, width: u32, height: u32) -> video_play
     }
 }
 
-/// How long a video plays, as the probe that measured it read. A container that does not say is
-/// answered with nothing, which is a transport bar with no length to draw a playhead against.
+/// Playback length in seconds from the cached geometry, or `None` when unprobed/unmeasurable or
+/// the container states no duration (transport bar has no total to draw a playhead against).
 ///
-/// **It is the file's own answer, and it is on no player's road.** The read that fills it is the
-/// media stack's header for every route except the one that hands a film to FFmpeg's player, so a
-/// machine with no FFmpeg on it still has a length for every film mpv plays — where a length taken
-/// from `ffprobe` alone left mpv's seekbar with no total at all (see `probe_video_geometry`).
+/// CONTRACT: cache read only. Filled by the probe's header pass: media-stack
+/// `video_player::header` first on the native and mpv routes (mpv falls back to `ffprobe`),
+/// `ffprobe` first on the FFmpeg route (falls back to the media stack), so mpv/native films have
+/// a length even with no FFmpeg installed (see `video_probe::probe_video_geometry`).
 pub(super) fn video_duration(path: &Path) -> Option<f64> {
     match cached_video_geometry(path) {
         Some(ProbedGeometry::Measured(geometry)) => geometry.duration,
@@ -170,21 +159,17 @@ pub(super) fn video_duration(path: &Path) -> Option<f64> {
     }
 }
 
-/// The subtitle file lying beside this file, as the probe that measured the film found it, or
-/// nothing where the folder holds none.
+/// Sidecar subtitle file found beside the film by the probe, from the cached geometry; `None`
+/// when unprobed/unmeasurable, when the probe did not search (Subtitles switch off; `Native`/`Mpv`
+/// arms leave it `None`; mpv finds its own sidecars), or when the folder holds none.
 ///
-/// It is read from the cache and never looked for here, which is the whole of what it is for:
-/// finding it is a `read_dir` of the film's own folder (`video_launch::sidecar_for`), and this is
-/// asked on the preview thread — inside the launch, so a seek, a resize, a volume change and a
-/// track change would each have paid the walk again. The probe resolves it once per file and
-/// version, beside the two processes it already runs, and this is where that answer is read
-/// (see `probe_video_geometry`).
+/// WHY cached: finding it is a `read_dir` of the film's folder (`video_launch::sidecar_for`), done
+/// once per file version on the FFmpeg-route probe thread so seek/resize/volume/track relaunches
+/// on the preview thread never walk the folder (`video_probe::probe_video_geometry`).
 ///
-/// It is asked of by the tests rather than by the launch, because the launch already holds the
-/// geometry it would name — it read the same entry a few lines above for the crop — so it takes
-/// the field out of that answer rather than paying a second lookup for it (see
-/// `start_video_playback`). This is the named way to ask, so that the reader is a thing with a
-/// name and not a field read spelled out at each use.
+/// `#[cfg(test)]` accessor only: the launch reads `VideoGeometry::sidecar` off the `measured`
+/// geometry it already holds (`video_playback::start_video_playback_where`); this named reader
+/// exists for the tests (`src/ui/preview_window/tests/video_hold.rs`).
 #[cfg(test)]
 pub(super) fn video_sidecar(path: &Path) -> Option<PathBuf> {
     match cached_video_geometry(path) {
@@ -193,20 +178,17 @@ pub(super) fn video_sidecar(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// A file's subtitle streams, as the probe that measured it read them, or none at all for a file
-/// the probe has no answer for.
+/// Subtitle stream count and player-default first track from the cached geometry; zero streams
+/// when the file is unprobed/unmeasurable or the `Preview Settings → Video → Subtitles` switch is
+/// off (`src/ui/preview_window/video_probe.rs::subtitles_wanted`).
 ///
-/// The `Preview Settings → Video → Subtitles` switch answers *no* streams wherever it is off —
-/// the same answer the probe itself gives under it (see `probe_video_geometry`) —
-/// and this is asked directly by the pin's transport, so the gate is answered here
-/// too rather than only in the geometry the probe caches.
-///
-/// "No answer" is answered as *no subtitle streams* rather than as nothing, because the two
-/// callers want the same thing out of it and only one of them can tell them apart: a relaunch
-/// naming `-sst s:0` at a file the probe never read is a player asked for a track in a file it
-/// has not been given, and a track this app has no idea exists is the one thing a specifier must
-/// never be guessed at. So an unprobed file plays with the player's own choice, which is what it
-/// has always done, and is re-seeded the moment the probe answers (see `PinTransport::subtitle`).
+/// CONTRACT: the switch is applied here as well as in the probe (which zeroes the cached
+/// `subtitles` and codec lists when off), because callers such as the pin transport ask this
+/// directly (`pin_playback::step_pinned_subtitle`, `pin_install.rs`, `video_playback.rs`). Zero
+/// streams makes
+/// `SubtitleStreams::chosen()` return `None`, so `video_launch::subtitle_filter` names no copied
+/// track and no track is guessed for a file whose header was never read; the probe replay
+/// re-seeds it when the answer lands (`PinTransport::subtitle`).
 pub(super) fn video_subtitles(path: &Path) -> SubtitleStreams {
     if !subtitles_wanted() {
         return SubtitleStreams { count: 0, first: 0 };
@@ -218,21 +200,15 @@ pub(super) fn video_subtitles(path: &Path) -> SubtitleStreams {
     }
 }
 
-/// Whether the small files this app copied out of this film's own subtitle tracks are ready to
-/// draw, as the probe's answer for the film holds them.
+/// Whether the cached geometry holds extracted subtitle copies (`VideoGeometry::derived.is_some()`):
+/// `false` when the Subtitles switch is off, the file is unprobed/unmeasurable, or
+/// `subtitle_files::resolve` found no finished drawable copy.
 ///
-/// The `Preview Settings → Video → Subtitles` switch answers `false` wherever it is off — no
-/// copy is wanted, so none can be ready — and this is asked directly by the pin's
-/// take-up, so the gate is answered here too rather than only in the geometry the
-/// probe caches.
-///
-/// What asks is the pin's take-up: the `ffplay` a hover began is adopted by the pin as it stands
-/// (see `take_up_pinned_window`), so a player begun while the copy was still coming is one a
-/// pinned window would draw on without the subtitles — and the take-up preloads the copy for the
-/// next relaunch where this answers yes and the player was one of those (see
-/// `reload_adopted_subtitles`). A film no probe has answered for is answered `false` here on the
-/// same terms as `video_subtitles`: an answer nothing read is not a copy, and a player begun for
-/// such a film has nothing to correct.
+/// Asked by the pin's adopted-player path (`pin_playback::reload_adopted_subtitles`, run after
+/// `pin_install::take_up_pinned_window` adopts a hover player as it stands): a player begun
+/// before the copy landed would draw on without subtitles, so the take-up hands the copy over
+/// (mpv) or preloads it for the next relaunch (FFmpeg). A film no probe answered for is `false`
+/// on the same terms as `video_subtitles`.
 pub(super) fn video_copy_ready(path: &Path) -> bool {
     if !subtitles_wanted() {
         return false;
@@ -244,14 +220,15 @@ pub(super) fn video_copy_ready(path: &Path) -> bool {
     }
 }
 
-/// The small file this film's copied subtitles are drawn from, where one is ready: the track this app
-/// copied out of the film, or the first copy where the track named is not one it carries (see
-/// `video_launch::subtitle_filter`, which names the same file for a launch).
+/// Copied subtitle file for `track`, falling back to track index 0 when `track` is `None` or out
+/// of range, provided the file is on disk; `None` when unprobed/unmeasurable, no copy resolved,
+/// or the file is gone.
 ///
-/// It is what a player that is **already running** is handed at runtime — mpv takes it as a subtitle
-/// file of its own (see `pin_playback::reload_pinned_subtitles`) — rather than the filtergraph a
-/// launch is given. A copy that is not there is answered with nothing: naming a file that does not
-/// exist is a player asked to open something that is not there.
+/// Same selection rule as `video_launch::subtitle_filter` (which names the file in a launch
+/// filtergraph). This is the runtime handoff to an already-running player: mpv gets it as a
+/// subtitle file of its own (`pin_playback::add_the_subtitles_to_the_player` ->
+/// `mpv_ipc::add_subtitles`). A missing file must answer `None`, never a path a player would
+/// fail to open.
 pub(super) fn video_subtitle_copy(path: &Path, track: Option<usize>) -> Option<PathBuf> {
     let Some(ProbedGeometry::Measured(geometry)) = cached_video_geometry(path) else {
         return None;
@@ -266,23 +243,21 @@ pub(super) fn video_subtitle_copy(path: &Path, track: Option<usize>) -> Option<P
         .map(Path::to_path_buf)
 }
 
-/// Whether this file is a video the probe has not answered for yet.
+/// Whether this hover is a video the probe has not answered for yet: `is_video()` and no cached
+/// geometry (`Measured` and `Unmeasurable` both count as answered).
 ///
-/// A hover for one cannot be laid out as a video — the layout has no shape to place — so
-/// it is laid out as the wait for the probe and replayed when the answer lands (see
-/// `video_probe` in the preview loop). A file the probe has already answered for is not a
-/// wait, whatever the answer was: an unmeasurable video is a video with a fallback box,
-/// not one to be probed again on every hover.
+/// Such a hover has no shape to be laid out as a video, so it is laid out as the wait and replayed
+/// when `PreviewMessage::VideoProbed` lands
+/// (`src/ui/preview_window/requests.rs::spawn_video_probe`; the `Show`/`ShowKeyboard` arms set
+/// `show_video_probe` from `video_probe_due(&hover)`).
 pub(super) fn video_probe_due(hover: &HoverFacts) -> bool {
     hover.is_video() && cached_video_geometry(hover.probe.path()).is_none()
 }
 
-/// The box a PDF page asks for, measured off the preview thread.
-///
-/// A page's size is read out of the document, and the PDF engine opens it whole to read it —
-/// which on a book of a thousand pages is a read that can be felt — so it is measured the way a
-/// video's shape is: the hover is laid out as the wait and replayed when the answer lands (see
-/// `measured_off_the_tick`).
+/// Box a PDF page asks for, measured off the preview thread (`MeasureScope::File`, wait
+/// `(WAITING_BOX, WAITING_BOX)`): `pdf_preview::page_dimensions` opens the document through the
+/// PDF engine to read page 1's size (cached per path+version, `None` cached too). The hover waits
+/// on the measure and replays when the answer lands (`measured_off_the_tick`).
 pub(super) fn pdf_page_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -294,8 +269,10 @@ pub(super) fn pdf_page_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The box a document the engine draws asks for: the size its own markup declares, read the
-/// same way and for the same reason — a document is read and parsed whole to be measured.
+/// Box an SVG document asks for, measured off the preview thread (`MeasureScope::File`, wait
+/// `(WAITING_BOX, WAITING_BOX)`): `src/readers/svg_preview.rs::measure` reads and parses the
+/// document whole under the decode budget. UNIT: whole CSS px; CONTRACT: absolute `width`/`height`
+/// -> `viewBox` -> 300x150 default viewport.
 pub(super) fn svg_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -307,11 +284,11 @@ pub(super) fn svg_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The box a specimen is drawn in, held for a file that parses as a font.
-///
-/// The box is this app's own — a font has no size it asks to be drawn at — so what the measure
-/// answers is whether the file is a font at all, and that costs a read of it: a collection is
-/// read whole to reach the face the specimen shows (see `font_preview::probe`).
+/// Box a font specimen is drawn in, measured off the preview thread (`MeasureScope::File`, wait
+/// `(WAITING_BOX, WAITING_BOX)`): `src/readers/font_preview/specimen.rs::probe` reads the file
+/// whole (memoized per path/version/face, `None` cached); `Some` -> `(SPECIMEN_WIDTH,
+/// SPECIMEN_HEIGHT)` = 1500x1000, `None` (not a font) -> no box. Fixed box because a font holds
+/// outlines and names no size.
 pub(super) fn font_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -326,9 +303,10 @@ pub(super) fn font_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The box a vector drawing asks for, measured the same way: what a metafile declares is read
-/// out of the whole file, which a drawing of any size takes with it (see
-/// `metafile_image::dimensions`).
+/// Box a vector drawing asks for, measured off the preview thread (`MeasureScope::File`, wait
+/// `(WAITING_BOX, WAITING_BOX)`): `vector_dimensions`. A metafile's extent comes from the whole
+/// file (`src/readers/metafile_image.rs::dimensions` -> `read_within_budget`); an `.eps` from its
+/// embedded preview.
 pub(super) fn vector_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -340,14 +318,13 @@ pub(super) fn vector_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// The box a listing asks for, measured off the preview thread: an archive's table of contents
-/// is a read that can be felt — every entry of a zip walked, a `.tar.gz` inflated to reach one
-/// — and the wait for it is the same kind of wait (see `measured_off_the_tick`).
+/// Box an archive listing asks for, measured off the preview thread in `MeasureScope::Room`
+/// (wait `(WAITING_BOX, WAITING_BOX)`): walking a zip table of contents or inflating a `.tar.gz`
+/// can be felt, so the hover waits on the measure (`measured_off_the_tick`).
 ///
-/// It is asked of the archives this app reads itself. An archive an engine lists is measured by
-/// `archive_box` instead: what that side waits for is the engine's own listing, and a listing
-/// that has been remembered is a page measured out of memory rather than out of a file (see
-/// `peazip_box`).
+/// In-app archive kinds only (`Archives`). An engine-listed archive goes through `peazip_box` ->
+/// `archive_box`: its listing is produced by the engine and remembered in
+/// `archive_listing::LISTINGS`, so the measure reads memory rather than the archive.
 pub(super) fn archive_box_off_the_tick(
     path: &Path,
     bounds: ScreenBounds,
@@ -374,20 +351,15 @@ pub(super) fn archive_box_off_the_tick(
     )
 }
 
-/// The box a sound's card asks for, with the probe that fills it beside it on the same thread.
+/// Box a sound's card asks for, and the probe that fills it, both run off the preview thread
+/// (`MeasureScope::Room`, wait = the Audio Scaling room `(room.width, room.height)` so the spinner
+/// already stands at the card's size and does not jump when the answer lands).
 ///
-/// Two things a hover on a sound waits for, and both of them are here. The first is the probe:
-/// whether this machine has anything that plays the file at all, and what the file says about
-/// itself — a source reader for the engine's own decoders, an `ffprobe` pass for FFmpeg's —
-/// and a file neither of them can play is a hover answered with nothing rather than with a card
-/// of facts nothing will ever play. The second is the card's own layout, which is a page of
-/// text wrapped to the room the Audio Scaling setting gives it (see `audio_box_room`).
-///
-/// Both are off the preview thread, and what the hover waits in meanwhile is the spinner: a
-/// probe is a process, and the box it answers with is what the replayed hover is laid out at
-/// (see `measured_off_the_tick`). The wait is laid out at the room itself, so that the
-/// spinner stands at the box the card will take and does not jump size when the answer
-/// lands.
+/// ORDER in the measure closure: `audio_track::ask` (source reader for the media engine, `ffprobe`
+/// for FFmpeg; a file neither can play yields no card -> `None`), then `audio_card` (hover card,
+/// no chrome) and `audio_preview::measure` over the `audio_box_room` room at the share's font
+/// percent (`current_audio_options`).
+/// XREF: `src/readers/audio_track.rs::ask`, `src/text/audio_preview/card.rs::measure`.
 pub(super) fn audio_box(
     path: &Path,
     bounds: ScreenBounds,
@@ -410,31 +382,32 @@ pub(super) fn audio_box(
         },
         (room.width, room.height),
         move || {
-            // What the machine has for the file, asked once per file and version and held for the
-            // hovers that follow — and answered by the disk a run before this one wrote, where it
-            // wrote one: a file nothing can be read from costs one probe per hover rather than one
-            // per frame, because an answer that found nothing is not an answer either level holds
-            // (see `audio_track::ask`).
+            // Ask for the file's track once per path+version+room scope: `audio_track::ask` checks
+            // the run memo (`PROBED`) then the disk entry, else runs `probe_audio_track`. Only a
+            // `Track` is memoized (memory + disk); an empty probe result is stored at neither
+            // level, so it re-probes when the room scope changes or the held box is gone.
             audio_track::ask(&source, || probe_audio_track(&source));
 
-            // Nothing: this is the card a *hover* is measured with, and a hover's own window is a window
-            // nobody is in (see `audio_card`).
+            // `None` elapsed/duration/offsets: the card a *hover* is measured with; a hover's
+            // window takes no input (see `audio_engine::audio_card`).
             let card = audio_card(&source, None, None, 0, 0, None)?;
             audio_preview::measure(&card, room.width, room.height, dpi, options)
         },
     )
 }
 
-/// Get original dimensions of media for positioning calculations, of a file whose answer the
-/// caller already has.
+/// File-derived box for one of a hover's kinds, from an answer the caller already holds: the
+/// per-kind chain called at the end of `media_dimensions_of` (`media_dimensions` is the same
+/// query for a caller with no hover).
 ///
-/// It is asked of the answer rather than of the path because the caller is `media_dimensions`,
-/// which was handed the same answer a few lines above and used to read the file's directory
-/// entry again to get it (see `HoverFacts`).
+/// The content match at the top is defensive for a direct caller: `media_dimensions_of` has
+/// already returned for `Content::Kind`. WHY `&HoverFacts`: reuses the single `route`/`probe`
+/// read instead of re-reading directory entries or config per question
+/// (see `src/ui/preview_window/hover_facts.rs::HoverFacts`).
 pub(super) fn get_media_dimensions_of(hover: &HoverFacts, path: &Path) -> Option<(u32, u32)> {
-    // What the file's content says it is comes ahead of what its name does, where the two
-    // disagree: the box a file is placed at is the box of the kind its content belongs to,
-    // and a format no kind previews is placed nowhere at all — see `content_type`.
+    // Content verdict outranks the name: bytes that name a kind take that kind's box; bytes that
+    // name no previewable format (`Content::Foreign`) are placed nowhere (`None`); `Content::Unknown`
+    // falls through to the name chain below (see `src/formats/content_type.rs`).
     match hover.route.content {
         crate::formats::content_type::Content::Kind(kind) => {
             return media_dimensions_of_kind(kind, path)
@@ -447,100 +420,89 @@ pub(super) fn get_media_dimensions_of(hover: &HoverFacts, path: &Path) -> Option
         return video_box(path);
     }
 
-    // A model is measured where the content question above measures it, and this is the road a file
-    // whose *name* no list claims takes: a `.stl` is binary and its bytes name no kind, so the
-    // router's answer is the name's and the box is this app's own (see `media_dimensions_of_kind`).
-    // It is the hover's own answer rather than the list's, because a name can be a model's and be
-    // drawn as something else: a `dxf` is the viewer's only where the drawing holds 3D geometry,
-    // and the render engine's sheet is measured at its own box (see `claim_libre`).
+    // Model routed by name (`Content::Unknown`, e.g. binary `.stl` whose bytes name no kind):
+    // `hover.is_a_model()` = route.named == Models && the `3D` gate on. Uses the hover's answer so
+    // `dxf` follows `routing::claim_libre` (viewer only for 3D geometry with f3d available;
+    // otherwise the 2D sheet is `Libre` and measured by `libre_box`).
     if hover.is_a_model() {
         return media_dimensions_of_kind(PreviewType::Models, path);
     }
 
-    // A PDF is measured from its own first page; one that cannot be read as a
-    // PDF reports no dimensions, which drops the preview instead of guessing.
+    // PDF (`is_pdf_preview` = PDF name/list or `.ai` with PDF header, plus Ebook gate): page 1
+    // size via `pdf_page_box`; unreadable PDF -> `None` (preview dropped, never guessed).
     if pdf_preview::is_pdf_preview(path) {
         return pdf_page_box(path);
     }
 
-    // And a comic, whose page is a picture inside the container: it is measured where the hook asks
-    // it, beside the PDF, because the two are the same kind of preview — a page of a book — and are
-    // told apart by the reader rather than by the user. A box with no plate in it is measured as
-    // nothing, which is the hover that shows no preview at all (see `comic_box`).
+    // Comic: the other half of Ebook (PDF was handled above), told apart by `routing::page_of`.
+    // `comic_box` = first plate size; `None` for a container with no plate (layout drops hover).
     if previewed_as(path, PreviewType::Ebook) {
         return comic_box(path);
     }
 
-    // An Office document is measured from the page that has been drawn for it — by Office
-    // where its own application is installed, and by the render engine beside it where it is
-    // not. A document with neither is measured as the page it is about to get — while a page
-    // is coming, which is the only case where one is.
+    // Office document: `src/readers/office_preview.rs::measure` ORDER = reusable Office kept page
+    // -> engine-beside page -> `(WAITING_BOX, WAITING_BOX)` while the Document gate is on -> `None`
+    // (nothing to show and nothing on the way; preview dropped).
     if previewed_as(path, PreviewType::Document) {
         return office_preview::measure(path);
     }
 
-    // A document this app hands to a render engine is measured from the page that engine
-    // drew, and a page not drawn yet is the wait for one: the layout places the spinner's
-    // own box, the preview loop asks the engine for the document, and the hover is replayed
-    // when the page lands (see `libre_render_is_due`). Nothing is converted here, and
-    // nothing is waited on — a launch on this thread is a preview, a tray and a pointer
-    // held for as long as the engine takes, which is what a document the engine cannot draw
-    // never ends.
+    // Render-engine document: `libre_box` measures an already-rendered page, else waits while one
+    // is due, else `None` (engine missing or refused). Nothing is launched or waited on here; a
+    // launch on the preview thread would hold tray/pointer for the engine's whole runtime
+    // (`src/ui/preview_window/engine_render.rs::libre_render_is_due` requests it).
     //
-    // It is asked where the hook asks it — after the office list, ahead of the design list
-    // — because a name can sit in two lists: CorelDRAW is a design document to this app and
-    // a drawing to the engine, and it is the engine that draws it (see `libre_formats`).
+    // ORDER matches `src/formats/routing.rs::CLAIMS`: after `claim_document`, before
+    // `claim_magick`/`claim_design`/`claim_vector`. Shared names resolve by claim order (`dif`:
+    // DV bytes -> Videos, text head -> Libre; `dxf`: `claim_libre` keeps 2D sheets and yields 3D
+    // models to `claim_models`).
     if previewed_as(path, PreviewType::Libre) {
         return libre_box(path);
     }
 
-    // And a picture the ImageMagick engine develops, measured where the hook asks it: after
-    // the documents an engine draws, ahead of the design, vector, font and image lists, none
-    // of which would have claimed a `.nef` anyway. What is measured is the picture the engine
-    // wrote, and one it has not written yet is the wait for it (see `magick_box`).
+    // ImageMagick-only list names (`[magick]`: dcm, dcx, xcf, dpx, raw dumps, ...): `magick_box`
+    // measures the picture the engine developed, else waits while one is due. Camera raws are
+    // `[image]` names and reach `magick_box` through the Images arm below, not this one
+    // (`src/formats/routing.rs::claim_magick`).
     if previewed_as(path, PreviewType::Magick) {
         return magick_box(path);
     }
 
-    // And a book the ebook engine converts, measured where the hook asks it: beside the listing
-    // engine and the document engines, none of whose lists would have claimed a `.mobi` anyway.
-    // What is measured is the page the engine wrote, and one it has not written yet is the wait
-    // for it (see `calibre_box`).
+    // Calibre ebook (`[calibre]` list + shared `ebook_preview_enabled` gate): `calibre_box`
+    // measures the converted page, else waits while one is due.
+    // GOTCHA: routing `CLAIMS` checks `claim_calibre` before `claim_document`/`claim_libre`/
+    // `claim_magick`, while this chain checks them before Calibre; only a user-edited list overlap
+    // can route one kind and measure another.
     if previewed_as(path, PreviewType::Calibre) {
         return calibre_box(path);
     }
 
-    // A design document is measured from the picture it is previewed from — the merged
-    // image at the end of a Photoshop file, or the picture a project container holds —
-    // and a file neither reader will answer for reports no size, which is how it comes
-    // to show nothing at all rather than a box nothing would be drawn into.
+    // Design document: `design_box` measures the preview picture (`design_dimensions`); `None`
+    // when no reader answers, so the preview is dropped rather than left as a box nothing draws
+    // into.
     //
-    // It is asked ahead of the two kinds below it because the gate asks it ahead of them:
-    // a name written into the design list as well as into the vector or font list is a
-    // design document, and the two questions further down would report a size for another
-    // kind than the one the tray was asked to switch.
+    // Asked before Vector/Fonts because `routing::CLAIMS` asks `claim_design` before
+    // `claim_vector`/`claim_fonts`: a name in `[design]` and `[vector]`/`[font]` is a design
+    // document, and the later readers would report a box for the wrong kind/gate.
     if previewed_as(path, PreviewType::Design) {
         return design_box(path);
     }
 
-    // An SVG is measured from the document rather than from a header: the size it asks
-    // to be drawn at is the size the layout places, and the engine draws it at whatever
-    // box comes out of that. It is asked ahead of the readers of the other half of its
-    // kind — the vector list names a document beside the metafiles, and neither of those
-    // readers would take one — and ahead of the `Images` gate, which is the other list
-    // that may have claimed it. A document is its own kind either way: what draws one is
-    // not a decoder, and the switch for it is not the switch for pictures. A file of a
-    // kind that is switched off reports no size, which is how the layout drops its
-    // preview.
+    // SVG document (`svg_preview::is_svg_file` = svg/svgz name gate), asked ahead of `vector_box`
+    // (the `[vector]` list shares svg with metafiles/EPS spellings, whose readers would return
+    // `None`) and ahead of the `Images` gate (a hand-edited `[image]` svg routes to `Vector` in
+    // `routing::claim_images`; the gate for an SVG is `Vector`'s, not `Images`'s). `can_draw()` =
+    // WebView2 runtime available and not stood down after a failed start; switched-off kind or
+    // missing engine -> `None`, so layout drops the preview and no file read is spent.
     if svg_preview::is_svg_file(path) {
         if !PreviewType::Vector.enabled() {
             return None;
         }
 
-        // The engine is what draws a document, so a machine without one — or a spell
-        // the engine has stood down for — has no document preview at all. Reporting no
-        // size is what keeps a hover from opening a box nothing would be drawn into,
-        // and it costs no read of the file.
+        // The browser engine draws a document: no runtime, or a runtime stood down after a start
+        // failure (`src/engines/webview_preview/api.rs::can_draw`), means no document preview at
+        // all. `None` keeps the hover from opening a box nothing would be drawn into and costs no
+        // file read.
         if !webview_preview::can_draw() {
             return None;
         }
@@ -548,18 +510,16 @@ pub(super) fn get_media_dimensions_of(hover: &HoverFacts, path: &Path) -> Option
         return svg_box(path);
     }
 
-    // A vector drawing is measured from the records it holds: what an `.eps` keeps a
-    // preview of, or what a metafile's own header declares its drawing to be.
+    // Replayed vector drawing: extent of the records the file holds (`vector_box` ->
+    // `vector_dimensions`).
     if previewed_as(path, PreviewType::Vector) {
         return vector_box(path);
     }
 
-    // A font is measured at a box of this app's own rather than by anything the file says:
-    // a font has no size it asks to be drawn at — what it holds is outlines — so the box is
-    // the shape a specimen wants, and the share of the display `font_scale` names decides
-    // how large that box is shown. `Fonts` is the gate, and a file that will not parse as a
-    // font reports no size at all: that is how a `.ttf` that is something else comes to show
-    // nothing rather than a page of another font's glyphs.
+    // Font (`[font]` list + Fonts gate): fixed specimen box (`font_box`), needs the browser engine
+    // (`can_draw`). `font_scale` (default 50%) narrows that box to a share of the display
+    // (`preview_scale::scale_of_kind` Fonts). A file that parses as no font answers `None` ->
+    // preview dropped rather than another font's glyphs.
     if previewed_as(path, PreviewType::Fonts) {
         if !webview_preview::can_draw() {
             return None;
@@ -568,26 +528,25 @@ pub(super) fn get_media_dimensions_of(hover: &HoverFacts, path: &Path) -> Option
         return font_box(path);
     }
 
-    // Whatever is left is a picture, so the `Images` gate is what decides it.
+    // Everything left is a picture: the `Images` gate (shared by `Magick` in `enabled_in`) decides.
     if !PreviewType::Images.enabled() {
         return None;
     }
 
-    // The readers of this app first, and the installed image converter behind them: a picture they
-    // will not measure — a camera raw on a machine without the codec for it, a `.heic` with no HEIF
-    // extension — is the wait for the engine, which is what its own box is (see `magick_box`).
+    // In-app/WIC readers first (`picture_box`, off-thread measure; first call returns the waiting
+    // box); only once its held measure is `None` does `magick_box` run — e.g. camera raw without
+    // a codec, `.heic` without HEIF extension (`media_dimensions_of_kind(Images)` uses the same
+    // fallback).
     picture_box(path).or_else(|| magick_box(path))
 }
 
-/// The box for one of the kinds a file's content answered with — see `content_type`.
+/// File-derived box for a kind decided without the name chain: content-classified kinds
+/// (`Content::Kind`) and `HoverFacts::is_a_model`.
 ///
-/// It is the arm the chain above would have taken had the file been named what its content
-/// says it is, and each arm is what that arm measures: the same reader, asked of the file
-/// itself rather than of the name it is under. The gate is asked here as the chain asks it
-/// per kind, so a kind switched off has no box and comes down the way it always does.
-///
-/// Two kinds have no size of their own: an archive listing and a text preview are both laid
-/// out from the frame the loader paints rather than from anything their file says.
+/// CONTRACT: `None` when `kind.enabled()` is off; otherwise the same reader call the chain arm
+/// for `kind` uses. Room-dependent kinds (Text painted by this app, Archives, Peazip, Audio) are
+/// measured in `media_dimensions_of` (bounds/dpi/screen_height needed); here Text answers only
+/// `html_page_box()` for engine-drawn HTML, else `None`.
 pub(super) fn media_dimensions_of_kind(kind: PreviewType, path: &Path) -> Option<(u32, u32)> {
     if !kind.enabled() {
         return None;
@@ -595,15 +554,13 @@ pub(super) fn media_dimensions_of_kind(kind: PreviewType, path: &Path) -> Option
 
     match kind {
         PreviewType::Videos => video_box(path),
-        // A sound is measured against the room it is drawn in — the card is a page of text
-        // wrapped to the box it is given — so it is asked where the bounds and the DPI are,
-        // beside the drawn kinds and not here (see `media_dimensions`).
+        // Room-dependent: measured in `media_dimensions_of` -> `audio_box` (needs bounds/dpi); no
+        // file-derived box.
         PreviewType::Audio => None,
         PreviewType::Ebook => pdf_page_box(path),
         PreviewType::Archives | PreviewType::Peazip => None,
-        // A page of HTML the engine draws is the exception among the kinds that have no size
-        // of their own: it is drawn in a box of this app's rather than painted into one (see
-        // `html_page_box`).
+        // Engine-drawn HTML gets this app's nominal page box; app-painted text has no
+        // file-derived box and is measured in `media_dimensions_of` -> `text_box`.
         PreviewType::Text => html_is_engine_drawn(path).then(html_page_box),
         PreviewType::Document => office_preview::measure(path),
         PreviewType::Libre => libre_box(path),
@@ -621,25 +578,23 @@ pub(super) fn media_dimensions_of_kind(kind: PreviewType, path: &Path) -> Option
             .then(|| font_box(path))
             .flatten(),
         PreviewType::Images => picture_box(path).or_else(|| magick_box(path)),
-        // A model has no size of the file's own to be placed at: the picture f3d draws of one is
-        // drawn at whatever box it is asked for, so what the layout is given is this box of the
-        // app's own scaled by the share `model_scale` names (see `f3d_render::model_box`).
-        // A machine with no
-        // f3d reports no size, which is how a model comes to show nothing rather than a box nothing
-        // would be drawn into.
+        // Model: no file size of its own; f3d draws whatever box it is asked for, so layout gets
+        // `src/formats/f3d_render.rs::model_box` (1280x800) scaled by `model_scale`
+        // (`preview_scale::scale_of_kind`). No f3d -> `None` (shows nothing rather than a box
+        // nothing would draw into).
         PreviewType::Models => f3d_render::available().then(f3d_render::model_box),
     }
 }
 
-/// The box a document the render engine draws is placed at: the page it has already drawn
-/// for this version of the document, the wait for one that is on its way, and nothing at
-/// all for a document the engine has turned down or for a machine with no engine to draw
-/// one with.
+/// Box a render-engine document is placed at. ORDER: `libreoffice_render::available()` false ->
+/// `None`; an already-rendered page (`rendered_page`: usable `%PDF-` page or whole-document
+/// artifact) -> `pdf_preview::page_dimensions` (unreadable page -> `None`); `refused(path)` ->
+/// `None` (engine declined this version); else `(WAITING_BOX, WAITING_BOX)` while a page is due.
 pub(super) fn libre_box(path: &Path) -> Option<(u32, u32)> {
     if !libreoffice_render::available() {
-        // Nothing to draw it with, so there is nothing to show: a machine without the
-        // engine shows no preview for these names rather than the thumbnail the file
-        // carries, which is the whole reason the name is in this list.
+        // No engine installed: `[libre]` names have no in-app reader, so no preview. (An old
+        // CorelDRAW `.cdr` thumbnail is deliberately not read; see `DEFAULT_DESIGN_EXTENSIONS` in
+        // `src/formats/lists/built_ins.rs`.)
         return None;
     }
 
@@ -655,21 +610,16 @@ pub(super) fn libre_box(path: &Path) -> Option<(u32, u32)> {
     Some((office_preview::WAITING_BOX, office_preview::WAITING_BOX))
 }
 
-/// The box a book the ebook engine converts is placed at: the page it has already converted for
-/// this version of the book, the wait for one that is on its way, and nothing at all for a book the
-/// engine has turned down or for a machine with no engine to convert one with.
+/// Box a Calibre-converted book is placed at; same shape as `libre_box`. ORDER:
+/// `calibre_render::available()` false -> `None`; already-converted page (`rendered_page`) ->
+/// `pdf_preview::book_page(&page)` -> its `size` (first non-flat opening page, `None` if
+/// unreadable); `refused(path)` -> `None`; else `(WAITING_BOX, WAITING_BOX)` while a page is due.
 ///
-/// It is the shape `libre_box` has, and it is the same question: what is placed is a page the
-/// engine wrote rather than a size the file asks for — a book holds no page of its own, which is
-/// the whole reason it is handed to an engine — so the box is the page's own and, until there is
-/// one, the spinner's. Nothing is converted here: a book the engine has answered nothing for yet is
-/// the wait, and the loop asks for the page the moment there is a hover to ask for it (see
-/// `request_calibre_render`).
+/// Nothing is converted here: the loop requests the page once there is a hover to ask for it
+/// (`src/ui/preview_window/engine_render.rs::request_calibre_render`).
 pub(super) fn calibre_box(path: &Path) -> Option<(u32, u32)> {
     if !calibre_render::available() {
-        // Nothing to convert it with, so there is nothing to show: a machine without the engine
-        // shows no preview for these names rather than the first page of the markup a `.fb2` is,
-        // which is the whole reason the name is in this list.
+        // No engine installed: `[calibre]` names have no in-app reader, so no preview.
         return None;
     }
 
@@ -685,29 +635,22 @@ pub(super) fn calibre_box(path: &Path) -> Option<(u32, u32)> {
     Some((office_preview::WAITING_BOX, office_preview::WAITING_BOX))
 }
 
-/// The box a picture the ImageMagick engine develops is placed at: the size the engine
-/// developed it at, the wait for one that is on its way, and nothing at all for a file the
-/// engine has turned down or for a machine with no engine to develop one with.
+/// Box an ImageMagick-developed picture is placed at. ORDER: `imagemagick_render::available()`
+/// false -> `None`; developed picture (`imagemagick_render::dimensions`, from in-memory
+/// `DEVELOPED_SIZE` or the persisted PNG page header) -> `Some(size)`; `refused(path)` -> `None`;
+/// raw sample dump (`is_raw_sample`) -> `raw_geometry(path)` (shape from file length; `None` when
+/// no shape fits); else `(WAITING_BOX, WAITING_BOX)` while the picture is due.
 ///
-/// It is the engine's own kind's box, and it is the box the picture kind falls back to where the
-/// readers of this app measure nothing — a camera raw on a machine without the codec for it, a
-/// `.heic` with no HEIF extension (see `picture_box` and `get_media_dimensions`).
+/// The size is the developed picture's own (`src/ui/preview_window/load.rs::load_magick_picture`
+/// scales it by the picture scale; layout scales by the same). The wait box is deliberately not
+/// the room the engine is asked for: the room is the ceiling the picture is developed at, chosen
+/// before the picture's size exists (`src/ui/preview_window/load_dispatch.rs::PendingLoad::room`).
 ///
-/// The size is the picture's own — read from the header of the bytes the engine wrote, which
-/// is the size the preview is drawn at under the picture scale — and it is what the layout
-/// places and what the frame is keyed by. Nothing is converted here: a file the engine has
-/// developed nothing for yet is the wait, and the loop asks for the picture the moment there
-/// is a hover to ask for it (see `request_magick_render`).
-///
-/// The wait is a spinner's box and says nothing about how large the picture will be drawn,
-/// which is why it is not the room the engine is asked for: a picture is only this size
-/// *after* the conversion, so the room it is developed in is a ceiling on the size its
-/// preview can ever be drawn at (see `PendingLoad::room`).
+/// Also the Images fallback (`picture_box(path).or_else(|| magick_box(path))`) where in-app/WIC
+/// readers measure nothing (camera raw without codec, `.heic` without HEIF extension).
 pub(super) fn magick_box(path: &Path) -> Option<(u32, u32)> {
     if !imagemagick_render::available() {
-        // Nothing to develop it with, so there is nothing to show: a machine without the
-        // engine shows no preview for these names rather than the picture the camera left
-        // inside the file, which is what the shell's own thumbnail is for.
+        // No engine installed: `[magick]`-only names have no in-app reader to fall back to.
         return None;
     }
 
@@ -720,10 +663,9 @@ pub(super) fn magick_box(path: &Path) -> Option<(u32, u32)> {
         return None;
     }
 
-    // A raw sample dump is the one file the engine cannot measure for itself: what shape it is
-    // comes from its own length rather than from a conversion, which is arithmetic this side can
-    // do — and a dump whose length does not settle a shape is a file with no preview rather than
-    // one to wait for (see `raw_geometry`).
+    // Raw sample dump: headerless, so ImageMagick cannot measure it either; `raw_geometry`
+    // derives the shape from file length. A length that settles no shape -> `None` (preview
+    // dropped rather than waiting for a conversion the engine would refuse).
     if imagemagick_render::is_raw_sample(path) {
         return imagemagick_render::raw_geometry(path);
     }
@@ -731,15 +673,17 @@ pub(super) fn magick_box(path: &Path) -> Option<(u32, u32)> {
     Some((office_preview::WAITING_BOX, office_preview::WAITING_BOX))
 }
 
-/// A picture's own size, read the way this app reads one: its own header, and the codec
-/// Windows keeps for the picture formats this app's decoder has no reader for.
+/// A picture's own drawn size, read the way the loader reads it: image-crate header first (or
+/// codec/embedded-preview dimension for camera raws,
+/// `src/ui/preview_window/pixels.rs::image_dimensions_with_header_check`), then the ImageMagick
+/// box/wait for a raw whose WIC frame is a thumbnail.
 ///
-/// The shape is the one the picture is *drawn* at, not the one it is stored at: the EXIF
-/// orientation is applied here exactly as the loader applies it, because a box measured
-/// without it is a portrait box for a landscape picture, and a preview placed by it covers
-/// the pointer it was meant to stand away from. And a raw whose codec answers a thumbnail
-/// is measured as the picture the converter develops (or the wait for one), since that is
-/// what is drawn.
+/// CONTRACT: EXIF/XMP orientation (`crate::formats::metadata::read(path).orientation(&settings)`
+/// with `Settings::current()`) is applied via `crate::formats::metadata::oriented_size`, matching
+/// `src/ui/preview_window/load.rs::load_static_image` — without it a landscape picture gets a
+/// portrait box. GOTCHA: `codec_frame_is_a_thumbnail` + Magick gate + engine available + not
+/// refused -> `magick_box(path)` (the converter draws that frame:
+/// `src/ui/preview_window/load_dispatch.rs::load_picture`).
 pub(super) fn picture_dimensions(path: &Path) -> Option<(u32, u32)> {
     if crate::formats::magick_formats::codec_frame_is_a_thumbnail(path)
         && PreviewType::Magick.enabled()
@@ -756,10 +700,9 @@ pub(super) fn picture_dimensions(path: &Path) -> Option<(u32, u32)> {
         .map(|(width, height)| crate::formats::metadata::oriented_size(width, height, orientation))
 }
 
-/// The box a picture is placed at, read off the preview thread: a header is a read of the file
-/// like any other, and a file on a volume that has stopped answering is a hover that would
-/// otherwise stand with no spinner and no preview until it is answered — for a picture the same
-/// as for the page of text beside it (see `measured_off_the_tick`).
+/// Box a picture is placed at, measured off the preview thread (`MeasureScope::File`, wait
+/// `(WAITING_BOX, WAITING_BOX)`): a header read can block on a stalled volume, so the hover shows
+/// the spinner instead of standing with neither spinner nor preview (`measured_off_the_tick`).
 pub(super) fn picture_box(path: &Path) -> Option<(u32, u32)> {
     let source = path.to_path_buf();
 
@@ -771,19 +714,20 @@ pub(super) fn picture_box(path: &Path) -> Option<(u32, u32)> {
     )
 }
 
-/// Whether this hover is the wait for a page rather than a preview of one: an Office
-/// document, a document the render engine draws or a book the ebook engine converts, with
-/// nothing drawn for it yet and a page on the way.
+/// Whether this hover is a wait for an engine-produced result rather than a drawable preview: an
+/// Office document with no page yet (`SourceKind::None`), or any file whose engine render is due —
+/// a render-engine page (`libre_render_is_due`: `[libre]` list or an Office document the engine
+/// draws), a Magick picture, a PeaZip listing or a Calibre book
+/// (`src/ui/preview_window/engine_render.rs::{libre,magick,peazip,calibre}_render_is_due`).
 ///
-/// A hover like that is placed by the spinner's own box, a pointer gap off the hand,
-/// rather than by the size a preview would take: it is the wait for the file under the
-/// hand, which belongs at the hand. The page is laid out again by the replay that arrives
-/// with it, so nothing here has to guess how large it will be.
+/// Layout places such a hover as the spinner's own box at the pointer's own corner
+/// (`at_the_pointer_corner` in `src/ui/preview_window/event_loop.rs`); the engine-ready replay
+/// lays it out again at the real box. Also asked by the cold-pin take-up
+/// (`src/ui/preview_window/pin_install.rs::a_cold_pins_file_is_owed`).
 pub(super) fn page_is_on_the_way(path: &Path) -> bool {
-    // A file whose bytes are another kind is not a document a page is coming for, which is
-    // the same question the render tier is asked before it is asked for one: a picture left
-    // under a document's name is drawn here, and placing it at the pointer as the wait for a
-    // page would be a preview waiting for nothing (see `content_names_another_kind`).
+    // A file whose bytes name another kind is not an Office page: the render tier asks the same
+    // `content_names_another_kind` before requesting one (`engine_render::office_render_is_due`).
+    // Placing it at the pointer as a page wait would wait for nothing.
     let office = previewed_as(path, PreviewType::Document)
         && !content_names_another_kind(path, PreviewType::Document)
         && matches!(
@@ -798,13 +742,12 @@ pub(super) fn page_is_on_the_way(path: &Path) -> bool {
         || calibre_render_is_due(path)
 }
 
-/// The size the layout should place and scale a preview from.
+/// Size the layout should place and scale a preview from, for a caller with no `HoverFacts` yet:
+/// reads `HoverFacts::read(path)` and delegates to `media_dimensions_of`.
 ///
-/// A text file has no size of its own, so the box its first screenful wants is
-/// measured here, bounded by the display it will be shown on. That makes the
-/// measurement an intrinsic size in the same sense a PDF page's is: the layout
-/// can fit it into the space beside the cursor, and the text renderer is handed
-/// the box that comes out of that.
+/// The text box it returns is an intrinsic size like a PDF page's: measured within the display
+/// room, fitted beside the cursor by layout, then re-measured at the fitted width
+/// (`text_preview_layout`).
 pub(super) fn media_dimensions(
     path: &Path,
     bounds: ScreenBounds,
@@ -814,9 +757,9 @@ pub(super) fn media_dimensions(
     media_dimensions_of(&HoverFacts::read(path), path, bounds, dpi, screen_height)
 }
 
-/// The same, of a file whose answer the caller already has — which is the form the `Show` arm
-/// asks it in, so that installing a hover reads one file's directory entry rather than the two
-/// this and `get_media_dimensions` used to read between them (see `HoverFacts`).
+/// Same as `media_dimensions`, reusing a `HoverFacts` the caller already read (the form the
+/// `Show`/`ShowKeyboard` arms, pin geometry and pin take-up ask it in, so a hover reads one
+/// directory entry rather than one per question; see `HoverFacts`).
 pub(super) fn media_dimensions_of(
     hover: &HoverFacts,
     path: &Path,
@@ -824,34 +767,31 @@ pub(super) fn media_dimensions_of(
     dpi: u32,
     screen_height: u32,
 ) -> Option<(u32, u32)> {
-    // What the file's own bytes say it is comes first, as it does for the loader that draws
-    // it and for the share it is laid out at: a `.txt` whose bytes are a picture is measured
-    // as the picture it is rather than read as a page of text it is not — which for a file
-    // whose bytes are not text is no measurement at all, and a preview that never appears
-    // for a file that would otherwise be drawn.
+    // Bytes first, matching the loader and the scale choice: a `.txt` whose bytes are a picture is
+    // measured as that picture. `Content::Foreign` (bytes name no previewable format) comes down
+    // the name chain below and ends at `get_media_dimensions_of`'s `None`.
     if let crate::formats::content_type::Content::Kind(kind) = hover.route.content {
         return match kind {
-            // The three kinds measured against the room they are drawn in, which is a question
-            // this side has the answer to and `media_dimensions_of_kind` does not.
+            // Room-dependent kinds: bounds/dpi/screen_height are only available here, so these do
+            // not go through `media_dimensions_of_kind`; engine-drawn HTML takes the page box.
             PreviewType::Text if html_is_engine_drawn(path) && PreviewType::Text.enabled() => {
                 Some(html_page_box())
             }
-            // And a text file that is not one, which is the arm this group is about: the
-            // room it is drawn in is a question `media_dimensions_of_kind` cannot answer.
+            // App-painted text: measured in the `text_scale` room at the screen-height font size.
             PreviewType::Text => text_box(path, bounds, dpi, screen_height),
             PreviewType::Archives => archive_box_off_the_tick(path, bounds, dpi, screen_height),
             PreviewType::Peazip => peazip_box(path, bounds, screen_height),
-            // And the fourth kind that is wrapped to its room: a sound's card is painted at a
-            // fixed font size and cut to the box it is given, and what stands in for it until
-            // the probe beside it has answered is the waiting spinner.
+            // Sound card: measured in the Audio Scaling room at that share's font size; the probe
+            // is part of the same off-thread measure (see `audio_box`). Archives and Peazip above
+            // are the other two room-dependent arms.
             PreviewType::Audio => audio_box(path, bounds, dpi, screen_height),
             _ => media_dimensions_of_kind(kind, path),
         };
     }
 
-    // A page of HTML the engine draws is measured at a box of this app's own, for the reason
-    // a specimen is: the page asks for no size, and the box is the one the layout scales by
-    // `document_scale` (see `html_page_box`).
+    // Engine-drawn HTML page for a name-routed (`Content::Unknown`) hover: nominal app box
+    // (1280x800 scaled by `document_scale`), engine wraps inside it
+    // (`src/ui/preview_window/video_hw.rs::html_page_box`).
     if html_is_engine_drawn(path) && PreviewType::Text.enabled() {
         return Some(html_page_box());
     }
@@ -864,17 +804,14 @@ pub(super) fn media_dimensions_of(
         return archive_box_off_the_tick(path, bounds, dpi, screen_height);
     }
 
-    // And an archive an engine lists, measured where the hook asks it: beside the archive list
-    // above it, which is where the two are told apart — a name in that list is read by this app
-    // itself, and one in this list is read by an engine. What is measured is the page the
-    // engine's listing makes, and a listing that has not come back yet is the wait for one (see
-    // `peazip_box`).
+    // Engine-listed archive: `is_peazip_file` = `[peazip]` claim, not excluded, no `[archives]`
+    // claim on the same name; `Peazip` gate on. Box = remembered engine listing's measured page
+    // via `archive_box`, else wait box while due, else `None` (`peazip_box`).
     if peazip_formats::is_peazip_file(path) && PreviewType::Peazip.enabled() {
         return peazip_box(path, bounds, screen_height);
     }
 
-    // A sound is the fourth kind measured against its room, and the last: what a hover on one
-    // asks is a card whose facts a probe has to bring back first (see `audio_box`).
+    // Sound: the last room-dependent arm (card + probe; see `audio_box`).
     if hover.is_audio() {
         return audio_box(path, bounds, dpi, screen_height);
     }
@@ -882,42 +819,34 @@ pub(super) fn media_dimensions_of(
     get_media_dimensions_of(hover, path)
 }
 
-/// The room a page of text is measured in: the display's work area cut down to the share
-/// `text_scale` asks for.
+/// Room a text page is measured in: display work area reduced by `text_scale`'s share
+/// (`PreviewScale::target_scale`; fit variants and any share > 100% -> 1.0, i.e. the whole work
+/// area; failed `CONFIG` lock -> 1.0).
 ///
-/// A page of text has no size of its own to be drawn at — it is measured at the font size the
-/// display's screen height gives, and the answer is however many rows and columns that font takes in the
-/// room it is measured in — so what the setting names is that room rather than a share of
-/// anything the file holds. `Fit to Screen` is the whole of the work area, which is the room
-/// this kind was given before the setting existed, and a share past the whole is the whole: a
-/// page is never measured in more display than the display has.
-///
-/// It is a ceiling and not a zoom, which is the whole of the difference between this and the
-/// scale of a picture: a page that takes less room than the share allows keeps the room it
-/// takes, and a `Text Size` large enough to fill the share cannot grow the page past it (see
-/// `text_box`).
+/// Ceiling, not zoom: the setting names only the room text is wrapped/measured in; a page that
+/// takes less keeps its own box (`text_box`), and a large `Text Size` cannot grow it past the
+/// share. UNIT: physical px of `bounds`; each axis rounded to nearest, floored at 1.
 pub(super) fn text_box_room(bounds: ScreenBounds) -> (u32, u32) {
     let share = CONFIG
         .lock()
         .map(|config| config.text_scale.target_scale().unwrap_or(1.0).min(1.0))
         .unwrap_or(1.0);
 
-    // A column is a whole character and a row a whole line, so each side is rounded to the
-    // nearest one rather than cut: the share is a room to measure in, and a room a pixel
-    // narrower than it asks for is a page with a column missing from it.
+    // Round to nearest rather than down: the share is a room to measure in, and a pixel cut from
+    // it can drop a whole column or row. Floor at 1 for tiny rooms.
     let width = ((bounds.right - bounds.left).max(1) as f32 * share).round();
     let height = (bounds.height().max(1) as f32 * share).round();
 
     (width.max(1.0) as u32, height.max(1.0) as u32)
 }
 
-/// The font size a sound's card is built at for a share: the default
-/// text size at the 10% anchor, scaled by the share's fraction of the
-/// anchor and rounded to the nearest whole percent — 63%, 125%, 188%,
-/// 250% and 313% for the five shares the menu offers. A share a hand
-/// edits past the menu's top end derives a font past the 1000% the
-/// metrics honor, which is clamped to it (see `TextMetrics::new`) —
-/// the same clamping every other font size answer is put through.
+/// Font percent a sound card is built at for an `audio_scale` share:
+/// `DEFAULT_TEXT_FONT_SCALE_PERCENT` (125%) scaled by `min(share, 1.0) /
+/// (DEFAULT_AUDIO_SCALE_PERCENT / 100)` (anchor = 10%), rounded to whole percent.
+///
+/// CONTRACT: UNIT percent. Menu shares 25/20/15/10/7/5 (`src/shell/tray/ids.rs::AUDIO_SCALE_CHOICES`)
+/// -> 313/250/188/125/88/63. Fit variants (`target_scale() == None`) -> share 1.0 -> 1250, clamped
+/// to 1000 by `TextMetrics::new` (`sanitize_text_font_scale_percent`).
 pub(super) fn audio_font_scale_percent(scale: PreviewScale) -> u32 {
     let share = scale.target_scale().unwrap_or(1.0).min(1.0);
     let anchor = DEFAULT_AUDIO_SCALE_PERCENT as f32 / 100.0;
@@ -925,9 +854,8 @@ pub(super) fn audio_font_scale_percent(scale: PreviewScale) -> u32 {
     (DEFAULT_TEXT_FONT_SCALE_PERCENT as f32 * share / anchor).round() as u32
 }
 
-/// What the Audio Scaling setting answers for a work area: the room a
-/// sound's card is laid out over, and the font size the card is built
-/// at (see `audio_font_scale_percent`).
+/// Audio Scaling room for a work area: card base room and the font percent it is built at
+/// (`audio_font_scale_percent`). UNIT: `width`/`height` physical px, `font_scale_percent` percent.
 pub(super) struct AudioRoom {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -935,27 +863,23 @@ pub(super) struct AudioRoom {
     pub(super) font_scale_percent: u32,
 }
 
-/// The room a sound's card is laid out over, and the font size the card
-/// is built at: the work area of the display the pointer is on times the
-/// share the Audio Scaling setting names (see `audio_box`), and the
-/// default text size scaled by the share's fraction of the 10% anchor.
+/// Room a sound's card is laid out over and the font percent it is built at. ORDER: share =
+/// `min(target_scale or 1.0, 1.0)` (a share past the whole display is the whole display);
+/// `font_scale_percent = audio_font_scale_percent(scale)`; padding =
+/// `TextMetrics::new(dc, dpi, font_scale_percent).padding` (throwaway compatible DC);
+/// `width = round(share * work_width) + 2*padding`, `height = round(share * work_height)`, both
+/// floored at 1.
 ///
-/// A share past the whole display is the whole display, so a hand-edited
-/// value above `100%` cannot put a card wider than the screen. The width
-/// room is that share of the width plus twice the card's own margin — the
-/// margin being the padding the card is drawn inside, read at the font
-/// size the card is built at for the share, so the margin scales with the
-/// card the way Windows scaling scales a window's chrome — and the height
-/// room is the plain share of the height: the card's height is its own,
-/// content-driven at that font, and the share of the height is only the
-/// guard that answers a room too short to draw a card in with nothing.
+/// WHY padding on width: it is the card's own margin at that font and scales with the card like
+/// window chrome under Windows scaling; card height is content-driven at that font, so the height
+/// share is only a guard for a too-short room (`src/text/audio_preview/card.rs::measure`: width
+/// clamped up to `MIN_CONTENT_ADVANCES` body advances + padding, `max_height` guard only).
 pub(super) fn audio_box_room(bounds: ScreenBounds, scale: PreviewScale, dpi: u32) -> AudioRoom {
     let share = scale.target_scale().unwrap_or(1.0).min(1.0);
     let font_scale_percent = audio_font_scale_percent(scale);
 
-    // The card's own margin, at the font size the card is built at for
-    // this share: a compatible DC to measure with, created and dropped
-    // here, the way `window_button_band` takes one.
+    // Card margin at this share's font size; throwaway compatible DC just to read
+    // `TextMetrics::padding` (`window_button_band` does the same).
     let dc = unsafe { CreateCompatibleDC(None) };
     let padding = TextMetrics::new(dc, dpi, font_scale_percent)
         .map(|metrics| metrics.padding)
@@ -964,8 +888,7 @@ pub(super) fn audio_box_room(bounds: ScreenBounds, scale: PreviewScale, dpi: u32
         let _ = DeleteDC(dc);
     }
 
-    // A column is a whole character and a row a whole line, so each side is
-    // rounded to the nearest one rather than cut (see `text_box_room`).
+    // Same round-to-nearest rule as `text_box_room`; floor at 1.
     let width = ((bounds.right - bounds.left).max(1) as f32 * share).round() + (padding * 2) as f32;
     let height = (bounds.height().max(1) as f32 * share).round();
 
@@ -976,14 +899,13 @@ pub(super) fn audio_box_room(bounds: ScreenBounds, scale: PreviewScale, dpi: u32
     }
 }
 
-/// The box a page of text asks for: as many lines and columns as the room its own setting
-/// gives it holds, at the font size the display's screen height gives them — read off the
-/// preview thread, because reading the page is what a hover on a large file waits for (see
-/// `measured_off_the_tick`).
+/// Box a text page asks for, measured off the preview thread in `MeasureScope::Room` (wait
+/// `(WAITING_BOX, WAITING_BOX)`): `src/text/text_preview/frame.rs::measure` at the
+/// `text_box_room` cap, using `screen_height` + `current_text_options()` (font size follows screen
+/// height, not DPI).
 ///
-/// The room it is measured against is part of what the box is held under rather than something
-/// this side keeps: a page wrapped to a narrower room takes more rows, so a box held for another
-/// room is a page laid out to the wrong one (see `MeasureScope`).
+/// The room is part of the held-box key (`MeasureScope::Room`): a page wrapped to a narrower room
+/// takes more rows, so a box held for another room would be a page laid out to the wrong one.
 pub(super) fn text_box(
     path: &Path,
     bounds: ScreenBounds,
@@ -1009,8 +931,9 @@ pub(super) fn text_box(
     )
 }
 
-/// And the box a listing asks for, which is the same shape of question asked of an archive's
-/// own table of contents.
+/// On-thread `src/text/archive_preview.rs::measure` of an archive listing
+/// (`archive_box_off_the_tick` is the in-app/off-thread counterpart). Called by `peazip_box`
+/// once the engine's listing is in `archive_listing::LISTINGS` (cache hit, no archive walk).
 pub(super) fn archive_box(
     path: &Path,
     bounds: ScreenBounds,
@@ -1028,26 +951,23 @@ pub(super) fn archive_box(
     )
 }
 
-/// The box an archive the PeaZip engine lists is placed at: the box the same listing would be
-/// measured at had this app read the archive itself, the spinner's own box while the engine has
-/// not answered yet, and nothing at all for a file the engine has turned down or for a machine
-/// with no engine to list it.
+/// Box a PeaZip-engine archive is placed at. ORDER: `peazip_render::available_for(path)` false ->
+/// `None`; `archive_box` (remembered engine listing measured at the archive page's own size;
+/// `None` until the listing exists) -> `Some(size)`; `refused(path)` -> `None`; else
+/// `(WAITING_BOX, WAITING_BOX)` while the kind's listing is due.
 ///
-/// The measurement is the archive page's own, and it is the same one either way: a listing is a
-/// listing, and where it came from is not something the layout is told (see
-/// `archive_listing::listing_for`). What is waited for is a page that does not exist yet — the box
-/// an engine's answer has not arrived for says nothing about how large it will be — so it is
-/// placed as the spinner, at the pointer's own corner, and laid out again by the replay that
-/// arrives with the answer.
+/// The wait box is not the page's shape (the engine's answer is not in yet): it is placed as the
+/// spinner at the pointer's own corner and laid out again by the PeaZip-ready replay. Same
+/// listing either way — in-app or engine-produced — because `archive_listing::listing_for` stores
+/// both in `LISTINGS` and `archive_preview` does not know which wrote it.
 pub(super) fn peazip_box(
     path: &Path,
     bounds: ScreenBounds,
     screen_height: u32,
 ) -> Option<(u32, u32)> {
     if !peazip_render::available_for(path) {
-        // Nothing to list it with, so there is nothing to show: a machine without the engine — or
-        // with an installation that does not carry the one tool this name is read by — shows no
-        // preview for it rather than a page of something else.
+        // No engine, or an installation missing the tool this name routes to (`available_for`):
+        // `None` -> no preview rather than a page of something else.
         return None;
     }
 
@@ -1063,33 +983,24 @@ pub(super) fn peazip_box(
     Some((office_preview::WAITING_BOX, office_preview::WAITING_BOX))
 }
 
-/// A text preview's box, placed for the width it came out with.
+/// Re-place a text hover's box for the width the layout actually gave it; returns the (possibly)
+/// re-placed layout and the re-measured size for the wait to re-place from.
 ///
-/// The box a text preview is placed from is measured at the width the *display* can
-/// give, and the layout fits that box beside the cursor or the focused item by
-/// shrinking it whole. Text does not shrink with it: the lines wrap at the width the
-/// box ends up with, and a narrower box needs *more* rows than the proportional
-/// height leaves — a long line that took two rows at the display's width takes three
-/// in the box that came back — so the frame could show the first of them and the
-/// rest of the line was cut off below it. Measuring the document again at the width
-/// the box actually has is what gives it the height the text really takes there, and
-/// placing the result again is the same rule that put it there the first time.
+/// WHY: `text_box` measures at the display room (work-area width), and layout may shrink that box
+/// whole (`compute_mouse_layout`); text wraps at the final width, so a narrower box needs MORE rows
+/// than the proportional height leaves and the frame would clip lines below. Re-measure with
+/// `text_preview::measure` at `(layout.preview_w.min(room.0), layout.max_height.min(room.1))`, then
+/// `place(size)` (the caller's closure re-places with `HoverPlacement { orig_dims: size, .. }`).
 ///
-/// The size that measure answered with is handed back with the layout, because the
-/// wait that follows the pointer re-places from the size it was given as well: left
-/// at the display's own measurement it would step around the name for a height the
-/// wrapped frame does not have (see `HoverPlacement`).
+/// CONTRACT: returns `(layout, Some(size))` when re-placed; `(layout, None)` for non-text, a
+/// browser-drawn HTML page (`hover.html_drawn_by_the_engine`: the engine wraps inside the box
+/// `media_dimensions` gave it, `html_page_box`), a measure still running (`measure_waiting`),
+/// measure failure, or a `place` that yields `None`. The returned size is stored back into
+/// `placement.orig_dims` in the `Show` arm so the wait re-places from the wrapped height
+/// (`src/ui/preview_window/load_dispatch.rs::HoverPlacement`).
 ///
-/// The re-measure is held to the room `text_scale` named rather than to the work area
-/// (see `text_box_room`): wrapping at a narrower width takes *more* rows, so a page
-/// measured at a share of the display and again at the width the layout gave it would
-/// otherwise come back taller than the share allows — and at `Fit to Screen` the room is
-/// the whole work area, which is wider and taller than the layout is, so nothing is
-/// clamped at the setting's own start.
-///
-/// A page the browser engine draws is the one text kind not measured here: it is laid out
-/// at the box `media_dimensions` gave it and the engine wraps it inside that, so there is
-/// no page of this app's to measure (see `html_page_box`).
+/// The `room` min-clamp keeps the re-measure inside `text_scale`'s ceiling; at `Fit to Screen` the
+/// room is the whole work area and nothing clamps.
 pub(super) fn text_preview_layout(
     hover: &HoverFacts,
     path: &Path,
@@ -1102,18 +1013,15 @@ pub(super) fn text_preview_layout(
         return (layout, None);
     }
 
-    // A page the engine draws keeps the box it was measured at rather than being wrapped as
-    // text: the engine is handed that box and lays the page out in it, so a measure here would
-    // be a second page in a box the engine never saw (see `html_page_box`).
+    // Engine-drawn HTML page: keeps the box `media_dimensions` measured; the engine wraps inside
+    // it, so re-measuring here would produce a second, wrong box (`html_page_box`).
     if hover.html_drawn_by_the_engine() {
         return (layout, None);
     }
 
-    // A read of this file is running, and the wait for it is what this side has: there is nothing
-    // to wrap yet — how many rows the page takes is what the read is being taken for — and asking
-    // here would be a second read of the same bytes on the thread that draws, which is the whole
-    // of what the read was moved off it for. The hover is laid out as the wait and replayed with
-    // the box when the answer lands, and this is asked again then (see `measured_off_the_tick`).
+    // A measure for this file is still running (`measured_off_the_tick` spawned it): nothing to
+    // wrap yet, and asking again would be a second read on the preview thread, which is what the
+    // off-thread measure exists to avoid. The hover is laid out as the wait and replayed.
     if measure_waiting(path) {
         return (layout, None);
     }
@@ -1135,14 +1043,14 @@ pub(super) fn text_preview_layout(
     }
 }
 
-/// The effective DPI of the display nearest `(x, y)`, which is what every margin a
-/// layout is written around is scaled by (see `logical_px`). A text preview's font size
-/// is scaled by that display's full screen height instead (see `screen_height_at`).
+/// Effective DPI of the display nearest `(x, y)`: the scale every logical-px layout margin is
+/// multiplied by (`pointer.rs::logical_px`, `dpi / 96`). Text preview font size uses that
+/// display's full screen height instead (`displays.rs::screen_height_at`).
 ///
-/// The display is asked and not the window the point happens to be over, and the display's
-/// answer is kept for one display and asked about again for the next: both of those are the
-/// adapter's, and the question of what to do where the machine cannot name a display is the
-/// same one a placement asks and so is asked in the same place (see `displays::display_at`).
+/// `displays::dpi_at` -> `display_at(&DESKTOPS, x, y)`: asks the display under the point (not the
+/// window there, which carries its own process's scale) through the adapter's one-entry
+/// last-monitor DPI cache (`Desktop::scale_of`); no named display falls back to the primary work
+/// area at `BASELINE_DPI` (96) in `displays::display_at`.
 pub(crate) fn monitor_dpi_from_point(x: i32, y: i32) -> u32 {
     dpi_at(x, y)
 }
