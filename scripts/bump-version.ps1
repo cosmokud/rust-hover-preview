@@ -1,19 +1,27 @@
-# Bumps the app's patch version and opens the matching changelog section.
+# Bumps the app version in the three files that must agree and opens the matching changelog section.
 #
-# The version this app is lives in three files that must agree: `[package] version` in
-# `Cargo.toml`, the same package's entry in `Cargo.lock`, and a `## [X.Y.Z]` heading in
-# `CHANGELOG.md` (the deploy workflow checks the tag against all of them, and extracts the
-# release notes from that heading). `build.rs` and the packagers read the version from cargo, so
-# these three are the whole edit.
+# INVARIANT: `Cargo.toml::package.version`, the `rust-hover-preview` `[[package]]` entry in
+# `Cargo.lock`, and a `## [X.Y.Z]` heading in `CHANGELOG.md` carry the same version. Cargo exposes
+# the manifest version as `CARGO_PKG_VERSION` (crate, `build.rs`/`winres` exe version block) and
+# `build-installers.ps1` reads it from `cargo metadata`; a stale `Cargo.lock` is rewritten by a
+# normal cargo build and rejected under `--locked`.
 #
-# The default bump is the patch number: 0.6.15 becomes 0.6.16. An explicit version can be given
-# with `-Version` when the bump is not the next patch.
+# CONTRACT: deploy gates (`.github/workflows/deploy.yml`, `.github/workflows/manual-deploy.yml`,
+# `.github/workflows/test-deploy.yml`) compare the tag/ref with `Cargo.toml` and require a
+# `## [<version>]` heading in `CHANGELOG.md` (release notes come from that section); they do not
+# inspect `Cargo.lock`.
 #
-# Nothing here is interactive. Line endings of each file are kept as they are (Cargo.toml and
-# CHANGELOG.md are CRLF, Cargo.lock is LF), and a file is only written after every check passes.
+# Default `-Version` is current patch + 1, pre-release suffix dropped (`X.Y.Z-suffix` ->
+# `X.Y.(Z+1)`). Explicit `-Version` accepts `X.Y.Z` or `X.Y.Z-suffix` (`[0-9A-Za-z.]+`, the deploy
+# path's version shape).
+#
+# Non-interactive; writes UTF-8 without BOM and preserves existing newlines verbatim (a new
+# CHANGELOG heading uses CRLF if `CHANGELOG.md` contains any CRLF, else LF).
+# ORDER: every check runs before any write, so a failed check leaves all three files untouched.
 [CmdletBinding()]
 param(
-    # The version to set, as X.Y.Z. Default: the current version with its patch number plus one.
+    # Version to set: `X.Y.Z` or `X.Y.Z-suffix` (`[0-9A-Za-z.]+`). Default: current `[package]`
+    # version's patch + 1, dropping any pre-release suffix.
     [string]$Version
 )
 
@@ -43,8 +51,8 @@ function Write-Text([string]$Path, [string]$Text) {
     [System.IO.File]::WriteAllText($Path, $Text, $utf8)
 }
 
-# The package version, taken from the `[package]` table only so a dependency's version line can
-# never be mistaken for it.
+# Slice only the `[package]` table (up to the next `[` header) so no dependency's `version` line
+# can be mistaken for the package's.
 $cargoText = Read-Text $cargoPath
 $packageMatch = [regex]::Match($cargoText, '(?m)^\[package\]\s*$')
 if (-not $packageMatch.Success) {
@@ -79,14 +87,15 @@ if ($Version -eq $current) {
     throw "Version is already $current"
 }
 
-# Cargo.toml: replace the one version line inside [package].
+# Cargo.toml: replace the first `version = "..."` inside the extracted `[package]` slice only.
 $packageVersionRegex = New-Object System.Text.RegularExpressions.Regex('(?m)^version\s*=\s*"[^"]+"')
 $newPackageText = $packageVersionRegex.Replace($packageText, 'version = "' + $Version + '"', 1)
 $newCargo = $cargoText.Substring(0, $packageStart) +
     $newPackageText +
     $cargoText.Substring($packageStart + $packageText.Length)
 
-# Cargo.lock: replace the version of this app's own package entry.
+# Cargo.lock: replace the root package's version; pattern assumes Cargo's emit order: a
+# `[[package]]` block with `name = "rust-hover-preview"` immediately followed by `version = "..."`.
 $lockText = Read-Text $lockPath
 $lockPattern = '(?m)^(\[\[package\]\]\r?\nname = "rust-hover-preview"\r?\nversion = ")[^"]+(")'
 if (-not [regex]::IsMatch($lockText, $lockPattern)) {
@@ -94,7 +103,8 @@ if (-not [regex]::IsMatch($lockText, $lockPattern)) {
 }
 $newLock = [regex]::Replace($lockText, $lockPattern, { param($m) $m.Groups[1].Value + $Version + $m.Groups[2].Value })
 
-# CHANGELOG.md: open a new section right under the title. Refuse a version that already has one.
+# CHANGELOG.md: refuse if a `## [<Version>]` heading exists anywhere; else insert
+# `## [<Version>] - Unreleased` + blank line right after the `# Changelog` title (must be first).
 $changelogText = Read-Text $changelogPath
 if ([regex]::IsMatch($changelogText, '(?m)^## \[' + [regex]::Escape($Version) + '\]')) {
     throw "CHANGELOG.md already has a section for $Version"

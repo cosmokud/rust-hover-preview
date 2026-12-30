@@ -1,30 +1,30 @@
-# The release build that guarantees the exe at the shared target dir is *this* checkout's.
+# Release build wrapper that guarantees the exe at the shared target dir is *this* checkout's.
 #
-# With `git config rhp.targetDir` set, every checkout on the machine links into one directory, and
-# cargo keys this package's unit by the checkout's own source path: each checkout keeps its own
-# fingerprint of it, stays fresh against its own last build, and cargo never relinks. So the one
-# `release/rust-hover-preview.exe` on that path holds whichever checkout linked last, which is why
-# launching it after a `cargo build --release` in a different tree runs that tree's code.
+# With `git config rhp.targetDir` set, all checkouts on the machine share one target dir
+# (`.cargo/config.toml` includes git-ignored `.cargo/target-dir.local.toml`, written by
+# `.githooks/post-checkout`). The single top-level `release/rust-hover-preview.exe` holds
+# whichever checkout linked last; cargo ignores that artifact's mtime, and this checkout's own
+# unit can stay fresh against its own last build, so a plain `cargo build --release` here can
+# do nothing and leave the other tree's exe in place. Launching it runs that tree's code.
 #
-# `build.rs` stamps the commit into the executable's version block, so the file can be asked what
-# it is: `(Get-Item <exe>).VersionInfo.Comments`. A build whose stamp is not this checkout's HEAD
-# touches `src/main.rs`, which dirties this checkout's own fingerprint through the
-# `cargo:rerun-if-changed=src` the build script prints, and compiles. After the build the stamp is
-# read again and a mismatch is an error rather than a binary to launch: an exe that cannot say it
-# is this checkout's is the bug this script exists for.
+# `build.rs` stamps the commit into the exe's version block (`(Get-Item <exe>).VersionInfo.Comments`).
+# When that stamp is not this checkout's HEAD, the script touches `src/main.rs` (dirties the crate
+# via `cargo:rerun-if-changed=src`) and `build.rs` (dirties the build script via
+# `cargo:rerun-if-changed=build.rs`) so cargo regenerates the stamp resource and relinks. After
+# the build a stamp mismatch throws instead of launching a foreign binary.
 #
-# Stopping a running copy so the link can replace its exe lives here (and in
-# `build-installers.ps1`), not in `build.rs`: a build script cannot tell this build from
-# `cargo test --release`, and tests must not kill the app.
+# Stopping a running copy so the link can replace its exe belongs here and in `build-installers.ps1`,
+# not `build.rs`: a build script cannot tell `cargo build --release` from `cargo test --release`,
+# and tests must not kill the app.
 #
-# Nothing here is interactive: `cargo metadata` and `git` answer into variables, cargo's own output
-# is the console's, and `-Run` starts the app in place of a shell one-liner.
+# Non-interactive: `cargo metadata` and `git` are captured to variables, cargo build output streams
+# to the console, and `-Run` starts the verified exe.
 [CmdletBinding()]
 param(
-    # Start the exe once it is this checkout's. The replacement for `start` in a shell one-liner.
+    # Start the verified exe (`Start-Process`) after a passing build, like a shell `start`.
     [switch]$Run,
 
-    # Everything after the switches goes to `cargo build --release` unchanged.
+    # Remaining arguments splatted unchanged onto `cargo build --release`.
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Rest
 )
@@ -32,6 +32,8 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+# GOTCHA: `$PSStyle` exists only on PowerShell 7.2+; the guard keeps Windows PowerShell 5.1
+# working. `CARGO_TERM_COLOR=never` keeps cargo's own output plain (no ANSI color).
 if (Get-Variable -Name PSStyle -ErrorAction SilentlyContinue) {
     $PSStyle.OutputRendering = "PlainText"
 }
@@ -40,14 +42,14 @@ $env:CARGO_TERM_COLOR = "never"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
-# Seconds with one decimal and a full stop, whatever the machine's culture formats with.
+# UNIT: elapsed seconds, one decimal + "s"; InvariantCulture forces "." on any host locale.
 function Format-Elapsed([TimeSpan]$Span) {
     $seconds = $Span.TotalSeconds.ToString("0.0", [System.Globalization.CultureInfo]::InvariantCulture)
     return "$seconds" + "s"
 }
 
-# The same answer `build.rs` gives, byte for byte: `unknown` where git cannot say, so a source
-# tarball and a repository still agree about what a stamp that names no commit looks like.
+# Same string as `build.rs::the_commit`: `git rev-parse --short HEAD` trimmed, or `unknown` when
+# git fails or prints nothing (source tarball).
 function Get-Commit {
     $commit = $null
     try {
@@ -62,8 +64,8 @@ function Get-Commit {
     return "$commit".Trim()
 }
 
-# The stamp the file carries, or nothing where there is no file yet: a first build is not a foreign
-# one, but it has to compile either way.
+# Version-block `Comments` (`build.rs` bakes the commit there), or `""` when the exe is absent;
+# `""` compares unequal to any HEAD stamp and takes the dirty/rebuild path.
 function Get-Stamp([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
         return ""
@@ -71,9 +73,10 @@ function Get-Stamp([string]$Path) {
     return "" + (Get-Item -LiteralPath $Path).VersionInfo.Comments
 }
 
-# Ends a running copy so the link can replace its exe -- Windows will not overwrite a
-# running binary, so the link would fail with "Access is denied" at the very end of the
-# build. Nothing is reported when no copy is running, which is the usual case.
+# WHY: Windows will not overwrite a running binary, so the link would fail with "Access is denied"
+# at the very end of the build; quiet when no copy is running (taskkill exits nonzero).
+# GOTCHA: `taskkill /F /IM rust-hover-preview.exe` matches every process with that image name
+# machine-wide, including another checkout's or an installed copy.
 function Stop-RunningApp {
     $null = & taskkill /F /IM rust-hover-preview.exe 2>$null
     if ($LASTEXITCODE -eq 0) {
@@ -92,13 +95,11 @@ $stamp = Get-Stamp $exe
 
 if ($stamp -ne $head) {
     Write-Host ("build-release: the exe was '{0}' and this checkout is '{1}', so it is rebuilt" -f $stamp, $head)
-    # Dirt this checkout's own fingerprint, which is what makes cargo compile again: the artifact's
-    # mtime does not count, and neither does another checkout's recorded inputs.
+    # Dirty this checkout's inputs so cargo recompiles: the shared artifact's mtime does not count.
     #
-    # Two files, because the stamp is the *build script's* output and the crate is only what carries
-    # it: another checkout's build may already have recorded this `build.rs` as unchanged, in which
-    # case recompiling the crate alone relinks the resource of that older script — an exe with no
-    # stamp in it, which is the mismatch this block is here to clear.
+    # Touch both: `src/main.rs` dirties the crate, while `build.rs` dirties the build script that
+    # generates the stamp resource (`winres` `Comments`). Touching only `src/main.rs` can recompile
+    # the crate against an older build-script resource (empty/stale stamp), the mismatch this clears.
     (Get-Item -LiteralPath (Join-Path $repoRoot "src\main.rs")).LastWriteTime = Get-Date
     (Get-Item -LiteralPath (Join-Path $repoRoot "build.rs")).LastWriteTime = Get-Date
 }

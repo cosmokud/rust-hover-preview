@@ -3,9 +3,9 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
 
-# LICENSES/, NOTICES/ and THIRD-PARTY.md are generated from the Cargo dependency
-# tree using the rules in tribute.toml. Run this script after Cargo.lock changes,
-# then commit the files it updates. To only check them, run `cargo tribute --check`.
+# Regenerates third-party attribution (LICENSES/, NOTICES/, THIRD-PARTY.md) from the Cargo
+# dependency tree via `cargo tribute --locked` and `tribute.toml`. Run after Cargo.lock changes
+# and commit the files listed below; to check only, run `cargo tribute --check` (see `tribute.toml`).
 
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     Write-Host "cargo was not found. Install Rust from https://rustup.rs and run this script again."

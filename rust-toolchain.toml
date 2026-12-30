@@ -1,8 +1,10 @@
-# What this project is built, formatted and linted with, named so that cargo, rustfmt
-# and clippy answer the same here, in CI and on the machine of whoever clones it next:
-# a toolchain installed beside it cannot be the one that formats this tree. The release
-# is the one `rust-version` in Cargo.toml names and the one the CI workflow installs by
-# name — a bump is made in all three places, on purpose.
+# Pins channel + components (`rustfmt`, `clippy`) for rustup proxies invoked in this tree,
+# regardless of the machine's default.
+# CONTRACT: `channel` must equal `Cargo.toml::package.rust-version` and the `toolchain:` input in
+# `.github/workflows/manual-ci.yml` ("Install Rust (MSVC)"); bump all three together.
+# GOTCHA: only `manual-ci.yml` installs this version by name; `.github/workflows/deploy.yml`,
+# `.github/workflows/manual-deploy.yml` and `.github/workflows/test-deploy.yml` install
+# `stable-x86_64-pc-windows-msvc`.
 [toolchain]
 channel = "1.98.1"
 components = ["rustfmt", "clippy"]
