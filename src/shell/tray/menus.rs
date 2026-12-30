@@ -1,14 +1,13 @@
-//! The menu itself: the popup that opens on a click, built in one pass.
+//! Tray popup menu: builds the root popup and every submenu from one `AppConfig` snapshot
+//! per open (`populate_context_menu`), in root display order.
 //!
-//! This is the whole of what a user sees when they right-click the tray icon, in the order
-//! they see it: each row, each submenu hanging off one, and the checkmark or the radio mark
-//! that says which of the choices the setting is on. Every value menu says two things about
-//! itself - which item is current, and which one a setting nobody has changed would be - and
-//! the second is read from the setting rather than written into the label, so a default that
-//! moves takes the mark with it (see `submenus::default_label`).
+//! Value rows mark the current choice with a check or radio mark; rows whose label carries a
+//! default mark derive it from the `DEFAULT_*` constant passed in (`submenus::default_label`),
+//! not from typed text, so a moved default moves the mark.
 //!
-//! The builders this menu is assembled from are one per submenu and live in `submenus`; the
-//! handlers a click reaches are in `commands`.
+//! Shared submenu builders and label helpers: `src/shell/tray/submenus.rs`. Click handlers:
+//! `src/shell/tray/commands.rs` (`commands/{setters,toggles,restore}.rs`), dispatched from the
+//! `WM_COMMAND` arm in `src/shell/tray/event_loop.rs`.
 
 use super::ids::{
     ANIMATED_WEBP_BUDGET_CHOICES_MB, BACKGROUND_CHOICES, DDS_BACKGROUND_CHOICES,
@@ -121,36 +120,35 @@ pub(super) unsafe fn show_context_menu(hwnd: HWND) {
 unsafe fn try_show_context_menu(hwnd: HWND) -> Option<()> {
     let root_menu_guard = MenuGuard::new()?;
     let menu = root_menu_guard.handle();
-    // The row that asked for the update check is the one a silent install landing mid-click would
-    // take away, so a menu is open from here to the moment `TrackPopupMenu` returns — before
-    // `DestroyMenu`, since the install it holds back ends this app and a menu whose window is gone
-    // is no menu at all (see `updates::note_a_menu_is_open`).
+    // Mark the menu open until `TrackPopupMenu` returns; `open_guard` drops before
+    // `root_menu_guard` destroys the menu. Silent installs are gated on
+    // `src/app/updates.rs::the_app_is_idle` (reads this flag), and a menu is answered on the tray
+    // thread the install would end.
     updates::note_a_menu_is_open(true);
     let open_guard = MenuOpenGuard;
 
-    // **And the startup entry is asked about at every opening of this menu, not only at a start.**
-    // It is three registry reads in the ordinary case — the value, the flag Windows keeps beside it,
-    // and the command line in it — and what it buys is that the row a user is about to read and the
-    // entry a logon will run are the same fact: a `config.ini` hand-edited to `run_at_startup=true`
-    // is written here, and an entry a cleaner removed, switched off in Windows, or left pointing at
-    // another copy is put right before the checkmark is drawn from it (see
-    // `startup::honour_the_configuration`). It is taken before the snapshot below so that the file's
-    // own copy of the setting, which this can put right, is read after the correcting rather than
-    // before it.
+    // Reconcile startup machine state with `config.ini` before snapshotting: honors
+    // `run_at_startup=true` (repairs removed/disabled/other-copy entries via `enable_startup`),
+    // syncs the exe `RUNASADMIN` mark to `run_as_administrator`, and writes the machine's actual
+    // state back into config (saves `config.ini` if changed), so the reload below sees corrected
+    // values. Cost: `machine()` reads the `Run` value, `StartupApproved` flag and command line plus
+    // `task::facts()`; see `src/app/startup.rs::honour_the_configuration`.
     crate::app::startup::honour_the_configuration();
 
-    // Lock released before the publish: the message a publish sends locks `CONFIG` again on
-    // the preview loop. A level this process wrote itself is not an edit, and is not reported
-    // as one (see `reload_from_disk_keeping_our_own_levels`).
+    // Drop the `CONFIG` lock before publishing: `TrayVolume` processing on the preview loop locks
+    // `CONFIG` again (`tray_volume_moved`). A half equal to the last value this process saved is
+    // kept at the in-hand value and reported unchanged
+    // (`src/config/config/settings_io.rs::reload_from_disk_keeping_our_own_levels`).
     let (changed, snap) = {
         let mut config = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
         let changed = config.reload_from_disk_keeping_our_own_levels();
         (changed, config.clone())
     };
 
-    // A level hand-edited into config.ini reaches a pin already playing, which holds a level of
-    // its own; an unchanged half is left alone so opening the menu does not push the file's
-    // level onto a knob dragged elsewhere (see `tray_volume_moved`).
+    // Publish only halves changed on disk (hand edit); an unchanged half is left alone so a menu
+    // open does not re-push a level onto a pin. A changed half reaches a pin playing that kind via
+    // `tray_volume_moved` (ignored while its knob is dragged). `changed` is
+    // `(video_changed, audio_changed)`.
     if changed.0 {
         send_preview(PreviewMessage::TrayVolume { audio: false });
     }
@@ -181,19 +179,19 @@ unsafe fn try_show_context_menu(hwnd: HWND) -> Option<()> {
     Some(())
 }
 
-/// Build the entire tray popup menu from one consistent `AppConfig` snapshot (zero `CONFIG` locks).
+/// Build the tray popup menu from one `AppConfig` snapshot; `CONFIG` is not held across the
+/// build (availability probes such as `codecs::mpv_available` / `normalize_available` lock it
+/// transiently).
 pub(super) unsafe fn populate_context_menu(
     menu: HMENU,
     snap: &crate::config::config::AppConfig,
 ) -> Option<()> {
-    // The `language` setting is read afresh with the rest of the file on every opening of this
-    // menu, so a line hand-edited into `config.ini` reaches the words here — and a setting the
-    // tray wrote already resolved at the click, which this answers at once for nothing having
-    // moved.
+    // Apply the snapshot language before labels are built; `sync_to` is a no-op when unchanged
+    // and rebuilds the table when `config.ini` was hand-edited (`src/lang/mod.rs::sync_to`).
     crate::lang::sync_to(&snap.language);
 
-    // Add "Enable Preview" with checkmark, naming the key that throws the same switch from
-    // Explorer so the shortcut is visible where the setting is.
+    // Enable Preview: toggle-key switch state (`toggle_key_switch_is_on`); label names the
+    // toggle key (`submenus.rs::enable_preview_label`).
     let enable_preview_checked = snap.toggle_key_switch_is_on();
     let toggle_key = snap.toggle_key.as_str();
     let enable_flags = MF_STRING
@@ -209,12 +207,10 @@ pub(super) unsafe fn populate_context_menu(
         &enable_preview_label(toggle_key),
     );
 
-    // The `Preview Mode` submenu, built here and hung from the root below `Pin Mode` (see
-    // the pin's own submenu below): what this run shows at all — both hovers and pins,
-    // hovers with pins taken up only by promoting a live hover, only hovers, or only pins — the
-    // gate in front of the toggle key's two gates, and below a
-    // separator the two keys that hold previews back and turn them on and off under it. The four
-    // answers are one setting shown with a bullet: exactly one of them is in force.
+    // Preview Mode submenu (attached to root below Pin Mode): the first gate (`preview_mode`),
+    // four radio answers — Both (default), Hover Preview + Promotion, Hover Preview Only,
+    // Pin Mode Only (`pin_only_mode_label` adds the pin key). Then a separator and the Trigger
+    // Key and Toggle Key submenus, which gate previews under the mode.
     let preview_mode = snap.preview_mode;
     let preview_mode_menu_guard = MenuGuard::new()?;
     let preview_mode_menu = preview_mode_menu_guard.handle();
@@ -256,9 +252,10 @@ pub(super) unsafe fn populate_context_menu(
     );
     let _ = AppendMenuW(preview_mode_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Add the "Trigger Key (Alt)" submenu: whether the key is watched at all, the
-    // key it watches, and what holding it does. Which of the two modes is active is
-    // shown with radio marks, because only one of them can be.
+    // Trigger Key submenu (attached to Preview Mode): Enable Trigger Key (`trigger_key_enabled`,
+    // default true), Affect Pin Mode (`trigger_key_affect_pin_mode`, default false), separator,
+    // Hold to Disable Preview (default) / Hold to Enable Preview radios (`trigger_key_mode`).
+    // Submenu title names the key (`tray.trigger_key`).
     let trigger_key = snap.trigger_key.as_str();
     let trigger_key_mode = snap.trigger_key_mode;
     let trigger_key_enabled = snap.trigger_key_enabled;
@@ -272,8 +269,7 @@ pub(super) unsafe fn populate_context_menu(
     };
     let trigger_label = crate::lang::trf!("tray.trigger_key", key => trigger_key_display);
 
-    // The key itself first: with it off, nothing watches it, and the two items
-    // below say what holding it would do.
+    // Trigger-key switch (`trigger_key_enabled`): off binds nothing, whatever the mode says.
     append_labeled_item(
         trigger_menu,
         MF_STRING
@@ -286,9 +282,9 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.trigger_enabled"),
     );
 
-    // The second switch: whether the key reaches a pin. Off, which is where it starts, a pinned
-    // preview is not the key's to take down — the key is not read while one is up, collapsed into
-    // its bubble or not — and the two rows below are about hovers alone.
+    // Whether holding the trigger key also reaches pins in `Disable` mode; default false. Off:
+    // while a pin is up (expanded or bubble) the hook ignores the trigger key; no effect in
+    // `Enable` mode (`src/shell/explorer_hook/main_loop.rs`).
     let trigger_key_affect_pin_mode = snap.trigger_key_affect_pin_mode;
     append_labeled_item(
         trigger_menu,
@@ -333,13 +329,12 @@ pub(super) unsafe fn populate_context_menu(
         &trigger_label,
     );
 
-    // The `Toggle Key (F7)` submenu: what one press of the key turns on and off under the mode —
-    // both gates, the hover gate, or the pin gate — shown with a bullet, exactly one in force.
-    // Greyed while any mode but `Both` stands: there is only the one gate under it to flip, so
-    // the choice has nothing to choose between and the key turns that gate either way (see
-    // `toggle_by_the_toggle_key`) — in `HoverPromotion` the hover gate, which leaves a pin
-    // already standing where it is but makes a new promotion uninvokable anywhere until a
-    // hover can be raised again.
+    // Toggle Key submenu: what one press flips under the mode — both gates
+    // (`ToggleKeyTarget::Both`), hover gate (`HoverOnly`, default target), or pin gate (`PinOnly`);
+    // one radio in force. Greyed outside `Both` mode: the single standing gate flips regardless
+    // (`toggle_key_target_in_effect`, `src/shell/tray/commands/toggles.rs::toggle_by_the_toggle_key`).
+    // In `HoverPromotion` the hover gate flips: a standing/detached pin is untouched, and no new
+    // hover means no promotion until the key turns the gate back on.
     let toggle_key_target = snap.toggle_key_target;
     let toggle_menu_guard = MenuGuard::new()?;
     let toggle_menu = toggle_menu_guard.handle();
@@ -386,11 +381,10 @@ pub(super) unsafe fn populate_context_menu(
         &toggle_label,
     );
 
-    // And the "Pin Mode" submenu, hung from the root above `Preview Mode`, which is the pin's own
-    // business: whether a pin that is up is shown another file while the user picks one, and where
-    // a pin the minimize button puts away goes. Whether a pin may be taken up at all is the mode's
-    // and the toggle key's gates (`Preview Mode` below it), so there is no Enable row of its own
-    // here any more.
+    // Pin Mode submenu (attached to root above Preview Mode): pin-window behavior — Always on
+    // Top, Shortcuts, Out of Focus, Update Preview, Scaling, Navigation, Minimize, QoL. No enable
+    // row here: whether a pin may be taken up is `preview_mode` plus the toggle-key gate
+    // (`pin_enabled`, `ToggleKeyTarget`).
     let pin_always_on_top = snap.pin_always_on_top;
     let pin_always_on_top_affect_detached_window = snap.pin_always_on_top_affect_detached_window;
     let pin_minimize_to = snap.pin_minimize_to;
@@ -410,10 +404,10 @@ pub(super) unsafe fn populate_context_menu(
     let pin_shortcuts_prioritize = snap.pin_shortcuts_prioritize;
     let pin_menu_guard = MenuGuard::new()?;
     let pin_menu = pin_menu_guard.handle();
-    // The `Always on Top` submenu: whether a pin stays over other windows, and the switch
-    // under it that says whether that also reaches a detached window — a window of its own
-    // keeps the answer it was detached with unless `Shared Across Windows` says otherwise
-    // (see `pin_always_on_top_for`).
+    // Always on Top submenu: `Enable` (`pin_always_on_top`, default true), separator, `Shared
+    // Across Windows` (`pin_always_on_top_affect_detached_window`, default false — off, a
+    // detached window keeps the answer it was detached with; see
+    // `src/ui/preview_window/pin_lifecycle.rs::pin_always_on_top_for`).
     let always_on_top_guard = MenuGuard::new()?;
     let always_on_top_menu = always_on_top_guard.handle();
     append_labeled_item(
@@ -446,13 +440,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.pin_always_on_top"),
     );
 
-    // The `Shortcuts` submenu below `Always on Top`, above `Out of Focus`: the switches of the
-    // pin mode shortcut's own reach and precedence — the three radio answers of its reach
-    // (`Global Mode`, `Explorer Only` and `In-Focus Only`, the third the default) and whether
-    // the mode in force reaches an always-on-top pin (`Affect Always On Top`, on), then a rule,
-    // then whether it wins over a Space shortcut the file on screen has (`Prioritize Shortcuts`,
-    // off). The submenu's name is plural because it holds them, and it names the pin key the way
-    // `Pin Mode Only` does (see `append_pin_shortcuts_menu`).
+    // Shortcuts submenu below Always on Top, above Out of Focus: three reach radios (`Global
+    // Mode`, `Explorer Only`, `In-Focus Only` — default), separator, `Prioritize Shortcuts`
+    // (default false: off keeps a file's own Space; on makes the pin key win and disables
+    // conflicting shortcuts), then `Affect Always On Top` (default true). Label includes the pin
+    // key like `Pin Mode Only` (`submenus.rs::pin_shortcuts_menu_label`).
     append_pin_shortcuts_menu(
         pin_menu,
         pin_shortcuts_mode,
@@ -461,15 +453,11 @@ pub(super) unsafe fn populate_context_menu(
         &snap.pin_key,
     );
 
-    // The `Out of Focus` submenu: what a pin that is up does when it loses the focus it held —
-    // nothing, which leaves it standing as it always has, or closing it as soon as focus moves
-    // elsewhere. The two are one of two rather than a switch, so they carry a bullet apiece and
-    // the setting picks between them (see `PinOutOfFocus`), with nothing marked as the answer the
-    // app starts at. A collapsed pin is not closed by it, and neither is a detached window.
-    //
-    // A rule separates the two answers from the `Affect Always On Top` row they share, whether
-    // `Close` also closes a pin whose `Always on Top` row is on — greyed while `Close` is not
-    // chosen, because it says nothing then.
+    // Out of Focus submenu: `Nothing` (default) or `Close` radios (`PinOutOfFocus`), separator,
+    // `Affect Always On Top` (`pin_out_of_focus_affect_always_on_top`, default false; greyed
+    // unless `Close` is chosen). Close fires on focus loss after holding focus or on an outside
+    // press; collapsed bubbles and detached windows are never closed
+    // (`src/ui/preview_window/pin_lifecycle.rs::a_pin_may_close_out_of_focus`).
     let out_of_focus_menu_guard = MenuGuard::new()?;
     let out_of_focus_menu = out_of_focus_menu_guard.handle();
     let out_of_focus_flag = |candidate: PinOutOfFocus| {
@@ -515,16 +503,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.out_of_focus"),
     );
 
-    // The `Update Preview` submenu: whether a pin that is up is shown the file the user picks
-    // next — the one the pointer clicks, or the one the keyboard selects — whether being told
-    // brings it in front of what it was behind, and whether the pointer's own hover is one of the
-    // ways it is told about one. A pin is a window to read or to watch, so all three are off the
-    // pin's own row rather than part of it.
-    //
-    // The two rows below the first are greyed while it is off, because they say nothing then: a
-    // pin that follows nothing has no update to come forward for, and one that follows nothing
-    // does not follow a hover either. A row that could be ticked without effect would be a setting
-    // a user cannot tell from one that does nothing.
+    // Update Preview submenu: main switch `Follow Selection` (`pin_update_enabled`, default
+    // true) — whether a clicked or keyboard-selected file replaces the pin's file; separator;
+    // `Move to Top` (`pin_update_move_to_top`, default true — raise a non-always-on-top pin in
+    // front without taking the keyboard); `On Hover` (`pin_update_on_hover`, default false —
+    // pointer hover also updates it). Both sub-rows are greyed while the main switch is off.
     let update_menu_guard = MenuGuard::new()?;
     let update_menu = update_menu_guard.handle();
     append_labeled_item(
@@ -533,14 +516,9 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_PIN_UPDATE,
         &pin_update_label(),
     );
-    // Then a separator, because the row above is the switch itself and the two below it are what
-    // it does: whether an update comes to the front, and whether a hover is a second way the file
-    // that update names is chosen. Both are greyed while it is off, as said above.
+    // Separator: main switch above; its two dependent rows below.
     let _ = AppendMenuW(update_menu, MF_SEPARATOR, 0, PCWSTR::null());
-    // The raise sits first below the separator, because it and the follow are one row read in two
-    // parts: the first says the pin is shown the file picked next, the second what it does about
-    // standing behind the listing it was picked in — and the user who turns the second off is
-    // asking about the very update the two of them describe.
+    // `Move to Top` first, then `On Hover`; insertion order is display order.
     let mut move_to_top_flags = MF_STRING
         | if pin_update_move_to_top {
             MF_CHECKED
@@ -607,10 +585,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.scaling"),
     );
 
-    // The `Navigation` submenu: four anchors — Image, Video, Audio, Others, in menu
-    // order — each with its own All/Same Category pair. The walk is anchored on the first
-    // file pinned, so a video walks videos while a document walks end to end (see
-    // `nav_mode_for`).
+    // Navigation submenu: four anchors in menu order — Image, Video, Audio, Others — each with
+    // an `All Files` / `Same Category` radio (`PinNavFileTypes`; defaults: Category for
+    // Image/Video/Audio, All for Others). Walk anchors on the first file pinned; Audio is forced
+    // to `Same Category` while its playlist band is open without changing the setting
+    // (`src/ui/preview_window/pin_navigation.rs::nav_mode_for`).
     append_pin_nav_menu(
         pin_menu,
         pin_nav_image,
@@ -619,16 +598,11 @@ pub(super) unsafe fn populate_context_menu(
         pin_nav_others,
     );
 
-    // The `Minimize` submenu: where a pin the minimize button puts away goes. The two
-    // places are one of two rather than a switch — a
-    // minimize leaves either the round bubble on the desktop or the app's own button in the
-    // taskbar, never both — so they carry a mark apiece and the setting picks between them (see
-    // `PinMinimizeTo`), and the bubble is the answer the app starts at.
-    //
-    // What such a pin holds while it is away is no longer asked here: the two `Pause
-    // on Minimize` rows hang under the kind's own `Pin Mode` instead, because a film and a sound
-    // are two different things to want quiet and each kind's submenu is the one that knows
-    // which of the two is on screen (see `append_pause_minimized_item`).
+    // Minimize submenu: `PinMinimizeTo` — `To Bubble` (default, round desktop bubble) or `To
+    // Taskbar` (app taskbar button) radios. Both collapse the pin and honor
+    // `pin_pause_video` / `pin_pause_audio`. Pause on Minimize rows are not here: each lives
+    // under `Preview Settings -> Video/Audio -> Pin Mode`
+    // (`submenus.rs::append_pause_minimized_item`).
     let minimize_menu_guard = MenuGuard::new()?;
     let minimize_menu = minimize_menu_guard.handle();
     let minimize_flag = |candidate: PinMinimizeTo| {
@@ -658,13 +632,16 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.minimize"),
     );
 
-    // The `QoL` submenu below `Minimize`: the one taste for now, whether the menu is
-    // asked for with `Ctrl`+right-click and a plain right-click navigates instead (see
-    // `append_pin_qol_menu`).
+    // QoL submenu below Minimize: one row, `Plain Right Click Navigates`
+    // (`pin_ctrl_right_click_menu`, default false): on, plain right-click navigates the body
+    // (left ninth previous, right ninth next, middle toggle maximize) and `Ctrl`+right-click
+    // opens the menu; caption, sound card, text/archive page, Full Mode PDF body and
+    // seek/transport bars keep normal right-click
+    // (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer`).
     append_pin_qol_menu(pin_menu, snap.pin_ctrl_right_click_menu);
 
-    // The row names no key: the pin key is named on **Preview Mode → Pin Mode Only** instead
-    // (see `pin_only_mode_label`).
+    // Root `Pin Mode` row names no key: the pin key is on `Preview Mode -> Pin Mode Only`
+    // (`pin_only_mode_label`).
     let _ = append_translated_submenu(
         menu,
         MF_STRING,
@@ -672,8 +649,7 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.pin_mode"),
     );
 
-    // `Preview Mode` below `Pin Mode`, above `Preview Types`: hung here, after the pin's own
-    // submenu, so the root reads in that order.
+    // Attach Preview Mode after Pin Mode: root order is Pin Mode, Preview Mode, Preview Types.
     let _ = append_translated_submenu(
         menu,
         MF_STRING,
@@ -681,18 +657,10 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.preview_mode"),
     );
 
-    // Add the "Preview Types" submenu: one gate per kind of preview, on by
-    // default, in three groups — what is looked at and heard, what is
-    // read, and what is drawn — with a separator between each. A gate
-    // is only whether previews of that kind may be shown at all — the
-    // lists and settings that decide which files of that kind preview
-    // are left alone, so switching one off and back on restores what
-    // was configured.
-    //
-    // One gate covers each pair of a kind this app reads and the kind an engine draws for
-    // it: an ImageMagick picture is a picture, a document LibreOffice drew is a document,
-    // an archive PeaZip listed is an archive, and a book Calibre converted is a book, so
-    // none of the four has a row here.
+    // Preview Types submenu: one gate per `PreviewType` (`enabled_in`), all on by default. Off
+    // only hides previews of the kind; extension lists and kind settings are kept, so turning it
+    // back on restores them. Engine halves share the base kind's gate (`Magick` -> Images,
+    // `Libre` -> Document, `Peazip` -> Archives, `Calibre` -> Ebook), so none has its own row.
     let kinds = [
         (PreviewType::Images, ID_TRAY_TYPE_IMAGES, "kind.image"),
         (PreviewType::Videos, ID_TRAY_TYPE_VIDEOS, "kind.video"),
@@ -714,10 +682,8 @@ pub(super) unsafe fn populate_context_menu(
     let types_menu = types_menu_guard.handle();
 
     for (index, (kind, id, label)) in kinds.into_iter().enumerate() {
-        // The three groups — media, things read, and graphics — are
-        // separated because a preview is one of those three things,
-        // and which of them a kind is, is the first thing the submenu
-        // answers about it.
+        // Separators at index 3 and 7: Images/Videos/Audio | Text/Ebook/Archives/Document/
+        // Vector | Fonts/Design/3D (`kinds` order).
         if index == 3 || index == 7 {
             let _ = AppendMenuW(types_menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
@@ -743,24 +709,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.preview_types"),
     );
 
-    // The `Preview Settings` submenu, below `Preview Types`: one half per kind that has
-    // settings of its own beyond whether it previews at all — what its previews are like, the
-    // level it is heard at, whether a hovered one goes round, what a *pinned* one does, and
-    // where in a file a sound starts — so a film's settings and a sound's are two menus rather
-    // than one (see `append_loop_item` and `append_pin_mode_menu`).
-    //
-    // `Preview Settings` holds what a preview *is* rather than what it is heard at: the film's own
-    // subtitle tracks, whether a hovered one goes round, and what a *pinned* one does — the
-    // levels of both kinds are one menu of their own (see `volume_menu`).
-    //
-    // The film's and the sound's halves used to carry the `Volume` halves the old `Volume` menu
-    // held, with the sound's `Audio Seek` renamed `Seek` and its `Pin Mode Audio Seek` renamed
-    // `Seek` too, inside `Pin Mode` beside the rest of a pinned sound's own rows.
-    //
-    // The film's and the sound's `Pause on Minimize` rows are read here, beside the shuffle and
-    // the end of file they hang above: all three are what a *pinned* preview of that kind does,
-    // and the two switches moved out of `Pin Mode → Minimize` for the same reason the submenus
-    // are split in two — a film and a sound are two different things to want quiet.
+    // Preview Settings submenu (attached below Preview Types): children in order — General
+    // (preview-location switches), Image, Video, Audio, Text, Document. Only kinds with settings
+    // beyond the Preview Types gate appear. Volume levels are not here: both kinds share root
+    // `Volume` (`volume_menu`). For a pinned kind, Pause on Minimize, Shuffle, End of File, Seek
+    // and Playlist live under that kind's `Pin Mode` (`submenus.rs::append_pin_mode_menu`).
     let video_volume = snap.video_volume;
     let audio_volume = snap.audio_volume;
     let audio_seek = snap.audio_seek;
@@ -778,12 +731,9 @@ pub(super) unsafe fn populate_context_menu(
     let preview_settings_guard = MenuGuard::new()?;
     let preview_settings = preview_settings_guard.handle();
     let append_levels = |levels: HMENU, current: u32, base: u16, default: u32| {
-        // Largest first, which is the order a level is looked for in: a pointer crossing a folder
-        // of sounds is most often turning one down, and the whole of the scale standing at the top
-        // is what the rest of the list is read against. The id a level is listed at stays the
-        // table's own position — only the order the items are appended in is turned round — so a
-        // click still names its level by the position it holds in `VOLUME_CHOICES` (see
-        // `set_audio_volume`).
+        // Largest first (`VOLUME_CHOICES` is ascending, iterated `.rev()`); id stays the table
+        // index (`base + index`), so a click resolves through `VOLUME_CHOICES[index]` in
+        // `src/shell/tray/commands/setters.rs::set_audio_volume` / `set_video_volume`.
         for (index, level) in VOLUME_CHOICES.iter().enumerate().rev() {
             let flags = MF_STRING
                 | if current == *level {
@@ -804,26 +754,26 @@ pub(super) unsafe fn populate_context_menu(
         }
     };
 
-    // Each half carries one row the levels do not answer, and it sits above them: the loudness a file's
-    // playing is measured to. A level is asked of the hover and this is asked of the file, and the
-    // two are scaled into one another — what the file's own measured loudness is brought to is one
-    // level, and the level under it is how much of that is heard (see `Normalize`). Both halves are
-    // offered it because both can be heard; they start where they start, the way their levels do.
+    // Normalize (`normalize_video_volume` / `normalize_volume`, default false) measures a file's
+    // loudness and brings it to one level before playback; volume is how loud this app plays it
+    // (separate settings, `AppConfig::normalize_volume`). Remember Level (`remember_*_volume`,
+    // default true) writes a pin knob's released level to the shared volume for later hovers.
+    // Both halves offer both switches.
     let normalize_audio = snap.normalize_volume;
     let normalize_video = snap.normalize_video_volume;
     let remember_audio = snap.remember_audio_volume;
     let remember_video = snap.remember_video_volume;
     let video_subtitles = snap.video_subtitles;
     let video_engine = snap.video_engine;
-    // Asked again here for the reason the `Components` rows are asked again: a machine that has just
-    // been given FFmpeg is answered from the machine rather than from the hover that cached it
-    // (see `codecs::refresh`).
+    // Clear the between-hover player caches before asking `normalize_available()` (and before
+    // `Components` below) so a newly installed FFmpeg/player is seen without a restart
+    // (`src/formats/codecs.rs::refresh`; does not clear `PROBED_CODECS` / `MEDIA_FOUNDATION`).
     refresh_codecs();
     let normalize_available = codecs::normalize_available();
 
-    // The two rows the levels do not answer, above them: the loudness a file's playing is measured to,
-    // and whether a level turned on a pin is kept. The second is never greyed — it asks about this
-    // app's own knob rather than about FFmpeg, so it acts on a machine that has no FFmpeg at all.
+    // Two rows above the levels: `Normalize (Expensive)` (greyed when FFmpeg/ffplay is
+    // unavailable — `codecs::normalize_available`) and `Remember Level` (never greyed: this
+    // app's own knob, independent of FFmpeg).
     let append_switches =
         |levels: HMENU, normalize: bool, normalize_id: u16, remember: bool, remember_id: u16| {
             append_labeled_item(
@@ -837,10 +787,8 @@ pub(super) unsafe fn populate_context_menu(
                     | if normalize_available {
                         MF_UNCHECKED
                     } else {
-                        // A machine without FFmpeg has nothing that measures a loudness or applies
-                        // one: the
-                        // row is shown as what it is there — a switch that cannot act — rather than as a
-                        // click that would do nothing (see `codecs::normalize_available`).
+                        // Without FFmpeg nothing can measure loudness or apply gain: show it
+                        // greyed rather than as a click that does nothing.
                         MF_GRAYED
                     },
                 normalize_id,
@@ -888,10 +836,9 @@ pub(super) unsafe fn populate_context_menu(
         DEFAULT_AUDIO_VOLUME,
     );
 
-    // The `Volume` submenu's own two halves, hung from the tray rather than from either
-    // kind: what a film and a sound are heard at is one question asked of both, so it is one
-    // menu with a half apiece rather than a row of the film's and the sound's halves of
-    // `Preview Settings` (see `append_switches` and `append_levels`).
+    // `Volume` submenu halves (attached at root below Background, above Performance): Video and
+    // Audio submenus, each built by `append_switches` + separator + `append_levels`; one menu
+    // because the level question is shared, while other kind rows stay under Preview Settings.
     let volume_menu_guard = MenuGuard::new()?;
     let volume_menu = volume_menu_guard.handle();
     let _ = append_translated_submenu(
@@ -907,21 +854,12 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.audio"),
     );
 
-    // The picture kind's own half, above the film's: the two questions a picture answers that
-    // no other kind's rows answer for it — whether a *pinned* one takes the next file of the
-    // folder at random, and what fills the band beside one the wheel has taken past its window.
-    // A picture has no level to be heard at, nothing to go round at the end of, and nowhere in
-    // it to start, so those two are the whole of it: a hover has no next file, and a step back
-    // is the file before it either way (see `append_shuffle_item`).
-    //
-    // The zoom's backdrop hangs inside `Pin Mode` because a zoom is a pinned picture's — the
-    // wheel reaches a hover nowhere — and it is one submenu rather than a `Zoom` holding a
-    // `Background`, since a zoom has nothing else to list. It is a question of the window's
-    // rather than the file's: what stands behind a picture nobody has touched is the
-    // `Background → Image` setting above, while this band is what the zoom opened — so it
-    // offers the three backdrops that fill a band rather than the four a preview can be drawn
-    // over, and the paint reads it only for a picture with no transparency in it (see
-    // `pinned_band_backdrop`).
+    // Image kind half (attached to Preview Settings before Video): Pin Mode submenu with
+    // `Shuffle` (`pin_mode_image_shuffle`, default false) and `Zoom Background` (`zoom_background`,
+    // default Black; choices Black/White/Checkerboard, no Transparent). Zoom Background fills the
+    // band beside a pinned picture zoomed past its window and is read only for opaque pictures;
+    // transparent pictures keep `Background -> Image`
+    // (`src/ui/preview_window/pin_model.rs::pinned_band_backdrop`).
     let image_pin_mode_guard = MenuGuard::new()?;
     let image_pin_mode = image_pin_mode_guard.handle();
     append_shuffle_item(
@@ -947,9 +885,9 @@ pub(super) unsafe fn populate_context_menu(
         image_pin_mode_guard,
         &crate::lang::tr!("tray.pin_mode"),
     );
-    // Which metadata families are read, listed and applied. The card and the picture are
-    // the two readers of it, so the submenu belongs to the picture kind's half rather than
-    // to `General` (see `formats::metadata`).
+    // Apply Metadata submenu (`formats::metadata::Settings`): which metadata families are read,
+    // listed on the details card and applied to pictures. Attached to Image after Pin Mode
+    // because the card and the picture are the readers; EXIF defaults on, other five off.
     let metadata_settings = crate::formats::metadata::Settings {
         exif: snap.metadata_exif,
         iptc: snap.metadata_iptc,
@@ -960,12 +898,10 @@ pub(super) unsafe fn populate_context_menu(
     };
     append_metadata_menu(image_menu, metadata_settings);
 
-    // The `General` half, above the kinds and before the picture's own: whether a preview is made
-    // where a **browse dialog** is showing. It is not a question about a kind of file — the same
-    // file is previewed or not depending only on which listing it is seen in — so it hangs above
-    // the kinds rather than inside one of them, and it is a submenu of its own for the layout's own
-    // reason: a `General` heading is where a row about *where* previews happen sits, and the kinds
-    // below it each answer what a preview of their kind is like.
+    // General submenu (first child of Preview Settings): preview-location switches — browse
+    // dialogs, Everything, Q-Dir, rustyfiles, Arke (all default true), separator, GPUI app
+    // (default false). Not a kind gate: the same file previews depending on which listing shows
+    // it.
     let browse_dialog_preview_enabled = snap.browse_dialog_preview_enabled;
     let everything_previews = snap.everything_previews;
     let q_dir_previews = snap.q_dir_previews;
@@ -985,9 +921,7 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED,
         &crate::lang::tr!("tray.general.browse_dialogs"),
     );
-    // The same question asked of another kind of listing: Everything's results, where the files its
-    // rows name are spread over every folder the search was pointed at. It is a row about *where* a
-    // preview happens, which is why it sits here rather than with the kinds below.
+    // Everything results listing switch (`everything_previews`, default true).
     append_labeled_item(
         general,
         MF_STRING
@@ -999,7 +933,7 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_EVERYTHING_PREVIEWS,
         &crate::lang::tr!("tray.general.everything"),
     );
-    // And of the fourth kind: a Q-Dir frame's four panes, each showing one folder of its own.
+    // Q-Dir listing switch (`q_dir_previews`, default true): all four panes.
     append_labeled_item(
         general,
         MF_STRING
@@ -1011,10 +945,9 @@ pub(super) unsafe fn populate_context_menu(
         ID_TRAY_Q_DIR_PREVIEWS,
         &crate::lang::tr!("tray.general.q_dir"),
     );
-    // The two GPU-drawn file managers that are supported by name: rustyfiles and Arke, both on where
-    // the app starts. They sit in the same `General` submenu for the same reason the three above do —
-    // a row about *where* a preview happens — and above a separator that sets the generic GPUI switch
-    // apart from them, because that one is the catch-all rather than a named program.
+    // Named GPU-drawn file managers: rustyfiles and Arke (`rustyfiles_previews`,
+    // `arke_previews`, both default true). Separator below sets the generic GPUI app catch-all
+    // (`gpui_app_previews`, default false) apart from them.
     append_labeled_item(
         general,
         MF_STRING
@@ -1063,18 +996,16 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.image"),
     );
 
-    // The film kind's own rows: whether a hovered film goes round at the end of
-    // it, and what a *pinned* one does — whether its forward steps shuffle, and what its end
-    // does, which is stop there, go round, or step on to the next file that the `Shuffle` row
-    // decides between the file beside it and a random one (see `append_loop_item` and
-    // `append_pin_mode_menu`).
+    // Video kind (Preview Settings order: General, Image, Video, Audio, Text, Document):
+    // Subtitles, Loop (`video_loop`, default true), Pin Mode (Pause on Minimize default true,
+    // Shuffle `pin_mode_video_shuffle` default false, End of File default Loop: Pause / Loop /
+    // Jump).
     let video_preview_guard = MenuGuard::new()?;
     let video_preview = video_preview_guard.handle();
-    // The film's own row, above `Loop`: whether its own subtitle tracks are probed for and
-    // copied out at all — a switch about a film's picture rather than a level, so it is a row
-    // of `Preview Settings → Video` and the film's alone and not the sound's (see
-    // `video_subtitles`). Its name is the engine's business rather than one cost for all three
-    // (see `subtitles_label`).
+    // Subtitles row (`video_subtitles`, default false): probe and copy out embedded tracks (one
+    // FFmpeg pass into `general_disk_cache_mb`; `0` disables extraction). Label depends on
+    // whether mpv will play: `Subtitles (MPV)` for `VideoEngine::Mpv`, or `Best` with mpv
+    // installed, else `Subtitles (Expensive)` (`subtitles_label`).
     append_labeled_item(
         video_preview,
         MF_STRING
@@ -1110,16 +1041,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.video"),
     );
 
-    // And the sound kind's own: the same `Loop` row and a `Seek` row of its own, with the
-    // `Pin Mode` submenu below them — where in a file a hovered sound starts as the `Seek`
-    // row says, and where a *pinned* one does, under `Pin Mode` beside the rest of a pinned
-    // sound's own rows. Both are renamed from the old `Volume` menu's `Audio Seek` and `Pin
-    // Mode Audio Seek` because they sit under `Audio` now rather than under `Volume`
-    // (see `pin_mode_audio_seek`). `Pin Mode` is listed below the kind's own rows, so the
-    // settings a hovered sound plays by come before the ones only a pinned sound has.
-    // The band a pinned sound's card grows under it is a row of its own kind: whether its camera
-    // follows the file the walk stepped onto is read here rather than with the rows above, since
-    // it is the band's answer and not a way a sound is played (see `append_playlist_menu`).
+    // Audio kind: Loop (`audio_loop`, default true), hover `Seek` (`audio_seek`, default
+    // Remember), Pin Mode (Pause on Minimize default true, Shuffle `pin_mode_audio_shuffle`
+    // default false, End of File default Loop, pinned `Seek` `pin_mode_audio_seek` default Start,
+    // Playlist submenu: Always Open Playlist default false, Camera Follows on Seek default true).
+    // Pin Mode is listed after the hover rows so hover settings read first.
     let pin_camera_follows = snap.pin_mode_audio_camera_follows;
     let pin_playlist_always_open = snap.pin_mode_audio_playlist_always_open;
     let audio_preview_guard = MenuGuard::new()?;
@@ -1163,19 +1089,17 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.audio"),
     );
 
-    // Add the "Text" submenu: the size and Markdown mode a text preview is
-    // painted with. What a text preview *is* rather than what it shows — the scrollbar, the
-    // selection and the keys that copy it — is the pin's business rather than a setting's: a
-    // text preview pinned with the key becomes one to work in (see the pin in `preview_window`).
+    // Text submenu: Font Size, Markdown, Render HTML, Preview All Extensionless, Don't Preview
+    // Secret Files. Interactive pinned-text behavior (selection/copy/find) is pin-side
+    // (`src/ui/preview_window/text_selection.rs`, `text_find.rs`), not a tray setting.
     let text_menu_guard = MenuGuard::new()?;
     let text_menu = text_menu_guard.handle();
 
-    // Add the Theme submenu
     let theme = snap.theme;
 
-    // The folder is read here rather than once at startup: the files these names
-    // stand for are the user's to add to and to edit, and this is the moment they
-    // are looking at them.
+    // Re-read custom theme files on each menu open: the user may add or edit `.tmTheme` files
+    // while running (`text_theme::refresh_custom`, `theme_files::names`), capped by
+    // `MAX_TRAY_CUSTOM_THEMES`.
     text_theme::refresh_custom();
     let mut custom_themes = theme_files::names();
     custom_themes.truncate(MAX_TRAY_CUSTOM_THEMES);
@@ -1183,9 +1107,9 @@ pub(super) unsafe fn populate_context_menu(
     let theme_menu_guard = MenuGuard::new()?;
     let theme_menu = theme_menu_guard.handle();
 
-    // A file theme that no longer loads is painted with the default — see
-    // `text_theme::loaded` — so the default is what is marked while the name it
-    // was chosen under stays in `config.ini`.
+    // An unreadable custom theme paints as the default, so mark the default (`Light`) while
+    // `config.ini` keeps the missing name (`src/text/text_theme.rs::custom` returns `None`,
+    // `loaded` falls back to the default).
     let marked = match theme {
         TextTheme::Custom(name) if text_theme::custom(name).is_none() => TextTheme::Light,
         theme => theme,
@@ -1218,8 +1142,8 @@ pub(super) unsafe fn populate_context_menu(
     let mut listed = Vec::with_capacity(custom_themes.len());
     for (index, name) in custom_themes.iter().enumerate() {
         let theme = TextTheme::custom(name);
-        // `&&` is how an item asks for a literal ampersand; one on its own
-        // underlines the character after it instead of standing for itself.
+        // `&&` is how a menu item asks for a literal ampersand; a lone `&` underlines the next
+        // character instead (`append_labeled_item` escapes built labels the same way).
         let label: Vec<u16> = name
             .replace('&', "&&")
             .encode_utf16()
@@ -1237,10 +1161,9 @@ pub(super) unsafe fn populate_context_menu(
         *items = listed;
     }
 
-    // Add the Font Size submenu, largest first: the steps a size can be picked
-    // from, from the largest down to the smallest. A hand-edited size between these
-    // steps simply matches none of them, which is why the values are read as
-    // written.
+    // Font Size submenu, largest first (`FONT_SIZE_CHOICES` 400..70 percent). Value clamped by
+    // `sanitize_text_font_scale_percent` (`0` -> 125); a value not in the list matches no row,
+    // so no radio mark is shown.
     let font_scale = sanitize_text_font_scale_percent(snap.text_font_scale_percent);
     let font_menu_guard = MenuGuard::new()?;
     let font_menu = font_menu_guard.handle();
@@ -1253,8 +1176,7 @@ pub(super) unsafe fn populate_context_menu(
                 MF_UNCHECKED
             }
     };
-    // The labels are built once and kept: `AppendMenuW` is handed a pointer, so the
-    // wide strings have to outlive the call that lists them.
+    // Pre-encoded `font_labels` live until the loop ends: `AppendMenuW` keeps only the pointer.
     let font_labels: Vec<Vec<u16>> = FONT_SIZE_CHOICES
         .iter()
         .map(|(percent, _)| {
@@ -1280,7 +1202,6 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.font_size"),
     );
 
-    // Add the Markdown submenu
     let markdown_mode = snap.markdown_mode;
     let markdown_menu_guard = MenuGuard::new()?;
     let markdown_menu = markdown_menu_guard.handle();
@@ -1312,9 +1233,9 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.markdown"),
     );
 
-    // Whether a page of HTML is drawn by the browser engine rather than shown as its markup.
-    // The whole menu is built from the configuration each time it is opened, so this is read
-    // here rather than kept between the click and the row.
+    // Render HTML (`render_html`, default false): draw `.htm`/`.html` as WebView2 pages instead
+    // of markup; other text names (`.xhtml` included) and machines without WebView2 stay on the
+    // text preview (`src/formats/text_formats.rs::is_html_extension`).
     let render_html = snap.render_html;
     append_labeled_item(
         text_menu,
@@ -1361,19 +1282,15 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.text"),
     );
 
-    // The document kind's own half: what a *pinned* document does — whether the pin hands the
-    // document to Chromium's own viewer at all, and, where it does, a rule, whose the keyboard is
-    // once that viewer stands in the band, and whether a solo pin mode's fresh pin starts whole or
-    // as the single page. A document is the one kind whose pin can be either a reader or a picture
-    // of a page, and the top row is which (see `pdf_full_mode`); everything below the rule is about
-    // the viewer, with `Full Mode in Solo Pin Mode` deciding whether that viewer is used when only a
-    // hand-invoked pin can be raised (see `solo_pin_mode`).
-    //
-    // It hangs under `Document` rather than `PDF`: the rows govern every pin handed to the
-    // viewer, and most of those files are not PDFs — an office document or a book an engine
-    // converted whole opens in the same viewer from its cached PDF, while a PDF file is only
-    // one of the documents it can hold, and `Ebook` is the name of the reader gate for the
-    // pages this app reads itself rather than of the pin's document.
+    // Document kind half: a `Pin Mode` submenu — `Full Mode` (`pdf_full_mode`, default true:
+    // fresh document pin uses the WebView2 PDF viewer instead of the single hover page),
+    // separator, `Get Focused` (`pdf_autofocus`, default true: viewer takes keyboard on
+    // reveal/resume), `Full Mode in Solo Pin Mode` (`solo_pin_mode`, default false). Get Focused
+    // and Solo Pin Mode grey out while Full Mode is off. `Full Mode` / Solo Pin Mode are read at
+    // a fresh pin's start and at pin end, never live over a standing pin; Get Focused is read
+    // live at each reveal/resume (`src/engines/pdf_viewer.rs::pdf_autofocus`). Attached under
+    // Document, not PDF: LibreOffice/ONLYOFFICE/ArtCraft/Calibre convert many documents to cached
+    // PDFs that open in the same viewer (`docs/tray.md`).
     let pdf_autofocus = snap.pdf_autofocus;
     let pdf_full_mode = snap.pdf_full_mode;
     let solo_pin_mode = snap.solo_pin_mode;
@@ -1397,9 +1314,7 @@ pub(super) unsafe fn populate_context_menu(
     append_labeled_item(
         pdf_pin_mode,
         MF_STRING
-            // A row about whose the keyboard is is a row about a document nothing shows when the
-            // viewer is switched off, so it goes grey rather than being a setting that answers
-            // nothing (see `pdf_full_mode` and `pdf_autofocus`).
+            // Get Focused is about the viewer's keyboard: grey it while Full Mode is off.
             | if pdf_full_mode {
                 MF_ENABLED
             } else {
@@ -1419,8 +1334,7 @@ pub(super) unsafe fn populate_context_menu(
     append_labeled_item(
         pdf_pin_mode,
         MF_STRING
-            // About the page the viewer would stand over, so it goes grey with Get Focused while
-            // Full Mode is off: no pin starts whole then for the row to decide anything about.
+            // Solo Pin Mode only decides whether a fresh pin starts whole; greyed while Full Mode is off.
             | if pdf_full_mode {
                 MF_ENABLED
             } else {
@@ -1449,15 +1363,13 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("kind.document"),
     );
 
-    // The theme no longer hangs on the top menu beside the text preview it themes: it is
-    // moved into `System`, between the two rows about this app's own place in the machine and
-    // the ones about its file (see the `System` submenu below). The `theme_menu` it is built
-    // in is filled out here, where the theme's own names are read, and hangs under `System`
-    // below.
+    // Theme menu (built above from `snap.theme` and custom `.tmTheme` names) is attached under
+    // `System` below, between Language and the separator before `Edit Config.ini`/reset rows,
+    // not on root beside Text.
 
-    // And the whole of it goes on the top menu below `Preview Types`, one row rather than
-    // three: the kinds it holds are the three that have settings beyond whether they preview
-    // at all, which is what `Preview Types` answers for them.
+    // Attach Preview Settings to root right after Preview Types (one row; children: General,
+    // Image, Video, Audio, Text, Document — kinds without their own settings only have the
+    // Preview Types gate).
     let _ = append_translated_submenu(
         menu,
         MF_STRING,
@@ -1467,16 +1379,16 @@ pub(super) unsafe fn populate_context_menu(
 
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Add the "Timing" submenu: whether the keyboard's turn holds the pointer back, how long
-    // a hover waits before its preview opens, how long the same file is held off after its
-    // preview was dismissed, and how long the pointer must be still before anything previews at
-    // all. What the trigger key does is the `Preview Mode` submenu's now, above.
+    // Timing submenu: Prioritize Keyboard (`prioritize_keyboard`, default true), Hover Delay
+    // (`hover_delay_ms`, default 0 ms), Rehover Delay (`same_file_rehover_delay_ms`, default
+    // 200 ms), Settling Delay (`settling_delay_ms`, default 0 ms); each delay lists
+    // `TIMING_DELAY_CHOICES_MS` (0..=1000 ms) via `timing_delay_menu`.
     let timing_menu_guard = MenuGuard::new()?;
     let timing_menu = timing_menu_guard.handle();
 
-    // Whether the keyboard driving Explorer holds a parked pointer back instead of the file
-    // under it previewing: the first row here, the one switch among the submenu's delays and
-    // keys, and it is on where the app starts.
+    // First row: Prioritize Keyboard (default true) — Explorer keyboard input holds a parked
+    // pointer back until the pointer moves, wheels, or a folder change hands control over
+    // (`src/shell/explorer_hook/main_loop.rs`).
     let prioritize_keyboard = snap.prioritize_keyboard;
 
     append_labeled_item(
@@ -1491,8 +1403,7 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.prioritize_keyboard"),
     );
 
-    // Add the "Hover Delay" submenu: how long the pointer rests on a file
-    // before a preview is put up for it.
+    // Hover Delay: pointer dwell before a preview opens; UNIT: ms, default 0 (immediate).
     let hover_delay_ms = snap.hover_delay_ms;
     let delay_menu = timing_delay_menu(ID_TRAY_DELAY_BASE, hover_delay_ms, DEFAULT_HOVER_DELAY_MS)?;
     let _ = append_translated_submenu(
@@ -1502,8 +1413,8 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.hover_delay"),
     );
 
-    // Add the Rehover Delay submenu: how long the same file waits before a preview of it
-    // is put up again.
+    // Rehover Delay: suppression wait for the same file after its preview was dismissed; UNIT:
+    // ms, default 200; effective wait is `max(hover_delay_ms, this)` (`main_loop.rs`).
     let same_file_rehover_delay_ms = snap.same_file_rehover_delay_ms;
     let rehover_delay_menu = timing_delay_menu(
         ID_TRAY_REHOVER_DELAY_BASE,
@@ -1517,9 +1428,8 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.rehover_delay"),
     );
 
-    // Add the Settling Delay submenu: how long the pointer must be still before a
-    // preview may open for anything. It is what a hand crossing a list waits out before
-    // the file it comes to rest on is answered, and 0 is that requirement switched off.
+    // Settling Delay: pointer rest time required before a pointer hover opens; UNIT: ms, default
+    // 0 (no wait); keyboard previews are not gated (`main_loop.rs`).
     let settling_delay_ms = snap.settling_delay_ms;
     let settling_delay_menu = timing_delay_menu(
         ID_TRAY_SETTLING_DELAY_BASE,
@@ -1540,20 +1450,17 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.timing"),
     );
 
-    // Add the "Placement" submenu: where a preview lands relative to the cursor or
-    // the focused item.
+    // Placement submenu: Position (`follow_cursor`) and Avoid (`avoid_mode`).
     let placement_menu_guard = MenuGuard::new()?;
     let placement_menu = placement_menu_guard.handle();
 
-    // Add the Position submenu: which side a preview takes. The two placements are one
-    // setting shown two ways, so they carry a radio mark each.
+    // Position submenu: `Follow Cursor` or `Best Position` radios; one setting shown two ways.
     let follow_cursor = snap.follow_cursor;
     let position_menu_guard = MenuGuard::new()?;
     let position_menu = position_menu_guard.handle();
 
-    // The two placements are one setting shown two ways, so the one it starts at carries
-    // the default mark — read from that setting, which is what puts it on `Best Position`
-    // while `follow_cursor` is false.
+    // Default mark from `DEFAULT_FOLLOW_CURSOR` (false, so `Best Position` gets it); radio mark
+    // shows the current `follow_cursor`.
     let position_item = |id: u16, label: &str, follows_cursor: bool| {
         append_labeled_item(
             position_menu,
@@ -1591,10 +1498,8 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.position"),
     );
 
-    // Add the Avoid submenu: how far a preview is kept off the item it is about —
-    // nothing, the item's name alone, the name with the column it is drawn in, or
-    // every column the item draws. The four are one setting, so they carry a radio
-    // mark each.
+    // Avoid submenu (`append_avoid_menu`): `Nothing`, `Filename` (default), `Filename Column`,
+    // `Details` (`AvoidMode`) — how far a preview stays clear of the item; radio mark on current.
     let avoid_mode = snap.avoid_mode;
 
     append_avoid_menu(
@@ -1611,8 +1516,8 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.placement"),
     );
 
-    // Add the "Scaling" submenu below it: how large a preview of each kind is drawn,
-    // rather than where it lands.
+    // Scaling submenu: Bypass Placement (`bypass_placement`, default false), separator, then
+    // per-kind scale submenus.
     let scaling_menu_guard = MenuGuard::new()?;
     let scaling_menu = scaling_menu_guard.handle();
 
@@ -1630,17 +1535,11 @@ pub(super) unsafe fn populate_context_menu(
     );
     let _ = AppendMenuW(scaling_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Add the Image, Video, Animated and Audio submenus: how large
-    // a picture, a video, a frame that moves and a sound's card are
-    // drawn. The three that hold a bitmap of the file are each at a
-    // share of the display's fitted size or of the file's own size —
-    // one builder serves all three, the shares are the same shares, and
-    // so is what a click on one means — and the sound's card is at a
-    // share of the display, through the builder the document scales
-    // use, because a card holds nothing of the sound to take a share
-    // of. Each is a submenu of its own because the sizes are settings
-    // of their own: what does not move, what plays, what moves inside
-    // its frame, and what is heard are four questions.
+    // Image, Video, Animated and Audio scale submenus. Image/Video/Animated use
+    // `append_bitmap_scale_menu` (By Screen shares `FitToScreen` + reduced 75/50/25/10%, then By
+    // Own Size shares 400..25%; default `Percent(100)` for all three). Audio uses
+    // `append_audio_scale_menu` (display shares 25/20/15/10/7/5%, default 10%) because a sound
+    // card has no file bitmap.
     let preview_scale = snap.preview_scale;
     let video_scale = snap.video_scale;
     let audio_scale = snap.audio_scale;
@@ -1675,22 +1574,11 @@ pub(super) unsafe fn populate_context_menu(
         DEFAULT_AUDIO_SCALE,
     );
 
-    // Add the Vector, Text, Ebook, Document, Font, Design and 3D submenus:
-    // how much of the display each kind of document is drawn over, or
-    // measured in. They sit beside the picture scales because they are
-    // the same question about other kinds of preview, and each is a
-    // submenu of its own because the answers are not the same answers:
-    // a picture's percentage is of its own size, a document's is of the
-    // display — and a document and a page do not start at the same
-    // share of it either. A model is the last of them because a scene is
-    // a picture an engine drew rather than a file with a size of its
-    // own, so how much of the display to give it is a question of its
-    // own.
-    //
-    // One of them covers both halves of the `Document` kind, since a page
-    // the render engine drew is a page like any other: what the setting
-    // answers is how much of the display one is given, whichever engine
-    // drew it.
+    // Vector, Text, Ebook, Document, Font, Design and 3D scale submenus, all through
+    // `append_document_scale_menu` (display shares: FitToScreen + 75/50/25/10%; defaults
+    // FitToScreen except Font 50%). 3D is last: a model scene has no own size and scales the
+    // nominal 1280x800 box (`src/formats/f3d_render.rs::model_box`). `document_scale` covers both
+    // Document halves (app-drawn and render-engine pages).
     let ebook_scale = snap.ebook_scale;
     let document_scale = snap.document_scale;
     let font_scale = snap.font_scale;
@@ -1741,9 +1629,7 @@ pub(super) unsafe fn populate_context_menu(
         design_scale,
         DEFAULT_DESIGN_SCALE,
     );
-    // A model is the one kind of preview that is a picture an engine drew of
-    // something rather than the file itself, so how much of the display to give it is
-    // asked through the same builder the documents above use.
+    // 3D model scale uses the document builder: the scene scales a nominal box, not a file size.
     append_document_scale_menu(
         scaling_menu,
         &crate::lang::tr!("kind.3d"),
@@ -1759,10 +1645,10 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.scaling"),
     );
 
-    // Add the "Information" submenu, between `Scaling` and `Background`: what each preview's
-    // chrome says after the file's name (`Verbosity`, with a `Hover Preview` half and the pin's
-    // old `Info` half now `Pin Mode`), then what chrome a hover preview wears (see
-    // `append_information_menu` and `HoverChromeBar`).
+    // Information submenu between Scaling and Background: `Verbosity` (`Hover Preview` and
+    // `Pin Mode` halves), separator, hover chrome style (`Chrome Bar`, `Chrome Bar (Transparent)`,
+    // `Info Panel` submenu with Persist in Pin Mode/Position/Columns, `None` default); see
+    // `submenus.rs::append_information_menu`, `HoverChromeBar`.
     append_information_menu(
         menu,
         snap.pin_info_mode,
@@ -1776,10 +1662,8 @@ pub(super) unsafe fn populate_context_menu(
         snap.hover_info_panel_persist_in_pin_mode,
     );
 
-    // Add the "Background" submenu: what a preview is drawn over, which is a question
-    // a picture and a document answer differently — a picture's transparency is the
-    // picture's, while a document is drawn on a page — so each of them has a half
-    // of its own, listing the same backdrops.
+    // Background submenu: six kind halves in order — Image, Vector, HTML, Font, DDS, Design —
+    // each listing its own backdrop choices and default via `append_background_menu`.
     let image_background = snap.image_background;
     let vector_background = snap.vector_background;
     let html_background = snap.html_background;
@@ -1789,12 +1673,10 @@ pub(super) unsafe fn populate_context_menu(
     let background_menu_guard = MenuGuard::new()?;
     let background_menu = background_menu_guard.handle();
 
-    // Each half is handed its own default, since the backdrops a half offers are not the same
-    // ones everywhere: a picture, a drawing and a design document start at the squares, a
-    // specimen, a page and a texture start at a page — and a texture is offered only the two
-    // pages, a page all but the transparency. The submenu is named `Background` and each half
-    // is named for the kind of preview it belongs to, so a half's label is the kind and
-    // nothing else.
+    // Choices differ by half: Image/Vector/Font/Design use `BACKGROUND_CHOICES` (Transparent,
+    // Black, White, Checkerboard), HTML uses `HTML_BACKGROUND_CHOICES` (White, Black,
+    // Checkerboard — no Transparent), DDS uses `DDS_BACKGROUND_CHOICES` (Black, White). Defaults:
+    // Image/Vector/Design Checkerboard; HTML/Font/DDS White.
     append_background_menu(
         background_menu,
         &crate::lang::tr!("kind.image"),
@@ -1851,12 +1733,8 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.background"),
     );
 
-    // Add the "Volume" submenu, below `Background` and above `Performance`: what a film and a
-    // sound are heard at, one half apiece, with each half's own two switches above its levels.
-    // It is a block of its own rather than a row of either kind's half of `Preview Settings`
-    // because the level is the whole of what a film and a sound answer the same way, and the
-    // other rows of those halves — the film's subtitles, the loop, the pin's own — are not that
-    // question at all (see `volume_menu`).
+    // Attach Volume to root below Background, above Performance: Video and Audio halves, each
+    // with its two switches (`Normalize (Expensive)`, `Remember Level`) above its levels.
     let _ = append_translated_submenu(
         menu,
         MF_STRING,
@@ -1864,21 +1742,17 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.volume"),
     );
 
-    // Add the "Performance" submenu: what the app costs while it is working — what it holds on to
-    // between hovers, on disk and in memory, and what one file may be answered for. It is the block
-    // above `Engine`, where the engines themselves are named: what is here is what is spent while
-    // they work. Its two largest children are `Disk Cache` and `Memory`, which is the one
-    // distinction that decides which of them a setting belongs under.
+    // Performance submenu: children in order — Disk Cache, Memory, Explorer Poll (`tick_ms`,
+    // default 15 ms), Hardware Acceleration row (`video_hw_accel && mpv_installed`; greyed and
+    // read off without mpv). Above Engine: what is spent while engines work.
     let performance_menu_guard = MenuGuard::new()?;
     let performance_menu = performance_menu_guard.handle();
 
-    // Add the "Disk Cache" submenu: what a preview's own *files* may cost between hovers — the
-    // pages a document was drawn as, which are files under the temp folder; the pictures the
-    // image converter developed a file into, which are files of their own beside those; and the
-    // small subtitle files a film's own embedded tracks were copied into, font attachments
-    // included, which is what makes a hover of such a film a read of a few dozen kilobytes rather
-    // than a stream of the whole film — each of them listed largest first, with the size its own
-    // cache starts at marked. What a preview holds in *memory* is under `Memory` below it.
+    // Disk Cache submenu: temporary-file budgets, sizes largest first (0..128 GB), default marked
+    // per cache (`cache_size_label`) — Document (rendered pages, default 256 MB), Image
+    // (ImageMagick-developed PNGs, default 512 MB), General (extracted subtitles incl. attached
+    // fonts + audio-track probe memo, default 128 MB; `0` disables subtitle extraction). RAM
+    // caches are under `Memory`.
     let image_cache_mb = snap.image_cache_mb;
     let document_cache_mb = snap.document_cache_mb;
     let image_disk_cache_mb = snap.image_disk_cache_mb;
@@ -1887,9 +1761,8 @@ pub(super) unsafe fn populate_context_menu(
     let disk_cache_menu_guard = MenuGuard::new()?;
     let disk_cache_menu = disk_cache_menu_guard.handle();
 
-    // One sizes menu, built for whichever cache is asking: `AppendMenuW` is handed a pointer, so
-    // the wide strings have to outlive the call that lists them, and each size's label says the
-    // one thing that differs between the caches — the size its own cache starts at.
+    // One builder for every cache-size submenu: labels outlive `AppendMenuW` (pointer payload),
+    // and each cache passes its own default size for the label's default mark.
     let sizes_menu =
         |base: u16, held: u32, default_mb: u32, choices: &[u32]| -> Option<MenuGuard> {
             let menu_guard = MenuGuard::new()?;
@@ -1915,8 +1788,7 @@ pub(super) unsafe fn populate_context_menu(
                 };
             }
 
-            // A size the menu does not offer — one a hand-edited `config.ini` asked for — leaves every
-            // item unmarked rather than marking the nearest one.
+            // Unlisted (hand-edited) size: leave every item unmarked rather than mark the nearest.
             if let Some(index) = choices.iter().position(|megabytes| *megabytes == held) {
                 let _ = unsafe {
                     CheckMenuRadioItem(
@@ -1932,9 +1804,9 @@ pub(super) unsafe fn populate_context_menu(
             Some(menu_guard)
         };
 
-    // The frames a decoded picture is shown as, which are held in RAM between hovers: the one
-    // cache of the four that is not on disk, and the reason it is listed under `Memory` rather
-    // than under `Disk Cache` beside the other three (see `memory_menu` below).
+    // Image memory cache (`image_cache_mb`, default 128 MB, 0 disables): decoded frames held in
+    // RAM between hovers; fourth cache with Disk Cache's three, and the only one not on disk,
+    // hence under Memory, not Disk Cache.
     let image_menu = sizes_menu(
         ID_TRAY_IMAGE_CACHE_BASE,
         image_cache_mb,
@@ -1976,12 +1848,11 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.disk_cache"),
     );
 
-    // Add the "Memory" submenu, which is everything here that is spent in RAM rather than on
-    // disk: the frames a decoded image is shown as, which are held between hovers; the ceiling
-    // one hover may decode or read *for*; and the room a pinned picture's held run of frames is
-    // given, which is what a hand on its track is shown a frame of without walking the file (see
-    // `pin_index`). The two ceilings were one item — `Decode Budget` — until a run of frames
-    // needed a room of its own, and the name stays with the ceiling it has always meant.
+    // Memory submenu: RAM caches and ceilings — Respect Away Timer, separator, Decode Budget
+    // (`decode_budget_gb`, default 1 GB: per-hover read/decode ceiling for one file; oversized
+    // yields no preview), separator, Image (`image_cache_mb`, 128 MB), Animated Image
+    // (`animated_webp_budget_mb`, 512 MB: pinned animation frame run, `pin_index.rs::index_room`),
+    // Others (`others_cache_mb`, 128 MB: parsed pages, archive listings, developed PNG).
     let decode_budget_gb = sanitize_decode_budget_gb(snap.decode_budget_gb);
     let animated_webp_budget_mb = sanitize_animated_webp_budget_mb(snap.animated_webp_budget_mb);
     let others_cache_mb = sanitize_others_cache_mb(snap.others_cache_mb);
@@ -2008,8 +1879,7 @@ pub(super) unsafe fn populate_context_menu(
         );
     }
 
-    // A ceiling the menu does not offer — one a hand-edited `config.ini` asked for — leaves every
-    // item unmarked rather than marking the nearest one.
+    // Unlisted (hand-edited) ceiling: leave every item unmarked rather than mark the nearest.
     if let Some(index) = DECODE_BUDGET_CHOICES_GB
         .iter()
         .position(|gigabytes| *gigabytes == decode_budget_gb)
@@ -2023,9 +1893,9 @@ pub(super) unsafe fn populate_context_menu(
         );
     }
 
-    // And the room a pinned picture's run of frames is given, as a submenu of its own beside the
-    // ceiling: it is what a drag of an animated picture spends, and what a machine with less
-    // memory to spare turns down first.
+    // Animated Image budget submenu: RAM held for a pinned animation's frame run (default 512 MB;
+    // shared by the player run and background index,
+    // `src/ui/preview_window/pin_index.rs::index_room`).
     let animated_webp_menu_guard = MenuGuard::new()?;
     let animated_webp_menu = animated_webp_menu_guard.handle();
     let animated_webp_labels: Vec<Vec<u16>> = ANIMATED_WEBP_BUDGET_CHOICES_MB
@@ -2061,10 +1931,9 @@ pub(super) unsafe fn populate_context_menu(
         );
     }
 
-    // And the cache that is not a stack of frames at all: the pages that were parsed, the listings
-    // an archive was walked for and the one picture the image converter develops for a preview too
-    // large for the frame cache. One figure for the three, because the three are one question —
-    // what a sweep of a folder leaves behind that is not a picture (see `others_cache`).
+    // Others cache (`others_cache_mb`, default 128 MB): one shared LRU byte budget for parsed text
+    // documents, archive listings and the one developed PNG too large for the frame cache
+    // (`src/others_cache.rs::trim`); `0` holds nothing between hovers.
     let others_menu_guard = MenuGuard::new()?;
     let others_menu = others_menu_guard.handle();
     let others_labels: Vec<Vec<u16>> = OTHERS_CACHE_SIZE_CHOICES_MB
@@ -2099,20 +1968,17 @@ pub(super) unsafe fn populate_context_menu(
         );
     }
 
-    // What is held in memory between hovers and what one file may be answered for drawn into: the
-    // ceiling one hover may decode or read *for* first, then a rule, then the three rooms a preview
-    // is *kept* in — the frames a decoded picture is shown as, the run a pinned picture's track
-    // reads (see `pin_index`), and the caches that are not pictures at all: a parsed page, an
-    // archive's listing and the one picture the image converter develops. The ceiling is first
-    // because it decides whether a file is answered at all, which is the question a hand with a
-    // machine that struggles reaches for first.
+    // Memory submenu children in order: Respect Away Timer, separator, Decode Budget, separator,
+    // Image, Animated Image, Others. Decode Budget is the per-file read/decode ceiling (decides
+    // whether a file is answered at all); the other three are caches kept between hovers.
     let memory_menu_guard = MenuGuard::new()?;
     let memory_menu = memory_menu_guard.handle();
 
-    // **The switch the three budgets below it are read with.** `Engine → Away Timer` is a clock
-    // about Explorer being out of reach; with this on, the moment it runs out is the one the caches
-    // under this submenu are given back at as well as the engines the timer has always let go. It
-    // is the first row here because it is a rule about all of them rather than a size of one.
+    // Respect Away Timer (`respect_away_timer`, default true): first row — a rule for all memory
+    // caches, not a size. When `Engine -> Away Timer` fires (run away = no hover/preview/pin
+    // activity), RAM caches are flushed too: decoded frames, pinned-animation runs, metadata
+    // memos, Others; only when nothing of ours is on screen, and once per away period
+    // (`src/app/away_flush.rs`, `src/app/afk.rs`). Off: Away Timer bounds engines only.
     append_labeled_item(
         memory_menu,
         MF_STRING
@@ -2159,11 +2025,9 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.memory"),
     );
 
-    // Add the "Explorer Poll" submenu: how often the loop looks at the
-    // pointer's world while Explorer has focus. It is the app's own
-    // rate rather than a hover's — the one number that trades how soon
-    // a move is answered against what the app costs while it works —
-    // which is why it is here and not with the delays a hover waits out.
+    // Explorer Poll submenu: hook loop tick rate while Explorer has focus (`tick_ms`, default
+    // 15 ms, choices 15/31/47/63/78 ms — `TICK_CHOICES_MS`; clamped 8..=1000). App rate, not a
+    // hover delay: trades move latency against CPU (`src/shell/explorer_hook/main_loop.rs`).
     let tick_ms = snap.tick_ms;
 
     append_tick_menu(
@@ -2196,43 +2060,37 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.performance"),
     );
 
-    // Add the "Engine" submenu: which engine a preview is asked of, and how long each engine
-    // this app starts is kept — the choice of engine where a kind of document has two of them,
-    // one TTL for every Office engine and one apiece for the other applications this app
-    // leaves running between hovers. It is the
-    // block below `Performance`, which is about what those engines cost while they are up.
+    // Engine submenu (root, below Performance): Away Timer, then engine choice submenus (Video
+    // Engine, Office Engine), then TTL submenus — Office Engine TTL (MS Office + LibreOffice),
+    // WebView2, WebView2 PDF, MPV, F3D. TTL menus grey out when the engine is absent
+    // (`webview_preview::is_available`, `codecs::mpv_available`, `f3d_render::available`).
     let engine_menu_guard = MenuGuard::new()?;
     let engine_menu = engine_menu_guard.handle();
 
-    // How long Explorer has to be out of reach before an engine set to `Away` is let go. It is
-    // the first of the three blocks here, above the engine choices and the TTLs, because every
-    // TTL submenu below ends at an `Away` item that this is the answer for: a time those offer
-    // is what an engine given one is kept by, and this is what bounds the engines that are not
-    // (see `app::afk`). It also reads as the one row of the three that is about the clock rather
-    // than about an engine, so it is what the rest of the submenu is read against.
+    // Away Timer (`afk_timer_seconds`, default 60 s; choices 15 s..1 h longest-first): first row
+    // because every TTL submenu below offers `Until Away`, which means this timer. UNIT: seconds;
+    // `Away` engines expire when the run has had no hover/preview/pin activity for this long OR
+    // one engine's own idle reaches it; also caps `respect_away_timer` flushes (see
+    // `src/app/afk.rs::engine_is_idle`, `src/app/away_flush.rs`).
     append_afk_timer_menu(engine_menu, snap);
 
-    // The timer above, the engines below.
     let _ = AppendMenuW(engine_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Add the "Video Engine" and "Office Engine" submenus: which
-    // engine each kind of document is asked of, where there is a
-    // choice to make. They are the rows that name an engine, above the
-    // block that says how long each engine this app starts is kept —
-    // the applications they name are the ones those are about. Office is
-    // the only kind with two engines to choose between; video has four,
-    // of which `Best` is the machine's own answer.
+    // Video Engine and Office Engine submenus: all engine choices. Video offers five rows (`Best`
+    // default, `MPV` and `FFmpeg` path submenus, `Native`, `Native (FFmpeg above 3.2MP)`);
+    // Office offers Microsoft Office, LibreOffice and ONLYOFFICE path submenus, ArtCraft submenu
+    // (Enabled + member pickers), separator, `Fallback` submenu. Unavailable engines are greyed
+    // row by row.
     append_video_engine_menu(engine_menu, snap);
     append_office_engine_menu(engine_menu, snap);
 
-    // Choices above, keeping times below. `Away Timer` bounds the engines kept by `Away`; the
-    // TTLs below bound the ones given a time.
+    // Separator: engine choices above; keeping-time TTLs below.
     let _ = AppendMenuW(engine_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
     let office_idle = snap.office_engine_idle;
 
-    // One TTL for both Office applications — Microsoft Office and LibreOffice —
-    // picking a time here writes the one setting each of them is kept by.
+    // Office Engine TTL: one setting for both kept processes — Microsoft Office and LibreOffice
+    // (`office_engine_idle`, default Away; `Seconds(0)` = fresh engine per document).
     append_engine_idle_menu(
         engine_menu,
         &crate::lang::tr!("tray.office_engine_idle"),
@@ -2346,11 +2204,10 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.check_for_updates"),
     );
 
-    // And whether an update any check finds is put on without asking — but only where
-    // `updates::the_app_is_idle` holds, so nothing of the user's is closed by it; what a check finds
-    // over a pin or an open menu is owed until the screen is empty. It is greyed while the checks are
-    // off rather than hidden: it is a question about a check that is not being made, and a switch
-    // that is there and does nothing says why.
+    // Silent Auto-Update (`silent_auto_update`, default false): install found updates without
+    // asking, only while `the_app_is_idle` holds (no pin or detached window, held preview, engine
+    // page, dialog, tray/pin menu); otherwise the install stays owed (`AWAITING_INSTALL`) until
+    // idle. Greyed while Check for Updates is off (`src/app/updates.rs`).
     let silent_flags = MF_STRING
         | if silent_auto_update {
             MF_CHECKED
@@ -2369,34 +2226,23 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.silent_auto_update"),
     );
 
-    // A separator, because the two rows above are what the app does about updates and the three
-    // below are where it stands in the machine: what a logon starts, how it starts, and what an
-    // elevated run hands over. Two different questions rather than one list.
+    // Separator: update rows above; startup/elevation rows below.
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // Add "Run at Startup" with checkmark: what starts this app is the entry, and the two can be
-    // made to differ from outside this app. **The entry is asked twice, because Windows keeps two
-    // facts about it**: the value under `Run` is the entry, and the flag under `StartupApproved\\Run`
-    // is whether a logon is allowed to run it — an entry turned off in Task Manager, or in
-    // Settings → Apps → Startup, is a value that is there and starts nothing, and a checkmark
-    // drawn from the value alone would be a yes on a machine where nothing happens. What is left of
-    // that case is said in the label, since that entry is one click away from being put back.
-    //
-    // **Both mechanisms are asked, because a logon can start this app two ways.** The `Run` value is
-    // the ordinary one; the scheduled task is the elevated one, and which of them a machine carries
-    // is the answer to whether `Run as Administrator` is in effect (see `app::startup::machine`).
+    // Run at Startup: checkmark and label from `startup::machine()` (machine is truth, not
+    // config). `started()` requires the `Run` value present, enabled and naming this copy, or a
+    // scheduled task present, enabled, at highest run level and naming this copy; a value
+    // disabled in Task Manager/Settings starts nothing. `via_task = elevated_start ||
+    // (!entry_present && task_present)`.
     let machine = startup::machine();
     let started = machine.started();
     let entry_present = machine.entry_present;
     let startup_enabled = started.runs();
     let elevated_start = started == startup::Started::Task;
     let via_task = elevated_start || (!machine.entry_present && machine.task_present);
-    // And the mark the row writes on the file itself, which is the half a logon never goes through: a
-    // launch of the executable reads *Run this program as an administrator* and nothing else, so the
-    // row reads as on wherever that mark is there — including where a hand set it in Windows' own
-    // properties. It is also the one state this app cannot undo from here: Windows never starts a
-    // `Run` value whose file carries it, so an entry beside that mark is a machine whose startup has
-    // to be the task instead, which is what the row above says.
+    // `Machine::compat_elevation()`: the exe carries the `RUNASADMIN` compatibility mark (may be
+    // set by hand). A `Run` value under it starts nothing, and `Run as Administrator` reads it as
+    // on.
     let startup_elevated = machine.compat_elevation();
     let flags = MF_STRING
         | if startup_enabled {
@@ -2405,10 +2251,9 @@ pub(super) unsafe fn populate_context_menu(
             MF_UNCHECKED
         };
 
-    // The mark alone is not a startup: with `Run as Administrator` on and `Run at Startup` off the
-    // file asks for elevation on every launch and nothing starts at a logon, which is the plain row
-    // rather than a mechanism it has not been given yet. Where an entry is there under that mark the
-    // label says what has to replace it, because a `Run` value under it starts nothing.
+    // Label precedence: mark set + entry present + not via task -> `elevated_task`; via task and
+    // not running -> `task_off`; via task -> `via_task`; entry present but not running ->
+    // `turned_off`; else plain `Run at Startup`.
     let label = if startup_elevated && !via_task && entry_present {
         crate::lang::tr!("tray.run_at_startup.elevated_task")
     } else if via_task && !startup_enabled {
@@ -2422,19 +2267,14 @@ pub(super) unsafe fn populate_context_menu(
     };
     append_labeled_item(system_menu, flags, ID_TRAY_STARTUP, &label);
 
-    // And the one row under it: whether the logon that starts this app starts it **elevated**.
-    //
-    // **It is drawn from the machine rather than from the file**, the same way the row above it is:
-    // a scheduled task with the highest run level that names this copy is the answer, and a task
-    // somebody disabled, or one naming another copy, is not — so a checkmark here is a machine that
-    // will raise this app's token at the next logon, and nothing else is. The compatibility mark on
-    // the file is read as the same request, because it is the same request: Windows honours it for
-    // every launch that is not a `Run` value, and where it is set the row reads as on and the
-    // startup entry is a task rather than a value (see `app::startup::elevated_start_wanted`).
-    //
-    // It is **not** greyed while `Run at Startup` is off: elevation at a logon with nothing to start
-    // at a logon is a choice with no effect yet rather than one with no meaning, and the file keeps
-    // it until the row above it is turned on — which is when the prompt a task costs is raised.
+    // Run as Administrator: checkmark is machine state — `elevated_start || startup_elevated`,
+    // i.e. `started() == Started::Task` OR the exe's `RUNASADMIN` mark (`Machine::compat_elevation`).
+    // Disabled or other-copy tasks do not count; `elevated_start_wanted` ORs in the mark when
+    // choosing the startup mechanism. Not greyed while Run at Startup is off: with
+    // `run_at_startup` off, turning it on writes only the mark (no task/prompt/restart); turning
+    // Run at Startup on later is when the elevated task write runs; turning it off clears the mark
+    // (and task when Run at Startup is on) and hands over to the unelevated copy
+    // (`src/shell/tray/commands/toggles.rs::toggle_run_as_administrator`).
     let administrator_files = MF_STRING
         | if elevated_start || startup_elevated {
             MF_CHECKED
@@ -2448,19 +2288,12 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.run_as_administrator"),
     );
 
-    // And what this app does with the programs it hands a file over to while it is elevated.
-    //
-    // **Off is the safe side, and it is what a machine starts on.** An elevated copy's children
-    // inherit its elevated token, and an ordinary program that inherits one is a program running as
-    // administrator that nobody was prompted for — a browser, a media player, whatever an
-    // association points at. Off, every hand-off is started through the Shell's own unelevated
-    // token instead, and `winget` installs into this user's profile rather than into whichever
-    // administrator the elevated token belongs to (see `app::hand_off`). On, children are started
-    // as they always were, which is what the warning in the label is for.
-    //
-    // It is greyed while the app is not running elevated and the rows above it ask for nothing: a
-    // switch about what an elevated copy does with its children is a switch with nothing to say
-    // there. The two that ask are this process's own token and `Run as Administrator` above it.
+    // Elevate Hand-Offs (`elevate_hand_offs`, default false — safe side): off starts every
+    // hand-off (default app, Open With, config, links, winget, installers) through the Shell's
+    // unelevated token; on lets children inherit this process's elevated token (browser/player
+    // would run as administrator). Enabled only while `elevation::is_elevated()` or Run as
+    // Administrator is on (task or mark); turning it on confirms once, off does not; nothing is
+    // restarted (`src/app/hand_off.rs::through_the_shell`, `toggle_elevate_hand_offs`).
     let app_is_elevated = crate::app::elevation::is_elevated();
     let hand_offs = MF_STRING
         | if snap.elevate_hand_offs {
@@ -2482,13 +2315,10 @@ pub(super) unsafe fn populate_context_menu(
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // The language, and the theme, between two separators of their own: the app's own words and
-    // the chrome's own look rather than a text setting, which is what the theme was a row of the
-    // top menu beside the text preview for. They sit here because the two rows above are the app's
-    // own place in the machine and the two below are its own file, and neither the look nor the
-    // words are about how anything is drawn — they are the app's own, so they belong with the
-    // rows about the app. Language first: it is the row a user who cannot read this text is
-    // looking for.
+    // Language then Theme, between separators: startup/elevation rows above; Edit Config.ini and
+    // reset rows below. Language first (a user who cannot read the menu looks for it);
+    // `populate_language_menu` fills the submenu and `MenuGuard::append_to` attaches it with a
+    // pre-encoded label, then Theme (`theme_menu_guard`, built earlier) is attached.
     let language_menu_guard = MenuGuard::new()?;
     let language_menu = language_menu_guard.handle();
     populate_language_menu(language_menu);
@@ -2507,8 +2337,8 @@ pub(super) unsafe fn populate_context_menu(
 
     let _ = AppendMenuW(system_menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-    // The configuration's own file: it opens with the default app for it,
-    // and no one is asked first.
+    // Edit Config.ini: opens the config file in its default app without confirming
+    // (`src/shell/tray/commands/setters.rs::open_config_file`).
     append_labeled_item(
         system_menu,
         MF_STRING,
@@ -2516,9 +2346,9 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.open_config"),
     );
 
-    // What each of the two would change, which is also the answer to whether it is offered:
-    // a reset with nothing behind it is greyed rather than shown as a click that would do
-    // nothing, and the question it asks is the difference counted here.
+    // Reset rows greyed when nothing would change: `settings_apart_from_recommended()` /
+    // `lists_apart_from_built_in()` decide whether the row is offered and its greyed state
+    // (`src/config/config/settings_io.rs`).
     let settings_apart = snap.settings_apart_from_recommended();
     let lists_apart = snap.lists_apart_from_built_in();
 
@@ -2546,13 +2376,12 @@ pub(super) unsafe fn populate_context_menu(
         &crate::lang::tr!("tray.reset_lists"),
     );
 
-    // The `Restore Pin Mode Window` row under the separator above `System`, and only while a pin
-    // is actually alive: clicking it brings the pin's window back over everything, whether it was
-    // put away as a bubble, minimized into the taskbar, or left standing under the program the
-    // user moved on to. A row that is there with no pin to restore would be a click that does
-    // nothing, so it is not appended at all — and `the_pin_is_up` is the seam's published answer
-    // rather than the tray's own, which is what makes a pin a detached window of its own count as
-    // alive (see `ID_TRAY_PIN_RESTORE`).
+    // `Restore Pin Mode Window` (appended on root just before `System`, only while
+    // `seam::the_pin_is_up()` is true; absent with no pin up): sends `PreviewMessage::PinRestore`
+    // via `commands/restore.rs::restore_pin_mode` (calls `AllowSetForegroundWindow(ASFW_ANY)`
+    // first); brings back a bubble/taskbar-collapsed pin or raises a hidden/behind pin and takes
+    // the keyboard, writing no setting. `the_pin_is_up()` = any live block with `PIN_UP` set; a
+    // detached window clears `PIN_UP` and does not count (`pin_detach.rs`).
     if crate::app::seam::the_pin_is_up() {
         append_labeled_item(
             menu,
@@ -2565,7 +2394,6 @@ pub(super) unsafe fn populate_context_menu(
     let system_label = system_menu_label(env!("CARGO_PKG_VERSION"));
     let _ = append_translated_submenu(menu, MF_STRING, system_menu_guard, &system_label);
 
-    // Add Exit
     append_labeled_item(
         menu,
         MF_STRING,
@@ -2576,19 +2404,19 @@ pub(super) unsafe fn populate_context_menu(
     Some(())
 }
 
-/// The `Language` submenu under `System`: the languages this run read at its start — the baked
-/// ones and the files the folder holds — as one radio group with Windows' own language first,
-/// then the rows that act on the folder rather than pick from it.
+/// `Language` submenu under `System`: radio group — `System Default ({language})` row
+/// (`lang::system_default_name`) followed by one row per `lang::locales()` entry (English
+/// first, then code; folder files added while running appear only after the next `boot`) — then
+/// separator, `Open Language Folder`, and folder-file rows for the resolved locale
+/// (`Add Missing Keys to File ({count})` only when `has_user_file && !file_error && missing > 0`;
+/// `Use Built-in Translation` when `has_user_file`).
 ///
-/// **A row is labelled the language's own way.** Each file carries a `_name` in its own script
-/// (`日本語`) beside the code the setting is written as (`ja-JP`), so a language is found without
-/// first reading the language the menu is being shown in. A file that could not be read says so
-/// on its own row — the language is still listed, and the baked file of it answers while the
-/// mistake is looked at.
-///
-/// The mark is drawn from the locale really in force: a setting that names no file marks English,
-/// the way an unreadable theme's name marks the default theme, while the `System Default` row names
-/// what Windows' own language resolved to.
+/// Row name is the locale's own `_name` in its own script plus its code (`{name} ({code})`); an
+/// unreadable file keeps its row with the `row_file_error` label while the baked fallback
+/// answers. Radio mark comes from the locale in force (`lang::resolved`): `System Default` when
+/// setting is empty/`system`, else the resolved locale's row (unknown code falls back to index 0,
+/// English). Stores listed codes in `TRAY_LANGUAGES` for click lookup
+/// (`set_language_from_menu`); cap is `MAX_TRAY_LANGUAGES` (`ids.rs`).
 unsafe fn populate_language_menu(menu: HMENU) {
     let setting = crate::lang::setting();
     let resolved = crate::lang::resolved();
@@ -2653,9 +2481,9 @@ unsafe fn populate_language_menu(menu: HMENU) {
         &crate::lang::tr!("tray.language.open_folder"),
     );
 
-    // The two rows about the folder's own file for the language in force: offered only where
-    // there is such a file to act on, and the merge's label carries how many keys it would add so
-    // that the row says what pressing it does before it is pressed.
+    // Folder-file rows for the resolved locale: merge only when the user file exists, has no
+    // read error and `missing > 0` (label carries the count); use-builtin whenever
+    // `has_user_file`.
     if let Some(current) = locales
         .iter()
         .find(|locale| locale.code.eq_ignore_ascii_case(&resolved))
@@ -2678,17 +2506,14 @@ unsafe fn populate_language_menu(menu: HMENU) {
     }
 }
 
-/// What the `Subtitles` row is called: `Subtitles (MPV)` where mpv is the engine that will play —
-/// the pick itself, or `Best` on a machine that has mpv to prefer — and the words the row has
-/// always carried for every other answer, because there the app is the one probing a film and
-/// copying a track out of it.
+/// Label for the `Subtitles` row: `Subtitles (MPV)` when mpv will play (`engine == Mpv`, or
+/// `Best` with mpv installed) — mpv loads embedded tracks and nearby `.srt` itself, no
+/// extraction; `Subtitles (Expensive)` otherwise (app probes the film and copies a track out
+/// with FFmpeg).
 ///
-/// mpv shows a film's own tracks and the `.srt` beside it by itself, so under it the row is not
-/// allowed to claim work that is not done. Whether mpv is here is handed in rather than asked
-/// here, the way the route's own preference is handed its answers (see
-/// `video_hw::resolve_video_engine`), so that both answers are read on this machine's terms.
-///
-/// shortcut: the configured engine, not the file being hovered; upgrade if a per-file label is ever wanted
+/// GOTCHA: uses the configured `video_engine` (and handed-in `mpv_installed`), not the hovered
+/// file; a per-file label would need per-file routing
+/// (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
 pub(super) fn subtitles_label(engine: VideoEngine, mpv_installed: bool) -> String {
     let mpv_plays = engine == VideoEngine::Mpv || (engine == VideoEngine::Best && mpv_installed);
 

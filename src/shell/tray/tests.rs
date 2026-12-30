@@ -8,10 +8,12 @@ use crate::shell::tray::ids::{
 };
 use std::path::PathBuf;
 
-/// Every `… TTL` submenu offers the same nine answers in the same order: longest first, the
-/// engine nobody has given a time is kept by at the bottom, and a time each above it — the
-/// never-let-go one at the top, then `Never (0 seconds)` second to bottom. `Until Away` is the
-/// item the app starts at, which is why it is the one labelled as the default.
+/// `ENGINE_IDLE_CHOICES` through `engine_idle_label` = the nine rows every `… TTL` submenu
+/// (`submenus::append_engine_idle_menu`) offers, longest first: `Indefinitely`, `1 hour` ..
+/// `30 seconds`, `Never (0 seconds)`, `Until Away (Default)`.
+/// CONTRACT: last choice == `AppConfig::default().office_engine_idle` (`EngineIdle::Away`);
+/// the `(Default)` suffix is baked into `lang/en-US.json` (`tray.engine_idle.away`), not
+/// applied by `submenus::default_label`.
 #[test]
 fn engine_idle_is_offered_longest_first_and_away_last() {
     assert_eq!(
@@ -36,8 +38,8 @@ fn engine_idle_is_offered_longest_first_and_away_last() {
     );
 }
 
-/// The list reads down the menu: no time is longer than the one above it, and the default sits
-/// below `Never (0 seconds)` last.
+/// `ENGINE_IDLE_CHOICES[..8]` ranks strictly decreasing (`Indefinite` -> `u64::MAX`,
+/// `Seconds(n)` -> `n`): `Never (0 seconds)` at index 7, `Away` last at index 8.
 #[test]
 fn engine_idle_times_are_listed_longest_first() {
     fn rank(idle: EngineIdle) -> u64 {
@@ -58,9 +60,9 @@ fn engine_idle_times_are_listed_longest_first() {
     assert_eq!(ENGINE_IDLE_CHOICES[8], EngineIdle::Away);
 }
 
-/// The submenu a person opens is that list: nine radios, in that order, with the one the
-/// setting holds marked and nothing marked for a value the menu does not offer — and the
-/// submenu greyed when the engine it is about is not on the machine.
+/// `submenus::append_engine_idle_menu` over each of the five `ID_TRAY_*_IDLE_BASE`: one row
+/// per `ENGINE_IDLE_CHOICES` entry in table order, `MFS_CHECKED` only on the row equal to the
+/// held `EngineIdle`; `enabled = false` sets `MFS_GRAYED` on the submenu row.
 #[test]
 fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -70,7 +72,8 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
 
     use submenus::append_engine_idle_menu;
 
-    // One id per engine, so a submenu built here is never read as another's.
+    // ORDER: one menu build per `ID_TRAY_*_IDLE_BASE` (MPV, Office, WebView2, WebView2 PDF,
+    // F3D); all five share `append_engine_idle_menu` and differ only in base id.
     for base in [
         ID_TRAY_MPV_IDLE_BASE,
         ID_TRAY_ENGINE_IDLE_BASE,
@@ -111,7 +114,7 @@ fn every_ttl_submenu_offers_nine_radios_with_the_setting_marked() {
             let _ = unsafe { DestroyMenu(parent) };
         }
 
-        // And the engine the submenu is about not being there greys the whole of it.
+        // GOTCHA: `enabled = false` greys the submenu's own row on the parent.
         let parent = unsafe { CreatePopupMenu().unwrap() };
         append_engine_idle_menu(parent, "A TTL", base, EngineIdle::Away, false);
 
@@ -133,9 +136,10 @@ fn a_pin_key_is_named_with_each_alternative_capitalized() {
     assert_eq!(pin_key_label(""), "");
 }
 
-/// The **Pin Mode Only** row names the pin key the way the settings hold it, with the
-/// keyboard alternatives before the mouse buttons, and a setting holding no alternative
-/// leaves the row plain rather than naming an empty bracket.
+/// `pin_only_mode_label` = `Pin Mode Only (<keys>)` via `pin_key_alternatives`: comma-split
+/// alternatives reordered keyboard-before-mouse (main key after the last `+` decides the
+/// class) and capitalized by `pin_key_label`; no alternative (`""`, `"  , ,"`) -> plain
+/// `Pin Mode Only`.
 #[test]
 fn the_pin_mode_only_row_names_the_pin_key() {
     assert_eq!(
@@ -164,12 +168,11 @@ fn the_preview_row_names_the_key_that_throws_it() {
     );
 }
 
-/// The halves of the `Background` submenu list the backdrops their settings hold, in the
-/// order the ids are handed out in, and each id resolves back to the backdrop its item was
-/// listed for — which is what makes a click select what it named. Every half marks the
-/// backdrop its own setting starts at, which is not the same one for every half, and not
-/// every half lists all four: the texture's offers two of them, and a page's and the
-/// zoom's three.
+/// `Background` submenu tables: each half lists its `*_BACKGROUND_CHOICES` in id order
+/// (`background_label`), and positional `background_at` / `dds_background_at` /
+/// `html_background_at` / `zoom_background_at` round-trip the table with `None` past the end.
+/// Each half marks exactly one row — its own `DEFAULT_*_BACKGROUND` constant. Not every half
+/// lists all four: DDS (texture) 2, HTML (page) 3, ZOOM 3, the rest 4.
 #[test]
 fn every_offered_background_is_one_the_setting_keeps() {
     assert_eq!(
@@ -182,9 +185,10 @@ fn every_offered_background_is_one_the_setting_keeps() {
         ]
     );
 
-    // The zoom's half lists three of the four backdrops — the band beside a picture the
-    // wheel has taken past its window is a backdrop rather than a hole in the desktop — and
-    // the black it starts at is the one it marks.
+    // Zoom half = `ZOOM_BACKGROUND_CHOICES` (Black, White, Checkerboard): the band beside a
+    // picture zoomed past its window is painted chrome, not desktop showing through (layered
+    // window hit-tests pixel shape, so Transparent would be click-through); its default is
+    // `DEFAULT_ZOOM_BACKGROUND` = Black.
     assert_eq!(
         ZOOM_BACKGROUND_CHOICES.map(|choice| background_label(choice, DEFAULT_ZOOM_BACKGROUND)),
         [
@@ -194,8 +198,7 @@ fn every_offered_background_is_one_the_setting_keeps() {
         ]
     );
 
-    // The mark is the setting's own answer: one backdrop per half carries it, and which
-    // one it is is read from the constant that half's setting starts at.
+    // Each half marks exactly one row: the `DEFAULT_*_BACKGROUND` constant it starts at.
     for (choices, default) in [
         (&BACKGROUND_CHOICES[..], DEFAULT_IMAGE_BACKGROUND),
         (&BACKGROUND_CHOICES[..], DEFAULT_VECTOR_BACKGROUND),
@@ -228,7 +231,8 @@ fn every_offered_background_is_one_the_setting_keeps() {
         "an id past the last item is not one the menu offered"
     );
 
-    // The texture's half is a range and a table of its own, two backdrops wide.
+    // DDS (texture) half: own table `DDS_BACKGROUND_CHOICES` and base, 2 wide; same
+    // round-trip through `dds_background_at`.
     for (index, background) in DDS_BACKGROUND_CHOICES.iter().enumerate() {
         assert_eq!(dds_background_at(index as u16), Some(*background));
     }
@@ -239,7 +243,8 @@ fn every_offered_background_is_one_the_setting_keeps() {
         "a backdrop the texture's half does not offer is not one of its items"
     );
 
-    // And a page's half is a range and a table of its own too, three backdrops wide.
+    // HTML (page) half: `HTML_BACKGROUND_CHOICES`, own base, 3 wide; same round-trip
+    // through `html_background_at`.
     for (index, background) in HTML_BACKGROUND_CHOICES.iter().enumerate() {
         assert_eq!(html_background_at(index as u16), Some(*background));
     }
@@ -250,7 +255,8 @@ fn every_offered_background_is_one_the_setting_keeps() {
         "a backdrop a page's half does not offer is not one of its items"
     );
 
-    // And the zoom's half is a range and a table of its own, three backdrops wide.
+    // Zoom half: `ZOOM_BACKGROUND_CHOICES`, own base, 3 wide; same round-trip through
+    // `zoom_background_at`.
     for (index, background) in ZOOM_BACKGROUND_CHOICES.iter().enumerate() {
         assert_eq!(zoom_background_at(index as u16), Some(*background));
     }
@@ -262,15 +268,15 @@ fn every_offered_background_is_one_the_setting_keeps() {
     );
 }
 
-/// An item of one half of the submenu is never an item of another, whatever it was
-/// listed at — and never an id something else in the menu hands out either, which is
-/// the failure this range was moved for: a backdrop of a specimen and the text
-/// preview's `Full Mode` item were one id, and the backdrop was read first.
+/// INVARIANT: the seven `Background` half ranges `base..base + choices.len()` are pairwise
+/// disjoint and contain none of the neighbouring ids listed below (theme, markdown,
+/// open-config, image-shuffle, scale bases, type-images, trigger-enabled, render-html).
+/// WHY: `tray_window_proc` matches range arms in order, so an id shared with a range is
+/// dispatched as that submenu's item when the range arm comes first.
 #[test]
 fn the_seven_halves_of_the_background_submenu_carry_different_ids() {
-    // Each half is as wide as the choices it offers, which is two for the texture's half,
-    // three for a page's and the zoom's, and four for the rest: a range that were wider than
-    // the items in it would take an id from the half beside it.
+    // Width = choices.len() per half (DDS 2, HTML 3, ZOOM 3, rest 4); the seven ranges must
+    // stay disjoint.
     let halves = [
         (
             ID_TRAY_IMAGE_BACKGROUND_BASE,
@@ -314,9 +320,9 @@ fn the_seven_halves_of_the_background_submenu_carry_different_ids() {
         }
     }
 
-    // The ids around them, of the menus that grew up beside the `Background` one. A
-    // page's half is in the stretch the `Volume` submenu's two halves gave up, so the
-    // ids those used to be are among the ones that must stay away from it.
+    // Nearby single-row and base ids that must stay outside every half range: theme,
+    // markdown, open-config, image-shuffle, `Scale`/`Video Scale` bases, type-images,
+    // trigger-enabled, render-html.
     for elsewhere in [
         ID_TRAY_THEME_LIGHT,
         ID_TRAY_MARKDOWN_RENDERED,
@@ -339,13 +345,11 @@ fn the_seven_halves_of_the_background_submenu_carry_different_ids() {
     }
 }
 
-/// The rows of the `Pin Mode` submenu are ids of their own: they hang from one submenu and are
-/// clicked in the same place, so a collision here is a click that switches previews off where
-/// it meant to leave a pin following the listing.
-///
-/// What each switch starts at is the answer the tray draws its ticks from, so it is checked
-/// with them: a row whose setting starts one way and whose id is read another is a switch
-/// that appears to do nothing for one click.
+/// The `Pin Mode` rows are pairwise distinct ids and fall outside the submenu ranges a click
+/// is read against first (`ID_TRAY_ENGINE_IDLE_BASE`, the `Image`/`HTML`/`Zoom` background
+/// ranges, `ID_TRAY_SCALE_BASE` `BITMAP_SCALE_CHOICES.len()` wide). Also pins
+/// `AppConfig::default()` for every pin setting the tray draws a tick from: each equals its
+/// `DEFAULT_*` constant and the expected enum variant.
 #[test]
 fn the_pin_mode_rows_are_ids_of_their_own() {
     for (row, other) in [
@@ -436,10 +440,9 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
         assert_ne!(row, other, "two rows of the menu share the id {row}");
     }
 
-    // And outside every range a click is read against before this row is, so a walk's
-    // two answers are never answered as an item of a submenu of their own — the
-    // backdrop halves beside the pin block among them, since a row inside one would
-    // be read as that half's own backdrop.
+    // The pin nav/minimize/always-on-top rows must stay outside these submenu ranges
+    // (engine-idle, image/html/zoom backgrounds, bitmap scale): an id inside one is
+    // dispatched as that submenu's item instead of the row.
     for (base, len) in [
         (ID_TRAY_ENGINE_IDLE_BASE, ENGINE_IDLE_CHOICES.len() as u16),
         (
@@ -604,9 +607,11 @@ fn the_pin_mode_rows_are_ids_of_their_own() {
     );
 }
 
-/// `Always Open Playlist` is a switch of its own beside `Camera Follows on Seek`, and one the
-/// app starts *off* at: a band is a list the hand asks for, and the row is the one way it is
-/// opened with no press behind it.
+/// `pin_mode_audio_playlist_always_open` defaults to
+/// `DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN` (`false`), so a pinned sound card opens no
+/// playlist band until asked. `ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN` and
+/// `ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS` are the two distinct rows of
+/// `Audio → Pin Mode → Playlist` (`submenus::append_playlist_menu`).
 #[test]
 fn the_playlist_rows_carry_an_id_apiece_and_always_open_starts_off() {
     let defaults = crate::config::config::AppConfig::default();
@@ -625,9 +630,8 @@ fn the_playlist_rows_carry_an_id_apiece_and_always_open_starts_off() {
     );
 }
 
-/// The two places a minimize can put a pin are named for where the pin goes, and the one the
-/// setting starts at is marked as the default, so a user reading the submenu is told both which
-/// place is chosen and which one a setting nobody has changed would have chosen.
+/// `pin_minimize_label` (`submenus::pin_minimize_label`): `Bubble` -> `To Bubble (Default)`
+/// (`DEFAULT_PIN_MINIMIZE_TO`), `Taskbar` -> `To Taskbar`.
 #[test]
 fn the_minimize_rows_say_where_a_pin_goes() {
     assert_eq!(
@@ -637,8 +641,11 @@ fn the_minimize_rows_say_where_a_pin_goes() {
     assert_eq!(pin_minimize_label(PinMinimizeTo::Taskbar), "To Taskbar");
 }
 
-/// The two answers under `Pin Mode → Out of Focus` say what a pin does when it loses focus,
-/// with `Nothing` marked as the answer the app starts at, and each is an id of its own.
+/// `Pin Mode → Out of Focus` starts at `DEFAULT_PIN_OUT_OF_FOCUS` (`Nothing`, labelled
+/// `Nothing (Default)`; `Close` unmarked). Also pins the `Shortcuts` mode rows: labels
+/// `Global Mode`, `Explorer Only`, `In-Focus Only (Default)` (`DEFAULT_PIN_SHORTCUTS_MODE`),
+/// `tray.affect_always_on_top` == `Affect Always On Top`, and distinct ids across the
+/// out-of-focus and shortcuts rows.
 #[test]
 fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
     let defaults = crate::config::config::AppConfig::default();
@@ -705,9 +712,9 @@ fn the_out_of_focus_rows_say_what_a_pin_does_and_mark_nothing_as_default() {
     );
 }
 
-/// The `Shortcuts` submenu names the pin key the way `Pin Mode Only` does, with the keyboard
-/// alternatives before the mouse buttons and plain `Shortcuts` where the setting holds no
-/// alternative at all.
+/// `pin_shortcuts_menu_label` = `Shortcuts (<keys>)` via `pin_key_alternatives` (keyboard
+/// alternatives before mouse, main key after the last `+` decides); no alternative -> plain
+/// `Shortcuts`.
 #[test]
 fn the_shortcuts_row_names_the_pin_key() {
     assert_eq!(
@@ -746,9 +753,9 @@ fn the_pin_scaling_rows_have_expected_labels_default_and_ids() {
     );
 }
 
-/// The trigger key's second row is a switch of its own beside the one that watches the key,
-/// and it starts off: a pin is a window the user put there, and the key that stops hovers is
-/// not what takes it down until it is asked for.
+/// `trigger_key_affect_pin_mode` defaults to `DEFAULT_TRIGGER_KEY_AFFECT_PIN_MODE` (`false`):
+/// the trigger key leaves a standing pin alone until asked. `ID_TRAY_TRIGGER_AFFECT_PIN` is
+/// distinct from `ID_TRAY_TRIGGER_ENABLED` / `_DISABLE` / `_ENABLE`.
 #[test]
 fn the_trigger_keys_pin_row_starts_off_and_is_an_id_of_its_own() {
     let defaults = crate::config::config::AppConfig::default();
@@ -770,14 +777,12 @@ fn the_trigger_keys_pin_row_starts_off_and_is_an_id_of_its_own() {
     }
 }
 
-/// The two halves of the `Volume` submenu carry a range apiece, and the levels they offer
-/// are the table's own: silence and the decades above it, each louder than the one before,
-/// which the menu lists the other way round — the whole of the scale at the top.
-///
-/// It is a test about ids for the reason the timing one below is — the two halves share a
-/// table, so a range that ran into the other would hand a click to the wrong setting — and
-/// about the table for the reason the font sizes' own test is: a level no item offers is a
-/// setting a user can reach only by editing the file.
+/// The two `Volume` halves (`ID_TRAY_VIDEO_VOLUME_BASE`, `ID_TRAY_AUDIO_VOLUME_BASE`) are
+/// `VOLUME_CHOICES.len()` wide (`[0, 1, 5, 10, 20, 35, 50, 65, 80, 100]` percent) and
+/// disjoint. INVARIANT: table ascending `0`..=`100`; every `DEFAULT_VIDEO_VOLUME` /
+/// `DEFAULT_AUDIO_VOLUME` in the table; both ranges exclude `ID_TRAY_TYPE_AUDIO` and the
+/// `ID_TRAY_AUDIO_SEEK_BASE` range. `src/shell/tray/menus.rs` appends the rows reversed
+/// (loudest first) while ids keep this ascending index.
 #[test]
 fn the_two_volume_submenus_carry_a_range_apiece() {
     let bases = [ID_TRAY_VIDEO_VOLUME_BASE, ID_TRAY_AUDIO_VOLUME_BASE];
@@ -809,10 +814,8 @@ fn the_two_volume_submenus_carry_a_range_apiece() {
         }
     }
 
-    // The gate for sounds is a command of its own, in the slack the font sizes leave
-    // rather than in either range: a level is not a switch, and neither is a switch a
-    // level — a collision here is a click that turns previews off where it meant to
-    // change a volume.
+    // `ID_TRAY_TYPE_AUDIO` (Preview Audio toggle) is a single row outside both volume
+    // ranges: a collision would turn the sound kind off where a volume click was meant.
     for base in bases {
         assert!(
             !(base..base + width).contains(&ID_TRAY_TYPE_AUDIO),
@@ -820,9 +823,9 @@ fn the_two_volume_submenus_carry_a_range_apiece() {
         );
     }
 
-    // And the third item of the same submenu — where a sound starts — is a range of its
-    // own as well: it shares the menu with both halves rather than a table, and a click on
-    // one of its ways is never a click on a level of either (see the test below).
+    // `Audio → Seek` (`ID_TRAY_AUDIO_SEEK_BASE`, `AUDIO_SEEK_CHOICES` wide) is a range of its
+    // own allocated right after the two volume ranges and sharing no id with them; the
+    // pin-mode seek range follows it (see the seek tests below).
     let seek = ID_TRAY_AUDIO_SEEK_BASE..ID_TRAY_AUDIO_SEEK_BASE + AUDIO_SEEK_CHOICES.len() as u16;
     for base in bases {
         let range = base..base + width;
@@ -833,10 +836,10 @@ fn the_two_volume_submenus_carry_a_range_apiece() {
     }
 }
 
-/// The `Volume → Audio Seek` submenu lists a way of starting a sound for every way the
-/// setting has, in the order the ids are handed out in, with the one the setting starts at
-/// marked as the default — and each id resolves back to the way its item was listed for,
-/// which is what makes a click start a sound where it named.
+/// `Audio → Seek` (`submenus::append_seek_menu_renamed`, `audio_seek_label`):
+/// `AUDIO_SEEK_CHOICES` order `Remember (Default)`, `From the Start`, `From the Middle`,
+/// `Random`; exactly `DEFAULT_AUDIO_SEEK` (`Remember`) marked; `audio_seek_at` round-trips
+/// the index and returns `None` past the table.
 #[test]
 fn every_offered_way_of_starting_a_sound_is_one_the_setting_keeps() {
     assert_eq!(
@@ -871,10 +874,9 @@ fn every_offered_way_of_starting_a_sound_is_one_the_setting_keeps() {
         "an id past the last item is not one the menu offered"
     );
 
-    // The ways the submenu offers are the ways the setting holds, and each of them is
-    // named: a way the menu has no words for is one a user cannot pick, and a way the
-    // setting has that the menu does not list is one they cannot reach but by editing
-    // `config.ini` — which is the arrangement every other value menu here keeps to.
+    // `AUDIO_SEEK_CHOICES.len() == 4` pins the table to all four `AudioSeek` variants: a
+    // missing variant is reachable only by hand-editing `config.ini`, a stray one has no
+    // menu words.
     assert_eq!(
         AUDIO_SEEK_CHOICES.len(),
         4,
@@ -886,13 +888,10 @@ fn every_offered_way_of_starting_a_sound_is_one_the_setting_keeps() {
     );
 }
 
-/// The `Volume → Pin Mode Audio Seek` submenu lists the same four
-/// ways of starting a sound the `Audio Seek` one does, in the order
-/// the ids are handed out in, but marks the way *this* setting
-/// starts at — the beginning — rather than the way the hover's does,
-/// and each id of its own range resolves back to the way its item
-/// was listed for, which is what makes a click start a pinned sound
-/// where it named.
+/// `Audio → Pin Mode → Seek` (`submenus::append_pin_seek_menu_renamed`,
+/// `pin_mode_audio_seek_label`): the same four `AUDIO_SEEK_CHOICES` rows as `Audio → Seek`,
+/// but marks `DEFAULT_PIN_MODE_AUDIO_SEEK` (`AudioSeek::Start` -> `From the Start (Default)`)
+/// instead of `DEFAULT_AUDIO_SEEK` (`Remember`); `audio_seek_at` round-trips the index.
 #[test]
 fn every_offered_way_of_starting_a_pinned_sound_is_one_the_setting_keeps() {
     assert_eq!(
@@ -933,11 +932,8 @@ fn every_offered_way_of_starting_a_pinned_sound_is_one_the_setting_keeps() {
         "an id past the last item is not one the menu offered"
     );
 
-    // The two `Audio Seek` submenus are two ranges of their own, so
-    // a click on one is never a click on the other — and neither is
-    // a click on a level of either volume half, which is the bargain
-    // `the_two_volume_submenus_carry_a_range_apiece` holds the
-    // hover's range to.
+    // `ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE` and `ID_TRAY_AUDIO_SEEK_BASE` are disjoint, and
+    // neither overlaps either `VOLUME_CHOICES` range.
     let pinned = ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE
         ..ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE + AUDIO_SEEK_CHOICES.len() as u16;
     let hover = ID_TRAY_AUDIO_SEEK_BASE..ID_TRAY_AUDIO_SEEK_BASE + AUDIO_SEEK_CHOICES.len() as u16;
@@ -955,9 +951,10 @@ fn every_offered_way_of_starting_a_pinned_sound_is_one_the_setting_keeps() {
     }
 }
 
-/// The `Pin Mode → End of File` rows of both kinds say what the end does, in the order the
-/// submenus list them, and the walk's next file is called `Jump` — a step on to it is what the
-/// row offers whatever the setting's own name spells.
+/// `end_of_file_label` over `PIN_END_OF_FILE_CHOICES` = `Pause`, `Loop (Default)`, `Jump`.
+/// GOTCHA: the third variant is `PinEndOfFile::Continue` but its label is `Jump`. Both
+/// `DEFAULT_PIN_MODE_VIDEO_END_OF_FILE` and `DEFAULT_PIN_MODE_AUDIO_END_OF_FILE` are `Loop`,
+/// so both kinds mark the same row.
 #[test]
 fn every_end_of_a_pinned_file_says_what_it_does() {
     assert_eq!(
@@ -976,10 +973,11 @@ fn every_end_of_a_pinned_file_says_what_it_does() {
     );
 }
 
-/// The three `Timing` submenus list the same delays, one range apiece, and a range
-/// that were wider than the items in it would take an id from the submenu below it —
-/// which is a click selecting a delay that was never listed, for a setting nobody
-/// asked for.
+/// The three `Timing` ranges (`ID_TRAY_DELAY_BASE`, `ID_TRAY_REHOVER_DELAY_BASE`,
+/// `ID_TRAY_SETTLING_DELAY_BASE`) are each `TIMING_DELAY_CHOICES_MS.len()` wide and
+/// non-overlapping (`above + width <= next base`). Table: ascending ms `0`..=`1000`;
+/// contains every `DEFAULT_*_DELAY_MS`; `timing_delay_at` round-trips the index, `None` past
+/// the end.
 #[test]
 fn the_three_timing_submenus_carry_a_range_apiece() {
     let bases = [
@@ -989,8 +987,7 @@ fn the_three_timing_submenus_carry_a_range_apiece() {
     ];
     let width = TIMING_DELAY_CHOICES_MS.len() as u16;
 
-    // The table is the steps themselves: no wait at all at the top, a whole second at
-    // the bottom, and every delay larger than the one above it.
+    // Table ascending: 0 ms first, 1000 ms last, strictly increasing.
     assert_eq!(TIMING_DELAY_CHOICES_MS[0], 0, "the topmost item is no wait");
     assert_eq!(
         *TIMING_DELAY_CHOICES_MS.last().expect("a last delay"),
@@ -1004,8 +1001,8 @@ fn the_three_timing_submenus_carry_a_range_apiece() {
         "every delay is larger than the one above it: {TIMING_DELAY_CHOICES_MS:?}"
     );
 
-    // Every value a default mark is read from is one of the items: a default the menu
-    // does not offer would leave the setting starting at nothing marked.
+    // Every `DEFAULT_*_DELAY_MS` must be in the table; otherwise the setting starts with
+    // no row marked.
     for default_ms in [
         DEFAULT_HOVER_DELAY_MS,
         DEFAULT_SAME_FILE_REHOVER_DELAY_MS,
@@ -1041,9 +1038,9 @@ fn the_three_timing_submenus_carry_a_range_apiece() {
     );
 }
 
-/// The `Avoid` submenu lists every way the setting can be in, in the order the ids
-/// are handed out in, and each id resolves back to the way its item was listed for
-/// — which is what makes a click select what it named.
+/// `Avoid` (`submenus::append_avoid_menu`, `avoid_label`): `AVOID_CHOICES` order `Nothing`,
+/// `Filename (Default)`, `Filename Column`, `Details`; exactly `DEFAULT_AVOID_MODE` marked;
+/// `avoid_mode_at` round-trips the index, `None` past the table.
 #[test]
 fn every_offered_avoid_mode_is_one_the_setting_keeps() {
     assert_eq!(
@@ -1079,9 +1076,10 @@ fn every_offered_avoid_mode_is_one_the_setting_keeps() {
     );
 }
 
-/// The `… Scaling` submenus are one range each, and the `Avoid` items sit in
-/// the slack between them: a click on a share of the display is never read as a way
-/// of avoiding the item a preview is about, and the other way round.
+/// `ID_TRAY_AVOID_BASE..+AVOID_CHOICES.len()` is disjoint from the seven `… Scaling` ranges
+/// (`ID_TRAY_*_SCALE_BASE`, `DOCUMENT_SCALE_CHOICES.len()` wide) and sits after the
+/// placement rows (`avoid.start > ID_TRAY_POSITION_BEST`); the seven document-scale ranges
+/// are pairwise disjoint too.
 #[test]
 fn the_avoid_submenu_carries_ids_of_its_own() {
     let avoid = ID_TRAY_AVOID_BASE..ID_TRAY_AVOID_BASE + AVOID_CHOICES.len() as u16;
@@ -1107,8 +1105,7 @@ fn the_avoid_submenu_carries_ids_of_its_own() {
         "the avoid items are listed after the position choices"
     );
 
-    // One range per submenu as well: a click on one scale is never read as a click on
-    // the submenu beside it.
+    // The seven document-scale ranges are pairwise disjoint.
     for (index, range) in document_scales.iter().enumerate() {
         for other in document_scales.iter().skip(index + 1) {
             assert!(
@@ -1119,14 +1116,12 @@ fn the_avoid_submenu_carries_ids_of_its_own() {
     }
 }
 
-/// The `Render HTML` row is an id of its own, and one of the slack rather than of a
-/// range: it sits where the text preview's `Full Mode` item did, four ids above the
-/// Markdown rows this submenu also holds, and a click on either of them is a click on
-/// the setting it names.
-///
-/// It is also read the way the menu draws it — from the setting on the configuration
-/// rather than from a value remembered between the click and the row — so the answer the
-/// row shows and the answer the click gives are the same one.
+/// `ID_TRAY_RENDER_HTML` is a single row directly after the Markdown rows
+/// (`ID_TRAY_MARKDOWN_RENDERED`, `ID_TRAY_MARKDOWN_SOURCE`) and outside every submenu range
+/// checked here (background halves, `Scale`, engine-idle).
+/// CONTRACT: `AppConfig::default().render_html == DEFAULT_RENDER_HTML` (`false`, a page shown
+/// as markup). The row reads `snap.render_html` (config, not a cached flip) and
+/// `src/shell/tray/commands/toggles.rs::toggle_render_html` flips that same setting.
 #[test]
 fn the_render_html_row_is_an_id_of_its_own() {
     for other in [
@@ -1151,9 +1146,9 @@ fn the_render_html_row_is_an_id_of_its_own() {
         "the row is listed after the Markdown popup it hangs beside"
     );
 
-    // And outside every range the click reads before the row is: a row that fell in one
-    // of them would be answered as an item of that submenu and never reach the switch
-    // (see the `cmd if` arms above `ID_TRAY_RENDER_HTML` in `tray_window_proc`).
+    // The row must fall outside every range checked here (background halves, `Scale`,
+    // engine-idle) so only its own arm in `tray_window_proc`
+    // (`src/shell/tray/event_loop.rs`) can match the id.
     for (base, len) in [
         (
             ID_TRAY_IMAGE_BACKGROUND_BASE,
@@ -1183,10 +1178,11 @@ fn the_render_html_row_is_an_id_of_its_own() {
     );
 }
 
-/// Every `… Scaling` submenu offers the whole room a document can be given and then
-/// the shares of it, in that order, and each id resolves back to the share its item
-/// was listed for — which is what makes a click select what it named. What each
-/// submenu marks as the default is the share its own setting starts at.
+/// `document_scale_label` over `DOCUMENT_SCALE_CHOICES` = `Fit to Screen`, `75%`, `50%`, `25%`,
+/// `10%`; `(Default)` sits on whichever row equals the setting's own `DEFAULT_*` constant.
+/// Spot-checks marking for `DEFAULT_VECTOR_SCALE`, `DEFAULT_EBOOK_SCALE`,
+/// `DEFAULT_DOCUMENT_SCALE` and `DEFAULT_FONT_SCALE`; `document_scale_at` round-trips the
+/// index, `None` past the table.
 #[test]
 fn every_offered_document_scale_is_one_the_setting_keeps() {
     let drawing_default = DEFAULT_VECTOR_SCALE;
@@ -1241,8 +1237,8 @@ fn every_offered_document_scale_is_one_the_setting_keeps() {
     );
 }
 
-/// What the menu writes is what the file reads back: every share it offers is one
-/// the setting holds, so a choice made here is still the choice after a restart.
+/// CONTRACT: every `DOCUMENT_SCALE_CHOICES` entry round-trips `PreviewScale::as_str` ->
+/// `PreviewScale::from_str`, so a picked share survives a `config.ini` reload.
 #[test]
 fn every_offered_document_scale_round_trips_through_the_file() {
     for scale in DOCUMENT_SCALE_CHOICES {
@@ -1256,9 +1252,10 @@ fn every_offered_document_scale_round_trips_through_the_file() {
     }
 }
 
-/// A share of the display is never read as a cache size, and no cache size is read as
-/// another's: the three caches are a range each, and the shares added beside them are ranges
-/// of their own.
+/// The five cache ranges (`ID_TRAY_IMAGE_CACHE_BASE`, `ID_TRAY_DOCUMENT_CACHE_BASE`,
+/// `ID_TRAY_IMAGE_DISK_CACHE_BASE`, `ID_TRAY_GENERAL_DISK_CACHE_BASE`,
+/// `ID_TRAY_OTHERS_CACHE_BASE`) plus the theme-custom range are pairwise disjoint, and the
+/// seven document-scale ranges overlap none of them.
 #[test]
 fn the_document_scale_ranges_are_not_another_submenus_range() {
     let caches = [
@@ -1270,8 +1267,9 @@ fn the_document_scale_ranges_are_not_another_submenus_range() {
             ..ID_TRAY_IMAGE_DISK_CACHE_BASE + DISK_CACHE_SIZE_CHOICES_MB.len() as u16,
         ID_TRAY_GENERAL_DISK_CACHE_BASE
             ..ID_TRAY_GENERAL_DISK_CACHE_BASE + DISK_CACHE_SIZE_CHOICES_MB.len() as u16,
-        // And the one cache under `Memory` that is not a stack of frames: a page that was parsed,
-        // an archive's listing, and the picture the image converter develops (see `others_cache`).
+        // The one cache under `Memory` that is not a stack of frames: parsed page text,
+        // archive listings and the picture the ImageMagick converter develops
+        // (`src/others_cache.rs`).
         ID_TRAY_OTHERS_CACHE_BASE
             ..ID_TRAY_OTHERS_CACHE_BASE + OTHERS_CACHE_SIZE_CHOICES_MB.len() as u16,
         ID_TRAY_THEME_CUSTOM_BASE..ID_TRAY_THEME_CUSTOM_BASE + ids::MAX_TRAY_CUSTOM_THEMES as u16,
@@ -1306,9 +1304,9 @@ fn the_document_scale_ranges_are_not_another_submenus_range() {
     }
 }
 
-/// A cache size is named in the unit that reads best for it: the whole gigabytes
-/// in gigabytes, everything below one in megabytes, and the size the cache starts
-/// at marked.
+/// `cache_size_label(mb, default_mb)`: `>= 1024` and a multiple of 1024 -> `N GB`, otherwise
+/// `N MB`; ` (Default)` only when `mb == default_mb` (`128 MB (Default)` for
+/// `DEFAULT_IMAGE_CACHE_MB`).
 #[test]
 fn a_cache_size_is_named_in_the_unit_that_reads_best() {
     for (megabytes, label) in [
@@ -1328,9 +1326,11 @@ fn a_cache_size_is_named_in_the_unit_that_reads_best() {
     );
 }
 
-/// The largest size a cache is offered is the largest the setting behind it keeps,
-/// so a click on the top item writes the size it named rather than one the config
-/// clamps under it.
+/// First item of each cache table equals its clamp ceiling:
+/// `IMAGE_CACHE_SIZE_CHOICES_MB[0] == MAX_IMAGE_CACHE_MB`, and `DISK_CACHE_SIZE_CHOICES_MB[0]`
+/// equals `MAX_DOCUMENT_CACHE_MB`, `MAX_IMAGE_DISK_CACHE_MB` and `MAX_GENERAL_DISK_CACHE_MB`.
+/// WHY: the setters clamp with `sanitize_*_cache_mb`, so a top row above its ceiling would
+/// write a different size than it named.
 #[test]
 fn the_largest_cache_size_is_one_the_setting_keeps() {
     assert_eq!(
@@ -1350,10 +1350,10 @@ fn the_largest_cache_size_is_one_the_setting_keeps() {
     }
 }
 
-/// **What is kept in memory is offered in sizes the settings keep, and the `Others` budget is one
-/// of them.** The row is a size rather than a count because the three caches it bounds hold three
-/// different shapes of thing — a parsed page, an archive's listing, a developed picture — and what
-/// a hand wants to know is how much of its own memory they may take (see `others_cache`).
+/// `OTHERS_CACHE_SIZE_CHOICES_MB`: `MAX_OTHERS_CACHE_MB` at the top down to `0` (cache off),
+/// contains `DEFAULT_OTHERS_CACHE_MB` (labelled `128 MB (Default)`).
+/// WHY size not count: `src/others_cache.rs::trim` bounds parsed documents, listing texts,
+/// archive listings and the developed ImageMagick PNG under one byte budget.
 #[test]
 fn the_others_budget_offers_sizes_the_setting_keeps() {
     assert_eq!(
@@ -1380,9 +1380,9 @@ fn the_others_budget_offers_sizes_the_setting_keeps() {
         "a budget of nothing is a cache switched off rather than a size to be corrected"
     );
 
-    // And the row beside it: the switch is what the away timer reaches the caches *with*, and a
-    // machine that has never written the file is the machine that flushes — the default is the
-    // whole of what the row means for every config written before it existed.
+    // `respect_away_timer` (the row beside `Others`): an absent key keeps
+    // `DEFAULT_RESPECT_AWAY_TIMER` (`true`), so an older `config.ini` still flushes caches on
+    // away (`src/app/away_flush.rs`).
     let default = crate::config::config::AppConfig::default().respect_away_timer;
     assert_eq!(
         default, DEFAULT_RESPECT_AWAY_TIMER,
@@ -1391,14 +1391,11 @@ fn the_others_budget_offers_sizes_the_setting_keeps() {
     assert!(default, "the flush is made where the app starts");
 }
 
-/// The `Image`, `Video` and `Animated` submenus are one
-/// range each, and none of them reaches into another or into the display shares the
-/// document scales beside them hand out: a click on a share of a bitmap is never read
-/// as a click on another setting's share. The `Audio` submenu beside
-/// them is one range of the display shares, and it overlaps none of those or
-/// of the bitmap ranges either. Each lists every share the setting can be
-/// asked for, in order, and every id resolves back to the share its item was
-/// listed for — which is what makes a click select what it named.
+/// `ID_TRAY_SCALE_BASE`, `ID_TRAY_VIDEO_SCALE_BASE`, `ID_TRAY_ANIMATED_SCALE_BASE` are each
+/// `BITMAP_SCALE_CHOICES.len()` wide, pairwise disjoint, and disjoint from all eight
+/// display-share ranges (the seven document scales + `ID_TRAY_AUDIO_SCALE_BASE`).
+/// `bitmap_scale_at` and `audio_scale_at` round-trip their table index, `None` past the end;
+/// `AUDIO_SCALE_CHOICES` overlaps none of the seven document-scale ranges.
 #[test]
 fn the_bitmap_scaling_submenus_carry_ids_of_their_own() {
     let bitmap_bases = [
@@ -1486,9 +1483,9 @@ fn the_bitmap_scaling_submenus_carry_ids_of_their_own() {
         );
     }
 
-    // The sound's shares answer the question the document scales answer —
-    // of the display rather than of a file's own size — so the range sits
-    // in their block, and it overlaps none of those either.
+    // `AUDIO_SCALE_CHOICES` are display shares (like the document scales) allocated inside
+    // the `*_SCALE_BASE` block; the range must overlap none of the seven document-scale
+    // ranges.
     for document in [
         font_scales,
         design_scales,
@@ -1516,9 +1513,10 @@ fn the_bitmap_scaling_submenus_carry_ids_of_their_own() {
     );
 }
 
-/// The rows the redesign renamed say what they do: the pin's own
-/// follow, the two walks a pin takes, the level a pin keeps, and the
-/// update a check found.
+/// Exact menu-label strings: `pin_update_label`, `pin_nav_label`, `remember_volume_label`,
+/// `update_available_label` (`portable()` is always false under `cfg(test)`),
+/// `system_menu_label`, `preview_mode_label` (Both/HoverPromotion/HoverOnly/PinOnly),
+/// `toggle_key_target_label` (HoverOnly carries `(Default)`), `toggle_key_menu_label`.
 #[test]
 fn the_renamed_rows_say_what_they_do() {
     assert_eq!(pin_update_label(), "Follow Selection");
@@ -1558,18 +1556,13 @@ fn the_renamed_rows_say_what_they_do() {
     assert_eq!(toggle_key_menu_label("f7"), "Toggle Key (F7)");
 }
 
-/// The `Audio` range sits in the stretch between the volume
-/// toggles and the `Components` commands, and every id of it answers as a
-/// share of the display and nothing else: the range overlaps no other
-/// id the app hands out — not another scale's range, not the avoid
-/// ways, the reset rows, the volume switches, the engine-idle times,
-/// the cache sizes, the font sizes, the theme folder's own ids, the
-/// codec rows, the delays and the tick, the away timer, the four TTL
-/// ranges, the hardware-acceleration row, nor any single row of the
-/// menu — and no two of those overlap each other either. Holding the
-/// range against the scale ranges alone is how a range landing on the
-/// reset rows went unnoticed, so every id the app hands out is held
-/// against it here.
+/// INVARIANT: `ID_TRAY_AUDIO_SCALE_BASE..+AUDIO_SCALE_CHOICES.len()` overlaps no other id
+/// the tray hands out — the ten other `*_SCALE_BASE` ranges, zoom-background, avoid, the 3
+/// timing delays + tick, away timer, 5 engine-idle ranges, 5 cache ranges, theme-custom span,
+/// codec/install/mpv/ffmpeg/video-engine bases, font-size ids and every single-row command —
+/// and those do not overlap each other either.
+/// WHY exhaustive: holding the audio range against the scale ranges alone missed a range
+/// landing on the reset rows.
 #[test]
 fn the_audio_scaling_range_sits_apart_from_every_other_id() {
     let audio_scales = (
@@ -1577,11 +1570,11 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
         ID_TRAY_AUDIO_SCALE_BASE + AUDIO_SCALE_CHOICES.len() as u16,
     );
 
-    // Every other id the app hands out, as the half-open range the
-    // window proc reads it as: a submenu's range is its base plus the
-    // choices it is as wide as, and a row of its own is one id wide.
+    // Half-open `(start, end)` spans matching how `tray_window_proc`
+    // (`src/shell/tray/event_loop.rs`) matches ranges: `base + choices.len()` for a submenu,
+    // `(id, id + 1)` for a single row.
     let mut others: Vec<(u16, u16)> = vec![
-        // The scale ranges, each as wide as the shares its submenu lists.
+        // Bitmap and document scale ranges (`base + choices.len()`).
         (
             ID_TRAY_SCALE_BASE,
             ID_TRAY_SCALE_BASE + BITMAP_SCALE_CHOICES.len() as u16,
@@ -1622,18 +1615,17 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_TEXT_SCALE_BASE,
             ID_TRAY_TEXT_SCALE_BASE + DOCUMENT_SCALE_CHOICES.len() as u16,
         ),
-        // The band beside a zoomed picture's backdrops, three of the four, in the run the
-        // picture kind's own shuffle row and the theme items leave free.
+        // Zoom-background range (`ZOOM_BACKGROUND_CHOICES`, 3 of the 4 backdrops).
         (
             ID_TRAY_ZOOM_BACKGROUND_BASE,
             ID_TRAY_ZOOM_BACKGROUND_BASE + ZOOM_BACKGROUND_CHOICES.len() as u16,
         ),
-        // The ways of keeping a preview off the item it is about.
+        // Avoid range (`AVOID_CHOICES`).
         (
             ID_TRAY_AVOID_BASE,
             ID_TRAY_AVOID_BASE + AVOID_CHOICES.len() as u16,
         ),
-        // The engine-idle times, one range apiece.
+        // Five engine-idle (`… TTL`) ranges, one per base.
         (
             ID_TRAY_MPV_IDLE_BASE,
             ID_TRAY_MPV_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
@@ -1654,7 +1646,7 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_F3D_IDLE_BASE,
             ID_TRAY_F3D_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16,
         ),
-        // The cache sizes, one range per cache.
+        // Five cache ranges, one per cache.
         (
             ID_TRAY_IMAGE_CACHE_BASE,
             ID_TRAY_IMAGE_CACHE_BASE + IMAGE_CACHE_SIZE_CHOICES_MB.len() as u16,
@@ -1675,7 +1667,7 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_GENERAL_DISK_CACHE_BASE,
             ID_TRAY_GENERAL_DISK_CACHE_BASE + DISK_CACHE_SIZE_CHOICES_MB.len() as u16,
         ),
-        // The delays the timing submenus offer, and the loop's own tick.
+        // Three timing-delay ranges + the explorer-poll tick range.
         (
             ID_TRAY_DELAY_BASE,
             ID_TRAY_DELAY_BASE + TIMING_DELAY_CHOICES_MS.len() as u16,
@@ -1692,40 +1684,41 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
             ID_TRAY_TICK_BASE,
             ID_TRAY_TICK_BASE + TICK_CHOICES_MS.len() as u16,
         ),
-        // The away times, and the theme folder's own items up to where the cache sizes begin.
+        // Away-timer range + the whole theme-custom span
+        // (`ID_TRAY_THEME_CUSTOM_BASE..ID_TRAY_IMAGE_CACHE_BASE`).
         (
             ID_TRAY_AFK_TIMER_BASE,
             ID_TRAY_AFK_TIMER_BASE + AFK_TIMER_CHOICES_SECS.len() as u16,
         ),
         (ID_TRAY_THEME_CUSTOM_BASE, ID_TRAY_IMAGE_CACHE_BASE),
-        // The codec rows, wider than the list is long.
+        // Codec (`Components`) range, `CODEC_COMMANDS` wide.
         (ID_TRAY_CODEC_BASE, ID_TRAY_CODEC_BASE + CODEC_COMMANDS),
-        // And the `Components → Install` rows, one id per engine this app can install with
-        // `winget`, in a table of what can be installed rather than of what is missing.
+        // `Components → Install` range (`INSTALL_COMMANDS`): ids index `codecs::installable()`
+        // (what can be installed, not only what is missing) and run with `winget`.
         (
             ID_TRAY_INSTALL_BASE,
             ID_TRAY_INSTALL_BASE + INSTALL_COMMANDS,
         ),
-        // And the mpv installs the `Engine → Video Engine → MPV` submenu lists, wider than any
-        // machine's install list is likely to be.
+        // MPV install-path range (`MPV_COMMANDS` = 16): detected installs + picker row.
         (ID_TRAY_MPV_BASE, ID_TRAY_MPV_BASE + MPV_COMMANDS),
-        // And the FFmpeg installations its submenu lists, the same slack.
+        // FFmpeg install-path range (`ids::FFMPEG_COMMANDS` = 16), same shape
+        // (`submenus::video_path_items`).
         (
             ids::ID_TRAY_FFMPEG_PATH_BASE,
             ids::ID_TRAY_FFMPEG_PATH_BASE + ids::FFMPEG_COMMANDS,
         ),
-        // The video-engine rows, a base plus one id per engine: the run is now as wide as the
-        // slack before the config row at 1040, so the next engine added would land on it.
+        // Video-engine range: `VIDEO_ENGINE_CHOICES.len()` wide (one id per engine).
+        // `define_tray_ids!` allocates sequentially, so adding a variant shifts later bases.
         (
             ID_TRAY_VIDEO_ENGINE_BASE,
             ID_TRAY_VIDEO_ENGINE_BASE + VIDEO_ENGINE_CHOICES.len() as u16,
         ),
     ];
-    // The font sizes, each the one id its size carries.
+    // Font-size rows: each `(percent, id)` in `FONT_SIZE_CHOICES` as the one-id span
+    // `(id, id + 1)`.
     others.extend(FONT_SIZE_CHOICES.map(|(_, id)| (id, id + 1)));
-    // And the single rows: the reset pair, the update check, the volume
-    // switches, the hardware-acceleration row, and every other lone row
-    // the menu holds.
+    // Every single-row command (`(id, id + 1)`), including the reset pair, update check,
+    // volume switches, hardware-acceleration row and the remaining lone rows.
     others.extend(
         [
             ID_TRAY_RESET_SETTINGS,
@@ -1819,14 +1812,11 @@ fn the_audio_scaling_range_sits_apart_from_every_other_id() {
     }
 }
 
-/// The `Image`, `Video` and `Animated` submenus offer the shares a
-/// bitmap is drawn at — the shares of the display's fitted size and of a
-/// bitmap's own size, rather than the share of the display the document
-/// scales beside them are — in one order and with one set of labels: what a
-/// share is called does not depend on which of the three is asking, and
-/// exactly one label — the share each setting starts at — reads as the
-/// default. Every share an item can pick is one the setting keeps, so a
-/// choice made here is still the choice after a restart.
+/// `bitmap_scale_label` over `BITMAP_SCALE_CHOICES` = `Fit to Screen`, `75%` .. `10%`
+/// (`FitToScreenReduced`), then `400%` .. `25%` (`Percent`). INVARIANT: every row before the
+/// first `PreviewScale::Percent` is a fitted-size share; for `DEFAULT_PREVIEW_SCALE`,
+/// `DEFAULT_VIDEO_SCALE` and `DEFAULT_ANIMATED_SCALE` exactly one row is marked (`100%
+/// (Default)`); every choice round-trips `PreviewScale::as_str` -> `from_str`.
 #[test]
 fn every_offered_bitmap_scale_is_one_the_setting_keeps() {
     assert_eq!(
@@ -1847,11 +1837,8 @@ fn every_offered_bitmap_scale_is_one_the_setting_keeps() {
         ]
     );
 
-    // The two groups the `By Screen` and `By Own Size` rows stand
-    // between: every share of the display's fitted size first, then
-    // every share of a bitmap's own size — the boundary the
-    // submenu's separators and its two rows are placed at (see
-    // `append_bitmap_scale_menu`).
+    // Boundary `submenus::append_bitmap_scale_menu` splits its groups at: every fitted-size
+    // share first, then the first `PreviewScale::Percent` choice where `By Own Size` begins.
     let own_size_begin = BITMAP_SCALE_CHOICES
         .iter()
         .position(|choice| matches!(choice, PreviewScale::Percent(_)))
@@ -1892,13 +1879,12 @@ fn every_offered_bitmap_scale_is_one_the_setting_keeps() {
     }
 }
 
-/// The `Audio` submenu offers the shares of the display a sound's card
-/// is laid out over — the share of the room rather than of a file's own size —
-/// in one order, and the labels are the document scale's, which name the same
-/// question: what a share is called does not depend on which of the two is
-/// asking, and exactly one label — the share the setting starts at — reads as
-/// the default. Every share an item can pick is one the setting keeps, so a
-/// choice made here is still the choice after a restart.
+/// `Scaling → Audio` offers `AUDIO_SCALE_CHOICES` — shares of display room, not of a file's
+/// own pixels — labelled through `document_scale_label` (the Document scales' wording), with
+/// exactly one `(Default)` at `DEFAULT_AUDIO_SCALE`.
+///
+/// CONTRACT: every offered share round-trips `PreviewScale::as_str` ->
+/// `PreviewScale::from_audio_str`, so a picked share survives a `config.ini` reload.
 #[test]
 fn every_offered_audio_scale_is_one_the_setting_keeps() {
     assert_eq!(
@@ -1936,9 +1922,9 @@ fn every_offered_audio_scale_is_one_the_setting_keeps() {
     }
 }
 
-/// The font sizes are listed largest first, `110%` between the `125%` and `100%` it
-/// sits between, and every size carries an id of its own — so a click selects the
-/// size its item named.
+/// `FONT_SIZE_CHOICES` is listed largest first (`110%` between `125%` and `100%`) and every
+/// size owns a distinct `ID_TRAY_FONT_*` id, so a click names exactly one percent
+/// (`src/shell/tray/event_loop.rs` dispatches each id to `set_text_font_scale`).
 #[test]
 fn the_font_sizes_are_listed_largest_first() {
     assert!(
@@ -1961,8 +1947,9 @@ fn the_font_sizes_are_listed_largest_first() {
     }
 }
 
-/// Every item a person can pick is one the setting can hold, so what the menu
-/// writes is what the menu reads back and marks on the next open.
+/// `ENGINE_IDLE_CHOICES` round-trips `EngineIdle::as_str` -> `EngineIdle::from_str`, so every
+/// item the menu writes reads back and marks on the next open; `engine_idle_at` is a positional
+/// index into that table (`None` at `len`, `Away` at `len - 1`).
 #[test]
 fn every_offered_idle_time_is_one_the_setting_keeps() {
     for idle in ENGINE_IDLE_CHOICES {
@@ -1981,8 +1968,9 @@ fn every_offered_idle_time_is_one_the_setting_keeps() {
     );
 }
 
-/// What an item of a `… TTL` submenu stands for is what the setting holds: the id is a position
-/// in the same list the menu lists, so a click selects the answer it was pointed at.
+/// `… TTL` row id = `ID_TRAY_*_IDLE_BASE + index` into `ENGINE_IDLE_CHOICES`;
+/// `engine_idle_at(index)` resolves the same entry (`src/shell/tray/event_loop.rs` subtracts
+/// the base), and `EngineIdle::Away` is the default for the four idle settings checked here.
 #[test]
 fn a_ttl_choice_is_one_the_setting_keeps() {
     for (index, idle) in ENGINE_IDLE_CHOICES.iter().enumerate() {
@@ -2000,13 +1988,13 @@ fn a_ttl_choice_is_one_the_setting_keeps() {
     assert_eq!(config.webview_pdf_idle, EngineIdle::Away);
 }
 
-/// The `Engine → Video Engine` rows are ids of their own, and none of them falls inside
-/// another submenu's range: a click read as an idle time or as a backdrop would set that setting
-/// instead of the engine the user named.
+/// `Engine → Video Engine` row ids: `ID_TRAY_VIDEO_ENGINE_BASE + index` over
+/// `VIDEO_ENGINE_CHOICES`; `ID_TRAY_VIDEO_ENGINE_FALLBACK` is outside it, and the range is
+/// disjoint from the idle-time and image-backdrop ranges.
 ///
-/// The engines the submenu lists are the whole of what the setting holds and every one of them is
-/// named, with the one the app starts at marked — the mark is read from the constant the setting
-/// starts at rather than written into the label, the way every other value menu here reads it.
+/// CONTRACT: `VIDEO_ENGINE_CHOICES` covers all `VideoEngine`s; `video_engine_label` marks
+/// `DEFAULT_VIDEO_ENGINE`; engine values round-trip `as_str`/`from_str`; defaults are
+/// `DEFAULT_VIDEO_ENGINE` and `DEFAULT_VIDEO_ENGINE_FALLBACK` (true).
 #[test]
 fn the_video_engine_rows_are_ids_of_their_own() {
     let engines =
@@ -2063,8 +2051,8 @@ fn the_video_engine_rows_are_ids_of_their_own() {
         "the engine the setting starts at is the one the menu marks"
     );
 
-    // Every engine an item can pick is one the setting holds, so a choice made here is still the
-    // choice after a restart.
+    // CONTRACT: every `VIDEO_ENGINE_CHOICES` value round-trips `VideoEngine::as_str` -> `from_str`,
+    // so the value a click writes reads back identically after a reload.
     for engine in VIDEO_ENGINE_CHOICES {
         let written = engine.as_str();
 
@@ -2090,9 +2078,8 @@ fn the_video_engine_rows_are_ids_of_their_own() {
         "the app starts with the fallback on"
     );
 
-    // The rows that are greyed are the ones naming a player this machine has not got: the two the
-    // app and Windows supply are always here, the FFmpeg-based choices need `ffplay`, and mpv
-    // needs `mpv.exe`.
+    // Grey-out rule (`VideoEngine::installed`): `Best`/`Native` always; `Ffmpeg`/`Hybrid` need
+    // `ffplay`; `Mpv` needs mpv (`src/formats/codecs.rs`).
     assert!(
         VideoEngine::Best.installed() && VideoEngine::Native.installed(),
         "the app's own answer and the engine Windows ships are never greyed"
@@ -2114,10 +2101,11 @@ fn the_video_engine_rows_are_ids_of_their_own() {
     );
 }
 
-/// The `Subtitles` row is named for the engine that will play: mpv shows a film's own tracks and
-/// the sidecar beside it itself, so a pick that reaches mpv does not carry one cost for all three
-/// routes. The pick is the configured one rather than the file being hovered — the tray is never
-/// handed a file — so the row reads the same under mpv whatever a hover would have played.
+/// `menus::subtitles_label(engine, mpv_installed)`: `Subtitles (MPV)` for `VideoEngine::Mpv`, or
+/// `Best` with mpv installed (mpv plays the film's tracks and sidecar itself);
+/// `Subtitles (Expensive)` otherwise (app probes/copies tracks).
+/// GOTCHA: keyed on the configured engine, not the hovered file (the tray never sees one);
+/// `mpv_installed` is the only machine input.
 #[test]
 fn the_subtitles_row_is_named_for_the_engine_that_plays() {
     assert_eq!(
@@ -2153,9 +2141,9 @@ fn the_subtitles_row_is_named_for_the_engine_that_plays() {
     );
 }
 
-/// A video engine's path submenu lists every detected installation, in the order found, with
-/// the one in use marked, and the picker after them: `(…)` while nothing outside detection is
-/// pointed at, and the picked path — marked, where it is the one in use — where one is.
+/// `submenus::video_path_items`: one row per detected install in discovery order (marked iff
+/// `in_use` equals it), then the picker — `(…)` unless `chosen` is a path outside detection, in
+/// which case the shortened path, marked iff `in_use` matches it.
 #[test]
 fn the_video_path_submenu_lists_the_installs_and_the_picker() {
     let first = PathBuf::from("program-files")
@@ -2184,8 +2172,8 @@ fn the_video_path_submenu_lists_the_installs_and_the_picker() {
         "one item per install, in the order found, and the picker last"
     );
 
-    // A picked path detection does not know is the picker's item, and the marked one where the
-    // resolution lands on it: a portable copy is in use without being an install.
+    // Picked path outside `installs`: the picker shows it and carries the mark because `in_use`
+    // resolves to it; no detected row is marked beside it (a portable copy is in use, not an install).
     let picked = PathBuf::from(r"C:\Tools\mpv\mpv.exe");
     let items = video_path_items(
         &installs,
@@ -2205,19 +2193,17 @@ fn the_video_path_submenu_lists_the_installs_and_the_picker() {
         "and no detected row is marked beside it"
     );
 
-    // Nothing detected and nothing picked: the picker is the only item there is.
     assert_eq!(
         video_path_items(&[], "", None),
         vec![("(\u{2026})".to_string(), false)]
     );
 }
 
-/// The `Engine → Video Engine` submenu is the `Fallback` switch, a separator, and the five
-/// engines in their order — `Best`, `Native` and `Hybrid` flat, `MPV` and `FFmpeg` opening
-/// their path submenus like the Office engines with a program of their own. The bullet at
-/// this level sits on a flat row where one is in force, and on the active path row inside a
-/// popup engine's submenu where one of those is: no bullet crosses to a parent row, and no
-/// flat row is marked beside it.
+/// `Engine → Video Engine` rows: `Fallback` switch, separator, `Best`, `MPV`, `FFmpeg`, `Native`,
+/// `Hybrid`; MPV/FFmpeg open path submenus (parent plain, never greyed), the rest are flat rows.
+/// CONTRACT: radio bullet on the active flat row for a flat engine in force, else on the active
+/// path row inside MPV/FFmpeg's submenu; never on a popup parent row and no flat row marked
+/// while a popup engine is in force.
 #[test]
 fn the_video_engine_menu_opens_the_mpv_and_ffmpeg_path_submenus() {
     use submenus::{append_video_engine_menu, video_path_row_offset};
@@ -2230,8 +2216,8 @@ fn the_video_engine_menu_opens_the_mpv_and_ffmpeg_path_submenus() {
         (unsafe { GetMenuState(menu, position, MF_BYPOSITION) } & MFS_CHECKED.0) != 0
     }
 
-    // Nothing picked: `Best` carries the bullet, and both popup engines open a submenu of at
-    // least a detected row (or `Not detected`) and the picker.
+    // Default config: flat row `Best` (position 2) is bulleted; both popup engines (positions
+    // 3, 4) open a submenu with at least a detected/`Not detected` row and the picker.
     let parent = unsafe { CreatePopupMenu().unwrap() };
     append_video_engine_menu(parent, &crate::config::config::AppConfig::default());
     let menu = unsafe { GetSubMenu(parent, 0) };
@@ -2259,8 +2245,8 @@ fn the_video_engine_menu_opens_the_mpv_and_ffmpeg_path_submenus() {
         let _ = DestroyMenu(parent);
     }
 
-    // MPV in force on a picked program outside detection: no flat row carries the bullet,
-    // and the picker's row inside MPV's submenu does.
+    // MPV in force with a picked `mpv_path` outside detection: no flat row (2, 5, 6) is bulleted;
+    // MPV's submenu puts its bullet on the picker row and none on a detected row beside it.
     let picked = std::env::temp_dir().join("rust-hover-preview-mpv-picked.exe");
     std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
     let config = crate::config::config::AppConfig {
@@ -2303,9 +2289,8 @@ fn the_video_engine_menu_opens_the_mpv_and_ffmpeg_path_submenus() {
     let _ = std::fs::remove_file(&picked);
 }
 
-/// A path row is shortened from the front past the budget, keeping the tail — the folder and
-/// the file's own name — under the house ellipsis; the installs a Windows machine has differ
-/// in their labels, which is what makes the submenu worth having.
+/// `submenus::path_row_label` shortens from the front past `budget` chars (UNIT: chars,
+/// `OFFICE_LABEL_BUDGET = 52`) keeping whole trailing components under `…\`: executable + folder readable.
 #[test]
 fn video_path_labels_keep_the_tail_and_stay_in_the_budget() {
     let long = PathBuf::from("a-very-long-root-folder")
@@ -2326,9 +2311,9 @@ fn video_path_labels_keep_the_tail_and_stay_in_the_budget() {
     );
 }
 
-/// The `Components → Install` submenu says which engine it is installing and offers nothing else while
-/// it does: one install at a time is the guard, and a row that could be picked while one is in
-/// flight is a second worker and a second prompt.
+/// `submenus::install_row`: no flight -> `(name, true)`; in-flight package -> `{name} — installing…`
+/// and unpickable; every other row -> `(name, false)` (greyed, id 0). WHY one at a time: a
+/// pickable row during a flight would spawn a second worker and prompt.
 #[test]
 fn the_install_rows_name_the_one_in_flight_and_offer_nothing_while_it_is() {
     assert_eq!(
@@ -2348,10 +2333,10 @@ fn the_install_rows_name_the_one_in_flight_and_offer_nothing_while_it_is() {
     );
 }
 
-/// A submenu whose rows are answers of which exactly one is in force marks the row the setting
-/// is on with the disc rather than the tick — the rows are one group rather than a switch
-/// apiece, and the mark is what says so — while a row the setting is not on carries no mark at
-/// all, which is what tells a group of picks from a column of switches (see `MF_RADIOCHECK`).
+/// Radio-group mark: the chosen row carries `MF_CHECKED | MF_RADIOCHECK` (the disc), every
+/// other row neither bit (`timing_delay_menu` in `src/shell/tray/submenus.rs`).
+/// WHY: the disc distinguishes a one-of-N group from a column of independent switches.
+/// XREF: `submenus::MF_RADIOCHECK` (= the `MFT_RADIOCHECK` bit).
 #[test]
 fn a_group_of_picks_marks_its_answer_with_the_disc() {
     use windows::Win32::UI::WindowsAndMessaging::{GetMenuState, MF_BYCOMMAND, MF_CHECKED};
@@ -2381,6 +2366,9 @@ fn a_group_of_picks_marks_its_answer_with_the_disc() {
     drop(menu);
 }
 
+/// `submenus::MenuGuard` ownership contract: an unattached guard destroys its `HMENU` on drop;
+/// a successful `append_to` transfers ownership to the parent (`IsMenu` stays true for the child
+/// while the parent lives, and dropping the parent destroys both).
 #[test]
 fn menu_guard_destroys_unowned_handle_and_transfers_on_append() {
     use super::submenus::MenuGuard;
@@ -2411,7 +2399,8 @@ fn menu_guard_destroys_unowned_handle_and_transfers_on_append() {
     assert!(!unsafe { IsMenu(raw_child).as_bool() });
 }
 
-/// Every command ID and range in `ids::ALL_COMMAND_SPANS` is strictly disjoint and non-empty.
+/// `ids::ALL_COMMAND_SPANS` invariant: >100 entries, every entry is a non-empty half-open range
+/// `start..end` (`end > start`), and sorted ranges never overlap (`end <= next`).
 #[test]
 fn every_command_id_this_tray_hands_out_is_a_value_of_its_own() {
     let spans = ids::ALL_COMMAND_SPANS;
@@ -2437,8 +2426,12 @@ fn every_command_id_this_tray_hands_out_is_a_value_of_its_own() {
     }
 }
 
-/// Every `_BASE` range in `ids::ALL_COMMAND_SPANS` has a matching dispatch arm in `event_loop.rs`
-/// with the exact same width, and zero overlaps across every command ID and range.
+/// Source-scan tripwire over `src/shell/tray/event_loop.rs` (`include_str!`): every `_BASE`
+/// entry in `ids::ALL_COMMAND_SPANS` has exactly one dispatch arm matching its declared width,
+/// and no two spans overlap.
+/// GOTCHA: parsed as text — arms must keep the `BASE..BASE + <width expr>` shape and `width_of`
+/// hard-codes each table-name expression (unknown names panic). Also needs >= 40 range arms
+/// and >= 60 single ids.
 #[test]
 fn every_range_the_tray_hands_out_resolves_and_no_two_share_an_id() {
     fn width_of(expression: &str) -> Option<u16> {
@@ -2589,7 +2582,7 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
     }
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
-    // Mutate global CONFIG to opposite values from our snapshot.
+    // Global CONFIG holds the opposite of every snapshot field asserted below.
     crate::config::commit_config(|cfg| {
         cfg.preview_enabled = false;
         cfg.pin_always_on_top = false;
@@ -2608,7 +2601,7 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
 
-    // Top-level Enable Preview item must reflect `snap` (true), not global CONFIG (false).
+    // Top-level `Enable Preview` (ID_TRAY_ENABLE) reads `snap` (true), not CONFIG (false).
     let enable_state = unsafe { GetMenuState(menu, ids::ID_TRAY_ENABLE as u32, MF_BYCOMMAND) };
     assert_ne!(
         enable_state & MFS_CHECKED.0,
@@ -2616,8 +2609,7 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
         "menu must reflect snapshot preview_enabled=true rather than global CONFIG"
     );
 
-    // The Enable row inside `Pin Mode → Always on Top`, and the row under it, come from the
-    // same snapshot rather than from the global configuration.
+    // `Pin Mode → Always on Top`: both `Enable` and `Shared Across Windows` read `snap`, not CONFIG.
     let pin_mode = submenu_named(menu, "Pin Mode");
     let always_on_top = submenu_named(pin_mode, "Always on Top");
     let pin_state = unsafe {
@@ -2647,14 +2639,12 @@ fn populate_context_menu_uses_single_snapshot_consistently() {
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The `System` submenu, row by row, as it is drawn: the update checks, a rule, where this app
-/// stands in the machine, a rule, the look, a rule, and the configuration's own rows.
-///
-/// **The labels are the industry standard's title case** — every word capitalized but an article, a
-/// short preposition or a coordinating conjunction — which is what `Run as Administrator` is, and
-/// what a row written `Run as administrator` beside `Run at Startup` was not. The rule under the
-/// update checks is held too, because it is the one thing about the order that says the two halves
-/// are two questions rather than one list.
+/// `System (v<version>)` submenu, row by row: update checks, rule, machine rows (`Run at
+/// Startup`, `Run as Administrator`, `Elevate Hand-Offs`), rule, look (`Language`, `Theme`),
+/// rule, config rows (`Edit Config.ini`, `Reset to Recommended Settings…`, `Reset Extension
+/// Lists…`) — exactly 13 rows.
+/// CONTRACT: title-case labels (short prepositions lowercase, e.g. `Run as Administrator`);
+/// separator after the update checks asserted.
 #[test]
 fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2667,7 +2657,7 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
 
-    // The `System` row is the one whose label carries the version the build is of.
+    // `System (v<version>)` row: located by label prefix to grab its submenu.
     let mut system = None;
     for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
         let mut text = [0u16; 128];
@@ -2680,11 +2670,11 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     }
     let system = system.expect("the tray has a System submenu");
 
-    // Every row of it in the order it is drawn, with `None` standing for a rule.
+    // Rows in draw order, `None` = rule.
     let mut rows: Vec<Option<String>> = Vec::new();
     for position in 0..unsafe { GetMenuItemCount(system) } as u32 {
-        // `MFS_SEPARATOR` and `MFT_SEPARATOR` are the same bit, and the bindings export only the
-        // item *type* one: a rule is what `GetMenuState` reports it with.
+        // GOTCHA: Win32 has no `MFS_SEPARATOR`; a rule's bit is `MFT_SEPARATOR` (0x800), which
+        // windows-rs exports as an item-type constant and `GetMenuState` also reports.
         let state = unsafe { GetMenuState(system, position, MF_BYPOSITION) };
         if state & MFT_SEPARATOR.0 != 0 {
             rows.push(None);
@@ -2704,8 +2694,9 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
         None,
         "a rule parts the update checks from the rows about the machine"
     );
-    // The startup row is the machine's answer rather than the file's, so it may carry a suffix —
-    // `(turned off in Windows)`, `(via Task Scheduler)` — and only its own words are held here.
+    // `Run at Startup` comes from `startup::machine()` (not config), may carry a suffix (turned off
+    // in Windows, task turned off in Windows, via Task Scheduler, elevated via Task Scheduler);
+    // only the prefix is asserted.
     assert!(
         label(3)
             .as_deref()
@@ -2742,9 +2733,9 @@ fn the_system_submenu_is_its_rows_in_the_order_and_the_case_they_are_drawn() {
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The `Engine` submenu reads in the order its rows are used: **the clock the `Until Away` items are
-/// answered against first**, a rule, the two engine choices, a rule, then the TTLs — so the row that
-/// bounds every `Until Away` is read above the rows it bounds rather than between them.
+/// `Engine` submenu row order: `Away Timer` (the clock bounding every `Until Away` item),
+/// rule, `Video Engine`, `Office Engine`, rule, then the five TTL submenus (`Office Engine TTL`,
+/// `WebView2 TTL`, `WebView2 PDF TTL`, `MPV TTL`, `F3D TTL`).
 #[test]
 fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2767,9 +2758,8 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
     }
     let engine = engine.expect("the tray has an Engine submenu");
 
-    // Every row of it in the order it is drawn, with `None` standing for a rule. A rule is read
-    // from its having no label rather than from `GetMenuState`: the rows below are submenus, and
-    // the state a popup row is reported with is not one of the flags that says what it is.
+    // Rows in draw order, `None` = rule; a rule is detected by `GetMenuStringW` returning 0
+    // rather than by `GetMenuState` bits.
     let mut rows: Vec<Option<String>> = Vec::new();
     for position in 0..unsafe { GetMenuItemCount(engine) } as u32 {
         let mut text = [0u16; 160];
@@ -2801,9 +2791,9 @@ fn the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls()
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The `Update Preview` submenu reads **Follow Selection**, a rule, then the two rows that say
-/// what following does — **Move to Top** and **On Hover**: the switch first, and below the rule
-/// everything it governs, greyed while it is off.
+/// `Pin Mode → Update Preview` rows in order: `Follow Selection` (`ID_TRAY_PIN_UPDATE`, label
+/// from `submenus::pin_update_label`), rule, `Move to Top`, `On Hover`. Both rows below the rule
+/// are greyed while `Follow Selection` is off (`src/shell/tray/menus.rs::populate_context_menu`).
 #[test]
 fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_two_rows() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -2811,7 +2801,7 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
         MF_BYPOSITION,
     };
 
-    // The submenu named `label` inside `menu`, or nothing where the menu holds no such row.
+    // Submenu titled `label` at any position inside `menu`; `None` when absent.
     fn submenu_named(menu: HMENU, label: &str) -> Option<HMENU> {
         for position in 0..unsafe { GetMenuItemCount(menu) } as u32 {
             let mut text = [0u16; 160];
@@ -2832,7 +2822,7 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let update =
         submenu_named(pin_menu, "Update Preview").expect("Pin Mode has an Update Preview submenu");
 
-    // Every row of it in the order it is drawn, with `None` standing for a rule (see
+    // Rows in draw order, `None` = rule (same technique as
     // `the_engine_submenu_leads_with_the_away_timer_then_the_engines_then_the_ttls`).
     let mut rows: Vec<Option<String>> = Vec::new();
     for position in 0..unsafe { GetMenuItemCount(update) } as u32 {
@@ -2859,9 +2849,9 @@ fn the_update_preview_submenu_leads_with_follow_selection_then_a_rule_then_its_t
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The `General` submenu ends with the two named GPU-drawn file managers, a rule, and the generic
-/// GPUI switch: rustyfiles and Arke are checked where the app starts and the generic switch is not,
-/// and each row carries its own command id.
+/// `Preview Settings → General` rows: Browse Dialogs, Everything, Q-Dir, rustyfiles, Arke, rule,
+/// GPUI App. CONTRACT: defaults true/true/false (`DEFAULT_RUSTYFILES_PREVIEWS` /
+/// `DEFAULT_ARKE_PREVIEWS` / `DEFAULT_GPUI_APP_PREVIEWS`); each named row has its own id.
 #[test]
 fn the_general_submenu_ends_with_rustyfiles_arke_a_rule_and_the_gpui_switch() {
     use crate::shell::tray::ids::{
@@ -2942,8 +2932,9 @@ fn the_general_submenu_ends_with_rustyfiles_arke_a_rule_and_the_gpui_switch() {
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// `Pin Mode → Always on Top` holds its `Enable` switch, a rule, then `Shared Across Windows`,
-/// each drawing its own setting and carrying an id of its own.
+/// `Pin Mode → Always on Top` rows: `Enable` (`ID_TRAY_PIN_ALWAYS_ON_TOP`), rule,
+/// `Shared Across Windows` (`ID_TRAY_PIN_ALWAYS_ON_TOP_AFFECT_DETACHED_WINDOW`); each tick is
+/// drawn from its own `AppConfig` field across all four (enable, affect) combinations.
 #[test]
 fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3029,9 +3020,10 @@ fn the_pin_mode_always_on_top_submenu_holds_enable_and_affect_detached_window() 
     }
 }
 
-/// `Pin Mode → Shortcuts` holds `Prioritize Shortcuts`, a rule, then `Global Mode` and its own
-/// `Affect Always On Top` row — greyed while `Global Mode` is off. Its title names the pin key
-/// the way `Pin Mode Only` does.
+/// `Pin Mode → Shortcuts (<pin key>)` rows: `Global Mode`, `Explorer Only`, `In-Focus Only
+/// (Default)` (radio trio), rule, `Prioritize Shortcuts`, `Affect Always On Top` (never greyed).
+/// CONTRACT: defaults In-Focus Only bulleted, Prioritize off, Affect on; title built by
+/// `submenus::pin_shortcuts_menu_label` from the pin key (as `Pin Mode Only` is).
 #[test]
 fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3066,8 +3058,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
 
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
 
-    // The default: the three mode bullets with In-Focus Only checked, a rule, Prioritize
-    // Shortcuts off, and the Affect Always On Top row on and enabled for all three modes.
+    // Default snapshot: three mode radios with `In-Focus Only` bulleted, rule, `Prioritize
+    // Shortcuts` unchecked, `Affect Always On Top` ticked and not greyed.
     let snap = crate::config::config::AppConfig::default();
     let menu = unsafe { CreatePopupMenu().unwrap() };
     assert!(unsafe { menus::populate_context_menu(menu, &snap).is_some() });
@@ -3119,7 +3111,8 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // Choosing Global Mode moves the single bullet and keeps Affect Always On Top enabled.
+    // `PinShortcutsMode::Global`: single bullet on `Global Mode` (row 0 radio-checked), rows 1-2
+    // cleared, rows 4-5 ticked per snapshot, `Affect Always On Top` not greyed.
     let snap = crate::config::config::AppConfig {
         pin_shortcuts_mode: PinShortcutsMode::Global,
         pin_shortcuts_global_mode: true,
@@ -3163,7 +3156,7 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // Unchecking Affect Always On Top still draws its tick under either mode.
+    // `Affect Always On Top` off with default `In-Focus Only`: unchecked and still not greyed.
     let snap = crate::config::config::AppConfig {
         pin_shortcuts_global_mode_affect_always_on_top: false,
         ..crate::config::config::AppConfig::default()
@@ -3187,9 +3180,9 @@ fn the_pin_mode_shortcuts_submenu_holds_its_switches() {
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// `Pin Mode → Out of Focus` lists its two answers with the one the setting starts at marked
-/// as the default and the one in force bulleted, then a rule and the `Affect Always On Top`
-/// row the two answers share — greyed while `Close` is not chosen.
+/// `Pin Mode → Out of Focus` rows: `Nothing (Default)`, `Close`, rule, `Affect Always On Top`.
+/// CONTRACT: `MF_CHECKED` marks the chosen `PinOutOfFocus`; `Affect Always On Top` draws its own
+/// tick and is `MF_GRAYED` unless `Close` is chosen (`src/shell/tray/menus.rs`).
 #[test]
 fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3285,10 +3278,10 @@ fn the_pin_mode_out_of_focus_submenu_holds_its_two_answers() {
     }
 }
 
-/// `Document → Pin Mode` lists **Full Mode**, a rule, then **Get Focused** and **Full Mode in
-/// Solo Pin Mode**. Full Mode and Get Focused start ticked; Full Mode in Solo Pin Mode starts
-/// unticked. With Full Mode off the two rows below the rule are greyed, and with it on Full Mode
-/// in Solo Pin Mode draws its own setting.
+/// `Preview Settings → Document → Pin Mode` rows: `Full Mode (Default)`, rule, `Get Focused
+/// (Default)`, `Full Mode in Solo Pin Mode`; ids `ID_TRAY_PDF_FULL_MODE`, `ID_TRAY_PDF_AUTOFOCUS`,
+/// `ID_TRAY_SOLO_PIN_MODE`; defaults ticked/ticked/unticked; Full Mode off greys rows 2-3 while
+/// row 3 still draws its own setting.
 #[test]
 fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_full_mode_in_solo_pin_mode() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3335,8 +3328,9 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_full_mode_
         (menu, pin_mode)
     };
 
-    // The default: Full Mode and Get Focused ticked, a rule after Full Mode, Full Mode in Solo
-    // Pin Mode unticked and enabled for the full-mode viewer the mode starts from.
+    // Default snapshot: rows `Full Mode (Default)`, rule, `Get Focused (Default)`, `Full Mode in
+    // Solo Pin Mode`; ids PDF_FULL_MODE / PDF_AUTOFOCUS / SOLO_PIN_MODE; ticks on, on, off; rows
+    // 2-3 not greyed.
     let (menu, pin_mode) = menu_for(crate::config::config::AppConfig::default());
     assert_eq!(
         rows_of(pin_mode),
@@ -3384,8 +3378,8 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_full_mode_
     );
     let _ = unsafe { DestroyMenu(menu) };
 
-    // Full Mode off greys both rows under the rule, whichever way Full Mode in Solo Pin Mode is
-    // set.
+    // `pdf_full_mode = false` + `solo_pin_mode = true`: Full Mode unchecked; rows 2-3 greyed;
+    // row 3 still draws its checked setting.
     let snap = crate::config::config::AppConfig {
         pdf_full_mode: false,
         solo_pin_mode: true,
@@ -3409,10 +3403,11 @@ fn the_document_pin_mode_submenu_lists_full_mode_then_get_focused_and_full_mode_
     let _ = unsafe { DestroyMenu(menu) };
 }
 
-/// The tray leads **Enable Preview**, **Pin Mode**, **Preview Mode**; the last one reads its
-/// four modes, a rule, then the trigger key and the toggle key submenus — and the toggle key's
-/// row is greyed while any mode but `Both` stands, there being only the one gate under it to
-/// flip (in `HoverPromotion`, the hover gate).
+/// Root order starts `Enable Preview`, `Pin Mode`, `Preview Mode`, `Preview Types`.
+/// `Preview Mode` rows: four mode radios, rule, `Trigger Key (Alt)`, `Toggle Key (F7)`. The
+/// toggle key row is greyed unless `PreviewMode::Both` stands (`toggle_key_target_in_effect`
+/// forces the single gate outside Both; hover gate in `HoverPromotion`). Its submenu always
+/// lists `Toggle Both Modes`, `Toggle Hover Preview Only (Default)`, `Toggle Pin Mode Only`.
 #[test]
 fn the_preview_mode_submenu_leads_with_its_four_modes_then_the_two_keys() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3510,9 +3505,10 @@ fn the_preview_mode_submenu_leads_with_its_four_modes_then_the_two_keys() {
     }
 }
 
-/// One press of the toggle key flips the gate it names under the mode standing, and in any
-/// mode but `Both` the one gate standing there is (the hover gate in `HoverPromotion` too),
-/// whatever target the last `Both` left named.
+/// `toggle_by_the_toggle_key` gate selection: `toggle_key_target_in_effect` uses the stored
+/// target in `Both`, forces `HoverOnly` in `HoverOnly`/`HoverPromotion` and `PinOnly` in
+/// `PinOnly`. Effective target `Both` sets both gates to `turn_on = !(preview_enabled &&
+/// pin_enabled)`, resyncing a half-off pair to on; other targets flip their single gate.
 #[test]
 fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -3589,9 +3585,9 @@ fn the_toggle_key_flips_the_gate_it_names_under_the_mode() {
     );
 }
 
-/// **One press of the toggle key flips the switch the tray's Enable Preview row shows**, in
-/// every mode, target and gate combination: the checkmark and the action are one rule, so they
-/// cannot drift apart.
+/// `AppConfig::toggle_key_switch_is_on()` changes on every `toggle_by_the_toggle_key()` press
+/// across all modes/targets/gate states: the same rule drives the tray checkmark and the
+/// toggle's negation (`Both` = `preview && pin`, `HoverOnly` = `preview`, `PinOnly` = `pin`).
 #[test]
 fn every_press_of_the_toggle_key_flips_the_switch_it_shows() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -3629,8 +3625,9 @@ fn every_press_of_the_toggle_key_flips_the_switch_it_shows() {
     }
 }
 
-/// Changing the mode is a fresh start for the gates under it: both toggle gates come back on,
-/// so a gate turned off under the old mode cannot keep its half of the new one off unseen.
+/// `set_preview_mode` resets both toggle gates: `preview_enabled = true` and
+/// `pin_enabled = true` alongside `preview_mode`, so a gate turned off under the old mode cannot
+/// silently disable half of the new mode.
 #[test]
 fn changing_the_mode_turns_both_toggle_gates_back_on() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -3653,11 +3650,10 @@ fn changing_the_mode_turns_both_toggle_gates_back_on() {
     assert!(snap.hover_gate_allows() && snap.pin_gate_allows());
 }
 
-/// **A pin gate the hover-only target cannot turn is not left off.** In `Both`, turning both
-/// gates off with the both target and then naming the hover-only target left the pin gate off
-/// with no tray row to show it and no key press able to turn it back on: Space did nothing
-/// while the tray said Enable Preview was on. Choosing the hover-only target restores the pin
-/// gate and rebinds the pin key, while leaving the hover gate as it stood.
+/// Repair of the stranded pin gate: `Both` + target `HoverOnly` + `pin_enabled == false`
+/// (`AppConfig::pin_gate_is_stranded`) leaves no key press or row able to turn the pin gate on.
+/// `set_toggle_key_target(HoverOnly)` -> `repair_stranded_pin_gate` restores `pin_enabled = true`
+/// (leaving `preview_enabled` alone) and runs `key_input::refresh()` to rebind the pin key.
 #[test]
 fn choosing_the_hover_only_target_restores_a_stranded_pin_gate() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -3681,8 +3677,9 @@ fn choosing_the_hover_only_target_restores_a_stranded_pin_gate() {
     );
     assert!(snap.pin_gate_allows() && snap.cold_pin_gate_allows());
 
-    // The pin-only target keeps a hover gate that was turned off: that gate has the tray's
-    // Enable Preview row of its own and is not stranded.
+    // PinOnly target does not repair the hover gate: `repair_stranded_pin_gate` only covers
+    // `Both + HoverOnly + !pin_enabled`; a false `preview_enabled` stays false here and is still
+    // flippable once a target or mode whose switch includes the hover gate is chosen.
     crate::config::commit_config(|config| {
         config.preview_mode = PreviewMode::Both;
         config.toggle_key_target = ToggleKeyTarget::HoverOnly;
@@ -3699,8 +3696,9 @@ fn choosing_the_hover_only_target_restores_a_stranded_pin_gate() {
     );
 }
 
-/// The tray's **Enable Preview** row is the toggle key's switch in every mode and target: the
-/// checkmark follows the gate(s) one press of the key turns, not the raw hover gate.
+/// `menus::populate_context_menu` draws `ID_TRAY_ENABLE` from `AppConfig::toggle_key_switch_is_on()`
+/// in every mode/target, not raw `preview_enabled` (rule: `Both` = AND of both gates, `HoverOnly`
+/// = hover gate, `PinOnly` = pin gate; target forced by `toggle_key_target_in_effect`).
 #[test]
 fn the_enable_preview_row_follows_the_switch_the_toggle_key_turns() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -3793,7 +3791,7 @@ fn toggle_pdf_full_mode_publishes_the_setting_and_closes_no_standing_pin() {
         "and nothing beside the reload and the repaint is sent: no standing pin is touched"
     );
 
-    // And turning it back on is the same road: the setting moves, no pin is closed.
+    // Turning it back on takes the same path: ConfigChanged + Refresh only, no pin closed.
     let (tx, rx) = channel();
     let prev_sender = seam::PREVIEW_SENDER
         .lock()
@@ -3817,9 +3815,8 @@ fn toggle_pdf_full_mode_publishes_the_setting_and_closes_no_standing_pin() {
     );
 }
 
-/// `Document → Pin Mode → Full Mode in Solo Pin Mode` throws its own setting and tells the run to
-/// reload it; like Full Mode, nothing beside the reload and the repaint is sent, so no standing
-/// pin is moved.
+/// `Preview Settings → Document → Pin Mode → Full Mode in Solo Pin Mode` toggles
+/// `config.solo_pin_mode` -> `ConfigChanged` then `Refresh` only (as `toggle_pdf_full_mode`); no pin closed.
 #[test]
 fn toggle_solo_pin_mode_publishes_the_setting_and_closes_no_standing_pin() {
     use crate::app::seam::{self, PreviewMessage};
@@ -3990,9 +3987,9 @@ fn toggle_custom_preview_enabled_flips_config_and_sends_refresh() {
     assert!(msgs.iter().any(|m| matches!(m, PreviewMessage::Refresh)));
 }
 
-/// The two rows under a path-carrying engine's name are one setting: the default detection
-/// path is the empty string, and a picked program is written as it was pointed at.
-/// Choosing either row also makes that engine the one Office documents are asked of.
+/// `set_office_engine_path` (detected and picker rows of a path-carrying engine): `None` clears
+/// the manual path to `""` (detected program used); `Some(path)` writes it verbatim; both set
+/// `office_engine = engine` and send `PreviewMessage::StopEngines`.
 #[test]
 fn a_pointed_at_office_program_is_written_and_cleared() {
     let _folder = crate::config::config::ConfigFolderOfItsOwn::take();
@@ -4042,9 +4039,10 @@ fn a_pointed_at_office_program_is_written_and_cleared() {
     );
 }
 
-/// The Office Engine submenu is the four engines and then the fallback, after the separator:
-/// the order the user reads, and the ids the click is resolved against. The fourth engine
-/// is ArtCraft, whose submenu is `Enabled` and its three members' path rows.
+/// `Engine → Office Engine` submenu rows: `Microsoft Office`, `LibreOffice`, `ONLYOFFICE`,
+/// `ArtCraft`, separator, `Fallback`. `LibreOffice`/`ONLYOFFICE` each open a two-row path
+/// submenu (`OFFICE_PATH_ITEMS`); `ArtCraft` opens `Enabled`, separator, then one two-row path
+/// submenu per `ART_CRAFT_ENGINES` member; `Fallback` lists every `OFFICE_FALLBACK_CHOICES`.
 #[test]
 fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
     use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ITEMS};
@@ -4107,14 +4105,13 @@ fn the_office_engine_menu_lists_the_four_engines_then_fallback() {
     }
 }
 
-/// An engine this machine has not got cannot be picked: its row is greyed, as the video
-/// engine rows are (see `the_video_engine_rows_are_ids_of_their_own`).
-///
-/// The expectations are this machine's own answers — what is installed here is not
-/// something a test can decide — and the rule asserted is the wiring: the Microsoft Office
-/// row and a named fallback row grey exactly where their engine is not installed, a detected
-/// row greys exactly where nothing was detected, and the picker row is never greyed, because
-/// pointing at a program that is there is what gives an undetected engine a program to run.
+/// `append_office_engine_menu` grey-out wiring (host-dependent: expected values from
+/// `installed_in` / `detected_program`): `Microsoft Office` flat row and `ArtCraft` `Enabled` row
+/// greyed iff their engine is not installed; `OFFICE_PATH_ENGINES`/`ART_CRAFT_ENGINES` detected
+/// rows greyed iff nothing detected; picker rows never greyed; named fallback row greyed iff its
+/// engine is not installed (`Best` never).
+/// WHY pickers stay enabled: pointing at an existing program gives an undetected engine one to
+/// run (`src/shell/tray/submenus.rs::append_office_path_menu`).
 #[test]
 fn an_office_engine_row_is_greyed_where_the_engine_is_not_here() {
     use crate::shell::tray::ids::{OFFICE_FALLBACK_CHOICES, OFFICE_PATH_ENGINES};
@@ -4209,9 +4206,9 @@ fn an_office_engine_row_is_greyed_where_the_engine_is_not_here() {
     }
 }
 
-/// A converter's path rows are written as the paths themselves, shortened from the front the
-/// way the MPV row's installs are: the executable's name and the folder that says which
-/// converter it is stay readable.
+/// `submenus::path_row_label` on a converter path (Office/ArtCraft path rows, and MPV's installs
+/// alike): shortened from the front to `OFFICE_LABEL_BUDGET`, keeping the executable name and
+/// the folder that identifies the converter under `…\`.
 #[test]
 fn a_converter_row_names_the_program_it_runs() {
     assert_eq!(
@@ -4224,14 +4221,12 @@ fn a_converter_row_names_the_program_it_runs() {
     );
 }
 
-/// One bullet for the engine in force, and none anywhere else above its own submenu: a
-/// popup engine's parent row is plain, the bullet sits on its active path row, and
-/// another engine's submenu has no bullet at all. ArtCraft is the one shape with a
-/// bullet of its own — its `Enabled` row, inside its submenu, checked exactly while the
-/// trio is in force — and its members' path rows carry their own source bullet whether
-/// the trio is in force or not, because choosing a program is all those rows do. A
-/// bullet cannot cross from a submenu to its parent, so this is the only shape the mark
-/// can take — and the fallback keeps its own, in its own submenu.
+/// `append_office_engine_menu` bullet placement: `Microsoft Office` (row 0) bulleted only when
+/// selected; `LibreOffice`/`ONLYOFFICE` parents plain, bullet on the active path row when
+/// selected, neither row marked otherwise; `ArtCraft` `Enabled` checked iff `ArtCraft` is the
+/// engine, and `ART_CRAFT_ENGINES` path rows carry a source bullet (manual if the picked file
+/// exists, else detected) regardless of engine in force; `Fallback` keeps its own in its submenu.
+/// GOTCHA: a radio bullet cannot cross from a submenu to its parent row, hence the path-row mark.
 #[test]
 fn only_the_engine_in_force_carries_a_bullet() {
     use submenus::append_office_engine_menu;
@@ -4253,9 +4248,10 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let picked = std::env::temp_dir().join("rust-hover-preview-wordcraft-picked.exe");
     std::fs::write(&picked, b"a program this test never runs").expect("a picked program");
 
-    /// Which of a trio member's two rows is bulleted: the pointed-at program where one
-    /// is there, else the detected one where one was found, else neither — from this
-    /// machine's own answers, like the greying test above.
+    /// Expected bullet pair `[detected, manual]` for a trio member's `[detected row, picker row]`:
+    /// picker marked when a picked program exists (`manual`), else detected row marked when
+    /// `cli_office_render::detected_program` finds one on this machine, else neither.
+    /// XREF: same host-answer pattern as `an_office_engine_row_is_greyed_where_the_engine_is_not_here`.
     fn trio_rows(engine: OfficeEngine, manual: bool) -> [bool; 2] {
         let detected = crate::engines::cli_office_render::detected_program(engine).is_some();
         [detected && !manual, manual]
@@ -4385,16 +4381,18 @@ fn only_the_engine_in_force_carries_a_bullet() {
     let _ = std::fs::remove_file(&picked);
 }
 
-/// `Information` sits between `Scaling` and `Background`, and holds `Verbosity` — whose
-/// `Hover Preview` and `Pin Mode` halves say how much each preview's chrome says after the
-/// file's name — then a rule and the hover chrome styles: `Chrome Bar`,
-/// `Chrome Bar (Transparent)`, the `Info Panel` submenu and `None`, marked as the default.
-/// `Info Panel` holds `Persist in Pin Mode` (unchecked by default) above `Position`
-/// (`Best (Default)`, `Top`, `Bottom`, `Left`, `Right`) above `Columns`, whose `Horizontal` half
-/// lists `Single Line`, `One Column`, `Two Columns`, `Three Columns`, `Four Columns` and
-/// `Five Columns`, and whose `Vertical` half lists only `One Column` … `Five Columns`.
-/// `Hover Preview`'s top verbosity is `More Verbose`. `Pin Mode`
-/// itself no longer carries an `Info` row.
+/// Root placement: `Information` between `Scaling` and `Background`; root `Pin Mode` has no
+/// `Info` row.
+///
+/// `Information` rows: `Verbosity` (how much chrome text after the file name; `Hover Preview`:
+/// `Standard (Default)`, `Verbose`, `More Verbose`; `Pin Mode`: `Filename Only`, `Standard
+/// (Default)`, `Verbose`), rule, one-of-four chrome style (`Chrome Bar`, `Chrome Bar
+/// (Transparent)`, `Info Panel`, `None (Default)`).
+/// `Info Panel` rows: `Persist in Pin Mode` (default false), `Position` (`Best (Default)`, `Top`,
+/// `Bottom`, `Left`, `Right`), `Columns` (`Horizontal`: `Single Line` + `One Column` … `Five
+/// Columns`; `Vertical`: `One Column` … `Five Columns` only).
+/// CONTRACT: `info_panel_position_at`/`info_panel_mode_at` positional lookups (`None` past end);
+/// defaults `Standard` verbosity both, `None`, `Best`, `SingleLine`, `OneColumn`, persist false.
 #[test]
 fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears() {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -4753,8 +4751,9 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
 
     let _ = unsafe { DestroyMenu(menu) };
 
-    // The info panel marks its own top-level row and its position and column rows, and leaves
-    // the bar rows and None unchecked — the panel and the bars are one choice.
+    // With `HoverChromeBar::InfoPanel` set: only `Info Panel` (position 4) is checked among chrome
+    // rows 2..6 (bars and None stay unchecked — one-of-four choice); Persist ticks from its
+    // setting and Position/Columns radio-mark the chosen entries.
     let mut panel_config = defaults.clone();
     panel_config.hover_chrome_bar = HoverChromeBar::InfoPanel;
     panel_config.hover_info_panel_position = InfoPanelPosition::Bottom;
@@ -4804,9 +4803,9 @@ fn the_information_submenu_says_how_much_a_preview_says_and_what_chrome_it_wears
     let _ = unsafe { DestroyMenu(panel_menu) };
 }
 
-/// Turning `Persist in Pin Mode` on also turns the hover `Info Panel` on, so the switch has a
-/// panel to persist; turning it off leaves the chrome style alone. The setting is written to
-/// the configuration and a `Refresh` follows the `ConfigChanged` for the viewer's paint.
+/// `Information → Info Panel → Persist in Pin Mode`: on flips the flag and sets
+/// `hover_chrome_bar = HoverChromeBar::InfoPanel`; off flips the flag only.
+/// CONTRACT: `publish_config_change(..., &[PreviewMessage::Refresh])` on both directions.
 #[test]
 fn persist_in_pin_mode_toggles_and_turns_the_info_panel_on() {
     use crate::app::seam::{self, PreviewMessage};

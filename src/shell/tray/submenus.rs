@@ -1,16 +1,15 @@
-//! One builder per submenu, and the words each of its items is written as.
+//! One builder per tray submenu, plus the label text for each of its rows.
 //!
-//! A submenu that is built by the same function as its neighbours is a submenu whose ids
-//! come out of the same shape: a base plus the position the choice was listed at, against a
-//! table of the choices. What each one offers is therefore the whole of what the setting
-//! holds, and a value a hand-edited `config.ini` asks for that is not one of them is shown
-//! with nothing marked rather than rounded to the nearest - which is why each builder takes
-//! the setting it marks rather than reading it, and why each table is named for the setting
-//! it belongs to (see `tray::ids`).
+//! CONTRACT: each builder assigns ids as `base + index` over the setting's choice table in
+//! `src/shell/tray/ids.rs` (`ID_TRAY_*_BASE` widths in `define_tray_ids!`). Builders take the
+//! held setting as an argument rather than reading `CONFIG`, and a value not in the table
+//! (hand-edited `config.ini`) leaves every item unmarked rather than rounding to the nearest.
+//! GOTCHA: `append_information_menu` is the exception — Position and Columns resolve an
+//! out-of-table value with `.unwrap_or(0)`, marking the first item instead of none.
 //!
-//! The `*_at` functions are the other half of the same arrangement: the value an id stands
-//! for, so a click selects what its item named. An id past the last item the menu offered is
-//! one that is not there, and selects nothing.
+//! CONTRACT: the `*_at` functions are the decode half of the same layout — a click handler
+//! passes `cmd - BASE` and gets `Some(value)` for a listed item, `None` past the table end
+//! (no-op in `src/shell/tray/commands/setters.rs` and `src/shell/tray/event_loop.rs`).
 
 use super::commands::open_link;
 use super::ids::{
@@ -65,13 +64,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
 };
 
-/// The mark a row of a menu where exactly one answer is in force carries instead of the tick:
-/// the disc every other mark in this app's own menus is (see `pin_chrome::MenuMark::Bullet`),
-/// and what says a row is a choice rather than a switch.
-///
-/// The platform names the bit as an item-*type* one while `AppendMenuW` is handed the flags',
-/// which is the two the same number.
-/// RAII owner for an unattached Win32 `HMENU`; destroys on drop unless attached to a parent menu.
+/// RAII owner for an unattached Win32 `HMENU`; destroys the menu on drop unless attached to a
+/// parent menu.
+/// CONTRACT: `append_to` ORs `MF_POPUP` and consumes the guard — on success the parent owns the
+/// menu (guard disarmed; `handle()` then returns a null `HMENU`), on failure `Drop` destroys it.
 pub(super) struct MenuGuard(Option<HMENU>);
 
 impl MenuGuard {
@@ -101,24 +97,24 @@ impl MenuGuard {
     }
 }
 
-/// A menu label as the wide, NUL-terminated text `AppendMenuW` takes. The buffer lives for the
-/// call it is made for and no longer: the function copies what it is handed, so nothing outlives
-/// the call that needs it.
+/// UTF-16, NUL-terminated copy of a menu label as `AppendMenuW` takes it.
+/// CONTRACT: caller owns the returned buffer and must keep it alive across the call;
+/// `AppendMenuW` copies the text before returning, so nothing outlives that call.
 pub(super) fn wide_text(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Append a submenu whose title is translated text. The title is encoded for the call alone —
-/// `AppendMenuW` copies it — and the guard is consumed by the popup it hands over, the way
-/// `MenuGuard::append_to` consumes it.
+/// Append `guard` as a submenu of `parent` titled `title` (translated text); consumes the guard.
+/// CONTRACT: returns whether `AppendMenuW` succeeded; `title` is encoded for this call only
+/// (`AppendMenuW` copies it). Callers pass `MF_STRING` — `MenuGuard::append_to` ORs `MF_POPUP`.
 pub(super) fn append_translated_submenu(
     parent: HMENU,
     flags: MENU_ITEM_FLAGS,
     guard: MenuGuard,
     title: &str,
 ) -> bool {
-    // Escaped the way `append_labeled_item` escapes a row's label: a `&` in a translated title is
-    // an ampersand, not a mnemonic.
+    // GOTCHA: `&` must be doubled as in `append_labeled_item`, or Win32 underlines the next
+    // character as a mnemonic instead of drawing a literal ampersand.
     let wide = wide_text(&title.replace('&', "&&"));
     guard.append_to(parent, flags, PCWSTR(wide.as_ptr()))
 }
@@ -133,16 +129,22 @@ impl Drop for MenuGuard {
     }
 }
 
+/// The `MFT_RADIOCHECK` bit as a menu-flag value: the disc a one-of-N choice row carries instead
+/// of the tick, distinguishing a choice from a switch (the card menus' equivalent is
+/// `src/text/pin_chrome/menu.rs::MenuMark::Bullet`).
+/// GOTCHA: Win32 declares it an item-type bit (`MFT_*`), but `AppendMenuW`'s `uFlags` and
+/// `MENU_ITEM_FLAGS` share one word, so it is ORed with `MF_CHECKED` / `MF_STRING` like a flag.
 pub(super) const MF_RADIOCHECK: MENU_ITEM_FLAGS = MENU_ITEM_FLAGS(MFT_RADIOCHECK.0);
 
-/// One `Timing` submenu: an item per delay the setting offers, in the order the table
-/// lists them, with the delay the setting is on checked and the one it starts at marked
-/// as the default — which is read from the settings rather than written into the labels,
-/// so a delay that becomes a default, or stops being one, moves the mark with it.
-///
-/// The three submenus differ only in what they select, so they are built here rather
-/// than one by one: they list the same delays, and a delay added to the table is one
-/// every one of them offers.
+/// One `Timing` delay submenu (`Hover Delay`, `Rehover Delay`, `Settling Delay` under
+/// `Timing`): one item per entry of `TIMING_DELAY_CHOICES_MS`, in table order, id
+/// `base_id + index`, labeled `tray.ms` with `(Default)` on `default_ms`.
+/// CONTRACT: the item equal to `selected_ms` carries `MF_CHECKED | MF_RADIOCHECK`; a held delay
+/// not in the table leaves all items unchecked. `default_ms` comes from the caller's `DEFAULT_*`
+/// constant (`DEFAULT_HOVER_DELAY_MS` / `DEFAULT_SAME_FILE_REHOVER_DELAY_MS` /
+/// `DEFAULT_SETTLING_DELAY_MS`), so moving a default moves the suffix.
+/// WHY one builder: the three submenus list the same delays and differ only in the ids
+/// (`ID_TRAY_DELAY_BASE` / `ID_TRAY_REHOVER_DELAY_BASE` / `ID_TRAY_SETTLING_DELAY_BASE`).
 pub(super) fn timing_delay_menu(
     base_id: u16,
     selected_ms: u64,
@@ -171,14 +173,13 @@ pub(super) fn timing_delay_menu(
     Some(menu_guard)
 }
 
-/// A label with the item the setting starts at marked as the default.
-///
-/// Every value menu in this tray says two things: which of its items the setting is on,
-/// which is the check or radio mark, and which of them a setting nobody has changed would
-/// be. The second is not written into the words — a `(Default)` typed into a label is a
-/// mark that goes stale the next time the default moves, and a default is a thing this app
-/// has moved more than once — so it is derived here from the value the setting itself
-/// starts at, which is the `DEFAULT_*` constant every menu hands in.
+/// Append the default marker to a row label: `tray.default` (`{label} (Default)`) when
+/// `is_default`, else `label` unchanged. Distinct from the radio mark, which says what the
+/// setting is on now.
+/// WHY derived: callers compare against the `DEFAULT_*` constant (or `Settings::default()`) so a
+/// moved default moves the suffix. GOTCHA: some labels bake `(Default)` into the `lang/*.json`
+/// template instead and skip this helper — `tray.preview_mode.both`,
+/// `tray.toggle_target.hover_only`, `tray.engine_idle.away`.
 pub(super) fn default_label(label: &str, is_default: bool) -> String {
     if is_default {
         crate::lang::trf!("tray.default", label => label)
@@ -187,25 +188,26 @@ pub(super) fn default_label(label: &str, is_default: bool) -> String {
     }
 }
 
-/// Append one item whose label is built rather than written into the code, which is what a
-/// label carrying a default mark is: the text is encoded here and handed over, and the
-/// buffer outlives the call it is handed to.
+/// Append one labeled item with a computed label; `&` is doubled to `&&` and the text encoded
+/// UTF-16 + NUL in a local buffer for the `AppendMenuW` call (`AppendMenuW` copies it).
+/// CONTRACT: escapes `&` -> `&&`; the direct-`AppendMenuW` loops in this file (avoid, seek, tick,
+/// background, end-of-file, document/bitmap/audio scale) encode labels without escaping.
+/// `AppendMenuW`'s result is ignored.
 pub(super) fn append_labeled_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u16, label: &str) {
-    // `&&` is how an item asks for a literal ampersand; one on its own underlines the character
-    // after it instead of standing for itself. Every label handed in here is escaped the same way
-    // — the one place the text is encoded — since a translated word or a language's own name may
-    // hold an `&` the user never meant as a shortcut.
+    // GOTCHA: `&&` is Win32's literal ampersand; a single `&` underlines the next character as a
+    // mnemonic. Translated labels can carry an `&` the user never meant as a shortcut.
     let escaped = label.replace('&', "&&");
     let label: Vec<u16> = escaped.encode_utf16().chain(std::iter::once(0)).collect();
 
     let _ = unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(label.as_ptr())) };
 }
 
-/// What a cache size is called in the menu: the size, with the one the cache starts
-/// at marked as the default — the caches do not all start at the same one, which is
-/// why the default is passed in rather than written into the label. A size that is a
-/// whole number of gigabytes is named in them, so the sizes past a gigabyte read as
-/// `4 GB` and `128 GB` rather than as the megabytes they are.
+/// Label for one cache-size item (`Disk Cache` / `Memory` submenus).
+/// UNIT: `megabytes` and `default_mb` in MB. `megabytes >= 1024` and an exact multiple of 1024
+/// renders `tray.gb` (`{megabytes / 1024} GB`); anything else renders `tray.mb`; `(Default)` is
+/// added when `megabytes == default_mb`. Default is a parameter because caches start at
+/// different sizes (`DEFAULT_*_CACHE_MB` in `src/config/config/defaults.rs`).
+/// GOTCHA: a non-multiple above 1024 (never offered by the current tables) reads as MB.
 pub(super) fn cache_size_label(megabytes: u32, default_mb: u32) -> String {
     let label = if megabytes >= 1024 && megabytes.is_multiple_of(1024) {
         crate::lang::trf!("tray.gb", value => (megabytes / 1024).to_string())
@@ -216,8 +218,11 @@ pub(super) fn cache_size_label(megabytes: u32, default_mb: u32) -> String {
     default_label(&label, megabytes == default_mb)
 }
 
-/// What a pin key setting is called in the menu's `Enable` row: each alternative is named
-/// with its first letter capitalized, so `mouse3,space` reads as `Mouse3, Space`.
+/// Spell a pin-key / toggle-key setting for a label: split on `,`, trim each alternative,
+/// uppercase its first character, join with `, ` (`mouse3,space` -> `Mouse3, Space`).
+/// CONTRACT: chord text (`ctrl+alt+f8`) is kept as written; empty input yields `""`, and a blank
+/// segment between commas becomes an empty part in the join. Used by `enable_preview_label`,
+/// `toggle_key_menu_label` and `pin_key_alternatives`.
 pub(super) fn pin_key_label(pin_key: &str) -> String {
     pin_key
         .split(',')
@@ -233,16 +238,19 @@ pub(super) fn pin_key_label(pin_key: &str) -> String {
         .join(", ")
 }
 
-/// What the preview switch's row is called: its name with the key that throws it, so the
-/// shortcut is visible where the setting it changes is.
+/// Label for the root `Enable Preview` row (`ID_TRAY_ENABLE`): `tray.enable_preview`
+/// (`Enable Preview ({key})`) with `toggle_key` spelled by `pin_key_label`.
+/// XREF: built in `src/shell/tray/menus.rs::populate_context_menu`; the row's checkmark mirrors
+/// `AppConfig::toggle_key_switch_is_on`.
 pub(super) fn enable_preview_label(toggle_key: &str) -> String {
     crate::lang::trf!("tray.enable_preview", key => pin_key_label(toggle_key))
 }
 
-/// The label a `Decode Budget → Ceiling` item carries: the ceiling it stands for, in the
-/// unit that reads best for it, with the one the app starts at marked. It is named for what it
-/// bounds — the ceiling on one hover's read or decode — because the submenu it is listed under
-/// holds a setting about what is kept as well (see `animated_webp_budget_label`).
+/// Label for one `Performance → Memory → Decode Budget` item: the per-hover read/decode
+/// ceiling for one file (`decode_budget_gb`); `DECODE_BUDGET_CHOICES_GB` lists the values.
+/// UNIT: `gigabytes` in GB. `< 1.0` renders `tray.mb` (`(gigabytes * 1024.0).round()` MB), else
+/// `tray.gb`; `(Default)` is added when `gigabytes == DEFAULT_DECODE_BUDGET_GB` (1.0), an exact
+/// `f32` comparison against the table constant.
 pub(super) fn decode_budget_label(gigabytes: f32) -> String {
     let label = if gigabytes < 1.0 {
         crate::lang::trf!("tray.mb", value => ((gigabytes * 1024.0).round() as u32).to_string())
@@ -253,8 +261,10 @@ pub(super) fn decode_budget_label(gigabytes: f32) -> String {
     default_label(&label, gigabytes == DEFAULT_DECODE_BUDGET_GB)
 }
 
-/// The label a `Memory → Animated Image` item carries: the room it gives a pinned picture's
-/// held run of frames, in megabytes, with the one the app starts at marked.
+/// Label for one `Performance → Memory → Animated Image` item: the RAM budget for a pinned
+/// animation's frame run (`src/ui/preview_window/pin_index.rs::index_room`).
+/// UNIT: `megabytes` in MB. `>= 1024` renders `tray.gb` (`megabytes / 1024`, integer division),
+/// else `tray.mb`; `(Default)` when equal to `DEFAULT_ANIMATED_WEBP_BUDGET_MB` (512).
 pub(super) fn animated_webp_budget_label(megabytes: u32) -> String {
     let label = if megabytes >= 1024 {
         crate::lang::trf!("tray.gb", value => (megabytes / 1024).to_string())
@@ -265,17 +275,18 @@ pub(super) fn animated_webp_budget_label(megabytes: u32) -> String {
     default_label(&label, megabytes == DEFAULT_ANIMATED_WEBP_BUDGET_MB)
 }
 
-/// The `Avoid` submenu: how far a preview is kept off the item it is about, with the
-/// way the setting is on marked.
+/// `Placement → Avoid` submenu: how far a preview keeps clear of the item it is about
+/// (`AvoidMode`), id `base + index` over `AVOID_CHOICES`, radio mark on `avoid_mode`.
+/// CONTRACT: a held mode not in `AVOID_CHOICES` leaves every item unmarked; `title` is the
+/// translated submenu title (`tray.avoid`).
 pub(super) fn append_avoid_menu(parent: HMENU, title: &str, base: u16, avoid_mode: AvoidMode) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the backdrop labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers the
+    // `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = AVOID_CHOICES
         .iter()
         .map(|mode| {
@@ -297,8 +308,8 @@ pub(super) fn append_avoid_menu(parent: HMENU, title: &str, base: u16, avoid_mod
         };
     }
 
-    // One of the ways is the setting, so one of them carries the radio mark; a way the
-    // menu does not list is marked by nothing rather than by the wrong one.
+    // Radio mark only when `avoid_mode` is in `AVOID_CHOICES`; an unlisted value leaves
+    // nothing marked rather than marking the nearest way.
     if let Some(index) = AVOID_CHOICES.iter().position(|mode| *mode == avoid_mode) {
         let _ = unsafe {
             CheckMenuRadioItem(
@@ -314,10 +325,8 @@ pub(super) fn append_avoid_menu(parent: HMENU, title: &str, base: u16, avoid_mod
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// What a way of keeping a preview off an item is called in the menu: the words the
-/// tray lists it under, with the way this setting starts at marked as the default.
-/// The submenu is the `Avoid` one, so each way is named for itself rather than
-/// prefixed with the question it answers.
+/// Label for one `Avoid` item: `tray.avoid.off` ("Nothing"), `.filename`, `.filename_column`,
+/// `.details`, with `(Default)` on `DEFAULT_AVOID_MODE` (`Filename`).
 pub(super) fn avoid_label(mode: AvoidMode) -> String {
     let label = match mode {
         AvoidMode::Off => crate::lang::tr!("tray.avoid.off"),
@@ -329,20 +338,23 @@ pub(super) fn avoid_label(mode: AvoidMode) -> String {
     default_label(&label, mode == DEFAULT_AVOID_MODE)
 }
 
-/// The `Update Preview` submenu's own row: whether a pin that is up is shown
-/// the file the user picks next — the one the pointer clicks, or the one the
-/// keyboard selects — named for what it follows rather than for that it is on.
-/// The row is built in `menus`, where the pin's own submenus are, and the
-/// words are kept here with every other label so that what a row is called is
-/// asserted in one place (see `tests`).
+/// Label for the `Pin Mode → Update Preview` main switch (`ID_TRAY_PIN_UPDATE`):
+/// `tray.follow_selection` ("Follow Selection").
+/// CONTRACT: the switch is `AppConfig::pin_update_enabled` — a clicked or keyboard-selected
+/// file in a foreground listing replaces the pin's file; pointer hover is the separate
+/// `On Hover` row (`pin_update_on_hover`). Built in
+/// `src/shell/tray/menus.rs::populate_context_menu`; label asserted in
+/// `src/shell/tray/tests.rs`.
 pub(super) fn pin_update_label() -> String {
     crate::lang::tr!("tray.follow_selection")
 }
 
-/// What a **Preview Mode** answer is called: what the run shows at all, before either gate under
-/// it is asked. The default carries its mark the way every other default row in this menu does,
-/// whether it is the answer in force or not (see `PreviewMode`). The `Pin Mode Only` answer's
-/// row is named in full by `pin_only_mode_label`, which adds the pin key to this name.
+/// Label for one `Preview Mode` answer (`PreviewMode` — the first gate, ahead of the toggle-key
+/// gate): `tray.preview_mode.{both,hover_promotion,hover_only,pin_only}`.
+/// GOTCHA: `Both` reads "Both Mode (Default)" because the suffix is baked into the
+/// `tray.preview_mode.both` template, not added by `default_label`; the radio mark comes from
+/// `CheckMenuRadioItem` in `src/shell/tray/menus.rs`. The `PinOnly` row is labeled by
+/// `pin_only_mode_label` instead (adds the pin key).
 pub(super) fn preview_mode_label(mode: PreviewMode) -> String {
     match mode {
         PreviewMode::Both => crate::lang::tr!("tray.preview_mode.both"),
@@ -352,8 +364,12 @@ pub(super) fn preview_mode_label(mode: PreviewMode) -> String {
     }
 }
 
-/// What the toggle key's target is called: the modes of the *gate after the mode* — what one
-/// press of the key turns on and off under whichever mode is standing (see `ToggleKeyTarget`).
+/// Label for one `Toggle Key` target (`ToggleKeyTarget` — the gate after the preview mode that
+/// one toggle-key press flips; forced by `toggle_key_target_in_effect` and greyed outside
+/// `Both` mode). Labels: `tray.toggle_target.both` ("Toggle Both Modes"), `.hover_only`
+/// ("Toggle Hover Preview Only (Default)"), `.pin_only` ("Toggle Pin Mode Only").
+/// GOTCHA: `(Default)` is baked into the `hover_only` template (`DEFAULT_TOGGLE_KEY_TARGET`),
+/// not added by `default_label`.
 pub(super) fn toggle_key_target_label(target: ToggleKeyTarget) -> String {
     match target {
         ToggleKeyTarget::Both => crate::lang::tr!("tray.toggle_target.both"),
@@ -362,19 +378,17 @@ pub(super) fn toggle_key_target_label(target: ToggleKeyTarget) -> String {
     }
 }
 
-/// The **Toggle Key** submenu's own label, naming the key it is about the way **Enable Preview**
-/// and **Trigger Key** name theirs.
+/// Label for the `Toggle Key` submenu title: `tray.toggle_key` (`Toggle Key ({key})`) with the
+/// key spelled by `pin_key_label`; caller `src/shell/tray/menus.rs::populate_context_menu`.
 pub(super) fn toggle_key_menu_label(toggle_key: &str) -> String {
     crate::lang::trf!("tray.toggle_key", key => pin_key_label(toggle_key))
 }
 
-/// The **Preview Mode** submenu's **Pin Mode Only** row, naming the key that takes a pin up
-/// the way **Toggle Key** and **Enable Preview** name theirs: the alternatives `pin_key`
-/// holds, each named as `pin_key_label` names them, with the keyboard alternatives first and
-/// the mouse buttons after them, so the default `mouse3,space` reads as
-/// `Pin Mode Only (Space, Mouse3)`. A setting holding no alternative at all names no key,
-/// and the row is plain `Pin Mode Only` rather than `Pin Mode Only ()`. The top-level
-/// **Pin Mode** row above it names no key.
+/// Label for the `Preview Mode → Pin Mode Only` row: `tray.pin_only_with_key`
+/// (`Pin Mode Only ({keys})`) built from `pin_key_alternatives`, or `tray.pin_only`
+/// ("Pin Mode Only") when the setting holds no alternative. Default `mouse3,space` reads
+/// "Pin Mode Only (Space, Mouse3)".
+/// CONTRACT: the root `Pin Mode` submenu title carries no key (`tray.pin_mode`).
 pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
     match pin_key_alternatives(pin_key) {
         Some(keys) => crate::lang::trf!("tray.pin_only_with_key", keys => keys),
@@ -382,10 +396,12 @@ pub(super) fn pin_only_mode_label(pin_key: &str) -> String {
     }
 }
 
-/// The pin key setting's alternatives as one menu row names them: the keyboard alternatives
-/// first and the mouse buttons after them, each spelled the way `pin_key_label` spells it, so
-/// the default `mouse3,space` reads `Space, Mouse3`. `None` where the setting holds no
-/// alternative at all.
+/// Split `pin_key` for a label: keyboard alternatives first, mouse buttons after, each trimmed
+/// and spelled by `pin_key_label`; `None` when no non-empty alternative exists (blank or
+/// whitespace input yields `None`).
+/// CONTRACT: an alternative counts as mouse only when its main key (last `+`-separated token)
+/// starts with `mouse` after lowercasing, so `ctrl+mouse4` is mouse and `mouse3+space` is
+/// keyboard.
 fn pin_key_alternatives(pin_key: &str) -> Option<String> {
     let mut keyboard: Vec<&str> = Vec::new();
     let mut mouse: Vec<&str> = Vec::new();
@@ -394,9 +410,9 @@ fn pin_key_alternatives(pin_key: &str) -> Option<String> {
         if alternative.is_empty() {
             continue;
         }
-        // The last key of an alternative is its main key (see `key_binding`), so it is the
-        // one that says whether the alternative is a mouse button or a key: `ctrl+mouse4`
-        // is a mouse alternative and `mouse3+space` a keyboard one.
+        // The last token of an alternative is its main key (`src/shell/key_binding.rs`), so it
+        // decides mouse vs keyboard: `ctrl+mouse4` is a mouse alternative, `mouse3+space` a
+        // keyboard one.
         let main = alternative.rsplit('+').next().unwrap_or(alternative).trim();
         if main.to_ascii_lowercase().starts_with("mouse") {
             mouse.push(alternative);
@@ -411,9 +427,9 @@ fn pin_key_alternatives(pin_key: &str) -> Option<String> {
     Some(pin_key_label(&alternatives.join(",")))
 }
 
-/// What the `Shortcuts` submenu is called: its name with the pin key the setting holds, named
-/// the way `Pin Mode Only` names it — `Shortcuts (Space, Mouse3)` — and plain `Shortcuts`
-/// where the setting holds no alternative at all.
+/// Label for the `Pin Mode → Shortcuts` submenu title: `tray.shortcuts_with_key`
+/// (`Shortcuts ({keys})`) from `pin_key_alternatives`, or `tray.shortcuts` ("Shortcuts") when
+/// the setting holds no alternative.
 pub(super) fn pin_shortcuts_menu_label(pin_key: &str) -> String {
     match pin_key_alternatives(pin_key) {
         Some(keys) => crate::lang::trf!("tray.shortcuts_with_key", keys => keys),
@@ -421,9 +437,10 @@ pub(super) fn pin_shortcuts_menu_label(pin_key: &str) -> String {
     }
 }
 
-/// What the two walks a pin's own **Previous** and **Next** take are called:
-/// every file this build can preview, or only the files of the kind of the
-/// pinned one.
+/// Label for one `Navigation` choice: `PinNavFileTypes::All` -> `tray.pin_nav.all`
+/// ("All Files": every file `kind_of` claims in the folder), `Category` -> `tray.pin_nav.category`
+/// ("Same Category": only files whose `NavCategory` equals the anchor's).
+/// XREF: `src/ui/preview_window/pin_navigation.rs::list_for`.
 pub(super) fn pin_nav_label(types: PinNavFileTypes) -> String {
     match types {
         PinNavFileTypes::All => crate::lang::tr!("tray.pin_nav.all"),
@@ -431,8 +448,10 @@ pub(super) fn pin_nav_label(types: PinNavFileTypes) -> String {
     }
 }
 
-/// One `Navigation` anchor submenu: the two walks a pin anchored on this kind of
-/// file takes, with the one the setting is on checked and the one it starts at marked.
+/// One `Navigation` anchor submenu (Image / Video / Audio / Others): two rows (`all_id`,
+/// `category_id`), `MF_CHECKED | MF_RADIOCHECK` on the chosen `PinNavFileTypes`, `(Default)`
+/// on `default`; attached to `parent` under `title`.
+/// CONTRACT: per-item flags, not `CheckMenuRadioItem`; the ids are fixed constants, not a range.
 fn append_pin_nav_anchor(
     parent: HMENU,
     title: &str,
@@ -476,9 +495,12 @@ fn append_pin_nav_anchor(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// The `Navigation` submenu: four anchors — Image, Video, Audio, Others, in menu order — each
-/// with its own All/Same Category pair. The walk is anchored on the first file pinned, so a
-/// video walks videos while a document walks end to end (see `nav_mode_for`).
+/// `Pin Mode → Navigation` submenu: four anchors in menu order — Image, Video, Audio, Others —
+/// each with its own `All Files` / `Same Category` pair (`append_pin_nav_anchor`).
+/// XREF: the walk is anchored on the first file pinned
+/// (`src/ui/preview_window/pin_navigation.rs::list_for`) and per-anchor switches are read in
+/// `nav_mode_for`; GOTCHA: a sound's walk is forced to `Category` while its playlist band is open
+/// without changing the `pin_nav_audio` setting.
 pub(super) fn append_pin_nav_menu(
     parent: HMENU,
     image: PinNavFileTypes,
@@ -530,16 +552,22 @@ pub(super) fn append_pin_nav_menu(
     );
 }
 
-/// What the `QoL` submenu's one row is called: named for the click it changes, which is
-/// the whole of what turning it on changes — `Ctrl`+right-click asks for the menu either way.
+/// Label for the `QoL` submenu's single row: `tray.pin_ctrl_right_click`
+/// ("Plain Right Click Navigates").
+/// CONTRACT: the switch (`pin_ctrl_right_click_menu`) only changes what a plain right-click
+/// does; on a page that has a menu, `Ctrl`+right-click opens it either way
+/// (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer`).
 pub(super) fn pin_ctrl_right_click_menu_label() -> String {
     crate::lang::tr!("tray.pin_ctrl_right_click")
 }
 
-/// The `QoL` submenu: small quarters of a pin's own hand that are a taste rather than a
-/// behaviour, hung under `Pin Mode` below `Minimize`. Its one row for now: whether a
-/// plain right-click on a pin navigates — left ninth back, right ninth on, middle
-/// maximized and back — with the menu asked for by `Ctrl`+right-click instead.
+/// `Pin Mode → QoL` submenu (below `Minimize` in `src/shell/tray/menus.rs`): one check row,
+/// `ID_TRAY_PIN_CTRL_RIGHT_CLICK_MENU` (`pin_ctrl_right_click_menu`, default false).
+/// CONTRACT: on, a plain right-click on the pin's body navigates — left ninth previous, right
+/// ninth next, middle band toggles maximize — and `Ctrl`+right-click opens the menu; off, plain
+/// right-click opens it. GOTCHA: caption, sound card, text pages and a Full Mode Chromium PDF
+/// body keep the normal right-click menu in either state, while a transport bar answers nothing
+/// there (`src/ui/preview_window/pin_menu.rs::pin_right_click_answer` returns `None`).
 pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -559,8 +587,9 @@ pub(super) fn append_pin_qol_menu(parent: HMENU, ctrl_right_click_menu: bool) {
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, &crate::lang::tr!("tray.qol"));
 }
 
-/// What one `Info` mode row is called, with the answer the app starts at marked as the default
-/// (see `default_label` and `PinInfoMode`).
+/// Label for one `Information → Verbosity → Pin Mode` row:
+/// `tray.info.filename_only` / `.standard` / `.verbose`, `(Default)` on `DEFAULT_PIN_INFO_MODE`
+/// (`Standard`).
 pub(super) fn pin_info_mode_label(mode: PinInfoMode) -> String {
     let label = match mode {
         PinInfoMode::FilenameOnly => crate::lang::tr!("tray.info.filename_only"),
@@ -571,10 +600,13 @@ pub(super) fn pin_info_mode_label(mode: PinInfoMode) -> String {
     default_label(&label, mode == DEFAULT_PIN_INFO_MODE)
 }
 
-/// The rows of the `Verbosity -> Pin Mode` submenu: how much a pinned window's caption says
-/// after the file's name. Its three rows are one radio group: `Filename Only`, the caption as it
-/// has always been; `Standard` (the default), the file's kind, size and own shape; and `Verbose`,
-/// those and the more the file states about itself (see `PinInfoMode`).
+/// Rows of `Information → Verbosity → Pin Mode` (`PinInfoMode`): how much a pinned window's
+/// caption says after the file's name — `Filename Only`, `Standard` (default: kind, size, video
+/// length, pixel dimensions), `Verbose` (adds aspect ratio, codec/frame rate/bitrate, pixel
+/// format/bit depth, EXIF summary, modified date).
+/// CONTRACT: one `CheckMenuRadioItem` group over the contiguous ids
+/// `ID_TRAY_PIN_INFO_FILENAME_ONLY..=ID_TRAY_PIN_INFO_VERBOSE`; every row is plain `MF_STRING`
+/// (no per-item check flags).
 fn append_pin_info_rows(menu: HMENU, mode: PinInfoMode) {
     for (choice, id) in [
         (PinInfoMode::FilenameOnly, ID_TRAY_PIN_INFO_FILENAME_ONLY),
@@ -598,8 +630,9 @@ fn append_pin_info_rows(menu: HMENU, mode: PinInfoMode) {
     };
 }
 
-/// What one hover verbosity row is called, with the answer the app starts at marked as the
-/// default (see `default_label` and `HoverInfoMode`).
+/// Label for one `Information → Verbosity → Hover Preview` row: `tray.info.standard` /
+/// `.verbose` / `.extremely_detailed` ("More Verbose"), `(Default)` on `DEFAULT_HOVER_INFO_MODE`
+/// (`Standard`).
 pub(super) fn hover_info_mode_label(mode: HoverInfoMode) -> String {
     let label = match mode {
         HoverInfoMode::Standard => crate::lang::tr!("tray.info.standard"),
@@ -610,9 +643,10 @@ pub(super) fn hover_info_mode_label(mode: HoverInfoMode) -> String {
     default_label(&label, mode == DEFAULT_HOVER_INFO_MODE)
 }
 
-/// What one hover chrome style row is called, with the answer the app starts at marked as the
-/// default (see `default_label` and `HoverChromeBar`). The info panel's own settings are listed
-/// in its submenu instead, so the panel style answers the submenu's own label here.
+/// Label for one `Information` hover-chrome style row (`HoverChromeBar`): `tray.information.*`
+/// templates, `(Default)` on `DEFAULT_HOVER_CHROME_BAR` (`None`).
+/// CONTRACT: `InfoPanel` returns `tray.information.info_panel` — the same text as the `Info Panel`
+/// submenu title — and applies no default mark (the default is `None`, a sibling row).
 pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
     match bar {
         HoverChromeBar::ChromeBar => default_label(
@@ -631,9 +665,10 @@ pub(super) fn hover_chrome_bar_label(bar: HoverChromeBar) -> String {
     }
 }
 
-/// What one `Info Panel` arrangement row is called (see `InfoPanelMode`). None of the modes is
-/// the app's starting answer — the default is `None`, which is a top-level row of `Information`
-/// rather than a panel mode — so none carries the default mark.
+/// Label for one `Info Panel → Columns → Horizontal/Vertical` row (`InfoPanelMode`):
+/// `tray.information.info_panel_single_line` / `_one_column` .. `_five_columns`.
+/// CONTRACT: no `(Default)` suffix — the default hover chrome is `HoverChromeBar::None`, a
+/// sibling row in `Information`, not a panel mode.
 pub(super) fn info_panel_mode_label(mode: InfoPanelMode) -> String {
     match mode {
         InfoPanelMode::SingleLine => {
@@ -649,8 +684,9 @@ pub(super) fn info_panel_mode_label(mode: InfoPanelMode) -> String {
     }
 }
 
-/// What one `Info Panel -> Position` row is called, with `Best` marked as the default (see
-/// `default_label` and `InfoPanelPosition`).
+/// Label for one `Info Panel → Position` row (`InfoPanelPosition`):
+/// `tray.information.info_panel_position_{best,top,bottom,left,right}`, `(Default)` on
+/// `DEFAULT_INFO_PANEL_POSITION` (`Best`).
 pub(super) fn info_panel_position_label(position: InfoPanelPosition) -> String {
     let label = match position {
         InfoPanelPosition::Best => {
@@ -668,30 +704,35 @@ pub(super) fn info_panel_position_label(position: InfoPanelPosition) -> String {
     default_label(&label, position == DEFAULT_INFO_PANEL_POSITION)
 }
 
-/// The `Info Panel -> Position` choice a row index stands for (see
-/// `ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE`).
+/// Decode one `Info Panel → Position` click: `index = cmd - ID_TRAY_HOVER_INFO_PANEL_POSITION_BASE`
+/// into `InfoPanelPosition::ALL` (menu order); `None` past the last item (no-op).
+/// XREF: click arm in `src/shell/tray/event_loop.rs`.
 pub(super) fn info_panel_position_at(index: u16) -> Option<InfoPanelPosition> {
     InfoPanelPosition::ALL.get(index as usize).copied()
 }
 
-/// The `Info Panel -> Columns` mode a row index stands for on one side, `horizontal` for the
-/// top/bottom half and vertical for the left/right half (see
-/// `ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE` and `ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE`).
+/// Decode one `Info Panel → Columns` click on one side: `horizontal = true` for the top/bottom
+/// side (`ID_TRAY_HOVER_INFO_PANEL_HORIZONTAL_BASE`, `InfoPanelMode::ALL`, 6 items), `false`
+/// for the left/right side (`ID_TRAY_HOVER_INFO_PANEL_VERTICAL_BASE`, `InfoPanelMode::VERTICAL`,
+/// 5 items, no `SingleLine`). `index = cmd - BASE`; `None` past the table end (no-op).
+/// XREF: click arms in `src/shell/tray/event_loop.rs`.
 pub(super) fn info_panel_mode_at(horizontal: bool, index: u16) -> Option<InfoPanelMode> {
     InfoPanelMode::offered(horizontal)
         .get(index as usize)
         .copied()
 }
 
-/// The `Information` submenu: `Verbosity` — whose `Hover Preview` and `Pin Mode` halves say how
-/// much each preview's chrome says after the file's name — then a rule, then whether a hover
-/// preview wears a chrome bar of its own (an opaque or translucent bar), an `Info Panel` beside
-/// or around it, or nothing at all (the default). The chrome styles and the panel are one
-/// choice: whichever row is picked, the rest are unchecked (see `HoverInfoMode`, `HoverChromeBar`
-/// and `InfoPanelStyle`). The `Info Panel` submenu holds its `Persist in Pin Mode` switch at the
-/// top, then `Position` (`Best`, `Top`, `Bottom`, `Left`, `Right`) above its `Columns`, whose
-/// `Horizontal` half lists the panel arrangements (`Single Line`, `One Column` … `Five Columns`)
-/// and whose `Vertical` half lists only the columns (`One Column` … `Five Columns`).
+/// Root `Information` submenu: `Verbosity` (`Hover Preview` and `Pin Mode` halves, each a radio
+/// group on `HoverInfoMode` / `PinInfoMode`), separator, then the exclusive hover-chrome choice
+/// (`HoverChromeBar`, `HoverInfoMode`, `InfoPanelStyle`): `Chrome Bar`,
+/// `Chrome Bar (Transparent)`, the `Info Panel` popup, `None` (default).
+/// ORDER of the `Info Panel` submenu: `Persist in Pin Mode` switch, `Position` popup
+/// (`InfoPanelPosition::ALL`), `Columns` popup with `Horizontal` (6 modes) then `Vertical`
+/// (5 modes; `for_vertical` coerces `SingleLine` to `OneColumn`).
+/// CONTRACT: only one of the four hover-chrome rows is marked — a bar row or `None` carries
+/// `MF_CHECKED | MF_RADIOCHECK`; when the panel is in force the three flat rows are unchecked and
+/// the `Info Panel` popup row is checked by position (`CheckMenuItem`, `MF_BYPOSITION`).
+/// GOTCHA: Position/Columns resolve an out-of-table value with `.unwrap_or(0)` (first item marked).
 pub(super) fn append_information_menu(
     parent: HMENU,
     pin_info_mode: PinInfoMode,
@@ -765,10 +806,10 @@ pub(super) fn append_information_menu(
 
     let _ = unsafe { AppendMenuW(info, MF_SEPARATOR, 0, PCWSTR::null()) };
 
-    // The two bar rows above the info panel submenu and `None` below it. Their check marks are set
-    // one by one (rather than with one `CheckMenuRadioItem` range) because the panel is a popup
-    // row of its own between them and carries no command id of its own: a bar style marks its
-    // own row, while the panel leaves all three unmarked and marks the panel row instead.
+    // ORDER: Chrome Bar and Chrome Bar (Transparent) rows, then the Info Panel popup, then None.
+    // GOTCHA: no `CheckMenuRadioItem` range here — the panel popup sits between the flat rows and
+    // carries no command id; bars/None mark themselves with `MF_CHECKED | MF_RADIOCHECK`, while
+    // the panel leaves those three unchecked and is checked by position after it is appended.
     for (choice, id) in [
         (HoverChromeBar::ChromeBar, ID_TRAY_HOVER_CHROME_BAR),
         (
@@ -926,8 +967,9 @@ pub(super) fn append_information_menu(
     );
 }
 
-/// What a `Shortcuts` mode row is called, with the answer the app starts at marked as the
-/// default (see `default_label` and `PinShortcutsMode`).
+/// Label for one `Pin Mode → Shortcuts` reach radio (`PinShortcutsMode`):
+/// `tray.pin_shortcuts_global_mode` ("Global Mode"), `_explorer_only` ("Explorer Only"),
+/// `_in_focus_only` ("In-Focus Only"), `(Default)` on `DEFAULT_PIN_SHORTCUTS_MODE` (`InFocusOnly`).
 pub(super) fn pin_shortcuts_mode_label(choice: PinShortcutsMode) -> String {
     let label = match choice {
         PinShortcutsMode::Global => crate::lang::tr!("tray.pin_shortcuts_global_mode"),
@@ -954,22 +996,19 @@ pub(super) fn pin_shortcuts_prioritize_label() -> String {
     crate::lang::tr!("tray.pin_shortcuts_prioritize")
 }
 
-/// The `Shortcuts` submenu: the switches of the pin mode shortcut's own behaviour, hung under
-/// `Pin Mode` below `Always on Top` and above `Out of Focus`.
-///
-/// The three radio answers of the pin key's reach come first: `Global Mode`, in which pressing
-/// the pin key again closes a standing pin (or brings a bubble back) from wherever the user
-/// happens to be, `Explorer Only`, in which the same answer is given only while Explorer or
-/// another supported listing is in the foreground, and `In-Focus Only` (the default), in which
-/// the pin that holds the keyboard (or a focused bubble) is answered and the pin that follows an
-/// item focused in a foreground listing's file view (`Update Preview → Follow Selection`) counts
-/// as in focus, while the listing's chrome and an empty folder do not — in `Pin Mode Only` and
-/// in `Both Mode` alike. A rule separates them from `Prioritize Shortcuts`, off, where a
-/// Space the file has a shortcut for stays the file's; on, the pin key is the pin's own wherever
-/// the two collide and those shortcuts are disabled. Last is `Affect Always On Top`, on where
-/// the app starts and applying to all three modes: ticked, the mode also reaches a pin whose
-/// `Always on Top` row is on; unticked, such a pin is answered only while it holds the keyboard —
-/// the same immunity a detached window has.
+/// `Pin Mode → Shortcuts` submenu (between `Always on Top` and `Out of Focus`).
+/// ORDER: three reach radios — `Global Mode` (pin key answers a standing pin or restores a
+/// bubble from any foreground window), `Explorer Only` (only while a supported listing is
+/// foreground), `In-Focus Only` (default: only the focused pin/bubble, or a listing with a
+/// focused followed item in its file view; toolbar/navigation/address bars and empty folders do
+/// not count, in `Pin Mode Only` and `Both Mode` alike) — separator, `Prioritize Shortcuts`
+/// switch (default off: a media pin's play/pause Space and a Chromium PDF page's Space stay the
+/// file's; on, the pin key wins where they collide and those conflicting shortcuts are disabled;
+/// a text field's Space is never taken), then `Affect Always On Top` switch (default on, applies
+/// to all three modes: on, the mode also reaches an unfocused always-on-top pin; off, that pin
+/// answers only while focused). A detached window is immune to all three modes regardless.
+/// XREF: `src/config/config/setting_types.rs::PinShortcutsMode`,
+/// `src/ui/preview_window/pin_lifecycle.rs::shortcut_reaches_the_pin`.
 pub(super) fn append_pin_shortcuts_menu(
     parent: HMENU,
     mode: PinShortcutsMode,
@@ -1034,8 +1073,8 @@ pub(super) fn append_pin_shortcuts_menu(
     );
 }
 
-/// What the two places a pinned window's minimize can put it are called, with the one the setting
-/// starts at marked as the default (see `default_label` and `PinMinimizeTo`).
+/// Label for one `Pin Mode → Minimize` row (`PinMinimizeTo`): `tray.pin_minimize.bubble`
+/// ("To Bubble") / `.taskbar` ("To Taskbar"), `(Default)` on `DEFAULT_PIN_MINIMIZE_TO` (`Bubble`).
 pub(super) fn pin_minimize_label(target: PinMinimizeTo) -> String {
     let label = match target {
         PinMinimizeTo::Bubble => crate::lang::tr!("tray.pin_minimize.bubble"),
@@ -1056,8 +1095,9 @@ pub(super) fn pin_scaling_label(mode: PinScalingMode) -> String {
     default_label(&label, mode == DEFAULT_PIN_SCALING_MODE)
 }
 
-/// What the two answers under `Pin Mode → Out of Focus` are called, with the one the setting
-/// starts at marked as the default (see `default_label` and `PinOutOfFocus`).
+/// Label for the two `Pin Mode → Out of Focus` radios (`PinOutOfFocus`):
+/// `tray.pin_out_of_focus.nothing` ("Nothing", default) / `.close` ("Close"), `(Default)` on
+/// `DEFAULT_PIN_OUT_OF_FOCUS`.
 pub(super) fn pin_out_of_focus_label(choice: PinOutOfFocus) -> String {
     let label = match choice {
         PinOutOfFocus::Nothing => crate::lang::tr!("tray.pin_out_of_focus.nothing"),
@@ -1067,34 +1107,38 @@ pub(super) fn pin_out_of_focus_label(choice: PinOutOfFocus) -> String {
     default_label(&label, choice == DEFAULT_PIN_OUT_OF_FOCUS)
 }
 
-/// The row under each half of the `Volume` submenu's `Normalize`: whether a
-/// level turned on a pinned window's own knob is the level the next preview is
-/// played at — named for the level it keeps rather than for that it is
-/// remembered.
+/// Label for the `Remember Level` switch (`ID_TRAY_REMEMBER_VIDEO_VOLUME` /
+/// `ID_TRAY_REMEMBER_AUDIO_VOLUME`): whether releasing a pin's volume knob writes that level
+/// back to `video_volume` / `audio_volume` for later hovers and keeps it across pin file swaps
+/// (`remember_video_volume` / `remember_audio_volume`, default true). Detached windows never
+/// write it. Text: `tray.remember_volume` ("Remember Level").
 pub(super) fn remember_volume_label() -> String {
     crate::lang::tr!("tray.remember_volume")
 }
 
-/// The row that offers the update a check found, which is the version it is of
-/// and nothing else: the whole of what it says is what it offers.
+/// Label for the root update row (`ID_TRAY_UPDATE`), shown only while `check_for_updates` is on
+/// and `updates::available()` is `Some`: `tray.update_available` (`Update Available (v{version})`),
+/// or `tray.update_available_portable` (`... — Download the Portable Zip`) in a portable run.
 pub(super) fn update_available_label(version: &str) -> String {
-    // A portable run cannot be updated by the installer the release carries, so its row says what
-    // the click does there: opens the page the new zip is on.
+    // GOTCHA: a portable run cannot use the NSIS installer (it installs under the user's local
+    // app-data folder, not beside the exe), so `ID_TRAY_UPDATE` in portable mode opens the release
+    // page (`src/app/updates.rs::install` returns false without running anything).
     if crate::paths::portable() {
         return crate::lang::trf!("tray.update_available_portable", version => version);
     }
     crate::lang::trf!("tray.update_available", version => version)
 }
 
-/// The `System` submenu's own label: the version the build is of, which is
-/// where a user looks to see which one is running.
+/// Label for the root `System` submenu title: `tray.system` (`System (v{version})`), called with
+/// `env!("CARGO_PKG_VERSION")` in `src/shell/tray/menus.rs::populate_context_menu`.
 pub(super) fn system_menu_label(version: &str) -> String {
     crate::lang::trf!("tray.system", version => version)
 }
 
-/// The `Audio → Seek` submenu: where in a file a sound starts playing — the same
-/// four ways the old `Volume → Audio Seek` offered, in the same order. Renamed because it
-/// sits under `Audio` now rather than under `Volume` (see `audio_seek_label`).
+/// `Preview Settings → Audio → Seek` submenu (hover setting `audio_seek`, default `Remember`):
+/// where in a file a hovered sound starts playing.
+/// CONTRACT: `ID_TRAY_AUDIO_SEEK_BASE` + `AUDIO_SEEK_CHOICES` order, labels from `audio_seek_label`
+/// (`DEFAULT_AUDIO_SEEK` gets `(Default)`). Caller: `src/shell/tray/menus.rs` (`tray.seek`).
 pub(super) fn append_seek_menu_renamed(parent: HMENU, title: &str, seek: AudioSeek) {
     append_seek_menu(
         parent,
@@ -1105,11 +1149,11 @@ pub(super) fn append_seek_menu_renamed(parent: HMENU, title: &str, seek: AudioSe
     );
 }
 
-/// The `Audio → Pin Mode → Seek` submenu: where in a file a *pinned* sound starts
-/// playing — the same four ways the old `Volume → Pin Mode Audio Seek` offered, in the
-/// same order. Renamed to plain `Seek` because it hangs under `Pin Mode`, beside `Shuffle`
-/// and `End of File`, where the question is where a pinned file starts rather than which
-/// sound is being played (see `pin_mode_audio_seek_label`).
+/// `Preview Settings → Audio → Pin Mode → Seek` submenu (pinned setting
+/// `pin_mode_audio_seek`, default `Start`): where in a file a pinned sound starts playing.
+/// CONTRACT: `ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE` + `AUDIO_SEEK_CHOICES` order, labels from
+/// `pin_mode_audio_seek_label` (`DEFAULT_PIN_MODE_AUDIO_SEEK` gets `(Default)`). Appended by the
+/// audio caller into the `HMENU` returned by `append_pin_mode_menu` (`tray.seek`).
 pub(super) fn append_pin_seek_menu_renamed(parent: HMENU, title: &str, seek: AudioSeek) {
     append_seek_menu(
         parent,
@@ -1120,13 +1164,11 @@ pub(super) fn append_pin_seek_menu_renamed(parent: HMENU, title: &str, seek: Aud
     );
 }
 
-/// One of the tray's two seek submenus: the four ways of starting a sound,
-/// each listed under `title` as `label` words it and carrying the id `base`
-/// hands out, the one `seek` names marked, and the submenu hung from
-/// `parent`. The two submenus are the one question asked twice — once of the
-/// hover's setting and once of the pin's — so they differ in nothing but
-/// those three answers (see `append_seek_menu_renamed` and
-/// `append_pin_seek_menu_renamed` for what each is).
+/// Shared builder for the two seek submenus (`append_seek_menu_renamed`,
+/// `append_pin_seek_menu_renamed`): one row per `AUDIO_SEEK_CHOICES` entry in table order, id
+/// `base + index`, label from `label(way)`, submenu attached to `parent` under `title`.
+/// CONTRACT: `CheckMenuRadioItem(base..=base + len - 1)` only when `seek` is in the table; an
+/// unlisted value leaves nothing marked. Labels are encoded without `&` escaping.
 fn append_seek_menu(
     parent: HMENU,
     title: &str,
@@ -1139,9 +1181,8 @@ fn append_seek_menu(
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the same reason the
-    // `Avoid` labels are: `AppendMenuW` is handed a pointer, so the wide strings have to outlive
-    // the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers the
+    // `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = AUDIO_SEEK_CHOICES
         .iter()
         .map(|seek| {
@@ -1163,8 +1204,8 @@ fn append_seek_menu(
         };
     }
 
-    // One of the ways is the setting, so one of them carries the radio mark; a way the menu does
-    // not list is marked by nothing rather than by the wrong one.
+    // Radio mark only when `seek` is in `AUDIO_SEEK_CHOICES`; an unlisted value leaves nothing
+    // marked rather than marking the nearest way.
     if let Some(index) = AUDIO_SEEK_CHOICES.iter().position(|way| *way == seek) {
         let _ = unsafe {
             CheckMenuRadioItem(
@@ -1180,15 +1221,10 @@ fn append_seek_menu(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// What a way of starting a sound is called in a menu: the words the tray
-/// lists it under, with the way the setting that starts at `default` marked
-/// as the default.
-///
-/// The three that are not a memory are worded as where the sound comes *from* rather than as
-/// where it is — `From the Start` rather than `At Start` — because each one answers the question
-/// the submenu's own name asks, which is where a hover drops the needle; `Remember` answers it
-/// the fourth way, and is left as the one word a user already knows from every player they have
-/// used.
+/// Label for one seek choice: `tray.audio_seek.{remember,start,middle,random}` ->
+/// `Remember`, `From the Start`, `From the Middle`, `Random`, `(Default)` when `seek == default`.
+/// WHY worded "From the Start" / "From the Middle": the submenu asks where the needle drops,
+/// not where the sound is.
 fn seek_label(seek: AudioSeek, default: AudioSeek) -> String {
     let label = match seek {
         AudioSeek::Remember => crate::lang::tr!("tray.audio_seek.remember"),
@@ -1200,26 +1236,23 @@ fn seek_label(seek: AudioSeek, default: AudioSeek) -> String {
     default_label(&label, seek == default)
 }
 
-/// What a way of starting a sound is called in the menu: the words the tray lists it under, with
-/// the way this setting starts at marked as the default.
+/// `fn` pointer for the hover seek submenu: `seek_label(seek, DEFAULT_AUDIO_SEEK)` (`Remember`
+/// gets `(Default)`, unlike the pinned submenu's `Start`).
 pub(super) fn audio_seek_label(seek: AudioSeek) -> String {
     seek_label(seek, DEFAULT_AUDIO_SEEK)
 }
 
-/// What a way of starting a *pinned* sound is called in the menu:
-/// the words the tray lists it under, with the way *this* setting
-/// starts at marked as the default — which is not the way the
-/// hover's setting starts, so the mark is the pin's own and not
-/// the one `audio_seek_label` puts on the same words.
+/// `fn` pointer for the pinned seek submenu: `seek_label(seek, DEFAULT_PIN_MODE_AUDIO_SEEK)`
+/// (`Start` gets `(Default)`; the hover submenu marks `Remember` instead).
 pub(super) fn pin_mode_audio_seek_label(seek: AudioSeek) -> String {
     seek_label(seek, DEFAULT_PIN_MODE_AUDIO_SEEK)
 }
 
-/// The `Video → Loop` / `Audio → Loop` row: the one row that says whether the
-/// hovered film or sound goes round at the end of its file, carrying its check. It is a row of
-/// the kind's own submenu rather than a submenu of its own — `Loop` is the one answer this app
-/// offers for a hover's end — and it takes the id it is handed rather than a range (see
-/// `ID_TRAY_VIDEO_LOOP`).
+/// The `Preview Settings → Video → Loop` / `Audio → Loop` check row: whether a hovered film
+/// (`video_loop`) or sound (`audio_loop`) loops at end of file (off: plays once and stops;
+/// pinned loops use `PinEndOfFile` instead). Plain `MF_CHECKED` switch, no radio bit; `(Default)`
+/// on `default` (`DEFAULT_VIDEO_LOOP` / `DEFAULT_AUDIO_LOOP`, both true). Single id handed in
+/// (`ID_TRAY_VIDEO_LOOP` / `ID_TRAY_AUDIO_LOOP`), not a range.
 pub(super) fn append_loop_item(menu: HMENU, loop_id: u16, looping: bool, default: bool) {
     append_labeled_item(
         menu,
@@ -1229,13 +1262,12 @@ pub(super) fn append_loop_item(menu: HMENU, loop_id: u16, looping: bool, default
     );
 }
 
-/// The `Pause on Minimize` row under each kind's own `Pin Mode` — one under `Video`,
-/// one under `Audio`: whether a pin the minimize button put away holds the video or the sound it
-/// is playing where it is, carrying its check. It moved here from the `Pin Mode → Minimize →
-/// Pause` submenu, one row apiece, because what should go quiet while a pin is away is a
-/// question about one kind of file — a film a user wants to go on hearing while a pin is away
-/// is not a reason to let a podcast play on — so each kind's own `Pin Mode` answers it for
-/// itself (see `toggle_pin_pause_audio`).
+/// The `Pause on Minimize` check row under `Preview Settings → Video → Pin Mode` and
+/// `Audio → Pin Mode`: whether collapsing a pin to its bubble or taskbar button pauses a playing
+/// video (`pin_pause_video`) or sound (`pin_pause_audio`) and resumes at the same second when
+/// restored (default true for both; plain `MF_CHECKED` switch, no default suffix).
+/// XREF: `src/shell/tray/commands/toggles.rs::{toggle_pin_pause_video, toggle_pin_pause_audio}`;
+/// `src/ui/preview_window/pin_bubble.rs::settle_bubble_playback`.
 pub(super) fn append_pause_minimized_item(menu: HMENU, pause_id: u16, pause: bool) {
     append_labeled_item(
         menu,
@@ -1245,12 +1277,15 @@ pub(super) fn append_pause_minimized_item(menu: HMENU, pause_id: u16, pause: boo
     );
 }
 
-/// The `Audio → Pin Mode → Playlist` submenu: the rows a *pinned* sound's playlist band answers
-/// — the list of the folder's sounds the card grows under itself (see `pin_playlist`). It hangs
-/// under the sound's own `Pin Mode` rather than under a kind's rows because a band is only ever a
-/// sound's card's, and it holds the two rows the band is a setting of: whether a sound taken up
-/// pinned is given one (see `toggle_pin_playlist_always_open`), and whether the band's camera
-/// follows the file the walk stepped onto (see `toggle_pin_camera_follows`).
+/// `Preview Settings → Audio → Pin Mode → Playlist` submenu: two checked switches for a pinned
+/// sound's playlist band (the folder's sounds listed under the card).
+/// Rows: `always_open_id` — `Always Open Playlist`, a sound taken up pinned comes up with the
+/// band only if none is open yet (`DEFAULT_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN`, false);
+/// `follows_id` — `Camera Follows on Seek`, the band scrolls to the row the walk stepped onto
+/// (`DEFAULT_PIN_MODE_AUDIO_CAMERA_FOLLOWS`, true). Both carry `(Default)` from `default_label`.
+/// XREF: `src/shell/tray/commands/setters.rs::toggle_pin_playlist_always_open`,
+/// `src/shell/tray/commands/setters.rs::toggle_pin_camera_follows`,
+/// `src/ui/preview_window/pin_playlist.rs`.
 pub(super) fn append_playlist_menu(
     parent: HMENU,
     always_open_id: u16,
@@ -1293,13 +1328,14 @@ pub(super) fn append_playlist_menu(
     );
 }
 
-/// The `Video → Pin Mode → Shuffle`, `Audio → Pin Mode → Shuffle` and
-/// `Image → Pin Mode → Shuffle` rows:
-/// whether the next file a *pinned* preview steps on to — the end of a file its `End of
-/// File` row calls `Jump`, a caption's next press, a forward key — is a random file of the
-/// same kind rather than the one beside it, carrying its check. A hover has no next file,
-/// so the row is the pin's own, and a step back is the file before it either way (see
-/// `toggle_pin_shuffle`).
+/// The `Shuffle` check row under `Preview Settings → Image / Video / Audio → Pin Mode`:
+/// whether a pinned preview's walk steps through a shuffled playlist instead of folder order.
+/// CONTRACT: on, `next`/`previous` both walk one shuffled permutation of the folder's kind list
+/// (each file once before a reshuffle); off, folder order. It governs `End of File`'s `Jump`
+/// (`PinEndOfFile::Continue`), caption next/previous and forward keys alike; a hover has no walk,
+/// so the row lives only in `Pin Mode`. `default` is `DEFAULT_PIN_MODE_{IMAGE,VIDEO,AUDIO}_SHUFFLE`
+/// (all false). XREF: `src/shell/tray/commands/setters.rs::toggle_pin_shuffle`,
+/// `src/ui/preview_window/pin_walk.rs`.
 pub(super) fn append_shuffle_item(menu: HMENU, shuffle_id: u16, shuffle: bool, default: bool) {
     append_labeled_item(
         menu,
@@ -1309,14 +1345,14 @@ pub(super) fn append_shuffle_item(menu: HMENU, shuffle_id: u16, shuffle: bool, d
     );
 }
 
-/// The `Image -> Apply Metadata` submenu: one switch per metadata family.
-///
-/// A family is read, listed on the details card and applied to the picture only while its
-/// row is checked; EXIF is the one that ships checked, because orientation lives there and
-/// a picture stored sideways is otherwise drawn sideways (see `formats::metadata`). The
-/// rows are the same six whatever the file is: what a file holds is the card's answer, and
-/// a row that came and went with the hovered file's metadata would be a menu that changes
-/// shape under the hand.
+/// `Preview Settings → Image → Apply Metadata` submenu: one switch row per metadata family —
+/// `EXIF`, `IPTC`, `XMP`, `C2PA`, `MakerNotes`, `ICC Color Profile` (label from
+/// `tray.metadata.icc`); `(Default)` per `Settings::default()` (EXIF on, other five off).
+/// CONTRACT: the six rows are fixed whatever the hovered file holds. Parsers always read every
+/// family; the switches only gate listing on the details card, orientation/ICC application and
+/// `MetadataKind::enabled` (`src/formats/metadata.rs::Settings`).
+/// WHY EXIF defaults on: orientation lives there, and a sideways picture would otherwise draw
+/// sideways.
 pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::metadata::Settings) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -1342,8 +1378,8 @@ pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::meta
             &default_label(label, default),
         );
     }
-    // `ICC Color Profile` is the one family whose row is words rather than a proper name, so it
-    // is the one looked up in the language files.
+    // `tray.metadata.icc` ("ICC Color Profile") is the one family whose label is translated;
+    // the other five are proper names used literally.
     append_labeled_item(
         menu,
         MF_STRING
@@ -1363,17 +1399,17 @@ pub(super) fn append_metadata_menu(parent: HMENU, settings: crate::formats::meta
     );
 }
 
-/// The `Video → Pin Mode → End of File` / `Audio → Pin Mode → End of File`
-/// submenu: the three things a pinned film or sound can do at the end of its file, with the
-/// one in force carrying its mark.
-///
-/// The three are one radio group rather than a switch over a list: exactly one of them is in
-/// force, and they are the three answers there are — the file left where it ended (`Pause`),
-/// the same file again (`Loop`), and the walk's next one (`Jump`, which the kind's own
-/// `Shuffle` row decides between the file beside it and a random one of the same kind). One
-/// builder serves both kinds because the two are the same question asked twice — once of the
-/// film's end and once of the sound's — and each range is what says which setting the click
-/// was meant for.
+/// `Preview Settings → Video → Pin Mode → End of File` and `Audio → Pin Mode → End of File`:
+/// what a pinned film or sound does at the end of its pass (`PinEndOfFile`).
+/// CONTRACT: one radio group over `PIN_END_OF_FILE_CHOICES` at `base + index`; the choice equal
+/// to `end_of_file` gets `CheckMenuRadioItem`, an unlisted value marks nothing. Labels from
+/// `end_of_file_label(choice, default)`; `(Default)` per kind's `DEFAULT_PIN_MODE_*_END_OF_FILE`
+/// (both `Loop`).
+/// The three answers: `Pause` holds at the start (film rewound to first frame; sound stopped at
+/// 0 with a play button), `Loop` replays the same file, `Continue` (label `Jump`) asks the pin's
+/// walk for its next file — filtered by the anchor's `PinNavFileTypes` and the kind's `Shuffle`
+/// row. One builder serves both kinds; `base` (`ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE` /
+/// `..._AUDIO_END_OF_FILE_BASE`) selects the setting on click (`set_pin_end_of_file`).
 pub(super) fn append_end_of_file_menu(
     parent: HMENU,
     base: u16,
@@ -1427,16 +1463,13 @@ pub(super) fn append_end_of_file_menu(
     );
 }
 
-/// The `Video → Pin Mode` / `Audio → Pin Mode` submenu: the rows that are a
-/// *pinned* preview's own — whether it holds what it is playing while it is minimized,
-/// whether its forward steps shuffle, and what its end of file does — with the sound's own
-/// seek row hung under it last. One builder serves both kinds because the two ask the same
-/// questions of a film and of a sound (see `append_pause_minimized_item`,
-/// `append_shuffle_item`, `append_end_of_file_menu` and `append_pin_seek_menu_renamed`).
-///
-/// The menu is handed back because the sound hangs one more row inside it: the caller that
-/// asked for the submenu is the one that knows whether there is a seek to put in it.
-#[allow(clippy::too_many_arguments)] // Each one is a row of the submenu, and a struct of them would be a type for one call.
+/// `Preview Settings → Video → Pin Mode` / `Audio → Pin Mode` submenu: the rows a pinned
+/// preview owns — `Pause on Minimize`, `Shuffle`, and the `End of File` submenu, in that order
+/// (`append_pause_minimized_item`, `append_shuffle_item`, `append_end_of_file_menu`).
+/// CONTRACT: returns the popup's `HMENU` after it is attached to `parent` (`None` if creating or
+/// attaching failed, in which case the guard drops and destroys it), so the audio caller can
+/// append the `Seek` and `Playlist` submenus into it; the video caller ignores the return.
+#[allow(clippy::too_many_arguments)] // One argument per row/setting (ids, state, defaults); a struct would exist only for this one call.
 pub(super) fn append_pin_mode_menu(
     parent: HMENU,
     pause_id: u16,
@@ -1462,8 +1495,8 @@ pub(super) fn append_pin_mode_menu(
     .then_some(menu)
 }
 
-/// What an end of file is called in the menu: the words the tray lists it under, with the way
-/// the setting starts at marked as the default.
+/// Label for one end-of-file choice: `tray.end_of_file.pause` ("Pause"), `.loop` ("Loop"),
+/// `.continue` ("Jump"), `(Default)` when `end_of_file == default`.
 pub(super) fn end_of_file_label(end_of_file: PinEndOfFile, default: PinEndOfFile) -> String {
     let label = match end_of_file {
         PinEndOfFile::Pause => crate::lang::tr!("tray.end_of_file.pause"),
@@ -1474,24 +1507,25 @@ pub(super) fn end_of_file_label(end_of_file: PinEndOfFile, default: PinEndOfFile
     default_label(&label, end_of_file == default)
 }
 
-/// The end of file an item of an `End of File` submenu stands for, by the position it was
-/// listed at. An id past the last choice the menu offered is one that is not there.
+/// Decode one `End of File` click: `index = cmd - base` into `PIN_END_OF_FILE_CHOICES`;
+/// `None` past the table end (no-op in `set_pin_end_of_file`,
+/// `src/shell/tray/commands/setters.rs`).
 pub(super) fn end_of_file_at(index: u16) -> Option<PinEndOfFile> {
     PIN_END_OF_FILE_CHOICES.get(index as usize).copied()
 }
 
-/// The `Explorer Poll` submenu — the loop's own tick: how often the
-/// app looks at the pointer's world while Explorer has focus, with the
-/// tick it is at marked.
+/// `Performance → Explorer Poll` submenu: the hook loop's tick rate while Explorer has focus
+/// (`tick_ms`, default `DEFAULT_TICK_MS` 15 ms, clamped 8..=1000; trades move latency against
+/// CPU). One item per `TICK_CHOICES_MS` entry, id `base + index`, labels from `tick_label`.
+/// CONTRACT: radio mark only when `tick_ms` is in the table; an unlisted value marks nothing.
 pub(super) fn append_tick_menu(parent: HMENU, title: &str, base: u16, tick_ms: u64) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the `Avoid` labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers the
+    // `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = TICK_CHOICES_MS
         .iter()
         .map(|tick| {
@@ -1513,8 +1547,8 @@ pub(super) fn append_tick_menu(parent: HMENU, title: &str, base: u16, tick_ms: u
         };
     }
 
-    // One of the rates is the setting, so one of them carries the radio mark; a tick the
-    // menu does not list is marked by nothing rather than by the nearest one.
+    // Radio mark only when `tick_ms` is in `TICK_CHOICES_MS`; an unlisted value marks nothing
+    // rather than the nearest rate.
     if let Some(index) = TICK_CHOICES_MS.iter().position(|tick| *tick == tick_ms) {
         let _ = unsafe {
             CheckMenuRadioItem(
@@ -1530,8 +1564,7 @@ pub(super) fn append_tick_menu(parent: HMENU, title: &str, base: u16, tick_ms: u
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// What a tick is called in the menu: the wait it stands for, in milliseconds, with the
-/// one the app starts at marked as the default.
+/// Label for one tick rate: `tray.ms` (`{value} ms`), `(Default)` when `tick_ms == DEFAULT_TICK_MS`.
 fn tick_label(tick_ms: u64) -> String {
     default_label(
         &crate::lang::trf!("tray.ms", value => tick_ms.to_string()),
@@ -1539,11 +1572,13 @@ fn tick_label(tick_ms: u64) -> String {
     )
 }
 
-/// One half of the `Background` submenu: the backdrops a preview can be drawn over,
-/// with the one that half is on marked and the one it starts at marked as the default.
-/// The halves list the same choices, which is why one builder is handed the base of the
-/// ids, the choices and the backdrop to mark rather than the items themselves — the
-/// texture's half excepted, which lists two of the four (see `DDS_BACKGROUND_CHOICES`).
+/// One kind's half of the `Background` submenu (`Image`, `Vector`, `HTML`, `Font`, `DDS`,
+/// `Design`; also used for `Image → Pin Mode → Zoom Background`): one item per `choices` entry,
+/// id `base + index`, label from `background_label(choice, default)`.
+/// CONTRACT: `choices` is per-half — `BACKGROUND_CHOICES` (4), `HTML_BACKGROUND_CHOICES` (3, no
+/// Transparent), `DDS_BACKGROUND_CHOICES` (2, Black/White), `ZOOM_BACKGROUND_CHOICES` (3, no
+/// Transparent). The item equal to `background` carries `MF_CHECKED | MF_RADIOCHECK`; an
+/// unlisted held value leaves nothing marked. `default` is that kind's `DEFAULT_*_BACKGROUND`.
 pub(super) fn append_background_menu(
     parent: HMENU,
     title: &str,
@@ -1557,9 +1592,8 @@ pub(super) fn append_background_menu(
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the cache labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers the
+    // `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = choices
         .iter()
         .map(|choice| {
@@ -1590,10 +1624,11 @@ pub(super) fn append_background_menu(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// What a backdrop is called in the menu: the spelling `config.ini` uses, capitalized, with
-/// the one the setting starts at marked as the default. Which of the four a setting starts
-/// at is the setting's own — a picture's is the squares, a specimen's is white — which is why
-/// the one to mark is handed in rather than written into the words.
+/// Label for one backdrop choice: `tray.background.{transparent,black,white,checkerboard}`
+/// ("Transparent", "Black", "White", "Checkerboard" — the `config.ini` spellings capitalized),
+/// `(Default)` when `background == default`.
+/// CONTRACT: `default` is the kind's own `DEFAULT_*_BACKGROUND` (Image/Vector/Design
+/// `Checkerboard`; HTML/Font/DDS `White`; Zoom `Black`), passed in rather than baked in.
 pub(super) fn background_label(
     background: TransparentBackground,
     default: TransparentBackground,
@@ -1608,44 +1643,40 @@ pub(super) fn background_label(
     default_label(&label, background == default)
 }
 
-/// The backdrop an item of the `Background` submenu stands for, by the position it
-/// was listed at. An id past the last choice the menu offered is one that is not
-/// there.
+/// Decode the shared `Background` click (`index = cmd - base`) into `BACKGROUND_CHOICES`;
+/// `None` past the table end (no-op in `src/shell/tray/commands/setters.rs`). Used by the four
+/// halves that offer all four choices (Image, Vector, Font, Design).
 pub(super) fn background_at(index: u16) -> Option<TransparentBackground> {
     BACKGROUND_CHOICES.get(index as usize).copied()
 }
 
-/// And the same for an item of the texture's half, which is the one half that offers two
-/// backdrops of the four rather than all of them.
+/// Decode a `Background → DDS` click into `DDS_BACKGROUND_CHOICES` (Black, White only);
+/// `None` past the table end.
 pub(super) fn dds_background_at(index: u16) -> Option<TransparentBackground> {
     DDS_BACKGROUND_CHOICES.get(index as usize).copied()
 }
 
-/// And the same for an item of a page's half, which is the one half that offers three
-/// backdrops of the four — everything but the transparency a page is not drawn over.
+/// Decode a `Background → HTML` click into `HTML_BACKGROUND_CHOICES` (White, Black,
+/// Checkerboard — no Transparent; a page is never drawn over transparency); `None` past the end.
 pub(super) fn html_background_at(index: u16) -> Option<TransparentBackground> {
     HTML_BACKGROUND_CHOICES.get(index as usize).copied()
 }
 
-/// And the same for an item of the zoom's half, which offers the three backdrops that fill
-/// a band beside a picture and leaves the one that would not: the band is filled by the
-/// window rather than looked through, since the window is layered and hit-tested by the
-/// shape of its pixels (see `ZOOM_BACKGROUND_CHOICES`).
+/// Decode a `Zoom Background` click into `ZOOM_BACKGROUND_CHOICES` (Black, White, Checkerboard
+/// — no Transparent: the band is filled by the window rather than looked through, since the
+/// window is layered and hit-tested by the shape of its pixels); `None` past the table end.
 pub(super) fn zoom_background_at(index: u16) -> Option<TransparentBackground> {
     ZOOM_BACKGROUND_CHOICES.get(index as usize).copied()
 }
 
-/// One of the display-share submenus — `Vector`, `Text`, `Ebook`,
-/// `Document`, `Font` and `Design`: the shares of the display a
-/// document is drawn at, with the one the setting is on marked, and
-/// nothing marked for a share the menu does not offer — which is what
-/// a hand-edited `config.ini` can ask for. `default` says which of the
-/// shares this setting starts at, so the one it names is the one the
-/// label marks.
-///
-/// Each opens with the `By Screen` row between separators, because
-/// the first thing a reader of the submenu is told is what the
-/// shares below are of.
+/// Display-share submenu builder for `Scaling → Vector`, `Text`, `Ebook`, `Document`, `Font`,
+/// `Design` and `3D`: shares of the display room the page/scene is laid out in
+/// (`DOCUMENT_SCALE_CHOICES`: `FitToScreen`, then `Percent(75/50/25/10)`).
+/// ORDER: opens with `append_by_screen_info_row` (greyed id-0 `By Screen` row between
+/// separators), then one row per choice at `base + index`, `MF_CHECKED | MF_RADIOCHECK` on the
+/// choice equal to `scale`, labels from `document_scale_label(choice, default)` (`(Default)` on
+/// `default`: all `FitToScreen` except Font `Percent(50)`).
+/// CONTRACT: a held share not in the table leaves nothing marked (hand-edited `config.ini`).
 pub(super) fn append_document_scale_menu(
     parent: HMENU,
     title: &str,
@@ -1660,9 +1691,8 @@ pub(super) fn append_document_scale_menu(
 
     append_by_screen_info_row(menu);
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the cache labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers
+    // the `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = DOCUMENT_SCALE_CHOICES
         .iter()
         .map(|choice| {
@@ -1693,12 +1723,11 @@ pub(super) fn append_document_scale_menu(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// The `By Screen` row a display-share submenu opens with, with a separator
-/// above it and another under it: what the shares below are of, rather than a
-/// share itself. The row names a group rather than offering anything, so it is
-/// greyed and given no id at all — a click on it lands on command 0, which the
-/// window proc ignores (see `append_codecs_menu` for the same id-less treatment
-/// the other way round, where an inert row is left normal-looking).
+/// `By Screen` group row opening `Scaling -> Image/Video/Animated/Audio` and the
+/// document-scale submenus, bracketed by separators: names a group, offers nothing.
+/// CONTRACT: `MF_GRAYED`, id 0 — a click reports command 0, ignored by the `WM_COMMAND`
+/// `_ => {}` arm (`src/shell/tray/event_loop.rs`). Same id-0 trick as `append_codecs_menu`'s
+/// normal-looking present rows, but visibly greyed here.
 fn append_by_screen_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
@@ -1712,12 +1741,10 @@ fn append_by_screen_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 }
 
-/// The `By Own Size` row a bitmap's submenu puts its own-size shares
-/// under, with a separator above it and another below: the shares
-/// that follow are of a bitmap's own size rather than of the display,
-/// and the row names the basis the same way `By Screen` names the one
-/// above. It is greyed and carries no command either, for the same
-/// reason (see `append_by_screen_info_row`).
+/// `By Own Size` group row, inserted before the first `PreviewScale::Percent` choice of
+/// `BITMAP_SCALE_CHOICES` (`append_bitmap_scale_menu`), bracketed by separators: the shares
+/// below are of the bitmap's own pixels rather than of the display.
+/// CONTRACT: `MF_GRAYED`, id 0; same no-command treatment as `append_by_screen_info_row`.
 fn append_by_own_size_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 
@@ -1731,21 +1758,14 @@ fn append_by_own_size_info_row(menu: HMENU) {
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
 }
 
-/// The `Image`, `Video` and `Animated` submenus: the shares a
-/// bitmap — a picture, a video's first frame and the player window
-/// over it, or a frame that moves — is drawn at, with the one the
-/// setting is on marked and nothing marked for a share the menu does
-/// not offer, which is what a hand-edited `config.ini` can ask for.
-/// One builder serves all three because the three are the same
-/// question asked of three kinds of file: the shares are one list,
-/// the labels are one function, and what differs is only which
-/// setting the submenu writes and the id its items carry.
+/// `Scaling -> Image/Video/Animated` submenu builder: marks the share the setting is on and
+/// leaves nothing marked for a value not in `BITMAP_SCALE_CHOICES` (hand-edited `config.ini`).
+/// `default` is the setting's `DEFAULT_*` constant; its label carries `(Default)`.
 ///
-/// The shares are of two bases, and the submenu says which is which
-/// around the items themselves: the shares of the display's fitted
-/// size open it, under a `By Screen` row, and the shares of a
-/// bitmap's own size close it, under a `By Own Size` row, each row
-/// bracketed by separators.
+/// ORDER: `By Screen` row, then `BITMAP_SCALE_CHOICES` in table order with a `By Own Size` row
+/// inserted before the first `Percent` choice. Ids are `base + index` for every choice (both
+/// info rows carry id 0); `CheckMenuRadioItem` spans `base..=base + len - 1`, so the groups
+/// share one id run. Click -> `bitmap_scale_at` (`src/shell/tray/commands/setters.rs`).
 pub(super) fn append_bitmap_scale_menu(
     parent: HMENU,
     title: &str,
@@ -1760,17 +1780,15 @@ pub(super) fn append_bitmap_scale_menu(
 
     append_by_screen_info_row(menu);
 
-    // Where the own-size group begins: the first share of a size of
-    // the file's own, which is the boundary the `By Own Size` row and
-    // the separators around it stand at.
+    // First `Percent` choice = start of the own-size group; `By Own Size` row is inserted
+    // before it. `FitToScreen`/`FitToScreenReduced` entries above it are display-room shares.
     let own_size_begin = BITMAP_SCALE_CHOICES
         .iter()
         .position(|choice| matches!(choice, PreviewScale::Percent(_)))
         .unwrap_or(BITMAP_SCALE_CHOICES.len());
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the cache labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers
+    // the `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = BITMAP_SCALE_CHOICES
         .iter()
         .map(|choice| {
@@ -1796,10 +1814,9 @@ pub(super) fn append_bitmap_scale_menu(
         };
     }
 
-    // One of the shares is the setting, so one of them carries the radio mark; a
-    // share the menu does not list is marked by nothing rather than by the wrong
-    // one. The mark is over the ids the items carry, which are one run of the
-    // base however the two groups and their rows are interleaved.
+    // `CheckMenuRadioItem` over the whole id run `base..=base + len - 1`; a setting value not
+    // in the table leaves nothing marked rather than marking the nearest share. Ids stay
+    // contiguous across the `By Own Size` row because info rows take id 0, not an index.
     if let Some(index) = BITMAP_SCALE_CHOICES
         .iter()
         .position(|choice| *choice == scale)
@@ -1818,14 +1835,11 @@ pub(super) fn append_bitmap_scale_menu(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// The `Audio` submenu under `Scaling`: the shares of the display a sound's card is
-/// laid out over, with the one the setting is on marked, and nothing marked
-/// for a share the menu does not offer — which is what a hand-edited
-/// `config.ini` can ask for. The shares are of the display rather than of a
-/// size of the file's own, because a card holds nothing of the sound to take
-/// a share of — what it holds is laid out over the room it is given — so the
-/// labels are the document scale's, which name the same question, and the
-/// submenu opens with the `By Screen` row, between separators, like those do.
+/// `Scaling -> Audio` submenu: shares of the display room a sound's card is laid out over
+/// (`src/ui/preview_window/dimensions.rs::audio_box_room`), not of the file's own size.
+/// Shares come from `AUDIO_SCALE_CHOICES` (all `Percent`), labels from `document_scale_label`;
+/// the checked share is `MF_CHECKED | MF_RADIOCHECK`, and a value outside the table leaves
+/// nothing marked (hand-edited `config.ini`). Opens with the `By Screen` row.
 pub(super) fn append_audio_scale_menu(
     parent: HMENU,
     title: &str,
@@ -1840,9 +1854,8 @@ pub(super) fn append_audio_scale_menu(
 
     append_by_screen_info_row(menu);
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the cache labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers
+    // the `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = AUDIO_SCALE_CHOICES
         .iter()
         .map(|choice| {
@@ -1873,12 +1886,10 @@ pub(super) fn append_audio_scale_menu(
     let _ = append_translated_submenu(parent, MF_STRING, menu_guard, title);
 }
 
-/// What a share a bitmap is drawn at is called in the menu: the
-/// percentage itself, with the one the setting starts at marked as
-/// the default. Both bases name a share by the same number — the
-/// `By Screen` and `By Own Size` rows say which basis it is of — and
-/// taking the whole of either is not a percentage, so it is named
-/// for what it does.
+/// Label for one `BITMAP_SCALE_CHOICES` share.
+/// CONTRACT: `FitToScreenReduced(n) | Percent(n)` -> `tray.percent` (`{n}%`); the `By Screen`
+/// / `By Own Size` group rows state the basis. `FitToScreen` -> `tray.scale.fit`.
+/// Marks `(Default)` when `scale == default` (`default_label`).
 pub(super) fn bitmap_scale_label(scale: PreviewScale, default: PreviewScale) -> String {
     let label = match scale {
         PreviewScale::FitToScreenReduced(percent) | PreviewScale::Percent(percent) => {
@@ -1890,9 +1901,10 @@ pub(super) fn bitmap_scale_label(scale: PreviewScale, default: PreviewScale) -> 
     default_label(&label, scale == default)
 }
 
-/// What a share of the display is called in the menu: the percentage itself, with the
-/// one the setting starts at marked as the default. The whole room is not a percentage
-/// of it, so it is named for what it is.
+/// Label for one `DOCUMENT_SCALE_CHOICES` share: `Percent(n)` -> `tray.percent` (`{n}%`),
+/// anything else -> `tray.scale.fit` (`Fit to Screen`); `(Default)` when `scale == default`.
+/// GOTCHA: the `_` arm also maps `FitToScreenReduced` to `Fit to Screen`; `DOCUMENT_SCALE_CHOICES`
+/// never contains it (`AUDIO_SCALE_CHOICES` reuses this fn and is all `Percent`).
 pub(super) fn document_scale_label(scale: PreviewScale, default: PreviewScale) -> String {
     let label = match scale {
         PreviewScale::Percent(percent) => {
@@ -1904,25 +1916,31 @@ pub(super) fn document_scale_label(scale: PreviewScale, default: PreviewScale) -
     default_label(&label, scale == default)
 }
 
-/// The share of the display an item of a `… Scaling` submenu stands for, by the
-/// position it was listed at. An id past the last choice the menu offered is one that
-/// is not there.
+/// Share at `index` in `DOCUMENT_SCALE_CHOICES`; `None` past the table (an id the menu never
+/// offered). Click target of `Scaling -> Vector/Text/Ebook/Document/Font/Design/3D` via
+/// `set_vector_scale`, `set_text_scale`, `set_ebook_scale`, `set_document_scale`,
+/// `set_font_scale`, `set_design_scale`, `set_model_scale`
+/// (`src/shell/tray/commands/setters.rs`).
 pub(super) fn document_scale_at(index: u16) -> Option<PreviewScale> {
     DOCUMENT_SCALE_CHOICES.get(index as usize).copied()
 }
 
-/// The share of the display an item of the `Audio` submenu stands
-/// for, by the position it was listed at — the share a sound's card is laid
-/// out over. An id past the last choice the menu offered is one that is not
-/// there.
+/// Share at `index` in `AUDIO_SCALE_CHOICES`; `None` past the table. Click target of
+/// `Scaling -> Audio` (`src/shell/tray/commands/setters.rs::set_audio_scale`).
 pub(super) fn audio_scale_at(index: u16) -> Option<PreviewScale> {
     AUDIO_SCALE_CHOICES.get(index as usize).copied()
 }
 
-/// The `Engine → Video Engine` submenu: the `Fallback` switch at the
-/// top, then the engines it decides between. An engine this machine
-/// does not have is greyed, since there is nothing there to choose;
-/// `Best` is the default and carries the mark.
+/// `Engine -> Video Engine` submenu: `Fallback` checkbox first, separator, then
+/// `VIDEO_ENGINE_CHOICES` (`Best`, `MPV`, `FFmpeg`, `Native`, `Hybrid`).
+///
+/// CONTRACT: `Best`/`Native` flat rows are always enabled; `Hybrid` is greyed unless `ffplay`
+/// is available (`src/config/config/setting_types.rs::VideoEngine::installed_in`).
+/// `MPV`/`FFmpeg` always open path submenus and are never greyed (`append_video_path_menu`).
+/// GOTCHA: `(Default)` is in the label (`DEFAULT_VIDEO_ENGINE = Best`); the radio bullet marks
+/// `snap.video_engine` on flat rows only, while a popup engine bullets its active path row
+/// inside its submenu. `Fallback` = `video_engine_fallback`, default `true`: a named engine
+/// falls through to the others (`src/ui/preview_window/video_hw.rs::resolve_video_engine`).
 pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.video_engine;
     let fallback = snap.video_engine_fallback;
@@ -1942,19 +1960,17 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
 
     for (index, engine) in VIDEO_ENGINE_CHOICES.iter().enumerate() {
         match engine {
-            // MPV and FFmpeg are popups, like the Office engines with a program of their
-            // own: each is one player among however many this machine has, plus one picked
-            // in a file dialog, and that choice is made under its name (see
-            // `append_video_path_menu`). Their parent rows are plain — a bullet cannot
-            // cross from a submenu to its parent — and never greyed, because the picker
-            // that could give them a program stays reachable where detection found none.
+            // MPV/FFmpeg are popups like the Office path engines: detected installs plus a
+            // picker row, under the engine's own name (`append_video_path_menu`). Parent row is
+            // plain (no radio bullet crosses submenu -> parent) and never greyed, so the picker
+            // stays reachable when detection found nothing.
             VideoEngine::Mpv | VideoEngine::Ffmpeg => {
                 append_video_path_menu(menu, snap, *engine);
             }
             _ => {
-                // A flat row is greyed for an engine this machine has not got: `Best` and
-                // `Native` are always here, and `Hybrid` needs `ffplay` (see
-                // `VideoEngine::installed_in`).
+                // Flat row greyed when the engine is absent: `Best`/`Native` are always
+                // present; `Hybrid` needs `ffplay`
+                // (`src/config/config/setting_types.rs::VideoEngine::installed_in`).
                 let unavailable = !engine.installed_in(snap);
 
                 append_labeled_item(
@@ -1967,10 +1983,10 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
         }
     }
 
-    // The bullet at this level, where the engine in force is a flat row: a popup engine's
-    // bullet sits on its active path row instead, and the flat rows carry none (see
-    // `append_office_engine_menu`, which puts the same mark the same way). Each flat row
-    // is marked on its own, there being no contiguous range of them to mark at once.
+    // Radio bullet at this level only for a flat `snap.video_engine`; when a popup engine is
+    // in force every flat row is explicitly unchecked (its bullet lives on the active path row
+    // inside its submenu). Marked one id at a time (`CheckMenuRadioItem(id, id, id)`): the flat
+    // rows are not contiguous in `VIDEO_ENGINE_CHOICES` (MPV/FFmpeg sit between them).
     for (index, engine) in VIDEO_ENGINE_CHOICES.iter().enumerate() {
         if matches!(engine, VideoEngine::Mpv | VideoEngine::Ffmpeg) {
             continue;
@@ -1993,7 +2009,8 @@ pub(super) fn append_video_engine_menu(parent: HMENU, snap: &AppConfig) {
     );
 }
 
-/// What an engine row is called: the engine's name, with the one the app starts at marked.
+/// Engine row label: the `VideoEngine` name, `(Default)` on `DEFAULT_VIDEO_ENGINE` (`Best`)
+/// via `default_label`.
 pub(super) fn video_engine_label(engine: VideoEngine) -> String {
     let label = match engine {
         VideoEngine::Best => crate::lang::tr!("tray.video_engine.best"),
@@ -2005,19 +2022,21 @@ pub(super) fn video_engine_label(engine: VideoEngine) -> String {
     default_label(&label, engine == DEFAULT_VIDEO_ENGINE)
 }
 
-/// One video engine with programs of its own: the engine itself, and under it where its
-/// program comes from — every installation detected on this machine, and the one the user
-/// points at.
+/// Popup submenu for one video engine with programs of its own (`Mpv` or `Ffmpeg` only; any
+/// other engine returns with no submenu appended). Rows: detected installs, then picker; a
+/// greyed `Not detected` row takes `base` when there are none.
 ///
-/// MPV is one program, so its rows are `mpv.exe` paths. FFmpeg is three programs in one
-/// folder, so its rows are folders written as the `ffplay.exe` that stands for each one;
-/// its picker takes any of the three as the pointer and keeps the folder's `ffplay.exe`
-/// (see `codecs::ffmpeg_installation_of`).
+/// MPV rows are `mpv.exe` paths (`src/formats/codecs.rs::mpv_installs`); FFmpeg rows are
+/// `ffplay.exe` paths, one per folder (`src/formats/codecs.rs::ffmpeg_installs`). The FFmpeg
+/// picker accepts any of `ffmpeg.exe`/`ffplay.exe`/`ffprobe.exe` and stores the folder's
+/// `ffplay.exe` (`src/formats/codecs.rs::ffmpeg_installation_of`); incomplete folders are
+/// rejected with a dialog.
 ///
-/// The parent row is plain, for the reason the Office popup engines' are: the bullet for
-/// the engine in force sits on its active path row below, and only there. Picking either a
-/// detected row or the picker also makes this engine the one films are asked of, the way
-/// picking an Office path row makes that engine the one documents are asked of.
+/// CONTRACT: parent row is plain (no bullet, never greyed); when `snap.video_engine == engine`
+/// the radio bullet goes on the in-use row from `video_path_items` (if any). Picking a detected
+/// row or the picker sets `video_engine = engine` as well as the path
+/// (`src/shell/tray/commands/setters.rs::{set_mpv_path, browse_mpv_path, set_ffmpeg_path,
+/// browse_ffmpeg_path}`).
 fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) {
     let installs = match engine {
         VideoEngine::Mpv => codecs::mpv_installs(),
@@ -2045,10 +2064,9 @@ fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) 
 
     let items = video_path_items(&installs, chosen_text, in_use.as_deref());
 
-    // With nothing detected the first row says so, greyed, and the picker follows it: the
-    // two rows are the `Not detected` row and the picker the Office engines have, with the
-    // picker never greyed — pointing at a program that is there is what gives an
-    // undetected engine a program to run.
+    // No installs -> greyed `Not detected` row at `base`, picker at `base + 1`
+    // (`video_path_row_offset`). Picker rows are always `MF_STRING` (never greyed): pointing at
+    // a program that exists is how an undetected engine gets one to run.
     let not_detected = crate::lang::tr!("tray.not_detected");
     let mut rows: Vec<(u16, &str, MENU_ITEM_FLAGS)> = Vec::new();
     if installs.is_empty() {
@@ -2062,9 +2080,9 @@ fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) 
         append_labeled_item(menu, *flags, *id, label);
     }
 
-    // The only bullet in this engine's submenu, and only when it is the engine in force:
-    // on the row naming the program in use — its detected installation, or the picked one
-    // where detection does not know it.
+    // Only when this engine is in force: radio range over all item ids, marked on the row
+    // `video_path_items` computed as in use (detected install, or picked path outside
+    // detection). With no marked row nothing is checked.
     if snap.video_engine == engine {
         if let Some(index) = items.iter().position(|(_, marked)| *marked) {
             let id = base + video_path_row_offset(installs.len(), index) as u16;
@@ -2083,22 +2101,26 @@ fn append_video_path_menu(parent: HMENU, snap: &AppConfig, engine: VideoEngine) 
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
 
-/// The command offset of a path submenu's `index`-th item, where the submenu has
-/// `installs` detected rows: past a `Not detected` row where there is nothing detected,
-/// at the item's own position otherwise. The picker is the last item either way, and a
-/// click is resolved against this same offset (see `event_loop`).
+/// Command offset of item `index` in an MPV/FFmpeg path submenu with `installs` detected
+/// rows: `index` normally, `index + 1` when `installs == 0` (a greyed `Not detected` row takes
+/// `base`). The picker is the last item (`index == installs`).
+/// INVARIANT: `append_video_path_menu` assigns ids with this offset and the
+/// `ID_TRAY_MPV_BASE`/`ID_TRAY_FFMPEG_PATH_BASE` arms in `src/shell/tray/event_loop.rs` decode
+/// clicks the same way; both sides must re-enumerate the same install list
+/// (`src/formats/codecs.rs::{mpv_installs, ffmpeg_installs}`).
 pub(super) fn video_path_row_offset(installs: usize, index: usize) -> usize {
     index + usize::from(installs == 0)
 }
 
-/// What a video engine's path submenu lists: one item per detected installation, in the
-/// order they were found, and the picker last — `(…)` until a program outside detection is
-/// pointed at, and that path after, shortened from the front like the Office engines'.
+/// Items of an MPV/FFmpeg path submenu: `(label, in_use)` per detected install in `installs`
+/// order, then the picker. Picker label is `(…)` unless `chosen` is a path outside `installs`,
+/// in which case it is `path_row_label(chosen, OFFICE_LABEL_BUDGET)`.
 ///
-/// The second value of each item is whether it is the one in use: a detected row where the
-/// resolution lands on an installation, the picker where it lands on a path detection does
-/// not know — which is how a picked install (a value detection also finds) still marks its
-/// detected row rather than the picker. With no installations the picker is the only item.
+/// CONTRACT: `in_use` is true for each detected row whose path equals `in_use` (MPV installs
+/// are not deduplicated, so a repeated path can mark more than one row); a detected install
+/// marks its detected row even when `chosen` names that same install; a path matching no
+/// install marks only the picker. With empty `installs` the picker is the only item (label
+/// `(…)` unless `chosen` is non-empty).
 pub(super) fn video_path_items(
     installs: &[PathBuf],
     chosen: &str,
@@ -2133,19 +2155,20 @@ pub(super) fn video_path_items(
     items
 }
 
-/// The `Engine → Office Engine` submenu: which engine an Office document's page is asked of,
-/// with the setting's own choice marked.
+/// `Engine -> Office Engine` submenu: every engine choice listed whether installed or not,
+/// with `snap.office_engine` marked.
 ///
-/// Every engine is listed, whether this machine has it or not. Microsoft Office is a flat
-/// row: it is reached through its own registration, so there is no program to point at.
-/// LibreOffice and ONLYOFFICE are popups instead, because each has a choice of its own
-/// under it: which program it runs, the one found on this machine or one the user points
-/// at. ArtCraft is a popup of its own below them (`append_artcraft_menu`), whose `Enabled`
-/// row carries its bullet inside the submenu. A Windows radio bullet cannot cross from a
-/// submenu to its parent row, so a popup engine carries no bullet of its own: when one is
-/// the engine, the bullet is on neither flat row and the single bullet sits on its active
-/// path row below, and an engine that is not in force has no bullet on either of its path
-/// rows at all (see `append_office_path_menu`).
+/// Rows: `MicrosoftOffice` flat row (`(Default)` from `DEFAULT_OFFICE_ENGINE`; greyed when none
+/// of Word/Excel/PowerPoint is registered, `OfficeEngine::installed_in`); popups for
+/// `LibreOffice` and `ONLYOFFICE` (`OFFICE_PATH_ENGINES` -> `append_office_path_menu`);
+/// `ArtCraft` popup (`append_artcraft_menu`); separator; `Fallback` submenu
+/// (`append_office_fallback_menu`).
+///
+/// GOTCHA: a Windows radio bullet cannot cross from a submenu to its parent row, so popup
+/// engine parent rows carry no bullet. When a popup engine is in force the bullet sits inside
+/// its submenu: on the active path row for LibreOffice/ONLYOFFICE
+/// (`append_office_path_menu`), on the `Enabled` row for ArtCraft (`append_artcraft_menu`).
+/// A popup engine not in force has no bullet on either path row.
 pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     let selected = snap.office_engine;
 
@@ -2158,10 +2181,10 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         OfficeEngine::MicrosoftOffice.label(),
         DEFAULT_OFFICE_ENGINE == OfficeEngine::MicrosoftOffice,
     );
-    // Greyed where none of the three applications is registered: a flat row with no program
-    // to point at has nowhere else to go, and there is nothing there to choose. The popup
-    // engines below are greyed row by row instead (see `append_office_path_menu`), so the
-    // picker that could still give one a program stays reachable.
+    // Greyed when none of Word/Excel/PowerPoint is registered (`any_app_installed` via
+    // `OfficeEngine::installed_in`, `src/formats/office_formats.rs`): a flat row has no picker
+    // to fall back on. Popup engines grey individual rows instead and keep their pickers
+    // enabled (`append_office_path_menu`, `append_artcraft_path_menu`).
     append_labeled_item(
         office_menu,
         MF_STRING
@@ -2191,8 +2214,8 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
             )
         };
     } else {
-        // A popup engine is the engine: no bullet at this level, because the one bullet
-        // sits on its active path row (see `append_office_path_menu`).
+        // Popup engine in force: no bullet on the flat row; the single bullet is inside the
+        // popup — active path row (`append_office_path_menu`) or ArtCraft's `Enabled` row.
         let _ = unsafe {
             CheckMenuItem(
                 office_menu,
@@ -2202,8 +2225,8 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
         };
     }
 
-    // What is asked when the engine above cannot read the document at all: a choice of its
-    // own, below the engines rather than among them.
+    // `office_fallback`: engine asked when the chosen engine cannot read the document at all
+    // (`src/formats/office_formats.rs::engine_chain`); below a separator, after the engines.
     let _ = unsafe { AppendMenuW(office_menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     append_office_fallback_menu(office_menu, snap);
 
@@ -2215,11 +2238,13 @@ pub(super) fn append_office_engine_menu(parent: HMENU, snap: &AppConfig) {
     );
 }
 
-/// The `Fallback` submenu: which engine is asked when the chosen one cannot read a document.
+/// `Engine -> Office Engine -> Fallback` submenu: engine asked when `office_engine` cannot
+/// read a document at all (not when it reads and then fails to render). Lists
+/// `OFFICE_FALLBACK_CHOICES`, radio-checked when `snap.office_fallback` is in the table.
 ///
-/// It is the only row of the Office Engine submenu that is not an engine in its own right, and
-/// it is listed below a separator for that reason. `Best` is the app's own walk of the engines
-/// this machine has; a named one is that engine alone (see `office_formats::engine_chain`).
+/// `Best` walks installed engines in app order; a named choice adds only its engine
+/// (`src/formats/office_formats.rs::engine_chain`; `ArtCraft` expands per family in
+/// `for_document`). Listed below a separator in the parent because it is not an engine choice.
 fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -2227,9 +2252,9 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
     let menu = menu_guard.handle();
 
     for (index, fallback) in OFFICE_FALLBACK_CHOICES.iter().enumerate() {
-        // A named fallback naming an engine that is not here is greyed, there being nothing
-        // there to fall back to; `Best` is the walk of what is here and is never greyed
-        // (see `append_video_engine_menu`, which greys its rows the same way).
+        // Named fallback whose engine is not installed is greyed (`OfficeFallback::engine` ->
+        // `installed_in`); `Best` (`engine() == None`) is never greyed. Same availability
+        // grey-out as `append_video_engine_menu`'s flat rows.
         let unavailable = fallback
             .engine()
             .is_some_and(|engine| !engine.installed_in(snap));
@@ -2264,8 +2289,9 @@ fn append_office_fallback_menu(parent: HMENU, snap: &AppConfig) {
     );
 }
 
-/// What a fallback choice is called in the menu: `Best` is words and so looks them up, while a
-/// named engine is its own name in every language.
+/// Fallback row label: `Best` -> translated `tray.best`; named choices ->
+/// `OfficeFallback::label` (`src/config/config/setting_types.rs`), an untranslated product
+/// name.
 fn office_fallback_label(fallback: OfficeFallback) -> String {
     match fallback {
         OfficeFallback::Best => crate::lang::tr!("tray.best"),
@@ -2273,19 +2299,20 @@ fn office_fallback_label(fallback: OfficeFallback) -> String {
     }
 }
 
-/// One Office engine with a program of its own: the engine itself, and under it where that
-/// program comes from — LibreOffice's `soffice.exe` and ONLYOFFICE's alike.
+/// Popup submenu for one Office engine with its own program (`LibreOffice` -> `soffice.exe`,
+/// `OnlyOffice` -> `docbuilder.exe`; rows from `OFFICE_PATH_ENGINES`). Two rows: detected
+/// program (offset 0) and picker/manual path (offset 1) — `OFFICE_PATH_ITEMS` per engine.
 ///
-/// The parent row is plain — no bullet, no glyph in its label — because a bullet cannot cross
-/// from these rows to it. The bullet is here instead, and only where this engine is the one
-/// in force: on the row naming the program it runs, the detected one or the pointed-at one.
-/// An engine that is not in force has no bullet on either row, whatever path it would use
-/// were it picked. Each row is written as the path it is, shortened from the front the way
-/// the `MPV` row's installs are. The detected row is greyed where nothing was detected —
-/// there is no detected program to choose — and the picker row is always enabled: a machine
-/// that has never had the engine in the folders detection searches can still be pointed at
-/// one, and picking a program that is there is what gives the engine a program to run.
-/// Picking either row also makes this engine the one Office documents are asked of.
+/// CONTRACT: parent row is plain (no bullet: radio bullets cannot cross submenu -> parent).
+/// When `snap.office_engine == engine`, `CheckMenuRadioItem(base..=base + 1)` marks the manual
+/// row if `manual` (config path trimmed, non-empty, `is_file()`), else the detected row — even
+/// when that row is the greyed `Not detected` row. When this engine is not in force both rows
+/// are explicitly unchecked.
+///
+/// Detected row is greyed when `detected_program()` found nothing; picker row is always
+/// `MF_STRING`: it shows `tray.office_path.none` (`(…)`) while the config path is empty and
+/// `path_row_label` otherwise. Picking either row sets `office_engine = engine` too, plus
+/// `StopEngines` (`src/shell/tray/commands/setters.rs::set_office_engine_path`).
 fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -2307,8 +2334,9 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
         _ => "",
     };
 
-    // The pointed-at program is marked only while it is still there: a path that has gone
-    // is not the one run, and what is installed answers instead (see `program_in`).
+    // Picker row is marked only while the configured path is an existing file; a stale path
+    // is not run, detection answers instead (`src/engines/libreoffice_render.rs::program_in`,
+    // `src/engines/cli_office_render.rs::program_in`).
     let manual = !manual_path.is_empty() && Path::new(manual_path).is_file();
 
     let detected = match engine {
@@ -2325,14 +2353,14 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
         path_row_label(Path::new(manual_path), OFFICE_LABEL_BUDGET)
     };
 
-    // The manual row says nothing yet: `(…)` until a program is pointed at, and the pointed-at
-    // path after, shortened from the front like the detected row's. It is never greyed —
-    // choosing a program that is there is what gives an engine this machine has not detected
-    // a program to run, the portable copy being the case detection cannot see — and the dialog
-    // behind it can only hand back a program that exists, so picking it can never make the
-    // engine a choice naming nothing. The detected row is greyed where nothing was detected:
-    // picking it would make this engine the one in force with no program to run, which is the
-    // choice a reload puts right (see `office_formats::reset_unavailable_choices`).
+    // Manual/picker row is never greyed: pointing at an existing program gives an undetected
+    // engine one to run (e.g. a portable copy outside detection's folders), and the picker
+    // dialog uses `OFN_FILEMUSTEXIST`
+    // (`src/shell/tray/commands/setters.rs::pick_program_file`), so the returned path exists.
+    // Label is `(…)` while `*_path` is empty, else the shortened path (a stale path still shows,
+    // but `manual` above stays false). Detected row is greyed when nothing was detected:
+    // picking it would put an engine with no program in force; the next load/reload resets
+    // that choice (`src/formats/office_formats.rs::reset_unavailable_choices`).
     append_labeled_item(
         menu,
         MF_STRING
@@ -2346,9 +2374,9 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
     );
     append_labeled_item(menu, MF_STRING, base + 1, &manual_label);
 
-    // The only bullet in this engine's submenu, and only when it is the engine in force:
-    // the bullet on the active path row is what says the engine is on, there being no
-    // bullet its parent row can carry. Another engine's submenu stays bulletless.
+    // Bullet appears only when this engine is in force (its parent row cannot carry one):
+    // manual row if `manual`, else detected row — `base` is marked even when it shows a
+    // greyed `Not detected`. Another engine's submenu stays bulletless.
     if snap.office_engine == engine {
         let chosen = if manual { base + 1 } else { base };
         let _ = unsafe {
@@ -2375,19 +2403,19 @@ fn append_office_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
 
-/// The ArtCraft trio under one name: the `Enabled` row that chooses the trio as the
-/// Office engine, and under it each member's own two path rows.
+/// `Engine -> Office Engine -> ArtCraft` popup: `Enabled` row (`ID_TRAY_ARTCRAFT_ENABLED`)
+/// selecting the trio as Office engine, separator, then each `ART_CRAFT_ENGINES` member's
+/// two path rows (`append_artcraft_path_menu`).
 ///
-/// `Enabled` is a bullet, not a switch of its own: it is checked exactly while ArtCraft
-/// is the engine in force, clicking it makes ArtCraft the engine, and the only way the
-/// bullet leaves it is choosing another engine in the menu above — there is no per-engine
-/// on/off beside the choice itself, for this engine any more than for the others. The
-/// member rows under it only say which program that member runs (see
-/// `append_artcraft_path_menu`); picking one never makes the trio the engine.
+/// CONTRACT: `Enabled` is checked (`CheckMenuItem` `MF_CHECKED`, a checkmark — Windows radio
+/// bullets cannot cross into a submenu) exactly while `snap.office_engine == ArtCraft`;
+/// clicking it runs `set_office_engine(ArtCraft)` (`src/shell/tray/event_loop.rs`). It loses
+/// the check only when another engine is chosen in the parent menu; there is no per-engine
+/// on/off. Member rows only choose that member's program (`set_artcraft_engine_path` never
+/// changes `office_engine`).
 ///
-/// The row is greyed where no member's program is here at all: there is nothing to
-/// enable. The pickers under it stay reachable either way, the way every engine's does,
-/// because pointing one at a program is what gives it one to run.
+/// `Enabled` is greyed when no member is installed (`OfficeEngine::ArtCraft.installed_in` =
+/// any of `WordCraft`/`GridCraft`/`DeckCraft`). Member picker rows stay enabled regardless.
 fn append_artcraft_menu(parent: HMENU, snap: &AppConfig) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -2430,14 +2458,16 @@ fn append_artcraft_menu(parent: HMENU, snap: &AppConfig) {
     );
 }
 
-/// One ArtCraft member's path rows: the detected program and the picker, saying only
-/// which `.exe` the member runs.
+/// Popup path submenu for one `ART_CRAFT_ENGINES` member (`WordCraft`/`DeckCraft`/
+/// `GridCraft`): detected program (offset 0) and picker/manual path (offset 1). Picking a row
+/// sets only that member's path, never `office_engine` (`set_artcraft_engine_path`).
 ///
-/// Unlike an engine row above, the bullet here is not the in-force mark — `Enabled`
-/// carries that — but the row naming the program in use, detected or pointed at,
-/// marked whether the trio is the engine or not, because choosing between the two
-/// programs is all these rows are for. Where neither is there, no row is marked and
-/// the detected row is greyed, exactly as an engine's own rows read.
+/// CONTRACT: unlike `append_office_path_menu`, the radio bullet here is not the in-force mark
+/// (`Enabled` in `append_artcraft_menu` carries that): it marks the program in use — manual row
+/// if `manual` (path exists), else detected row — whether or not the trio is in force.
+/// GOTCHA: when neither exists (`!manual && detected.is_none()`) no row is marked and the
+/// detected row is the greyed `Not detected`; an engine path menu in force still marks its
+/// greyed base row instead.
 fn append_artcraft_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngine) {
     let Some(menu_guard) = MenuGuard::new() else {
         return;
@@ -2506,21 +2536,21 @@ fn append_artcraft_path_menu(parent: HMENU, snap: &AppConfig, engine: OfficeEngi
     let _ = menu_guard.append_to(parent, MF_STRING, PCWSTR(label.as_ptr()));
 }
 
-/// The most characters a path row's path may take: enough for the executable's own name
-/// and the folder that says which engine it is, and no more.
+/// Char budget for path row labels (`path_row_label`), shared by Office and video path rows.
+/// UNIT: Unicode scalar values (`chars().count()`); a single final path component longer than
+/// `budget - 2` is still kept whole, so the result can exceed this.
 pub(super) const OFFICE_LABEL_BUDGET: usize = 52;
 
-/// The `Away Timer` submenu: how long Explorer may be out of reach before an
-/// engine set to `Until Away` is let go. The setting it asks
-/// about is `afk_timer_seconds`, which keeps its name.
+/// `Engine -> Away Timer` submenu: writes `afk_timer_seconds` (`UNIT: seconds`,
+/// `DEFAULT_AFK_TIMER_SECS = 60`) from `AFK_TIMER_CHOICES_SECS` (longest first:
+/// 3600, 1800, 600, 300, 60, 30, 15; ids `ID_TRAY_AFK_TIMER_BASE + index`).
 ///
-/// It is one setting for every engine this app keeps, because the question it answers is
-/// about the user rather than about an engine: nothing this app holds is being looked at
-/// while no Explorer window is reachable, and which of those engines is worth holding until
-/// the user comes back is what the `Until Away` item of each `… TTL` submenu below is for. It
-/// is listed longest first, like every other menu of times here, and it marks the time it is
-/// on: a value a hand-edited `config.ini` asks for that is not one of these is shown with
-/// nothing marked rather than rounded to the nearest.
+/// One setting shared by every `EngineIdle::Away` (`Until Away`, last item of each `… TTL`
+/// submenu below) and the away cache flush (`respect_away_timer`): an `Away` engine is let go
+/// when the run has had no hover/preview/pin activity for this long OR its own idle reaches
+/// this long (`src/app/afk.rs::{the_run_is_away, engine_is_idle}`).
+/// GOTCHA: a hand-edited value not in the table leaves nothing marked rather than being
+/// rounded; ids only cover table entries (`afk_timer_secs_at` is `None` past the end).
 pub(super) fn append_afk_timer_menu(parent: HMENU, snap: &AppConfig) {
     let seconds = snap.afk_timer_seconds;
 
@@ -2529,9 +2559,8 @@ pub(super) fn append_afk_timer_menu(parent: HMENU, snap: &AppConfig) {
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the reason the
-    // idle times' are: `AppendMenuW` is handed a pointer, so the wide strings have to
-    // outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers
+    // the `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = AFK_TIMER_CHOICES_SECS
         .iter()
         .map(|choice| {
@@ -2576,18 +2605,21 @@ pub(super) fn append_afk_timer_menu(parent: HMENU, snap: &AppConfig) {
     );
 }
 
-/// One `… Engine TTL` submenu: the idle times every engine is offered, with the time the
-/// engine is on marked and nothing marked for a time the menu does not offer — which is what a
-/// hand-edited `config.ini` can ask for.
+/// One `… Engine TTL` submenu builder (`Office Engine TTL`, `WebView2 TTL`, `WebView2 PDF TTL`,
+/// `MPV TTL`, `F3D TTL`; `src/shell/tray/menus.rs`): lists `ENGINE_IDLE_CHOICES` with ids
+/// `base + index`, radio-marks `idle` when it is in the table and nothing otherwise (a
+/// hand-edited `config.ini` value).
 ///
-/// What each item means is its own answer: `Until Away` is `Engine → Away Timer`, which keeps
-/// the engine while Explorer is in front of the user and lets it go once it has not been for
-/// that long, while a time is how long the engine is kept after its last document whatever the
-/// user is doing. `Indefinitely` is never, and `Never (0 seconds)` is as soon as it has drawn
-/// one (see `EngineIdle`).
+/// `EngineIdle` meaning (`src/config/config/setting_types.rs`):
+/// - `Away` (`Until Away (Default)`): expires on either clock — run away (no hover/preview/pin
+///   activity for `afk_timer_seconds`) OR engine idle >= that timer
+///   (`src/app/afk.rs::engine_is_idle`).
+/// - `Seconds(n)`: `idle_for >= n`, independent of the away clock; `Seconds(0)` (`Never (0
+///   seconds)`) expires as soon as a page has been drawn.
+/// - `Indefinite`: never expires.
 ///
-/// An engine that is not on the machine at all is greyed out, since there is nothing there
-/// to keep.
+/// `enabled == false` greys the whole submenu (engine not installed); callers pass engine
+/// availability (Office Engine TTL always passes `true`).
 pub(super) fn append_engine_idle_menu(
     parent: HMENU,
     title: &str,
@@ -2600,9 +2632,8 @@ pub(super) fn append_engine_idle_menu(
     };
     let menu = menu_guard.handle();
 
-    // The labels are kept for as long as the menu is being filled out, for the same
-    // reason the cache labels are: `AppendMenuW` is handed a pointer, so the wide
-    // strings have to outlive the call that lists them.
+    // `AppendMenuW` copies its text during the call; `labels` owns the UTF-16 buffers
+    // the `PCWSTR`s borrow and stays alive until the loop ends.
     let labels: Vec<Vec<u16>> = ENGINE_IDLE_CHOICES
         .iter()
         .map(|choice| {
@@ -2648,24 +2679,19 @@ pub(super) fn append_engine_idle_menu(
     let _ = append_translated_submenu(parent, flags, menu_guard, title);
 }
 
-/// The `Components` submenu: what this machine has of everything a preview leans on, grouped
-/// by what each thing is for.
+/// `Components` submenu: what this machine has for previews, grouped `Videos`, `Audio`,
+/// `Images`, `Engines` (`append_codec_group`), plus `Install` (`append_install_menu`) when
+/// `src/formats/codecs.rs::winget` finds `winget.exe`.
 ///
-/// A row that is there is marked and reads as any other item does, and picking it does
-/// nothing — there is nothing to do about a thing the machine already has. A row that is
-/// not there is greyed and cannot be picked at all where there is nowhere to send anyone,
-/// and is pickable where the README names a page for it: picking one asks whether to open
-/// that page, which is the whole of what this submenu does. What a yes hands over is a link,
-/// and the browser the user already has is what opens it (see `open_codec_page`).
+/// Row states (`append_codec_row` / `codec_row_label`): present -> `✔ name`, normal-looking,
+/// id 0 (inert; picking it hits the `_ => {}` arm in `src/shell/tray/event_loop.rs`); missing
+/// with `Row::link` -> `✖ name…`, normal-looking, id `base + index`, click asks then opens the
+/// page (`open_codec_page` -> `src/shell/tray/commands/setters.rs::open_link`); missing with
+/// no link -> `✖ name`, greyed, id 0.
 ///
-/// The one thing this submenu can install is the `Install` group beside the four above, and
-/// only where `winget` is here to install with: it runs one package install in the background
-/// and never fetches a page (see `append_install_menu`).
-///
-/// A Windows item cannot be both normal-looking and unpickable, so the rows that are
-/// present are made inert by having no id at all rather than by being disabled, and the
-/// mark they carry is a glyph rather than the checkmark column a menu item can draw —
-/// those are the same trade the other way round (see `codec_row_label`).
+/// GOTCHA: Windows cannot make an item normal-looking and unpickable, hence the id-0 rows and
+/// the glyph marks instead of menu checkmarks (a greyed item's checkmark is drawn greyed too).
+/// The `Install` submenu runs a `winget` install on a worker thread and opens no page.
 pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
     let Some(codecs_menu_guard) = MenuGuard::new() else {
         return;
@@ -2676,9 +2702,10 @@ pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
     let images = codecs::images();
     let audio = codecs::audio();
 
-    // The groups are numbered as one list, in the order they are read, so that an id says which
-    // row was picked without the menu having to be remembered: the same groups are built again,
-    // in the same order, when the click arrives (see `codec_row`).
+    // One `ID_TRAY_CODEC_BASE + offset` id run over the groups in listing order: Videos, Audio,
+    // Images, Engines. `codec_row` rebuilds the same concatenation in the same order on click,
+    // so an id maps to the row at that offset. INVARIANT: sum of the four group lengths <=
+    // `CODEC_COMMANDS` (64), or ids spill into the next range (`src/shell/tray/ids.rs`).
     let audio_base = ID_TRAY_CODEC_BASE + video.len() as u16;
     let images_base = audio_base + audio.len() as u16;
     let engines_base = images_base + images.len() as u16;
@@ -2708,8 +2735,9 @@ pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
         engines_base,
     );
 
-    // Offered only where there is a `winget` to install with: without one the submenu is absent
-    // rather than empty, and every row above is the link it has always been.
+    // Install submenu only when `codecs::winget()` (`src/formats/codecs.rs`) finds winget.exe;
+    // otherwise Components stays link-only. `append_install_menu` itself appends nothing when
+    // every installable row is already available.
     if codecs::winget().is_some() {
         append_install_menu(codecs_menu);
     }
@@ -2722,14 +2750,15 @@ pub(super) fn append_codecs_menu(menu: HMENU, _snap: &AppConfig) {
     );
 }
 
-/// The `Components → Install` submenu: one row per engine this app can install with `winget`, listing
-/// the engines this machine is missing.
+/// `Components -> Install` submenu: one row per `codecs::installable()` entry that is missing
+/// (`!row.available && row.winget.is_some()`), labelled by `install_row`.
 ///
-/// Its ids are positions in `codecs::installable`, a table of what can be installed rather than of
-/// what is missing, so a row's id still names the same engine after an install has removed it from
-/// the list (see `install_engine`). Where an install is in flight, its row says so and no row can be
-/// picked: one install at a time is the whole of the guard (see `winget::install`). A machine that
-/// has every engine here gets no submenu at all, since it has nothing to install.
+/// INVARIANT: id is `ID_TRAY_INSTALL_BASE + index` into the fixed `installable()` table
+/// (`src/formats/codecs.rs::installable`), not into the filtered visible rows — the same engine
+/// keeps the same id after an install removes its row (`install_engine` re-reads by index).
+/// While `winget::in_flight()` is `Some(package)`, all rows are unpickable (id 0) and that
+/// row's label says installing (`src/app/winget.rs::{in_flight, install}`); one install at a
+/// time is the whole guard. No listed rows -> no submenu appended.
 fn append_install_menu(parent: HMENU) {
     let in_flight = winget::in_flight();
     let Some(menu_guard) = MenuGuard::new() else {
@@ -2778,12 +2807,12 @@ fn append_install_menu(parent: HMENU) {
     );
 }
 
-/// What one row of the `Components → Install` submenu reads as, and whether it can be picked: the
-/// engine being installed says so, and while one is nothing can be picked — one install at a time
-/// is the whole of the guard.
-///
-/// Pure so that both halves of it are checked without a menu: the row in flight is the only one that
-/// says it is, and no row is pickable while it is.
+/// Label and pickability of one `Components -> Install` row.
+/// CONTRACT: `package` is `Row::winget` (winget package id); `in_flight` is
+/// `src/app/winget.rs::in_flight()` (package id of the running install).
+/// `Some(busy) if busy == package` -> `tray.installing` label, unpickable; any other `Some` ->
+/// plain name, unpickable; `None` -> plain name, pickable. Pure, so pickability is tested
+/// without a menu (`src/shell/tray/tests.rs`).
 pub(super) fn install_row(name: &str, package: &str, in_flight: Option<&str>) -> (String, bool) {
     match in_flight {
         Some(busy) if busy == package => {
@@ -2794,12 +2823,14 @@ pub(super) fn install_row(name: &str, package: &str, in_flight: Option<&str>) ->
     }
 }
 
-/// The click on a row of the `Components → Install` submenu: ask whether to install the engine, and set
-/// the install going where the answer is yes.
+/// Click on a `Components -> Install` row: `index` is `cmd - ID_TRAY_INSTALL_BASE` into
+/// `codecs::installable()`. No-op when the index is out of range, the row has no `winget` id,
+/// is already `available`, or an install is in flight. Otherwise asks
+/// `dialogs::confirm_install(name, id)` (`src/app/dialogs.rs`) and on yes calls
+/// `winget::install(&row)` (`src/app/winget.rs`).
 ///
-/// The row is read from the table again rather than kept from the menu build, the same way a page's
-/// row is: what the row says now is what is acted on, so an engine installed by another door in the
-/// meantime is one nothing is installed over.
+/// Row is re-read from the live table rather than kept from the menu build (same for
+/// `open_codec_page`), so an engine installed in the meantime is never installed over again.
 pub(super) fn install_engine(index: u16) {
     let Some(row) = codecs::installable().into_iter().nth(index as usize) else {
         return;
@@ -2818,9 +2849,9 @@ pub(super) fn install_engine(index: u16) {
     }
 }
 
-/// One group of the `Components` submenu, with a row per engine or codec in it.
-///
-/// `base` is where this group's commands begin in the numbering above.
+/// One `Components` group submenu (translated title, then one row per `Row` via
+/// `append_codec_row`). `base` is the group's first command id in the single codec id run
+/// (`append_codecs_menu`).
 fn append_codec_group(parent: HMENU, title: &str, rows: Vec<Row>, base: u16) {
     let Some(group_guard) = MenuGuard::new() else {
         return;
@@ -2834,11 +2865,13 @@ fn append_codec_group(parent: HMENU, title: &str, rows: Vec<Row>, base: u16) {
     let _ = append_translated_submenu(parent, MF_STRING, group_guard, title);
 }
 
-/// One row of a codec group: a row the machine has is inert, and so is a row it is missing that
-/// has nowhere to be got from — neither is given an id, so picking one closes the menu and does
-/// nothing else. The two are told apart by being grey where the second is: a row cannot be both
-/// normal-looking and unpickable, and the cross every missing row carries is what says which of
-/// them a row is.
+/// One `Components` row. `pickable = !row.available && row.link.is_some()`; id is
+/// `base + index` only when pickable, else 0.
+/// - present: `MF_STRING`, id 0 — normal-looking but inert (click reports command 0, ignored);
+/// - missing with link: `MF_STRING`, id `base + index` — normal-looking and pickable;
+/// - missing without link: `MF_STRING | MF_GRAYED`, id 0 — visibly disabled.
+///
+/// Label glyphs come from `codec_row_label`.
 fn append_codec_row(group: HMENU, row: &Row, index: u16, base: u16) {
     let pickable = !row.available && row.link.is_some();
 
@@ -2853,8 +2886,11 @@ fn append_codec_row(group: HMENU, row: &Row, index: u16, base: u16) {
     append_labeled_item(group, flags, id, &codec_row_label(row));
 }
 
-/// The same for any row that names a program: the path as it stands under `budget` characters,
-/// shortened from the front with whole components kept from the end.
+/// Display label for a path row (Office/video path rows): returns `path` unchanged while it is
+/// at most `budget` chars (`chars().count()`), else `…\` plus as many whole trailing path
+/// components as fit in `budget` chars (`…` and its separator take 2).
+/// GOTCHA: the last component alone is always kept even if it exceeds `budget`, so the result
+/// can be longer than `budget`; separators are normalized to `\` in the shortened form.
 pub(super) fn path_row_label(path: &Path, budget: usize) -> String {
     let shown = path.to_string_lossy();
 
@@ -2862,13 +2898,13 @@ pub(super) fn path_row_label(path: &Path, budget: usize) -> String {
         return shown.into_owned();
     }
 
-    // The `…` and the separator after it take two of the budget; the rest is the tail.
+    // `…` + `\` take 2 chars of the budget; the rest is the tail's char count.
     let room = budget.saturating_sub(2);
     let mut kept: Vec<&str> = Vec::new();
     let mut width = 0;
 
     for part in shown.split(['\\', '/']).rev() {
-        // One character more where the separator before a component has to be kept with it.
+        // +1 for the `\` joining this component to the one already kept (none for the first).
         let cost = part.chars().count() + usize::from(!kept.is_empty());
 
         if width + cost > room && !kept.is_empty() {
@@ -2884,16 +2920,13 @@ pub(super) fn path_row_label(path: &Path, budget: usize) -> String {
     format!("\u{2026}\\{}", tail.join("\\"))
 }
 
-/// What one row of the `Components` submenu is written as: the mark that says whether it is
-/// there, and the name of the engine or format.
+/// Label of one `Components` row: `✔ name` (available), `✖ name…` (missing with a link:
+/// pickable, trailing `…` = a dialog follows — `dialogs::confirm_open_page`), `✖ name`
+/// (missing without a link: greyed).
 ///
-/// The mark is a glyph in the label rather than the checkmark column a menu item can carry,
-/// because the two cannot be told apart for the rows that matter: a menu greys a checked
-/// item along with everything else about it, so a present row and a missing one would look
-/// the same. A glyph is nothing but text, and it stays legible on the row it is on.
-///
-/// A row that can be picked carries an ellipsis, which is the Windows way of saying a dialog
-/// follows — and one does: the question of whether to open the page the thing is got from.
+/// WHY glyphs instead of the `MF_CHECKED` checkmark column: Windows draws a disabled item's
+/// checkmark greyed along with the row, so one glyph vocabulary (`✔`/`✖`) reads the same on
+/// normal and greyed rows.
 fn codec_row_label(row: &Row) -> String {
     if row.available {
         format!("\u{2714} {}", row.name)
@@ -2904,22 +2937,23 @@ fn codec_row_label(row: &Row) -> String {
     }
 }
 
-/// The click on a row of the `Components` submenu: ask whether to open the page the thing is
-/// installed from, and open it where the answer is yes.
+/// Click on a `Components` row: `index` is `cmd - ID_TRAY_CODEC_BASE` into `codec_row`'s
+/// concatenated groups (Videos, Audio, Images, Engines). No-op when the row is now available
+/// or has no `Row::link`; otherwise asks `dialogs::confirm_open_page(name, url)`
+/// (`src/app/dialogs.rs`) and on yes calls `open_link`
+/// (`src/shell/tray/commands/setters.rs`, opens in the user's own browser).
 ///
-/// The row is read again from the machine rather than kept from the menu build, which is
-/// what makes an id mean the same thing on both sides: the groups are listed in a fixed
-/// order, so the position an id stands for is the position the row is at now. The link is
-/// asked of that row for the same reason — a `.heic` arrives in two packages, and which of
-/// the two is missing is a fact of this moment rather than of the menu that was built.
+/// Row is re-read from the machine, not kept from the menu build, so an id still names the
+/// row at that position now. The link is taken from the fresh row too: a format like
+/// `HEIF (HEIC)` has two possible packages and `Row::link` holds whichever is missing now
+/// (`src/formats/codecs.rs::images`).
 pub(super) fn open_codec_page(index: u16) {
     let Some(row) = codec_row(index as usize) else {
         return;
     };
 
-    // A row the machine has offers nothing, and one that was missing when the menu was built
-    // and is not anymore is answered the same way: what the row says now is what it is
-    // answered with, rather than what it said when the menu was drawn.
+    // Answer from the live row, not the menu snapshot: a row now available (e.g. installed
+    // while the menu was open) returns without a dialog, like a present row.
     if row.available {
         return;
     }
@@ -2933,8 +2967,8 @@ pub(super) fn open_codec_page(index: u16) {
     }
 }
 
-/// The row the `Components` submenu lists at `index`: the groups read as one list, in the order
-/// they are listed, which is the order their commands were handed out in.
+/// Row at `index` in the `Components` concatenation: `codecs::video()`, `audio()`, `images()`,
+/// `engines()` in that order (matches `append_codecs_menu` id bases and `open_codec_page`).
 fn codec_row(index: usize) -> Option<Row> {
     let mut rows = codecs::video();
     rows.extend(codecs::audio());
@@ -2944,10 +2978,12 @@ fn codec_row(index: usize) -> Option<Row> {
     rows.into_iter().nth(index)
 }
 
-/// What an idle time is called in an `… Engine TTL` submenu: the time, with the one an
-/// engine is kept for by default marked. The shortest is the only one that is not a
-/// whole minute, and the longest is the only one that is not a whole number of
-/// minutes.
+/// Label of one `ENGINE_IDLE_CHOICES` entry: `Away` -> `tray.engine_idle.away` — the
+/// `(Default)` suffix is baked into that translated string, not added via `default_label`
+/// (all five TTL settings default to `EngineIdle::Away`); `Indefinite` -> `Indefinitely`;
+/// `Seconds(0)` -> `Never (0 seconds)`; `Seconds(n)` -> `duration_label(n)` (3600 = `1 hour`,
+/// 30 = `30 seconds`, others minutes). Only `Seconds(30)` is a non-whole-minute value;
+/// `Seconds(0)` is the special-cased "never"; 3600 is the only one rendered in hours.
 pub(super) fn engine_idle_label(idle: EngineIdle) -> String {
     match idle {
         EngineIdle::Away => crate::lang::tr!("tray.engine_idle.away"),
@@ -2957,28 +2993,27 @@ pub(super) fn engine_idle_label(idle: EngineIdle) -> String {
     }
 }
 
-/// The idle time an item of an `… Engine TTL` submenu stands for, by the position it
-/// was listed at. An id past the last time the menu offered is one that is not there.
+/// `ENGINE_IDLE_CHOICES` entry at `index` (`cmd - ID_TRAY_*_IDLE_BASE`); `None` past the
+/// table, so an id the menu never offered sets nothing.
 pub(super) fn engine_idle_at(index: u16) -> Option<EngineIdle> {
     ENGINE_IDLE_CHOICES.get(index as usize).copied()
 }
 
-/// What an away time is called in the `Away Timer` submenu: the time, with
-/// the one an engine set to `Until Away` is bounded by marked as the default.
-///
-/// Three of the seven are not a whole number of minutes, and each says itself which one it
-/// is — a half of a minute and a quarter of one are what the bottom of the list is for, so
-/// they are read as seconds rather than as `0 minutes`.
+/// Label of one `AFK_TIMER_CHOICES_SECS` value: `duration_label(seconds)`, with `(Default)`
+/// when `seconds == DEFAULT_AFK_TIMER_SECS` (60 -> `1 minute (Default)`). Of the seven
+/// choices, only 30 s and 15 s are not whole minutes and read in seconds; 3600 reads
+/// `1 hour`.
 fn afk_timer_label(seconds: u64) -> String {
     let label = duration_label(seconds);
 
     default_label(&label, seconds == DEFAULT_AFK_TIMER_SECS)
 }
 
-/// A length of time as the menus write it: whole hours and minutes named as one, seconds under a
-/// minute counted in seconds, and everything else in minutes — `1 hour`, `1 minute`, `30 seconds`,
-/// `5 minutes`. Each is a template of its own so a language may put the number and its unit in
-/// its own order rather than inherit English's.
+/// Duration as menus write it. CONTRACT: exact `3600` -> `tray.duration.one_hour` (`1 hour`);
+/// exact `60` -> `tray.duration.one_minute` (`1 minute`); `< 60` -> `tray.duration.seconds`
+/// (`{n} seconds`); anything else -> `tray.duration.minutes` with `seconds / 60` (truncating:
+/// `7200` -> `120 minutes`, not hours). Separate templates per shape so a language can reorder
+/// number and unit.
 fn duration_label(seconds: u64) -> String {
     match seconds {
         3600 => crate::lang::tr!("tray.duration.one_hour"),
@@ -2990,9 +3025,8 @@ fn duration_label(seconds: u64) -> String {
     }
 }
 
-/// The away time an item of the `Away Timer` submenu stands for, by the
-/// position it was
-/// listed at. An id past the last time the menu offered is one that is not there.
+/// `AFK_TIMER_CHOICES_SECS` value at `index` (`cmd - ID_TRAY_AFK_TIMER_BASE`); `None` past
+/// the table.
 pub(super) fn afk_timer_secs_at(index: u16) -> Option<u64> {
     AFK_TIMER_CHOICES_SECS.get(index as usize).copied()
 }

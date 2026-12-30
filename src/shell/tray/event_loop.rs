@@ -1,15 +1,13 @@
-//! The tray window: the message proc behind the icon, and the loop that runs it.
+//! Tray window proc (`tray_window_proc`) and the main-thread message loop (`run_tray`).
 //!
-//! One window and one function carry every message the tray gets, which is why the whole
-//! match runs under `catch_unwind`: it is `extern "system"`, so a panic unwinding out of it
-//! cannot unwind and takes the process with it. One bad menu build would otherwise be a dead
-//! app rather than a tray that did not open. The catch is as wide as the proc on purpose,
-//! because the menu build, the handlers and the arm that re-adds the icon after Explorer
-//! restarts are one code path to a user - and it is safe only because nothing in this codebase
-//! takes a poisoned lock fatally (see `tray_window_proc`).
+//! `tray_window_proc` is the `WNDPROC` for `TRAY_CLASS` and runs its whole `match` under
+//! `catch_unwind`: the `extern "system"` ABI would abort the process on an unwinding panic,
+//! while the catch returns `LRESULT(0)`. That is safe only while no production code takes a
+//! poisoned lock fatally (see `tray_window_proc`).
 //!
-//! `run_tray` is the main thread's run: it registers the class, makes the window, adds the
-//! icon, and pumps messages until the window is destroyed.
+//! `run_tray` (main thread): register `TRAY_CLASS`, create the hidden `WS_POPUP | WS_EX_TOOLWINDOW`
+//! window, store it in `TRAY_HWND`, add the icon (retrying 20 x 500 ms), arm `TIMER_CHECK`,
+//! then pump messages until `GetMessageW` returns `<= 0` (`WM_QUIT`) or `RUNNING` is cleared.
 
 use super::commands::{
     browse_artcraft_engine_path, browse_ffmpeg_path, browse_mpv_path, browse_office_engine_path,
@@ -158,29 +156,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
-/// The one function every message the tray window gets arrives in. It is `extern "system"`,
-/// which means a panic unwinding out of it cannot unwind: the ABI boundary aborts the process
-/// instead, so one bad menu build is a dead app rather than a tray that did not open. The whole
-/// match is therefore run under `catch_unwind`, and a panic returns `LRESULT(0)` and leaves the
-/// app running.
+/// `WNDPROC` for `TRAY_CLASS`: every tray message arrives here (icon callbacks, `WM_COMMAND`,
+/// timers, `TaskbarCreated`, power/display changes).
 ///
-/// The catch is deliberately as wide as the whole proc, because the tray is one window and one
-/// function: the menu build, the `WM_COMMAND` handlers that write a setting, and the arm that
-/// re-adds the icon after Explorer restarts are all the same code path to a user, and one guard
-/// there covers all three.
+/// SAFETY: `extern "system"`, so a panic unwinding out would abort the process at the ABI
+/// boundary; the whole `match` runs under `catch_unwind`, which returns `LRESULT(0)` on a panic.
+/// The catch deliberately spans menu build, `WM_COMMAND` handlers and the Explorer-restart icon
+/// re-add alike.
 ///
-/// That width is safe because nothing in this codebase takes a poisoned lock fatally —
-/// repo-wide there is not one `lock().unwrap()` call. `CONFIG`, `TRAY_CUSTOM_THEMES` and the
-/// update caches are all read through `if let Ok` or `.map(..).unwrap_or(..)`, so a panic partway
-/// through a build leaves the menu to open with defaults rather than failing the same way twice.
-/// Keep that invariant: the day someone adds a `lock().unwrap()`, this catch stops being a
-/// safety net and starts being a wedge generator.
+/// INVARIANT: no production code takes a poisoned lock fatally — repo-wide `.lock().unwrap()` /
+/// `.lock().expect(..)` appear only under `#[cfg(test)]`; production lock sites recover via
+/// `if let Ok`, `.ok()`, `.map(..).unwrap_or(..)` or `unwrap_or_else(|e| e.into_inner())` (e.g.
+/// `CONFIG` in `src/shell/tray/menus.rs`, `TRAY_CUSTOM_THEMES` in
+/// `src/shell/tray/commands/setters.rs`, `OFFER`/`LAST_CHECK` in `src/app/updates.rs`). A panic
+/// mid-build leaves the menu to open with defaults; do not add a fatal lock acquisition.
 ///
-/// The one ugly consequence, stated plainly: a panic in a `WM_COMMAND` handler unwinds out of
-/// the message pump inside `TrackPopupMenu`, so `TrackPopupMenu` never returns to the code that
-/// called it, `DestroyMenu` after it is skipped, and the menu is left on screen attached to a
-/// leaked handle. It still works, and it goes away when the user dismisses it, but it does not
-/// go away on its own. That is a better outcome than a dead process; it is not a clean one.
+/// A panic in a `WM_COMMAND` handler is caught by the nested `tray_window_proc` call that
+/// `TrackPopupMenu`'s modal loop dispatches into (`LRESULT(0)` returned to the loop);
+/// `TrackPopupMenu` then returns normally and `src/shell/tray/submenus.rs::MenuGuard` /
+/// `src/shell/tray/menus.rs::MenuOpenGuard` destroy the menu and clear `A_MENU_IS_OPEN`. A panic
+/// during menu build (`populate_context_menu`) unwinds to this proc's outer `catch_unwind`; the
+/// same guards clean up during unwinding (no menu is left on screen or leaked).
 unsafe extern "system" fn tray_window_proc(
     hwnd: HWND,
     msg: u32,
@@ -191,65 +187,69 @@ unsafe extern "system" fn tray_window_proc(
         let taskbar_created = TASKBAR_CREATED.load(Ordering::Acquire);
         match msg {
             _ if taskbar_created != 0 && msg == taskbar_created => {
-                // Explorer (taskbar) restarted; re-add tray icon
+                // `TaskbarCreated` broadcast (Explorer restarted): re-add the icon below.
                 remove_tray_icon(hwnd);
                 let _ = add_tray_icon(hwnd);
-                // The Shell objects the Explorer hook resolves items through are served
-                // by explorer.exe, so the ones it holds are proxies into the process
-                // that is gone: it has to build them again, or nothing resolves until
-                // the app itself is restarted.
+                // GOTCHA: every Shell object the hook holds is an explorer.exe proxy into the
+                // dead process; bump `EXPLORER_RESTARTS` so
+                // `src/shell/explorer_hook/main_loop.rs` rebuilds them on the count change
+                // (`src/shell/explorer_hook/view_sort.rs::note_explorer_restart`, 1500 ms probe
+                // backoff). Without this nothing resolves until the app restarts.
                 explorer_hook::note_explorer_restart();
                 LRESULT(0)
             }
             WM_TRAYICON => {
                 let event = lparam.0 as u32;
-                // While one of the app's dialogs is on screen the tray answers nothing: a menu
-                // opened over it would be a second way into the same question, and a dialog —
-                // which owns no window of this app's — is not modal to anything.
+                // CONTRACT: tray clicks open the menu only on `WM_RBUTTONUP`/`WM_LBUTTONUP` and
+                // only while `dialogs::is_confirming()` is false. App dialogs are ownerless (no
+                // window of this app's) and modal to nothing, so a menu over one would be a second
+                // way into the same question.
                 if (event == WM_RBUTTONUP || event == WM_LBUTTONUP) && !dialogs::is_confirming() {
                     show_context_menu(hwnd);
                 }
                 LRESULT(0)
             }
-            // An install the `Components → Install` rows started has finished. The worker has already
-            // re-probed the machine and recorded what it installed, so what is left is the slot
-            // that kept a second install from starting — and the menu is built when it is opened,
-            // so the next opening is the one that lists the new answer.
-            // The app is ending itself for a copy that is already starting — the hand-over an
-            // elevated start makes (see `commands::toggles::elevate_the_startup_write`). It is
-            // posted rather than stored where the click happened because `PostQuitMessage`
-            // reaches only the calling thread's own queue, and the message loop is this one's.
+            // CONTRACT: `WM_TRAY_LEAVE` ends this copy for a successor that is already starting;
+            // posted by `leave_the_tray` from
+            // `src/shell/tray/commands/toggles.rs::hand_over_to_the_successor` (shared tail of both
+            // startup-row hand-overs). WHY posted: `PostQuitMessage` posts `WM_QUIT` only to the
+            // calling thread's queue, and the message loop is the tray thread's.
             WM_TRAY_LEAVE => {
                 RUNNING.store(false, Ordering::SeqCst);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
+            // CONTRACT: the `winget` install worker (`src/app/winget.rs::started`) already re-probed
+            // the machine and recorded what it installed; `winget::settle()` only clears `IN_FLIGHT`
+            // so the Install rows unlock. Menu rows rebuild on open, so the next opening lists the
+            // new state.
             WM_TRAY_INSTALL_FINISHED => {
                 winget::settle();
                 LRESULT(0)
             }
+            // Arm `TIMER_DUE` (`DUE_TICK_MS`, 1 s) only while `updates::awaiting_install()`;
+            // `SetTimer` with the same id keeps a single timer.
             WM_TRAY_INSTALL_AWAITING => {
                 if updates::awaiting_install() {
                     let _ = SetTimer(hwnd, TIMER_DUE, DUE_TICK_MS, None);
                 }
                 LRESULT(0)
             }
-            // An update a check found has been put on without asking: the installer is running and
-            // this app has to be gone before it can replace it, so what is left is the same ending
-            // `Exit` and the `Auto` answer are. It is not a start-only thing: any check installs what
-            // it finds while `updates::the_app_is_idle` holds, and the one that found it over a pin
-            // is owed until the tray's short tick takes it.
+            // CONTRACT: silent install started (`src/app/updates.rs::install_silently` on a worker
+            // thread) — the installer is running, so this copy must end before replacement: same
+            // ending as `Exit` and the `Auto` answer. Not start-only: any check installs when
+            // `updates::the_app_is_idle()` holds; found over a pin it stays owed in
+            // `AWAITING_INSTALL` until the tray's `TIMER_DUE` tick takes it.
             WM_TRAY_UPDATE_INSTALLED => {
                 RUNNING.store(false, Ordering::SeqCst);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
-            // A timer of the tray's own has come round. The hours one asks for a check, which runs
-            // on a thread of its own as every check does; the short one takes an install the checks
-            // are owed, which is the only road it has once the user has finished what they were
-            // doing. The check timer is re-armed from the file each time it fires, so a
-            // `update_check_hours` written since the last one is honoured on the spot — a `SetTimer`
-            // with the same id replaces the period rather than adding a second timer.
+            // `TIMER_CHECK`: re-arm `TIMER_CHECK` from `updates::check_interval_ms()` (reads current
+            // `CONFIG.update_check_hours`; `SetTimer` with an existing id replaces its period,
+            // never adds a second timer) and call `updates::request_check()` (spawns a worker
+            // thread unless disabled or one is already running). `TIMER_DUE`: call
+            // `updates::settle_the_owed_install()`; kill `TIMER_DUE` once nothing is owed.
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_CHECK => {
@@ -267,6 +267,8 @@ unsafe extern "system" fn tray_window_proc(
                 LRESULT(0)
             }
             WM_COMMAND => {
+                // UNIT: menu command id in the low 16 bits of `wparam` (high word is the
+                // notification code, 0 for menu items).
                 let cmd = (wparam.0 & 0xFFFF) as u16;
                 match cmd {
                     ID_TRAY_EXIT => {
@@ -276,10 +278,12 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_STARTUP => {
                         toggle_startup();
                     }
-                    // The two rows under it: whether the logon that starts this app starts it
-                    // elevated, and whether an elevated run hands a program it starts its own
-                    // token. The first is the one row of the tray that can raise a UAC prompt,
-                    // because what it writes is a scheduled task and a task is the machine's.
+                    // The two rows under `Run at Startup`: `Run as Administrator` (logon starts this
+                    // app elevated — scheduled task and/or exe `RUNASADMIN` mark; task writes can
+                    // raise a UAC prompt via
+                    // `src/shell/tray/commands/toggles.rs::hand_the_write_to_an_elevated_copy`) and
+                    // `Elevate Hand-Offs` (elevated run gives children its own token instead of the
+                    // desktop Shell token).
                     ID_TRAY_RUN_AS_ADMINISTRATOR => {
                         toggle_run_as_administrator();
                     }
@@ -287,17 +291,15 @@ unsafe extern "system" fn tray_window_proc(
                         toggle_elevate_hand_offs();
                     }
                     ID_TRAY_UPDATE => {
-                        // The update row answers three ways, and only one of them ends this app:
-                        // `Auto` is the installer, which runs silently, replaces this app and
-                        // starts it again, so the app ends itself here rather than waiting to be
-                        // terminated by the installer it just started; `Manual` is the release
-                        // page opened in the user's own browser; `Cancel` is a click that does
-                        // nothing and a menu that stays as it was.
+                        // CONTRACT: `updates::ask()` answers three ways — `Auto` runs the installer
+                        // (`updates::install`), which replaces this exe and relaunches it, so a
+                        // non-portable run ends here rather than waiting to be terminated; `Manual`
+                        // opens the release page in the user's browser; `Cancel` does nothing.
                         match updates::ask() {
                             updates::Answer::Auto => {
-                                // A run with an installer ends itself for it to replace the exe;
-                                // a portable run's answer is the release page, which `install`
-                                // opens itself, and nothing here ends.
+                                // CONTRACT: `install()` returns `true` iff the installer start
+                                // succeeded; a portable run opens the release page inside `install`
+                                // (returns `false`), so nothing here ends. Same ending as `Exit`.
                                 let installed = updates::install();
                                 if installed && !crate::paths::portable() {
                                     RUNNING.store(false, Ordering::SeqCst);
@@ -308,78 +310,82 @@ unsafe extern "system" fn tray_window_proc(
                             updates::Answer::Cancel => {}
                         }
                     }
-                    // The `System → Check for Updates` switch: whether the app asks
-                    // GitHub for a newer release on its own. What a check finds is
-                    // offered on the row above this menu's `System` submenu, and
-                    // nowhere at all where there is nothing to put on.
+                    // `System → Check for Updates` (`config.check_for_updates`): whether checks hit
+                    // GitHub on their own. An offer shows as the update row above the `System`
+                    // submenu only while this is on and `updates::available()` is `Some`.
                     ID_TRAY_CHECK_UPDATES => {
                         toggle_check_for_updates();
                     }
-                    // The `System → Silent Auto-Update` switch, under the one above it: whether
-                    // an update any check finds is put on without asking, wherever the app is idle.
-                    // Turning it on while one is already on offer puts that one on, on a thread of
-                    // its own — the download is megabytes and this is the menu's own thread — or
-                    // keeps it owed where a pin or a menu is on screen (see `the_app_is_idle`).
+                    // `System → Silent Auto-Update` (`config.silent_auto_update`), under the check
+                    // row: whether a found update installs without asking when
+                    // `updates::the_app_is_idle()` holds. Turning it on calls
+                    // `updates::install_silently_in_background` (no-op without an offer): starts a
+                    // worker when idle, else marks it owed (`AWAITING_INSTALL`) for `TIMER_DUE`.
                     ID_TRAY_SILENT_AUTO_UPDATE => {
                         toggle_silent_auto_update();
                     }
-                    // The tray's Enable Preview row throws the same switch as the toggle key:
-                    // the gate(s) the mode and target name (see `toggle_by_the_toggle_key`).
+                    // `Enable Preview` row: same switch as the toggle key — flips the gate(s)
+                    // `AppConfig::toggle_key_target_in_effect()` names (derived from `preview_mode`
+                    // + `toggle_key_target`; see `toggle_by_the_toggle_key`).
                     ID_TRAY_ENABLE => {
                         toggle_by_the_toggle_key();
                     }
-                    // The `Preview Mode` submenu's four answers: what this run shows at all,
-                    // the gate in front of the toggle key's two gates (see `set_preview_mode`).
+                    // `Preview Mode` submenu (4 radio answers): what this run may show — `Both`,
+                    // `HoverPromotion`, `HoverOnly`, `PinOnly`. `set_preview_mode` also re-enables
+                    // both toggle gates (`preview_enabled = pin_enabled = true`).
                     ID_TRAY_PREVIEW_MODE_BOTH => set_preview_mode(PreviewMode::Both),
                     ID_TRAY_PREVIEW_MODE_PROMOTION => set_preview_mode(PreviewMode::HoverPromotion),
                     ID_TRAY_PREVIEW_MODE_HOVER => set_preview_mode(PreviewMode::HoverOnly),
                     ID_TRAY_PREVIEW_MODE_PIN => set_preview_mode(PreviewMode::PinOnly),
-                    // And what the toggle key turns on and off under the mode, in the `Toggle Key`
-                    // submenu below the trigger key's (see `set_toggle_key_target`).
+                    // `Preview Mode → Toggle Key` submenu: which gate(s) one toggle-key press flips
+                    // (`Both`/`HoverOnly`/`PinOnly`); outside `Both`,
+                    // `AppConfig::toggle_key_target_in_effect` forces the mode's single gate
+                    // (`set_toggle_key_target` also repairs a stranded pin gate).
                     ID_TRAY_TOGGLE_KEY_BOTH => set_toggle_key_target(ToggleKeyTarget::Both),
                     ID_TRAY_TOGGLE_KEY_HOVER => set_toggle_key_target(ToggleKeyTarget::HoverOnly),
                     ID_TRAY_TOGGLE_KEY_PIN => set_toggle_key_target(ToggleKeyTarget::PinOnly),
-                    // The `Preview Settings → General → Enable in Browse Dialogs` row: whether a preview is
-                    // made where a browse dialog is showing. It writes no window of its own and takes none
-                    // down of a folder's — a dialog is nobody's Explorer window — and the preview on screen
-                    // is rebuilt from the hover it came from, so a preview standing in a dialog goes with
-                    // the switch that stopped it (see `toggle_browse_dialog_preview`).
+                    // `Preview Settings → General → Enable in Browse Dialogs`
+                    // (`config.browse_dialog_preview_enabled`): whether a preview is made in a browse
+                    // dialog listing. Owns no window and takes none down; `refresh_preview()` rebuilds
+                    // the hover so a preview standing in a dialog goes with the switch
+                    // (`toggle_browse_dialog_preview`).
                     ID_TRAY_BROWSE_DIALOG_PREVIEW_ENABLED => {
                         toggle_browse_dialog_preview();
                     }
-                    // The other row of the same `General` submenu: whether a preview is made where
-                    // Everything is showing its results. It writes no window of its own — Everything's
-                    // window is somebody else's, and nothing here moves it — and the preview on screen is
-                    // rebuilt from the hover it came from, so one standing in Everything goes with the
-                    // switch that stopped it (see `toggle_everything_previews`).
+                    // `Preview Settings → General → Enable in Everything`
+                    // (`config.everything_previews`): voidtools Everything results are previewed
+                    // listings. Owns no window (Everything's window is not ours); `refresh_preview()`
+                    // rebuilds the hover (`toggle_everything_previews`).
                     ID_TRAY_EVERYTHING_PREVIEWS => {
                         toggle_everything_previews();
                     }
-                    // And of the fourth kind: whether a preview is made in a Q-Dir pane. Q-Dir's
-                    // windows are somebody else's and nothing here moves them, so what the switch
-                    // stops is the preview standing in one (see `toggle_q_dir_previews`).
+                    // `Preview Settings → General → Enable in Q-Dir` (`config.q_dir_previews`):
+                    // Q-Dir panes are previewed listings. Q-Dir's windows are not ours; the switch
+                    // stops the preview standing in one via `refresh_preview()`
+                    // (`toggle_q_dir_previews`).
                     ID_TRAY_Q_DIR_PREVIEWS => {
                         toggle_q_dir_previews();
                     }
-                    // And the two GPU-drawn file managers beside it, in the same `General` submenu:
-                    // rustyfiles (a stock GPUI window class and the `rustyfiles.exe` process behind it)
-                    // and Arke (its own `ArkeWindow` class). Both are on where the app starts (see
-                    // `toggle_rustyfiles_previews` and `toggle_arke_previews`).
+                    // `Preview Settings → General`: the two GPU-drawn file managers supported by name
+                    // — `Enable in rustyfiles` (stock GPUI class + `rustyfiles.exe` process) and
+                    // `Enable in Arke` (own `ArkeWindow` class). Both default on
+                    // (`toggle_rustyfiles_previews`, `toggle_arke_previews`).
                     ID_TRAY_RUSTYFILES_PREVIEWS => {
                         toggle_rustyfiles_previews();
                     }
                     ID_TRAY_ARKE_PREVIEWS => {
                         toggle_arke_previews();
                     }
-                    // Below the separator: the generic GPUI switch, off where the app starts, for any
-                    // other GPUI program whose rows and path bar the generic reader can read (see
-                    // `toggle_gpui_app_previews`).
+                    // Below the General submenu's separator: `Enable in GPUI App`, the generic GPUI
+                    // switch (default off) for other GPUI programs whose rows/path bar the reader can
+                    // read (`toggle_gpui_app_previews`).
                     ID_TRAY_GPUI_APP_PREVIEWS => {
                         toggle_gpui_app_previews();
                     }
-                    // The `Restore Pin Mode Window` row above `System`: a command rather than a
-                    // switch, and one that writes nothing — the pin that is up is put back over
-                    // everything and given the keyboard (see `restore_pin_mode`).
+                    // `Restore Pin Mode Window` row above `System` (appended only while
+                    // `app::seam::the_pin_is_up()`): a command, writes no setting; asks the preview
+                    // thread to bring the pin back over everything and take the keyboard
+                    // (`restore_pin_mode` -> `PreviewMessage::PinRestore`).
                     ID_TRAY_PIN_RESTORE => {
                         restore_pin_mode();
                     }
@@ -503,8 +509,10 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_PRIORITIZE_KEYBOARD => toggle_prioritize_keyboard(),
                     ID_TRAY_ENGINE_OFFICE_MS => set_office_engine(OfficeEngine::MicrosoftOffice),
                     ID_TRAY_ARTCRAFT_ENABLED => set_office_engine(OfficeEngine::ArtCraft),
-                    // The rows under an engine's name, by the engine they are under and
-                    // which of its two rows was picked: the detected program or the picker.
+                    // `Engine → Office Engine → <engine>` path rows: offset / `OFFICE_PATH_ITEMS`
+                    // selects the engine (`OFFICE_PATH_ENGINES`), offset % 2 the row — 0 = detected
+                    // program (`set_office_engine_path(engine, None)`, clears manual path), 1 =
+                    // picker (`browse_office_engine_path`).
                     cmd if (ID_TRAY_OFFICE_PATH_BASE
                         ..ID_TRAY_OFFICE_PATH_BASE
                             + (OFFICE_PATH_ENGINES.len() * OFFICE_PATH_ITEMS) as u16)
@@ -519,9 +527,9 @@ unsafe extern "system" fn tray_window_proc(
                             browse_office_engine_path(engine);
                         }
                     }
-                    // The rows under an ArtCraft member's name, by the member they are
-                    // under and which of its two rows was picked: a program choice only,
-                    // never the engine choice (see `set_artcraft_engine_path`).
+                    // `Engine → Office Engine → ArtCraft → <member>` path rows, same offset layout
+                    // over `ART_CRAFT_ENGINES`: chooses the member's program only, never changes
+                    // `office_engine` (`set_artcraft_engine_path`).
                     cmd if (ID_TRAY_ARTCRAFT_PATH_BASE
                         ..ID_TRAY_ARTCRAFT_PATH_BASE
                             + (ART_CRAFT_ENGINES.len() * OFFICE_PATH_ITEMS) as u16)
@@ -536,8 +544,8 @@ unsafe extern "system" fn tray_window_proc(
                             browse_artcraft_engine_path(engine);
                         }
                     }
-                    // Which engine is asked behind the chosen one, by the position the
-                    // `Fallback` submenu listed it at.
+                    // `Engine → Office Engine → Fallback` submenu: which engine is asked behind the
+                    // chosen one; index into `OFFICE_FALLBACK_CHOICES` (`set_office_fallback`).
                     cmd if (ID_TRAY_OFFICE_FALLBACK_BASE
                         ..ID_TRAY_OFFICE_FALLBACK_BASE + OFFICE_FALLBACK_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -549,9 +557,8 @@ unsafe extern "system" fn tray_window_proc(
                         }
                     }
                     ID_TRAY_VIDEO_ENGINE_FALLBACK => toggle_video_engine_fallback(),
-                    // Which engine plays a video, by the position it was listed at: the
-                    // `Video Engine` submenu is the same base-plus-position arrangement every value
-                    // menu here is.
+                    // `Engine → Video Engine`: which player decodes a film; index into
+                    // `VIDEO_ENGINE_CHOICES` (`set_video_engine`; latched at preview build).
                     cmd if (ID_TRAY_VIDEO_ENGINE_BASE
                         ..ID_TRAY_VIDEO_ENGINE_BASE + VIDEO_ENGINE_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -560,18 +567,17 @@ unsafe extern "system" fn tray_window_proc(
                             VIDEO_ENGINE_CHOICES[(cmd - ID_TRAY_VIDEO_ENGINE_BASE) as usize],
                         )
                     }
-                    // A backdrop, by the position it was listed at: an image's or a
-                    // document's, whichever half of the `Background` submenu it was in.
+                    // `Background → Image` half: picture backdrop; index into `BACKGROUND_CHOICES`
+                    // (`set_image_background`).
                     cmd if (ID_TRAY_IMAGE_BACKGROUND_BASE
                         ..ID_TRAY_IMAGE_BACKGROUND_BASE + BACKGROUND_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_image_background(cmd - ID_TRAY_IMAGE_BACKGROUND_BASE)
                     }
-                    // And the band beside a zoomed picture's own backdrop, which is the
-                    // picture's `Pin Mode → Zoom Background` half rather than one of the `Background`
-                    // submenu's: it is three wide, and its range sits in the slack between
-                    // the picture's `Shuffle` row and the theme items.
+                    // `Preview Settings → Image → Pin Mode → Zoom Background`: backdrop band behind
+                    // a zoomed pinned picture; own 3-entry range (`ZOOM_BACKGROUND_CHOICES`,
+                    // `set_zoom_background`), not part of the top-level `Background` submenu.
                     cmd if (ID_TRAY_ZOOM_BACKGROUND_BASE
                         ..ID_TRAY_ZOOM_BACKGROUND_BASE + ZOOM_BACKGROUND_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -608,48 +614,57 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_html_background(cmd - ID_TRAY_HTML_BACKGROUND_BASE)
                     }
-                    // The row above the levels of each half of the `Volume` submenu, the sound's and
-                    // the video's: switches rather than levels, and read where a player is started
-                    // rather than here.
+                    // `Volume → Video/Audio → Normalize (Expensive)`: switches above each half's
+                    // levels (`normalize_video_volume` / `normalize_volume`); read where a player
+                    // starts, not here (`toggle_normalize_volume`, `toggle_normalize_video_volume`).
+                    // No-op/greyed without FFmpeg.
                     ID_TRAY_NORMALIZE_VOLUME => toggle_normalize_volume(),
                     ID_TRAY_NORMALIZE_VIDEO_VOLUME => toggle_normalize_video_volume(),
-                    // And the row under each of those: whether a level turned on a pin is the level
-                    // the next preview is played at, which is the same bargain — read by the next
-                    // player rather than by anything on screen.
+                    // `Volume → Video/Audio → Remember Level`: whether releasing a pin's volume knob
+                    // writes the level to `video_volume`/`audio_volume` for later hovers and pin
+                    // swaps (`toggle_remember_audio_volume`, `toggle_remember_video_volume`); read as
+                    // the knob moves and on release, not by anything on screen.
                     ID_TRAY_REMEMBER_VOLUME => toggle_remember_audio_volume(),
                     ID_TRAY_REMEMBER_VIDEO_VOLUME => toggle_remember_video_volume(),
-                    // The row under `Preview Settings → Video`: whether a
-                    // film's own subtitle tracks are probed for and copied out at all,
-                    // which is read where a probe runs and where a player is started
-                    // rather than by anything on screen.
+                    // `Preview Settings → Video → Subtitles` (`video_subtitles`, default false):
+                    // whether a film's embedded subtitle tracks are probed and copied out for hover
+                    // playback; read at probe and player launch, not by anything on screen
+                    // (`toggle_video_subtitles`).
                     ID_TRAY_VIDEO_SUBTITLES => toggle_video_subtitles(),
-                    // Whether a hovered film or sound goes round at the end of it: the
-                    // `Loop` rows, one per kind.
+                    // `Video → Loop` / `Audio → Loop`: whether a hovered film/sound loops at end of
+                    // file (`video_loop` / `audio_loop`); read at player start (`toggle_loop`).
                     ID_TRAY_VIDEO_LOOP => toggle_loop(true),
                     ID_TRAY_AUDIO_LOOP => toggle_loop(false),
-                    // Whether a *pinned* film, sound or picture takes the next file of its walk at
-                    // random: the `Shuffle` rows, one per kind, which its end of file and its
-                    // own next key and button all ask.
+                    // `Pin Mode → Shuffle` (Image/Video/Audio): whether a *pinned* anchor takes its
+                    // next file at random; each range is its own `pin_mode_*_shuffle`
+                    // (`toggle_pin_shuffle`), read at the next step (Next key/button, end-of-file
+                    // `Jump`).
                     ID_TRAY_VIDEO_SHUFFLE => toggle_pin_shuffle(PinShuffle::Video),
                     ID_TRAY_AUDIO_SHUFFLE => toggle_pin_shuffle(PinShuffle::Audio),
-                    // Whether a pinned sound's playlist band puts its camera on the file its
-                    // walk stepped onto: the band's own row, under `Audio → Pin Mode → Playlist`.
+                    // `Audio → Pin Mode → Playlist → Camera Follows on Seek`: whether a pinned
+                    // sound's playlist band scrolls its camera to the file the walk stepped onto
+                    // (`pin_mode_audio_camera_follows`, `toggle_pin_camera_follows`).
                     ID_TRAY_PIN_MODE_AUDIO_CAMERA_FOLLOWS => toggle_pin_camera_follows(),
-                    // And whether a sound taken up pinned is given a band at all: the same submenu's
-                    // other row (see `toggle_pin_playlist_always_open`).
+                    // `Audio → Pin Mode → Playlist → Always Open Playlist`: whether a sound taken up
+                    // pinned comes up with its playlist band open
+                    // (`pin_mode_audio_playlist_always_open`, `toggle_pin_playlist_always_open`).
                     ID_TRAY_PIN_MODE_AUDIO_PLAYLIST_ALWAYS_OPEN => {
                         toggle_pin_playlist_always_open()
                     }
                     ID_TRAY_IMAGE_SHUFFLE => toggle_pin_shuffle(PinShuffle::Image),
-                    // Which metadata families are read, listed and applied to a picture.
+                    // `Preview Settings → Image → Apply Metadata`: six metadata families
+                    // (`MetadataFamily`, `config.metadata_*`); `toggle_metadata` sends
+                    // `PreviewMessage::Refresh` so the changed pixel key re-decodes.
                     ID_TRAY_METADATA_EXIF => toggle_metadata(MetadataFamily::Exif),
                     ID_TRAY_METADATA_IPTC => toggle_metadata(MetadataFamily::Iptc),
                     ID_TRAY_METADATA_XMP => toggle_metadata(MetadataFamily::Xmp),
                     ID_TRAY_METADATA_C2PA => toggle_metadata(MetadataFamily::C2pa),
                     ID_TRAY_METADATA_ICC => toggle_metadata(MetadataFamily::Icc),
                     ID_TRAY_METADATA_MAKER_NOTES => toggle_metadata(MetadataFamily::MakerNotes),
-                    // What a pinned film or sound does at the end of it, by the position
-                    // the end of file was listed at — the film's own range and the sound's.
+                    // `Pin Mode → End of File` under `Preview Settings → Video` (video=true) and
+                    // `Audio` (video=false): what a pinned film/sound does at end of pass —
+                    // `PIN_END_OF_FILE_CHOICES` = Pause/Loop/Continue (`Continue` is the tray's
+                    // `Jump`); `set_pin_end_of_file`.
                     cmd if (ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE
                         ..ID_TRAY_PIN_MODE_VIDEO_END_OF_FILE_BASE
                             + PIN_END_OF_FILE_CHOICES.len() as u16)
@@ -664,10 +679,9 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_pin_end_of_file(cmd - ID_TRAY_PIN_MODE_AUDIO_END_OF_FILE_BASE, false)
                     }
-                    // A level of either half of the `Volume` rows inside `Volume →
-                    // Video` and `Volume → Audio`, by the position it was
-                    // listed at. The two halves offer the same levels, so one table answers for
-                    // both and each range is what says which setting was meant.
+                    // `Volume → Video` and `Volume → Audio` levels: both halves share
+                    // `VOLUME_CHOICES` (`set_video_volume` / `set_audio_volume`); each range names
+                    // its setting.
                     cmd if (ID_TRAY_VIDEO_VOLUME_BASE
                         ..ID_TRAY_VIDEO_VOLUME_BASE + VOLUME_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -680,19 +694,17 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_audio_volume(cmd - ID_TRAY_AUDIO_VOLUME_BASE)
                     }
-                    // And where a sound starts, by the position the way it names was listed at —
-                    // its own range, below both halves of the volume in the menu and past them
-                    // here (see `AUDIO_SEEK_CHOICES`).
+                    // `Preview Settings → Audio → Seek`: where a hovered sound starts (`audio_seek`,
+                    // `AUDIO_SEEK_CHOICES`; `set_audio_seek` commits only, next sound reads it).
                     cmd if (ID_TRAY_AUDIO_SEEK_BASE
                         ..ID_TRAY_AUDIO_SEEK_BASE + AUDIO_SEEK_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_audio_seek(cmd - ID_TRAY_AUDIO_SEEK_BASE)
                     }
-                    // And the pin's own answer to the same question, from the
-                    // range directly below the hover's: where a *pinned* sound
-                    // starts is the pin's setting's to decide (see
-                    // `pin_mode_audio_seek`).
+                    // `Preview Settings → Audio → Pin Mode → Seek`: where a *pinned* sound starts
+                    // (`pin_mode_audio_seek`, same `AUDIO_SEEK_CHOICES`); its range sits directly
+                    // after `ID_TRAY_AUDIO_SEEK_BASE` (`set_pin_mode_audio_seek`).
                     cmd if (ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE
                         ..ID_TRAY_PIN_MODE_AUDIO_SEEK_BASE + AUDIO_SEEK_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -702,17 +714,19 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_POSITION_FOLLOW => set_follow_cursor(true),
                     ID_TRAY_POSITION_BEST => set_follow_cursor(false),
                     ID_TRAY_BYPASS_PLACEMENT => toggle_bypass_placement(),
-                    // A way of keeping a preview off the hovered item, by the position it
-                    // was listed at.
+                    // `Placement → Avoid` submenu: how far a preview stays off the hovered/focused
+                    // item (`avoid_mode`; `AVOID_CHOICES` = Off/Filename/FilenameColumn/Details,
+                    // `set_avoid_mode`); measured with the next hover.
                     cmd if (ID_TRAY_AVOID_BASE
                         ..ID_TRAY_AVOID_BASE + AVOID_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_avoid_mode(cmd - ID_TRAY_AVOID_BASE)
                     }
-                    // A delay of one of the three `Timing` submenus, by the position it was
-                    // listed at. The three offer the same delays, so one table answers for
-                    // all of them and each range is what says which setting was meant.
+                    // `Timing` submenu's three delay submenus (`Hover Delay`, `Rehover Delay`,
+                    // `Settling Delay`): all share `TIMING_DELAY_CHOICES_MS`; each range names its
+                    // setting (`set_hover_delay` / `set_same_file_rehover_delay` /
+                    // `set_settling_delay`).
                     cmd if (ID_TRAY_DELAY_BASE
                         ..ID_TRAY_DELAY_BASE + TIMING_DELAY_CHOICES_MS.len() as u16)
                         .contains(&cmd) =>
@@ -731,9 +745,9 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_settling_delay(cmd - ID_TRAY_SETTLING_DELAY_BASE)
                     }
-                    // How often the loop looks at the pointer's world, by the position its
-                    // item was listed at: the one command here that sets the app's own rate
-                    // rather than a delay a hover waits out.
+                    // `Performance → Explorer Poll` (`tick_ms`): how often the Explorer hook polls
+                    // the pointer while Explorer has focus; the one command here that sets the app's
+                    // own rate rather than a hover delay (`TICK_CHOICES_MS`, `set_tick_ms`).
                     cmd if (ID_TRAY_TICK_BASE
                         ..ID_TRAY_TICK_BASE + TICK_CHOICES_MS.len() as u16)
                         .contains(&cmd) =>
@@ -742,8 +756,8 @@ unsafe extern "system" fn tray_window_proc(
                     }
                     ID_TRAY_OPEN_CONFIG => open_config_file(),
                     ID_TRAY_LANGUAGE_SYSTEM => set_language_system(),
-                    // A language row, by the position the `Language` submenu listed it at rather
-                    // than any position in the folder.
+                    // `System → Language` row: index into the listed locales as the submenu built
+                    // them (`set_language_from_menu`), not a folder position; out-of-range no-op.
                     cmd if (ID_TRAY_LANGUAGE_BASE
                         ..ID_TRAY_LANGUAGE_BASE + MAX_TRAY_LANGUAGES as u16)
                         .contains(&cmd) =>
@@ -755,28 +769,27 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_LANGUAGE_USE_BUILTIN => use_builtin_language(),
                     ID_TRAY_RESET_SETTINGS => reset_settings_from_tray(),
                     ID_TRAY_RESET_LISTS => reset_lists_from_tray(),
-                    // A row of the `Components` submenu, by the position it was listed at. Only the
-                    // rows this machine is missing and has a page for carry an id, and the row an
-                    // id stands for is read again from the machine rather than kept from the menu
-                    // build, so nothing has to be remembered between the click and the row (see
-                    // `open_codec_page`).
+                    // `Components` row: index into `codecs::{video,audio,images,engines}` rows in
+                    // that order; only missing rows with a link get a nonzero id, and the click
+                    // re-reads the row from the machine (`submenus::open_codec_page`).
                     cmd if (ID_TRAY_CODEC_BASE..ID_TRAY_CODEC_BASE + CODEC_COMMANDS)
                         .contains(&cmd) =>
                     {
                         open_codec_page(cmd - ID_TRAY_CODEC_BASE)
                     }
-                    // A row of the `Components → Install` submenu, by the position it was listed at: the
-                    // table is what this app can install rather than what is missing, so the id means
-                    // the same engine on both sides of the click (see `install_engine`).
+                    // `Components → Install` row: index into `codecs::installable()` (what this app
+                    // can install, not what is missing); click re-reads the row and confirms
+                    // (`submenus::install_engine` -> `winget::install`).
                     cmd if (ID_TRAY_INSTALL_BASE..ID_TRAY_INSTALL_BASE + INSTALL_COMMANDS)
                         .contains(&cmd) =>
                     {
                         install_engine(cmd - ID_TRAY_INSTALL_BASE)
                     }
-                    // A row of the `Engine → Video Engine → MPV` submenu, by the position it was
-                    // listed at: a detected install, or the picker after them. The installs are
-                    // re-enumerated in the same order the menu listed them, so the id means the
-                    // same thing on both sides (see `set_mpv_path`, `browse_mpv_path`).
+                    // `Engine → Video Engine → MPV` rows: index into the re-enumerated
+                    // `codecs::mpv_installs()` (same order as the menu) — offset
+                    // `video_path_row_offset(installs, installs)` is the picker (`browse_mpv_path`),
+                    // any other offset maps to an install (`set_mpv_path`; `installs == 0` shifts by
+                    // one).
                     cmd if (ID_TRAY_MPV_BASE..ID_TRAY_MPV_BASE + MPV_COMMANDS).contains(&cmd) => {
                         let installs = crate::formats::codecs::mpv_installs().len();
                         let offset = (cmd - ID_TRAY_MPV_BASE) as usize;
@@ -786,9 +799,9 @@ unsafe extern "system" fn tray_window_proc(
                             set_mpv_path((offset - usize::from(installs == 0)) as u16);
                         }
                     }
-                    // A row of the `Engine → Video Engine → FFmpeg` submenu, the same way: a
-                    // detected installation, or the picker after them (see `set_ffmpeg_path`,
-                    // `browse_ffmpeg_path`).
+                    // `Engine → Video Engine → FFmpeg` rows: same layout over
+                    // `codecs::ffmpeg_installs()` — picker = `video_path_row_offset(installs,
+                    // installs)` (`browse_ffmpeg_path`), else install index (`set_ffmpeg_path`).
                     cmd if (ID_TRAY_FFMPEG_PATH_BASE
                         ..ID_TRAY_FFMPEG_PATH_BASE + FFMPEG_COMMANDS)
                         .contains(&cmd) =>
@@ -801,7 +814,8 @@ unsafe extern "system" fn tray_window_proc(
                             set_ffmpeg_path((offset - usize::from(installs == 0)) as u16);
                         }
                     }
-                    // How large a picture is drawn, by the position its item was listed at.
+                    // `Scaling → Image` (`preview_scale`): index into `BITMAP_SCALE_CHOICES`
+                    // (`set_preview_scale`; next hover).
                     cmd if (ID_TRAY_SCALE_BASE
                         ..ID_TRAY_SCALE_BASE + BITMAP_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -810,8 +824,9 @@ unsafe extern "system" fn tray_window_proc(
                     }
                     ID_TRAY_THEME_LIGHT => set_theme(TextTheme::Light),
                     ID_TRAY_THEME_DARK => set_theme(TextTheme::Dark),
-                    // The `theme` folder's items, by the position the submenu gave
-                    // them rather than any position in the folder.
+                    // `Theme` submenu custom entries: index into `TRAY_CUSTOM_THEMES` as listed (the
+                    // `theme` folder truncated to `MAX_TRAY_CUSTOM_THEMES`), not a folder position;
+                    // out-of-range no-op (`set_theme_from_menu`).
                     cmd if (ID_TRAY_THEME_CUSTOM_BASE
                         ..ID_TRAY_THEME_CUSTOM_BASE + MAX_TRAY_CUSTOM_THEMES as u16)
                         .contains(&cmd) =>
@@ -839,62 +854,69 @@ unsafe extern "system" fn tray_window_proc(
                     ID_TRAY_TYPE_DESIGN => toggle_preview_type(PreviewType::Design),
                     ID_TRAY_TYPE_VECTOR => toggle_preview_type(PreviewType::Vector),
                     ID_TRAY_TYPE_MODELS => toggle_preview_type(PreviewType::Models),
-                    // An engine's TTL, by the position it was listed at: the player, then the
-                    // three engines this app keeps warm between documents.
+                    // `Engine → MPV TTL` (`video_engine_idle`): how long the hover film's resident
+                    // mpv is kept between hovers; index into `ENGINE_IDLE_CHOICES`
+                    // (`set_mpv_engine_idle`).
                     cmd if (ID_TRAY_MPV_IDLE_BASE
                         ..ID_TRAY_MPV_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_mpv_engine_idle(cmd - ID_TRAY_MPV_IDLE_BASE)
                     }
-                    // Every Office engine's idle time, in the one range they all share.
+                    // `Engine → Office Engine TTL` (`office_engine_idle`): one TTL shared by
+                    // Microsoft Office and LibreOffice (`set_office_engine_idle`).
                     cmd if (ID_TRAY_ENGINE_IDLE_BASE
                         ..ID_TRAY_ENGINE_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_office_engine_idle(cmd - ID_TRAY_ENGINE_IDLE_BASE)
                     }
-                    // The browser engine's idle time, the same way.
+                    // `Engine → WebView2 TTL` (`webview_idle`): kept hover browser engine
+                    // (`set_webview_idle`).
                     cmd if (ID_TRAY_WEBVIEW_IDLE_BASE
                         ..ID_TRAY_WEBVIEW_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_webview_idle(cmd - ID_TRAY_WEBVIEW_IDLE_BASE)
                     }
-                    // And the environment a pinned PDF is drawn by, after its last viewer.
+                    // `Engine → WebView2 PDF TTL` (`webview_pdf_idle`): WebView2 environment behind
+                    // a pinned PDF viewer, kept after its last viewer closes (`set_webview_pdf_idle`).
                     cmd if (ID_TRAY_WEBVIEW_PDF_IDLE_BASE
                         ..ID_TRAY_WEBVIEW_PDF_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_webview_pdf_idle(cmd - ID_TRAY_WEBVIEW_PDF_IDLE_BASE)
                     }
-                    // And the viewer a model is drawn by, which is the one kept engine with a
-                    // window of its own in the range beside it.
+                    // `Engine → F3D TTL` (`f3d_idle`): how long a hover's f3d viewer stays warm
+                    // after the hover ends — the one kept engine whose host outlives its hover
+                    // (`src/ui/preview_window/hover_film_host.rs`, `set_f3d_idle`).
                     cmd if (ID_TRAY_F3D_IDLE_BASE
                         ..ID_TRAY_F3D_IDLE_BASE + ENGINE_IDLE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_f3d_idle(cmd - ID_TRAY_F3D_IDLE_BASE)
                     }
-                    // An away time for the `Away Timer`, by the position it was listed at.
+                    // `Engine → Away Timer` (`afk_timer_seconds`): idle threshold for engines set to
+                    // `EngineIdle::Away` (also gates the away flush); `AFK_TIMER_CHOICES_SECS`
+                    // (`set_afk_timer`).
                     cmd if (ID_TRAY_AFK_TIMER_BASE
                         ..ID_TRAY_AFK_TIMER_BASE + AFK_TIMER_CHOICES_SECS.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_afk_timer(cmd - ID_TRAY_AFK_TIMER_BASE)
                     }
-                    // Whether a video is decoded on the graphics card, which is the
-                    // `Hardware Acceleration (MPV Only)` row of the `Performance`
-                    // submenu and so has an id of its own rather than
-                    // a range.
+                    // `Performance → Hardware Acceleration (MPV Only)` (`video_hw_accel`, default
+                    // true): mpv gets `--hwdec=auto` only; FFmpeg's player never gets `-hwaccel`; no
+                    // `mpv.exe` => off regardless (`src/ui/preview_window/video_hw.rs`).
                     ID_TRAY_VIDEO_HW_ACCEL => toggle_video_hw_accel(),
-                    // Whether the away timer reaches the app's memory caches as well as its
-                    // engines — the `Performance → Memory → Respect Away Timer` row, above the
-                    // sizes under it and so an id of its own rather than a range.
+                    // `Performance → Memory → Respect Away Timer` (`respect_away_timer`, default
+                    // true): away timer also flushes RAM caches, not only engines; read live each
+                    // tick (`toggle_respect_away_timer`).
                     ID_TRAY_RESPECT_AWAY_TIMER => toggle_respect_away_timer(),
-                    // A cache size, by the position it was listed at. Each cache is bounded by the
-                    // sizes it offers rather than by the base of the next one, so an item of a
-                    // submenu added past these is not read as a cache size.
+                    // Cache-size rows: each range is bounded by its own table's length
+                    // (`IMAGE_CACHE_SIZE_CHOICES_MB` for Image; `DISK_CACHE_SIZE_CHOICES_MB` for
+                    // Document, Image disk cache and General), not by the next base; an item added
+                    // past the table is not read as a cache size.
                     cmd if (ID_TRAY_IMAGE_CACHE_BASE
                         ..ID_TRAY_IMAGE_CACHE_BASE + IMAGE_CACHE_SIZE_CHOICES_MB.len() as u16)
                         .contains(&cmd) =>
@@ -922,17 +944,18 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_general_disk_cache_mb(cmd - ID_TRAY_GENERAL_DISK_CACHE_BASE)
                     }
-                    // The ceiling one hover is answered under, by the position it was
-                    // listed at.
+                    // `Performance → Memory → Decode Budget` (`decode_budget_gb`): per-hover
+                    // decode/read ceiling, UNIT: GB (`DECODE_BUDGET_CHOICES_GB`,
+                    // `set_decode_budget_gb`).
                     cmd if (ID_TRAY_DECODE_BUDGET_BASE
                         ..ID_TRAY_DECODE_BUDGET_BASE + DECODE_BUDGET_CHOICES_GB.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_decode_budget_gb(cmd - ID_TRAY_DECODE_BUDGET_BASE)
                     }
-                    // And the room a pinned picture's run of frames is given, by the
-                    // position it was listed at: the one ceiling here that bounds
-                    // what is kept rather than what one decode may ask for.
+                    // `Performance → Memory → Animated Image` (`animated_webp_budget_mb`): room a
+                    // pinned animated picture's held frame run may take; bounds what is kept, not one
+                    // decode (`ANIMATED_WEBP_BUDGET_CHOICES_MB`, `set_animated_webp_budget_mb`).
                     cmd if (ID_TRAY_ANIMATED_WEBP_BUDGET_BASE
                         ..ID_TRAY_ANIMATED_WEBP_BUDGET_BASE
                             + ANIMATED_WEBP_BUDGET_CHOICES_MB.len() as u16)
@@ -940,9 +963,9 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_animated_webp_budget_mb(cmd - ID_TRAY_ANIMATED_WEBP_BUDGET_BASE)
                     }
-                    // And the one budget here that is not a stack of frames: the pages that were
-                    // parsed, the listings an archive was walked for and the picture the image
-                    // converter develops, held to one total between them (see `others_cache`).
+                    // `Performance → Memory → Others` (`others_cache_mb`): one byte total shared by
+                    // parsed text documents, archive/listing texts and the ImageMagick developed
+                    // picture (`src/others_cache.rs`, `set_others_cache_mb`).
                     cmd if (ID_TRAY_OTHERS_CACHE_BASE
                         ..ID_TRAY_OTHERS_CACHE_BASE
                             + OTHERS_CACHE_SIZE_CHOICES_MB.len() as u16)
@@ -950,8 +973,9 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_others_cache_mb(cmd - ID_TRAY_OTHERS_CACHE_BASE)
                     }
-                    // A share of the display a document is drawn at, by the position it
-                    // was listed at: the vector scale, and the two page scales beside it.
+                    // `Scaling → Vector` (`vector_scale`) and the two page scales beside it —
+                    // `Ebook` (`ebook_scale`) and `Document` (`document_scale`): share of display room,
+                    // `DOCUMENT_SCALE_CHOICES` (`set_vector_scale`, etc.; next hover).
                     cmd if (ID_TRAY_VECTOR_SCALE_BASE
                         ..ID_TRAY_VECTOR_SCALE_BASE + DOCUMENT_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -976,53 +1000,52 @@ unsafe extern "system" fn tray_window_proc(
                     {
                         set_font_scale(cmd - ID_TRAY_FONT_SCALE_BASE)
                     }
-                    // And how much of the display a design document is drawn over, the same
-                    // question asked of the picture a file keeps of the whole of one.
+                    // `Scaling → Design` (`design_scale`): share of display room for the picture a
+                    // design document keeps (`DOCUMENT_SCALE_CHOICES`, `set_design_scale`).
                     cmd if (ID_TRAY_DESIGN_SCALE_BASE
                         ..ID_TRAY_DESIGN_SCALE_BASE + DOCUMENT_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_design_scale(cmd - ID_TRAY_DESIGN_SCALE_BASE)
                     }
-                    // And how much of the display a model is drawn over, the same question
-                    // asked of a scene an installed f3d draws at whatever box it is given.
+                    // `Scaling → 3D` (`model_scale`): share of display room for an f3d-rendered model
+                    // (a scene has no own size; `src/formats/f3d_render.rs` draws at the requested box;
+                    // `set_model_scale`).
                     cmd if (ID_TRAY_MODEL_SCALE_BASE
                         ..ID_TRAY_MODEL_SCALE_BASE + DOCUMENT_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_model_scale(cmd - ID_TRAY_MODEL_SCALE_BASE)
                     }
-                    // And how much of the display a page of text is measured in, the same
-                    // question the rows above it are asked of a document.
+                    // `Scaling → Text` (`text_scale`): ceiling on the work-area room a text page is
+                    // measured in, not a zoom (`set_text_scale`).
                     cmd if (ID_TRAY_TEXT_SCALE_BASE
                         ..ID_TRAY_TEXT_SCALE_BASE + DOCUMENT_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_text_scale(cmd - ID_TRAY_TEXT_SCALE_BASE)
                     }
-                    // How large a video is drawn, by the position its item was listed at: the
-                    // same shares the pictures above it are offered, in a range of their own
-                    // because the two settings are read one each.
+                    // `Scaling → Video` (`video_scale`, `BITMAP_SCALE_CHOICES`): `FitToScreen`/reduced
+                    // shares = room given to the player's window, `Percent` = share of the film's own
+                    // pixels (`set_video_scale`).
                     cmd if (ID_TRAY_VIDEO_SCALE_BASE
                         ..ID_TRAY_VIDEO_SCALE_BASE + BITMAP_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_video_scale(cmd - ID_TRAY_VIDEO_SCALE_BASE)
                     }
-                    // And how large an animated picture is drawn, the same way again. Which
-                    // files that is — a GIF or a WebP that moves, a PNG that does — is settled
-                    // by the file's own content when its hover is laid out.
+                    // `Scaling → Animated` (`animated_scale`): same `BITMAP_SCALE_CHOICES`; only
+                    // multi-frame GIF/WebP/PNG (or an unreadable sequence format) use it, a still one
+                    // keeps `preview_scale` (`set_animated_scale`).
                     cmd if (ID_TRAY_ANIMATED_SCALE_BASE
                         ..ID_TRAY_ANIMATED_SCALE_BASE + BITMAP_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
                     {
                         set_animated_scale(cmd - ID_TRAY_ANIMATED_SCALE_BASE)
                     }
-                    // And how much of the display a sound's card is laid out over,
-                    // the same question the document scales beside it answer — a card
-                    // holds no bitmap of the file to take a share of, so the share is
-                    // of the room the display has, and the setting written is the
-                    // sound's own.
+                    // `Scaling → Audio` (`audio_scale`, `AUDIO_SCALE_CHOICES`): share of display room
+                    // a sound's card is laid out over (a card has no file bitmap to scale; the share is
+                    // of the room; `set_audio_scale`).
                     cmd if (ID_TRAY_AUDIO_SCALE_BASE
                         ..ID_TRAY_AUDIO_SCALE_BASE + AUDIO_SCALE_CHOICES.len() as u16)
                         .contains(&cmd) =>
@@ -1056,6 +1079,8 @@ unsafe extern "system" fn tray_window_proc(
                 explorer_hook::note_display_change();
                 LRESULT(0)
             }
+            // GOTCHA: only `SPI_SETWORKAREA` (taskbar/work area moved) is treated as a display
+            // change; every setting change still falls through to `DefWindowProcW`.
             WM_SETTINGCHANGE => {
                 if wparam.0 == SPI_SETWORKAREA.0 as usize {
                     explorer_hook::note_display_change();
@@ -1065,8 +1090,8 @@ unsafe extern "system" fn tray_window_proc(
             WM_POWERBROADCAST => {
                 let power_event = wparam.0 as u32;
                 if power_event == PBT_APMRESUMEAUTOMATIC || power_event == PBT_APMRESUMESUSPEND {
-                    // System resumed from sleep — re-add tray icon in case
-                    // DWM/Explorer restart affected its visibility.
+                    // GOTCHA: on resume (`PBT_APMRESUMEAUTOMATIC` / `PBT_APMRESUMESUSPEND`) remove and
+                    // re-add the icon — a DWM/Explorer restart across sleep can drop its visibility.
                     remove_tray_icon(hwnd);
                     let _ = add_tray_icon(hwnd);
                 }
@@ -1079,10 +1104,12 @@ unsafe extern "system" fn tray_window_proc(
 }
 
 unsafe fn add_tray_icon(hwnd: HWND) -> bool {
-    // The icon the app wears: its own, loaded from the resource the build script compiles it
-    // under, with the Shell's default application icon as the fallback for a build that has
-    // none (see `app_icon`).
+    // `crate::app::app_icon::app_icon` loads the exe's embedded resource ID `1` (`build.rs`
+    // `winres::set_icon`), falling back to `IDI_APPLICATION`; the returned `HICON` is `LR_SHARED`
+    // (borrowed — never `DestroyIcon`).
     let hicon = crate::app::app_icon::app_icon();
+    // INVARIANT: the icon's Shell identity is `(hWnd, uID: 1)`; `remove_tray_icon` passes the
+    // same pair, and both set `cbSize = size_of::<NOTIFYICONDATAW>()`.
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -1093,7 +1120,8 @@ unsafe fn add_tray_icon(hwnd: HWND) -> bool {
         ..Default::default()
     };
 
-    // Set tooltip
+    // Tray tooltip: fixed UTF-16 `szTip` buffer, copied NUL-terminated (`tip_wide`) and truncated
+    // to the buffer width.
     let tip = "Rust Hover Preview";
     let tip_wide: Vec<u16> = tip.encode_utf16().chain(std::iter::once(0)).collect();
     let len = tip_wide.len().min(nid.szTip.len());
@@ -1112,8 +1140,9 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-/// Ask the tray to end itself, from the thread that answered a click: the app leaves the way `Exit`
-/// takes it, and whatever was started before the click is already starting (see `WM_TRAY_LEAVE`).
+/// Post `WM_TRAY_LEAVE` to `TRAY_HWND` so the tray thread ends the app the way `Exit` does (see
+/// `WM_TRAY_LEAVE`); no-op when `TRAY_HWND` is invalid.
+/// XREF: caller `src/shell/tray/commands/toggles.rs::hand_over_to_the_successor`.
 pub(crate) fn leave_the_tray() {
     let hwnd = HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
 
@@ -1122,12 +1151,12 @@ pub(crate) fn leave_the_tray() {
     }
 }
 
-/// Tell the tray window that an install has finished, from the worker that ran it.
+/// Tell the tray window the `winget` install worker finished (`WM_TRAY_INSTALL_FINISHED`).
 ///
-/// The message is posted rather than the slot cleared where the install ended, because clearing it
-/// is the tray's own business: what the rows read while an install is in flight is read on the
-/// thread the menu is built on, and the worker's job ends with the message. A tray window that is
-/// gone — the app on its way out — leaves the slot set, which nothing reads again.
+/// WHY posted rather than clearing `IN_FLIGHT` in the worker: clearing the slot is the tray's
+/// business (`src/app/winget.rs::settle`), and `IN_FLIGHT` is read while rows are built on the
+/// tray thread. GOTCHA: with no tray window (app exiting) the slot stays set; nothing reads it
+/// again.
 pub(crate) fn note_install_finished() {
     let hwnd = HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
 
@@ -1136,8 +1165,8 @@ pub(crate) fn note_install_finished() {
     }
 }
 
-/// Tell the tray window that an update is owed an install the moment the screen is idle, so the
-/// one-second due timer is armed for exactly as long as an install is outstanding.
+/// Tell the tray window an install is owed (`WM_TRAY_INSTALL_AWAITING`) so it arms `TIMER_DUE`
+/// (`DUE_TICK_MS`, 1 s) iff `updates::awaiting_install()`; `TIMER_DUE` dies once nothing is owed.
 pub(crate) fn note_install_awaited() {
     let hwnd = HWND(TRAY_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void);
 
@@ -1146,14 +1175,14 @@ pub(crate) fn note_install_awaited() {
     }
 }
 
-/// Tell the tray window that an update has been put on without asking, from the thread that
-/// started its installer — which is the ending the app owes an install: this thread is the one
-/// that owns the quit, and `PostQuitMessage` reaches only the calling thread's own queue.
+/// Tell the tray window a silent install started (`WM_TRAY_UPDATE_INSTALLED`); the proc clears
+/// `RUNNING` and calls `PostQuitMessage(0)` — `PostQuitMessage` posts `WM_QUIT` only to the
+/// calling thread's queue, so the quit must run on the tray thread.
 ///
-/// The window is waited for rather than expected: the check a run makes as it starts can find,
-/// fetch and start an installer before the tray window exists, and a message posted to no window
-/// is an app that keeps running while the installer waits to replace it. A window that never
-/// comes up means the installer is left to end this app itself.
+/// GOTCHA: waits up to 20 s (50 ms poll) for `TRAY_HWND` — the launch-time update check can fetch
+/// and start an installer before `run_tray` creates the window, and a message posted to no
+/// window leaves the app running while the installer waits to replace it. On timeout the
+/// installer is left to end the app itself.
 pub(crate) fn note_update_installed() {
     let deadline = Instant::now() + Duration::from_secs(20);
 
@@ -1173,14 +1202,12 @@ pub(crate) fn note_update_installed() {
     }
 }
 
-/// Run the tray window and its message loop, which is where this app's main thread spends the
-/// run.
+/// Main-thread entry: register `TRAY_CLASS`, create the hidden tray window, add the icon, arm
+/// the timers, and run the message loop until `WM_QUIT`/`GetMessageW <= 0` or `RUNNING` clears.
 ///
-/// The `trace` is the start's own (see `StartupTrace`), and what it is handed for is the two
-/// steps between the launch and the icon a user is waiting for: the window the icon hangs on
-/// and the icon itself. Everything else on this thread comes after that, and nothing of the
-/// start is left between them — the housekeeping that used to be is on a thread of its own by
-/// the time this is called (see `main`).
+/// `trace` (`crate::StartupTrace`) records two startup steps: `tray window` (after
+/// `TRAY_HWND.store`) and `tray icon` (after the icon lands, retry time included). Housekeeping
+/// runs on its own threads before this is called (`src/main.rs::main`).
 pub fn run_tray(trace: &mut StartupTrace) {
     unsafe {
         let Ok(hinstance) = GetModuleHandleW(None) else {
@@ -1199,14 +1226,16 @@ pub fn run_tray(trace: &mut StartupTrace) {
 
         RegisterClassExW(&wc);
 
-        // `TaskbarCreated` is a registered (not fixed) message ID; Explorer broadcasts it when it
-        // restarts, and the tray window proc re-adds the icon when it sees that ID.
+        // Registered (not fixed) message ID; Explorer broadcasts it when it restarts. Stored in
+        // `TASKBAR_CREATED` (`Release`, loaded `Acquire` in the proc); 0 means
+        // `RegisterWindowMessageW` failed and the proc's `taskbar_created != 0` guard never matches.
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Release,
         );
 
-        // Create hidden window for tray messages
+        // Hidden top-level window (`WS_POPUP | WS_EX_TOOLWINDOW`, no parent): must NOT be an
+        // `HWND_MESSAGE` window — message-only windows do not receive the `TaskbarCreated` broadcast.
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             TRAY_CLASS,
@@ -1233,7 +1262,8 @@ pub fn run_tray(trace: &mut StartupTrace) {
         TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
         trace.step("tray window");
 
-        // Add tray icon (retry briefly in case Explorer isn't ready yet)
+        // Add the icon, retrying 20 x 500 ms (up to 10 s) while `RUNNING` in case Explorer is not
+        // ready; failure clears `RUNNING` and returns.
         let mut added = add_tray_icon(hwnd);
         if !added {
             let mut retries = 20;
@@ -1251,40 +1281,33 @@ pub fn run_tray(trace: &mut StartupTrace) {
             return;
         }
 
-        // The icon is in the tray, which is the last thing the start is between the launch and
-        // anything the user can see: what the retries above cost shows in this step's own time.
+        // Startup trace step `tray icon` (last thing between launch and the visible icon); its
+        // timing includes any retries above.
         trace.step("tray icon");
 
-        // The hours timer is what makes a run check without a menu ever being opened — the checks
-        // used to be the start's and the menu's alone. The short tick is the only road an install
-        // the checks are owed has once the user has finished what they were doing, and it is armed
-        // only while an install is actually owed (`AWAITING_INSTALL`): an idle tray keeps no
-        // one-second timer at all. `SetTimer` with no `TIMERPROC` posts `WM_TIMER` to this window,
-        // so the loop wakes as it does for any other message and nothing polls.
+        // `TIMER_CHECK` lets a run check without a menu ever opening (start, menu open and this
+        // timer share `updates::check_interval_ms()`). `SetTimer` with `TIMERPROC = None` posts
+        // `WM_TIMER` to this window, so `GetMessageW` wakes without polling. `TIMER_DUE` (1 s) is
+        // armed only while an install is owed (`AWAITING_INSTALL`) — GOTCHA: a portable run can
+        // leave `AWAITING_INSTALL` set with no worker (`src/app/updates.rs::start_the_install`
+        // returns before clearing it), so `TIMER_DUE` stays armed.
         let _ = SetTimer(hwnd, TIMER_CHECK, updates::check_interval_ms(), None);
 
-        // And what the start's own check may have found over something already on screen is taken
-        // here rather than a second later: the install is owed the moment the check lands.
+        // Take any install the start's own check left owed before the first timer tick: run
+        // `updates::settle_the_owed_install()` once, then arm `TIMER_DUE` iff still owed.
         updates::settle_the_owed_install();
         if updates::awaiting_install() {
             let _ = SetTimer(hwnd, TIMER_DUE, DUE_TICK_MS, None);
         }
 
-        // Message loop.
-        //
-        // The loop blocks on the window's own messages rather than polling for them: a
-        // window's messages are queued whether or not anyone looks, so there is nothing a
-        // poll would find that a wait does not — and every wake this thread has is a
-        // message. The icon's own clicks, the menu's commands, Explorer restarting, the
-        // system coming back from sleep, and the quit the exit paths post are all of them,
-        // and a poll is a hundred wakeups a second spent finding none.
-        //
-        // Nothing else ends this loop, and nothing has to: the threads that follow it are
-        // signalled by the shutdown after it rather than by a flag looked at here.
+        // Message loop: blocks in `GetMessageW` (no polling — every wake is a message: icon clicks,
+        // menu commands, `TaskbarCreated`, power/display changes, posted `WM_TRAY_*`). Exits when
+        // `GetMessageW` returns `<= 0` (`WM_QUIT`/error) or `RUNNING` is false; after it returns,
+        // `src/main.rs::main` clears `RUNNING` and wakes the other loops/threads.
         let mut msg = MSG::default();
         while RUNNING.load(Ordering::SeqCst) {
-            // Zero is `WM_QUIT`, and −1 a failure that leaves the message empty: neither
-            // is a message to dispatch, and both mean the loop is over.
+            // CONTRACT: `GetMessageW` returns 0 on `WM_QUIT` and -1 (empty `MSG`) on error; neither
+            // is a message to dispatch. `RUNNING = false` makes the outer loop exit too.
             if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
                 RUNNING.store(false, Ordering::SeqCst);
                 break;
@@ -1294,7 +1317,7 @@ pub fn run_tray(trace: &mut StartupTrace) {
             DispatchMessageW(&msg);
         }
 
-        // Cleanup
+        // Idempotent: `WM_DESTROY` may already have removed the icon.
         remove_tray_icon(hwnd);
     }
 }
