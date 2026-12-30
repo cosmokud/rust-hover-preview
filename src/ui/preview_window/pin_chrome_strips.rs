@@ -1,42 +1,33 @@
-//! The windows the pin's chrome and overlays are carried in.
+//! Windows that carry the pin's chrome and overlay pixels above whatever composites in the pin's
+//! band (a hosted film, the DWM page thumbnail, a cover, or the pin's own picture).
 //!
-//! **Why they exist.** The pin's film is drawn by its host — a window of the desktop's standing at
-//! the whole of the band (`pin_film_host`) — and that window composites over the layered surface the
-//! pin paints. So the moment the film began to draw, it stood over the caption and the transport. The
-//! pin's bitmap therefore paints no chrome at all — only its alpha-1 claim on the chrome's rows, which
-//! keeps every press on them the pin's (see `render_pinned_preview_at`) — and the chrome has windows
-//! of its own: layered children of the pin's window, placed at the strips the chrome is painted in,
-//! which composite over whatever stands in the band — the film, the cover, or this app's own picture.
+//! WHY: the pin's layered bitmap paints no chrome pixels — only the alpha-1 hit-test claim on
+//! chrome rows (`paint.rs::render_pinned_preview_at`, `chrome_rows_are_hit_testable`). Chrome is
+//! painted into TLS DIB surfaces (`CHROME_SURFACE`, `TRANSPORT_SURFACE`, `VOLUME_SURFACE`,
+//! `FPS_SURFACE`) and copied by `UpdateLayeredWindow` into layered child strips of the real pin
+//! window: caption (first rows), transport (last rows), volume popup footprint, FPS popup footprint.
+//! A film host or DWM thumbnail composites over the pin window's own content, so chrome painted
+//! into the pin's bitmap would sit under it.
 //!
-//! **The volume popup needs one for the same reason.** It is painted into the pin's own surface too,
-//! but over a hosted film that surface is under the child, so the panel was invisible while its
-//! pixels still took the press. Its strip is a third one, covering only the popup's footprint, and
-//! it stands over the film while the popup is open.
+//! Tooltip popup: over Full Mode's Chromium viewer (`Pdf` full document) the viewer covers the pin's
+//! band below the caption, so text/document-viewer tooltips ride in a separate owned layered popup
+//! carrying the panel's own pixels (`the_tooltip_popup_at`, `show_the_tooltip`, `place_the_tooltip`,
+//! `place_the_text_tooltip`).
 //!
-//! **A caption tooltip over a document viewer is the popup of its own placement**: in Full Mode
-//! Chromium's viewer stands over the pin's band below the caption, so the panel is carried in a
-//! layered popup owned by the pin, placed above the caption button (above the pin window) or
-//! horizontally beside it when the work area has no room above (see `the_tooltip_popup_at` and
-//! `show_the_tooltip`).
+//! Input: strip children are `WS_DISABLED`, so `WindowFromPoint` skips them and presses land on the
+//! pin (answered by its coordinates). The film host keeps presses through `WM_NCHITTEST`
+//! `HTTRANSPARENT` instead (see `pin_film_host`). Popups are top-level: a disabled top-level popup
+//! is NOT skipped by `WindowFromPoint` (measured), so they also wear `WS_EX_TRANSPARENT` plus
+//! `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` (`the_caption_popup_at`,
+//! `the_tooltip_popup_at`).
 //!
-//! **What they carry, and when.** Their surfaces are what the pin paints — the caption's strip, the
-//! transport's, and the volume popup's footprint, taken as they were painted (see `CHROME_SURFACE`,
-//! `TRANSPORT_SURFACE` and `VOLUME_SURFACE`) — and each strip is on the screen while the chrome
-//! state asks for it, on every road. They belong to the pin's window rather than to any host: made
-//! with it, they stand wherever the pin's band is, whatever is drawing in it.
+//! GOTCHA: every layered window here uses per-pixel `UpdateLayeredWindow` and never
+//! `SetLayeredWindowAttributes`: once SLWA is called on a layered window, ULW fails on it until the
+//! layered bit is cleared and re-set (measured, like the layered-child pair itself).
 //!
-//! **Why they take no input.** They are made disabled, and a disabled child is skipped by
-//! `WindowFromPoint`, so a press on the chrome keeps landing on the pin and being answered by its
-//! coordinates — the same answer it had when the chrome was only paint (see the note over the
-//! host, which is disabled for the same reason). The caption's popup is no child, and a disabled
-//! top-level window still takes the press, so it is made `WS_EX_TRANSPARENT` instead (see
-//! `the_caption_popup_at`).
-//!
-//! **Why `UpdateLayeredWindow` and never `SetLayeredWindowAttributes`.** The strips are carried by
-//! per-pixel alpha, because the pixels they carry are the pin's own — alpha and all — and the two
-//! calls are exclusive on a layered window: once SLWA has been asked of one, ULW fails on it until
-//! the layered bit is cleared and set again (measured, as the child-and-layered pair itself was).
-//! Nothing here ever asks for SLWA.
+//! Lifecycle: strips are created with the real pin window (`pin_real_window.rs::real_pin_window_at`
+//! -> `take_the_strips_up`), belong to that window regardless of media kind/host, and are placed and
+//! shown/hidden by `place_the_chrome_strips` / `sync_the_chrome_strips`.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
@@ -57,15 +48,13 @@ use super::*;
 
 use crate::ui::preview_window::pin_trace::note_pin_trace;
 
-/// The class the strips are made from: two windows that draw nothing of their own and take
-/// nothing, painted by the pin's paint the way the pin's own surface is. A class of their own
-/// rather than the pin window's, for the reason the host has one (see `pin_film_host`).
+/// Window class shared by the four strips and both popups: default proc, no own drawing/input;
+/// pixels come only from `UpdateLayeredWindow` (see module doc). Distinct from the pin window's
+/// class for the same reason the film host has its own (`pin_film_host.rs::FILM_HOST_CLASS`).
 const STRIP_CLASS: PCWSTR = w!("RustHoverPreviewPinChromeStrip");
 
-/// The default answer is the whole of what a strip does: it draws nothing and takes nothing, and
-/// the pixels it shows are this app's own `UpdateLayeredWindow` (see the module doc). The
-/// bindings expose `DefWindowProcW` as a Rust-callable function, so the class still needs a
-/// system-ABI shim around it.
+/// `DefWindowProcW` shim for `WNDCLASSEXW::lpfnWndProc`: default handling only (window draws
+/// nothing, takes nothing; pixels are `UpdateLayeredWindow`, see module doc).
 unsafe extern "system" fn the_default_answer(
     hwnd: HWND,
     msg: u32,
@@ -75,24 +64,25 @@ unsafe extern "system" fn the_default_answer(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// The caption's strip, the transport's, and the volume popup's, where the pin's chrome has
-/// windows of its own, and nothing while the pin's window has not taken them up.
+// Child-strip window handles (`0` = not made): set by `take_the_strips_up` with the real pin
+// window, cleared by `take_the_strips_down`, read via the `*_strip()` accessors.
 static CAPTION_STRIP: AtomicIsize = AtomicIsize::new(0);
 static TRANSPORT_STRIP: AtomicIsize = AtomicIsize::new(0);
 static VOLUME_STRIP: AtomicIsize = AtomicIsize::new(0);
-/// The strip a pinned picture's FPS popup rides in, made for the volume panel's own reason: the
-/// pace's panel floats over a band of whatever draws the picture, and a panel painted into the
-/// pin's own surface would be under a hosted film (see `pin_chrome_strips`).
+/// Handle of the FPS-popup strip (`0` = none); same lifecycle as `CAPTION_STRIP`. Needed for the
+/// volume panel's reason: the pace panel floats over whatever draws the picture, and a panel painted
+/// into the pin's own surface would be under a hosted film.
 static FPS_STRIP: AtomicIsize = AtomicIsize::new(0);
 static STRIP_CLASS_REGISTERED: Once = Once::new();
 
-/// The caption's popup, for a pin whose band is a page the Shell composes into the pin, and the pin
-/// window that owns it (see `the_caption_popup_at`).
+/// Caption popup handle (`0` = none) and its owner pin window handle (`CAPTION_POPUP_OWNER`); made
+/// lazily by `the_caption_popup_at` for pins whose caption rides in a popup
+/// (`the_caption_rides_in_a_popup`).
 static CAPTION_POPUP: AtomicIsize = AtomicIsize::new(0);
 static CAPTION_POPUP_OWNER: AtomicIsize = AtomicIsize::new(0);
 
-/// The caption tooltip's own layered popup, for a pin whose band is a document viewer (see
-/// `the_tooltip_popup_at`, `show_the_tooltip` and `place_the_tooltip`).
+/// Tooltip popup handle (`0` = none) and its owner pin window handle (`TOOLTIP_POPUP_OWNER`); made
+/// lazily by `the_tooltip_popup_at`.
 static TOOLTIP_POPUP: AtomicIsize = AtomicIsize::new(0);
 static TOOLTIP_POPUP_OWNER: AtomicIsize = AtomicIsize::new(0);
 
@@ -117,12 +107,14 @@ pub(super) fn fps_strip() -> Option<HWND> {
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
 }
 
-/// What a strip is carried by, read out of the pin in one look: the box the strips are placed at,
-/// and whether each strip is the chrome the pin is painting now. It is the same read the paint
-/// makes (`pinned_paint`), so what a strip is shown at is what the chrome is drawn at, and what a
-/// strip shows is what the chrome is drawn as.
+/// Snapshot of the pin state one strip place/sync reads (`the_strips_state`): pin window, box,
+/// caption/transport heights, whether each chrome piece is painted now, popup footprints, and
+/// whether the caption rides in the popup. Same read as `paint.rs::pinned_paint`, so strips are
+/// placed/sized exactly where the chrome was painted; `the_strips_state` returns `None` with no pin
+/// or a collapsed pin.
 struct TheStripsState {
-    /// The pin the strips belong to: the window the caption's popup is owned by and placed against.
+    /// The real pin window (`pin_real_window::real_pin_window()`) the strips belong to and the caption
+    /// popup is owned by/placed against.
     pin: HWND,
     width: i32,
     height: i32,
@@ -130,12 +122,12 @@ struct TheStripsState {
     transport_height: i32,
     caption: bool,
     bar: bool,
-    /// The footprint the volume popup is drawn in, or nothing while it is closed.
+    /// Volume popup paint footprint (`pin_chrome::volume_popup_bounds`), `None` while closed.
     volume: Option<RECT>,
-    /// The footprint the pace's popup is drawn in, or nothing while it is closed (see `PinFps`).
+    /// FPS popup paint footprint, `None` while closed (see `PinFps`).
     fps: Option<RECT>,
-    /// Whether the caption rides in the popup of its own rather than in a child strip (see
-    /// `the_caption_popup_at`).
+    /// Whether the caption rides in the owned popup instead of the child strip
+    /// (`the_caption_rides_in_a_popup`).
     over_a_page: bool,
 }
 
@@ -162,11 +154,11 @@ fn the_strips_state() -> Option<TheStripsState> {
     });
     let fps = fps.flatten();
 
-    // **A page the pin draws is a picture the Shell composes into the pin, over the pin's own content
-    // and its children with it** (see `pin_page_thumbnail`), so a caption in a child strip of that pin
-    // would be under the picture while its buttons still took the press. The kinds whose picture that
-    // is are the browser's two, and only where the page does not run: a page that runs is a window of
-    // the user's in front of the pin, and the child strip is right for it (see `pin_overlay_chrome`).
+    // WHY over_a_page: a non-running `EngineSvg`/`EngineFont` page is drawn by the Shell as a DWM
+    // thumbnail over the pin (`pin_page_thumbnail`), over the pin's own content *and* child windows,
+    // so a caption in a child strip would sit under the page while its buttons still took presses.
+    // A running page is a user window in front of the pin, so the child strip is right. Both flags
+    // come from `pin_overlay_chrome` (identical via `pin_hides_chrome`).
     let over_a_page =
         the_caption_rides_in_a_popup(pin.overlay, pin.hides_chrome, current_media_type());
 
@@ -184,20 +176,18 @@ fn the_strips_state() -> Option<TheStripsState> {
     })
 }
 
-/// The caption's popup for `pin`, made the first time something asks for it and kept: a window is not
-/// made for every paint, and a popup owned by another pin is a caption standing over somebody else's box.
+/// Caption popup owned by `pin`, created lazily and reused; a kept popup that is gone or owned by
+/// another pin is destroyed (surface forgotten) and remade from `STRIP_CLASS` with
+/// `WS_POPUP | WS_DISABLED` and `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`.
 ///
-///**`WS_EX_TRANSPARENT` is what keeps the press the pin's**: a top-level popup is not skipped by
-/// `WindowFromPoint` for being disabled (measured: a disabled `WS_POPUP` ate every press), but a
-/// layered window wearing this bit is ignored by hit testing, so a press on the caption's rows falls
-/// to the pin underneath and is answered by its coordinates — the drag, the buttons and the
-/// double-click reset all as they were when the caption was only paint (see the module doc).
-/// `WS_DISABLED` and `WS_EX_NOACTIVATE` stay: the popup takes no keyboard and no focus either.
+/// GOTCHA: `WS_EX_TRANSPARENT` is what lets presses fall through to the pin: a disabled top-level
+/// popup is NOT skipped by `WindowFromPoint` (measured: a disabled `WS_POPUP` ate every press),
+/// while a layered `WS_EX_TRANSPARENT` window is ignored by hit testing; `WS_DISABLED` and
+/// `WS_EX_NOACTIVATE` stay so it takes no keyboard and no focus.
 ///
-/// The pin owns it through `GWLP_HWNDPARENT`, which is what keeps it over its owner without being
-/// raised. An owned window does not inherit its owner's band, so the pin's is mirrored onto it where it
-/// is placed (`the_popup_band`, see `place_the_caption_popup`); `HWND_TOP` never, a caption that took
-/// the top of the desktop would stand over every window the user has.
+/// Ownership: `GWLP_HWNDPARENT = pin` keeps it over its owner without raising. An owned window does
+/// not inherit its owner's topmost band, so `place_the_caption_popup` mirrors the pin's band via
+/// `the_popup_band(pin_always_on_top())`; never `HWND_TOP`.
 unsafe fn the_caption_popup_at(pin: HWND) -> Option<HWND> {
     let mut popup = HWND(CAPTION_POPUP.load(Ordering::SeqCst) as *mut _);
     let standing = popup.0 as isize != 0
@@ -248,10 +238,10 @@ fn caption_popup() -> Option<HWND> {
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
 }
 
-/// Take the caption's popup off the screen, keeping it: the gate stopped matching, the pin is not
-/// asking for a caption this paint (see `the_strips_state`), or the pin itself is going down — it is
-/// the one strip the pin's own window does not carry with it, being a window of the desktop's rather
-/// than a child of the pin's (see `hide_pinned_windows`).
+/// Hide the caption popup if its own `WS_VISIBLE` bit is set (window and handles kept for reuse).
+/// Called when the caption stops riding in the popup, the pin is not visible/minimized, or the pin
+/// is going down: unlike child strips this owned top-level window is not hidden with its owner
+/// (`pin_bubble.rs::hide_pinned_windows` hides it explicitly).
 pub(super) fn hide_the_caption_popup() {
     let Some(popup) = caption_popup() else {
         return;
@@ -263,15 +253,14 @@ pub(super) fn hide_the_caption_popup() {
     }
 }
 
-/// The caption tooltip's popup: made on the first tooltip that needs a window above a document
-/// viewer, kept between tooltips and owned by the pin its window stands over.
+/// Tooltip popup owned by `pin` (`IsWindow(pin)` checked first), created lazily and reused; remade
+/// from `STRIP_CLASS` with `WS_POPUP | WS_DISABLED`, `WS_EX_LAYERED | WS_EX_NOACTIVATE`,
+/// `WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT`, and `GWLP_HWNDPARENT` set to `pin`.
 ///
-/// It carries the tooltip panel's own pixels rather than the pin's surface because a full-mode
-/// document has Chromium's viewer window over the pin's band: a panel painted into the pin's
-/// surface below the caption is under the viewer and unreadable. The popup is a top-level window
-/// of the pin's own band, made the same way the caption popup is (`WS_EX_LAYERED |
-/// WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_DISABLED`, owned through
-/// `GWLP_HWNDPARENT`), so it takes no input and leaves the pin and viewer's z-order alone.
+/// WHY its own pixels/popup: over a Full Mode document Chromium's viewer covers the pin's band
+/// below the caption, so an in-surface tooltip is under the viewer and unreadable; the popup
+/// carries the tooltip panel's own pixels (`show_the_tooltip`, called from
+/// `paint.rs::paint_pin_tooltip_in_a_popup`), takes no input and leaves pin/viewer z-order alone.
 unsafe fn the_tooltip_popup_at(pin: HWND) -> Option<HWND> {
     if !unsafe { IsWindow(pin) }.as_bool() {
         return None;
@@ -326,9 +315,11 @@ fn tooltip_popup() -> Option<HWND> {
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
 }
 
-/// Keep a tooltip panel clear of the mouse cursor where the work area leaves room: a panel whose
-/// rectangle would cover the cursor is moved to the cursor's left or right when that fits, or
-/// above/below it when a work area too narrow for either side leaves only the vertical room.
+/// Move a tooltip box off the cursor when it would cover it: left/right of the cursor first (only
+/// when `cursor_y` is inside the box's rows), then above/below, else clamp to `limits`.
+/// UNIT: physical px screen coordinates; `limits` = `(min_x, min_y, max_x, max_y)` for the box's
+/// top-left; cover test is inclusive top-left, exclusive bottom-right. GOTCHA: when the work area
+/// is smaller than the box, the clamped fallback may still cover the cursor.
 fn clear_of_cursor(
     at: (i32, i32),
     size: (i32, i32),
@@ -368,15 +359,13 @@ fn clear_of_cursor(
     (at.0.clamp(min_x, max_x), at.1.clamp(min_y, max_y))
 }
 
-/// Where a caption tooltip panel goes on screen when its pin's band is a document viewer.
-///
-/// `anchor` is the hovered caption button's rectangle in screen coordinates, `size` the panel's
-/// width and height including its shadow, and `work` the monitor work area the pin stands on.
-/// The panel goes above the button (and so above the pin's window, clear of the viewer below the
-/// caption) while the work area has room there. With no room above — a pin moved to the top edge
-/// of its display is the ordinary case — it goes horizontally beside the button, left or right
-/// whichever has room, inside the work area and clear of the mouse cursor; `clear_of_cursor` is
-/// what keeps a panel clamped by a narrow work area from landing under the pointer.
+/// Place a document-viewer caption tooltip in screen coordinates: above the anchor button (so
+/// above the pin window, clear of the viewer below the caption) when `anchor.top - gap - height` is
+/// at least `min_y`, horizontally centred and clamped; else beside the anchor (vertically
+/// centred/clamped, preferring the side with more room, else the side that fits, else centred
+/// clamp). Then `clear_of_cursor`.
+/// UNIT: physical px; `work` is the monitor work area; inset `edge = logical_px(dpi, 4.0)`;
+/// `gap = pin_chrome::tooltip_gap(dpi)` (6 px at 96 dpi); `size` includes shadow.
 pub(super) fn place_the_tooltip(
     anchor: RECT,
     size: (i32, i32),
@@ -428,14 +417,13 @@ pub(super) fn place_the_tooltip(
     clear_of_cursor((x, y), (width, height), cursor, limits)
 }
 
-/// Where a caption's text tooltip goes on screen: below the caption strip, centred on the run the
-/// pointer is on — the name or the facts — and kept inside the monitor's work area, clear of the
-/// cursor where there is room. With no room below the strip it goes above it, and a narrow work
-/// area clamps it to the display rather than cutting it off.
-///
-/// It is the size of the whole wording that is placed, not the pin's box: a fact line longer than
-/// the window is still one tooltip, the way a menu panel is held to the display rather than to the
-/// window it came out of (see `place_the_tooltip`).
+/// Place a text tooltip (caption filename/detail run) in screen coordinates: below the anchor
+/// (`anchor.bottom + gap`) if `<= max_y`, else above (`anchor.top - gap - height`) if `>= min_y`,
+/// else clamped; horizontally centred on the run and clamped to the work area; then
+/// `clear_of_cursor`.
+/// UNIT: physical px; the panel is the whole wording's size (may exceed the pin window, like a
+/// menu panel held to the display rather than the window); `edge = logical_px(dpi, 4.0)`;
+/// `gap = pin_chrome::tooltip_gap(dpi)`.
 pub(super) fn place_the_text_tooltip(
     anchor: RECT,
     size: (i32, i32),
@@ -468,9 +456,11 @@ pub(super) fn place_the_text_tooltip(
     clear_of_cursor((x, y), (width, height), cursor, limits)
 }
 
-/// Carry a tooltip panel's pixels into its own layered popup and show it at `at` in the pin's own
-/// band. Answers whether the pixels were carried into a live popup, so a failed popup can leave
-/// the caller's ordinary in-surface tooltip as the fallback.
+/// Copy `pixels` (`width * height * 4` bytes, premultiplied BGRA) into the pin's tooltip popup's
+/// layered surface and show it at `at` in the popup's band (`the_popup_band(always_on_top)`).
+/// Returns `false` on bad size/short pixels, missing popup/surface/DC, or `UpdateLayeredWindow`
+/// failure, so the caller keeps its in-surface tooltip as fallback.
+/// UNIT: `at` is screen px; `width`/`height` physical px.
 pub(super) unsafe fn show_the_tooltip(
     pin: HWND,
     pixels: &[u8],
@@ -538,8 +528,7 @@ pub(super) unsafe fn show_the_tooltip(
     true
 }
 
-/// Take the tooltip popup off the screen, keeping its window for the next tooltip: a popup
-/// nothing asks for left showing is a name over the desktop after the pointer has moved on.
+/// Hide the tooltip popup if its own `WS_VISIBLE` bit is set; window and handles kept for reuse.
 pub(super) fn hide_the_tooltip_popup() {
     let Some(popup) = tooltip_popup() else {
         return;
@@ -551,12 +540,10 @@ pub(super) fn hide_the_tooltip_popup() {
     }
 }
 
-/// Whether a pin's caption rides in a popup of its own rather than in a child strip of the pin's
-/// window: the kinds whose band is a page the Shell composes into the pin, and no other.
-///
-/// The two flags are the pin's own reading of its kind (see `pin_overlay_chrome`), and the kind is
-/// asked as well so that a page the pin does not draw — one that runs, standing in front of the pin as
-/// a window of the user's — keeps the child strip it always had.
+/// True only when the caption must ride in `the_caption_popup_at` rather than the child strip:
+/// `overlay && hides_chrome && kind in {EngineSvg, EngineFont}` (both flags come from
+/// `pin_overlay_chrome`). A running page (`page_runs`) yields false flags -> child strip (the page
+/// window stands in front of the pin); any other kind or `None` -> false.
 pub(super) fn the_caption_rides_in_a_popup(
     overlay: bool,
     hides_chrome: bool,
@@ -570,8 +557,9 @@ pub(super) fn the_caption_rides_in_a_popup(
         )
 }
 
-/// Where the caption's popup stands for a pin whose client corner is `origin` on the screen: the
-/// caption's own rows, in the screen's coordinates (see `place_the_caption_popup`).
+/// Caption popup box `(x, y, width, height)` in screen px from the pin's client `origin`:
+/// `origin.0`, `origin.1 + row`, width/caption height floored at 1 (`place_the_caption_popup`).
+/// UNIT: `origin` is `ClientToScreen(pin, 0, 0)`; `row` and `caption_height` are client px.
 fn the_popup_at(
     origin: (i32, i32),
     row: i32,
@@ -586,9 +574,9 @@ fn the_popup_at(
     )
 }
 
-/// The band the caption's popup joins: the pin's own, mirrored, because an owned window does not
-/// inherit topmost. Never `HWND_TOP` — a caption that took the top of the desktop would stand over
-/// every window the user has (see `place_the_caption_popup`).
+/// Z-order band for both owned popups (`place_the_caption_popup`, `show_the_tooltip`):
+/// `HWND_TOPMOST` when always-on-top is on, else `HWND_NOTOPMOST`. Never `HWND_TOP`: an owned
+/// window does not inherit its owner's topmost band, and raising to top would cover other apps.
 pub(super) fn the_popup_band(always_on_top: bool) -> HWND {
     if always_on_top {
         HWND_TOPMOST
@@ -597,17 +585,16 @@ pub(super) fn the_popup_band(always_on_top: bool) -> HWND {
     }
 }
 
-/// Whether the pin can show its popup at all: a minimized pin, and one not on the screen, leaves a
-/// popup of its own standing on the desktop (see `follow_the_pin`).
+/// Whether the pin window can show its popup: `!minimized && visible` (`follow_the_pin`).
 pub(super) fn the_pin_can_show_it(minimized: bool, visible: bool) -> bool {
     !minimized && visible
 }
 
-/// Put the caption's popup at the pin's caption rows, in **screen** coordinates: it is a top-level window
-/// owned by the pin, so it travels with the pin on every placement the way the child strip does.
-///
-/// The rows are the pin's own client pixels — `ClientToScreen` of the row is the map from the client's
-/// units to the screen's, so no distance is written at 100% here (see `logical_px`).
+/// Place the caption popup at the pin's caption rows in screen coordinates and its band
+/// (`the_popup_band(pin_always_on_top())`) in one `SetWindowPos`; returns the popup, or `None` if
+/// popup creation or `ClientToScreen` fails. `row` is the client-px resize row
+/// (`paint.rs::the_row_a_resize_paints_the_picture_down`); being a top-level owned window, the popup
+/// travels with the pin on every placement, like the child strip.
 unsafe fn place_the_caption_popup(
     pin: HWND,
     row: i32,
@@ -621,7 +608,7 @@ unsafe fn place_the_caption_popup(
     }
     let (x, y, width, caption_height) =
         the_popup_at((corner.x, corner.y), row, width, caption_height);
-    // Place and band in one call: a lowering band re-asked of a window already in it is no reorder.
+    // Place and band in one call: re-asking a lowering band of a window already in it does not reorder.
     let band = the_popup_band(pin_always_on_top());
     let _ = unsafe { SetWindowPos(popup, band, x, y, width, caption_height, SWP_NOACTIVATE) };
     note_pin_trace!(
@@ -636,21 +623,19 @@ unsafe fn place_the_caption_popup(
     Some(popup)
 }
 
-/// Carry the caption's popup with the pin on the pin's **own motion** — `WM_MOVE` and
-/// `WM_WINDOWPOSCHANGED` in the pin window's procedure — because a move repaints nothing and no paint
-/// road would re-place it; a pin that maximizes, restores, is minimized or goes off the screen answers
-/// here too (see `place_the_chrome_strips` for the paint road that stays).
+/// Move/hide the caption popup on the pin's own motion (`window_proc.rs` `WM_MOVE` and
+/// `WM_WINDOWPOSCHANGED` arm): a move repaints nothing, so no paint road would re-place it; this also
+/// covers maximize/restore/minimize/off-screen (the paint road stays `place_the_chrome_strips`).
 ///
-/// Gated: a pin that is not on the popup road, or whose popup is not standing, asks no window anything.
+/// ORDER: `IsWindowVisible(pin)` first -> `hide_the_caption_popup`; then gate on `the_strips_state()`
+/// matching `pin`, `over_a_page`, and a standing caption popup (else return, no further window
+/// calls); hidden if iconic/invisible; then place at the resize row unless `caption_height == 0`.
 pub(super) unsafe fn follow_the_pin(pin: HWND) {
-    // **The pin's own visibility is asked before pin's state is, and that order is the whole of it.**
-    // A pin going down clears its state before its windows go (see `end_pin`), so the state below
-    // answers nothing by the time the window is hidden — and a popup left waiting on a state that is
-    // gone stands over the desktop as the title bar of a window that is not there: it is a window of
-    // the desktop's, so no parent of it goes off the screen, and one wearing `WS_EX_TRANSPARENT`
-    // takes no press, which is a caption nobody can click away. That is what a pin closed from its
-    // own close button left behind, on every pin whose caption rides in a popup (see
-    // `the_caption_rides_in_a_popup`): the document and the specimen.
+    // GOTCHA: pin visibility is asked before pin state, and the order is load-bearing: end_pin clears
+    // PIN_STATE before the window is hidden (`pin_window::end_pin` ->
+    // `pin_lifecycle::end_pin_state`), so once the state is gone `the_strips_state()` is None and this
+    // would return with the popup still up. A `WS_EX_TRANSPARENT` top-level owned popup left behind
+    // takes no press, so the caption could never be clicked away.
     if !unsafe { IsWindowVisible(pin) }.as_bool() {
         hide_the_caption_popup();
         return;
@@ -688,22 +673,19 @@ pub(super) unsafe fn follow_the_pin(pin: HWND) {
     );
 }
 
-/// Make the strips with the pin's own window: children of it, layered from the moment they
-/// are made (a layered child is the one thing a film's host is allowed to have over it, and it is
-/// measured to work — see the module doc over `pin_film_host`), disabled, and off the screen until
-/// something is carried in them.
+/// Register `STRIP_CLASS` once (style zero: no `CS_CLASSDC` — breaks the layered ULW calls — and no
+/// `CS_OWNDC`, since strips use their own DIB surfaces, not a GDI device; see
+/// `surfaces.rs::ensure_layered_surface`) and make/keep the four child strips (`WS_EX_LAYERED`,
+/// `WS_CHILD | WS_DISABLED`, 1x1, hidden, parent `parent`): caption, transport, volume, FPS. Called
+/// on real pin window create and reuse paths (`pin_real_window.rs::real_pin_window_at`) and tests.
 ///
-/// The class is registered here the way the host's is, and its style is nothing at all: no
-/// `CS_CLASSDC`, which breaks the layered calls, and no `CS_OWNDC` either, which nothing here
-/// needs — a strip's surface is this app's own DIB, not a GDI device (see `ensure_layered_surface`).
+/// INVARIANT: each slot is remade only when its handle is not a live window (`IsWindow`), so a
+/// take-up that finds one strip standing and another gone keeps the standing one; a failed
+/// `CreateWindowExW` (e.g. invalid parent) skips just that strip.
 ///
-/// Asked wherever the pin's window is taken up, and a take-up that finds them standing finds them
-/// kept: they belong to the window rather than to any road, and a strip left standing carries the
-/// chrome into the next take-up's band rather than leaving it without any.
-///
-/// Above the host, and left there: the host is placed with `SWP_NOZORDER` wherever the band
-/// goes, so this is the order that sticks — until the host is made again, which puts it on top
-/// and is answered by `raise_the_chrome_strips_over_the_host` (see `pin_film_host`).
+/// Z-order: each new strip is raised with `HWND_TOP`; the film host is placed with `SWP_NOZORDER`
+/// wherever its band goes, so strips stay above it until the host is remade ->
+/// `raise_the_chrome_strips_over_the_host` (`pin_film_host.rs`).
 pub(super) unsafe fn take_the_strips_up(parent: HWND) {
     STRIP_CLASS_REGISTERED.call_once(|| {
         let hinstance = GetModuleHandleW(None).expect("the module's own handle");
@@ -737,9 +719,8 @@ pub(super) unsafe fn take_the_strips_up(parent: HWND) {
             None,
         )
         .ok()?;
-        // Above the host, and left there: the host is placed with `SWP_NOZORDER` wherever the band
-        // goes, so this is the order that sticks — until the host is made again (see
-        // `raise_the_chrome_strips_over_the_host`).
+        // Raise over any standing film host; host placements use SWP_NOZORDER, so this sticks until
+        // the host is remade (`raise_the_chrome_strips_over_the_host`).
         let _ = SetWindowPos(
             strip,
             HWND_TOP,
@@ -752,9 +733,7 @@ pub(super) unsafe fn take_the_strips_up(parent: HWND) {
         Some(strip)
     };
 
-    // One at a time: a take-up that finds one strip standing and the other gone keeps the one,
-    // and a parent a test stood in answers the make with nothing (see
-    // `stand_real_pin_window_for_a_test`).
+    // Each slot checked independently: keep a live strip, remake a dead or missing one.
     if !caption_strip().is_some_and(|strip| unsafe { IsWindow(strip) }.as_bool()) {
         if let Some(strip) = make(w!("caption strip")) {
             CAPTION_STRIP.store(strip.0 as isize, Ordering::SeqCst);
@@ -777,12 +756,10 @@ pub(super) unsafe fn take_the_strips_up(parent: HWND) {
     }
 }
 
-/// Put the strips back over the host a take-up has just made: making it puts it on top of them,
-/// and the chrome stands over the film rather than under it (see `pin_film_host`).
-///
-/// The caption first, the transport after it, and the volume popup last — which is the order the
-/// take-up made them in: the popup stands nearest the top, the transport under it, and the caption
-/// under that.
+/// Re-assert the strips above a film host that `pin_film_host.rs` just created or promoted
+/// (`create`, hover->pin promotion): making the host puts it on top of the strips. Each live strip
+/// is raised with `HWND_TOP` in array order caption -> transport -> volume -> fps, so later entries
+/// end above earlier ones (fps on top, then volume, transport, caption).
 pub(super) unsafe fn raise_the_chrome_strips_over_the_host() {
     for strip in [
         caption_strip(),
@@ -807,12 +784,11 @@ pub(super) unsafe fn raise_the_chrome_strips_over_the_host() {
     }
 }
 
-/// Take the strips down: the pin's window they are children of is going, and a strip left
-/// standing would carry the last pin's chrome into the next pin's band. Windows itself destroys
-/// them with their parent; what is forgotten here are the handles.
-///
-/// Only tests take the pin's window down — the run keeps it between pins — so only tests ask
-/// for this (see `StandingFilm`).
+/// Test-only: destroy the four strips and both popups, forget each layered surface, clear all eight
+/// handle slots. Production keeps the real pin window between pins (`hide_real_pin_window`), except
+/// `destroy_real_pin_window` (Full Mode exit) where Windows destroys child strips/owned popups and
+/// stale slots are rebuilt by `take_the_strips_up` / `the_caption_popup_at` / `the_tooltip_popup_at`
+/// on `IsWindow` checks. Used by `tests/pin_film_host_window.rs::StandingFilm`.
 #[cfg(test)]
 pub(super) unsafe fn take_the_strips_down() {
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -851,35 +827,30 @@ pub(super) unsafe fn take_the_strips_down() {
     TOOLTIP_POPUP_OWNER.store(0, Ordering::SeqCst);
 }
 
-/// Put the strips where the chrome is painted: the caption across the window's first rows and
-/// the transport across its last (see `pinned_band_rows`, which is where those rows are read
-/// from by the paint).
-///
-/// It is asked wherever the pin's box is placed, so the strips never stand anywhere the band is
-/// not — and a strip whose rows do not exist (a pin with no caption, or none playing) is left
-/// where it is, because the sync never shows it.
+/// Place the child strips (and the caption popup when `over_a_page`) at the chrome's paint geometry
+/// in client px; sizes come from the pin state, not from the painted surfaces. Does not show/hide
+/// strips (`sync_the_chrome_strips` does); only hides the caption popup when `!over_a_page`. Caption
+/// only when `caption_height > 0` (popup via `place_the_caption_popup`, else child strip); transport
+/// only when `transport_height > 0` at `height - transport_height + row`; volume/fps footprints at
+/// bounds + row; all `SWP_NOZORDER | SWP_NOACTIVATE`.
 pub(super) unsafe fn place_the_chrome_strips() {
     let Some(state) = the_strips_state() else {
         return;
     };
 
-    // The row a resize pushed the pin's picture down by, which is the row the window was moved up by:
-    // a strip is placed in the client's own coordinates and so rides that move, and adding the row
-    // here is what keeps the chrome on the box the pin's picture landed on (see
-    // `the_slack_a_resize_paints_with`). The sizes are the pin's own and not the surface's, so only
-    // the place moves.
+    // Resize slack row: the paint pushes the picture down by `row` and moves the window up by it;
+    // strips are positioned in client coordinates and ride the window move, so adding `row` keeps
+    // the chrome on the box the picture landed on (`paint.rs::the_slack_a_resize_paints_with`).
     let row = paint::the_row_a_resize_paints_the_picture_down();
 
-    // A caption that has stopped riding in the popup — another kind, another page, a pin that went —
-    // is the popup taken off the screen here, before the place a child strip is put at could leave it
-    // standing over a band it no longer belongs to.
+    // Off the popup road (another kind/page, or no pin): hide the popup before placing the child
+    // strip so it cannot remain over a band it no longer belongs to.
     if !state.over_a_page {
         hide_the_caption_popup();
     }
 
-    // A caption over a page the Shell composes into the pin rides in a popup of its own, and the child
-    // strip is not placed for it at all: it is hidden in `sync_the_chrome_strips` too, so the chrome is
-    // never drawn twice (see `the_strips_state`).
+    // Over a composed page the caption rides in the popup; the child strip is not placed here and is
+    // hidden in `sync_the_chrome_strips`, so the chrome is never drawn twice.
     if state.caption_height > 0 {
         if state.over_a_page {
             place_the_caption_popup(state.pin, row, state.width, state.caption_height);
@@ -939,11 +910,11 @@ pub(super) unsafe fn place_the_chrome_strips() {
     }
 }
 
-/// Carry the strip's pixels into its own layered surface, and answer whether they were carried.
-///
-/// The surface asked for is the strip's own, kept between paints like every other layered surface
-/// (see `ensure_layered_surface`). The pixels are copied verbatim from the surface the chrome was
-/// painted on — they are already the form a layered window is composited from (see `pin_chrome`).
+/// Copy `surface`'s premultiplied BGRA pixels verbatim into the strip's own layered surface
+/// (`surfaces.rs::ensure_layered_surface`, kept between paints) and push them with
+/// `UpdateLayeredWindow(ULW_ALPHA, AC_SRC_OVER, AC_SRC_ALPHA, alpha 255)`. Returns `false` on zero
+/// size, missing surface/DC, or ULW failure. `surface` was painted by `pin_chrome` into
+/// `CHROME_SURFACE`/`TRANSPORT_SURFACE`/`VOLUME_SURFACE`/`FPS_SURFACE`.
 unsafe fn paint_a_strip(strip: HWND, surface: &DibSurface) -> bool {
     let (width, height) = (surface.width, surface.height);
     if width == 0 || height == 0 {
@@ -971,8 +942,8 @@ unsafe fn paint_a_strip(strip: HWND, surface: &DibSurface) -> bool {
         SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    // The place is not given: the strip stands where `place_the_chrome_strips` put it, and
-    // `UpdateLayeredWindow` with no place changes the pixels and the size and nothing else.
+    // No dst point: position comes from `place_the_chrome_strips`; ULW with `pptDst` None changes
+    // only pixels and size.
     unsafe {
         UpdateLayeredWindow(
             strip,
@@ -989,13 +960,10 @@ unsafe fn paint_a_strip(strip: HWND, surface: &DibSurface) -> bool {
     }
 }
 
-/// Show or hide one strip as the chrome and the host ask, carrying its pixels up first so that a
-/// strip is never on the screen without what belongs in it.
-///
-/// A strip whose pixels cannot be carried — the surface the chrome was painted on is not the size
-/// of the strip's rows now, which is a box the paint has not caught up with yet — is kept off the
-/// screen rather than shown carrying what it last had: the paint that follows the box change
-/// repaints it and the sync after that paint shows it (see `sync_the_chrome_strips`).
+/// Show or hide one strip: when `shown`, carry `surface` pixels first and show only when the
+/// surface matches `wanted` size and `paint_a_strip` succeeds; on any mismatch/failure hide the
+/// strip rather than show stale pixels (the paint after the box change repaints and re-syncs).
+/// When `!shown`, hide it. `trace_as` names the strip in `note_pin_trace!` lines.
 unsafe fn set_the_strip_at(
     strip: HWND,
     surface: Option<&DibSurface>,
@@ -1003,8 +971,8 @@ unsafe fn set_the_strip_at(
     shown: bool,
     trace_as: Option<&str>,
 ) {
-    // The strip's own bit, not `IsWindowVisible`: that answer is false under a hidden pin, and a
-    // strip left up by one pin would otherwise be revealed with the next (see `show_pinned_window`).
+    // Own WS_VISIBLE bit, not `IsWindowVisible` (false under a hidden parent pin): a strip left up by
+    // a previous pin would otherwise be revealed with the next (`pin_lifecycle.rs::show_pinned_window`).
     let up = unsafe { GetWindowLongPtrW(strip, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
     if !shown {
         if up {
@@ -1039,28 +1007,29 @@ unsafe fn set_the_strip_at(
     }
 }
 
-/// Bring the strips in line with the pin and its chrome, which is the one applier every road
-/// answers: the tick's chrome-change branch, the paint the chrome's own show and hide are answered
-/// on, and wherever the host's own visibility changes (see `set_the_pin_film_host_visible`, whose
-/// show and hide are every road a park, a swap and the film's own arrival take). A strip is on the
-/// screen while the chrome asks for it, and what it carries is the pixels the pin painted into
-/// those strips the last time it painted — the pin's bitmap carries none of them (see
-/// `render_pinned_preview_at`).
+/// Bring Info Panel, strip placement, visibility and pixels in line with the pin and chrome state.
+/// Callers: tick chrome-change branch (`event_loop.rs` `refresh_pin_chrome` true), every pin paint
+/// (`paint.rs::render_pinned_preview_at`), and film host visibility roads
+/// (`pin_film_host.rs::set_the_pin_film_host_visible`). A strip is on screen while chrome state asks
+/// for it and carries the pixels the pin painted into the TLS surfaces — the pin's bitmap carries
+/// none (`paint.rs::render_pinned_preview_at`).
 ///
-/// The place is put first: a box the paint has not caught up with yet is a size the strips'
-/// surfaces do not have, and a strip shown carrying what it last had is kept off the screen until
-/// the paint after the box change repaints it (see `set_the_strip_at`).
+/// ORDER: `pin_info_panel::sync()` -> `place_the_chrome_strips()` (place before carrying pixels, so a
+/// box the paint has not caught up with matches no surface size and the strip stays hidden until the
+/// next paint) -> read `the_strips_state()`.
+/// GOTCHA: the no-state branch hides caption/transport/volume strips and both popups but NOT
+/// `fps_strip()`; and the later `let (Some(transport), Some(volume))` / `let Some(fps)` early returns
+/// skip caption sync entirely when any strip handle is missing.
 pub(super) unsafe fn sync_the_chrome_strips() {
-    // The persistent `Info Panel` of Pin Mode follows the pin on every road its chrome is synced,
-    // including a painted update that has just changed the file the pin is showing.
+    // Persistent Pin Mode Info Panel follows every chrome sync, including painted updates that just
+    // changed the file the pin shows (`pin_info_panel::sync`).
     pin_info_panel::sync();
-    // The strips stand where the chrome is painted before anything is carried into them, so a
-    // resize answers them on the paint it is painted on rather than on the place after it.
+    // Place before carrying pixels: a resize is answered on the paint it is painted on, not after.
     place_the_chrome_strips();
 
     let Some(state) = the_strips_state() else {
-        // No pin to read, or a pin collapsed into its bubble: whatever the strips are carrying,
-        // nothing on screen is asking for any of it.
+        // No pin or collapsed into bubble: hide caption/transport/volume strips and both popups
+        // (`fps_strip()` is not in this list; see GOTCHA above).
         for strip in [
             caption_strip(),
             transport_strip(),
@@ -1076,8 +1045,8 @@ pub(super) unsafe fn sync_the_chrome_strips() {
         return;
     };
 
-    // The caption over a page the Shell composes into the pin is carried by the popup, and the child
-    // strip is kept off the screen there so the chrome is never drawn twice (see `the_strips_state`).
+    // Over a composed page the caption is carried by the popup; hide the child strip so the chrome is
+    // never drawn twice.
     let (Some(transport), Some(volume)) = (transport_strip(), volume_strip()) else {
         return;
     };
@@ -1175,9 +1144,8 @@ pub(super) unsafe fn sync_the_chrome_strips() {
 mod tests {
     use super::*;
 
-    /// **The popup road is the browser's two picture kinds and nothing else**: every other kind — and
-    /// the same two where the page runs and stands in front of the pin as a window of the user's —
-    /// keeps the child strip it always had (see `the_caption_rides_in_a_popup`).
+    /// `the_caption_rides_in_a_popup`: true only for `EngineSvg`/`EngineFont` with both `overlay` and
+    /// `hides_chrome` true; false when both flags are false and false for every other kind and `None`.
     #[test]
     fn only_a_page_the_pin_draws_carries_its_caption_in_a_popup() {
         for kind in [Some(MediaType::EngineSvg), Some(MediaType::EngineFont)] {
@@ -1201,9 +1169,9 @@ mod tests {
         }
     }
 
-    /// A caption tooltip over a document viewer stands above the caption button while the work
-    /// area has room, and goes horizontally beside the button — clear of the mouse cursor — when
-    /// the pin is moved to the top edge of its display and there is no room above.
+    /// `place_the_tooltip` at 96 dpi: above the anchor when the work area has room, else beside it
+    /// (left/right whichever fits or has more room), clamped to the work area and clear of the cursor
+    /// (`clear_of_cursor`), including a work area too narrow for either side.
     #[test]
     fn a_tooltip_over_a_document_viewer_stands_above_it_or_horizontally_beside_it() {
         let work = ScreenBounds {
@@ -1214,7 +1182,7 @@ mod tests {
         };
         let panel = (160, 23);
 
-        // Room above the button: the panel stands above the pin's window, centred on the button.
+        // Room above: panel above the pin window, centred on the button.
         let anchor = RECT {
             left: 900,
             top: 500,
@@ -1225,9 +1193,8 @@ mod tests {
         assert_eq!(y, 500 - 6 - 23, "the panel hangs above the button");
         assert_eq!(x, (900 + 946 - 160) / 2, "and is centred on it");
 
-        // A pin at the top edge of the work area has no room above: the panel is moved
-        // horizontally beside the button instead, staying inside the work area and away from the
-        // cursor in the button.
+        // Pin at the work area's top edge: no room above -> panel beside the button, inside the work
+        // area and off the cursor.
         let at_top = RECT {
             left: 900,
             top: 0,
@@ -1245,7 +1212,7 @@ mod tests {
             "the panel does not cover the cursor at ({x}, {y})"
         );
 
-        // A button against the left edge has no room on its left, so the panel takes the right.
+        // Button at the left edge: no room left -> panel takes the right.
         let at_left = RECT {
             left: 0,
             top: 0,
@@ -1260,8 +1227,7 @@ mod tests {
             "and clear of the cursor"
         );
 
-        // A work area too narrow to fit the panel on either side of the button shifts it off the
-        // cursor vertically rather than letting it cover the pointer.
+        // Work area too narrow for either side: panel shifted vertically off the cursor.
         let narrow = ScreenBounds {
             left: 0,
             top: 0,
@@ -1281,9 +1247,8 @@ mod tests {
         );
     }
 
-    /// A text tooltip hangs below its caption row, centred on the run it describes, may be wider
-    /// than the pin window, moves above the strip where the work area has no room below it, and
-    /// stays inside the display's work area.
+    /// `place_the_text_tooltip`: below the caption strip, centred on the run, may be wider than the
+    /// pin window, flips above when the work area has no room below, and clamps to the work area.
     #[test]
     fn a_text_tooltip_hangs_below_the_caption_and_may_be_wider_than_the_pin() {
         let work = ScreenBounds {
@@ -1337,8 +1302,8 @@ mod tests {
         );
     }
 
-    /// The tooltip popup carries the panel's own pixels at the placed box, is owned by the pin,
-    /// sits in the pin's own band, and goes away when hidden.
+    /// `show_the_tooltip` copies the panel's pixels into a pin-owned popup at the placed box; `hide_the_tooltip_popup` hides it
+    /// and `take_the_strips_down` forgets its layered surface.
     #[test]
     fn the_tooltip_popup_carries_its_panel_and_hides_again() {
         use super::super::tests::{
@@ -1358,10 +1323,10 @@ mod tests {
             )
         };
 
-        // The strip class the popup is made from is registered with the pin's chrome strips.
+        // `take_the_strips_up` registers `STRIP_CLASS`, which the popup is made from.
         unsafe { take_the_strips_up(pin) };
 
-        // One part in 255 so the test's popup is on the desktop and drawn as nothing.
+        // Alpha 1/255: popup is on the desktop and effectively transparent.
         let pixels: Vec<u8> = [0u8, 0, 0, 1].repeat(40 * 12);
         let shown = unsafe { show_the_tooltip(pin, &pixels, 40, 12, (100, 100), true) };
         assert!(shown, "the popup window was made and carried the panel");
@@ -1399,9 +1364,8 @@ mod tests {
         }
     }
 
-    /// The popup stands at the pin's caption rows in screen coordinates: the client's corner plus the
-    /// row a resize carries the picture down by, its own width and the caption's height, and never a
-    /// box of no rows (see `place_the_caption_popup`).
+    /// `the_popup_at`: client corner + resize row in screen coords, width and caption height floored
+    /// at 1 (never a zero-row box).
     #[test]
     fn the_caption_popup_stands_at_the_pins_caption_rows() {
         assert_eq!(the_popup_at((500, 400), 0, 640, 28), (500, 400, 640, 28));

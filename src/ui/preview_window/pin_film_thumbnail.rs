@@ -1,186 +1,131 @@
-//! The pin's film drawn by the Desktop Window Manager rather than nested in a window of this app's.
+//! The film road: a pin's or hover's film is a top-level player window (mpv, ffplay or the f3d
+//! viewer) drawn into the host by `DwmRegisterThumbnail`, not parented or embedded.
 //!
-//! **This is the road a pin's film is drawn on, whichever engine plays it, and the only one.** mpv is
-//! launched with no `--wid` and makes a window of the desktop's of its own; FFmpeg's player has no
-//! embed switch to pass and makes one too. The pin's film host asks the Shell to draw that window into
-//! itself (`DwmRegisterThumbnail`), and what follows a resize is one rectangle rather than two windows
-//! agreeing about a box. **The rules this file implements, the roads that lost and the measured
-//! evidence are `Pin mode → The film road` in `ARCHITECTURE.md`.**
+//! XREF: `ARCHITECTURE.md` section `The film road` (under `Pin mode`); launch flags in
+//! `video_launch::mpv_args`.
 //!
-//! **Why the film has to be a window of the desktop's.** A thumbnail is taken of a window's
-//! composition surface, and a `WS_CHILD` has none of its own — it is drawn into its parent's — so a
-//! film that is to be thumbnailed cannot be a child of the host. That is the whole of why this road
-//! launches mpv without `--wid` (see `video_launch::mpv_args`), and the whole of why FFmpeg's player
-//! is no longer `SetParent`ed into one.
+//! WHY a top-level window: a thumbnail is taken of a window's own composition surface, and a
+//! `WS_CHILD` has none (it draws into its parent's). So mpv launches without `--wid`
+//! (`video_launch::mpv_args`), and ffplay is no longer `SetParent`ed.
 //!
-//! **The source is placed once, at the film's own size, and never again.** That is the whole of this
-//! road now, and it is where two flashes were: a 19.4 s trace of the road that resized the source at
-//! each end of a drag had 326 of 2,821 thumbnail frames whose crop's window disagreed with the
-//! source's live client — every one of them within a frame or two of a re-place, 1 frame (7 ms) at
-//! the press with the crop 2.1–2.4× too small, and 72–130 frames (145 ms) at the release with the
-//! crop sampling 2.9–3.3× past the live client, which is the zoom-out with black around it. The
-//! middle of a drag was perfect, because nothing moved there. So nothing moves here: the source takes
-//! its box as soon as the film's own size is known — at adoption, or on the pass that watches the
-//! player where the player had not opened the file yet — the film's shape adoption read is a constant
-//! for the pin's life, and a resize, a maximize, a restore, a zoom, a walk, a press, a release and a
-//! settle are all **one `DwmUpdateThumbnailProperties`** — the destination and the crop, and nothing
-//! cross-process at all (see `place_the_source`, `place_the_source_when_the_player_answers` and
-//! `the_band_was_placed`).
+//! INVARIANT (one placement): the source is sized and positioned once, at the film's own picture
+//! size (`place_the_source` -> `size_the_source`); every later frame -- resize, maximize, restore,
+//! zoom, walk, press, release, settle -- is one `DwmUpdateThumbnailProperties` (destination = host's
+//! whole client, crop = picture rect). Per-step resizing reproduced the measured flash: a 19.4 s
+//! trace had 326 of 2,821 thumbnail frames whose crop window disagreed with the source's live client,
+//! each within 1-2 frames of a re-place -- 1 frame (7 ms) at press with the crop 2.1-2.4x too small,
+//! 72-130 frames (145 ms) at release with the crop 2.9-3.3x past the live client (zoom-out with
+//! black). GOTCHA: steady state makes no cross-process call, but `settle_the_registration` may post
+//! `move_the_source` (`SWP_NOSIZE`; crop would leave the work area) and synchronously read
+//! `osd-dimensions` (`the_pictures_area`, bounded by `mpv_ipc::READ_WAIT`, paced and settled) when
+//! the client changed or the cached answer is behind it.
 //!
-//! **The size is the film's own picture size, never the pin's box.** The source is placed at the size
-//! the film would be drawn at were it not fitted to a window, from the player's own `video-params` —
-//! or from the probe's measurement of the same film where the player answers nothing at all, which
-//! is waited for rather than guessed at. **FFmpeg's player answers nothing**, so the probe's
-//! measurement is the whole of what its source is placed at (see `the_films_native_size`). A pin at or under that size is a *downscale* the
-//! Shell makes, which is sharp at every box the hand pulls it to; a pin over it is the upscale the
-//! player itself would have to make, from the film's own pixels and not from a box three times a
-//! small pin. **`RHP_THUMBNAIL_SOURCE` used to offer the pin's box as the other arm, and it is gone**:
-//! `box` only ever meant one placement at the box the pin was adopted at, which nothing measures and
-//! nothing wants, so the film's own size is the only size there is.
+//! UNIT/size: the film's own picture size, never the pin's box -- `video-params` `dw`/`dh` (display
+//! size, pixel aspect counted; else coded `w`/`h`; `rotate` mod 180 == 90 swaps), or the probe's
+//! measurement where the player answers nothing (`the_films_native_size` -> `the_films_own_size`;
+//! FFmpeg's player answers nothing). The source is born at the placement size when the probe measured
+//! the film (`the_box_a_source_is_born_at`), so nothing is resized under the Shell after its first
+//! frame; a pin at/under that size is the Shell's sharp downscale, over it the Shell stretches the
+//! whole picture. The old `RHP_THUMBNAIL_SOURCE=box` arm is gone: the adopted pin box is unmeasured
+//! and unwanted.
 //!
-//! **What a thumbnail shows is the source's picture, not its whole client**: the rectangle the film
-//! is drawn in is cropped out of the source to **the box's own shape**, and the whole box is handed
-//! over as the destination, so the film fills its pin (see `the_thumbnail_box`).
-//! **`RHP_THUMBNAIL_PICTURE` used to offer `client` as the other arm, and it is gone**: stretching the
-//! whole client, margins included, into the box is the pillar of black that read as a pin zoomed out
-//! (measured: `client 916x515 … picture 2595x1460 margins l311t0r311b0` — 311 px a side stretched
-//! into the picture) and the upscale that read as one zoomed in.
+//! UNIT/crop: destination is the host's whole client and the source is the picture cropped to the
+//! box's shape (`the_thumbnail_box`, `the_pictures_crop`), so no pillar or letterbox is possible.
+//! Measured `client 916x515 ... picture 2595x1460 margins l311t0r311b0`: stretching the whole client
+//! (margins included) into the box read as a zoomed-out pin; the old `RHP_THUMBNAIL_PICTURE=client`
+//! arm is gone.
 //!
-//! **One source per live film, and one registration per destination host.** The source is the live
-//! film's own window, placed once at the film's own size, and the registration that draws it lives in
-//! the host showing it: the hover's while a hover is up, and the pin's once the hover is taken up.
-//! **A take-up begins no player and places nothing**: the hover's host is promoted into the pin's, so
-//! the destination is the very window the registration is already in, and the pin's box is one
-//! re-crop of the same picture (see `pin_film_host::promote_the_hover_film_host` and
-//! `hover_film_host`). A hover that is never pinned takes its source and its registration down with
-//! it (see `forget_the_thumbnail_of`).
+//! INVARIANT (one source, one registration): one source per live film and one registration in the
+//! host showing it (the hover's while hovered; promoted into the pin's host on take-up). A take-up
+//! begins no player and places nothing: `pin_film_host::promote_the_hover_film_host` reuses the same
+//! host window, and the pin's box is one re-crop of the same picture. An unpinned hover drops its
+//! registration and source through `forget_the_thumbnail_of`.
 //!
-//! **Filling the box is not a detail of the crop, it is what makes a bar impossible.** The road this
-//! replaces fitted the picture into the box at the picture's own shape and left the rest to the
-//! host's black: a destination *smaller* than the client whenever the box's aspect and the film's
-//! were not the same, read as the film squashed into the middle of the pin with a pillar either side.
-//! The destination is the client and the crop is the part of the picture that has the client's
-//! shape, so there is no rectangle left over to read as the wrong thing — whatever order anything is
-//! ordered in, and whatever the two shapes are.
+//! INVARIANT (shape belongs to one film): teardown forgets the shape, adoption of another window
+//! resets it, and every frame checks the record still belongs to the drawn source
+//! (`forget_the_shape_of_another_film`); the probe answers only for the film the player was begun for
+//! (`the_films_own_size` -> `the_film_the_player_plays`). No frame of a new film is cropped by the
+//! shape of the one that ended.
 //!
-//! **A shape is one film's.** The film's shape and the client it was placed at are invalidated with
-//! the film — teardown forgets them, adoption of another window resets them, and every frame checks the
-//! record still belongs to the source it was placed for (see `forget_the_shape_of_another_film`) —
-//! and the probe answers only for the film the player was begun for (see `the_films_own_size`), so no
-//! frame of the film that follows can be cropped by the shape of the one that ended.
+//! INVARIANT (composition): destination = the host's whole client, and the host's own erase
+//! (`InvalidateRect`) paints that client under it -- what shows instead of desktop before the Shell
+//! composes. The film's shape is constant; the crop area is not the placed client: an external resize
+//! (Windows rescales mpv's window on a DPI carry; `video_launch::mpv_box_size`) changes the live
+//! client. The crop fits the player's reported output area (`osd-dimensions` via `the_pictures_area`;
+//! a player that answers nothing, FFmpeg's, uses the live client), not the placed box. Measured
+//! failures: a 1920x1080 crop of a 3840x2160 surface (`cli 3840x2160 pic 1920x1080 asked 1920x1080`,
+//! top-left quarter read as zoomed in) and a 1280x720 picture in a 2560x1440 window (film in a field
+//! of black). After a DPI carry `osd-dimensions` can name the old display for 1-6 ms (6 of 10 carries
+//! measured on mpv 0.41.0); `the_pictures_area` re-reads a behind-client answer at most every
+//! `PICTURE_AREA_EVERY` (8 ms) until `PICTURE_AREA_SETTLE` (100 ms) from the first answer
+//! (`PictureArea::since`), never while `pin_film_host::a_resize_drag_is_live`, and returns a
+//! client-sized answer without a read; `a_picture_is_owed_its_answer` keeps the monitor on start
+//! cadence while the answer is owed.
 //!
-//! **The composition invariant is one line**: the destination is the host's whole client, so the
-//! Shell draws every pixel of the pin, and the host's own erase paints that same client under it —
-//! which is what a client the Shell has not composed yet, or one whose source is not drawing, shows
-//! instead of the desktop. **The film's shape is the pair's constant and its client is whatever the
-//! source has now**: nothing this app does resizes the source, but something else can — Windows
-//! rescales mpv's window when a pin is carried to a display of another scale, and mpv takes the
-//! rectangle it is handed (see `video_launch::mpv_box_size`) — so the crop is fitted into the area the
-//! player reports drawing rather than into the box the placement asked for, and the window's own client
-//! where the player fills it. A pair built for the placed client was a 1920x1080 crop of a 3840x2160
-//! surface: the top-left quarter of the film stretched into the band, read as a pin zoomed in (measured:
-//! `cli 3840x2160 pic 1920x1080 asked 1920x1080` with no `thumbnail update` after it) — and the mirror of
-//! it, a player whose output is a size behind the window it draws in, was the film's own pixels in a
-//! field of black, which is a preview that never filled its box until the player reorganised its output
-//! (measured: a 1280x720 picture standing in a 2560x1440 window). **The player is the one thing that knows
-//! what it drew**, so `osd-dimensions` answers where the crop is fitted and a player that answers nothing
-//! (FFmpeg's) draws the whole client it was placed at (see `the_pictures_area` and `note_the_crop_area`).
-//! **And a player that answers with the display the window has just left is asked again**: the answer a
-//! carriage gets is a millisecond or two of the old size, and it is kept against a client the window has
-//! already changed to — so an answer that is not that client is re-read until it is (see
-//! `the_pictures_area`), which is what makes a pin carried across a scale boundary the film and not its
-//! top-left quarter.
+//! INVARIANT (geometry calls): only three calls name source geometry -- `size_the_source` (the one
+//! placement, reached only through `place_the_source`), `move_the_source` (`SWP_NOSIZE`), and
+//! `lower_the_source` (`SWP_NOMOVE | SWP_NOSIZE`, z-order only). A second placement is refused out
+//! loud (`source re-placed`) and counted test-only (`SOURCE_REPLACEMENTS`).
 //!
-//! **The invariant has teeth in this module, not only in prose.** Three calls name the source's
-//! geometry and there are no others: `size_the_source` — the one placement, reached only through
-//! `place_the_source` — `move_the_source`, which carries `SWP_NOSIZE` and so cannot change a size,
-//! and `lower_the_source`, which carries `SWP_NOMOVE | SWP_NOSIZE` and only changes the z-order. A
-//! second placement is refused out loud (`source re-placed`) and counted, so a path that reaches one
-//! is a line in the trace rather than a frame nobody explained.
+//! Placement: the source stands at the pin's corner under the host. It is launched at
+//! `OFF_THE_SCREEN` (-32000,-32000; `the_source_launch_origin`) and placed once by the adoption pass
+//! (`adopt_the_source` -> `place_the_source`), before any registration draws. `keep_the_crop_on_the_screen`
+//! slides it only when the sampled crop would leave the pin monitor's work area, shortest way back on
+//! a 64 px grid (`SOURCE_STEP`) so a slow drag at an edge moves it once per 64 px; a source that
+//! already fits is untouched (every ordinary centred drag). WHY: the Shell does not keep a thumbnail
+//! live for a window the user cannot see (composition surface not composed -> empty thumbnail) -- the
+//! dead `offscreen` and `edge` placement knobs traced `source adopted ... 1920x1080+-4440+3880` and
+//! `...+3438+1438` with registration succeeding and the pin empty.
 //!
-//! **Where the source stands, and what that was measured to be.** It stands at the pin's corner,
-//! under the host, and it is **moved when the piece of it the shell samples would otherwise leave the
-//! screen** (see `keep_the_crop_on_the_screen` and below). The placement knob this road once had named
-//! two other placements and both are dead: `offscreen` (a desktop's width left and a desktop's height
-//! below the virtual screen) traced as `source adopted … 1920x1080+-4440+3880` with the registration
-//! succeeding and the pin empty, and `edge` (2 px over the screen's bottom-right corner) the same at
-//! `… 1920x1080+3438+1438`. **The Shell does not keep a thumbnail live for a window the user cannot
-//! see**: the composition surface of a source that is not genuinely on screen is not composed, so its
-//! thumbnail is empty. The knob is gone with them — a placement that cannot draw is not an arm of an
-//! A/B — and the source is launched where it will stand rather than moved there after it is styled,
-//! because mpv shows its window as soon as it opens the file (see `the_source_launch_origin`).
+//! Upscale: a box larger than the picture on either axis returns the picture whole
+//! (`the_crop_filling`), and the Shell stretches it into the box -- cropping an already-magnified
+//! picture only discards pixels. No trace field prints `clamped`; `ThumbnailBox::clamped` is read by
+//! tests only.
 //!
-//! **The source is moved, and never resized, to keep the sampled rectangle on the screen.** The
-//! source is native-sized and no longer follows the pin, so a pin at an edge or a corner of the
-//! desktop has its crop hanging off it — and that is the black the dead placements measured, from the
-//! other side. A move cannot change the content the crop describes (the crop is relative to the
-//! source's client, and its shape is the box's), while a resize is the flash this road exists to not
-//! have; so when a frame's crop rect in screen coordinates would leave the work area of the monitor
-//! the pin is on, the source is slid the shortest way back onto it, on a 64 px grid so a slow drag at
-//! an edge moves it once every 64 px rather than every frame. **A source that already fits is not
-//! touched**, which is every ordinary centred drag (see `keep_the_crop_on_the_screen`).
+//! XREF size vs output: `the_players_picture_size` reads `video-params` `dw`/`dh` (measured
+//! `1920x1080` whatever box the source is in); `osd-dimensions` is the player's configured *output*
+//! plus letterbox -- mpv 0.41.0 answers a 1920x1080 film in a 640x300 window with
+//! `{"w":640,"h":300,"par":1.000000,"aspect":2.133333,"mt":0,"mb":0,"ml":53,"mr":54}`.
+//! Adoption asks `NATIVE_SIZE_ASKS` (4) reads, sleeping `NATIVE_SIZE_WAIT` (3 ms) only while
+//! `mpv_ipc::answers_properties`; an unsized film is placed by
+//! `place_the_source_when_the_player_answers` (`LATE_NATIVE_EVERY` 64 ms, `LATE_NATIVE_WAIT` 1 s, then
+//! `NativeSize::Unobtainable` placed once at `the_largest_source_box`).
 //!
-//! **A box over the film's own size upscales the picture whole.** The crop of a box the picture does
-//! not fill is the picture, cut to nothing, and the Shell stretches it into the box — cropping a
-//! picture that is already being magnified would throw pixels away for a softer pin. That is the
-//! upscale a very large pin is drawn with, and the trace's `clamp` field is where a run says so (see
-//! `the_crop_filling`).
+//! GOTCHA (visibility): never hide the source while its host stays up, and never resize it after the
+//! one placement. Hidden, the Shell stops drawing it: the thumbnail goes black 18-71 ms after
+//! `SW_HIDE` and stays black until something draws over it (measured on glass, five seeks, gaps of
+//! 415, 500, 520, 555 and 700 ms; `still_probe`, `ARCHITECTURE.md` seek-road table). The old claim
+//! that a hidden window's thumbnail freezes at its last frame is false and cost four cover roads; a
+//! DWM thumbnail cannot outlive its source's drawing, so a relaunch cover is an app-painted picture
+//! (`stand_the_outgoing_picture_from_its_dc`). The source is shown/hidden with its host only
+//! (`set_the_source_visible`; callers `pin_film_host::set_the_pin_film_host_visible`,
+//! `pin_film_host::take_down_the_pin_film_host`).
 //!
-//! **The film's own size is `video-params`' `dw`/`dh`, and not `osd-dimensions`.** `dwidth`/`dheight`
-//! are the film's *display* size — what it would be drawn at were it not fitted to a window — which
-//! is the number this road wants: measured, they read `1920x1080` whatever box the source is in.
-//! `osd-dimensions` is the player's answer about its *output*: on mpv 0.41.0 a 1920×1080 film in a
-//! 640×300 window answers `{"w":640,"h":300,"par":1.000000,"aspect":2.133333,"mt":0,"mb":0,"ml":53,
-//! "mr":54}` — the window the output configured for and the letterbox it leaves, which is what the
-//! box made the picture rather than what the picture is (see `the_players_picture_size`). A player
-//! that has made its window and not yet opened the file is asked a bounded handful of times, and the
-//! probe's own measurement of the same film answers for it (see `the_films_native_size`).
+//! Invisible road: `RHP_THUMBNAIL_INVISIBLE` (on unless exactly `0`) makes the source wear
+//! `WS_EX_LAYERED` + `SetLayeredWindowAttributes(..., INVISIBLE_ALPHA = 1, LWA_ALPHA)`
+//! (`source_ex_style`, `make_the_source_invisible`), so the compositor still draws it for the Shell
+//! to thumbnail while nothing reaches the screen; this is what lets it stand at the film's own size
+//! rather than the pin's. `=0` is the visible covered window (covered only where the pin is bigger
+//! than the film). Put on in the adoption pass and re-asserted by the style monitor if a VO reinit
+//! strips it (`keep_the_source_invisible`).
 //!
-//! **The structural answer to a source mid-reconfigure is a flip-model swapchain**, which the
-//! compositor scales to the window's client area by construction instead of relying on mpv catching
-//! a `WM_SIZE`: `RHP_THUMBNAIL_FLIP=1` passes `--d3d11-flip=yes` to a pinned mpv on this road and
-//! this road only, so the user can A/B the two runs. It is **never asked for on a source made
-//! invisible**: a layered window has no flip-model swapchain, so `RHP_THUMBNAIL_FLIP` is read,
-//! overruled and traced as overruled rather
-//! than dropped on the floor (see `video_launch::the_thumbnail_swapchain_flip`).
+//! WHY the bet: the Shell's thumbnail of a layered window is the window's own content at full opacity.
+//! Two ways to lose, told apart by whether the player survives a black pin: player alive = Shell
+//! sampled the blended 1/255 result; player gone = the presenter cannot target a layered window.
+//! Never hide the window to fake invisibility: a hidden source would answer that question with
+//! itself.
 //!
-//! **The source is never hidden and never resized.** Hidden, the Shell stops drawing it: the thumbnail
-//! goes black **18 to 71 ms** after the `SW_HIDE` and stays black until something draws over it —
-//! measured on glass, five seeks, gaps of 415, 500, 520, 555 and 700 ms (the `hide` road, see
-//! `still_probe` and the seek road table in `ARCHITECTURE.md`). **The sentence this file used to
-//! carry here — that a hidden window's thumbnail is frozen at its last frame — was measured and is
-//! false**, and believing it cost four cover roads that each froze the outgoing player. A DWM
-//! thumbnail cannot outlive the drawing of its source, so a cover has to be a picture of this app's
-//! own (see `stand_the_outgoing_picture_from_its_dc`). The source is therefore taken off the screen
-//! only where the host it is seen in is going away for good (see `set_the_source_visible`).
-//! Resized is the
-//! flash this road was measured with. Moved it is, but only to keep the crop on the screen and never
-//! with a new size: one placement, and then a slide at an edge and nothing else until teardown (see
-//! `keep_the_crop_on_the_screen`).
+//! Flip knob: `RHP_THUMBNAIL_FLIP=1` passes `--d3d11-flip=yes` to a hosted mpv launch on this road
+//! only (`video_playback::start_mpv_video_playback` -> `video_launch::mpv_args`; the resident passes
+//! `false`), so the compositor scales the buffer to the client by construction instead of relying on
+//! mpv catching `WM_SIZE`. A layered source cannot have a flip-model swapchain:
+//! `video_launch::the_thumbnail_swapchain_flip` returns `asked && !invisible`, and the launch traces
+//! the knob as read-and-overruled.
 //!
-//! **On this road it is also made invisible rather than merely covered** (`RHP_THUMBNAIL_INVISIBLE`,
-//! on by default and off with `=0`): the source wears `WS_EX_LAYERED` with
-//! `SetLayeredWindowAttributes(…, 1, LWA_ALPHA)`, so the compositor still draws it — a source the
-//! Shell is not drawing has no picture to thumbnail at all (measured, see the placements above) —
-//! while nothing of it reaches the screen. That is the same one-step-from-nothing band this app's own
-//! chrome used to wear, and it is what lets the source stand at the film's own size rather than the
-//! pin's: a window nobody can see cannot spill past a small pin. It is put on in the adoption pass
-//! and re-asserted by the style monitor if mpv's window comes back without it (see
-//! `keep_the_source_invisible`).
-//!
-//! **The bet this road is:** the Shell's thumbnail of a layered window is the window's own content at
-//! full opacity, so the film still draws in the pin with the source itself invisible. It has two ways
-//! to lose, and the run says which: a pin that goes black while the player is still alive is a Shell
-//! sampling the blended (1/255) result instead of the window's content, while a pin that goes black
-//! and takes the player with it is a present that cannot target a layered window at all. That is also
-//! why nothing here hides the window to achieve the invisibility: the two failures are told apart by
-//! whether the player is still there, and a hidden source would answer that question with itself.
-//!
-//! shortcut: a source only ever slides far enough to keep its crop on the screen, so on
-//! `RHP_THUMBNAIL_INVISIBLE=0` — the visible road, where the film is covered rather than composited
-//! away — a pin carried across the screen leaves its film behind and a pin smaller than its film has
-//! the film standing around it. That road is an A/B of the invisibility and nothing else. Upgrade it
-//! by clipping the source in a window of this app's, not by following the pin with a window of mpv's.
+//! shortcut: on `RHP_THUMBNAIL_INVISIBLE=0`, a pin carried across the screen leaves its film behind
+//! and a pin smaller than its film has the film standing around it; that road is only the
+//! invisibility A/B. Upgrade by clipping the source in a window of this app's, not by following the
+//! pin with a window of mpv's.
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -203,39 +148,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
-// Only the binary asks a window who owns it: a test has one process (see `the_source_is_up`).
+// Only the non-test binary asks a window who owns it; the test suite runs in one process (see
+// `the_source_is_up`).
 #[cfg(not(test))]
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 use super::pin_trace::note_pin_trace;
 use super::*;
 
-// **`RHP_THUMBNAIL_SOURCE` lost and is gone.** It named `native` (one placement at the film's own
-// picture size) or `box` (one placement at the pin's box the source was adopted at), and nothing
-// measures or wants the second: the film's own size is the only size a source is placed at (see
-// `the_one_placement`).
+// WHY no `RHP_THUMBNAIL_SOURCE` knob: it named `native` (one placement at the film's own picture
+// size) or `box` (one placement at the adopted pin box, which nothing measures or wants). The film's
+// own size is the only placement size (see `the_one_placement`).
 
-/// **A third knob, and not a setting either: `RHP_THUMBNAIL_INVISIBLE`, on unless it says `0`.**
-///
-/// It is the one variable this road's experiment is run by: with it on the source wears layered
-/// alpha 1, so nothing of it reaches the screen — which is what lets it stand at the film's own size
-/// rather than the pin's (see the module note); with it off the source is the covered window it always
-/// was, and it is only ever covered where the pin is bigger than the film. Only `0` turns it off — a
-/// value that names no road is not read as one it does not name — and the launch line says which of
-/// the two a run was.
+/// Prototype env knob `RHP_THUMBNAIL_INVISIBLE`, not a config setting: on unless the value is
+/// exactly `0` (`source_is_invisible_from`; absent, empty, non-UTF-8 or any other value reads as
+/// on). On: source wears `WS_EX_LAYERED` at `INVISIBLE_ALPHA`, so the compositor still draws it while
+/// nothing reaches the screen, letting it stand at the film's own size rather than the pin's (see
+/// module note). Off: visible covered window, covered only where the pin is larger than the film.
+/// Traces: `video_playback::start_mpv_video_playback` (`thumbnail source launched ... invisible ...`)
+/// and `make_the_source_invisible` (`source invisible ...`).
 const INVISIBLE_VARIABLE: &str = "RHP_THUMBNAIL_INVISIBLE";
-/// The alpha the invisible source is drawn at: 1 of 255, the one step that is composited rather than
-/// absent, which is what keeps the Shell drawing it (see the module note).
+/// Alpha the invisible source is drawn at (`UNIT: 8-bit alpha 1..=255`): 1, the lowest step that is
+/// still composited rather than absent (0 would stop the Shell drawing it; see module note).
 const INVISIBLE_ALPHA: u8 = 1;
 
-// **`RHP_THUMBNAIL_PICTURE` lost and is gone.** It named `picture` (the rectangle of the film's own
-// picture, cropped to the box's shape) or `client` (the source's whole client stretched into the
-// box, margins and all), and the second is the pillar of black the module note measures — so the
-// picture is the only thing a thumbnail of the source shows (see `the_thumbnail_box`).
+// WHY no `RHP_THUMBNAIL_PICTURE` knob: it named `picture` (film cropped to the box shape) or `client`
+// (whole source client, margins stretched into the box -- the pillar of black the module note
+// measures). The picture is the only thing a thumbnail of the source shows (see `the_thumbnail_box`).
 
-/// Whether the machine asked this road to make its source invisible (see [`INVISIBLE_VARIABLE`]).
-///
-/// Read by the shipped binary and stood in by a test, for the reason the size knob above is.
+/// Whether this machine asked the road to make its source invisible (see `INVISIBLE_VARIABLE`).
+/// `#[cfg(test)]` reads thread-local `INVISIBLE_STAND_IN` (default `true`, set by
+/// `stand_the_invisible_road_in`); otherwise `source_is_invisible_from(env RHP_THUMBNAIL_INVISIBLE)`.
+/// Callers: `make_the_source_invisible`, `keep_the_source_invisible`,
+/// `the_picture_is_composed_in`, `video_playback::start_mpv_video_playback` (flip overrule + trace).
 pub(super) fn the_source_is_invisible() -> bool {
     #[cfg(test)]
     {
@@ -247,13 +192,14 @@ pub(super) fn the_source_is_invisible() -> bool {
     }
 }
 
-/// The knob's own reading: invisible unless the value is exactly `0`.
+/// Knob parser: on for everything except exactly `Some("0")` (absent, empty, non-UTF-8 or other
+/// values read as on).
 fn source_is_invisible_from(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|value| value.to_str()) != Some("0")
 }
 
-/// Stand the invisible road (or the visible one) in place of the machine's own answer on this
-/// thread, which is the default where nothing is stood in (see `the_source_is_invisible`).
+/// Test-only: set this thread's stand-in for `the_source_is_invisible` (`INVISIBLE_STAND_IN`,
+/// default `true`). Not reset between tests on the same thread.
 #[cfg(test)]
 pub(super) fn stand_the_invisible_road_in(invisible: bool) {
     INVISIBLE_STAND_IN.with(|held| held.set(invisible));
@@ -264,13 +210,14 @@ thread_local! {
     static INVISIBLE_STAND_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
-/// The extended styles this road puts on a player's own window (see `adopt_the_source`).
+/// Extended style this road puts on a player's own window (`make_the_source_invisible`,
+/// `keep_the_source_invisible`; the style half of `adopt_the_source`).
 ///
-/// `WS_EX_TOOLWINDOW` is the window's leaving the taskbar and Alt+Tab, `WS_EX_NOACTIVATE` is it never
-/// taking the keyboard from the file being renamed, and `WS_EX_TRANSPARENT` is a press falling through
-/// it should it ever be in front of anything. `WS_EX_LAYERED` is the invisibility itself, and the app
-/// and topmost bits mpv opens with are cleared: this window is behind the pin and must never be held
-/// over it (see `video_launch::mpv_args`, which no longer asks for `--ontop` here).
+/// Sets `WS_EX_TOOLWINDOW` (off taskbar/Alt+Tab), `WS_EX_NOACTIVATE` (never steals the keyboard from
+/// the file being renamed), `WS_EX_TRANSPARENT` (presses fall through), and `WS_EX_LAYERED` only
+/// while `invisible`. Clears `WS_EX_APPWINDOW` and `WS_EX_TOPMOST`: the source stands behind its
+/// host; mpv gets `--ontop` only when not behind a host (`video_launch::mpv_args`'s `ontop =
+/// !behind_the_host`, `video_playback::start_mpv_video_playback`).
 fn source_ex_style(current: isize, invisible: bool) -> isize {
     let style = (current & !(WS_EX_APPWINDOW.0 as isize) & !(WS_EX_TOPMOST.0 as isize))
         | WS_EX_TOOLWINDOW.0 as isize
@@ -283,72 +230,72 @@ fn source_ex_style(current: isize, invisible: bool) -> isize {
     }
 }
 
-/// How many times adoption asks the player for the film's own picture size before it leaves the
-/// placement to the road that watches the player: a handful of bounded reads a few milliseconds
-/// apart, which is what a player that has made its window and not yet opened the file needs to
-/// answer (see `the_films_native_size`).
+/// Reads of the film's own picture size tried in the adoption pass (`the_films_native_size`): up to
+/// this many `the_players_picture_size` reads; when all miss, the road falls back to the probe
+/// (`the_films_own_size`) and, if still unsized, hands the wait to
+/// `place_the_source_when_the_player_answers`.
 const NATIVE_SIZE_ASKS: u8 = 4;
-/// How long adoption waits between two of those reads. **This is the only wait this road makes and it
-/// is not on a drag's road**: it happens once, in the adoption pass, and it is bounded by
-/// `NATIVE_SIZE_ASKS` reads that are each bounded themselves (see `adopt_the_source`).
+/// UNIT: 3 ms. Sleep between two of the `NATIVE_SIZE_ASKS` reads in `the_films_native_size`, only
+/// while `mpv_ipc::answers_properties(pid)` (a pipe exists). The only sleep in non-test code; runs on
+/// the adoption pass only (`adopt_the_source`, before the `THUMBNAIL` lock), never per frame/drag.
 const NATIVE_SIZE_WAIT: Duration = Duration::from_millis(3);
 
-/// How long a film that was not sized at adoption is given to answer before the road stops asking:
-/// the player answers when it has opened the file, and a placement that waits for that answer is a
-/// placement at the film's own size rather than at whatever box the player made for itself (see
-/// `place_the_source_when_the_player_answers`).
+/// UNIT: 1 s from `LatePlacement.since` (adoption). Bound on asking a player that had no size at
+/// adoption: at/after it `a_late_placement_is_due` authorises the final ask, and if that still
+/// answers nothing, `place_the_source_when_the_player_answers` places once with
+/// `NativeSize::Unobtainable` at `the_largest_source_box` rather than guessing the player's own box.
 const LATE_NATIVE_WAIT: Duration = Duration::from_secs(1);
-/// How often the road asks a player that has not answered yet: a paced read rather than a read on
-/// every pass of the monitor that asks it (see `a_late_placement_is_due`).
+/// UNIT: 64 ms. Pacing between late size asks before `LATE_NATIVE_WAIT` (`a_late_placement_is_due`,
+/// measured from `LatePlacement.asked`), so a monitor passing every few ms does not read the pipe on
+/// every pass.
 const LATE_NATIVE_EVERY: Duration = Duration::from_millis(64);
 
-/// How often a source whose player has no pipe is sampled for a picture: **one DC and a handful of
-/// pixel reads, paced to the monitor that asks it and never on a frame** (see `the_source_drew`).
-/// It is the same pace a player that has not answered its own size is asked at, because it is the
-/// same kind of wait.
+/// UNIT: 64 ms. Pace of the `the_source_drew` pixel sample (`PendingSource.sampled`): one DC + five
+/// `GetPixel` probes (`the_source_has_lit_pixels`), only while `a_models_loading` says `Unreported`
+/// (pipe-less player or silent/unreported viewer); driven by the swap/host-show pass, never per frame
+/// (see `the_source_drew`). Same pace as `LATE_NATIVE_EVERY` because it is the same kind of wait.
 const SOURCE_DREW_EVERY: Duration = Duration::from_millis(64);
 
-/// How long a viewer's own `100%` is given before its scene is taken to be in the picture: **three
-/// frames of a 30 Hz render**, and six of a 60 Hz one — the shortest grace that still leaves the
-/// renderer a frame to put a scene in after the file is loaded (see `a_models_loading`).
+/// UNIT: 100 ms (three 30 Hz / six 60 Hz frames). Grace a model viewer's `100%` marker is given
+/// before its scene counts as drawn: `a_models_loading` returns `Loaded` only once this has elapsed
+/// from both the marker (`ModelLoad.loaded`) and the source's placement (`PendingSource.since`),
+/// leaving the renderer a frame to put the scene in.
 const MODEL_LOAD_GRACE: Duration = Duration::from_millis(100);
 
-/// How long a viewer that has said nothing at all is waited for before its pixels are asked
-/// instead: f3d's first loading line is measured at 150 to 200 ms from a cold start, so this is
-/// about eight times the slowest one seen — long enough that a viewer which does report is never
-/// sampled for the grey its first render clears to, and short enough that a build whose viewer says
-/// nothing falls back to the old road rather than never showing (see `a_models_loading`).
+/// UNIT: 1500 ms from `ModelLoad.begun`. Cap for a viewer that has reported nothing (`!reported`),
+/// after which `a_models_loading` returns `Unreported` and pixels are asked instead. f3d 4.0.1's
+/// first loading line is measured at 150-200 ms from a cold start (about eight times the slowest
+/// seen): a silent build falls back to pixels rather than never showing, and a reporting viewer is
+/// judged by `MODEL_LOAD_CAP` instead.
 const MODEL_REPORT_WAIT: Duration = Duration::from_millis(1500);
 
-/// How long a viewer that **is** reporting is given to reach its marker: the cap on the one state a
-/// viewer can otherwise sit in forever — `reported` and never `100%`, which is a warning or a
-/// failed-load line on the same stream and no loading progress ever after it (see
-/// `a_models_loading`).
+/// UNIT: 8 s from `ModelLoad.begun`. Cap for a viewer that is reporting (`reported == true`) but never
+/// reaches its `100%` marker -- e.g. a warning or failed-load line on the same stream with no
+/// progress after it -- after which `a_models_loading` returns `Unreported` and pixels are asked
+/// instead (see `a_models_loading`).
 ///
-/// **Eight seconds, and it has to be inside `VIDEO_START_WAIT_SECS`**: that bound ends the hover's
-/// wait and relaunches without a host, so a cap at or past it would never answer at all. It is past
-/// every load this road can argue for — reported progress is a file being read, and the viewer's
-/// own `100%` is 150 to 200 ms out on a small model — while leaving the pixels two seconds of the
-/// bound to be sampled in.
+/// INVARIANT: must stay < `video_playback::VIDEO_START_WAIT_SECS` (10 s; asserted in tests):
+/// `hand_the_picture_over` swaps anyway at that bound, so a cap at/past it would never answer and
+/// the pixel fallback would never run. It is past every load this road can argue for (the viewer's
+/// own `100%` is 150-200 ms out on a small model) while leaving ~2 s of the bound to sample pixels.
 const MODEL_LOAD_CAP: Duration = Duration::from_secs(8);
 
-/// Whether a source with no pipe has drawn, as a test stands it in: `Some(true)` and `Some(false)` are
-/// a source that drew and one that never does, and `None` reads the source's own pixels (see
-/// `the_source_has_lit_pixels`).
-///
-/// It is `Some(true)` until a test says otherwise: the tests that are about a swap are about the swap,
-/// and the sampled road has tests of its own that stand both answers in.
+/// Test stand-in for whether a pipe-less source has drawn (`the_source_sample`): `Some(true)` /
+/// `Some(false)` short-circuit `the_source_has_lit_pixels`, `None` reads the real pixels. Default
+/// `Some(true)`: swap tests are about the swap, and sampled-road tests call `stand_the_drawn_probe_in`
+/// with their own answer.
 #[cfg(test)]
 static DREW_STAND_IN: Mutex<Option<bool>> = Mutex::new(Some(true));
 
-/// Stand an answer for the drawn sample in place of the machine's own (see `the_source_drew`).
+/// Test-only: set `DREW_STAND_IN` to `answer` and clear `PendingSource.sampled` so the next pass
+/// takes the stood-in answer without waiting out `SOURCE_DREW_EVERY`.
 #[cfg(test)]
 pub(super) fn stand_the_drawn_probe_in(answer: Option<bool>) {
     if let Ok(mut held) = DREW_STAND_IN.lock() {
         *held = answer;
     }
-    // The pace is a cost on the machine's own sample, and a test that changes the answer is not made to
-    // wait it out: the answer it stood in is the next sample the pass would have taken.
+    // WHY reset `sampled`: the pace is a cost paid on the machine's own sample; a test changing the
+    // answer must not wait it out -- the new answer is the next sample the pass would have taken.
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         if let Some(waiting) = adoption.pending_source.as_mut() {
             waiting.sampled = None;
@@ -356,9 +303,9 @@ pub(super) fn stand_the_drawn_probe_in(answer: Option<bool>) {
     }
 }
 
-/// Stand the moment the source waiting to be handed the picture over was adopted, or give its own
-/// answer back with `None` — a test of the bound that sample is waited for, which cannot wait out the
-/// start bound itself (see `hand_the_picture_over`).
+/// Test-only: override the matching `pending_source`'s `since` (the `VIDEO_START_WAIT_SECS` bound
+/// clock) to `since`, or `Instant::now()` for `None`; no-op when no pending record exists. Lets a
+/// test reach the bound (`hand_the_picture_over`) without waiting out `VIDEO_START_WAIT_SECS`.
 #[cfg(test)]
 pub(super) fn stand_the_pending_source_since(since: Option<Instant>) {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
@@ -368,77 +315,77 @@ pub(super) fn stand_the_pending_source_since(since: Option<Instant>) {
     }
 }
 
-/// Where a source is launched: **off every display, so that the window its player shows is a window
-/// nobody can see.**
+/// Launch origin for a hosted source: off every display, so the window its player makes is on no
+/// display until this app's one placement moves it.
 ///
-/// **This is the one place a film's flash is decided, and it is a *place* rather than a style.**
-/// FFmpeg's player shows its own window the moment it has configured its output — measured on the
-/// player this app launches: 250–340ms into a launch, at the film's own size, whatever the launch was
-/// asked for. Two roads that would beat it both fail, and both were measured rather than argued: a
-/// `STARTUPINFO` of `SW_HIDE` is ignored by SDL, and `WS_EX_LAYERED` with alpha 1 asked of a window
-/// nobody has shown yet is taken and reads back as nothing (so the window is drawn at full opacity
-/// anyway, see `make_the_source_invisible`, whose frame-change-and-ask-again is the other half of that
-/// same fact). What is left is where the window is: begun at `OFF_THE_SCREEN` it is on no display's
-/// screen at any moment of its life before this app moves it, and the move is the last step of the
-/// adoption rather than its first (see `adopt_the_source`).
+/// WHY a place, not a style: FFmpeg's player shows its own window as soon as it has configured its
+/// output (measured 250-340 ms into a launch, at the film's own size, whatever the launch asked for).
+/// `STARTUPINFO` `SW_HIDE` is ignored by SDL, and `WS_EX_LAYERED` alpha 1 asked before a window is
+/// first shown is taken and reads back as nothing (full opacity; `make_the_source_invisible`'s
+/// frame-change-and-ask-again is the other half of that fact). Launched at `OFF_THE_SCREEN`, the
+/// window is on no display's screen until `adopt_the_source` -> `place_the_source` ->
+/// `size_the_source` posts the one placement (size + position), before any registration draws; draw
+/// readiness gates the swap and host show separately (`hand_the_picture_over`,
+/// `the_picture_is_composed_in`).
 ///
-/// **The size is untouched by this, on purpose.** The film is born at its own size because that is the
-/// picture it is (see `the_box_a_source_is_born_at`), and a film drawn smaller than it is a film drawn
-/// pixelated: parking changes where the window stands and nothing about what it holds. The box the one
-/// placement names is asked of the film's own size, and the window is moved there rather than resized
-/// to it.
+/// INVARIANT: parking touches position only. Size is chosen at launch
+/// (`the_box_a_source_is_born_at`: probe-measured placement size when known, else the drawn box) and
+/// then fixed by the one placement; a film drawn smaller than its picture is pixelated.
 ///
-/// **mpv adds its own work-area origin to the position it is given** (`options/m_option.c`'s
-/// `m_geometry_apply` and `video/out/win_state.c`), which is (0, 0) unless the taskbar is docked along
-/// the primary's left or top edge. Off the screen that offset is immaterial — `-32000` is past every
-/// display — and `the_primary_work_area` is not consulted for it.
+/// GOTCHA: mpv adds its own work-area origin to the geometry it is given (`options/m_option.c`'s
+/// `m_geometry_apply`, `video/out/win_state.c`), (0, 0) unless the taskbar is docked on the primary's
+/// left/top edge; at -32000 that offset is immaterial, so `the_primary_work_area` is not consulted.
 ///
-/// `at` is the corner the film is watched at, which this no longer uses: it is the caller's own box and
-/// the box the placement will name, and the window is moved onto it once the source has drawn. It is
-/// kept in the signature because the question "where does this film belong" is the launch's, and the
-/// parked corner is only ever answered a fixed distance from it.
+/// `at` (the film's target corner, passed by `video_playback`) is ignored: every caller gets the same
+/// parked origin. Kept in the signature so call sites still state where the film belongs.
 const OFF_THE_SCREEN: i32 = -32000;
 pub(super) fn the_source_launch_origin(_at: (i32, i32)) -> (i32, i32) {
     (OFF_THE_SCREEN, OFF_THE_SCREEN)
 }
 
-/// The source window as the number of its handle, read without the lock by the questions the tick
-/// asks on every pass (see `the_source_is_up`); zero while there is none.
+/// Adopted source window handle (0 = none). Atomic/lock-free for the tick's frequent checks
+/// (`the_source_is_up`, `the_source_window`); paired with `SOURCE_PROCESS`.
 static SOURCE: AtomicIsize = AtomicIsize::new(0);
-/// The process the source window belongs to, which is what tells a window given the number of one it
-/// replaced from the one this registration was taken with.
+/// Process owning `SOURCE`. Guards against a reused HWND (`the_source_is_up` checks the owner outside
+/// tests) and tells this source from a predecessor with the same handle (`note_the_source`).
 static SOURCE_PROCESS: AtomicU32 = AtomicU32::new(0);
-/// The host whose client area the thumbnail is drawn in, as a number read without the lock by the
-/// host's own erase; settled with the registration below.
+/// Lock-free mirror of `Thumbnail.host`; read only by `forget_the_thumbnail_of` to match a dying
+/// host. Written by `settle_the_registration`; cleared (0) on register/update failure, teardown,
+/// still-cover release, and adoption with no standing picture; a refused swap restores `old.host`
+/// (`hand_the_picture_over`).
 static REGISTERED_HOST: AtomicIsize = AtomicIsize::new(0);
 
-/// The registration, and the box it was last told the picture goes in.
+/// The one thumbnail record (`Thumbnail`), guarded by this mutex.
+///
+/// ORDER: lock order is `THUMBNAIL` -> (`THUMBNAIL_ADOPTION`, `THUMBNAIL_TRACKING`), never reverse.
+/// The style monitor thread holds `THUMBNAIL` across `settle_the_registration` (host-window calls),
+/// so tick readers use `try_lock` (`the_source_is_standing_try`, `the_picture_is_composed_in`).
 static THUMBNAIL: Mutex<Thumbnail> = Mutex::new(Thumbnail::NOTHING);
 
-/// How many times a source has been placed since a test last cleared it: the seam that says a take-up
-/// re-crops the one picture rather than asking the player for anything (see `place_the_source`).
+/// Test seam (`#[cfg(test)]` increment in `place_the_source`): placements made since clear; a take-up
+/// re-crops the one picture, it does not place again.
 #[cfg(test)]
 static SOURCE_PLACEMENTS: AtomicU32 = AtomicU32::new(0);
-/// How many times a second placement has been refused since a test last cleared it: the seam that
-/// says no path reached `source re-placed` silently (see `place_the_source`).
+/// Test seam: second placements refused (`source re-placed` in `place_the_source`) since clear --
+/// proves no path reaches a second placement silently.
 #[cfg(test)]
 static SOURCE_REPLACEMENTS: AtomicU32 = AtomicU32::new(0);
 
-/// How many registrations the Shell has been asked for since a test last cleared it: one per source
-/// window, so a source that replaced itself is a second registration rather than a second thumbnail
-/// over the first (see `settle_the_registration`).
+/// Test seam: `DwmRegisterThumbnail` attempts since clear (`settle_the_registration`, counted before
+/// the call, so a refused attempt counts too). A replacement source is a second registration, never a
+/// second thumbnail over the first.
 #[cfg(test)]
 static REGISTRATIONS: AtomicU32 = AtomicU32::new(0);
 
-/// How many registrations have been let go of since a test last cleared it: a handover is one swap and
-/// **one** old registration, and never a picture dropped before the next one is there (see
-/// `hand_the_picture_over`).
+/// Test seam: nonzero `let_the_registration_go` calls since clear (incremented after the Shell call,
+/// even if it failed). A handover releases the old registration only after the new one exists
+/// (`hand_the_picture_over`).
 #[cfg(test)]
 static UNREGISTRATIONS: AtomicU32 = AtomicU32::new(0);
 
-/// The one host this road has drawn a picture into, or nothing while no registration is recorded: a
-/// pin's host and a hover's are the same one at the take-up that promotes it (see
-/// `settle_the_registration`).
+/// Test-only: `Some(THUMBNAIL.host)` while the record names a host (`settle_the_registration` sets it
+/// even when registration fails), `None` on zero or poison. A promoted hover host keeps the same HWND
+/// (`pin_film_host::promote_the_hover_film_host`).
 #[cfg(test)]
 pub(super) fn the_registration_host() -> Option<isize> {
     THUMBNAIL
@@ -447,52 +394,55 @@ pub(super) fn the_registration_host() -> Option<isize> {
         .and_then(|held| (held.host != 0).then_some(held.host))
 }
 
-/// How many placements this run has made (see `place_the_source`).
+/// Test-only: count of placements made since clear (`SOURCE_PLACEMENTS`; see `place_the_source`).
 #[cfg(test)]
 pub(super) fn the_source_placements() -> u32 {
     SOURCE_PLACEMENTS.load(Ordering::SeqCst)
 }
 
-/// How many second placements this run has refused (see `place_the_source`).
+/// Test-only: count of refused second placements since clear (`SOURCE_REPLACEMENTS`; see
+/// `place_the_source`).
 #[cfg(test)]
 pub(super) fn the_source_replacements() -> u32 {
     SOURCE_REPLACEMENTS.load(Ordering::SeqCst)
 }
 
-/// How many registrations the Shell has been asked for (see `settle_the_registration`).
+/// Test-only: count of registration attempts since clear (`REGISTRATIONS`; see
+/// `settle_the_registration`).
 #[cfg(test)]
 pub(super) fn the_registrations() -> u32 {
     REGISTRATIONS.load(Ordering::SeqCst)
 }
 
-/// Forget the registrations counted before a test (see `settle_the_registration`).
+/// Test-only: zero `REGISTRATIONS`.
 #[cfg(test)]
 pub(super) fn clear_the_registrations() {
     REGISTRATIONS.store(0, Ordering::SeqCst);
 }
 
-/// Forget the placements counted before a test (see `place_the_source`).
+/// Test-only: zero both `SOURCE_PLACEMENTS` and `SOURCE_REPLACEMENTS`.
 #[cfg(test)]
 pub(super) fn clear_the_source_placements() {
     SOURCE_PLACEMENTS.store(0, Ordering::SeqCst);
     SOURCE_REPLACEMENTS.store(0, Ordering::SeqCst);
 }
 
-/// How many registrations this run has let go of (see `let_the_registration_go`).
+/// Test-only: count of nonzero releases since clear (`UNREGISTRATIONS`; see
+/// `let_the_registration_go`).
 #[cfg(test)]
 pub(super) fn the_unregistrations() -> u32 {
     UNREGISTRATIONS.load(Ordering::SeqCst)
 }
 
-/// Forget the unregistrations counted before a test (see `let_the_registration_go`).
+/// Test-only: zero `UNREGISTRATIONS`.
 #[cfg(test)]
 pub(super) fn clear_the_unregistrations() {
     UNREGISTRATIONS.store(0, Ordering::SeqCst);
 }
 
-/// Whether the picture standing in a host is the source this road has adopted — the question a test
-/// asks between a source's adoption and the swap that makes it the picture (see
-/// `hand_the_picture_over`).
+/// Test-only: `SOURCE != 0 && THUMBNAIL.registration != 0 && THUMBNAIL.registered == SOURCE` --
+/// whether the standing registration draws the currently adopted source (`the_registration_draws`
+/// without `the_source_is_up`; `false` on poison).
 #[cfg(test)]
 pub(super) fn the_standing_source_is_the_current_one() -> bool {
     let number = SOURCE.load(Ordering::SeqCst);
@@ -502,8 +452,8 @@ pub(super) fn the_standing_source_is_the_current_one() -> bool {
         .is_some_and(|held| held.registration != 0 && held.registered == number && number != 0)
 }
 
-/// Whether a source adopted to take the picture over is still waiting to be ready (see
-/// `PendingSource`).
+/// Test-only: `THUMBNAIL_ADOPTION.pending_source.is_some()` -- any pending wait, a first source's
+/// included (every adoption arms one, `note_the_source`).
 #[cfg(test)]
 pub(super) fn a_source_is_waiting_to_take_the_picture() -> bool {
     THUMBNAIL_ADOPTION
@@ -512,10 +462,10 @@ pub(super) fn a_source_is_waiting_to_take_the_picture() -> bool {
         .is_some_and(|adoption| adoption.pending_source.is_some())
 }
 
-/// The client the one placement asked the source for — the box it was put at, and the client the pair
-/// holds where the window answers nothing. **The crop is not this number**: it is the window's own live
-/// client, which is the same one everywhere the source is still where it was placed (see
-/// `settle_the_registration`). It is what a seek's own line is read against (see `note_the_seek_picture`).
+/// Test-only: `THUMBNAIL.source.map(|shape| shape.client)` -- the client the one placement asked for,
+/// also the crop fallback when `GetClientRect(source)` fails (`settle_the_registration`). Not the
+/// crop itself: the crop is fitted to the live/reported area (`the_pictures_area`).
+/// `note_the_seek_picture` reads the same `held.source.client` as `asked`.
 #[cfg(test)]
 pub(super) fn the_cropped_client() -> Option<(i32, i32)> {
     THUMBNAIL
@@ -525,55 +475,58 @@ pub(super) fn the_cropped_client() -> Option<(i32, i32)> {
         .map(|shape| shape.client)
 }
 
-/// A box as a trace and a placement carry it: origin, width and height.
+/// `(x, y, width, height)` in screen pixels as a placement (`the_one_placement`) and its traces carry
+/// it.
 type SourceBox = (i32, i32, i32, i32);
 
-/// What a pin's source shows, fixed at the one placement: the client the ask named, and the film's own
-/// shape fitted inside it (see `the_one_placement` and `the_thumbnail_box`).
+/// What a placed source shows: the window/player it was placed for, the client the placement asked
+/// for, and the film's own aspect fitted into it (`the_one_placement`, `the_thumbnail_box`).
+/// INVARIANT: one shape per film; dropped when the drawn window changes
+/// (`forget_the_shape_of_another_film`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct SourceShape {
-    /// The window and the player the shape was placed for. **A shape is one film's**: the record out
-    /// of which a pair is built is invalidated with the film, so no frame of the film that follows
-    /// can be cropped by the shape of the one that ended (see `forget_the_shape_of_another_film`).
+    /// The window and the player the shape was placed for, checked together by `belongs_to` on every
+    /// frame (`forget_the_shape_of_another_film`), so no film is cropped by the shape of the one that
+    /// ended.
     source: isize,
+    /// Process of `source`; a reused HWND from another process is not this shape's film.
     process: u32,
-    /// The source's client, as the placement asked for it. **Never asked for again**: nothing here
-    /// resizes the source, and a window something else resized — Windows rescaling a player on a
-    /// display change — is cropped where it now stands rather than by this (see
-    /// `settle_the_registration`). It is the box the pair holds where the window answers nothing.
+    /// `(width, height)` the one placement asked for. Never asked for again: this module does not
+    /// resize the source after placement, so an external resize (Windows DPI-changing a player) is
+    /// cropped where it now stands (`settle_the_registration`). Fallback client for the crop when
+    /// `GetClientRect(source)` fails (`the_source_client`).
     client: (i32, i32),
-    /// The film's own shape, width over height, from the picture's own size — or nothing where it
-    /// could not be read, which is the whole client into the whole box.
+    /// Film shape `width / height` from the film's own size (`NativeSize::aspect`); `None` when the
+    /// size was unobtainable, which crops the whole client into the whole box (`the_thumbnail_box`).
     aspect: Option<f64>,
 }
 
 impl SourceShape {
-    /// Whether this shape was placed for the window and player of `source`: a shape is never read
-    /// for a film other than the one it was placed for.
+    /// Whether this shape was placed for `source` and `process`: both must match.
     fn belongs_to(self, source: HWND, process: u32) -> bool {
         self.source == source.0 as isize && self.process == process
     }
 }
 
-/// The film's own size at the moment a placement is asked for, and which of the two roads is asking.
+/// The film's own size when a placement is asked for, and which road supplied it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NativeSize {
-    /// The picture's own size, from the player or the probe, as adoption asked it.
+    /// Picture's own size read at adoption (`the_films_native_size`, or `f3d_player::the_box_of_a_model`).
     Known((i32, i32)),
-    /// The picture's own size as the road that watches the player answered it, after adoption had
-    /// given up waiting: the same one placement, made late (see
-    /// `place_the_source_when_the_player_answers`).
+    /// Size answered by `place_the_source_when_the_player_answers` after adoption gave up waiting; the
+    /// same one placement, made late.
     Late((i32, i32)),
-    /// Nothing yet: the placement waits for the player rather than guessing a box that would have to
-    /// be corrected later.
+    /// No size yet: `place_the_source` returns `None` and waits rather than guessing a box that would
+    /// have to be corrected later; the late wait places it.
     NotYet,
-    /// Nothing the player or the probe will answer: the source is placed once at the largest box the
-    /// road can justify and nothing asks the window for another one.
+    /// Neither player nor probe answers by `LATE_NATIVE_WAIT`: placed once at
+    /// `the_largest_source_box` with aspect `None` (whole client into box), and never asked again.
     Unobtainable,
 }
 
 impl NativeSize {
-    /// The size a placement is asked for, or nothing where the road is still waiting.
+    /// Placement size asked for: `Known`/`Late` -> picture size; `Unobtainable` -> `fallback`;
+    /// `NotYet` -> `None` (still waiting).
     fn box_size(self, fallback: (i32, i32)) -> Option<(i32, i32)> {
         match self {
             NativeSize::Known(size) | NativeSize::Late(size) => Some(size),
@@ -582,8 +535,8 @@ impl NativeSize {
         }
     }
 
-    /// The film's shape as the source's picture is fitted into its client, or nothing where the size
-    /// is not the picture's own — an unobtainable size is a box the road guessed, not a shape.
+    /// `Some(width / height)` (`height.max(1)`) for picture sizes, `None` for `Unobtainable` (a guessed
+    /// box, not a shape) and `NotYet`.
     fn aspect(self) -> Option<f64> {
         match self {
             NativeSize::Known((width, height)) | NativeSize::Late((width, height)) => {
@@ -594,26 +547,29 @@ impl NativeSize {
     }
 }
 
+/// One thumbnail record (guard: `THUMBNAIL`): host, registration handle, drawn window/player, last
+/// applied pair, and the placed shape.
 #[derive(Clone, Copy)]
 struct Thumbnail {
-    /// The host the Shell is drawing into, and the registration it answered with.
+    /// Host the record was last settled for (`settle_the_registration`); nonzero even if the
+    /// registration was refused. `REGISTERED_HOST` mirrors it; reset by `let_the_picture_go`.
     host: isize,
+    /// `DwmRegisterThumbnail` handle; 0 while none stands.
     registration: isize,
-    /// The window that registration draws. **It is not always the current source**: a source adopted
-    /// to take the picture over draws nothing until it is ready, and the picture before it keeps the
-    /// host until then (see `hand_the_picture_over`).
+    /// Window the registration draws. Not always the current `SOURCE`: a source adopted to take the
+    /// picture over draws nothing until it is ready, and the previous picture keeps drawing until
+    /// `hand_the_picture_over`.
     registered: isize,
-    /// The player whose window `registered` is. It is kept beside the window rather than read off the
-    /// shape, because a source is registered before its one placement in the corner where the film's
-    /// own size is not known yet — and the host is drawing that player either way (see
-    /// `the_standing_source_process`).
+    /// Player whose window `registered` is. Kept beside the window rather than read from `source`,
+    /// because a source can be registered before its placement (unsized, or a pending swap's shape), so
+    /// `held.source` may be absent or the old film's.
     registered_process: u32,
-    /// The rectangle pair the registration was last handed — the host's client it is drawn in, the
-    /// picture's rectangle in the source and the source's own client — or nothing where none stands.
-    /// **A change of either is a re-point** (see `settle_the_registration`).
+    /// Last pair handed to `DwmUpdateThumbnailProperties` (`the_thumbnail_box`: destination = host's
+    /// whole client, crop in source-client coordinates, fitted area); `None` until a pair is applied.
+    /// `the_registration_wants` re-points whenever `shown != Some(wanted)`.
     shown: Option<ThumbnailBox>,
-    /// The picture the registered source shows: `None` until its one placement is made, and the same
-    /// value for every frame after it (see `place_the_source`).
+    /// Shape the registered source shows: `None` until its one placement, then constant until a
+    /// different film's drawn window drops it (`forget_the_shape_of_another_film`).
     source: Option<SourceShape>,
 }
 
@@ -628,33 +584,35 @@ impl Thumbnail {
     };
 }
 
-/// A film the road adopted without a size of its own, and the asks it owes the player until the size
-/// is known (see `place_the_source_when_the_player_answers`).
+/// Wait state for a source adopted without its own size (`arm_the_late_placement`): the size asks it
+/// still owes the player (`place_the_source_when_the_player_answers`).
 #[derive(Clone, Copy)]
 struct LatePlacement {
     source: isize,
     process: u32,
-    /// When adoption found the source was not sized: what the wait `LATE_NATIVE_WAIT` is measured
-    /// from.
+    /// Clock `LATE_NATIVE_WAIT` is measured from: when adoption found the source unsized.
     since: Instant,
-    /// When the player was last asked, so a monitor that passes every few milliseconds asks a paced
-    /// handful of times rather than on every pass.
+    /// Last late size ask (`LATE_NATIVE_EVERY` pacing); `None` before the first ask.
     asked: Option<Instant>,
 }
 
-/// Cohesive adoption/handover state for pending thumbnail sources and late placements.
+/// Adoption waits: the late placement for an unsized film, and the pending source awaiting its swap
+/// (`PendingSource`).
 #[derive(Default)]
 struct ThumbnailAdoption {
     late_placement: Option<LatePlacement>,
     pending_source: Option<PendingSource>,
 }
 
+/// Guards `ThumbnailAdoption`. ORDER: may be locked while `THUMBNAIL` is held; never locks
+/// `THUMBNAIL` itself.
 static THUMBNAIL_ADOPTION: Mutex<ThumbnailAdoption> = Mutex::new(ThumbnailAdoption {
     late_placement: None,
     pending_source: None,
 });
 
-/// Cohesive per-thumbnail tracking state (show cache, picture area, crop trace, held frames).
+/// Per-thumbnail caches: last show ask (`set_the_source_visible`), cached `PictureArea`, last logged
+/// `CropState`, and held-frame counters (`HeldFrames`).
 #[derive(Default)]
 struct ThumbnailTracking {
     source_show: Option<(isize, bool)>,
@@ -663,6 +621,9 @@ struct ThumbnailTracking {
     held_frames: HeldFrames,
 }
 
+/// Guards `ThumbnailTracking`. ORDER: may be locked while `THUMBNAIL` is held
+/// (`settle_the_registration` -> `the_pictures_area`, `note_the_crop_area`, `note_a_held_frame`);
+/// never locks `THUMBNAIL` itself.
 static THUMBNAIL_TRACKING: Mutex<ThumbnailTracking> = Mutex::new(ThumbnailTracking {
     source_show: None,
     picture_area: None,
@@ -675,7 +636,11 @@ static THUMBNAIL_TRACKING: Mutex<ThumbnailTracking> = Mutex::new(ThumbnailTracki
     },
 });
 
-/// Deterministic test reset for all pin film thumbnail state.
+/// Test-only deterministic reset: the atomics `SOURCE`, `SOURCE_PROCESS`, `REGISTERED_HOST`,
+/// `STILL_HOST`, `STILL_PID`, `SOURCE_PLACEMENTS`, `SOURCE_REPLACEMENTS`, `REGISTRATIONS`,
+/// `UNREGISTRATIONS`, and the records `THUMBNAIL` -> `NOTHING`, `THUMBNAIL_ADOPTION` /
+/// `THUMBNAIL_TRACKING` -> default. Does not reset the test stand-ins (`DREW_STAND_IN`,
+/// `COMPOSED_STAND_IN`, `INVISIBLE_STAND_IN`).
 #[cfg(test)]
 #[allow(dead_code)]
 pub(super) fn reset_thumbnail_state() {
@@ -699,7 +664,8 @@ pub(super) fn reset_thumbnail_state() {
     }
 }
 
-/// Wait for the size of a film this adoption could not size (see `LatePlacement`).
+/// Arm (or replace) the late-placement wait for `(source, process)` with `since = now`; called by
+/// `adopt_the_source` when the source is still unsized.
 fn arm_the_late_placement(source: HWND, process: u32) {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         adoption.late_placement = Some(LatePlacement {
@@ -711,41 +677,52 @@ fn arm_the_late_placement(source: HWND, process: u32) {
     }
 }
 
-/// Give up waiting for a size: the film was placed, or there is no film of this one left.
+/// Clear the late-placement wait unconditionally (film placed, teardown, or source cleared).
 fn forget_the_late_placement() {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         adoption.late_placement = None;
     }
 }
 
-/// A source this road has adopted that is **not the picture in the host yet**.
+/// A source adopted by `note_the_source` that is not yet the picture the host draws; armed for every
+/// new source, the first included (a registration proves the Shell has a window, never that a frame
+/// is in it).
 ///
-/// **A new source may not take over before it is ready.** A relaunch — FFmpeg's player on every seek,
-/// the copy of a film's subtitles landing late, mpv's own window made again — is another window, and a
-/// registration moved onto it the moment it exists is a picture cropped by a client the one placement
-/// did not ask for, drawn over the host's black while the player opens the file. So the registration
-/// that is standing goes on drawing the source before it, and the swap is one step made when this one
-/// can draw: its live client is the client the placement asked for, and its player's own video output
-/// is configured for a frame (see `hand_the_picture_over`). The wait is bounded by the player-start
-/// wait, and the trace says which of the two ended it.
+/// INVARIANT: a new source never takes over before it can draw. A relaunch -- FFmpeg's player on a
+/// seek, a late subtitle copy, mpv's window made again -- is another window; registering it as soon
+/// as it exists would crop by a client the one placement did not ask for over the host's black. The
+/// standing registration (or painted still) keeps drawing until `hand_the_picture_over` swaps in one
+/// step.
+///
+/// Readiness for the swap: `placed` is `Some(shape)`, `the_source_can_draw(live, shape, process)`
+/// (live client == `shape.client`; a piped player also needs `vo-configured == "true"`), and
+/// `the_source_drew(pending, ...)`. Bound: `video_playback::VIDEO_START_WAIT_SECS` (10 s) from
+/// `since`; at that bound `hand_the_picture_over` swaps anyway with a `never drew` / `still not
+/// ready` trace.
 #[derive(Clone, Copy)]
 struct PendingSource {
     source: isize,
     process: u32,
-    /// The one placement this source was given, once the film's own size is known.
+    /// The one placement this source was given (`place_the_source`), once the film's own size is
+    /// known; kept here, not in `Thumbnail.source`, so the standing picture's shape keeps cropping
+    /// until the swap.
     placed: Option<SourceShape>,
-    /// When the source was adopted: the wait the swap is bounded by.
+    /// Adoption time (`arm_the_pending_source`): clock for the `VIDEO_START_WAIT_SECS` bound and the
+    /// `a_models_loading` placement grace; tests override via `stand_the_pending_source_since`.
     since: Instant,
-    /// The `not ready` answer last written and when, so a pass every hundred milliseconds is a line a
-    /// run can be read from rather than a flood (see `note_the_source_not_ready`).
+    /// Last `not ready` answer written: `(live client, at)`, deduping the trace to first value, `live`
+    /// change, or once a second (`note_the_source_not_ready`).
     not_ready: Option<((i32, i32), Instant)>,
-    /// When the source was last sampled for a picture, and whether one has ever been seen: the sample
-    /// is paced and a source that has drawn is not asked again (see `the_source_drew`).
+    /// When `the_source_drew` last spent a pixel sample (`SOURCE_DREW_EVERY` pacing); `None` until the
+    /// first sample, reset by `stand_the_drawn_probe_in`.
     sampled: Option<Instant>,
+    /// Latched true once the source is known drawn (`the_source_drew`); gates both the swap
+    /// (`hand_the_picture_over`) and host show (`the_picture_is_composed_in`).
     drew: bool,
 }
 
-/// Wait for a source to be ready to take the picture over (see `PendingSource`).
+/// Arm (or replace) the pending wait for `(source, process)`; called by `note_the_source` for every
+/// newly recorded source.
 fn arm_the_pending_source(source: HWND, process: u32) {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         adoption.pending_source = Some(PendingSource {
@@ -760,7 +737,8 @@ fn arm_the_pending_source(source: HWND, process: u32) {
     }
 }
 
-/// The source this road is waiting on, where it is the one named.
+/// Copy of `THUMBNAIL_ADOPTION.pending_source` iff it matches both `source` and `process`; `None`
+/// when absent, mismatched or poisoned.
 fn the_pending_source_for(source: isize, process: u32) -> Option<PendingSource> {
     THUMBNAIL_ADOPTION
         .lock()
@@ -769,16 +747,16 @@ fn the_pending_source_for(source: isize, process: u32) -> Option<PendingSource> 
         .filter(|pending| pending.source == source && pending.process == process)
 }
 
-/// Give up waiting for a source: the picture changed hands, or there is nothing left to hand it to.
+/// Clear the pending wait unconditionally; callers: `note_the_source` (a new source replaces it)
+/// and `let_the_picture_go` (teardown).
 fn forget_the_pending_source() {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         adoption.pending_source = None;
     }
 }
 
-/// Forget the wait only where it is still `source`'s and `process`'s: a source adopted while this one
-/// was being handed over is the next wait, and it is not this call's to give up (see
-/// `hand_the_picture_over`).
+/// Clear the pending wait only when it is still `(source, process)`'s: a newer adoption's wait is not
+/// this call's to drop. Caller: `hand_the_picture_over`.
 fn forget_the_pending_source_of(source: isize, process: u32) {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         if adoption
@@ -790,7 +768,9 @@ fn forget_the_pending_source_of(source: isize, process: u32) {
     }
 }
 
-/// Keep the one placement a source that is waiting to take the picture over was given.
+/// Store the one placement on the matching pending wait (`source` + `process`); no-op when absent or
+/// mismatched. Callers: `adopt_the_source` (pending swap placement) and
+/// `place_the_source_when_the_player_answers` (late placement).
 fn note_the_placement_of_a_pending_source(source: isize, process: u32, placed: SourceShape) {
     if let Ok(mut adoption) = THUMBNAIL_ADOPTION.lock() {
         if let Some(waiting) = adoption
@@ -803,12 +783,14 @@ fn note_the_placement_of_a_pending_source(source: isize, process: u32, placed: S
     }
 }
 
-/// Whether a host has a picture in it at all — the question `note_the_source` asks before it lets the
-/// picture before this source go (see `hand_the_picture_over`).
+/// Whether any picture stands: `a_still_stands() || (THUMBNAIL.registration != 0 &&
+/// THUMBNAIL.registered != 0)` (`false` on poison). A painted still counts: a source adopted over the
+/// relaunch cover (`stand_the_outgoing_picture_from_its_dc`) waits its turn like one behind a
+/// registration, rather than being registered before it can draw.
 ///
-/// **A still this app painted is a picture too**, and it is the one a relaunch's DC capture
-/// leaves standing (see `stand_the_outgoing_picture_from_its_dc`): a source adopted over it waits its
-/// turn exactly as it would behind a registration, rather than being registered before it can draw.
+/// Callers: `note_the_source` (decides whether the old picture is let go) and
+/// `the_source_is_taking_the_picture_over`. GOTCHA: blocks on `THUMBNAIL`; callers must not hold it
+/// (`place_the_source_when_the_player_answers` reads it before locking).
 fn the_picture_is_standing() -> bool {
     a_still_stands()
         || THUMBNAIL
@@ -817,24 +799,27 @@ fn the_picture_is_standing() -> bool {
             .is_some_and(|held| held.registration != 0 && held.registered != 0)
 }
 
-/// Whether the source this road has just adopted **takes the picture over from one that is
-/// standing**, rather than being the picture itself: the question its one placement and its crop are
-/// decided by.
+/// Whether `(source, process)` has a pending wait and a picture is standing
+/// (`the_pending_source_for(source, process).is_some() && the_picture_is_standing()`): this source is
+/// a swap-in, not the first picture. Decides where a placement is stored -- `pending.placed` when
+/// true, `held.source` otherwise (`adopt_the_source`, `place_the_source_when_the_player_answers`).
 ///
-/// **It is not the same as having a record**, which every source has: the record is where the drawn
-/// answer is kept (see `note_the_source`), and the swap is what a source behind a picture waits for —
-/// a first source has nothing behind it and is registered at its own adoption (see
-/// `the_band_was_placed` and `hand_the_picture_over`).
+/// Not the same as having a pending record: every source gets one (`note_the_source`), but a first
+/// source has nothing standing and is registered at adoption. GOTCHA: locks `THUMBNAIL_ADOPTION` and
+/// `THUMBNAIL`; callers must not hold `THUMBNAIL` already.
 fn the_source_is_taking_the_picture_over(source: isize, process: u32) -> bool {
     the_pending_source_for(source, process).is_some() && the_picture_is_standing()
 }
 
-/// Whether a source adopted to take the picture over is still waiting to be ready, for the player it
-/// belongs to: the question the loop's retirement asks before it ends the player that is still the
-/// picture on screen (see `video_retire::settle_video_retirement`).
+/// Whether the pin owes `process` a handover wait: a pending record for `process` that is still the
+/// current `SOURCE` (both nonzero) while `THUMBNAIL` has a registration drawing a different window
+/// (`registration != 0 && registered != pending.source`). `false` on `process == 0`, absent or
+/// mismatched record, or poison.
 ///
-/// **It is the same question the swap asks**, so a record nothing is waiting on any more — a source
-/// this road has moved off, or one a registration already draws — is not a wait and answers no.
+/// Callers: `video_retire::settle_video_retirement` (keeps the outgoing player alive while the
+/// replacement waits instead of timing it out) and
+/// `pin_playback::begin_the_pinned_film_again_for_its_sound` (refuses to restart a player under a
+/// handover). A record nothing waits on any more -- source moved off, or already drawn -- answers no.
 pub(super) fn a_handover_is_pending_for(process: u32) -> bool {
     let Some(pending) = THUMBNAIL_ADOPTION
         .lock()
@@ -853,8 +838,15 @@ pub(super) fn a_handover_is_pending_for(process: u32) -> bool {
             .is_some_and(|held| held.registration != 0 && held.registered != pending.source)
 }
 
-/// Whether this player's source is the window the host is drawing: **the one step of a handover**, and
-/// the answer that says the player it replaced has nothing of the pin's on screen any more.
+/// Whether `pid`'s adopted source is the window the standing registration draws:
+/// `the_source_is_up(pid) && the_registration_draws(&held, SOURCE)` (`registration != 0 && registered
+/// == SOURCE && SOURCE != 0`). The handover's one step, and the retired player's answer that nothing
+/// of its is on screen any more.
+///
+/// Callers: `pin_film_host::set_the_pin_film_host_visible` (diagnostic),
+/// `pin_playback::reap_superseded_relaunch`, `video_retire::retire_replaced_player`,
+/// `video_retire::note_an_end_while_standing`. Blocks on `THUMBNAIL`; tick readers use
+/// `the_source_is_standing_try`.
 pub(super) fn the_source_is_standing(pid: u32) -> bool {
     if !the_source_is_up(pid) {
         return false;
@@ -866,15 +858,13 @@ pub(super) fn the_source_is_standing(pid: u32) -> bool {
         .is_some_and(|held| the_registration_draws(&held, number))
 }
 
-/// The same question asked by a reader that may not wait for it: the tick.
+/// `the_source_is_standing`, asked without blocking: the tick's reader (`PinSwapHold::settle`).
 ///
-/// **The record is held by the pass that watches the player, and that pass asks the host for its own
-/// client origin while it holds it** — a call into this very thread — so a tick that waited on the
-/// record would be the loop stopped dead behind the thread it is meant to be driving (see
-/// `place_the_source_when_the_player_answers` and `client_origin`). A record that cannot be taken at
-/// once is therefore answered as a picture that has not changed hands yet, which is the answer that
-/// costs one more tick and never one that acts: what asks this settles the same wait again on the
-/// next turn (see `PinSwapHold::settle`).
+/// GOTCHA: the monitor thread (`ffplay_window::try_apply_noactivate_style`) holds `THUMBNAIL` across
+/// `settle_the_registration`, which calls `client_origin(host)`/`client_size(host)`/`window_box(host)`
+/// on this app's own UI-thread window; a blocking lock from that thread would deadlock it. Contention
+/// or poison answers `false` (no handover yet): `PinSwapHold::settle` ->
+/// `video_playback::player_swap_wait` waits another tick; only `VIDEO_START_WAIT_SECS` ends the wait.
 pub(super) fn the_source_is_standing_try(pid: u32) -> bool {
     if !the_source_is_up(pid) {
         return false;
@@ -886,15 +876,14 @@ pub(super) fn the_source_is_standing_try(pid: u32) -> bool {
         .is_some_and(|held| the_registration_draws(&held, number))
 }
 
-/// Whether the registration in the record draws the source `number`: the one step of a handover,
-/// shared by the two ways of asking it (see `the_source_is_standing`).
+/// `held.registration != 0 && held.registered == number && number != 0`: the one handover test,
+/// shared by `the_source_is_standing` and `the_source_is_standing_try`.
 fn the_registration_draws(held: &Thumbnail, number: isize) -> bool {
     held.registration != 0 && held.registered == number && number != 0
 }
 
-/// Whether any registration is standing in the pin's host, whichever player it draws: the state the
-/// still probe reads beside the pixels, because `thumb=unregistered` is half of what proving the
-/// still road takes (see `still_probe`).
+/// Whether any registration stands (`THUMBNAIL.registration != 0`, any host/player): read by
+/// `still_probe::run` for its `thumb=registered|unregistered` field, half of proving the still road.
 pub(super) fn a_registration_stands() -> bool {
     THUMBNAIL
         .lock()
@@ -902,14 +891,15 @@ pub(super) fn a_registration_stands() -> bool {
         .is_some_and(|held| held.registration != 0)
 }
 
-/// **The registration the pin's box is being drawn through, as this app believes it**: the source
-/// window, the player it belongs to, the destination it was last handed, whether that window is on
-/// the screen and whether a registration stands at all — one line, written at a release.
+/// Trace the covering registration as this app's record believes it, one line written at a relaunch
+/// release by `still_probe::start`: `covering registration: source HWND pid PID dest=WxH+X+Y|none
+/// visible=0|1 standing=0|1`.
 ///
-/// It is the same picture the still probe's own samples are read beside, at the one moment that
-/// matters: a pin read black with this line saying a registration stood over a visible source is a
-/// box nothing was drawn in, while the same black with `standing=0` is a registration this app never
-/// had. `standing` is the record's own answer and not the Shell's (see `still_probe`).
+/// CONTRACT: dest = `held.shown.destination` (`(x, y, w, h)`, always `(0, 0, w, h)`, so the code's
+/// `(c-a)x(d-b)+a+b` format is `WxH+0+0` only while `x == y == 0`) or `none`; visible =
+/// `IsWindowVisible(registered)`; standing = `registration != 0 && registered != 0` (the record's
+/// answer, not the Shell's). Black pin + `standing=1 visible=1` = nothing drew in the box;
+/// `standing=0` = no registration this app ever had.
 pub(super) fn note_the_covering_registration() {
     let (registered, process, destination, standing) = THUMBNAIL
         .lock()
@@ -941,26 +931,25 @@ pub(super) fn note_the_covering_registration() {
     );
 }
 
-/// **The player whose window the registration standing in `host` is drawing**, where one stands: the
-/// picture that host has on screen, whoever began it.
+/// The player whose window the registration standing in `host` draws: `Some(registered_process)` when
+/// `registration != 0 && registered != 0 && held.host == host && IsWindow(registered) &&
+/// registered_process != 0`; else `None`.
 ///
-/// It is deliberately not the newest pid. A relaunch records its replacement before that player has
-/// made a window, and the player before it is **frozen** and is what the host goes on drawing until the
-/// swap (see `hand_the_picture_over`), so a road that reads the newest pid as the picture sees a host
-/// with a still frame in it and calls it empty — which is a seek's instant declared a hole, with the
-/// z-order re-assert taken off the pin for the whole wait that follows (see
-/// `pin_film_host::the_host_is_drawing`).
+/// WHY not the newest pid (`VIDEO_PID`): a relaunch records its replacement before that player has a
+/// window, while the standing registration still draws the outgoing player (frozen or parked; see
+/// `hand_the_picture_over`, `pin_playback::relaunch_pinned_player`); reading the newest pid sees a
+/// still frame and declares the host empty — a seek's instant declared a hole, taking the z-order
+/// re-assert off the pin for the wait (see `pin_film_host::the_host_is_drawing`). Callers:
+/// `pin_film_host::{the_host_is_drawing, the_player_on_the_band}`, `still_probe::run`.
 pub(super) fn the_standing_source_process(host: HWND) -> Option<u32> {
     THUMBNAIL.lock().ok().and_then(|held| {
         let standing = held.registration != 0
             && held.registered != 0
             && held.host == host.0 as isize
-            // **A registration outlives the window it draws.** The record is what the host is asked
-            // whether it has a picture in it (see `pin_film_host::the_host_is_drawing`), and a player
-            // ended under a standing registration leaves it naming a window that is gone: the Shell
-            // composes nothing, and the band painted for a picture that is there is a claim with
-            // nothing behind it — the desktop showing through the card for the ticks between one
-            // film's source going and the next one's registration standing.
+            // GOTCHA: a registration outlives the window it draws. `pin_film_host::the_host_is_drawing`
+            // asks this whether the host has a picture; an ended player under a standing registration
+            // leaves it naming a dead window — the Shell composes nothing, and a band painted as if a
+            // picture stood shows the desktop until the next registration.
             && unsafe { IsWindow(HWND(held.registered as *mut _)) }.as_bool();
         standing
             .then_some(held.registered_process)
@@ -968,46 +957,38 @@ pub(super) fn the_standing_source_process(host: HWND) -> Option<u32> {
     })
 }
 
-/// Take a player's own window as the film the pin's host shows: out of the Shell's lists, at the
-/// bottom of the desktop's order, and registered in the host that shows it.
-///
-/// **The style is put on once, at adoption** (see `source_ex_style`), and **the invisibility with it**:
-/// `WS_EX_LAYERED` and `SetLayeredWindowAttributes(…, 1, LWA_ALPHA)` in the same pass, so the window is
-/// composited at one step from nothing rather than covered by the host. Nothing is hidden to do it and
-/// `WS_VISIBLE` is never cleared — a hidden source is a thumbnail the Shell stops drawing at all (see
-/// the module note).
-///
-/// **The z-order insert is one post rather than a wait**, `SWP_ASYNCWINDOWPOS` to the bottom: the
-/// window belongs to mpv's process, and a synchronous reorder is this thread waiting on mpv's — the
-/// road that deadlocked this app once already on the child road. What a post
-/// costs is the window standing on its own for the moment it takes mpv to pump it, which is behind
-/// the hover the pin is being taken up from.
-///
-/// **`host` is the window the picture is drawn in**: the pin's film host, or the hover's on the road
-/// a hover is shown through a thumbnail of its own (see `hover_film_host`). One source per live film,
-/// and the destination is whatever host is showing it — the source's box does not depend on which.
-///
 /// Put the invisibility on a player's own window and nothing else: the style half of
-/// `adopt_the_source`, for the road that has a source to keep off the screen before there is a host
-/// for it to be drawn through (see `f3d_player::show_the_window`).
+/// `adopt_the_source` for a source kept off screen before a host exists to draw it through (see
+/// `f3d_player::show_the_window`).
 ///
-/// Safety: `source` is a window of a player this app began, and the two calls only change its style.
+/// INVARIANT: writes `source_ex_style(current, the_source_is_invisible())` (`WS_EX_TOOLWINDOW |
+/// WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`, `WS_EX_LAYERED` only while invisible; clears
+/// `WS_EX_APPWINDOW | WS_EX_TOPMOST`); never hides (`WS_VISIBLE` never cleared: a hidden source is a
+/// thumbnail the Shell stops drawing) and never moves, resizes or re-orders.
+///
+/// GOTCHA: with invisibility on, `SetLayeredWindowAttributes(..., INVISIBLE_ALPHA = 1, LWA_ALPHA)` is
+/// retried after a `SWP_FRAMECHANGED` no-op `SetWindowPos` when the first ask fails: a style written
+/// behind a window's back is not effective until the window reads it, and until then the alpha ask is
+/// refused (`WS_EX_LAYERED` with no alpha draws nothing -> a black band). Measured on f3d 4.0.1: the
+/// first ask is refused about as often as taken; the frame change makes it effective. Traces
+/// `source invisible ... layered alpha 1 applied ok 0|1` or `source invisible ... off`.
+///
+/// Safety: `source` is a window of a player this app began; the calls only read/set its extended
+/// style and layered attributes, plus a no-move/no-size/no-z-order/no-activate frame change.
 pub(super) unsafe fn make_the_source_invisible(source: HWND) {
     let ex = unsafe { GetWindowLongPtrW(source, GWL_EXSTYLE) };
     let invisible = the_source_is_invisible();
     let _ = unsafe { SetWindowLongPtrW(source, GWL_EXSTYLE, source_ex_style(ex, invisible)) };
     if invisible {
-        // Safety: as above, and the alpha is this app's own to give a window of another process's. The
-        // one step from nothing, `LWA_ALPHA`, is what keeps the window drawn (and therefore
-        // thumbnailable) while nothing of it reaches the screen.
+        // Safety: as above; the alpha is this app's own to give a window of another process's.
+        // `LWA_ALPHA` at alpha 1 (one step from nothing) keeps the window drawn, and therefore
+        // thumbnailable, while nothing of it reaches the screen.
         //
-        // **And the ask is made again where the window had not taken the style yet.** A style written
-        // behind a window's back is not one it presents with until it is asked to read it, and an alpha
-        // asked for before that is refused: a window left `WS_EX_LAYERED` with no alpha at all is a
-        // window that draws nothing, which the Shell thumbnails as a black band. Measured on a
-        // viewer's own window (f3d 4.0.1), the first ask is refused about as often as it is taken; the
-        // frame change below is what makes the style effective, and the ask after it is the one that
-        // holds.
+        // GOTCHA: `SetLayeredWindowAttributes` is refused until the window has read its new style
+        // (a style written behind a window's back is not one it presents with). `WS_EX_LAYERED` with
+        // no alpha draws nothing -> a black band in the Shell. Measured on f3d 4.0.1: the first ask
+        // is refused about as often as taken; the `SWP_FRAMECHANGED` `SetWindowPos` makes the style
+        // effective and the retry is the one that holds.
         let ask = || unsafe {
             SetLayeredWindowAttributes(source, COLORREF(0), INVISIBLE_ALPHA, LWA_ALPHA)
         };
@@ -1042,38 +1023,62 @@ pub(super) unsafe fn make_the_source_invisible(source: HWND) {
     }
 }
 
-/// Safety: `source` is a window the caller found by `pid` and this app did not make.
+/// Take a player's own window as the film the pin's host shows: styled, lowered, recorded
+/// (`note_the_source`), placed once (`place_the_source`), registered in `host`
+/// (`settle_the_registration`) unless it is a replacement over a standing picture. `host` is the pin's
+/// or the hover's film host (`hover_film_host`); one source per live film, box independent of host.
+///
+/// ORDER: `make_the_source_invisible` -> `lower_the_source` ->
+/// `pin_lifecycle::give_the_step_band_back` -> `pin_lifecycle::give_the_foreground_back_from` ->
+/// `note_the_source` -> `the_films_native_size` / `f3d_player::the_box_of_a_model` ->
+/// `place_the_source` -> `settle_the_registration`.
+///
+/// GOTCHA: `lower_the_source` posts (`HWND_BOTTOM | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+/// SWP_ASYNCWINDOWPOS`): a synchronous `SetWindowPos` on the player's window would park this thread on
+/// it (the child-road deadlock this app hit once). The `source adopted` line's `player` is
+/// `ffplay_window::video_process_image()`, the image of the player last begun.
+///
+/// INVARIANT: the placement wait (`the_films_native_size`: `NATIVE_SIZE_ASKS` reads, `NATIVE_SIZE_WAIT`
+/// sleeps only while `mpv_ipc::answers_properties(pid)`) runs before the `THUMBNAIL` lock that writes
+/// the placement.
+///
+/// CONTRACT: early return when `STILL_PID == pid` (player ended once the still is painted). A placement
+/// over a standing picture goes to `THUMBNAIL_ADOPTION.pending_source`
+/// (`note_the_placement_of_a_pending_source`), not `held.source`, and is not registered here: the
+/// standing picture keeps drawing until `hand_the_picture_over`. `arm_the_late_placement` when still
+/// unsized, `forget_the_late_placement` when sized. A pending replacement over a still (`a_still_stands`)
+/// skips `settle_the_registration`: a window that has drawn nothing over the still is the blank the
+/// cover exists to keep out (`stand_the_outgoing_picture_from_its_dc`).
+///
+/// Safety: `source` is a player's own top-level window found by `pid` (not a window of this app's);
+/// `pid` is its process; `host` is a host window of this app's.
 pub(super) unsafe fn adopt_the_source(source: HWND, pid: u32, host: HWND) {
-    // **A window the still was taken of is not adopted again**: its player is ended the moment the
-    // still is painted, and this pass can arrive in between with the window still a window (see
-    // `STILL_PID`).
+    // INVARIANT: a window the still was taken of is never adopted again — its player is ended once
+    // the still is painted and this pass can arrive before the window is gone (see `STILL_PID`).
     if STILL_PID.load(Ordering::SeqCst) == pid {
         return;
     }
     unsafe { make_the_source_invisible(source) };
     lower_the_source(source);
-    // **The new source has taken the picture, so the band a step held is the setting's again**:
-    // the outgoing film is behind this one from here, and the pin goes back to being the ordinary
-    // window a pin that is not Always On Top is (see `PIN_STEP_BAND_HELD`).
+    // The new source has taken the picture, so a step's `PIN_STEP_BAND_HELD` hold is given back:
+    // the outgoing film is behind this one, and a pin that is not Always On Top returns to
+    // `band_place()` (see `pin_lifecycle::give_the_step_band_back`).
     unsafe { pin_lifecycle::give_the_step_band_back() };
 
-    // **A window that made itself the foreground gives it back.** mpv shows its own window when it has
-    // opened the file, which is after the click that made the pin, and the style above stops it taking
-    // the keyboard but not from having taken it already: the window the launch recorded as the one in
-    // front is asked for it here — the pin's own window where the user was in the pin, the listing
-    // where the user was working in it, and, where that window has gone, the ordinary window behind
-    // (see `pin_lifecycle::a_players_foreground_goes_to`). A window of this app's own was the
-    // foreground a moment ago, so the ask is one Windows grants.
+    // A player that made itself the foreground gives it back: mpv shows its own window once it has
+    // opened the file (after the pin's click); the style above stops it taking the keyboard but not
+    // from having taken it already. `pin_lifecycle::a_players_foreground_goes_to` picks the window
+    // the launch recorded (the pin's own, the listing, or the ordinary window behind); a window of
+    // this app's was the foreground a moment ago, so Windows grants the ask.
     unsafe { pin_lifecycle::give_the_foreground_back_from(source) };
 
     note_the_source(source, pid);
 
-    // **Where the player put the window it made for itself, before this app asks it for anything.**
-    // The source is launched on the desktop (see `the_source_launch_origin`) and this is the line
-    // that says where it was born and which player made it; the one placement's own line follows it
-    // with what this app asked for instead. **`player` is the engine a run is read by** — the image
-    // this app recorded when it began the player — so an FFmpeg film and an mpv one are told apart
-    // here and nowhere else in the trace's per-frame lines.
+    // Where the player put the window it made for itself, before this app asks anything of it: the
+    // source is launched off every display (`the_source_launch_origin`), and this line says where
+    // it was born and which engine made it. `player` is `ffplay_window::video_process_image()`, the
+    // image name of the player this app last began — how FFmpeg's player and mpv are told apart in
+    // the trace.
     let mut created = RECT::default();
     if unsafe { GetWindowRect(source, &mut created) }.is_ok() {
         note_pin_trace!(
@@ -1088,32 +1093,30 @@ pub(super) unsafe fn adopt_the_source(source: HWND, pid: u32, host: HWND) {
         );
     }
 
-    // **The one placement the source ever takes is made here**, in the adoption pass and before the
-    // registration draws anything: the film's own picture size at the destination host's corner, asked
-    // once and never asked for again (see `place_the_source`).
+    // The one placement the source ever takes is made here, before any registration draws: the
+    // film's own picture size at the destination host's corner, asked once and never again (see
+    // `place_the_source`).
     //
-    // **A film whose own size the player has not answered is waited for rather than guessed at**, and
-    // the road that watches the player goes on asking: the placement is made as soon as the player
-    // answers, still once and never a second time (see `place_the_source_when_the_player_answers`).
-    // The wait happens before the lock is taken, so a read and a sleep are never spent holding what
-    // the pin's own resize steps want.
+    // A film whose own size the player has not answered is waited for, not guessed at: the road that
+    // watches the player asks again and makes the same one placement when the player answers (see
+    // `place_the_source_when_the_player_answers`). The wait runs before the `THUMBNAIL` lock below,
+    // so neither a read nor a sleep holds the record the pin's resize steps want.
     let placed = THUMBNAIL
         .lock()
         .ok()
         .and_then(|held| held.source)
-        // A shape recorded for another film is not this one's: the placement is this film's first.
+        // A shape recorded for another film is not this one's: this film's placement is its first.
         .filter(|shape| shape.belongs_to(source, pid));
-    // **A model's picture is a window its renderer draws the scene into, and its client is the whole
-    // of what it draws**: the picture has no size of its own to be asked for, so what it does answer
-    // is the box it stands at, which is the box it was launched with (see `f3d_player`).
+    // A model viewer's window is the whole of what its renderer draws: there is no picture size to
+    // ask the player for, so `f3d_player::the_box_of_a_model` answers its launch box.
     let native = the_films_native_size(pid)
         .or_else(|| f3d_player::the_box_of_a_model(pid))
         .map_or(NativeSize::NotYet, NativeSize::Known);
     let placed = place_the_source(source, host, pid, placed, native);
     let pending = the_source_is_taking_the_picture_over(source.0 as isize, pid);
     if let Some(placed) = placed.filter(|_| pending) {
-        // **The picture standing keeps drawing**: this source's placement is kept for the swap and not
-        // for this pass (see `hand_the_picture_over`).
+        // Pending replacement: the standing picture keeps drawing; this placement is kept for the
+        // swap (see `hand_the_picture_over`).
         note_the_placement_of_a_pending_source(source.0 as isize, pid, placed);
     }
     if let Ok(mut held) = THUMBNAIL.lock() {
@@ -1122,8 +1125,8 @@ pub(super) unsafe fn adopt_the_source(source: HWND, pid: u32, host: HWND) {
                 held.source = Some(placed);
             }
         }
-        // **A film adopted without a size is one the road is still waiting for**, and what waits is
-        // the pass that watches the player rather than a second placement made here.
+        // Unsized film: the pass that watches the player goes on waiting (`arm_the_late_placement`)
+        // rather than a second placement here; a sized film forgets the late wait.
         let sized = if pending {
             the_pending_source_for(source.0 as isize, pid)
                 .is_some_and(|pending| pending.placed.is_some())
@@ -1136,25 +1139,28 @@ pub(super) unsafe fn adopt_the_source(source: HWND, pid: u32, host: HWND) {
         } else {
             arm_the_late_placement(source, pid);
         }
-        // **A still this app painted is the picture until a source can draw over it**: registering
-        // this one here would compose a window that has drawn nothing over that still, which is the
-        // blank the paint exists to keep out (see `stand_the_outgoing_picture_from_its_dc`).
+        // A pending replacement over a painted still is not registered: a window that has drawn
+        // nothing composed over the still is the blank that cover exists to keep out (see
+        // `stand_the_outgoing_picture_from_its_dc`, `a_still_stands`).
         if !(pending && a_still_stands()) {
             settle_the_registration(&mut held, host);
         }
     }
 }
 
-/// Record the window the Shell is to draw: another player, or the same player's window made again,
-/// is another picture — which **takes over only when it can draw it**.
+/// Record `source`/`pid` as the window the Shell is to draw: a new player, or the same player's
+/// window made again, takes over only when it can draw (`hand_the_picture_over`).
 ///
-/// **The registration that is standing is not taken down here.** A relaunch produces a new window
-/// while the one it replaces is still the picture on screen (that is what the player being parked
-/// rather than ended is for), and unregistering before the new source can draw is the host's own black
-/// erase seen through the pin for as long as the player takes to open the file — the flash a subtitle
-/// copy and a seek both reported. So the new source is recorded, the old registration keeps drawing,
-/// and `hand_the_picture_over` makes the swap in one step when the new one is ready. With nothing
-/// standing there is nothing to keep, and the record is reset as it always was.
+/// INVARIANT: a standing registration is not taken down while a picture stands — the old picture
+/// (outgoing registration or painted still) keeps drawing while a relaunch's new window opens, and
+/// unregistering first exposes the host's black erase (the flash a seek and a subtitle copy reported).
+/// With `!the_picture_is_standing`, resets the record to `Thumbnail::NOTHING`, lets its registration go
+/// (`let_the_registration_go`) and clears `REGISTERED_HOST`.
+///
+/// CONTRACT: no-op when `SOURCE == number && SOURCE_PROCESS == pid`. Else forgets any pending source,
+/// stores `SOURCE`/`SOURCE_PROCESS`, arms a `PendingSource` (the first source too: a registration says
+/// the Shell has a window to draw, never that a frame is in it), seeds `THUMBNAIL_TRACKING.source_show`
+/// (`note_where_the_source_stands`), and traces `thumbnail source waiting ...` when a picture stood.
 pub(super) fn note_the_source(source: HWND, pid: u32) {
     let number = source.0 as isize;
     if SOURCE.load(Ordering::SeqCst) == number && SOURCE_PROCESS.load(Ordering::SeqCst) == pid {
@@ -1180,10 +1186,10 @@ pub(super) fn note_the_source(source: HWND, pid: u32) {
     forget_the_pending_source();
     SOURCE.store(number, Ordering::SeqCst);
     SOURCE_PROCESS.store(pid, Ordering::SeqCst);
-    // **Every source waits its turn, the first one included**: a registration says the Shell has a
-    // window to draw, never that the player has put a frame in it, and the record is what the pass
-    // that watches the player writes the drawn answer on — which a host's show is gated on (see
-    // `hand_the_picture_over` and `the_picture_is_composed_in`).
+    // Every source waits its turn, the first one included: a registration says the Shell has a
+    // window to draw, never that the player has put a frame in it. `PendingSource.drew` is what the
+    // player-watching pass latches (`the_source_drew`) and what a host's show is gated on (see
+    // `the_picture_is_composed_in`).
     arm_the_pending_source(source, pid);
     note_where_the_source_stands(source);
     if !standing {
@@ -1206,9 +1212,10 @@ pub(super) fn note_the_source(source: HWND, pid: u32) {
     }
 }
 
-/// Write where a source this road has just begun to draw stands, as the ask that follows is compared
-/// against: **a window recorded here has nothing in flight**, so its own answer is the truth rather
-/// than a message that may not have landed (see `set_the_source_visible`).
+/// Seed `THUMBNAIL_TRACKING.source_show` with `(source, IsWindowVisible(source))` at adoption
+/// (`note_the_source`), so the next `set_the_source_visible` compares against the window's real
+/// state: a just-adopted source has no show/hide in flight, so its own answer is the truth rather
+/// than a `ShowWindowAsync` that may not have landed (see `set_the_source_visible`).
 fn note_where_the_source_stands(source: HWND) {
     // Safety: the handle is one a player made and this module has just recorded, and the question is
     // about the window rather than a change to it.
@@ -1218,20 +1225,21 @@ fn note_where_the_source_stands(source: HWND) {
     }
 }
 
-/// The window the Shell is drawing the pin's film from, where there is one: the window of mpv's the
-/// pin's picture is a thumbnail of, which is the third window a press can land in on this road (see
-/// `the_band_was_placed` and `key_input::pin_owns_caret`).
+/// The adopted film's source window (`SOURCE != 0`), whatever engine draws it (mpv, FFmpeg's player
+/// or the f3d viewer); `None` while none is recorded.
+///
+/// XREF: returned by `ffplay_window::video_window_for` for a hosted player; published as
+/// `PIN_KEYS_VIDEO` via `pin_film_host::the_films_own_window` (the third window a press can land
+/// in, see `key_input::pin_owns_caret`); read by `pin_taskbar_mirror` capture and `f3d_player`.
 pub(super) fn the_source_window() -> Option<HWND> {
     let number = SOURCE.load(Ordering::SeqCst);
     (number != 0).then_some(HWND(number as *mut _))
 }
 
-/// Whether this player's window is up as the pin's picture: still a window, and still one of the
-/// player this app records rather than one given the number of a window it replaced.
-///
-/// The record is the player, so the live window's own owner is asked only of the binary: a test has
-/// one process and the player it stands for is a number, so its source is a real window of its own
-/// (see `the_source_window`).
+/// Whether `pid`'s source window is up: `SOURCE != 0 && pid != 0 && SOURCE_PROCESS == pid &&
+/// IsWindow(source)`, and outside tests the window's owner (`GetWindowThreadProcessId`) is `pid`
+/// (a reused handle's owner is another process). `#[cfg(test)]` returns after `IsWindow`: the suite
+/// has one process and stands a player in by a real window of its own.
 pub(super) fn the_source_is_up(pid: u32) -> bool {
     let number = SOURCE.load(Ordering::SeqCst);
     if number == 0 || pid == 0 || SOURCE_PROCESS.load(Ordering::SeqCst) != pid {
@@ -1255,43 +1263,37 @@ pub(super) fn the_source_is_up(pid: u32) -> bool {
     }
 }
 
-// **A fourth knob, and not a setting either: whether the Shell is taken to have composed the
-// picture.** It exists for the suite alone: a registration between two windows of the suite's own
-// says nothing about a compositor the test run has in front of it, and every test that asks whether
-// a host may be shown is asking about the road rather than about this machine's display. Nothing
-// stands in unless a test says so, so the answer a test reads is the real one wherever it can be
-// (see `the_picture_is_composed_in`).
+// Test-only stand-in for "the Shell has composed the picture": `Some(answer)` short-circuits
+// `the_picture_is_composed_in` on this thread, `None` asks the real question. WHY: a registration
+// between two windows of the suite's own says nothing about the compositor in front of the test
+// run, and tests asking whether a host may be shown ask about the road, not this machine's display.
+// Default `None`, so a test reads the real answer wherever it can.
 #[cfg(test)]
 thread_local! {
     static COMPOSED_STAND_IN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Stand the composed answer in for this thread, or go back to asking the Shell (see
-/// `the_picture_is_composed_in`).
+/// Stand the composed answer in for this thread (`None` = ask the real question; see
+/// `COMPOSED_STAND_IN`, `the_picture_is_composed_in`).
 #[cfg(test)]
 pub(super) fn stand_the_composed_road_in(answer: Option<bool>) {
     COMPOSED_STAND_IN.with(|held| held.set(answer));
 }
 
-/// Whether the Shell is drawing this player's picture into `host` **and the source has a frame in
-/// it**: the source adopted for `pid` is still up, the registration standing is that source's and it
-/// is drawn into this very host, and the road that watches the player has seen the source draw (see
-/// `the_source_drew`).
+/// Whether the Shell is drawing `pid`'s picture into `host` and the source has a frame in it.
 ///
-/// **Never a compositor wait, and never a blocking lock.** A blocking `DwmFlush` may not be called
-/// from the thread that pumps this app's messages: the compositor is waiting on that very pump to
-/// finish the window's own work, so the flush is the pump waiting on the thing it drives — the hang
-/// this road was measured as. It would not answer the question either, because a composed frame says
-/// the Shell has a picture of the source, never that the source had one: the viewer's own blank is
-/// composed as faithfully as its scene. The road's own report is the honest gate, and it is asked
-/// for on the thread that watches the player, never here.
+/// CONTRACT: `#[cfg(test)] COMPOSED_STAND_IN` overrides first. Else `the_source_is_up(pid)`; while
+/// `the_source_is_invisible()` the source must still wear `WS_EX_LAYERED` (else the viewer's window
+/// stands over the host; see `keep_the_source_invisible`); `THUMBNAIL.try_lock()` must see
+/// `registration != 0 && host == host && registered == SOURCE && registered_process == pid`; and
+/// `the_pending_source_for(SOURCE, pid)` is `None` or `pending.drew` (see `the_source_drew`).
 ///
-/// **And the record is never waited on.** The pass that watches the player holds it while it asks
-/// the host for its own origin — a call into this thread — so a wait here is this loop stopped dead
-/// behind the thread it is meant to be driving (see `the_source_is_standing_try`). A record that
-/// cannot be taken at once is a host shown one tick later and nothing else.
-///
-/// A test stands its own answer in where it has no player to draw (see `COMPOSED_STAND_IN`).
+/// GOTCHA: never `DwmFlush` and never a blocking lock here. This runs on the preview loop's tick
+/// thread that pumps this app's messages: a blocking `DwmFlush` makes the pump wait on the compositor
+/// that waits on the pump (the measured hang), and a composed frame would not answer anyway — a
+/// viewer's blank is composed as faithfully as its scene. `THUMBNAIL.try_lock` only: the monitor
+/// thread holds that record across host-window calls (see `the_source_is_standing_try`); contention
+/// answers "not composed" (a host shown one tick later), never waits.
 pub(super) fn the_picture_is_composed_in(host: HWND, pid: u32) -> bool {
     #[cfg(test)]
     if let Some(answer) = COMPOSED_STAND_IN.with(|held| held.get()) {
@@ -1300,10 +1302,9 @@ pub(super) fn the_picture_is_composed_in(host: HWND, pid: u32) -> bool {
     if !the_source_is_up(pid) {
         return false;
     }
-    // **And it is the transparent window this road asks for.** With the invisibility on, a source that
-    // has lost its layered bit is f3d's own window standing over the host it is supposed to be drawn
-    // *into* — the rectangle this gate exists to keep off the screen (see
-    // `keep_the_source_invisible`, which is the pass that puts the bit back).
+    // The transparent window this road asks for: with invisibility on, a source that lost its
+    // layered bit is f3d's window standing over the host it is meant to be drawn *into* — the
+    // rectangle this gate keeps off the screen (`keep_the_source_invisible` puts the bit back).
     if the_source_is_invisible() {
         let Some(source) = the_source_window() else {
             return false;
@@ -1320,32 +1321,30 @@ pub(super) fn the_picture_is_composed_in(host: HWND, pid: u32) -> bool {
             && held.registered == number
             && held.registered_process == pid
     });
-    // **And it is a source the road has seen draw**: a registration is made on adoption, before the
-    // player has a frame in its window, and the source is the wait until it does (see
-    // `hand_the_picture_over`, whose pass latches the answer on the record it is still waiting on).
+    // And the road must have seen the source draw: a registration is made on adoption, before the
+    // player has a frame in its window; `the_source_drew` latches `pending.drew` on the pending
+    // record (an absent record counts as drawn, `is_none_or`).
     standing && the_pending_source_for(number, pid).is_none_or(|pending| pending.drew)
 }
 
-/// Put the invisibility back where something took it off the source: the style monitor's pass over a
-/// player's window asks this, and it is the only caller.
+/// Re-apply the invisible-source style and alpha where something took them off the source; caller:
+/// `ffplay_window::try_apply_noactivate_style`'s hosted branch (the style monitor) only.
 ///
-/// **A video output reinitialised is a window that can come back without the style** — mpv recreates
-/// its window on a VO reinit, and a new window is one this app has not adopted (so it is found and
-/// adopted by the monitor's own pass) while a window that is the same handle can still have its
-/// extended style reset under it. Either way what has to be true afterwards is one fact, and it is
-/// cheap to ask: a window without `WS_EX_LAYERED` is a film standing over the pin. Every re-application
-/// is traced, so a run says how often the player un-did it instead of leaving it to be guessed.
+/// GOTCHA: a video-output reinit can bring the window back without the style: mpv recreates its
+/// window on a VO reinit (a new window is adopted by the monitor's own pass), and a same-handle window
+/// can have its extended style reset under it. A window without `WS_EX_LAYERED` is a film over the
+/// pin; every re-application traces `source invisible ... re-applied: the layered style had gone |
+/// the alpha had gone alpha 1 ok 0|1`.
 ///
-/// **The bit is half the answer, and the alpha is the half that can be refused.** `WS_EX_LAYERED` on a
-/// window with no alpha set draws nothing at all — the black band the Shell shows for it — and the ask
-/// that gives it one is refused while the window has not read its style yet, which is the state a
-/// source adopted in the same pass it was born in is in (measured: `source invisible … applied ok 0` on
-/// two hovers of one run, each of them a player's own window left standing over the desktop for the
-/// whole hover). So both halves are checked here, and the alpha is asked for again rather than assumed
-/// from the bit.
+/// GOTCHA: the bit is half the answer; the alpha is the half that can be refused. `WS_EX_LAYERED`
+/// with no alpha draws nothing (a black band); the alpha ask is refused while the window has not read
+/// its style yet — the state of a source adopted in the pass it was born in (measured:
+/// `source invisible ... applied ok 0` on two hovers of one run, the window left over the desktop for
+/// the whole hover). So `!layered` re-applies `source_ex_style` + `SWP_FRAMECHANGED`, then the alpha
+/// is re-asked unless `layered && the_sources_alpha(source) == Some(INVISIBLE_ALPHA)` (returns early).
 ///
-/// Safety: the handle is the source this module adopted, if there is one, and the calls only put a
-/// style on a window of another process's — the same pair the adoption pass makes.
+/// Safety: the handle is the source this module adopted, if any; the calls only put a style on a
+/// window of another process's (same pair as `adopt_the_source`, plus the frame-change `SetWindowPos`).
 pub(super) unsafe fn keep_the_source_invisible() {
     if !the_source_is_invisible() {
         return;
@@ -1387,9 +1386,10 @@ pub(super) unsafe fn keep_the_source_invisible() {
     );
 }
 
-/// The alpha a layered window is drawn at, read back out of the attributes this app gave it — or
-/// nothing for a window that is layered with no attributes at all, which draws nothing at all (see
-/// `keep_the_source_invisible`).
+/// The alpha `GetLayeredWindowAttributes` reads back for the source: `Some(alpha)` when the read
+/// succeeds, `None` when it fails (a layered window with no attributes set, or not layered).
+/// Caller: `keep_the_source_invisible` treats `Some(INVISIBLE_ALPHA)` as applied, anything else as
+/// needing the alpha re-asked.
 fn the_sources_alpha(source: HWND) -> Option<u8> {
     let mut key = COLORREF(0);
     let mut alpha: u8 = 0;
@@ -1402,17 +1402,21 @@ fn the_sources_alpha(source: HWND) -> Option<u8> {
     .then_some(alpha)
 }
 
-/// Point the Shell's thumbnail at the host's client area — **the whole of it, filled by the picture**
-/// (see `the_thumbnail_box`) — and nothing else.
+/// Re-point the Shell's thumbnail in `host` (`settle_the_registration`): destination = the host's
+/// whole live client, source = the picture crop (`the_thumbnail_box`).
 ///
-/// **The source is not touched here, which is the whole of what makes a step cheap.** Its box, its
-/// client and the film's shape were fixed at the one placement (see `place_the_source`), so a resize,
-/// a maximize, a restore, a zoom and a walk are all the same one thing: the destination rectangle and
-/// the crop the box's shape asks for. Nothing is asked of a window of mpv's, nothing is read of the
-/// player, and nothing on this road is cross-process at all.
+/// CONTRACT: no-op when `SOURCE == 0`, `a_still_stands()`, or the `THUMBNAIL` lock is poisoned. A
+/// frame whose pair is unchanged hands the Shell nothing (`the_registration_wants`: `held.shown`).
 ///
-/// **A frame is only a re-point where the pair changed**: a step of a drag moves the host's client
-/// every time, and a tick that finds the same box hands the Shell nothing (see `the_registration_wants`).
+/// GOTCHA: "no cross-process work" is the steady state only. `settle_the_registration` may slide the
+/// source asynchronously (`keep_the_crop_on_the_screen` -> `move_the_source`, `SWP_NOSIZE |
+/// SWP_ASYNCWINDOWPOS`) when the crop would leave the monitor's work area, and may synchronously read
+/// `osd-dimensions` (`the_pictures_area` -> `the_outputs_area`, `mpv_ipc::READ_WAIT` bound, paced
+/// `PICTURE_AREA_EVERY`, settled `PICTURE_AREA_SETTLE`) when the client changed or the cached answer
+/// is behind it. Never resizes the source.
+///
+/// Callers: `pin_film_host` (host take-up, placement, promotion) and
+/// `hover_film_host::place_the_hover_film_host` (box follow).
 pub(super) fn the_band_was_placed(host: HWND) {
     if SOURCE.load(Ordering::SeqCst) == 0 || a_still_stands() {
         return;
@@ -1423,34 +1427,24 @@ pub(super) fn the_band_was_placed(host: HWND) {
     settle_the_registration(&mut held, host);
 }
 
-/// **The one placement a source ever takes**: the film's own picture size at the corner of the host
-/// showing it — the pin's, or the hover's the pin is taken up from — asked for once, at adoption, or
-/// by the road that watches the player as soon as the film's size is known (see
-/// `place_the_source_when_the_player_answers`), and never asked for again until the window is taken
-/// down.
+/// The one placement a source ever takes: `origin = client_origin(host)`, `largest =
+/// the_largest_source_box(host)`, `the_one_placement(None, Some(origin), native.box_size(largest),
+/// largest)` -> `size_the_source` (posted, `SWP_ASYNCWINDOWPOS`), returning the `SourceShape`.
 ///
-/// **What the record it leaves says is why a resize cannot flash.** The client the ask named and the
-/// shape the film came with are kept beside the registration (see [`SourceShape`]), and every frame
-/// after this one is the destination rectangle and a crop of *that* constant — no `SetWindowPos` on a
-/// window of mpv's, no read of a player that has just been asked to resize, and nothing to disagree
-/// with the surface the Shell is sampling (see the module note).
+/// CONTRACT: `placed.is_some()` -> traces `source re-placed ...`, counts test-only
+/// `SOURCE_REPLACEMENTS`, `None`. `client_origin(host)` `None` -> `None`; `NativeSize::NotYet` ->
+/// `None` (traces `thumbnail source native unknown ...`). Else `Some(SourceShape { source, process,
+/// client: (width, height), aspect: native.aspect() })` (`aspect` `None` for `Unobtainable`).
 ///
-/// **A second ask is the bug, so it is refused and traced rather than made.** `source re-placed` is a
-/// line that must never appear in a run: it means something on the pin's road thought the source's box
-/// was its own to change again.
+/// INVARIANT: one placement per source; `source re-placed` must never appear in a run. Every later
+/// frame is the destination rectangle plus a crop from `SourceShape.aspect`, never a `SetWindowPos` on
+/// the source and never a read of a just-resized player.
 ///
-/// **The ask is posted**, like every other call on a window of another process's here. What is
-/// recorded is the box the ask names, so the crop is the picture that ask describes whether or not
-/// the player has taken it yet — which is the one thing that keeps this road out of the asynchronous
-/// gap between a window taking a box and its output configuring for it.
+/// GOTCHA: the ask is posted and the box recorded is the one it names (never read back), so the crop
+/// is the picture the ask describes whether or not the player has taken it yet.
 ///
-/// **Nothing is held while the player is waited for**: the reads and the sleep that may follow them
-/// are this function's own, and the record is written once when the answer is in (see
-/// `adopt_the_source`).
-///
-/// `native` is what the road knows about the film's own size, and it is also what tells the trace
-/// which of the roads this placement is: the adoption pass, the late one after the player answered,
-/// a film still to be sized, or a film the road gave its wait to and was answered nothing.
+/// Traces `thumbnail source native ...`: `Known` (`... native WxH+X+Y aspect A placed once ...`),
+/// `Late` (`thumbnail source native late ...`), `Unobtainable` (`... unobtainable ... placed once ...`).
 fn place_the_source(
     source: HWND,
     host: HWND,
@@ -1459,8 +1453,8 @@ fn place_the_source(
     native: NativeSize,
 ) -> Option<SourceShape> {
     if placed.is_some() {
-        // **The line that must never appear in a run**, and the counter a test reads when it checks
-        // that no road can reach a second placement without it being said out loud.
+        // The line that must never appear in a run; the test-only counter (`SOURCE_REPLACEMENTS`)
+        // lets a test prove no road reaches a second placement silently.
         note_pin_trace!(
             "source re-placed {:?} host {:?}: a source takes one placement and this is a second ask",
             source,
@@ -1486,9 +1480,9 @@ fn place_the_source(
     let aspect = native.aspect();
     let (left, top, picture_width, picture_height) = a_picture_fitted_to(aspect, (width, height));
     match native {
-        // **A film the road could not size is placed once at the largest box it can justify**: the
-        // picture is upscaled into that box and cropped by the box's shape like every other, and the
-        // line says the size was never read so a run cannot mistake the box for the film's own.
+        // Unobtainable: placed once at the largest box the road can justify; `aspect` is `None`, so
+        // the whole client is stretched into that box (the Shell upscales it), and the line says the
+        // size was never read so a run cannot mistake the box for the film's own.
         NativeSize::Unobtainable => note_pin_trace!(
             "thumbnail source native unobtainable {:?}: no answer from the player or the probe, \
              placed once at the largest box {}x{}+{}+{} ok {}",
@@ -1499,8 +1493,8 @@ fn place_the_source(
             y,
             asked as u8,
         ),
-        // **The answer that came after adoption gave up waiting** is this road's own line: the same
-        // one placement, and the film's own size it names.
+        // Late: the answer that came after adoption gave up waiting; the same one placement, at the
+        // film's own size.
         NativeSize::Late(_) => note_pin_trace!(
             "thumbnail source native late {}x{}+{}+{} aspect {:.4} placed once {:?} at {}x{}+{}+{} \
              ok {}",
@@ -1530,7 +1524,7 @@ fn place_the_source(
             y,
             asked as u8,
         ),
-        // A film still waiting for its size never reaches the ask above.
+        // NotYet already returned above (no ask was made).
         NativeSize::NotYet => return None,
     }
     #[cfg(test)]
@@ -1543,19 +1537,25 @@ fn place_the_source(
     })
 }
 
-/// **The one placement a film that adoption could not size is owed, made as soon as the player
-/// answers** — and the source placed once at the largest box the road can justify where the film has
-/// had its wait and was answered nothing.
+/// Make the one late placement for a source adoption could not size: ask the player each
+/// `LATE_NATIVE_EVERY`, and at `LATE_NATIVE_WAIT` place once at `the_largest_source_box`
+/// (`NativeSize::Unobtainable`) when it never answers; also re-point a settled picture whose area is
+/// owed.
 ///
-/// The monitor that keeps the player's window styled passes here every few milliseconds (see
-/// `ffplay_window::ensure_noactivate_monitor`), which is the road that already waits on the player: it
-/// asks once per `LATE_NATIVE_EVERY` rather than on every pass, and it asks nothing at all while a
-/// resize gesture is live — the one invariant is that no resize gesture may have the source sized
-/// under it (see `pin_film_host::a_resize_drag_is_live`). A drag that ends before the size is known
-/// does not stop the placement; a drag in flight does.
+/// CONTRACT: no-op while `pin_film_host::a_resize_drag_is_live()` or with `SOURCE`/`SOURCE_PROCESS` 0
+/// (forgets the late wait). `the_source_is_taking_the_picture_over` and the pending record are read
+/// before `THUMBNAIL.lock` (both may lock it via `the_picture_is_standing`). A placed source
+/// (`pending.placed` for a pending swap, else `held.source.belongs_to(source, process)`) forgets the
+/// late wait and re-runs `settle_the_registration` only while `!a_still_stands() &&
+/// a_picture_is_owed_its_answer()` (`the_pictures_area` re-read; no cross-process call when settled).
+/// Else the matching `late_placement` is asked only when `a_late_placement_is_due(waited, since last
+/// ask)`; the read is `the_players_picture_size(process).or_else(the_films_own_size(process))`:
+/// `Some` -> `NativeSize::Late`, `None` before `LATE_NATIVE_WAIT` -> return, `None` at/after ->
+/// `NativeSize::Unobtainable`; placement goes to the pending record (swap) or `held.source`, then
+/// `settle_the_registration`.
 ///
-/// **It is the same placement and not a second one.** A source that has a shape is left alone, and
-/// the wait is given up with the placement, so nothing asks this window for another box again.
+/// XREF: called from `ffplay_window::try_apply_noactivate_style` (hosted branch), on the
+/// style-monitor pass (`ffplay_window::ensure_noactivate_monitor`).
 pub(super) fn place_the_source_when_the_player_answers(host: HWND) {
     if pin_film_host::a_resize_drag_is_live() {
         return;
@@ -1566,16 +1566,15 @@ pub(super) fn place_the_source_when_the_player_answers(host: HWND) {
         forget_the_late_placement();
         return;
     }
-    // **Asked before the record is taken**, so that nothing here reads a second record under the one
-    // the loop's own readers try for (see `the_source_is_standing_try`).
+    // Asked before `THUMBNAIL.lock` is taken: both helpers may lock it themselves
+    // (`the_picture_is_standing`), so this avoids a nested re-lock.
     let taking_over = the_source_is_taking_the_picture_over(number, process);
     let recorded = the_pending_source_for(number, process);
     let Ok(mut held) = THUMBNAIL.lock() else {
         return;
     };
-    // **The source this pass is about is the one the road is on**: the source waiting to take the
-    // picture over where a swap is waiting, and the standing one otherwise. A source that has its one
-    // placement already is left alone.
+    // Which source this pass is about: the pending swap source while a swap waits (its
+    // `pending.placed`), else the standing record's shape for this `(source, process)`.
     let sized = match recorded {
         Some(pending) if taking_over => pending.placed.is_some(),
         _ => held
@@ -1584,12 +1583,9 @@ pub(super) fn place_the_source_when_the_player_answers(host: HWND) {
     };
     if sized {
         forget_the_late_placement();
-        // **And a picture whose source has moved under it is re-pointed here, on the pass that asks
-        // again.** The one thing that can change a source's client without this app asking for
-        // anything is the window system rescaling it on a display change, and the crop is fitted into
-        // what its player says it drew — a read that answers with the display the window left for the
-        // first millisecond or two (see `the_pictures_area`). Nothing on this pass is paid for while
-        // nothing is owed: the whole of a pass over a settled picture is the two atomics read here.
+        // A picture whose source moved under it (Windows rescaling the window on a display change)
+        // is re-pointed here while its area answer is owed: cached `osd-dimensions` behind the live
+        // client within `PICTURE_AREA_SETTLE` (`a_picture_is_owed_its_answer` -> `the_pictures_area`).
         if !a_still_stands() && a_picture_is_owed_its_answer() {
             settle_the_registration(&mut held, host);
         }
@@ -1616,16 +1612,15 @@ pub(super) fn place_the_source_when_the_player_answers(host: HWND) {
     let source = HWND(number as *mut _);
     let native = match the_players_picture_size(process).or_else(|| the_films_own_size(process)) {
         Some(size) => NativeSize::Late(size),
-        // **A film that has had its wait and answered nothing is placed once at the largest box the
-        // road can justify**, rather than left at the box the player chose for itself: that box is
-        // not the film's picture and nothing on this road ever reads it again.
+        // Waited out and answered nothing: place once at the largest box, not at the box the player
+        // chose for itself (that box is not the film's picture and nothing here reads it again).
         None if waited >= LATE_NATIVE_WAIT => NativeSize::Unobtainable,
         None => return,
     };
     let placed = place_the_source(source, host, process, None, native);
     if let Some(placed) = placed {
         if taking_over {
-            // The picture standing keeps drawing; this placement is the swap's (see
+            // Pending swap: the standing picture keeps drawing; this placement is the swap's (see
             // `hand_the_picture_over`).
             note_the_placement_of_a_pending_source(number, process, placed);
         } else {
@@ -1636,31 +1631,34 @@ pub(super) fn place_the_source_when_the_player_answers(host: HWND) {
     settle_the_registration(&mut held, host);
 }
 
-/// Hand the picture from the source that is drawing it to the one that replaced it, **once the new one
-/// can draw the frame it was placed for**.
+/// Hand the picture from the source the host is drawing to the replacement, once it can draw the
+/// frame it was placed for (`the_source_can_draw && the_source_drew`).
 ///
-/// **The one visible swap of a relaunch, and it is one step.** Until now the registration standing in
-/// the host draws the window before this one, so the pin has a picture for the whole of the wait and
-/// none of it is the host's black erase — and no frame is cropped by a client the source was not placed
-/// at. Ready is `the_source_can_draw` and `the_source_drew`: the client the one placement asked for is
-/// the window's live client, and it has a frame to show — its player's video output is configured for
-/// one where the player answers over a pipe, and a few points of its own window have been read where it
-/// answers nothing at all.
+/// INVARIANT: the one visible swap of a relaunch is one step — the new registration's pair reaches the
+/// Shell before the old registration is let go (`let_the_registration_go`), so the Shell never draws an
+/// empty host; until then the standing registration (or a painted still) draws the old picture. A
+/// refused `DwmRegisterThumbnail` (`held.registration == 0`) restores `old`; pending stays to retry.
 ///
-/// **It is paced by the pass that already watches the player** (`ffplay_window`), so it costs a client
-/// read and at most one bounded property read per pass while a swap is waiting, and nothing at all once
-/// one is not. A resize gesture holds it off, the way it holds off the placement, so no gesture ever
-/// has the picture change hands under it.
+/// ORDER: `a_resize_drag_is_live` gate -> pending record (`SOURCE` must match) -> `IsWindow` ->
+/// already-the-picture branch -> `pending.placed` -> `the_source_can_draw` + `the_source_drew` -> on
+/// `!ready` `note_the_source_not_ready` and wait until `VIDEO_START_WAIT_SECS`, then swap anyway with
+/// the `never drew` / `still not ready` line -> clear registration fields, `held.source = shape`,
+/// `settle_the_registration` -> `let_the_registration_go(old.registration)` -> clear
+/// `STILL_HOST`/`STILL_PID`, forget pending, trace `thumbnail swapped old ... new ... after Nms` ->
+/// `pin_film_host::{put_the_cover_away, note_the_band_has_a_picture, the_band_owes_a_repaint}` ->
+/// `still_probe::note_swapped` -> `pin_playback::settle_the_published_relaunch` -> if
+/// `take_the_last_restart_reason() == Some(Seek)` -> `note_the_seek_picture`.
 ///
-/// **The new registration is handed its pair before the old one is let go of**, so the Shell is never
-/// asked to draw the host with nothing in it. The player being replaced has nothing of the pin's on
-/// screen from the line after, and the loop's own retirement ends it (see
-/// `video_retire::settle_video_retirement`, which waits for this swap rather than for a window).
+/// GOTCHA: paced by the pass that watches the player (`ffplay_window::try_apply_noactivate_style`):
+/// while a swap waits it costs a client read, one bounded `vo-configured` read for a piped player
+/// (`pin_film_host::the_players_output_is_configured`), and a paced sample/report read otherwise;
+/// otherwise only the resize gate and record locks. A resize gesture holds the swap off.
 ///
-/// **A source that never reaches its own client is not allowed to blank the pin**: the old picture goes
-/// on drawing, `thumbnail source not ready` is written, and at the player-start bound the picture is
-/// handed over anyway with the line that says so — the one answer that never exposes the host's black
-/// for a handover.
+/// GOTCHA: a source that never reaches its client or never draws keeps the old picture drawing during
+/// the wait (`thumbnail source not ready cli WxH asked WxH`, on change and once a second); at
+/// `VIDEO_START_WAIT_SECS` it changes hands anyway (`thumbnail source never drew after Nms, swapping
+/// anyway` / `thumbnail source still not ready after Nms: ...`) — never leaving the old picture to a
+/// player that is ending.
 pub(super) fn hand_the_picture_over(host: HWND) {
     if pin_film_host::a_resize_drag_is_live() {
         return;
@@ -1684,39 +1682,37 @@ pub(super) fn hand_the_picture_over(host: HWND) {
         forget_the_pending_source_of(pending.source, pending.process);
         return;
     }
-    // **A source registered the moment it was adopted has nothing to swap to.** The picture was never
-    // taken down for it, so there is no second registration to make and none to let go of — what this
-    // pass owes it is the one question a swap asks of a replacement, whether it has drawn yet (see
-    // `the_source_drew`). Asking it here and swapping it for itself would be the registration under a
-    // pin's picture let go and made again, which is the black band the swap exists to avoid.
+    // A source registered the moment it was adopted has nothing to swap to: the picture was never
+    // taken down for it, so there is no second registration to make or let go of. Swapping it for
+    // itself would re-make the registration under the pin's picture — the black band the swap
+    // exists to avoid. What this pass still owes it is the drawn answer (`the_source_drew`).
     let already_the_picture = THUMBNAIL
         .lock()
         .ok()
         .is_some_and(|held| held.registration != 0 && held.registered == pending.source);
     if already_the_picture {
         if let Some((width, height)) = unsafe { client_size(source) } {
-            // **A source that is already the picture and has drawn is nothing left waiting.** The record
-            // is the wait for the drawn answer, and a source with no second registration to be swapped
-            // for it owes no swap at all: kept, it would answer `the_source_is_taking_the_picture_over`
-            // yes for that very source, and the placement a re-adoption of it makes would be held back
-            // for a handover that never comes (see `adopt_the_source`). An absent record is a source
-            // that drew as far as the host's own show is concerned (see `the_picture_is_composed_in`).
+            // Already the picture and drawn: nothing is left waiting. A kept pending record would
+            // make `the_source_is_taking_the_picture_over` answer yes for this very source, holding
+            // back the placement of a re-adoption for a handover that never comes (see
+            // `adopt_the_source`). An absent record counts as drawn for the host's show (see
+            // `the_picture_is_composed_in`).
             if the_source_drew(pending, source, (width.max(1), height.max(1))) {
                 forget_the_pending_source_of(pending.source, pending.process);
             }
         }
         return;
     }
-    // A source still waiting for its own size has nothing to be ready for yet (see
+    // Still waiting for its own size: nothing to be ready for yet (see
     // `place_the_source_when_the_player_answers`).
     let Some(shape) = pending.placed else {
         return;
     };
     let live = unsafe { client_size(source) };
     let sized = the_source_can_draw(live, shape, pending.process);
-    // **A source with a pipe is asked its own video output and a source without one is asked its own
-    // pixels**, which is the whole of what "it has drawn" can mean for a player that answers nothing
-    // (see `the_source_drew`).
+    // A source with a pipe is taken as drawn here (`mpv_ipc::answers_properties`); its frame was
+    // gated by `the_source_can_draw` (`the_players_output_is_configured`). A pipe-less source is
+    // decided by `the_source_drew` (model loading report, else paced pixel sample).
     let ready = sized && the_source_drew(pending, source, shape.client);
     let waited = pending.since.elapsed();
     if !ready {
@@ -1725,10 +1721,9 @@ pub(super) fn hand_the_picture_over(host: HWND) {
             return;
         }
         if sized {
-            // **The box is the one thing that is right**: this is a source the Shell would draw if
-            // there were a picture in it, and the picture has not come (a film whose opening frame is
-            // black, or a window whose surface a sample cannot reach). Changing hands anyway is the
-            // one answer that never leaves the old picture to a player that is ending.
+            // Sized but not drawn: the box is right and the picture has not come (a black opening
+            // frame, or a surface the sample cannot read). Swapping anyway is the one answer that
+            // never leaves the old picture to a player that is ending.
             note_pin_trace!(
                 "thumbnail source never drew after {}ms, swapping anyway",
                 waited.as_millis(),
@@ -1754,8 +1749,8 @@ pub(super) fn hand_the_picture_over(host: HWND) {
     held.source = Some(shape);
     settle_the_registration(&mut held, host);
     if held.registration == 0 {
-        // **A registration the Shell refused is not a swap**: the picture standing stays, and the pass
-        // asks again (see `settle_the_registration`).
+        // A registration the Shell refused is not a swap: restore the standing picture; the pending
+        // record stays, so a later pass retries.
         *held = old;
         REGISTERED_HOST.store(old.host, Ordering::SeqCst);
         return;
@@ -1763,15 +1758,13 @@ pub(super) fn hand_the_picture_over(host: HWND) {
     let_the_registration_go(old.registration);
     let swapped = held.registered;
     drop(held);
-    // **The still is covered from the line above**, and it goes with the registration that took the
-    // picture over: the swap needs no clear, because the Shell composes this registration over the
-    // still this app painted (see `stand_the_outgoing_picture_from_its_dc`).
+    // `STILL_HOST`/`STILL_PID` cleared: the new registration already composes over the still this
+    // app painted (`stand_the_outgoing_picture_from_its_dc`), so no clear is needed.
     STILL_HOST.store(0, Ordering::SeqCst);
     STILL_PID.store(0, Ordering::SeqCst);
     forget_the_pending_source_of(pending.source, pending.process);
-    // **The line names both players, not just the two windows**: a handover made onto a dead window is
-    // invisible in a pair of handles, and a run should never have to read a pid off anything else to
-    // see it.
+    // Both players' pids in the swap line: a handover onto a dead window is invisible in a pair of
+    // handles.
     note_pin_trace!(
         "thumbnail swapped old {:?} pid {} new {:?} pid {} after {}ms",
         HWND(old.registered as *mut _),
@@ -1780,26 +1773,25 @@ pub(super) fn hand_the_picture_over(host: HWND) {
         pending.process,
         waited.as_millis(),
     );
-    // **The host's retained cover goes with the registration that covers it**: from here the Shell
-    // draws the replacement over that box, and a cover left standing would be painted again by the
-    // next erase or resize (see `pin_film_host::put_the_cover_away`).
+    // The host's retained cover goes with the registration that covers it: from here the Shell
+    // draws the replacement over that box; a cover left standing would be repainted over it on the
+    // next erase or paint (see `pin_film_host::put_the_cover_away`).
     pin_film_host::put_the_cover_away();
-    // **The band is painted for the picture it now stands over, and this is the one moment that
-    // owes it**: no frame of this app's moves behind a film a player draws, so a band painted for
-    // the wait before this step would keep that paint until some other kind of redraw happened to
-    // come along — which for a film is never (see `pin_film_host::the_band_owes_a_repaint`).
+    // The band owes a repaint for the picture it now stands over: `note_the_band_has_a_picture`
+    // repaints only on a false->true claim of `holds_the_band`, so the explicit debt covers a swap
+    // onto an already-claimed band (a band painted for the wait would otherwise keep that paint;
+    // see `pin_film_host::the_band_owes_a_repaint`).
     pin_film_host::note_the_band_has_a_picture();
     pin_film_host::the_band_owes_a_repaint();
-    // **And the still probe's measurement closes on the same step**: one thing happened, so the swap
-    // and the answer to what the pin showed waiting for it are adjacent lines (see `still_probe`).
+    // The still probe's measurement closes on the same step (see `still_probe::note_swapped`).
     super::still_probe::note_swapped();
-    // **The replacement is the picture, so the relaunch that began it is over.** Until this line the
-    // record is a player a newer gesture may kill before it publishes; from here it is the source the
-    // host draws, and killing it is the black band (see `pin_playback::settle_the_published_relaunch`).
+    // The replacement is the picture, so the relaunch that began it is over: until this line the
+    // in-flight record is a player a newer gesture may kill; from here it is the source the host
+    // draws (see `pin_playback::settle_the_published_relaunch`).
     pin_playback::settle_the_published_relaunch(pending.process);
-    // **And the seek's own numbers where a seek is what asked for this source**, so the frame a seek
-    // lands on is one line rather than an argument (see `note_the_seek_picture`). The reason is taken
-    // rather than read, so a swap for a file step is not written as a seek that never happened.
+    // Where a seek is what asked for this source, write the seek's own picture line (the frame a
+    // seek lands on); the reason is consumed (`take_the_last_restart_reason` swaps it to 0) so it
+    // cannot be read as a second seek's.
     if pin_playback::take_the_last_restart_reason() == Some(pin_playback::RestartReason::Seek) {
         note_the_seek_picture(
             pending.process,
@@ -1808,53 +1800,45 @@ pub(super) fn hand_the_picture_over(host: HWND) {
     }
 }
 
-/// Whether a source adopted to take the picture over can draw the frame it was placed for: the client
-/// the one placement asked for is the client the window has, and — where the player answers over a
-/// pipe — its video output is configured for a frame.
+/// Whether a source adopted to take the picture over can draw the frame it was placed for:
+/// `live == Some(shape.client) && pin_film_host::the_players_output_is_configured(process)`.
 ///
-/// **This is the presented predicate without the second**, and the difference is what makes it usable
-/// here: a replacement is begun at the second a seek or a cue asked for, and this pass has no second to
-/// hold it to (see `pin_film_host::the_hosted_frame_is_presented`). A player with no pipe answers
-/// nothing and its window is the whole of its picture, exactly as `the_hosted_frame_is_up` reads it.
+/// CONTRACT: a piped player must answer `vo-configured == "true"`; a pipe-less player passes on the
+/// client check alone. XREF: `pin_film_host::the_hosted_frame_is_presented` without its `time-pos`
+/// second (a replacement is begun at a seek's/cue's second; this pass has no second to hold it to).
 fn the_source_can_draw(live: Option<(i32, i32)>, shape: SourceShape, process: u32) -> bool {
     live == Some(shape.client) && pin_film_host::the_players_output_is_configured(process)
 }
 
-/// Whether a source with no pipe has drawn anything into the client it was placed at: **the second
-/// half of readiness for the one engine that cannot report a frame**, sampled and latched.
+/// Whether a handover's source has drawn a frame; latched in `PendingSource.drew`.
 ///
-/// FFmpeg's player answers no property at all (see `mpv_ipc::answers_properties`), so `the_source_can_draw`
-/// is only "the window is the size we asked for" for it — and that window is the right size and empty for
-/// the whole of a decode, which is the swap onto a blank band a seek and a subtitle copy were measured
-/// with. What separates a sized window from a drawn one is what is in it, so a few points inside the
-/// client are read through the window's own DC until one of them is not black.
+/// CONTRACT: `pending.drew` stays true once set. A piped player (`mpv_ipc::answers_properties`) counts
+/// as drawn — its frame is gated by `the_source_can_draw` (`the_players_output_is_configured`). Else
+/// `a_models_loading(f3d_load::the_load_of(pid), pending.since, now)`: `Waiting` -> `false` (no sample,
+/// no latch); `Loaded` -> `true`; `Unreported` -> `the_source_sample(source, client)`, paced to one per
+/// `SOURCE_DREW_EVERY` from `pending.sampled`.
 ///
-/// **A model's source is answered by its viewer's own loading report instead** (see
-/// `a_models_loading`): a scene clears its surface to the backdrop colour before it is drawn, so a lit
-/// pixel there is the grey rectangle the old gate showed — the black, then grey, then model a cold
-/// hover was seen as — while the report's `100%` is the file loaded and the grace after it is the
-/// renderer's first frame. A viewer that reports nothing at all is sampled exactly as a film is.
+/// WHY the model report (see `f3d_load`): a scene clears its surface to the backdrop colour first, so
+/// a lit pixel is the grey rectangle the old gate showed; `100%` is the file loaded and
+/// `MODEL_LOAD_GRACE` after marker and `placed` is the first frame. A silent viewer is sampled like a
+/// film.
 ///
-/// **It is paced and it is latched**: the monitor asks every few milliseconds and a read of another
-/// process's window per pass is the per-frame cross-process work this road refuses, so the sample is one
-/// per `SOURCE_DREW_EVERY` and a source that has drawn is never sampled again for its life. A drag holds
-/// the whole handover off, so nothing here runs under one (see `hand_the_picture_over`).
-///
-/// The answer is written down once, when a source draws and nowhere else: a run reads how long the
-/// picture before it stood from one line rather than from a gap between two.
+/// CONTRACT: after the early returns the answer is latched on the matching `PendingSource` (`sampled =
+/// Some(now)`, `drew |= drew`) because `the_picture_is_composed_in` reads `pending.drew` too; traces
+/// `thumbnail source drew after Nms` once.
 fn the_source_drew(pending: PendingSource, source: HWND, client: (i32, i32)) -> bool {
-    // A player that answers over a pipe is asked its own video output instead of its pixels (see
-    // `the_source_can_draw`), and a source that has drawn once has drawn.
+    // A source with a pipe is taken as drawn here instead of sampled (`the_source_can_draw` asks
+    // its `vo-configured`), and a source that has drawn once has drawn (`pending.drew`).
     let answered = pending.drew || mpv_ipc::answers_properties(pending.process);
     let now = Instant::now();
-    // **The answer is latched on the record either way**, because it is what a host's show waits on
-    // and not merely what a swap does (see `the_picture_is_composed_in`).
+    // Latched on the matching pending record (the early returns above do not latch): the host's
+    // show reads `pending.drew`, not only the swap does (see `the_picture_is_composed_in`).
     let drew = if answered {
         true
     } else {
         match a_models_loading(f3d_load::the_load_of(pending.process), pending.since, now) {
-            // Nothing is sampled while the report is still coming, and the pacing below is not
-            // spent on it: a model whose file is loading has nothing of its own to show yet.
+            // Still loading: no sample and no latch, so the pacing is not spent on a model whose
+            // file has nothing of its own to show yet.
             AViewersLoading::Waiting => return false,
             AViewersLoading::Loaded => true,
             AViewersLoading::Unreported => {
@@ -1888,31 +1872,31 @@ fn the_source_drew(pending: PendingSource, source: HWND, client: (i32, i32)) -> 
 /// What a viewer's own loading report says about whether its source has a scene in it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AViewersLoading {
-    /// The file is loaded and the grace after it has run: the renderer has had its first frame.
+    /// `load.loaded` marker arrived and `MODEL_LOAD_GRACE` has run from both the marker and the
+    /// report's `placed` argument: the renderer has had its first frame.
     Loaded,
-    /// The report is still coming, so nothing of the picture is owed yet.
+    /// Report still coming: no marker yet within the wait bound, or marker seen with a grace still
+    /// running; nothing of the picture is owed yet.
     Waiting,
-    /// There is no report to wait for — no viewer of this app's at all, one that has said nothing past
-    /// `MODEL_REPORT_WAIT`, one that has reported but never reached its marker by `MODEL_LOAD_CAP`, or
-    /// one whose pipe has closed without a marker. The pixels are the only answer left for those (see
-    /// `the_source_has_lit_pixels`).
+    /// No report worth waiting on: no record for this pid (not a viewer of this app's), silence past
+    /// `MODEL_REPORT_WAIT`, reporting but no marker by `MODEL_LOAD_CAP`, or the pipe ended
+    /// (`load.ended`) without a marker. Pixels are the only answer left (`the_source_has_lit_pixels`).
     Unreported,
 }
 
-/// The rule `the_source_drew` decides a model's source by, apart from the machine it reads.
+/// Decision rule for `the_source_drew`: what a model viewer's `ModelLoad` report says.
 ///
-/// **The grace runs from both ends**: from the marker, because the file being loaded is not the scene
-/// being drawn, and from the placement, because a report that arrived before this app had the window
-/// at the box says nothing about what the window at the box shows. And **a viewer is not waited on
-/// forever**: nothing at all for `MODEL_REPORT_WAIT`, a pipe closed without the marker, or a report
-/// that never reaches the marker by `MODEL_LOAD_CAP` — a warning or a failed load on the same stream
-/// is a viewer reporting and no progress ever after it — falls back to the pixel sample. A format
-/// this build's viewer does not report progress for must still show, even if it shows the old way.
+/// CONTRACT: `load == None` -> `Unreported`. `load.loaded == Some(at)` -> `Loaded` once
+/// `now >= at + MODEL_LOAD_GRACE` and `now >= placed + MODEL_LOAD_GRACE`, else `Waiting`. With no
+/// marker: `Unreported` when `load.ended` or `now >= load.begun + waited`, else `Waiting`; `waited`
+/// is `MODEL_LOAD_CAP` when `load.reported` else `MODEL_REPORT_WAIT`.
 ///
-/// **A marker that lands after the fallback has answered is only an earlier answer than the scene**:
-/// the pixel sample latches `drew` on the record and a source that answered is never sampled again
-/// (see `the_source_drew`), so such a viewer is shown the way it was shown before this gate existed —
-/// the backdrop its first render cleared to, then the model — rather than never.
+/// WHY both graces: a loaded file is not yet a drawn scene, and a report from before the window was at
+/// its box says nothing about what it shows now (`placed` = `PendingSource.since`, adoption time).
+/// WHY the bounds: a warning or failed load is a viewer reporting with no progress after it, so
+/// `MODEL_LOAD_CAP` falls back to pixels; a format this build's viewer does not report for must still
+/// show. A late marker only means the backdrop, then the model: the pixel sample latches `drew` and a
+/// source that answered is never sampled again (see `the_source_drew`).
 fn a_models_loading(
     load: Option<f3d_load::ModelLoad>,
     placed: Instant,
@@ -1930,8 +1914,8 @@ fn a_models_loading(
             AViewersLoading::Waiting
         };
     }
-    // A viewer that has said nothing is waited out at `MODEL_REPORT_WAIT`, and one that is reporting is
-    // given `MODEL_LOAD_CAP` for the marker before its pixels are asked instead (see both above).
+    // Silent viewer: wait `MODEL_REPORT_WAIT`; reporting viewer: wait `MODEL_LOAD_CAP` for the
+    // marker before pixels are asked instead (both measured from `load.begun`).
     let waited = if load.reported {
         MODEL_LOAD_CAP
     } else {
@@ -1943,8 +1927,8 @@ fn a_models_loading(
     AViewersLoading::Waiting
 }
 
-/// The sample itself: the machine's own read of the source's pixels, or the answer a test stood in for
-/// it (see `DREW_STAND_IN`).
+/// `DREW_STAND_IN` (test: `Some(answer)` short-circuits, `None` falls through) else
+/// `the_source_has_lit_pixels(source, client)` on the machine's own pixels.
 fn the_source_sample(source: HWND, client: (i32, i32)) -> bool {
     #[cfg(test)]
     if let Ok(held) = DREW_STAND_IN.lock() {
@@ -1956,18 +1940,14 @@ fn the_source_sample(source: HWND, client: (i32, i32)) -> bool {
     unsafe { the_source_has_lit_pixels(source, client) }
 }
 
-/// Whether the picture the source of this player holds is lit, read through the player's own window
-/// now rather than at the monitor's pace.
+/// Whether the picture the source of `pid` holds is lit, read now (unpaced):
+/// `Some(the_source_sample(source, client))` (`the_source_has_lit_pixels` or the test stand-in
+/// `DREW_STAND_IN`) with `client = client_size(source).unwrap_or((0, 0))` clamped per axis to >= 1;
+/// `None` when `!the_source_is_up(pid)`.
 ///
-/// It is the drawn probe (`the_source_has_lit_pixels`) asked at one moment, and its one caller is a
-/// relaunch's freeze: after a player is suspended, **this is what says whether the frame it was
-/// showing is still there for the Shell to draw** — `ok` for a window that kept its picture, `black`
-/// for one with nothing in it, which no registration of that window can bring back (see
-/// `pin_playback::freeze_the_outgoing_picture`). `None` where this player has no source window to
-/// read, which is a film that has drawn nothing yet.
-///
-/// It reads a few pixels of the window's own DC, which is not a wait on the player's threads: a
-/// suspended player is asked nothing, and the answer is the surface it left behind.
+/// Callers: `pin_playback::freeze_the_outgoing_picture` (after suspending FFmpeg's player: `ok` for
+/// `Some(true)`, `black` for `Some(false)`, `none` for `None`) and `still_probe::run` (every sample).
+/// Reads a few pixels of the window's own DC; a suspended player is asked nothing.
 pub(super) fn the_sources_picture_is_lit(pid: u32) -> Option<bool> {
     if !the_source_is_up(pid) {
         return None;
@@ -1982,15 +1962,12 @@ pub(super) fn the_sources_picture_is_lit(pid: u32) -> Option<bool> {
     ))
 }
 
-/// The same window read as what it is rather than what it draws: **whether it is on the screen, and
-/// the two extended styles that decide whether the Shell can compose it at all** — `visible`,
-/// `layered`, `topmost` — or nothing where this player has no source window, which is a reading no
-/// window answered.
+/// `(visible, layered, topmost)` of `pid`'s source window: `IsWindowVisible` and the
+/// `WS_EX_LAYERED` / `WS_EX_TOPMOST` bits of `GetWindowLongPtrW(GWL_EXSTYLE)`; `None` when
+/// `!the_source_is_up(pid)`.
 ///
-/// It is `the_sources_picture_is_lit`'s companion and nothing else asks it: a pin read black with its
-/// source still lit is a picture the compositor stopped drawing, and the same black with the source's
-/// own window black is a player that stopped drawing — two answers the pin's pixels alone cannot tell
-/// apart (see `still_probe`).
+/// Companion to `the_sources_picture_is_lit`; caller: `still_probe::run` only. Separates a black pin
+/// with a lit source (compositor stopped drawing) from a black source (player stopped drawing).
 pub(super) fn the_sources_window_facts(pid: u32) -> Option<(bool, bool, bool)> {
     if !the_source_is_up(pid) {
         return None;
@@ -2009,18 +1986,19 @@ pub(super) fn the_sources_window_facts(pid: u32) -> Option<(bool, bool, bool)> {
     }
 }
 
-/// Whether a few pixels of the source's own window are lit: **the only "it has drawn" there is for a
-/// player that answers nothing**, and what `the_source_drew` paces.
+/// Whether any of five points in the source's client is lit: the only "it has drawn" for a player
+/// that answers nothing, paced by `the_source_drew`.
 ///
-/// The points are a handful well inside the client — corners are where a player's own letterbox or
-/// border stands — and one lit sample is enough, so a film's first frame answers on the first pass it
-/// is drawn. A frame that really is black everywhere (a fade, black leader) is the bound's case rather
-/// than this one's, and the bound swaps anyway (see `hand_the_picture_over`).
+/// UNIT: client pixels, dims clamped per axis to >= 1. Points: `(w/4, h/4)`, `(w/2, h/4)`,
+/// `(w/2, h/2)`, `(w/4, 3h/4)`, `(3w/4, 3h/4)` — inside the client, away from letterbox corners.
+/// Lit = `GetPixel` != `CLR_INVALID` and `pixel & 0x00FF_FFFF != 0`; one lit point answers; `false`
+/// when `GetDC` fails. A genuinely black frame (fade, black leader) falls to the `VIDEO_START_WAIT_SECS`
+/// bound, which swaps anyway (see `hand_the_picture_over`).
 ///
-/// shortcut: a window whose picture is presented through a swapchain whose redirection surface is not
-/// updated answers black here, so such a player waits the start bound and is swapped at it rather than
-/// on its first frame. Confirm the sample reaches a live FFmpeg window before trusting a run's
-/// `thumbnail source drew` timing; upgrade it to a read of the composed picture only if it does not.
+/// shortcut: a swapchain-presented picture whose redirection surface is not updated answers black
+/// here (such a player waits the bound and is swapped at it); confirm the sample reaches a live
+/// FFmpeg window before trusting `thumbnail source drew`, else upgrade to a read of the composed
+/// picture.
 pub(super) unsafe fn the_source_has_lit_pixels(source: HWND, client: (i32, i32)) -> bool {
     let (width, height) = (client.0.max(1), client.1.max(1));
     let points = [
@@ -2046,8 +2024,13 @@ pub(super) unsafe fn the_source_has_lit_pixels(source: HWND, client: (i32, i32))
     }
 }
 
-/// Write a handover's `not ready` answer: the source's live client, the client the one placement asked
-/// for, and the same line once a second while it stands. Written on change and never per frame.
+/// Write the handover's `not ready` line (`thumbnail source not ready cli WxH asked WxH`) for the
+/// matching pending source: `live` = live client (`None` -> `(0, 0)`), `asked` =
+/// `pending.placed.client` (`None` -> `(0, 0)`).
+///
+/// CONTRACT: written when there is no previous value, when `live` changed, or once a second since the
+/// last write; never per frame. Dedupe state: `PendingSource.not_ready = (live, at)`. Silent when the
+/// pending record is absent or for another `(source, process)`.
 fn note_the_source_not_ready(pending: PendingSource, live: Option<(i32, i32)>) {
     let live = live.unwrap_or((0, 0));
     let asked = pending.placed.map_or((0, 0), |shape| shape.client);
@@ -2080,28 +2063,18 @@ fn note_the_source_not_ready(pending: PendingSource, live: Option<(i32, i32)>) {
     }
 }
 
-/// **One bounded read of what the engine reports drawing, after a seek** — and the line a run is
-/// convicted or cleared by: the source window, the client the Shell is sampling (`cli`), the picture
-/// the player says it is drawing (`pic`), and the client the one placement asked for (`asked`).
+/// Trace one bounded read of what the player reports drawing after a seek: source window, sampled
+/// client (`cli`), player's picture (`pic`), and placed client (`asked`).
 ///
-/// **The three numbers are the whole of the smaller-than-the-box frame.** A `cli` that is not `asked`
-/// is the source away from the box the one placement asked for — a window Windows rescaled on a display
-/// change, which the crop is fitted into rather than built for (see `note_the_crop_area`) — so it is a
-/// fact of the window and not of the pair. A `pic` that *was read* and is not `asked` is a film the
-/// player is fitting inside its own window, which is why the crop is fitted into it. Either is a
-/// difference the line names, so a seek that flashed and a seek that did not are told apart by what they
-/// wrote and not by what was remembered.
+/// CONTRACT: `cli!=asked` when the live source client differs from the placed client (a window
+/// rescaled on a display change; the crop fits the reported area, see `note_the_crop_area`);
+/// `pic!=asked` only when `pic` was actually read — a player that answers nothing (FFmpeg's) writes
+/// `pic none` and no mismatch. The line is written once per seek: in place in `pin_playback` for an
+/// mpv seek, and at the swap in `hand_the_picture_over` for a relaunch.
 ///
-/// **`pic none` is nothing read, and never a mismatch.** FFmpeg's player answers no property at all,
-/// so the picture of the frame it has drawn cannot be read from it; a seek onto one was written as a
-/// `pic!=asked` failure on every run until this asked whether anything had been read. What can be read
-/// is read from **the source whose registration stands** — the frame on screen, which for the whole of a
-/// relaunch's wait is the player before the replacement, and after the swap is the one that just drew
-/// (see `the_standing_source_process`) — so a line written during a wait cannot describe a window that
-/// has drawn nothing.
-///
-/// The line is written once per seek — in place for mpv, and at the swap for FFmpeg's player, whose
-/// seek is a new window — and never per frame.
+/// `pic` is read from the source whose registration stands (`the_standing_source`), the caller's
+/// `pid` only while nothing is registered, so a line written during a relaunch wait describes the
+/// frame on screen and never a window that has drawn nothing.
 pub(super) fn note_the_seek_picture(pid: u32, seconds: f64) {
     let asked = THUMBNAIL
         .lock()
@@ -2113,8 +2086,8 @@ pub(super) fn note_the_seek_picture(pid: u32, seconds: f64) {
         .map(|(window, _)| window)
         .or_else(the_source_window);
     let cli = source.and_then(|source| unsafe { client_size(source) });
-    // The picture belongs to the player whose window is on screen; the caller's pid is the answer only
-    // where nothing is registered yet.
+    // The picture belongs to the player whose window is on screen; the caller's pid is used only
+    // while nothing is registered.
     let pid = standing.map(|(_, process)| process).unwrap_or(pid);
     let pic = the_players_picture_size(pid);
     let differs = match asked {
@@ -2131,11 +2104,13 @@ pub(super) fn note_the_seek_picture(pid: u32, seconds: f64) {
     );
 }
 
-/// The window the registration standing draws, and the player it belongs to: **the picture on screen**,
-/// where one stands (see `the_standing_source_process`).
+/// The window the standing registration draws and its player: the picture on screen, where one
+/// stands. Host-less variant of `the_standing_source_process` (a seek line is about the film, not a
+/// host).
 ///
-/// It takes no host, because the line that reads it is about the film rather than about a box: a seek is
-/// the same seek in a hover's host and in a pin's.
+/// CONTRACT: `None` unless `registration != 0 && registered != 0 && registered_process != 0`.
+/// GOTCHA: unlike `the_standing_source_process` it does not check `IsWindow(registered)` or a host, so
+/// a dead handle still answers.
 fn the_standing_source() -> Option<(HWND, u32)> {
     let held = THUMBNAIL.lock().ok()?;
     if held.registration == 0 || held.registered == 0 || held.registered_process == 0 {
@@ -2144,7 +2119,7 @@ fn the_standing_source() -> Option<(HWND, u32)> {
     Some((HWND(held.registered as *mut _), held.registered_process))
 }
 
-/// A box as a trace line spells it, and `none` where there is no answer at all.
+/// Format a box for a trace line: `{width}x{height}`, or `none` for `None`.
 fn a_box_as_text(size: Option<(i32, i32)>) -> String {
     size.map_or_else(
         || "none".to_string(),
@@ -2152,9 +2127,10 @@ fn a_box_as_text(size: Option<(i32, i32)>) -> String {
     )
 }
 
-/// Whether the road owes the player an ask: the first one as soon as the film is waiting, then one
-/// per `LATE_NATIVE_EVERY`, and the last one at the end of the wait (which is the one that places the
-/// film at the largest box where the player never answered).
+/// Whether a late-sized film is owed another player ask: `true` once `waited >= LATE_NATIVE_WAIT`
+/// (the final ask; if the player still answers nothing, it places at the largest box), else `true`
+/// when there was no earlier ask or the last was at least `LATE_NATIVE_EVERY` ago. Caller:
+/// `place_the_source_when_the_player_answers`.
 fn a_late_placement_is_due(waited: Duration, since_the_last_ask: Option<Duration>) -> bool {
     if waited >= LATE_NATIVE_WAIT {
         return true;
@@ -2162,24 +2138,22 @@ fn a_late_placement_is_due(waited: Duration, since_the_last_ask: Option<Duration
     since_the_last_ask.is_none_or(|since| since >= LATE_NATIVE_EVERY)
 }
 
-/// The one box a source is ever asked for — the film's own picture size at the corner of the host
-/// showing it, **scaled down to fit the largest box a source may take and never reshaped** — and nothing
-/// at all for a source that has been placed already, for a host that is not there, or for a film whose
-/// own size is not known yet.
+/// The one box a source is ever asked for: the film's own size at the host corner, scaled
+/// proportionally into `largest` (`min(lw/w, lh/h, 1.0)`) and never reshaped.
 ///
-/// **The clamp is proportional because a window is not a box the film is fitted into.** Clamping each
-/// axis on its own is a source asked for a shape its film does not have — a 3840×2160 film in a
-/// 3460×1460 window — and the player then draws the film letterboxed inside it: the film is smaller than
-/// the window it is in, the crop has a margin to exclude, and the window is bigger than the work area the
-/// crop has to stand in (measured: a crop of 1460 px on a work area of 1440, `cannot hold the crop on
-/// screen`). One scale for both axes keeps the film's shape, so the picture fills the client, the crop is
-/// the picture, and the box is always inside the work area it was clamped to.
+/// CONTRACT: `None` when `placed.is_some()`, `host_origin` is `None`, or `native` is `None`;
+/// otherwise `Some((x, y, w, h))` with `w = round(width * scale).clamp(1, largest.0)` and `h`
+/// likewise; all sizes clamped to >= 1. UNIT: pixels.
 ///
-/// **Every `None` is a promise.** A placed source is a source whose client, whose picture and whose
-/// shape cannot change under the Shell again, so a press, a drag, a release and a settle have nothing
-/// to ask for (see `the_band_was_placed`); and a film that has not been sized is waited for rather
-/// than guessed at, because placing a guess and correcting it later is exactly the flash this road
-/// exists to not have (see `the_films_native_size`).
+/// WHY proportional: per-axis clamping gives the source a shape its film does not have (the player
+/// letterboxes the film: margins to exclude, box taller than the work area). One scale keeps the
+/// shape, fills the client with the picture, and stays inside the work area (measured failure:
+/// `cannot hold the crop on screen`).
+///
+/// GOTCHA: `placed.is_some() -> None` keeps a source to one placement; press, drag, release and settle
+/// go through `settle_the_registration` (`the_band_was_placed`), not this. A second placement is
+/// refused in `place_the_source`, not here. A film not yet sized returns `None` rather than a guess
+/// (see `the_films_native_size`).
 fn the_one_placement(
     placed: Option<SourceShape>,
     host_origin: Option<(i32, i32)>,
@@ -2204,11 +2178,10 @@ fn the_one_placement(
     ))
 }
 
-/// The largest window the window system will take, per axis: `SM_CXMAXTRACK` and `SM_CYMAXTRACK`
-/// measured on the desktop — the one limit a source may never pass, whatever room its display has (see
-/// `the_largest_source_box_at`).
+/// The window system's max-track limit per axis (`SM_CXMAXTRACK`/`SM_CYMAXTRACK`, min 1): the hard
+/// ceiling `the_largest_source_box_at` clamps to.
 fn the_max_track() -> (i32, i32) {
-    // Safety: two metrics questions about the desktop, which need no window.
+    // SAFETY: two desktop metric queries; no window needed.
     unsafe {
         (
             GetSystemMetrics(SM_CXMAXTRACK).max(1),
@@ -2217,14 +2190,12 @@ fn the_max_track() -> (i32, i32) {
     }
 }
 
-/// **The largest box a source may take on the display the picture is drawn on**: the work area of the
-/// monitor its host stands on, which is the room its crop has to be inside for the Shell to draw every
-/// pixel of it (see `keep_the_crop_on_the_screen`).
+/// Largest box a source may take on the display containing `point`: that monitor's work area, each
+/// axis clamped to `the_max_track()` and at least 1. UNIT: screen pixels.
 ///
-/// **Not `the_max_track`**, which is the screen plus the window system's border allowance: a source
-/// clamped to that is a crop taller than the work area it must stand in, and the Shell leaves the band
-/// outside it its own black (measured, `cannot hold the crop on screen` on every 4K film of one run).
-/// The work area is what a window can put on the glass; the smaller of the two is the limit.
+/// WHY work area and not `the_max_track`: max-track adds the window-system border allowance and can
+/// exceed the work area; a crop taller than the work area leaves the band outside black (measured
+/// `cannot hold the crop on screen` on every 4K film of one run). The smaller limit is the real one.
 fn the_largest_source_box_at(point: (i32, i32)) -> (i32, i32) {
     let work = displays::work_area_at(point.0, point.1);
     let (max_track_width, max_track_height) = the_max_track();
@@ -2234,9 +2205,8 @@ fn the_largest_source_box_at(point: (i32, i32)) -> (i32, i32) {
     )
 }
 
-/// The same, asked of the window the picture is drawn in: the work area of the monitor the host stands
-/// on, and the window system's own limit where the host answers nothing (see
-/// `the_largest_source_box_at`).
+/// `the_largest_source_box_at` at the centre of `host`'s window box; `the_max_track()` when
+/// `window_box(host)` fails.
 fn the_largest_source_box(host: HWND) -> (i32, i32) {
     let Some((x, y, width, height)) = (unsafe { window_box(host) }) else {
         return the_max_track();
@@ -2244,30 +2214,24 @@ fn the_largest_source_box(host: HWND) -> (i32, i32) {
     the_largest_source_box_at((x + width / 2, y + height / 2))
 }
 
-/// **The box a player of this film is to be born at**: the film's own picture size as the probe
-/// measured it, clamped exactly as the one placement clamps it, or the box the player would have been
-/// begun at where the film is drawn through no host at all (see `the_one_placement`).
+/// The box a player of this film is born at: the probe's measured size clamped exactly as
+/// `the_one_placement` clamps it, or the drawn box `(box_.2, box_.3)` (each at least 1).
 ///
-/// **A source born at the box it is then placed at is a source never resized under the Shell**, and
-/// that is the whole of what this is for: a player begun at the preview's box and grown to a film's
-/// own size after its first frame is a surface still holding the box-sized picture while the crop
-/// follows the window that grew — black around a picture the size of the box, until the player
-/// catches up. On a 1920×1080 film that catch-up is a frame or two nobody sees; on a 4K one it is
-/// seconds of exactly that (`size_the_source` is the one call that ever asks, and this is the launch
-/// asking the same number first — see `video_playback::start_mpv_video_playback`).
+/// CONTRACT: `behind_the_host == false` -> drawn box. `cached_video_geometry(path)` not
+/// `ProbedGeometry::Measured` -> drawn box. Otherwise the `(w, h)` of `the_one_placement` called with
+/// `None`, origin `(0, 0)`, the geometry size and `the_largest_source_box_at(box centre)`; the drawn
+/// box when that returns `None`.
 ///
-/// **A film drawn over the preview and not through a host is born at the preview's box**, and the
-/// preview is the whole of what it is drawn in: there is no source for a crop to disagree with.
+/// WHY: a source born at the box its one placement will ask for is never resized under the Shell
+/// (`size_the_source` is the only call that ever sizes a source); a player begun at the preview's box
+/// and grown after its first frame holds a box-sized picture while the crop follows it (black around
+/// it — a frame or two at 1080p, seconds at 4K). Callers: `video_playback::start_video_playback_where`
+/// (ffplay), `video_playback::start_mpv_video_playback` (mpv), `mpv_resident::serve` (resident).
 ///
-/// `box_` is the box the film is drawn in — the hover's or the pin's — and its middle is the display
-/// whose work area the placement's own clamp is taken from, so the two numbers are one (see
-/// `the_largest_source_box_at`).
-///
-/// **It is the probe's measurement and not the player's `video-params`**, because it is asked before
-/// there is a player to ask; the two are the same number for a film the player reports no crop for,
-/// which is every film but the ones the probe cuts a crop out of. A film the probe could not measure
-/// is born at the box it is drawn in and placed by the road that watches the player (see
-/// `place_the_source_when_the_player_answers`).
+/// XREF: uses the probe's cached measurement, not the player's `video-params`, because it is asked
+/// before a player exists; equal except for films the probe crops. An unmeasured film is born at the
+/// drawn box and placed later by `place_the_source_when_the_player_answers`; a film drawn over the
+/// preview (`behind_the_host == false`) is born at the preview's box.
 pub(super) fn the_box_a_source_is_born_at(
     path: &Path,
     behind_the_host: bool,
@@ -2281,9 +2245,8 @@ pub(super) fn the_box_a_source_is_born_at(
     let Some(ProbedGeometry::Measured(geometry)) = cached_video_geometry(path) else {
         return drawn_in;
     };
-    // The one placement's own answer, asked with a corner this question has no use for: the origin
-    // is not part of what is asked here, and taking the clamp from that call is what keeps this
-    // launch and that placement from ever naming two sizes.
+    // Reuse the_one_placement with a dummy origin (0, 0) so the launch size and the placement's clamp
+    // can never drift apart; the origin is not part of the answer asked for here.
     let native = (geometry.width as i32, geometry.height as i32);
     let largest = the_largest_source_box_at((x + width / 2, y + height / 2));
     the_one_placement(None, Some((0, 0)), Some(native), largest)
@@ -2291,25 +2254,23 @@ pub(super) fn the_box_a_source_is_born_at(
         .unwrap_or(drawn_in)
 }
 
-/// The film's own picture size as the player answers it, or the probe's measurement of the same film
-/// where the player has not answered: the size the film would be drawn at were it not fitted to a
-/// window, which is the picture's own size and not the box it is shown in (see `the_players_picture_size`
-/// and `the_films_own_size`).
+/// The film's own picture size as the player reports it (`the_players_picture_size`), or the probe's
+/// measurement (`the_films_own_size`) when the player has not opened the file yet.
 ///
-/// **A player that has just made its window has not opened the file yet**, so adoption waits for the
-/// answer rather than placing the box it could guess: a handful of bounded reads a few milliseconds
-/// apart, and then the size the same film was probed at before it was launched. The wait is on the
-/// adoption pass and nowhere near a drag (see `adopt_the_source`), and a film neither the player nor
-/// the probe can answer for is left to the road that watches the player (see
-/// `place_the_source_when_the_player_answers`).
+/// CONTRACT: up to `NATIVE_SIZE_ASKS` (4) reads; sleeps `NATIVE_SIZE_WAIT` (3 ms) between them only
+/// while `mpv_ipc::answers_properties(pid)` (a pipe exists). Always falls back to
+/// `the_films_own_size(pid)`; `None` when neither answers. Adoption additionally falls back to
+/// `f3d_player::the_box_of_a_model` for a model window (`adopt_the_source`).
+///
+/// WHY bounded wait: a freshly created player window has not opened the file yet. The wait is on the
+/// adoption pass only, never on a drag.
 fn the_films_native_size(pid: u32) -> Option<(i32, i32)> {
     for ask in 0..NATIVE_SIZE_ASKS {
         if let Some(size) = the_players_picture_size(pid) {
             return Some(size);
         }
-        // **A player with no pipe to answer through never answers, however long it is waited for**,
-        // and the probe's measurement of the same film is the answer instead (see
-        // `mpv_ipc::answers_properties`).
+        // GOTCHA: a player without a pipe (FFmpeg's) never answers; skip the sleeps and fall through to the
+        // probe's measurement (see `mpv_ipc::answers_properties`).
         if ask + 1 < NATIVE_SIZE_ASKS && mpv_ipc::answers_properties(pid) {
             std::thread::sleep(NATIVE_SIZE_WAIT);
         }
@@ -2317,34 +2278,32 @@ fn the_films_native_size(pid: u32) -> Option<(i32, i32)> {
     the_films_own_size(pid)
 }
 
-/// The film's own picture size as the probe measured it when the film was loaded: read out of the
-/// geometry cache and never asked of the player, which is the fallback for a player that has not
-/// opened the file by the time its window is adopted (see `the_films_native_size`).
+/// The film's own picture size as the probe measured it: `cached_video_geometry` of the file the
+/// player `pid` was begun for (`the_film_the_player_plays`). Fallback for `the_films_native_size`.
 ///
-/// **The probe only answers for the film the player was begun for**, which the player's own record
-/// names: the pin is still showing the file it is leaving for the whole of a swap's wait, so a probe of
-/// *that* file would place the new film's source at the old film's size and shape, which is the
-/// previous film's shape cropping the next one's first frames. A player this app cannot name a file
-/// for is answered nothing here, and the player's own `video-params` is what places it (see
-/// `the_film_the_player_plays`).
+/// CONTRACT: `ProbedGeometry::Measured` -> `Some((width, height))`; `Unmeasurable`, no cached entry,
+/// or no named file -> `None`. Never asks the player.
+///
+/// INVARIANT: the probe answers only for the film the player was begun for. During a swap the pin
+/// still shows the outgoing file, so its media would size the incoming source by the old film's shape.
 fn the_films_own_size(pid: u32) -> Option<(i32, i32)> {
     let path = the_film_the_player_plays(pid)?;
     match cached_video_geometry(&path)? {
         ProbedGeometry::Measured(geometry) => Some((geometry.width as i32, geometry.height as i32)),
-        // A file the probe could not measure is not a size: the player's answer is what is waited
-        // for, and nothing is placed on the shape of a file nothing measured.
+        // Unmeasurable is not a size: wait for the player's own answer instead of placing on the shape of
+        // a file nothing measured.
         ProbedGeometry::Unmeasurable => None,
     }
 }
 
-/// The file the player `pid` was begun for, where this app has it on record: the hover's own file
-/// beside the hover's player, the pin's beside the player begun into the pin's host, and the pin's own
-/// media only while the player the pin holds is that very one.
+/// The file `pid` was begun for, from this app's records: hover player ->
+/// `hover_film_host::the_hover_players_file`; pin host player ->
+/// `pin_film_host::the_hosted_players_file`; else the pin's own media (`pinned_media_owner`) only when
+/// `CURRENT_MEDIA`'s video process id equals `pid`.
 ///
-/// **The record is what keeps a step's outgoing film from answering for the incoming one**, and the
-/// player's own record is what answers for a film the pin has not installed yet: a swap's player is
-/// begun before the file it plays is the pin's, and a path read off the pin's media without the player
-/// beside it is the old film's (see `the_films_own_size` and `pin_film_host::the_hosted_players_file`).
+/// CONTRACT: `None` for `pid == 0` or no matching record. INVARIANT: the per-player record keeps a
+/// swap's outgoing film from answering for the incoming one (the pin's media is still the outgoing
+/// file during a swap; see `the_films_own_size`).
 fn the_film_the_player_plays(pid: u32) -> Option<PathBuf> {
     if pid == 0 {
         return None;
@@ -2364,16 +2323,15 @@ fn the_film_the_player_plays(pid: u32) -> Option<PathBuf> {
     (held == Some(pid)).then_some(path)
 }
 
-/// The film's own picture size out of the player's `video-params`, in one read: `dw`/`dh` are the
-/// size the film is displayed at once its pixel aspect is counted, and `w`/`h` the coded size, which
-/// is the same number for the square pixels every film this road is handed has. **A film the player
-/// turns on its side is as tall as its codec says it is wide**, so a `rotate` of 90 or 270 swaps them:
-/// the size asked for is the shape the player draws, not the shape the frame is stored in.
+/// The film's drawn picture size from one `video-params` read: `dw`/`dh` (display size, pixel aspect
+/// counted), else coded `w`/`h`; a `rotate` with `rem_euclid(180) == 90` (90 or 270) swaps to the
+/// drawn shape. UNIT: pixels.
 ///
-/// **`osd-dimensions` is not this.** Measured on mpv 0.41.0 it answers
-/// `{"w":640,"h":300,"par":1.000000,"aspect":2.133333,"mt":0,"mb":0,"ml":53,"mr":54}` — the window the
-/// output is configured for and the letterbox the film leaves inside it, which is what the *box* made
-/// the picture rather than what the picture is (see the module note).
+/// CONTRACT: `None` for `pid == 0`, a failed read, missing fields, or width/height <= 0.
+///
+/// GOTCHA: `osd-dimensions` is not this — measured on mpv 0.41.0 it reports the configured output
+/// window and its letterbox (`{"w":640,"h":300,...}`), what the box made the picture; the film's own
+/// size is `video-params` (see module note and `the_pictures_area`).
 fn the_players_picture_size(pid: u32) -> Option<(i32, i32)> {
     if pid == 0 {
         return None;
@@ -2394,16 +2352,16 @@ fn the_players_picture_size(pid: u32) -> Option<(i32, i32)> {
     })
 }
 
-/// One field out of a node property's answer: mpv writes an object as `{"w":640,"h":300,…}`, so the
-/// field is the number after its own key and up to the field beside it (see `mpv_ipc::reply_data`).
+/// One numeric field from a flat mpv node answer: find `"name":`, parse text up to the next `,` or
+/// `}` with `a_pixel_count`. No JSON parser (see `mpv_ipc::reply_data` for the envelope).
 fn a_node_field(object: &str, name: &str) -> Option<i32> {
     let key = format!("\"{name}\":");
     let after = object.find(&key)? + key.len();
     a_pixel_count(object[after..].split([',', '}']).next()?)
 }
 
-/// A property's answer as a pixel count, or nothing where it is not a number this app can use: mpv
-/// answers a scalar with a bare number, and may write a whole one as a float.
+/// Parse a property scalar as a pixel count: trim, parse `f64` (mpv may write whole numbers as
+/// floats), round to `i32`; `None` only when not parseable.
 fn a_pixel_count(answer: &str) -> Option<i32> {
     answer
         .trim()
@@ -2412,20 +2370,19 @@ fn a_pixel_count(answer: &str) -> Option<i32> {
         .map(|value| value.round() as i32)
 }
 
-/// Take the picture off the screen with the host it is seen in, or put it back.
+/// Show or hide the source window with the host it is drawn in (`ShowWindowAsync`, posted for the
+/// reason every cross-process call here is — see `adopt_the_source`).
 ///
-/// **A hidden source is a thumbnail the Shell stops drawing**, so this is only ever asked where the
-/// host goes down with it — a pin put away, a park over the band — and never while the host is up.
-/// The call is posted rather than made, for the reason every call on this window is (see
-/// `adopt_the_source`).
+/// INVARIANT: a hidden source is a thumbnail the Shell stops drawing, so the source is shown/hidden
+/// with its host and never hidden while the host stays up. Callers:
+/// `pin_film_host::set_the_pin_film_host_visible` (mirrors host visibility) and
+/// `pin_film_host::take_down_the_pin_film_host` (`false` before the host is destroyed).
 ///
-/// **The ask is remembered, because the window's own answer is a message that may still be on its
-/// way.** `ShowWindowAsync` to a player's window is a post to another process, so a hide asked for at
-/// a collapse can still be in flight when the restore asks for the show — and a show that read
-/// `IsWindowVisible` would see the window still up, decline to ask for anything, and let the queued
-/// hide land last: the source down, the host up, and the pin a black band over a film that is playing.
-/// What is compared against here is therefore the last ask (see `THE_SOURCE_SHOW`), not the window,
-/// and a host's show on every tick of a pin that is drawing still costs one comparison and no message.
+/// WHY the remembered ask (`THUMBNAIL_TRACKING.source_show`, also set by `note_where_the_source_stands`
+/// and cleared by `let_the_picture_go`): `ShowWindowAsync` crosses processes and a hide/show can still
+/// be in flight; comparing `IsWindowVisible` would see the stale state and let a queued hide land after
+/// a show (host up, black band). Comparing the last `(source, visible)` ask costs one comparison and
+/// no message on every tick.
 pub(super) fn set_the_source_visible(visible: bool) {
     let Some(source) = the_source_window() else {
         return;
@@ -2441,57 +2398,56 @@ pub(super) fn set_the_source_visible(visible: bool) {
     if let Ok(mut tracking) = THUMBNAIL_TRACKING.lock() {
         tracking.source_show = Some((number, visible));
     }
-    // Safety: the handle is a window this module adopted, and the form asked for is the one the pin's
-    // own state wants.
+    // SAFETY: the handle is a window this module adopted, and the requested show state is the pin's own.
     let _ = unsafe { ShowWindowAsync(source, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
 }
 
-/// Take the registration down: the host it was drawn in is going, and a registration left behind a
-/// window that is gone is a leak of the Shell's own resources.
+/// Drop the thumbnail registration and its state for a passing pin/film: trace `reason`, unregister
+/// via `let_the_picture_go`, clear `STILL_HOST`/`STILL_PID`, forget `still_probe`, reset
+/// `THUMBNAIL_TRACKING.held_frames`, mark the band as owing a repaint.
 ///
-/// `reason` is the road that took it, written out because **the band's pixels are a function of
-/// whether this registration stands**: a road that lets it go and does not paint what it left is
-/// the black rectangle that stays where the film was (see `pin_film_host::the_band_owes_a_repaint`).
+/// CONTRACT: callers: `pin_film_host::take_the_film_off_the_band`,
+/// `pin_film_host::take_down_the_pin_film_host`, `forget_the_thumbnail_of` (host gone), test
+/// `forget_the_thumbnail`. A registration on a dead host leaks Shell resources; dropping it without a
+/// repaint leaves black (see `pin_film_host::the_band_owes_a_repaint`).
 pub(super) fn forget_the_thumbnail_because(reason: &str) {
     note_pin_trace!("forget thumbnail (reason={reason})");
     let_the_picture_go();
     STILL_HOST.store(0, Ordering::SeqCst);
     STILL_PID.store(0, Ordering::SeqCst);
-    // The measurement of what the pin was left showing goes with the pin (see `still_probe`).
+    // still_probe's measurement goes with the pin.
     super::still_probe::forget("the pin is going");
     if let Ok(mut tracking) = THUMBNAIL_TRACKING.lock() {
-        // The pin that counted these is gone, so the next one opens its own first second.
+        // The next pin opens its own held-frame second.
         tracking.held_frames = HeldFrames::default();
     }
-    // **A registration standing is a picture, and letting it go is a band that has changed**: the
-    // fill that follows this is the pin's own claim, and it must be painted rather than left over
-    // whatever the last paint wrote (see `pin_film_host::the_band_owes_a_repaint`).
+    // INVARIANT: a standing registration is a picture, so dropping it changes the band; the caller's
+    // fill must be repainted rather than left over the last paint (see
+    // `pin_film_host::the_band_owes_a_repaint`).
     pin_film_host::the_band_owes_a_repaint();
 }
 
-/// The same, named for the pin's own take-down — **and the name the suite knows**, which is why it is
-/// a test-only door: every road of the app's has to say which one it is (see
-/// `forget_the_thumbnail_because`).
+/// Test-only door to `forget_the_thumbnail_because` with the suite's reason; app roads must call
+/// `forget_the_thumbnail_because` with their own.
 #[cfg(test)]
 pub(super) fn forget_the_thumbnail() {
     forget_the_thumbnail_because("the caller let the picture go");
 }
 
-/// **Let one picture off the screen where the pin is not going**: the registration and the record of
-/// the source it drew are given up, and the pin's own state — what it counted, what it measured, the
-/// still a press decoded — is left alone.
+/// Clear the thumbnail record and unregister: `THUMBNAIL` -> `Thumbnail::NOTHING` (registration
+/// unregistered), forget the late placement, pending source (`arm_the_pending_source`) and picture
+/// area, clear `REGISTERED_HOST`, `SOURCE`, `SOURCE_PROCESS` and `THUMBNAIL_TRACKING.source_show`.
 ///
-/// It is the step a still's paint makes room with: the outgoing player's registration goes so this
-/// app's own cover can stand where it was, and nothing of the pin goes with it (see `stand_the_still`).
+/// Caller: `forget_the_thumbnail_because` only. Does not touch `STILL_HOST`/`STILL_PID`, `still_probe`
+/// or `held_frames` (its caller does); a still cover uses `let_the_registration_go_for_a_still`.
 fn let_the_picture_go() {
     if let Ok(mut held) = THUMBNAIL.lock() {
         let registration = held.registration;
         *held = Thumbnail::NOTHING;
         let_the_registration_go(registration);
     }
-    // The film this road was waiting to size went with the window it was going to place, and so did
-    // the source it was waiting to hand the picture to (see `arm_the_pending_source`), and so did the
-    // area that source's player reported drawing.
+    // The film's late placement, pending source (`arm_the_pending_source`) and reported picture area go
+    // with the window they were waiting for.
     forget_the_late_placement();
     forget_the_pending_source();
     forget_the_pictures_area();
@@ -2499,20 +2455,19 @@ fn let_the_picture_go() {
     SOURCE.store(0, Ordering::SeqCst);
     SOURCE_PROCESS.store(0, Ordering::SeqCst);
     if let Ok(mut tracking) = THUMBNAIL_TRACKING.lock() {
-        // The window this was an ask about is nobody's source now (see `set_the_source_visible`).
+        // Forget the show ask: this window is nobody's source now (see `set_the_source_visible`).
         tracking.source_show = None;
     }
 }
 
-/// **Let the outgoing player's registration go so a cover can stand where it was, without taking a
-/// replacement's place in the queue with it.**
+/// Unregister the outgoing player's registration so a cover can stand where it was, without dropping a
+/// pending replacement's placement.
 ///
-/// A replacement may already be adopted and placed, waiting for this very swap: it is not the picture
-/// being covered, and its one placement asked for a second time is the flash this road exists not to
-/// have (see `place_the_source`). So a pending source keeps its record and its placement, and only the
-/// registration and the host's own bookkeeping go. With nothing adopted yet the source record is
-/// cleared too, and the pass that watches the replacement adopts it afresh — through the cover, which
-/// is what `a_still_stands` holds the registration behind (see `adopt_the_source`).
+/// CONTRACT: `THUMBNAIL` -> `Thumbnail::NOTHING` + unregister; forget the late placement; clear
+/// `REGISTERED_HOST`. If `THUMBNAIL_ADOPTION.pending_source` is `Some`, keep its record and placement
+/// (asking for it again is the flash `place_the_source` avoids); otherwise clear pending source,
+/// `SOURCE` and `SOURCE_PROCESS`. `STILL_HOST`/`STILL_PID` are set by the caller (`stand_the_still`),
+/// and `a_still_stands` holds registration back in `adopt_the_source` and `the_band_was_placed`.
 fn let_the_registration_go_for_a_still() {
     if let Ok(mut held) = THUMBNAIL.lock() {
         let registration = held.registration;
@@ -2531,8 +2486,8 @@ fn let_the_registration_go_for_a_still() {
     }
 }
 
-/// Take the registration down where it is drawn in `host`: a host of the hover's that goes while it
-/// is showing a film of its own, which is every road that is not this one.
+/// Drop the thumbnail if it is drawn in `host` (`REGISTERED_HOST == host`), because the host is going:
+/// callers `hover_film_host` and `pin_film_host` (a previous pin host being destroyed).
 pub(super) fn forget_the_thumbnail_of(host: HWND) {
     let drawn_in = REGISTERED_HOST.load(Ordering::SeqCst) == host.0 as isize;
     if drawn_in {
@@ -2540,44 +2495,38 @@ pub(super) fn forget_the_thumbnail_of(host: HWND) {
     }
 }
 
-/// The host a relaunch has painted a still into, or nothing while none stands: **a picture of this
-/// app's own where the registration was drawing**, and the state that keeps a new source from taking
-/// the box before it can draw (see `the_picture_is_standing`). It goes with the registration, the
-/// host, and the pin (see `forget_the_thumbnail`).
+/// Host of the relaunch cover, or 0 when none stands: a picture of this app's own where the
+/// registration drew, keeping a new source from taking the box (`the_picture_is_standing`,
+/// `adopt_the_source`, `the_band_was_placed`, `place_the_source_when_the_player_answers`). Cleared by
+/// `forget_the_thumbnail_because`, `hand_the_picture_over`, `reset_thumbnail_state`.
 static STILL_HOST: AtomicIsize = AtomicIsize::new(0);
 
-/// The player the still standing was taken of, or nothing while none stands: **its window is not
-/// adopted again**. The player is ended a moment after the still is painted, and the pass that watches
-/// a player the pin is drawing would otherwise find the window it has just been let go of and register
-/// a dying source over the still (see `adopt_the_source`).
+/// Player the standing still was captured from, or 0 when none stands: `adopt_the_source` refuses that
+/// pid again (its player is ended inside `stand_the_still`, but a pass can arrive before the window is
+/// gone). Cleared with `STILL_HOST`.
 static STILL_PID: AtomicU32 = AtomicU32::new(0);
 
-/// Whether a still this app painted for a relaunch is the picture on screen (see `STILL_HOST`).
+/// Whether a relaunch cover is standing (`STILL_HOST != 0`).
 pub(super) fn a_still_stands() -> bool {
     STILL_HOST.load(Ordering::SeqCst) != 0
 }
 
-/// **The still a relaunch takes out of the source window's own device context** — the cover
-/// `RHP_FREEZE=dc` is.
+/// Capture the outgoing player's frame from the source window's own DC and paint it as the pin's
+/// cover: the `RHP_FREEZE=dc` road, the default (`pin_playback::FreezeRoad`).
 ///
-/// **Why the source's own DC, and neither the screen nor a window's last presented frame.** A pinned
-/// film's source wears `WS_EX_LAYERED` at alpha 1/255 so that nothing of it reaches the screen, which
-/// makes a `BitBlt` off the screen black, and a window that draws through D3D answers an ask for its own
-/// frame with black or with a remake of it rather than the frame (see `surfaces`). What is left is the
-/// surface the player itself draws into — the one the readiness sample already reads lit twenty times a
-/// second **throughout the very gap this cover is for** (see `the_source_has_lit_pixels`), which is what
-/// makes a copy of it worth a relaunch.
+/// WHY the source's own DC, not the screen nor a presented frame: the source wears `WS_EX_LAYERED`
+/// at alpha 1/255, so a screen `BitBlt` is black, and a D3D window answers an ask for its last frame
+/// with black or nothing (see `surfaces`). The source's client DC still holds the frame the player
+/// drew; `still_probe` already reads it at 20 Hz through the covered gap
+/// (`the_sources_picture_is_lit` -> `the_source_has_lit_pixels`).
 ///
-/// **It costs about a millisecond, so it is taken at the release**: nothing is decoded, nothing waits,
-/// and the frame it paints is the frame that was on screen a moment ago.
+/// UNIT/time: one `BitBlt`, ~1 ms, taken at the release; nothing decoded, nothing waited.
 ///
-/// **A frame that cannot be a picture is never painted** (see `capture_the_sources_dc`): `false` is
-/// `off` for that one relaunch — nothing painted, nothing unregistered, nothing ended — so the outgoing
-/// player goes on drawing until its replacement does, and the pin is the picture it was.
-///
-/// The order from here on is `stand_the_still`'s, which is the whole correctness of the cover:
-/// the frame into the host's retained cover, one repaint without an erase, `DwmFlush`, the registration
-/// let go, and only then the player ended.
+/// CONTRACT: `false` (no cover for this relaunch) when the pin has no host or `capture_the_sources_dc`
+/// rejects the frame (see `THE_DC_STILL_MIN_LIT_SHARE`): nothing painted, unregistered or ended, and the
+/// outgoing player keeps drawing until its replacement does. Otherwise `stand_the_still` runs: cover
+/// into host, repaint without erase, `DwmFlush`, registration released, player ended (ORDER is
+/// load-bearing there).
 pub(super) fn stand_the_outgoing_picture_from_its_dc(pid: u32, seconds: f64) -> bool {
     let Some(host) = pin_film_host::film_host() else {
         note_pin_trace!(
@@ -2585,7 +2534,7 @@ pub(super) fn stand_the_outgoing_picture_from_its_dc(pid: u32, seconds: f64) -> 
         );
         return false;
     };
-    // The probe that reads the pin throughout the wait begins where the cover does (see `still_probe`).
+    // still_probe's measurement of the covered gap starts where the cover does.
     super::still_probe::start(pid);
     let Some(((width, height), pixels)) = capture_the_sources_dc(pid) else {
         note_pin_trace!("placeholder unavailable pid {pid}: the old picture plays on");
@@ -2594,33 +2543,33 @@ pub(super) fn stand_the_outgoing_picture_from_its_dc(pid: u32, seconds: f64) -> 
     stand_the_still(host.0 as isize, pid, (width, height), pixels, seconds)
 }
 
-/// The file the captured frame is dumped to, beside the trace log in the temp folder, so a run can be
-/// held against a frame decoded at the same second (see `dump_the_frame`).
+/// File name of the captured frame dumped beside the trace log in `%TEMP%` (see `dump_the_frame`).
 const THE_DC_STILL_PNG: &str = "rhp-pin-dc-still.png";
 
-/// **How much of the sampled grid must be lit for a captured frame to be a picture at all**: 2% of a
-/// 16×16 grid, which is six of its points.
+/// Minimum lit share of a captured frame's sampled grid for it to count as a picture: 2% of the 16x16
+/// `still_probe::GRID` (= at least 6 of 256 points lit; integer percentage).
 ///
-/// It rejects the all-zero surface an empty, dead or never-drawn window answers with and accepts a
-/// genuinely dark scene, because a dark frame's pixels are small numbers rather than zeros. It is a
-/// fraction rather than one lit point for the reason the readiness sample's single point is not enough
-/// here: a stale or garbage surface can hold one bright pixel, and a cover painted from one is a black
-/// band with a speck in it.
+/// WHY: rejects the all-zero frame of an empty, dead or never-drawn window while accepting a dark frame
+/// (its pixels are small numbers, not zeros). A fraction rather than one lit point as the readiness
+/// probe `the_source_has_lit_pixels` accepts, because a stale surface can hold one bright pixel and a
+/// cover painted from it is a black band with a speck in it.
 const THE_DC_STILL_MIN_LIT_SHARE: u32 = 2;
 
-/// The frame in the source's own window as the BGRA pixels and the size a still is painted from, or
-/// nothing where the window holds no picture (see `stand_the_outgoing_picture_from_its_dc`).
+/// Copy the source's client DC into a DIB and gate it as a picture: `Some(((w, h), pixels))` with
+/// opaque BGRA pixels, or `None` when `the_source_is_up` fails, `client_size`/`DibSurface::create`
+/// fails or the client is empty, `GetDC`/`BitBlt` fails, or `the_frames_lit_share` is under
+/// `THE_DC_STILL_MIN_LIT_SHARE` (see `stand_the_outgoing_picture_from_its_dc`).
 fn capture_the_sources_dc(pid: u32) -> Option<((u32, u32), Vec<u8>)> {
     let begun = Instant::now();
     if !the_source_is_up(pid) {
         return None;
     }
     let source = the_source_window()?;
-    // Safety: the handle is the source this module adopted from a player's own window.
+    // SAFETY: the handle is the source this module adopted from a player's own window.
     let (width, height) = unsafe { client_size(source) }.filter(|(w, h)| *w > 0 && *h > 0)?;
     let surface = DibSurface::create(width as u32, height as u32)?;
-    // Safety: the two contexts are the source's own client and this call's surface, and what is asked
-    // of them is one `SRCCOPY` between them; the source's is given back before this answers.
+    // SAFETY: the contexts are the source's own client and this call's surface, one `SRCCOPY` between
+    // them; the source DC is released before returning.
     let copied = unsafe {
         let dc = GetDC(source);
         if dc.is_invalid() {
@@ -2628,7 +2577,7 @@ fn capture_the_sources_dc(pid: u32) -> Option<((u32, u32), Vec<u8>)> {
         }
         let copied = BitBlt(surface.dc, 0, 0, width, height, dc, 0, 0, SRCCOPY).is_ok();
         ReleaseDC(source, dc);
-        // GDI batches its calls and what is read next is not a GDI call.
+        // GOTCHA: GDI batches; the pixels read next come from memory, not a GDI call, so flush first.
         let _ = GdiFlush();
         copied
     };
@@ -2636,8 +2585,7 @@ fn capture_the_sources_dc(pid: u32) -> Option<((u32, u32), Vec<u8>)> {
         note_pin_trace!("still captured from the source dc pid {pid}: the copy failed");
         return None;
     }
-    // `DibSurface::pixels` is BGRA at the size of the surface, which is the shape the cover is put in
-    // as, so the crop and the paint below are the ones a still of this app's always has.
+    // `DibSurface::pixels` returns opaque BGRA at the surface's size — the shape the cover is put in as.
     let pixels = surface.pixels();
     let lit = the_frames_lit_share(&pixels, width as u32, height as u32);
     note_pin_trace!(
@@ -2650,9 +2598,8 @@ fn capture_the_sources_dc(pid: u32) -> Option<((u32, u32), Vec<u8>)> {
         );
         return None;
     }
-    // **A run holds the frame to something other than a judge's eye**: the checksum and the size are
-    // what a frame decoded at the same second is compared against, and the PNG beside the trace log is
-    // the picture itself (see `dump_the_frame`).
+    // A run compares the checksum and size against a frame decoded at the same second; the PNG beside
+    // the trace log is the picture itself (see `dump_the_frame`).
     if super::pin_trace::asked() {
         let dumped = dump_the_frame(&pixels, width as u32, height as u32);
         note_pin_trace!(
@@ -2664,12 +2611,11 @@ fn capture_the_sources_dc(pid: u32) -> Option<((u32, u32), Vec<u8>)> {
     Some(((width as u32, height as u32), pixels))
 }
 
-/// The percentage of a 16×16 grid over the inner half of a BGRA frame that is lit: **the pin's own
-/// probe's grid**, applied to the captured frame rather than to the desk (see `still_probe`).
+/// Percentage (integer, floor) of a 16x16 `still_probe::GRID` grid over the inner half of an opaque
+/// BGRA frame whose R/G/B bytes are non-zero. UNIT: percent 0..=100.
 ///
-/// The grid sits in the middle of the frame for the reason it does there: a player's own border and
-/// letterbox are at the edges, and a lit border over a black frame would read as a picture that is
-/// there.
+/// CONTRACT: 0 for zero width/height or `pixels.len() < width*height*4`. WHY inner half: a player's
+/// border and letterbox sit at the edges and would read as a picture on a black frame.
 fn the_frames_lit_share(pixels: &[u8], width: u32, height: u32) -> u32 {
     let grid = super::still_probe::GRID;
     if width == 0 || height == 0 || pixels.len() < width as usize * height as usize * 4 {
@@ -2692,19 +2638,19 @@ fn the_frames_lit_share(pixels: &[u8], width: u32, height: u32) -> u32 {
     lit * 100 / (grid * grid)
 }
 
-/// FNV-1a over the frame's bytes: the one number a run can hold against a frame decoded at the same
-/// second (see `dump_the_frame`).
+/// 64-bit FNV-1a over the frame's bytes (offset basis `0xcbf29ce484222325`, prime `0x100000001b3`):
+/// the number a run compares against a frame decoded at the same second (see `dump_the_frame`).
 fn the_frames_checksum(pixels: &[u8]) -> u64 {
     pixels.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })
 }
 
-/// **Write the captured frame beside the trace log**, so the next run compares a picture rather than a
-/// percentage: BGRA from GDI carries no alpha, so it is written opaque.
+/// Dump a captured frame as an opaque RGBA PNG in `%TEMP%` beside the trace log as `<THE_DC_STILL_PNG>`:
+/// `DibSurface::pixels` gives opaque BGRA (GDI writes no alpha; `pixels()` forces 255), so B/R are
+/// swapped and alpha written `0xFF` for `image::save_buffer`. Returns whether the write succeeded.
 ///
-/// It is a dump for a measurement and not a feature of the road: one file, overwritten by each capture,
-/// and nothing reads it back.
+/// Measurement dump only: one file, overwritten by each capture, nothing reads it back.
 fn dump_the_frame(pixels: &[u8], width: u32, height: u32) -> bool {
     let rgba: Vec<u8> = pixels
         .as_chunks::<4>()
@@ -2722,18 +2668,18 @@ fn dump_the_frame(pixels: &[u8], width: u32, height: u32) -> bool {
     .is_ok()
 }
 
-/// **Paint a captured frame as the pin's cover, then let the registration go and end the player it was
-/// taken from — in that order, which is the correctness of the whole road.**
+/// Paint a captured frame as the pin's cover, let the registration go, then end the player — in that
+/// order, which is the correctness of the cover.
 ///
-/// A DWM thumbnail composes *above* the host's own content, so a paint under a standing registration
-/// shows nothing at all; and an unregister before the paint has committed shows the host's black
-/// erase. So the steps are: the frame into the host's retained cover, one repaint (no erase), a
-/// `DwmFlush` so the paint and the composition are committed, the registration let go, and only then
-/// the outgoing player ended — freeing its file, sound device and GPU device before the replacement
-/// needs them (see the module note in `pin_film_host` and `ARCHITECTURE.md`).
-///
-/// One trace line per step, so a wrong order is a line in the run rather than a black frame nobody
-/// can explain.
+/// ORDER (load-bearing): `pin_film_host::put_the_cover_in` -> repaint without erase
+/// (`InvalidateRect(host, None, false)` + `UpdateWindow`; `pin_film_host::answer_the_paint_of_a_cover`)
+/// -> `DwmFlush` -> `let_the_registration_go_for_a_still` -> `STILL_PID`/`STILL_HOST` ->
+/// `still_probe::note_painted` -> `retire_orphaned_player` + `forget_the_retirement_of`.
+/// WHY: a thumbnail composes above host content; unregistering before the paint commits shows the
+/// host's black erase; ending the player frees its devices before the replacement needs them.
+/// CONTRACT: `false` when width/height is 0 or `pixels` is shorter than `w*h*4`, the host has no
+/// non-empty client, or `put_the_cover_in` refuses (host is not `pin_film_host::film_host()`).
+/// One trace line per step on success; returns `true`.
 fn stand_the_still(
     host: isize,
     pid: u32,
@@ -2742,14 +2688,13 @@ fn stand_the_still(
     at: f64,
 ) -> bool {
     let expected = width as usize * height as usize * 4;
-    // **A frame that is not the size it says it is is not painted**: a still cut from a short frame is
-    // a smear rather than a picture.
+    // A short frame is a smear rather than a picture: never painted.
     if width == 0 || height == 0 || pixels.len() < expected {
         note_pin_trace!("placeholder unavailable pid {pid}: the frame came back short");
         return false;
     }
     let host = HWND(host as *mut _);
-    // Safety: the handle is the host this still was captured for, a window of this app's.
+    // SAFETY: the handle is the host this still was captured for, a window of this app's.
     if (unsafe { client_size(host) }).is_none_or(|(width, height)| width <= 0 || height <= 0) {
         note_pin_trace!("placeholder unavailable pid {pid}: the pin has no box to fill");
         return false;
@@ -2760,32 +2705,30 @@ fn stand_the_still(
         );
         return false;
     }
-    // **One repaint and no erase**: the host's own erase is the black a still must never show, and a
-    // repaint without it is what draws the cover (see `pin_film_host::answer_the_paint_of_a_cover`).
+    // INVARIANT: one repaint and no erase; the host's erase is the black a still must never show (see
+    // `pin_film_host::answer_the_paint_of_a_cover`).
     unsafe {
         let _ = InvalidateRect(host, None, false);
         let _ = UpdateWindow(host);
     }
     note_pin_trace!("placeholder painted from a still pid {pid} at {at:.3}");
     note_pin_trace!("still painted pid {pid} {width}x{height}");
-    // The composition is asked to commit before the registration that covers this paint goes, so the
-    // step from the Shell's picture to this app's own is one the user never sees the inside of.
+    // ORDER: commit the paint before releasing the registration, so the switch from the Shell's
+    // picture to the cover has no visible gap.
     unsafe {
         let _ = DwmFlush();
     }
     note_pin_trace!("dwm flushed");
-    // **Let go of before the host's record is written**, so the pass that watches the outgoing player
-    // cannot adopt it back in between (see `STILL_PID`). This is the picture only: the pin is not
-    // going, and what it counted and measured — and a replacement already waiting for the swap —
-    // stays with it.
+    // ORDER: unregister before writing `STILL_PID`/`STILL_HOST`, so the monitor pass cannot adopt the
+    // outgoing player back in between. Pin state (what it counted/measured, a pending replacement) is
+    // kept: this is the picture only.
     let_the_registration_go_for_a_still();
     STILL_PID.store(pid, Ordering::SeqCst);
     STILL_HOST.store(host.0 as isize, Ordering::SeqCst);
     note_pin_trace!("thumbnail let go for a still pid {pid}");
     super::still_probe::note_painted();
-    // **The player is ended at once**, now that nothing of the screen is drawn from it: the file, the
-    // sound device and the GPU device are free before the replacement needs them. A player this road
-    // had already parked for the loop goes with it rather than being ended twice.
+    // The player is ended at once, its file/sound/GPU devices free before the replacement needs them;
+    // one already parked in `video_retire` is forgotten rather than ended twice.
     retire_orphaned_player(pid);
     forget_the_retirement_of(pid);
     if pid != 0 {
@@ -2794,18 +2737,14 @@ fn stand_the_still(
     true
 }
 
-/// The rectangle a picture of `aspect` is drawn in inside a `box_`: fitted to the box's own shape and
-/// centred in it, as `x, y, width, height` — and the whole box where the shape is not one this app can
-/// use.
+/// Fit a picture of `aspect` inside `box_` and centre it: `(x, y, width, height)`, integer, inside the
+/// box, never negative. Non-finite or `<= 0` aspect, or `None`, -> whole box.
 ///
-/// **Integer, inside the box and never negative**, which is what makes it a rectangle the Shell will
-/// take: one axis is the box's and the other is the box's times or over the picture's shape, rounded so
-/// a film is a pixel out at most and clamped so it is never a pixel over.
+/// CONTRACT: one axis is the box's, the other is `round(box * aspect)` or `round(box / aspect)` clamped
+/// to the box, so at most one pixel out and never a pixel over; inputs clamped to >= 1. UNIT: pixels.
 ///
-/// **Adoption asks this of the source's client and the film's own shape**, once, and what it gives is
-/// the picture's rectangle for the pin's whole life: a source placed at the size of its film has no
-/// margins to leave, and one clamped by the window system letterboxes exactly like the player's own
-/// fit (see `place_the_source` and `the_thumbnail_box`).
+/// Callers: `the_pictures_crop` (every `the_thumbnail_box` crop and `pin_film_host::paint_the_cover`)
+/// and `place_the_source` (trace picture rect). Pure function of `(aspect, box_)`.
 fn a_picture_fitted_to(aspect: Option<f64>, box_: (i32, i32)) -> (i32, i32, i32, i32) {
     let (box_width, box_height) = (box_.0.max(1), box_.1.max(1));
     let (width, height) = match aspect {
@@ -2832,49 +2771,42 @@ fn a_picture_fitted_to(aspect: Option<f64>, box_: (i32, i32)) -> (i32, i32, i32,
     )
 }
 
-/// What one registration of the Shell's thumbnail shows: the box the picture is drawn in, the rectangle
-/// of the source's client it is taken from, and the area that rectangle was fitted into.
+/// What one thumbnail registration draws: the destination box in the host, the source rectangle in
+/// the source client, and the area the crop was fitted into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ThumbnailBox {
-    /// The rectangle of the host's client area the picture is drawn in: **the whole of it, always** (see
-    /// `the_thumbnail_box`).
+    /// Rectangle in the host's client: always the whole client `(0, 0, box_.0, box_.1)` (clamped >= 1;
+    /// see `the_thumbnail_box`).
     destination: (i32, i32, i32, i32),
-    /// The picture's rectangle in the source's own client area, as left, top, right and bottom — or
-    /// nothing where the whole client is what is shown (see `the_thumbnail_box`).
+    /// Rect in source-client coordinates as `(left, top, right, bottom)`, inside `client`; `None` when
+    /// `aspect` is unknown (the whole client is shown; see `the_thumbnail_box`).
     source: Option<(i32, i32, i32, i32)>,
-    /// **The area the crop was fitted into**: the source window's client, or the area its player reports
-    /// drawing where that is a size behind the client — never a box the film was not drawn in (see
-    /// `the_pictures_area`).
+    /// The area the crop was fitted into (each side >= 1): the source's live client, or the player's
+    /// reported output area where that is behind it (`the_pictures_area`); never a box the film was not
+    /// drawn in.
     client: (i32, i32),
-    /// Whether the crop had to be cut to the picture rather than being the extent the box's shape asks
-    /// for — a box the picture does not fill, whose crop is the picture whole and the Shell's to
-    /// upscale — which a trace reads and nothing else does (see `the_crop_filling`).
+    /// `true` when the box is larger than the picture on either axis (crop is the whole picture, Shell
+    /// upscales) or rounding clipped the crop (`the_crop_filling`). Read by tests only; no trace field
+    /// reads it.
     clamped: bool,
 }
 
-/// **What a thumbnail of the source shows: the box, filled.** The destination is the host's whole client
-/// area and the source is the rectangle of the picture that *is* the box's shape — so the film covers its
-/// box and there is nothing left for the host's black to show through (see `the_crop_filling`).
+/// Box the thumbnail shows, filled: destination is the host's whole client (`box_`), source is the
+/// picture cropped to the box's shape (`the_pictures_crop(client, box_, aspect)`), so no bar is
+/// possible whatever the two shapes are (see `the_crop_filling`).
 ///
-/// `aspect` is the film's own width over its height and `client` the source's client as the window
-/// answers it now: **the shape is what the one placement fixed and the client is not**, which is the
-/// whole of why a source something else resized is the same picture rather than its corner (see
-/// `SourceShape` and `settle_the_registration`). Nothing here reads a window or a player, so a frame
-/// is a function of those two numbers and the box alone.
+/// CONTRACT: inputs clamped to >= 1; `aspect == None` -> `source: None` (whole client into the whole
+/// box; fallback for a shape nothing read). Pure: reads no window and no player; a frame is a function
+/// of `(box_, client, aspect)`. `aspect` is the placement constant (`SourceShape::aspect`); `client`
+/// is live (`the_pictures_area`) and may change under an external resize.
 ///
-/// **A destination fitted into the box was a bar of black waiting for the two numbers to disagree**, and
-/// they disagreed at exactly the two moments the old road re-read its picture: a drag's beginning and
-/// its release, where a source re-asked for another box cropped a surface the Shell was not sampling
-/// (see the module note). **Filling the box is bars made impossible by construction**: whatever the two
-/// shapes are, the destination is the client and the crop is the part of the picture that has the
-/// client's shape, so there is no rectangle left over to read as the wrong thing.
+/// WHY fill: a destination fitted to the picture's shape left pillars/letterbox whenever box and film
+/// aspects disagreed. A video pin is `PinFrame::Shaped`, so a drag keeps its starting aspect
+/// (`pin_geometry::resize_pinned_content`); at rest box aspect == film aspect and the crop is the
+/// picture whole.
 ///
-/// At rest the two shapes agree — a pin is built at its film's shape and a drag keeps the shape it began
-/// with (`pin_geometry::resize_pinned_content`) — so the crop is the picture whole and the pair handed to
-/// the Shell is the one the containing road handed it.
-///
-/// **A picture nothing has read yet is the whole client into the whole box** — the fallback for a
-/// shape this app cannot crop by.
+/// INVARIANT: returned through `ThumbnailBox::checked` (debug asserts destination is the whole box and
+/// the crop is a non-empty rect inside `client`).
 fn the_thumbnail_box(box_: (i32, i32), client: (i32, i32), aspect: Option<f64>) -> ThumbnailBox {
     let client = (client.0.max(1), client.1.max(1));
     let box_ = (box_.0.max(1), box_.1.max(1));
@@ -2894,12 +2826,10 @@ fn the_thumbnail_box(box_: (i32, i32), client: (i32, i32), aspect: Option<f64>) 
     .checked(box_)
 }
 
-/// **A pair is a promise the Shell keeps or cannot keep**: it draws the destination with the crop, so
-/// this is where the two are held to their invariants rather than hoped into them — the destination is
-/// the box, and the crop is a non-empty rectangle inside the window it was fitted into. Nothing is
-/// clamped here: a crop that failed this test is a rect the Shell is asked to sample from outside the
-/// surface it is sampling, which is the band of desktop the module note describes, so it is a program
-/// error and not a frame to paint.
+/// Debug invariants of a pair handed to the Shell: destination equals the whole box `(0, 0, w, h)`
+/// (each at least 1), and `source` when `Some` is a non-empty rect inside `client`. Nothing is
+/// clamped here: a violating crop would sample outside the Shell's surface (a band of desktop), a
+/// program error rather than a frame to paint.
 impl ThumbnailBox {
     fn checked(self, box_: (i32, i32)) -> Self {
         debug_assert_eq!(
@@ -2924,11 +2854,11 @@ impl ThumbnailBox {
     }
 }
 
-/// **The crop a host's client is filled by a picture in a source's own client**: the picture fitted
-/// inside that client and then cut to the client's shape — the one rectangle the registration samples
-/// and the one a captured still is painted with, so a relaunch's cover is the frame it replaced rather
-/// than a second guess at its shape (see `the_thumbnail_box` and
-/// `stand_the_outgoing_picture_from_its_dc`).
+/// The crop filling a box with a picture inside `client`: `a_picture_fitted_to(aspect, client)` then
+/// `the_crop_filling(..., box_)`, returning `((left, top, width, height), clamped)`.
+///
+/// Callers: `the_thumbnail_box` (registration pair) and `pin_film_host::paint_the_cover` (relaunch
+/// cover), so the Shell's crop and the cover are the same rectangle.
 pub(super) fn the_pictures_crop(
     client: (i32, i32),
     box_: (i32, i32),
@@ -2937,19 +2867,14 @@ pub(super) fn the_pictures_crop(
     the_crop_filling(a_picture_fitted_to(aspect, client), box_)
 }
 
-/// The rectangle of `picture` — `left, top, width, height` inside the source's client — that has the
-/// shape of `box_`: the film cropped to fill the box and centred in it, and whether the crop had to be
-/// cut to the picture rather than being the extent the shape asks for.
+/// The rect of `picture` (`left, top, width, height` in source-client coordinates) with `box_`'s shape,
+/// centred: a wider picture keeps its height and loses sides; a narrower one keeps its width and loses
+/// top/bottom.
 ///
-/// **A picture wider than the box keeps its height and gives up its sides; one no wider keeps its width
-/// and gives up its top and bottom.** Integer and clamped, so the rectangle is always inside the picture
-/// and never empty, whatever the two shapes are and however the rounding falls.
-///
-/// **A box larger than the picture on either axis is the picture whole**, which is the one case where
-/// cropping would be throwing pixels away: the Shell is scaling the crop *up* into the box either way,
-/// so a crop of a picture that is already being magnified is a softer picture for nothing. That is the
-/// upscale a big pin is drawn with — from the film's own size and not from a box three times a small
-/// pin — and the trace's `clamp` field is where it is read (see the module note).
+/// CONTRACT: integer, always non-empty and inside `picture`; inputs clamped to >= 1. Returns
+/// `(crop, clamped)`: `clamped` is `true` when the box is larger than the picture on either axis
+/// (picture whole, Shell upscales — cropping an already-magnified picture only discards pixels), or
+/// when rounding was clipped (`crop != asked`, defensive). Read by tests only; no trace field reads it.
 fn the_crop_filling(
     picture: (i32, i32, i32, i32),
     box_: (i32, i32),
@@ -2981,15 +2906,15 @@ fn the_crop_filling(
     )
 }
 
-/// The client box the source is at, read off the window for the crop and for the trace's `cli` — the
-/// source is launched `--no-border`, so its window box and its client area are one rectangle.
+/// The source's live client via `GetClientRect` (`client_size`), or `fallback` when the read fails or
+/// either side is `<= 0`; used for the crop and the trace's `cli`.
 ///
-/// **This is a question Windows answers about a window, not a read of the player**, and nothing here
-/// asks the window for a box: the source is placed once (see `place_the_source`), and a window another
-/// program resized is answered as it stands, because that is the surface the Shell is sampling.
-/// `fallback` is what the pair holds where the window answers nothing — the client the placement asked
-/// for, the host's own where nothing was placed — so a read that fails is the pair that already stands
-/// rather than a crop of a client no surface has (see `settle_the_registration`).
+/// Caller: `settle_the_registration` passes `placed.unwrap_or(host client)`, so a failed read keeps the
+/// standing pair rather than cropping a client no surface has.
+///
+/// GOTCHA: a Win32 window question, not a player read; the source is launched borderless (mpv
+/// `--no-border` in `video_launch`, ffplay `-noborder` in `video_playback`), so window box == client
+/// rect. A window another program resized is answered as it stands — the surface the Shell samples.
 fn the_source_client(source: HWND, fallback: (i32, i32)) -> (i32, i32) {
     match unsafe { client_size(source) } {
         Some(client) if client.0 > 0 && client.1 > 0 => client,
@@ -2997,67 +2922,59 @@ fn the_source_client(source: HWND, fallback: (i32, i32)) -> (i32, i32) {
     }
 }
 
-/// The area the film is drawn in, as the player itself says it is — see `the_pictures_area`.
+/// A player's reported drawn area (`osd-dimensions` via `the_outputs_area`) for one source/client,
+/// cached in `THUMBNAIL_TRACKING.picture_area` (see `the_pictures_area`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PictureArea {
     source: isize,
     process: u32,
-    /// The live client the question was asked of, so a window that changed is a new question.
+    /// The live client the question was asked of; a changed client is a new question.
     client: (i32, i32),
-    /// The area the output is configured for, in the client's own coordinates.
+    /// The player's reported output area, in client coordinates; clamped per axis to `client.max(1)`
+    /// (`the_outputs_area`).
     area: (i32, i32),
-    /// **When this client's first answer was read.** Windows hands a player a rescaled rectangle on
-    /// `WM_DPICHANGED` *before* its video output has followed it, so the first answer a carriage gets is
-    /// the size the output was configured for on the display it left — and it is kept against a client
-    /// the window has already changed to, which no later pass asks about (see `the_pictures_area`). It
-    /// is the clock that tells that stale word from a player whose output really is smaller than its
-    /// window.
+    /// When this client's first answer was read (kept across re-asks of the same triple). Windows sends
+    /// `WM_DPICHANGED` before the player's output follows, so the first answer can be the old display's;
+    /// `the_pictures_area` stops re-asking once this is `PICTURE_AREA_SETTLE` old (accepted as the
+    /// player's real output), during a live resize drag, or within `PICTURE_AREA_EVERY` of `asked`.
     since: Instant,
-    /// When the player was last asked, so a source still owed its answer is asked at
-    /// `PICTURE_AREA_EVERY` rather than on every pass of the monitor.
+    /// When the player was last asked; re-asks of an answer behind its client are paced at
+    /// `PICTURE_AREA_EVERY`.
     asked: Instant,
 }
 
-/// **Forget the area a film's player reported drawing.** The answer is one film's, like the shape it is
-/// asked for, so it goes where the shape goes: with the teardown, and with the adoption of another
-/// window (see `forget_the_shape_of_another_film`).
+/// Clear the cached `PictureArea`: the answer belongs to one film/shape. Callers: `let_the_picture_go`
+/// (teardown) and `forget_the_shape_of_another_film` (adopting another window).
 fn forget_the_pictures_area() {
     if let Ok(mut tracking) = THUMBNAIL_TRACKING.lock() {
         tracking.picture_area = None;
     }
 }
 
-/// **What the crop is fitted into: the window's client, or the area the player says it drew the film
-/// into** — the rectangle a film of the source's shape is cropped inside (see `the_thumbnail_box`).
+/// What the crop is fitted into: the source's live client, or the output area the player reports
+/// drawing into (`osd-dimensions`); the rectangle a film of the source's shape is cropped inside
+/// (see `the_thumbnail_box`).
 ///
-/// **The one thing a crop cannot guess is what the player drew.** A client is where a source *was
-/// placed*, and a player whose video output is a size behind that window draws the film into the
-/// top-left of a client it has outgrown: a crop fitted into the client is then the film's own pixels in
-/// a field of black, which is a preview that never fills its box. A window carried to a display of
-/// another scale is one way to make that permanent — mpv is handed a rectangle by the window system and
-/// its output stays the size it was configured for — and the answer to it is the same for every road:
-/// the crop follows what the player reports drawing, and the film's own shape supplies the margins.
+/// WHY: a client is where a source was placed, not what its player drew. A player whose video
+/// output is a size behind its window (e.g. mpv after `WM_DPICHANGED` rescales the window; see
+/// `video_launch::mpv_box_size`) draws into the top-left of a client it has outgrown; a crop fitted
+/// to the client is the film's pixels in a field of black. The crop follows the player's reported
+/// output area; the film's own shape supplies the margins.
 ///
-/// **A player that answers nothing draws the client it was placed at**, and that is every player without
-/// a pipe, FFmpeg's player among them: the area is the live client, exactly as it was before this
-/// question existed.
+/// CONTRACT: `process == 0` or `!mpv_ipc::answers_properties(process)` (e.g. FFmpeg's player) ->
+/// `live`. Any failed/empty read (`the_outputs_area` -> `None`) -> `live`. A cached `PictureArea`
+/// matching `(source, process, client)` is returned without a read once `area_is_the_client` is
+/// true. Reads are synchronous (`mpv_ipc::get_property`, 10 ms `READ_WAIT` + pipe open retries),
+/// bounded per call.
 ///
-/// **Asked once per client the window answers with, and never on a frame**: a property read is a pipe,
-/// and this is on the road a drag crosses. The answer is kept with the client it was asked about, so a
-/// window that has not changed asks nothing; a read that is in flight is one frame of the pair that
-/// already stands rather than a frame the loop waits for.
-///
-/// **What follows a carriage is asked again, because the first answer is the display it left.**
-/// Windows sends a player `WM_DPICHANGED` with the rescaled rectangle it suggests, and mpv takes that
-/// rectangle as it stands while its video output is still configured for the display it came from
-/// (see `video_launch::mpv_box_size`): a window carried from a 96-DPI display to a 192-DPI one is
-/// its client doubled at once and its `osd-dimensions` still the size it left, for 1-6 ms measured
-/// here on mpv 0.41.0, over six of ten carries. The client the pair is kept against is the doubled
-/// one from that instant on, so a single read taken then is never asked again — and a crop fitted into
-/// it is half the film's width and height, which is exactly the pin that reads as zoomed in. What
-/// follows a carriage is therefore asked again at `PICTURE_AREA_EVERY` by the pass that watches the
-/// player (see `ffplay_window::ensure_noactivate_monitor`) until the answer is the client the window is
-/// at, so the crop follows the player's own catch-up rather than its first stale word.
+/// GOTCHA: after a DPI carry the client doubles at once while `osd-dimensions` still reports the
+/// old display for 1-6 ms (measured on mpv 0.41.0, 6 of 10 carries). A cached answer that is not
+/// `live` is returned until: `since` (first answer for this client) is `PICTURE_AREA_SETTLE` old
+/// (then it is accepted as the player's real output, e.g. an externally resized window), a resize
+/// drag is live (`pin_film_host::a_resize_drag_is_live`), or less than `PICTURE_AREA_EVERY` passed
+/// since `asked`. `a_picture_is_owed_its_answer` tells `ffplay_window::ensure_noactivate_monitor` to
+/// poll at the start cadence while the answer is owed; `place_the_source_when_the_player_answers`
+/// re-runs `settle_the_registration` on it.
 fn the_pictures_area(source: HWND, process: u32, live: (i32, i32)) -> (i32, i32) {
     if process == 0 || !mpv_ipc::answers_properties(process) {
         return live;
@@ -3070,22 +2987,21 @@ fn the_pictures_area(source: HWND, process: u32, live: (i32, i32)) -> (i32, i32)
         .and_then(|tracking| tracking.picture_area);
     if let Some(asked) = standing.filter(|asked| asked.is_about(number, process, live)) {
         if asked.area_is_the_client(live) {
-            // **The answer is what the player is drawing, and it is the window**: nothing more is owed.
+            // The reported area equals live: settled; nothing more is owed.
             return asked.area;
         }
-        // An answer still behind its client once the clock has run out is the player's own — a window
-        // something else resized under an output that is not following it — and nothing asks again.
+        // GOTCHA: once `since` is `PICTURE_AREA_SETTLE` old, a behind-client answer is the player's real
+        // output (e.g. a window resized externally under an output that does not follow); never re-read.
         if now.saturating_duration_since(asked.since) >= PICTURE_AREA_SETTLE {
             return asked.area;
         }
-        // **And never a read under a hand that is pulling the pin's edge**: a drag crosses this road on
-        // every step of the box, and a source still owed its answer is the monitor's to ask once the
-        // gesture is over (see `pin_film_host::a_resize_drag_is_live`).
+        // GOTCHA: never read the pipe while a resize drag is live (`pin_film_host::a_resize_drag_is_live`):
+        // a drag crosses this road on every box step; the monitor re-asks after the gesture.
         if pin_film_host::a_resize_drag_is_live() {
             return asked.area;
         }
-        // And a pace on the re-asks, so a monitor that passes every few milliseconds is not a pipe asked
-        // on every pass.
+        // Pace the re-asks so a monitor passing every few ms does not read the pipe every pass
+        // (`PICTURE_AREA_EVERY`, 8 ms).
         if now.saturating_duration_since(asked.asked) < PICTURE_AREA_EVERY {
             return asked.area;
         }
@@ -3109,42 +3025,36 @@ fn the_pictures_area(source: HWND, process: u32, live: (i32, i32)) -> (i32, i32)
     area
 }
 
-/// How often a source whose player reported an area behind its window is asked again: the answer a
-/// carriage is owed, because the first one is the display the window left (see `the_pictures_area`).
+/// UNIT: 8 ms. Re-ask interval for a source whose reported area is behind its client (the first
+/// answer after a DPI carry is the display the window left; see `the_pictures_area`).
 const PICTURE_AREA_EVERY: Duration = Duration::from_millis(8);
 
-/// How long past the first ask an answer that is still behind its client is taken as the player's own,
-/// rather than as the stale word a carriage hands out: measured 1-6 ms of staleness on mpv 0.41.0, and
-/// this bound is a good deal wider than that so that a busy machine pays a handful of reads rather than
-/// a wrong crop (see `the_pictures_area`).
+/// UNIT: 100 ms from the first answer (`PictureArea::since`). An answer still behind its client
+/// after this is the player's real output, not carry staleness (1-6 ms measured on mpv 0.41.0).
+/// See `the_pictures_area`.
 const PICTURE_AREA_SETTLE: Duration = Duration::from_millis(100);
 
 impl PictureArea {
-    /// Whether this answer is one asked about the window the pair is on now.
+    /// Whether this cached answer was asked for the same `(source, process, client)` triple.
     fn is_about(&self, source: isize, process: u32, client: (i32, i32)) -> bool {
         self.source == source && self.process == process && self.client == client
     }
 
-    /// Whether the area the player reported is the client its window is at: **the answer a carriage is
-    /// waited for**. One that is not is either the old display's size — the window has changed under it
-    /// and the output has not — or a player whose output really is smaller than its window, which the
-    /// clock in `the_pictures_area` tells apart.
+    /// Whether the reported area equals the client (`area == (live.0.max(1), live.1.max(1))`): the
+    /// answer a DPI carry waits for. `false` is old-display size or a genuinely smaller output;
+    /// `the_pictures_area` tells them apart with `PICTURE_AREA_SETTLE`.
     fn area_is_the_client(&self, live: (i32, i32)) -> bool {
         self.area == (live.0.max(1), live.1.max(1))
     }
 }
 
-/// **Whether a source's player has not yet answered with the client its window is at**, and is still
-/// owed that answer: the monitor that watches the player passes again in a millisecond or two while this
-/// is true, rather than at the idle cadence it keeps once a film has been up a while (see
-/// `ffplay_window::the_monitor_wait` and `the_pictures_area`).
+/// Whether the cached picture-area answer is behind its client and still inside the settle window:
+/// `!area_is_the_client(asked.client) && asked.since.elapsed() < PICTURE_AREA_SETTLE`.
 ///
-/// `try_lock` rather than a wait: a record the preview loop holds at this moment is one a pass has just
-/// answered, and the next pass asks again.
-///
-/// **A pass that is owed this answer is looked at at the start's cadence** — the same one a relaunch
-/// waiting for its window is — because the answer arrives in a millisecond or two of the carry (see
-/// `ffplay_window::ensure_noactivate_monitor`).
+/// CONTRACT: `false` when no record exists or `try_lock` fails (contended/poisoned); never waits.
+/// Callers: `ffplay_window::ensure_noactivate_monitor` passes it as `catching_up` into
+/// `ffplay_window::the_monitor_wait` (start cadence); `place_the_source_when_the_player_answers`
+/// re-runs `settle_the_registration` while true.
 pub(super) fn a_picture_is_owed_its_answer() -> bool {
     THUMBNAIL_TRACKING
         .try_lock()
@@ -3155,20 +3065,18 @@ pub(super) fn a_picture_is_owed_its_answer() -> bool {
         })
 }
 
-/// `osd-dimensions`' `w`/`h` as the area the film is drawn in: the window the player's output is
-/// configured for, which is the same number as its client for a player that has caught up with its
-/// window.
+/// `osd-dimensions` `w`/`h` as the area the player's output is configured for, in physical px;
+/// `None` when unanswered (read failure, missing or <= 0 `w`/`h`).
 ///
-/// **This is the answer that says what the player drew rather than where its window is**, and the film's
-/// own size is `video-params`' `dw`/`dh` — a different question, which is why that one places the source
-/// and this one crops it (see `the_players_picture_size`). The margins `osd-dimensions` carries as well
-/// are not needed here: they are the film's own shape fitted into this area, which is the fit the crop
-/// makes anyway (see `a_picture_fitted_to`).
+/// CONTRACT: `w`/`h` equal to `live` -> `Some(live)`. Otherwise when the source display's
+/// `displays::dpi_at(client_origin(source))` != 96 (origin unknown -> 96), `w`/`h` are multiplied
+/// by `dpi / 96` and rounded; then clamped per axis to `live.max(1)` so no crop names a rect past
+/// the surface the Shell samples (see `ThumbnailBox`).
 ///
-/// A player with no output configured for a frame yet, an area with none in it, and an area the window
-/// has already grown past are all this question unanswered: the client is the area, as it always was.
-/// **Clamped into the client and never past it**, because a rect the surface the Shell samples does not
-/// have is the band of desktop a crop must never name (see `ThumbnailBox`).
+/// XREF: this answers what the player drew (crops the source); the film's own size is
+/// `video-params` `dw`/`dh` (`the_players_picture_size`, places the source). Margins
+/// (`ml`/`mr`/`mt`/`mb`) are ignored on purpose: they are the film's shape fitted into this area,
+/// which `a_picture_fitted_to` redoes.
 fn the_outputs_area(source: HWND, process: u32, live: (i32, i32)) -> Option<(i32, i32)> {
     let answer = mpv_ipc::get_property(process, "osd-dimensions")?;
     let (width, height) = (a_node_field(&answer, "w")?, a_node_field(&answer, "h")?);
@@ -3191,18 +3099,17 @@ fn the_outputs_area(source: HWND, process: u32, live: (i32, i32)) -> Option<(i32
     Some((phys_w.min(live.0.max(1)), phys_h.min(live.1.max(1))))
 }
 
-/// **Give up the shape of the film before this one.** A [`SourceShape`] is the placement of one
-/// source window in one player, and it is invalidated with that film: teardown forgets the whole
-/// record, adoption of another window resets it (see `note_the_source`), and this is the check every
-/// frame makes — a record left by a film that has gone is dropped rather than cropping the first
-/// frames of the film that followed it by the old film's shape.
+/// Drop `held.source` when its `source` differs from the window this record draws, and forget the
+/// picture area with it.
 ///
-/// The line is written once, where the record goes, so a run says the shape was given up rather than
-/// leaving the missing crop to be guessed at.
+/// INVARIANT: a `SourceShape` belongs to one film. Dropped at teardown, reset on adopting another
+/// window (`note_the_source`), and checked every frame here: a record left by a finished film must
+/// never crop the next film's first frames. Traces `thumbnail source shape forgotten` when dropped.
+/// Drawn window = `held.registered` if a registration stands, else `SOURCE`; a pending swap's shape
+/// is not this record's to drop (see `hand_the_picture_over`).
 fn forget_the_shape_of_another_film(held: &mut Thumbnail) {
-    // **The window the shape has to belong to is the one the registration draws**, which is the
-    // current source until a handover replaces it: a shape whose source is waiting to take the picture
-    // over is the swap's and is not this record's to give up (see `hand_the_picture_over`).
+    // The window the shape must belong to is the one the standing registration draws (`held.registered`),
+    // else the current `SOURCE`: a pending swap's shape (`hand_the_picture_over`) must not be dropped.
     let drawn = if held.registration != 0 {
         held.registered
     } else {
@@ -3219,8 +3126,8 @@ fn forget_the_shape_of_another_film(held: &mut Thumbnail) {
     );
 }
 
-/// Let one registration go, and count it: the Shell's own resource, and the number the road's tests
-/// hold a handover to (see `the_unregistrations`).
+/// `DwmUnregisterThumbnail(registration)` (no-op on 0), tracing failure; increments test-only
+/// `UNREGISTRATIONS` (`the_unregistrations`) when nonzero, even if the Shell call failed.
 fn let_the_registration_go(registration: isize) {
     if registration == 0 {
         return;
@@ -3232,34 +3139,31 @@ fn let_the_registration_go(registration: isize) {
     UNREGISTRATIONS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Whether a registration wearing `held.shown` has to be pointed at `wanted`: **nothing else is a
-/// reason not to re-point.** Another host client is another destination and another box shape is
-/// another crop, and a registration left wearing the old pair is a picture cropped off the surface the
-/// Shell is sampling (see `settle_the_registration`).
+/// Whether `held` must be pointed at `wanted`: `held.registration == 0 || held.shown != Some(wanted)`.
+/// CONTRACT: `held.shown` is the only comparison; any destination or crop difference re-points (a
+/// stale pair crops off the surface the Shell samples; see `settle_the_registration`).
 fn the_registration_wants(held: &Thumbnail, wanted: ThumbnailBox) -> bool {
     held.registration == 0 || held.shown != Some(wanted)
 }
 
-/// Register the picture in the host's client area, or point the registration the host already wears at
-/// the rectangles it is drawn with **now**: the host's live client area, and the crop the picture
-/// adoption fixed gives the box's shape (see `the_thumbnail_box`).
+/// Register the picture in the host's client, or re-point the existing registration at the current
+/// rectangles: destination = host's whole live client, source = crop from
+/// `the_thumbnail_box(client, live, held.source.aspect)` (`the_pictures_area`).
 ///
-/// **The invariant is one line long**: the destination rectangle is the host's whole client, so every
-/// pixel of the host is drawn by the Shell and a bar is a rectangle nothing could have left over, and
-/// the host's own erase paints that client under it — which is what a client the Shell has not yet
-/// composed, or one whose source is not drawing, shows rather than the desktop. What breaks it is a
-/// pair built against a box the host is no longer in, or a source rectangle reaching past the surface
-/// the Shell is sampling, so both are read here and the pair is traced whether it moved or not (see
-/// `note_the_thumbnail_pair`).
+/// INVARIANT: destination is the host's whole client (no bar possible), the host's erase
+/// (`InvalidateRect`) paints that client under the thumbnail, and the crop never names a rect past
+/// the sampled surface. On `DwmUpdateThumbnailProperties` failure `held.source` is kept through the
+/// reset of `held` to `Thumbnail::NOTHING`; on `DwmRegisterThumbnail` failure `REGISTERED_HOST` is 0.
 ///
-/// **The film's shape is the placement's constant; the area the crop is fitted into is whatever the
-/// player says it drew, and the window's client where it says nothing.** The one placement fixed the
-/// shape and the box it asked for (see `place_the_source`); the crop is fitted into the output the
-/// player reports, because a window something outside this app resized — Windows rescaling a player on
-/// a display change — is a client the player's own output may be a size behind, and cropping by the
-/// client then is the film's pixels in a field of black (see `the_pictures_area`). `cli` and `pic` are
-/// one number by construction, and the numbers a crop was built from are written when they disagree
-/// (see `note_the_crop_area`).
+/// ORDER: drop a registration of another host -> resolve drawn `(number, process)` from the standing
+/// registration (`held.registered`/`registered_process`) else `SOURCE`/`SOURCE_PROCESS` -> drop a
+/// foreign shape (`forget_the_shape_of_another_film`) -> `live`, `shown`, `a_re_point`, crop-area
+/// trace -> slide source on-screen -> register if needed, update properties -> note band picture,
+/// `InvalidateRect`, trace pair (`note_the_thumbnail_pair`).
+///
+/// The film's shape is the placement constant; the crop area is what the player reports drawing
+/// (`the_pictures_area`), not the placed client. When `!a_re_point`, a held pin-host frame is
+/// counted (`note_a_held_frame`) and the function returns.
 fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
     if held.registration != 0 && held.host != host.0 as isize {
         let registration = held.registration;
@@ -3271,10 +3175,8 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
     held.host = host.0 as isize;
     REGISTERED_HOST.store(held.host, Ordering::SeqCst);
 
-    // **The window this registration draws, and not necessarily the current source.** A source adopted
-    // to take the picture over is not the picture until it is ready, so what a standing registration
-    // draws is read out of the record rather than out of the source this road has just adopted (see
-    // `hand_the_picture_over`).
+    // The window the standing registration draws, not necessarily the current `SOURCE`: a source
+    // adopted to take over is not the picture until ready (see `hand_the_picture_over`).
     let (number, process) = if held.registration != 0 && held.registered != 0 {
         (held.registered, held.registered_process)
     } else {
@@ -3290,34 +3192,27 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
     let Some(client) = (unsafe { client_size(host) }) else {
         return;
     };
-    // **The shape is the film's and is invalidated with it**: a record left by the film that ended is
-    // given up here rather than used to crop the first frames of the one that followed it (see
-    // `forget_the_shape_of_another_film`).
+    // Drop a shape left by the film that ended before cropping this film's frames
+    // (see `forget_the_shape_of_another_film`).
     forget_the_shape_of_another_film(held);
-    // **Where the crop is fitted: the window's client, or the area the player's own output is
-    // configured for where the player answers one.** A player placed once and never resized draws the
-    // whole of its client; one whose output is a size behind its window draws into the top-left of a
-    // client it has outgrown, and cropping by the client is then the film's own pixels in a field of
-    // black (see `the_pictures_area`). Where nothing answers, the placed client holds, so a read that
-    // fails is the pair that already stands rather than a crop of a client no surface has.
+    // Crop area: live source client (`the_source_client`; fallback = placed client, else host client),
+    // overridden by the player's reported output area when it answers (`the_pictures_area`). A failed
+    // read keeps the fallback so the standing pair holds instead of cropping no surface.
     let placed = held.source.map(|shape| shape.client);
     let source_client = the_source_client(source, placed.unwrap_or(client));
     let live = the_pictures_area(source, process, source_client);
     let shown = the_thumbnail_box(client, live, held.source.and_then(|shape| shape.aspect));
     let a_re_point = the_registration_wants(held, shown);
     note_the_crop_area(live, source_client, placed);
-    // **The crop the Shell samples is kept on the screen before anything is handed over**: a held
-    // frame can need the source slid too, because a pin dragged to another monitor has the same pair
-    // and a different work area (see `keep_the_crop_on_the_screen`).
+    // Slide the source if the sampled crop would leave the pin monitor's work area; runs even when the
+    // pair is unchanged (pin dragged to another monitor; see `keep_the_crop_on_the_screen`).
     keep_the_crop_on_the_screen(host, source, shown, a_re_point);
     if !a_re_point {
-        // **A held frame is counted for a pin, and only while one is up**: a hover's host is asked the
-        // same question on every tick and is not what the heartbeat and the summary are about (see
-        // `HeldFrames`).
+        // Count held frames only for a pin host (`pin_film_host::film_host()`), not a hover's host
+        // (see `HeldFrames`).
         if pin_film_host::film_host() == Some(host) {
-            // **The window away from the box the one placement asked for is what is counted here**, which
-            // is a window another program resized and not a frame of this app's (see
-            // `note_the_crop_area`).
+            // `disagrees` = live source client differs from the placed client (external resize, not this
+            // app's frame; see `note_the_crop_area`).
             note_a_held_frame(placed.is_some_and(|placed| placed != source_client));
         }
         return;
@@ -3327,9 +3222,9 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
         #[cfg(test)]
         REGISTRATIONS.fetch_add(1, Ordering::SeqCst);
         let Ok(registration) = (unsafe { DwmRegisterThumbnail(host, source) }) else {
-            // Nothing to draw in until the registration is asked for again: a source that has made
-            // its window and not yet presented is a registration the Shell can refuse. A refusal is
-            // traced rather than swallowed, because nothing on this road asks a second time.
+            // A source that made its window but has not presented can be refused by `DwmRegisterThumbnail`;
+            // trace the refusal and clear `REGISTERED_HOST` (0). The next `the_band_was_placed` pass retries
+            // (`held.registration` is still 0).
             note_pin_trace!(
                 "thumbnail register failed host {:?} source {:?}",
                 host,
@@ -3346,8 +3241,7 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
     let (x, y, width, height) = shown.destination;
     let mut properties = DWM_THUMBNAIL_PROPERTIES {
         dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_SOURCECLIENTAREAONLY | DWM_TNP_VISIBLE,
-        // The host's whole client area, unconditionally: the film fills the box it is drawn in (see
-        // `the_thumbnail_box`).
+        // INVARIANT: destination = host's whole client, unconditionally (see `the_thumbnail_box`).
         rcDestination: RECT {
             left: x,
             top: y,
@@ -3357,12 +3251,12 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
         rcSource: RECT::default(),
         opacity: 255,
         fVisible: true.into(),
-        // The picture is the player's client area and not the frame mpv puts around it.
+        // INVARIANT: thumbnail samples the player's client area only, never its window frame.
         fSourceClientAreaOnly: true.into(),
     };
-    // **The source is taken from its picture and not from its whole client**: the letterbox margins mpv
-    // leaves around a film of another shape are not part of the film, and stretching them into the box
-    // is the pillar of black that read as a pin zoomed out (see `the_thumbnail_box`).
+    // Source rect = the film's picture inside the client, not the whole client: mpv's letterbox
+    // margins around a differently shaped film are not film, and stretching them into the box read as
+    // a zoomed-out pin (see `the_thumbnail_box`).
     if let Some((left, top, right, bottom)) = shown.source {
         properties.dwFlags |= DWM_TNP_RECTSOURCE;
         properties.rcSource = RECT {
@@ -3379,8 +3273,8 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
             client,
         );
         let registration = held.registration;
-        // The picture adoption placed is kept: the next registration is cropped by the same one, and a
-        // failure of the Shell's is not a reason to fall back to the whole client.
+        // Keep the placement (`held.source`) across the reset: the next registration is cropped by the
+        // same shape; a Shell failure is not a reason to fall back to the whole client.
         let source = held.source;
         *held = Thumbnail::NOTHING;
         held.source = source;
@@ -3389,32 +3283,25 @@ fn settle_the_registration(held: &mut Thumbnail, host: HWND) {
         return;
     }
     held.shown = Some(shown);
-    // **A host the pin is standing over with a registration in it is the band's picture**, whatever
-    // the band was painted for the wait before it (see `pin_film_host::the_band_is_a_standing_host`).
+    // A pin host now holding a registration is the band's picture, whatever the band was painted for
+    // during the wait (see `pin_film_host::the_band_is_a_standing_host`).
     if pin_film_host::film_host() == Some(host) && held.registered != 0 {
         pin_film_host::note_the_band_has_a_picture();
     }
-    // **The host is asked to erase its whole client behind the picture**, which is the other half of
-    // the invariant above: the Shell composes the thumbnail over this app's content, so a client the
-    // host never erased is a pixel nobody drew — and one of those is the desktop seen through the pin.
+    // INVARIANT: erase the host's whole client under the thumbnail (`InvalidateRect(host, None, true)`):
+    // the Shell composes the thumbnail over this app's content, so an unerased client shows desktop.
     let _ = unsafe { InvalidateRect(host, None, true) };
     note_the_thumbnail_pair(host, client, live, shown);
 }
 
-/// **Something other than this app resized the source, and the pair follows it**: the client the crop
-/// is fitted into is the window's own answer, not the box the one placement asked for (see
-/// `settle_the_registration`), so a window this road placed once and never again is cropped where it
-/// now stands — Windows rescaling mpv on a display change, whose suggested rectangle the player adopts
-/// (see `video_launch::mpv_box_size`).
+/// Trace `thumbnail crop area <area> of cli <client> placed <placed>` when the crop inputs differ:
+/// `area` = fitted area (`the_pictures_area`), `client` = source live client, `placed` = the
+/// placement's client (logged as `client` when `None`).
 ///
-/// **The numbers a crop was built from, when they are not all one number**: the area the crop is fitted
-/// into, the source window's own client, and the box the one placement asked for. A source at its
-/// placement whose player fills its window is one number three times and writes nothing; a window
-/// something else resized under the pair, and a player drawing into an area a size behind that window,
-/// are the states this line exists to make readable (see `the_pictures_area`).
-///
-/// **One line per state and none per frame**: a drag re-points the pair on every step, and its steps are
-/// the same three numbers — so the line is written on the change and not on the re-point.
+/// CONTRACT: silent when `area == client` and `placed` is `None` or equals `client`; otherwise one
+/// line per distinct `CropState` stored in `THUMBNAIL_TRACKING.last_crop_area`, so a drag
+/// re-pointing the same state logs once. States arise from external resizes (Windows rescaling mpv;
+/// `video_launch::mpv_box_size`) or a player drawing into an area behind its window.
 fn note_the_crop_area(area: (i32, i32), client: (i32, i32), placed: Option<(i32, i32)>) {
     if area == client && placed.is_none_or(|placed| placed == client) {
         return;
@@ -3443,20 +3330,21 @@ fn note_the_crop_area(area: (i32, i32), client: (i32, i32), placed: Option<(i32,
     );
 }
 
-/// The numbers a crop was built from, as `note_the_crop_area` writes them (see there).
+/// Crop inputs logged by `note_the_crop_area`: `area`, source live `client`, optional `placed` client.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CropState {
     area: (i32, i32),
     client: (i32, i32),
     placed: Option<(i32, i32)>,
 }
-/// The one line that makes a hole visible at a glance: the host the Shell is drawing into (its own box
-/// and where it stands), the host client the pair was built from, the source's live client (`cli`), the
-/// client the crop was built from (`pic`) and the exact rectangles handed over. **`host` and `box`
-/// disagree only where something stands on the host's client** — a border, a frame style — which is a
-/// picture that cannot line up with its pin's box, and **`cli` and `pic` are one number by
-/// construction**, because the crop is built from the client the window has now: a source resized by
-/// something that is not this app is a line of its own (see `note_the_crop_area`).
+/// Trace one applied pair: `thumbnail update host WxH+X+Y box WxH dest WxH+X+Y cli WxH pic WxH
+/// src WxH+X+Y`.
+/// `host` = `window_box(host)` (`GetWindowRect`, includes non-client frame; falls back to `box`),
+/// `box` = host client (`GetClientRect`), `dest` = `shown.destination`, `cli` = `live` (fitted
+/// area from `the_pictures_area`, not the source's raw live client), `pic` = `shown.client`
+/// (`live.max(1)`, the area the crop was built from), `src` = `shown.source` rect or the whole
+/// `shown.client` at 0,0 when `shown.source` is `None`. `cli == pic` except for the min-1 clamp;
+/// external resizes separating source client from crop area go to `note_the_crop_area`.
 fn note_the_thumbnail_pair(host: HWND, client: (i32, i32), live: (i32, i32), shown: ThumbnailBox) {
     let (host_x, host_y, host_width, host_height) =
         unsafe { window_box(host) }.unwrap_or((0, 0, client.0, client.1));
@@ -3488,29 +3376,27 @@ fn note_the_thumbnail_pair(host: HWND, client: (i32, i32), live: (i32, i32), sho
     );
 }
 
-/// **A held frame: counted, not printed.** A tick that found the pair unchanged says almost nothing —
-/// the source's client is one number with the pair's, so the only thing a held line could carry is
-/// that the pin has not moved — and a run of 2,375 of them against 446 updates is 84% of the trace
-/// reading the same thing.
-/// So a held frame is counted, a **heartbeat** is written at most once a second while a pin lives (the
-/// frames of that second and whether any of them disagreed with the pair), and one **summary** line is
-/// written at each settle with every frame held since the last summary (`thumbnail held n=2375
-/// disagrees=0`). The updates are untouched: they are the measurement (see `note_the_thumbnail_pair`).
+/// Held-frame trace collapse: unchanged-pair frames are counted, not printed.
+/// WHY: 2,375 held frames vs 446 updates in one measured run = 84% of lines repeating one fact.
+///
+/// `a_frame` emits at most one heartbeat line per second (`thumbnail held heartbeat n=<frames>
+/// disagrees=<0|1>`); `a_summary` emits one line per settle (`thumbnail held n=<frames>
+/// disagrees=<0|1>`) summing every frame held since the last summary.
+/// Updates (`note_the_thumbnail_pair`) are never collapsed.
 #[derive(Default)]
 struct HeldFrames {
-    /// The instant the second being counted opened, and the frames counted in it. Nothing until the
-    /// first held frame, which opens the first second and prints nothing itself.
+    /// Instant the counted second opened (`None` until the first held frame, which opens it silently).
     heartbeat: Option<Instant>,
     in_the_second: u32,
-    /// The frames held since the last summary, and whether any of them found the source's window away
-    /// from the box the one placement asked for (see `note_the_crop_area`).
+    /// Frames held since the last summary; `disagrees` = any had source client != placed client (see `note_the_crop_area`).
     since_summary: u32,
     disagrees: bool,
 }
 
 impl HeldFrames {
-    /// Count one held frame, answering the heartbeat line where a whole second has passed since the
-    /// last one: at most one line a second, and nothing at all for the first second's opening frame.
+    /// Count one held frame (`in_the_second`, `since_summary`, `disagrees |= disagrees`). Returns the
+    /// heartbeat line once >= 1 s elapsed since `heartbeat` (resetting `heartbeat` and `in_the_second`);
+    /// `None` otherwise, including the frame that opens the second.
     fn a_frame(&mut self, now: Instant, disagrees: bool) -> Option<String> {
         self.in_the_second += 1;
         self.since_summary += 1;
@@ -3528,8 +3414,8 @@ impl HeldFrames {
         Some(line)
     }
 
-    /// The summary line a settle is owed: every frame held since the last summary, and whether any of
-    /// them disagreed with the pair. Nothing at all where no frame has been held since then.
+    /// Summary line for frames held since the last call (`thumbnail held n=... disagrees=...`),
+    /// resetting `since_summary` and `disagrees`; `None` when `since_summary == 0`.
     fn a_summary(&mut self) -> Option<String> {
         if self.since_summary == 0 {
             return None;
@@ -3544,10 +3430,9 @@ impl HeldFrames {
     }
 }
 
-/// Count one held frame, and write the heartbeat it is owed where a second of them has passed.
-///
-/// **Nothing is counted while the trace is off**: this is a trace's own bookkeeping rather than a fact
-/// about the pin, so a run without `RHP_PIN_TRACE` pays one read of a flag (see `pin_trace::asked`).
+/// Count one held frame and emit the heartbeat line if owed (`HeldFrames::a_frame`).
+/// CONTRACT: no-op unless `pin_trace::asked()` (`RHP_PIN_TRACE`); without trace pays one flag read
+/// and stores nothing. Locks `THUMBNAIL_TRACKING` only when trace is on.
 fn note_a_held_frame(disagrees: bool) {
     if !super::pin_trace::asked() {
         return;
@@ -3559,11 +3444,9 @@ fn note_a_held_frame(disagrees: bool) {
     }
 }
 
-/// Write the one summary line a settle is owed, and start counting again from it (see [`HeldFrames`]).
-///
-/// **The settle is a gesture's** — a drag's release and the capture lost under one are the two ends
-/// this road has — and a pin's teardown is the last of them: what a pin held before it went is still
-/// worth one line, and a pin's own life is a settle of its own.
+/// Emit the summary owed for held frames since the last settle, then restart counting (see
+/// `HeldFrames::a_summary`). Callers: drag release and capture loss (`pin_drag.rs`), pin host
+/// teardown (`pin_film_host.rs::take_down_the_pin_film_host`). Locks `THUMBNAIL_TRACKING`.
 pub(super) fn settle_the_held_frames() {
     if let Ok(mut tracking) = THUMBNAIL_TRACKING.lock() {
         if let Some(line) = tracking.held_frames.a_summary() {
@@ -3572,43 +3455,39 @@ pub(super) fn settle_the_held_frames() {
     }
 }
 
-/// How far a source may slide at an edge: the grid a moved position lands on, so that a slow drag
-/// towards a screen edge moves the source once every 64 px rather than on every frame.
+/// UNIT: 64 px. Slide grid for a moved source so a slow drag toward an edge moves it once per grid
+/// step, not every frame (`a_source_axis`, `the_sources_position`).
 const SOURCE_STEP: i32 = 64;
 
-/// Why a source's position was asked for: the two reasons a crop can need the source moved, and the
-/// word the trace writes for it (see `the_sources_position`).
+/// Why `the_sources_position` wants the source moved; trace phrases are in `keep_the_crop_on_the_screen`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SourceFit {
-    /// The crop left the work area and the source slides the shortest way back onto it.
+    /// Crop left the work area; source slides the shortest way back onto it (grid-rounded).
     Moved,
-    /// The crop is longer than the work area on an axis, so no position holds it whole and the source
-    /// is put where the crop starts with the work area instead.
+    /// Crop is longer than the work area on at least one axis (no position holds it whole); source pins to the work-area start on that axis.
     Cramped,
 }
 
-/// **Keep the rectangle the Shell actually samples on the screen, by moving the source and never
-/// resizing it.** The source is native-sized and does not follow the pin, so a pin at an edge or a
-/// corner of the desktop leaves its crop hanging off it — and DWM does not compose a source that is
-/// off the screen, which is black where the pin is (see the module note and the two placements it
-/// measured dead). A move cannot change the content the crop describes, because the crop is relative
-/// to the source's client and its shape is the box's; a resize could, which is why this only ever
-/// moves.
+/// Slide `source` (never resize) so the rectangle the Shell samples stays inside the work area of
+/// the monitor the pin is on (`displays::work_area_at` at the host's centre). `crop` is
+/// `shown.source` in source-client coords, or the whole `shown.client` when `shown.source` is `None`.
 ///
-/// **Nothing moves unless it has to.** The position asked for is the one the source already stands
-/// at, unless the crop at that position leaves the work area of the monitor the pin is on: an
-/// ordinary centred drag never asks for anything, and neither does a pin standing still. A move is
-/// posted, like every other call on a window of mpv's here, and it never carries a size: a moved
-/// source is a slid source, not a resized one.
+/// WHY: the source is native-sized and does not follow the pin; a crop hanging off-screen is black
+/// in the pin (DWM does not compose an off-screen source; see module note). Moving cannot change
+/// the crop's content (crop is relative to source client); resizing could, so `move_the_source`
+/// carries `SWP_NOSIZE` and posts via `SWP_ASYNCWINDOWPOS`.
 ///
-/// `a_re_point` is whether this frame is handing over a new pair: the one thing a crop that cannot
-/// be held on the screen is traced for, rather than on every tick it stays that way.
+/// CONTRACT: no move when `the_sources_position` is `None` (crop already inside work area; a
+/// centred drag and a still pin never ask). A cramped axis pins the source to the work-area start;
+/// if already there nothing moves and the `thumbnail source cannot hold the crop on screen` trace is
+/// written only when `a_re_point` (once per settle, not per tick). Any real move traces
+/// `thumbnail source moved ... ok <posted>` (`move_the_source` result).
 fn keep_the_crop_on_the_screen(host: HWND, source: HWND, shown: ThumbnailBox, a_re_point: bool) {
     let Some((at_x, at_y)) = (unsafe { client_origin(source) }) else {
         return;
     };
-    // The rectangle DWM samples, in the source's own client coordinates: the crop where there is one,
-    // and the whole client where a picture nothing has read hands it that (see `the_thumbnail_box`).
+    // Sampled rect in source-client coords: shown.source as (l,t,w,h), else whole shown.client (no
+    // aspect read; see `the_thumbnail_box`).
     let crop = shown.source.map_or(
         (0, 0, shown.client.0, shown.client.1),
         |(left, top, right, bottom)| (left, top, right - left, bottom - top),
@@ -3616,8 +3495,8 @@ fn keep_the_crop_on_the_screen(host: HWND, source: HWND, shown: ThumbnailBox, a_
     let Some((host_x, host_y, host_width, host_height)) = (unsafe { window_box(host) }) else {
         return;
     };
-    // **The monitor the pin is on** is the one its band's middle is on, which is the display the user
-    // is dragging the window across rather than whichever one a corner is nearest.
+    // Work area of the monitor containing the host's centre (not nearest corner): the display the user
+    // is dragging across.
     let work = displays::work_area_at(host_x + host_width / 2, host_y + host_height / 2);
     let Some(((to_x, to_y), fit)) = the_sources_position((at_x, at_y), crop, work.region()) else {
         return;
@@ -3629,8 +3508,8 @@ fn keep_the_crop_on_the_screen(host: HWND, source: HWND, shown: ThumbnailBox, a_
         SourceFit::Cramped => "the crop is longer than the work area on an axis",
     };
     if (to_x, to_y) == (at_x, at_y) {
-        // **A crop that cannot be held on the screen is said out loud** rather than left to draw black
-        // in silence, once per settle and not once per tick.
+        // Cramped with no move possible: trace once per re-point (`a_re_point`), not per tick, rather
+        // than drawing black silently.
         if fit == SourceFit::Cramped && a_re_point {
             note_pin_trace!(
                 "thumbnail source cannot hold the crop on screen at {},{}: {} (work {}x{}+{}+{})",
@@ -3662,11 +3541,11 @@ fn keep_the_crop_on_the_screen(host: HWND, source: HWND, shown: ThumbnailBox, a_
     );
 }
 
-/// The position the source must stand at for its sampled rectangle to be wholly on `work`, and why —
-/// or nothing at all where that rectangle is already there (see `keep_the_crop_on_the_screen`).
-///
-/// `crop` is the sampled rectangle in the source's own client coordinates, as left, top, width and
-/// height, and `work` the work area in screen coordinates. The size is never part of the answer.
+/// Position the source must stand at so its sampled rect is wholly inside `work`, and why — or
+/// `None` when already inside (see `keep_the_crop_on_the_screen`).
+/// UNIT: `crop` = sampled rect in source-client coords `(left, top, width, height)`; `work` =
+/// screen `ScreenRegion` `(left, top, right, bottom)`; `at` = current source client origin on screen.
+/// Returns the new client origin and `SourceFit`; source size is never returned.
 fn the_sources_position(
     at: (i32, i32),
     crop: SourceBox,
@@ -3689,15 +3568,12 @@ fn the_sources_position(
     ))
 }
 
-/// One axis of `the_sources_position`: where the source stood when the crop was inside the work area,
-/// the shortest slide back when it was not, and the work area's own start when the crop is longer than
-/// the work area and no position can hold it — with whether that is the case.
-///
-/// **The slide lands on a 64 px grid, away from the edge it was over**, which is what keeps a slow
-/// drag's many frames from each moving the source: a step of the drag that asks for the same side of
-/// the same grid is answered with the same position and moves nothing. Rounding towards the inside is
-/// what keeps a grid step from putting the crop back out of the work area, and the one case it cannot
-/// reach — a work area shorter than a grid step — is the bound itself.
+/// One axis of `the_sources_position` -> `(position, cramped)`.
+/// `at` = current origin coord, `crop = (offset, extent)` (extent >= 1), `work = (start, end)`.
+/// Inside `[start - offset, end - offset - extent]` -> `(at, false)`. `high < low` (crop longer than
+/// work) -> `(low, true)`. Else the shortest slide to `at.clamp(low, high)`, rounded down to a
+/// `SOURCE_STEP` (64) grid; a `low` bound not on the grid rounds up one step, then re-clamped to
+/// `[low, high]`. Same grid point across drag frames -> same position, no move.
 fn a_source_axis(at: i32, crop: (i32, i32), work: (i32, i32)) -> (i32, bool) {
     let (offset, extent) = (crop.0, crop.1.max(1));
     let low = work.0 - offset;
@@ -3706,8 +3582,8 @@ fn a_source_axis(at: i32, crop: (i32, i32), work: (i32, i32)) -> (i32, bool) {
         return (at, false);
     }
     if high < low {
-        // No position holds the whole crop: start it where the work area starts, so the pin draws from
-        // the picture's own beginning rather than from a band of desktop (the trace says so).
+        // No position holds the whole crop: align to `low` (work-area start) so the pin draws from the
+        // picture's start rather than a desktop band; caller traces the cramped case.
         return (low, true);
     }
     let wanted = at.clamp(low, high);
@@ -3720,10 +3596,9 @@ fn a_source_axis(at: i32, crop: (i32, i32), work: (i32, i32)) -> (i32, bool) {
     (rounded.clamp(low, high), false)
 }
 
-/// **The only call in this module that ever sizes the source.** One source per film is placed once,
-/// at the film's own size, and **never resized**: a resize gesture may move the box and the source's
-/// position, and nothing else (see `place_the_source` and the module note). The flags say so — no
-/// `SWP_NOSIZE` — and the only caller is the one placement.
+/// INVARIANT: the only call in this module that sizes the source (flags omit `SWP_NOSIZE`; posted
+/// with `SWP_ASYNCWINDOWPOS`). Caller: `place_the_source` only. One placement per film at the film's
+/// own size; never resized afterwards (module note).
 fn size_the_source(source: HWND, box_: SourceBox) -> bool {
     let (x, y, width, height) = box_;
     debug_assert!(
@@ -3744,9 +3619,9 @@ fn size_the_source(source: HWND, box_: SourceBox) -> bool {
     .is_ok()
 }
 
-/// **The only other call in this module that touches the source's geometry, and it cannot change a
-/// size**: `SWP_NOSIZE` is the whole of that promise. What a gesture does to the source is a slide
-/// back onto the screen, and a slide is not a resize (see `keep_the_crop_on_the_screen`).
+/// Slide `source` to client origin `at`; never resizes (`SWP_NOSIZE`) and never reorders. One of
+/// the three geometry calls (`size_the_source`, `move_the_source`, `lower_the_source`); called by
+/// `keep_the_crop_on_the_screen`.
 fn move_the_source(source: HWND, at: (i32, i32)) -> bool {
     unsafe {
         SetWindowPos(
@@ -3762,8 +3637,7 @@ fn move_the_source(source: HWND, at: (i32, i32)) -> bool {
     .is_ok()
 }
 
-/// Put the source at the bottom of the desktop's order without touching its geometry: a source that
-/// is behind the pin rather than merely layered at it (see `adopt_the_source`).
+/// Send the source to bottom z-order (`HWND_BOTTOM`, `SWP_NOMOVE | SWP_NOSIZE`, no activate); called by `adopt_the_source`.
 fn lower_the_source(source: HWND) {
     let _ = unsafe {
         SetWindowPos(
@@ -3778,20 +3652,20 @@ fn lower_the_source(source: HWND) {
     };
 }
 
-/// The corner of a window's client area, on the screen.
+/// Screen coords of `hwnd`'s client origin (`ClientToScreen`); `None` on failure.
 pub(super) unsafe fn client_origin(hwnd: HWND) -> Option<(i32, i32)> {
     let mut origin = POINT::default();
     (unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()).then_some((origin.x, origin.y))
 }
 
-/// The size of a window's client area, or nothing for a window that has gone.
+/// `hwnd` client size `(width, height)` via `GetClientRect`; `None` on failure.
 pub(super) unsafe fn client_size(hwnd: HWND) -> Option<(i32, i32)> {
     let mut client = RECT::default();
     (unsafe { GetClientRect(hwnd, &mut client) }.is_ok())
         .then_some((client.right - client.left, client.bottom - client.top))
 }
 
-/// A window's whole box, as the `SetWindowPos` that places it names: origin, width and height.
+/// `hwnd` window rect `(x, y, width, height)` via `GetWindowRect` (includes non-client frame); `None` on failure.
 unsafe fn window_box(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rect = RECT::default();
     (unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()).then_some((
@@ -3807,9 +3681,10 @@ mod tests {
     use super::super::tests::the_room_to_itself;
     use super::*;
 
-    /// **A captured frame is gated on the same grid the pin is measured with, and a dark scene passes
-    /// it while an empty surface does not** — the gate that keeps a `dc` capture from painting the black
-    /// band it exists to prevent (see `the_frames_lit_share`).
+    /// Gate on `the_frames_lit_share` (inner-half `still_probe::GRID` 16x16 grid,
+    /// `THE_DC_STILL_MIN_LIT_SHARE` = 2%) that keeps a `dc` capture from painting the black band it
+    /// exists to prevent: all-zero frame -> 0 and rejected; dark frame(4) -> 100 and passes; one lit
+    /// pixel -> 0; zero-size frame -> 0. Also checks FNV-1a checksum equality/inequality.
     #[test]
     fn a_captured_frame_is_a_picture_or_it_is_not_painted() {
         let (width, height) = (64u32, 64u32);
@@ -3832,7 +3707,7 @@ mod tests {
             "a genuinely dark scene is small numbers rather than zeros, so it passes the gate"
         );
 
-        // **One bright point is not a picture**: the grid is a fraction for exactly this reason.
+        // One bright pixel is not a picture: the inner-half 16x16 grid smooths it below 2%.
         let mut speck = frame(0);
         speck[32 * 64 * 4 + 32 * 4] = 0xFF;
         assert!(
@@ -3845,7 +3720,7 @@ mod tests {
             "and a frame that is not a frame has no share at all"
         );
 
-        // The checksum is the number a run compares against a frame decoded at the same second.
+        // FNV-1a checksum: a run compares a dump against a frame decoded at the same second.
         assert_ne!(
             the_frames_checksum(&frame(0)),
             the_frames_checksum(&frame(4)),
@@ -3858,12 +3733,11 @@ mod tests {
         );
     }
 
-    /// **A model's picture is answered by its viewer's own loading report, and by nothing else.**
-    /// Four questions, and every one of them is a frame the user would otherwise have seen: a source
-    /// with no report at all — a film's player, or none — is the pixel road it always was; a viewer
-    /// that reports but has not reached `100%` has drawn nothing, however lit its backdrop is; a
-    /// `100%` whose grace has not run is still nothing; and a `100%` whose grace has run from the
-    /// marker **and** from the placement is the scene (see `a_models_loading`).
+    /// `a_models_loading` contract: `None` report -> `Unreported` (pixels decide); with a marker ->
+    /// `Loaded` only once both marker and placement are `MODEL_LOAD_GRACE` (100 ms) old, else
+    /// `Waiting`; without a marker -> `Unreported` when `ended` or waited >= `MODEL_REPORT_WAIT`
+    /// (unreported) / `MODEL_LOAD_CAP` (reported), else `Waiting`. Also asserts
+    /// `MODEL_LOAD_CAP < VIDEO_START_WAIT_SECS`.
     #[test]
     fn a_models_picture_is_its_viewers_loading_report() {
         let begun = Instant::now();
@@ -3984,9 +3858,8 @@ mod tests {
         );
     }
 
-    /// **A step re-points the registration only where the host's box or the source's client changed**:
-    /// the film's shape is the pin's constant and the client is the window's own, so a pair is a
-    /// function of the box and that client (see `settle_the_registration` and `the_thumbnail_box`).
+    /// `the_registration_wants`: same `shown` -> false; different host box (even 1 px) or source
+    /// client -> true; `registration == 0` -> true (see `settle_the_registration`, `the_thumbnail_box`).
     #[test]
     fn a_step_re_points_a_registration_only_where_the_box_changed() {
         let client = (1000, 560);
@@ -4033,11 +3906,10 @@ mod tests {
         );
     }
 
-    /// **A source something else resized is cropped where its player draws it, and a pair built for the
-    /// placed client is the corner of it**: mpv adopts the rectangle Windows suggests on a display change,
-    /// so the doubled client is the same film twice as large — while the placed client's crop samples
-    /// the top-left quarter of that surface, which is the pin that reads as zoomed in (see
-    /// `settle_the_registration` and `note_the_crop_area`).
+    /// An externally resized source (mpv adopting Windows' `WM_DPICHANGED` rect; see
+    /// `video_launch::mpv_box_size`) is cropped by its new client: `the_thumbnail_box` with a
+    /// 3840x2160 client yields `client=(3840,2160)` and the whole surface as crop; the placed
+    /// 1920x1080 crop is then only the top-left quarter (reads as zoomed in).
     #[test]
     fn a_resized_source_is_cropped_by_the_client_it_has_now() {
         let box_ = (1920, 1080);
@@ -4061,10 +3933,9 @@ mod tests {
         );
     }
 
-    /// **No pair of shapes can leave a bar**: the destination is the host's whole client and the source is
-    /// the part of the picture that has that client's shape, so the Shell fills the box from edge to edge
-    /// whatever the two shapes are — which is what the containing road could not say, and what the flash
-    /// at each end of a drag was (see `the_thumbnail_box`).
+    /// For shapes incl. `None`, 0, 1, NaN and boxes 1x1..3840x2160: `a_picture_fitted_to` +
+    /// `the_crop_filling` keeps the crop inside the picture; `the_thumbnail_box` destination is always
+    /// `(0, 0, box)` so no bar can remain (see `the_thumbnail_box`).
     #[test]
     fn the_box_is_filled_and_no_pair_of_shapes_can_leave_a_bar() {
         let shapes = [
@@ -4112,10 +3983,9 @@ mod tests {
         }
     }
 
-    /// **The invariant the Shell is owed, over every shape pair a broadcast or a probe can produce**:
-    /// the destination is the box and the crop is a non-empty rectangle inside the window it was fitted
-    /// into, for every client, cached aspect and box aspect — including a shape that is nothing, a
-    /// nonsense one, and a client of one pixel (see `ThumbnailBox::checked`).
+    /// `ThumbnailBox::checked` invariant over clients x shapes x boxes: destination == box;
+    /// `source` is `None` only when `aspect` is `None`, else a non-empty rect inside `client`. Covers
+    /// `None`, 0, -1, NaN, INFINITY and 1-px clients (see `ThumbnailBox::checked`).
     #[test]
     fn every_pair_is_a_non_empty_crop_inside_the_window_it_was_fitted_into() {
         let shapes = [
@@ -4181,10 +4051,9 @@ mod tests {
         }
     }
 
-    /// **A held frame prints nothing on its own, and a second of standing still prints exactly one
-    /// line.** The trace's own collapse, asked of the counter rather than of a run: a step that finds
-    /// the pair unchanged opens the second and says nothing, a whole second of them is one heartbeat,
-    /// and the frames are all still summed for the settle (see `HeldFrames`).
+    /// `HeldFrames` collapse: frame 0 opens the second silently; +999 ms silent; +1000 ms emits
+    /// `heartbeat n=3 disagrees=0`; next second emits `n=2 disagrees=1`; `a_summary` sums all 5 held
+    /// frames (`n=5 disagrees=1`), then returns `None`.
     #[test]
     fn a_held_frame_prints_nothing_and_a_second_of_standing_still_prints_one_line() {
         let mut held = HeldFrames::default();
@@ -4229,8 +4098,7 @@ mod tests {
         );
     }
 
-    /// The crop the pair would hand the Shell, as the rectangle DWM samples in the source's own
-    /// client: the crop where there is one, and the whole client where there is not.
+    /// DWM-sampled crop for `(box_, client, aspect)` as `(left, top, width, height)` in source client: `shown.source`, else whole `shown.client`.
     fn a_crop_of(box_: (i32, i32), client: (i32, i32), aspect: Option<f64>) -> SourceBox {
         let shown = the_thumbnail_box(box_, client, aspect);
         shown.source.map_or(
@@ -4239,8 +4107,7 @@ mod tests {
         )
     }
 
-    /// The rectangle the Shell actually samples, on the screen: where the source stands plus the crop
-    /// inside its client.
+    /// Screen rect `(left, top, right, bottom)` = source origin `at` + crop inside its client.
     fn a_sampled_rect(at: (i32, i32), crop: SourceBox) -> ScreenRegion {
         (
             at.0 + crop.0,
@@ -4250,9 +4117,9 @@ mod tests {
         )
     }
 
-    /// **A pin flush with any edge or corner of the desktop has its crop slid back onto the work
-    /// area**, and the same on a monitor left of the primary one whose work area does not start at
-    /// zero — the two shapes a screen edge comes in (see `the_sources_position`).
+    /// `the_sources_position` + `a_sampled_rect`: pins flush with left/centre/right x top/centre/bottom
+    /// on both `(0,0,1920,1080)` and a left-of-primary work area `(-1920,0,0,1040)` end with their crop
+    /// inside the work area.
     #[test]
     fn a_crop_at_any_edge_or_corner_ends_up_inside_the_work_area() {
         let film = (1280, 720);
@@ -4263,7 +4130,7 @@ mod tests {
             let ys = [work.1, (work.1 + work.3 - box_.1) / 2, work.3 - box_.1];
             for x in xs {
                 for y in ys {
-                    // The source was adopted at the pin's own corner, which is the box's.
+                    // Source adopted at the pin's corner = the box's origin.
                     let at = (x, y);
                     let (to, _) =
                         the_sources_position(at, crop, work).unwrap_or((at, SourceFit::Moved));
@@ -4280,10 +4147,9 @@ mod tests {
         }
     }
 
-    /// **A centred drag asks the source for no position at all.** The source stands centred on the
-    /// desktop with its whole picture inside the work area, and every box a drag passes through crops
-    /// inside that picture — so nothing the hand does to the pin's shape moves the source (see
-    /// `keep_the_crop_on_the_screen`).
+    /// A 1280x720 source at `(320,180)` (centred in work `(0,0,1920,1080)`) asks no position
+    /// (`the_sources_position` -> `None`) for every box from 640x360 to 2263x1274: a centred drag
+    /// never moves the source (see `keep_the_crop_on_the_screen`).
     #[test]
     fn a_centred_drag_asks_the_source_for_no_position() {
         let film = (1280, 720);
@@ -4307,9 +4173,8 @@ mod tests {
         }
     }
 
-    /// **A move lands on the grid, and a source that has been moved is a source that stays put**: the
-    /// position asked for is inside the work area, and the next frame at that same position asks for
-    /// nothing — which is what keeps a slow drag at an edge from moving the source on every frame.
+    /// `the_sources_position`: a slid axis lands on the `SOURCE_STEP` (64) grid, the moved crop is
+    /// inside the work area, and re-asking from the moved position returns `None` (stable).
     #[test]
     fn a_move_lands_on_the_grid_and_is_then_stable() {
         let work = (0, 0, 1920, 1080);
@@ -4342,9 +4207,9 @@ mod tests {
         }
     }
 
-    /// **A crop longer than the work area cannot be held inside it, and the trace is told so rather
-    /// than the pin drawing black in silence**: the source is put where the crop starts with the work
-    /// area, and the axis that does fit is still slid onto it (a 4K film on a smaller desktop).
+    /// Crop longer than work: `the_sources_position` returns `(low, SourceFit::Cramped)` on that axis,
+    /// even when already there (so `keep_the_crop_on_the_screen` can trace it); the fitting axis is
+    /// still slid inside the work area.
     #[test]
     fn a_crop_longer_than_the_work_area_is_cramped_and_says_so() {
         let work = (0, 0, 1920, 1040);
@@ -4372,9 +4237,8 @@ mod tests {
         );
     }
 
-    /// **A second placement is refused out loud and counted**, so no road can reach one silently:
-    /// the trace says `source re-placed`, and the seam a test reads counts it (see
-    /// `place_the_source`).
+    /// Second `place_the_source` with an existing `SourceShape` returns `None` and increments
+    /// `the_source_replacements()` (test seam for the `source re-placed` trace).
     #[test]
     fn a_second_placement_is_refused_out_loud_and_counted() {
         let _room = the_room_to_itself();
@@ -4404,8 +4268,7 @@ mod tests {
         clear_the_source_placements();
     }
 
-    /// The registration is nobody's where none was taken: a thumbnail record with no pair stands in no
-    /// host, which is what a host that has not been pointed at yet reads as.
+    /// `Thumbnail::NOTHING` has `registration == 0`, `host == 0`, `shown == None`.
     #[test]
     fn nothing_stands_in_a_host_until_a_pair_is_handed_over() {
         assert_eq!(Thumbnail::NOTHING.registration, 0);
@@ -4413,16 +4276,16 @@ mod tests {
         assert_eq!(Thumbnail::NOTHING.shown, None);
     }
 
-    /// **A film adopted after another is never cropped by the shape the last one left.** A shape is the
-    /// one placement of one source window in one player (see `SourceShape`), and the record out of
-    /// which a pair is built is invalidated with the film: a left-over shape is given up before any
-    /// frame of the next film is built, so that film's first frames are either its own shape or no
-    /// crop at all — never the previous film's crop.
+    /// INVARIANT: a film adopted after another is never cropped by the old film's shape.
+    /// `forget_the_shape_of_another_film` drops a shape whose `source != drawn` (B's first frame has
+    /// no crop; destination stays whole box); `the_one_placement` for B uses B's `1920x1080` size;
+    /// B's box crop is 16:9 from B's own aspect; `note_the_source` with nothing standing resets the
+    /// record.
     #[test]
     fn a_film_adopted_after_another_is_never_cropped_by_the_old_films_shape() {
         let _room = the_room_to_itself();
 
-        // Film A: a 2.39:1 picture placed once at its own size.
+        // Film A: 2595x1460, aspect 2595/1460 (about 16:9).
         let a = SourceShape {
             source: 0xA1,
             process: 0xAA,
@@ -4430,11 +4293,11 @@ mod tests {
             aspect: Some(2595.0 / 1460.0),
         };
 
-        // Film B is the next player's window, and its own size has not been read yet.
+        // Film B: next player's window; size not read yet.
         SOURCE.store(0xB2, Ordering::SeqCst);
         SOURCE_PROCESS.store(0xBB, Ordering::SeqCst);
 
-        // A record left as it was has no claim on B's frames: it is given up where they are built.
+        // Leftover record has no claim on B: dropped when frames are built.
         let mut held = Thumbnail {
             host: 0x2000,
             registration: 0,
@@ -4459,7 +4322,7 @@ mod tests {
             "and the whole box is still what B is drawn in"
         );
 
-        // When B's own size is known, the one placement is B's own and the crop is B's shape.
+        // B's size known: placement is B's own and crop is B's 16:9 shape.
         let b_size = (1920, 1080);
         assert_eq!(
             the_one_placement(None, Some((0, 0)), Some(b_size), (3440, 1440)),
@@ -4482,7 +4345,7 @@ mod tests {
             "B is cropped by B's 16:9 picture, not by A's 2.39 one: {crop_aspect}"
         );
 
-        // And the adoption of B resets the record it is made into, whatever the last film left.
+        // Adoption with nothing standing resets the record regardless of the last film's shape.
         if let Ok(mut recorded) = THUMBNAIL.lock() {
             recorded.source = Some(a);
         }
@@ -4498,10 +4361,9 @@ mod tests {
         forget_the_thumbnail();
     }
 
-    /// **A probe measures the film the player was begun for and no other.** The pin's file is the
-    /// outgoing one for the moment a step's source is adopted, and a probe read without the player
-    /// beside it would place the incoming film at the outgoing film's size and shape — the previous
-    /// film's shape cropping the next one's first frames (see `the_films_own_size`).
+    /// `the_films_own_size`: answers the cached probed geometry only for the pid recorded with that
+    /// path (`hover_film_host::note_hover_film_host_player`); another pid gets `None`, so a step's
+    /// outgoing film size can never place the incoming film (see `the_films_own_size`).
     #[test]
     fn a_probe_answers_only_for_the_film_the_player_was_begun_for() {
         let _room = the_room_to_itself();
@@ -4546,12 +4408,11 @@ mod tests {
         video_geometry_cache().remove(&key);
     }
 
-    /// **A film kept for a host is born at the box its one placement will ask it for**, so that
-    /// nothing of the source is resized under the Shell after its first frame: the film's own size as
-    /// the probe measured it, scaled into the work area exactly as that placement scales it (see
-    /// `the_box_a_source_is_born_at`). A film drawn over the preview is born at the preview's box, and
-    /// one nothing measured at the box it was launched at — the road that watches the player's own
-    /// answer places that one (see `place_the_source_when_the_player_answers`).
+    /// `the_box_a_source_is_born_at`: with `behind_the_host` true and probe geometry measured,
+    /// returns the size `the_one_placement` asks for (film size scaled whole into
+    /// `the_largest_source_box_at` at box centre, never past it, aspect preserved);
+    /// `behind_the_host == false` or `Unmeasurable` -> the drawn box `(w, h)`.
+    /// WHY: source is born at the box it will be placed at, so it never resizes under the Shell.
     #[test]
     fn a_source_kept_for_a_host_is_born_at_the_box_its_one_placement_asks() {
         let _room = the_room_to_itself();
@@ -4576,7 +4437,7 @@ mod tests {
                 subtitle_extraction_failed: false,
             })
         };
-        // The box the film is drawn in, and the largest source its display can show.
+        // drawn_in = box the film is drawn in; largest = display's largest source box.
         let drawn_in = (1200, 300, 1400, 800);
         let largest = the_largest_source_box_at((1200 + 700, 300 + 400));
 
@@ -4590,9 +4451,8 @@ mod tests {
             "the box the player is born at is the box its one placement will ask it for"
         );
 
-        // **The film's own shape survives the clamp**: a film bigger than the work area is scaled down
-        // whole rather than squeezed on one axis, which is what leaves a picture smaller than the
-        // window it is drawn in (see `the_one_placement`).
+        // Clamp preserves the film's aspect: an oversized film is scaled down whole (never squeezed on
+        // one axis); one axis hits the work-area bound (see `the_one_placement`).
         video_geometry_cache().insert(key.clone(), measured(7680, 4320));
         let (width, height) = the_box_a_source_is_born_at(&path, true, drawn_in);
         assert!(
@@ -4608,8 +4468,7 @@ mod tests {
             "a 16:9 film is born 16:9, whatever box it is clamped into: {width}x{height}"
         );
 
-        // Nothing widened where nothing is placed: a film drawn over the preview is the box it is
-        // drawn in, and so is one the probe could not measure.
+        // Nothing widened when nothing is placed: over-preview film and unmeasured film use drawn box.
         assert_eq!(
             the_box_a_source_is_born_at(&path, false, drawn_in),
             (drawn_in.2, drawn_in.3),
@@ -4625,10 +4484,10 @@ mod tests {
         video_geometry_cache().remove(&key);
     }
 
-    /// **A film neither the player nor the probe answers for is placed once at the largest box the road
-    /// can justify**, and the road gives the player a bounded wait to answer in before it does: a first
-    /// ask at once, one per `LATE_NATIVE_EVERY` after it, and the placement at the end of
-    /// `LATE_NATIVE_WAIT`. A film still waiting is placed at nothing at all.
+    /// `NativeSize::box_size`/`aspect`: `Known`/`Late` -> film size, aspect = w/h; `Unobtainable` ->
+    /// `(fallback, fallback)` and `None` aspect; `NotYet` -> `None`. `a_late_placement_is_due`: true
+    /// when `waited >= LATE_NATIVE_WAIT` or no ask yet, else only when `since_the_last_ask >=
+    /// LATE_NATIVE_EVERY`.
     #[test]
     fn a_film_with_no_answer_is_placed_at_the_largest_box_after_its_wait() {
         assert_eq!(
@@ -4680,10 +4539,9 @@ mod tests {
         );
     }
 
-    /// **The invisibility knob, and the style it is the whole of.** It is on unless it says exactly `0`;
-    /// on, the source wears `WS_EX_LAYERED` beside the three bits this road always asserts and keeps the
-    /// app-window and topmost bits off; off, the layered bit is not on it at all (see
-    /// `source_is_invisible_from` and `source_ex_style`).
+    /// `source_is_invisible_from`: only `Some("0")` is off; `None`, empty, `"1"` and `"off"` are on.
+    /// `source_ex_style`: always TOOLWINDOW|NOACTIVATE|TRANSPARENT, clears APPWINDOW|TOPMOST; sets
+    /// LAYERED iff invisible (clears it otherwise).
     #[test]
     fn the_invisible_knob_is_on_unless_it_says_zero_and_is_the_layered_bit() {
         assert_eq!(INVISIBLE_VARIABLE, "RHP_THUMBNAIL_INVISIBLE");
@@ -4738,8 +4596,7 @@ mod tests {
         );
     }
 
-    /// The invisible road is stood in by a test, and is the default where nothing is stood in (see
-    /// `the_source_is_invisible`).
+    /// Default `the_source_is_invisible()` is true; `stand_the_invisible_road_in(false)` flips it per thread.
     #[test]
     fn a_test_stands_the_invisible_road_it_is_about_in() {
         assert!(the_source_is_invisible());
@@ -4748,12 +4605,9 @@ mod tests {
         stand_the_invisible_road_in(true);
     }
 
-    /// **The crop is fitted into the area the player says it is drawing, not into the window's client**:
-    /// a player whose output is a size behind the window it draws in — the window system hands an mpv a
-    /// rectangle of its own on a display of another scale, and its video output stays configured for the
-    /// one before it — draws the film into the top-left of that client, and a crop fitted into the client
-    /// is the film's pixels in a field of black (see `the_pictures_area`). A player that answers nothing
-    /// is its client, and an answer the window has grown past is clamped into it.
+    /// `the_pictures_area`: reported `osd-dimensions` 1280x720 wins over client 2560x1440; one read
+    /// per (source, process, client); an answer equal to the client stays; an answer larger than the
+    /// client is clamped into it (1920x1080 -> 1024x576); no answer (`None`) or another pid -> client.
     #[test]
     fn a_crop_is_fitted_into_the_area_the_player_says_it_draws() {
         let _room = the_room_to_itself();
@@ -4763,8 +4617,7 @@ mod tests {
         mpv_ipc::clear_reads();
         forget_the_pictures_area();
 
-        // The window is 2560x1440 and the output is configured for 1280x720 of it: the film is that
-        // quarter of the surface, and it is what the crop is fitted into.
+        // Client 2560x1440, output configured 1280x720: the area is that quarter.
         let client = (2560, 1440);
         mpv_ipc::answer_a_read(
             pid,
@@ -4780,8 +4633,7 @@ mod tests {
             "asked once for one client, and never on a frame"
         );
 
-        // The same client again is the answer already standing, and one more ask is a pipe read a frame
-        // would be paying for.
+        // Same client again: cached answer returned; no second pipe read.
         assert_eq!(the_pictures_area(source, pid, client), (1280, 720));
         assert_eq!(
             mpv_ipc::noted_reads().len(),
@@ -4789,8 +4641,7 @@ mod tests {
             "one read, not one per frame"
         );
 
-        // A player whose output has caught up with its window: the area is the client, so the crop is
-        // the film's shape fitted into it, exactly as it was before this question existed.
+        // Output caught up with window: area == client -> whole client area.
         mpv_ipc::answer_a_read(
             pid,
             "osd-dimensions",
@@ -4800,11 +4651,10 @@ mod tests {
         );
         assert_eq!(the_pictures_area(source, pid, (1920, 1080)), (1920, 1080));
 
-        // **An area the window has grown past is clamped into the client**: a source rect is a rect of
-        // the surface the Shell samples, and one it does not have is never asked for.
+        // INVARIANT: output area > client is clamped into client (never sample past the surface).
         assert_eq!(the_pictures_area(source, pid, (1024, 576)), (1024, 576));
 
-        // And where the player answers nothing at all, the client is the area.
+        // Unanswered read (None) falls back to the client.
         assert_eq!(the_pictures_area(source, pid + 1, client), client);
         mpv_ipc::answer_a_read(pid, "osd-dimensions", None);
         forget_the_pictures_area();
@@ -4815,11 +4665,10 @@ mod tests {
         forget_the_pictures_area();
     }
 
-    /// **A crop is fitted into the area the player says it drew, and a player that says the size of
-    /// the display it left is asked again**: a pin carried across a display of another scale is a source
-    /// whose client the window system rescaled at once and whose video output is still the size it was
-    /// configured for, so the first answer is half the film's width and height — the pin that reads as
-    /// zoomed in (see `the_pictures_area`).
+    /// DPI carry: client doubles to 3840x2160 while the first `osd-dimensions` answer is 1920x1080 ->
+    /// area is 1920x1080 and `a_picture_is_owed_its_answer()` is true; another pass within
+    /// `PICTURE_AREA_EVERY` does not re-read; after sleeping `PICTURE_AREA_EVERY` and a caught-up
+    /// answer, area == client and nothing is owed.
     #[test]
     fn a_carried_source_is_asked_again_until_its_player_catches_up() {
         let _room = the_room_to_itself();
@@ -4832,23 +4681,21 @@ mod tests {
         let carried = (3840, 2160);
         let left = r#"{"w":1920,"h":1080,"aspect":1.777778}"#;
         let caught_up = r#"{"w":3840,"h":2160,"aspect":1.777778}"#;
-        // The window system's rectangle is taken at once and the output is not: the answer at the
-        // instant of the carry is the display the window came from.
+        // Output has not followed the window yet: first answer is the old display.
         mpv_ipc::answer_a_read(pid, "osd-dimensions", Some(left));
         assert_eq!(the_pictures_area(source, pid, carried), (1920, 1080));
         assert!(
             a_picture_is_owed_its_answer(),
             "a size behind its client is an answer the road is still owed"
         );
-        // A pass within the pace is not a second read, however often the monitor runs.
+        // Within PICTURE_AREA_EVERY: no second read.
         assert_eq!(the_pictures_area(source, pid, carried), (1920, 1080));
         assert_eq!(
             mpv_ipc::noted_reads().len(),
             1,
             "one read per pace, not one per pass"
         );
-        // The answer the player gives when its output has caught up is the client, and the crop is the
-        // film's own shape fitted into it rather than the top-left quarter of the surface.
+        // Output caught up: reported area is the client and no answer is owed.
         mpv_ipc::answer_a_read(pid, "osd-dimensions", Some(caught_up));
         std::thread::sleep(PICTURE_AREA_EVERY);
         assert_eq!(the_pictures_area(source, pid, carried), carried);
@@ -4862,9 +4709,9 @@ mod tests {
         forget_the_pictures_area();
     }
 
-    /// **The film's own size is one read of the player's `video-params`**: `dw`/`dh` are the picture's
-    /// own size and `w`/`h` the coded one, which is the fallback for a player that writes only those;
-    /// and a player this app does not hold is not asked at all (see `the_players_picture_size`).
+    /// `the_players_picture_size`: one `video-params` read; `dw`/`dh` else `w`/`h`; `rotate` 90/270
+    /// (mod 180 == 90) swaps to the drawn shape; non-positive/missing fields -> `None`; pid 0 ->
+    /// `None` without a read.
     #[test]
     fn the_picture_size_is_one_read_of_the_video_params_node() {
         let _room = the_room_to_itself();
@@ -4872,8 +4719,7 @@ mod tests {
         mpv_ipc::remember_pipe(pid, "rhp-test-picture-size", false);
         mpv_ipc::clear_reads();
 
-        // An anamorphically coded film: the display size is what a source is placed at, because that is
-        // the shape the player would draw it in.
+        // Anamorphic: dw/dh (1920x1080) wins over coded w/h (1440x1080).
         mpv_ipc::answer_a_read(
             pid,
             "video-params",
@@ -4895,7 +4741,7 @@ mod tests {
             "a player that writes no display size is read at its coded one"
         );
 
-        // A phone's film: the frame is stored landscape and drawn portrait.
+        // rotate 90: drawn portrait -> (1080,1920).
         mpv_ipc::answer_a_read(
             pid,
             "video-params",
@@ -4925,9 +4771,8 @@ mod tests {
         mpv_ipc::clear_reads();
     }
 
-    /// **A film nobody has sized yet is waited for, and nothing is placed on a guess**: adoption asks
-    /// the player a bounded number of times and then takes the probe's own measurement of the same film
-    /// (see `the_films_native_size`).
+    /// `the_films_native_size`: with a player that never answers, falls back to `the_films_own_size`
+    /// after exactly `NATIVE_SIZE_ASKS` (4) reads; `the_one_placement` with `native = None` -> `None`.
     #[test]
     fn a_film_that_is_not_yet_sized_is_waited_for_and_not_guessed() {
         let _room = the_room_to_itself();
@@ -4956,11 +4801,9 @@ mod tests {
         mpv_ipc::clear_reads();
     }
 
-    /// **The one placement: the film's own size at the pin's corner, scaled down to what the window system
-    /// will take and never reshaped — and nothing at all the second time.** A press, a drag, a release, a settle, a
-    /// maximize and a zoom all arrive here with a source that has been placed, and every one of them is
-    /// answered with nothing: what the crop is cut from is a constant for the pin's life (see
-    /// `place_the_source`).
+    /// `the_one_placement`: film size at host corner; `None` when already placed, no host origin, or
+    /// native size unknown; oversized film scaled whole into `largest` (8192x4608 -> 2560x1440);
+    /// zero native -> `(1, 1)` minimum.
     #[test]
     fn a_source_takes_one_placement_and_never_a_second_one() {
         let native = Some((1920, 1080));
@@ -5007,10 +4850,8 @@ mod tests {
         );
     }
 
-    /// **A picture is fitted into a client of another shape and centred in it, and the box a pin draws it
-    /// in is filled by cropping that picture instead**: 16:9 in a 4:3 client is 60 px of letterbox above
-    /// and below, 16:9 in a wider one is pillars either side, and a client of the picture's own shape is
-    /// the picture whole (see `a_picture_fitted_to`, which is the picture's rectangle and not the box's).
+    /// `a_picture_fitted_to` fits 16:9 and centres: in 640x480 -> (0,60,640,360); in 2100x900 ->
+    /// (250,0,1600,900); in its own 1920x1080 -> whole client. (Picture rect, not the box's crop.)
     #[test]
     fn a_picture_is_fitted_into_its_client_and_centred() {
         let wide = Some(16.0 / 9.0);
@@ -5024,14 +4865,13 @@ mod tests {
         );
     }
 
-    /// **A crop fills the box, so the picture gives up the side the box's shape does not want**: a picture
-    /// wider than the box loses its sides, one no wider loses its top and bottom, a box of the picture's
-    /// own shape loses nothing, and the strip the rounding could not split in two is one pixel of crop
-    /// rather than a bar (see `the_crop_filling`).
+    /// `the_crop_filling`: wider picture keeps height and loses sides (3200x1000 in 1600x1000 ->
+    /// 800,0,1600,1000; in 800x1000 -> 1200,0,800,1000); taller keeps width and loses top/bottom;
+    /// same shape -> whole picture, `clamped` false; odd rounding stays inside the picture; 1px box
+    /// -> largest square; box larger than picture on either axis -> whole picture, `clamped` true.
     #[test]
     fn a_crop_fills_the_box_whatever_shape_the_box_is() {
-        // Picture wider than the box: 3200x1000 kept whole down, cropped across to 1600x1000 in a
-        // 1600x1000 box, and to 800x1000 in a 800x1000 one.
+        // Picture wider than box: keep height, crop sides.
         assert_eq!(
             the_crop_filling((0, 0, 3200, 1000), (1600, 1000)).0,
             (800, 0, 1600, 1000)
@@ -5040,32 +4880,31 @@ mod tests {
             the_crop_filling((0, 0, 3200, 1000), (800, 1000)).0,
             (1200, 0, 800, 1000)
         );
-        // No wider than the box: the width is kept and the top and bottom go.
+        // Picture no wider than box: keep width, crop top/bottom.
         assert_eq!(
             the_crop_filling((0, 0, 1000, 4000), (1000, 1000)).0,
             (0, 1500, 1000, 1000)
         );
-        // A box the picture's own shape is the picture whole, and says so.
+        // Same shape: whole picture, clamped=false.
         assert_eq!(
             the_crop_filling((311, 0, 2595, 1460), (2595, 1460)),
             ((311, 0, 2595, 1460), false),
             "nothing is cropped where the two shapes agree"
         );
-        // A crop is centred in the picture, wherever the picture stands in the client.
+        // Crop centred on picture (left offset 311 kept; odd rounding height 1453).
         assert_eq!(
             the_crop_filling((311, 0, 2595, 1460), (1000, 560)).0,
             (311, 3, 2595, 1453),
             "the odd pixel of the rounding is the picture's own and never a bar"
         );
-        // A box of one pixel is the picture's largest square, and never nothing.
+        // 1px box -> largest square, never empty.
         assert_eq!(
             the_crop_filling((0, 0, 1440, 1080), (1, 1)).0,
             (180, 0, 1080, 1080)
         );
         assert_eq!(the_crop_filling((0, 0, 1, 4000), (1, 1)).0, (0, 1999, 1, 1));
-        // **A box larger than the picture on either axis is the picture whole**, upscaled by the Shell,
-        // and the trace says so: cropping a picture that is already being magnified only throws pixels
-        // away, and the destination is the box whatever the crop is, so there is no bar either way.
+        // Box larger than picture on either axis -> whole picture, clamped=true (Shell upscales; cropping
+        // an already-magnified picture only discards pixels, and destination is the box either way).
         for box_ in [(4000, 1), (1920, 1080), (1921, 1080), (5, 100), (4, 101)] {
             let ((left, top, width, height), upscaled) = the_crop_filling((0, 0, 4, 100), box_);
             assert_eq!(
@@ -5080,39 +4919,36 @@ mod tests {
         }
     }
 
-    /// **A still a relaunch paints is cut by the box's own shape, exactly as the registration's crop is**:
-    /// the film fitted into the source's client and then the rectangle of it that has the host's shape, so
-    /// the cover the user sees is the frame that was just on screen and not a second guess at its shape
-    /// (see `the_pictures_crop`).
+    /// `the_pictures_crop` (relaunch still): film fitted into source client then cropped to box shape —
+    /// 1920x1080 16:9 frame in 400x400 -> (420,0,1080,1080); in 320x240 -> (240,0,1440,1080); 4:3 film
+    /// (aspect 0.75) in 1920x1080 client, 400x400 box -> (555,135,810,810).
     #[test]
     fn a_captured_still_is_cropped_by_the_boxs_shape() {
         let wide = Some(16.0 / 9.0);
-        // A 1920x1080 frame on a square band: the height is kept and the sides go, centred.
+        // 1920x1080 frame in 400x400 box: keep height, crop sides, centre.
         assert_eq!(
             the_pictures_crop((1920, 1080), (400, 400), wide).0,
             (420, 0, 1080, 1080)
         );
-        // The same frame on the 320x240 band a pin is built at: the largest 4:3 rectangle of it.
+        // Same frame in 320x240 (4:3) box: largest 4:3 rect.
         assert_eq!(
             the_pictures_crop((1920, 1080), (320, 240), wide).0,
             (240, 0, 1440, 1080)
         );
-        // The film's own shape inside its client: a 4:3 film in a 16:9 client is pillars either side,
-        // and the crop is of the picture rather than of the client it stands in.
+        // 4:3 film in 16:9 client: picture has pillars; crop cuts the picture, not the client.
         assert_eq!(
             the_pictures_crop((1920, 1080), (400, 400), Some(0.75)).0,
             (555, 135, 810, 810)
         );
-        // A box the film's own shape is the picture whole.
+        // Box matching film shape: whole picture.
         assert_eq!(
             the_pictures_crop((1920, 1080), (1920, 1080), wide).0,
             (0, 0, 1920, 1080)
         );
     }
 
-    /// **A shape that rounds is a picture a pixel out and never a pixel over its client**: the measured
-    /// 2595x1460 picture in a 1000x560 client is 995 px wide in it, and a client of one pixel is the
-    /// client itself (see `a_picture_fitted_to`).
+    /// `a_picture_fitted_to` rounds within the client: 2595x1460 aspect in 1000x560 -> (2,0,995,560)
+    /// (never outside); 1x1 and 0x0 clients -> (0,0,1,1); `None` or NaN aspect -> whole client.
     #[test]
     fn a_fitted_picture_rounds_inside_its_client_and_never_out_of_it() {
         let measured = Some(2595.0 / 1460.0);
@@ -5138,12 +4974,11 @@ mod tests {
         );
     }
 
-    /// **The thumbnail shows the picture's rectangle and never the whole client**: the crop is the part
-    /// of the picture that fills the box, and a picture nothing has read is the whole client into the
-    /// whole box — the fallback for a shape this app cannot crop by (see `the_thumbnail_box`).
+    /// `the_thumbnail_box(1000x560, 3217x1460 client, 2595:1460 aspect)` -> source `(311,3,2906,1456)` in
+    /// the picture (not the whole client), destination `(0,0,1000,560)`; `None` aspect -> source `None`.
     #[test]
     fn a_thumbnail_shows_the_pictures_rectangle() {
-        // The measured source: a 16:9 film in a 3217x1460 client, 311 px of pillar either side.
+        // Measured 2595:1460 film in a 3217x1460 client: 311 px pillars each side.
         let aspect = Some(2595.0 / 1460.0);
         let shown = the_thumbnail_box((1000, 560), (3217, 1460), aspect);
         assert_eq!(shown.client, (3217, 1460));
@@ -5167,14 +5002,12 @@ mod tests {
         assert_eq!(nothing_read.destination, (0, 0, 1000, 560));
     }
 
-    /// **A press, a drag, a release and the settle after it ask the source for no box at all, and every
-    /// one of them crops by the one picture adoption fixed.** The box is the only thing that changes, so
-    /// the crop is a function of it alone, the crop never reaches outside the picture, and a box over the
-    /// film's own size is the whole picture upscaled by the Shell (see `place_the_source`,
-    /// `the_one_placement` and `the_thumbnail_box`).
+    /// With a `SourceShape` already placed, `the_one_placement` returns `None` for every drag box;
+    /// `the_thumbnail_box` fills the box edge to edge, crops inside the picture, is a pure function of
+    /// `(box, client, aspect)`; a box over the film size returns the whole picture with `clamped=true`.
     #[test]
     fn a_press_a_drag_a_release_and_a_settle_ask_the_source_for_no_box() {
-        // The one placement, as adoption left it: a 1920x1080 film, placed at its own size.
+        // Placement fixed at adoption: 1920x1080 film at its own size.
         let source = SourceShape {
             source: 0x1000,
             process: 0x10,

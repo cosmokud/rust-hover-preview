@@ -1,29 +1,20 @@
-//! The pin's own window: a window of this app's that Windows treats as a window, for a pin that is
-//! to be one.
+//! The pin's own top-level window (`RustHoverPreviewPin`): the Shell-visible window a pin stands in
+//! instead of the hover's preview window.
 //!
-//! **Why it is a second window rather than the preview's.** The window a hover is drawn in is
-//! created as a non-activating tool window, and that is not a defect to be fixed later: a hover
-//! appears under a pointer that may be in the middle of renaming a file, and a window that took the
-//! focus would swallow the name being typed. The pin is the opposite case — the hand pressed it, the
-//! user is in it, and it is meant to be raised, listed, minimized and restored the way every other
-//! window is. What Windows decides from the styles of a window (does it hold a taskbar button, is it
-//! in Alt+Tab, may a click activate it) is asked of a window once, when it is made, so the two uses
-//! cannot share one window: a pin made out of the hover's window is a pin that Windows will never
-//! raise on a click, which is the whole reason this app once had to raise it with the topmost band
-//! and take that band off again.
+//! WHY a second window: Windows reads window styles (taskbar button, Alt+Tab, activation on click)
+//! once at `CreateWindowExW`. The hover preview window is a non-activating tool window
+//! (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) so a hover under a pointer renaming a file never steals
+//! focus. A pin must be activatable, listed, minimized and restored, so it cannot reuse that
+//! window; it is made `WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN` with
+//! `WS_EX_LAYERED | WS_EX_APPWINDOW` and no `WS_EX_TOPMOST` in the styles (`pin_lifecycle::band_place`
+//! applies the setting's TOPMOST/NOTOPMOST band when shown).
 //!
-//! So a pin that is to be a window gets this one: not a tool window, not non-activating, layered
-//! because its edges are alpha, and no band in its styles at all — the setting asks for the band when
-//! the pin is shown, and asks for the ordinary band when it is not (see `pin_lifecycle::band_place`
-//! for the band the setting names).
-//!
-//! What is *not* here is as much the point: no message of its own for presses, because Windows
-//! activates the window a press lands on and a press on this window is a press on the pin; no
-//! stand-in in the taskbar, because this window brings its own button; no mirror, because the Shell
-//! draws a thumbnail of the window itself while it is up. A pin that is a window needs none of that,
-//! and the first ticket of this module is the window alone so that the rest can be proven one kind at
-//! a time. What it does owe is the still of that button once it is down, which is why it is made
-//! supplying its own (see `pin_taskbar::supply_the_stills_of_this_window`).
+//! It shares `window_proc.rs::window_proc` (presses, keys, drops, `WM_MOVE` ->
+//! `pin_chrome_strips::follow_the_pin`) and carries neither a taskbar stand-in (`WS_EX_APPWINDOW`
+//! gives it its own button) nor a mirrored still while up (the Shell thumbnails the window itself).
+//! Own children: `pin_chrome_strips` strips. Drop target:
+//! `pin_drop::take_files_dropped_on`. Taskbar hover stills:
+//! `pin_taskbar::supply_the_stills_of_this_window`.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Once;
@@ -45,36 +36,28 @@ use super::forget_layered_surface;
 use super::window_proc;
 use super::ScreenRegion;
 
-/// The class the pin's own window is made from, kept apart from the preview's so that a window the
-/// Shell is asked about is a window of the pin's rather than a hover's.
+/// Window class of the pin's own window; distinct from the hover preview class
+/// (`event_loop.rs::PREVIEW_CLASS`) so the Shell sees a pin's window, not a hover's.
 const REAL_PIN_CLASS: PCWSTR = w!("RustHoverPreviewPin");
 
-/// What the window says on the taskbar while it has no file to name. A pin names its own file as soon
-/// as it is up (see `pin_taskbar::set_pin_taskbar_title`, which is the same name written here).
+/// Default title of the pin window until `pin_taskbar::set_pin_taskbar_title` writes the pinned
+/// file name; same fallback string as `pin_taskbar::taskbar_title_for` (`Rust Preview`).
 const REAL_PIN_TITLE: PCWSTR = w!("Rust Preview");
 
-/// The styles a pin's own window is made with.
+/// Styles of the pin's own window: a borderless popup (chrome is this app's), an activatable
+/// non-tool `WS_EX_APPWINDOW` window in Alt+Tab and on the taskbar, layered for alpha edges,
+/// clipping child strips.
 ///
-/// `WS_POPUP`: the pin's chrome is drawn by this app, not by Windows, so there is no caption of the
-/// platform's to wear around the picture. `WS_SYSMENU | WS_MINIMIZEBOX`: the Shell's own menu on the
-/// window's taskbar button — Close, Minimize — is a gesture on a window the user is meant to be able
-/// to treat like any other, and a window without them wears a button that refuses both.
+/// CONTRACT (asserted by `the_pins_own_window_is_listed_and_may_be_activated`):
+/// - `WS_POPUP`: no platform caption/border around the picture.
+/// - `WS_SYSMENU | WS_MINIMIZEBOX`: Shell taskbar-button menu offers Close/Minimize.
+/// - `WS_CLIPCHILDREN`: without it the pin's own paint covers the client area including the chrome
+///   strips (measured: band showed flat pin colour, no chrome); with it the strips survive repaint.
+/// - `WS_EX_LAYERED`: corners/shadow are per-pixel alpha (still a normal window, including activation).
+/// - `WS_EX_APPWINDOW`: the window owns a taskbar button instead of a stand-in faking one.
 ///
-/// `WS_EX_LAYERED`: the pin's corners and the shadow around its chrome are alpha, and a layered
-/// window is a window in every other respect, including activation (see `real_pin_style`).
-///
-/// `WS_EX_APPWINDOW`: a taskbar button asked for by the window itself rather than inferred from what
-/// owns it, which is the button this window owes and the one the stand-in used to fake.
-///
-/// `WS_CLIPCHILDREN`: the chrome's strips are this window's children on every road (see
-/// `pin_chrome_strips`). Without this bit this window's paint covers the client area whole, children
-/// included, so the chrome would be wiped over at the pin's own repaint cadence — measured: the band
-/// showed the pin's flat colour with nothing of the chrome in it. With it, the paint stops at the
-/// strips and they are left standing.
-///
-/// **What is missing is the answer.** `WS_EX_TOOLWINDOW` is what keeps a window out of Alt+Tab and
-/// out of the taskbar; `WS_EX_NOACTIVATE` is what refuses it the focus; `WS_EX_TOPMOST` is a band,
-/// and the band is the setting's (see `band_place`).
+/// Omitted on purpose: `WS_EX_TOOLWINDOW` (would drop Alt+Tab/taskbar), `WS_EX_NOACTIVATE` (must
+/// be activatable by its press), `WS_EX_TOPMOST` (`pin_lifecycle::band_place` sets the band).
 fn real_pin_style() -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
     (
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -82,8 +65,12 @@ fn real_pin_style() -> (WINDOW_STYLE, WINDOW_EX_STYLE) {
     )
 }
 
-/// Update `WS_EX_APPWINDOW` and sync Shell taskbar tab via `ITaskbarList` if visible, never hiding
-/// a live window (`SW_HIDE`/`SW_SHOWNOACTIVATE` unmaps/flashes live video hosts).
+/// Set or clear `WS_EX_APPWINDOW` on `hwnd`; on change re-read the style
+/// (`ask_the_window_to_re_read_its_style`) and, if the window is visible, add/remove its Shell
+/// taskbar tab (`sync_taskbar_tab`).
+///
+/// GOTCHA: never hide/re-show the window to force the Shell to re-read the bit —
+/// `SW_HIDE`/`SW_SHOWNOACTIVATE` unmap/flash a live video host.
 pub(super) unsafe fn write_the_pin_window_appwindow(hwnd: HWND, app_window: bool) {
     if unsafe { set_an_ex_style(hwnd, WS_EX_APPWINDOW, app_window) } {
         unsafe { ask_the_window_to_re_read_its_style(hwnd) };
@@ -93,12 +80,14 @@ pub(super) unsafe fn write_the_pin_window_appwindow(hwnd: HWND, app_window: bool
     }
 }
 
-/// Update `WS_EX_APPWINDOW` and sync Shell taskbar tab without hiding a visible window.
+/// Alias of `write_the_pin_window_appwindow` (same effect); kept for callers and tests using this
+/// name.
 pub(super) unsafe fn set_the_pin_window_appwindow(hwnd: HWND, app_window: bool) {
     unsafe { write_the_pin_window_appwindow(hwnd, app_window) };
 }
 
-// Non-hiding Shell taskbar button sync for already-visible windows (fails soft if COM uninitialized).
+// Add (`app_window`) or delete the Shell taskbar tab for `hwnd` via `ITaskbarList`; fails soft (no-op)
+// if COM/TaskbarList is unavailable or `HrInit` fails. Caller has checked visibility.
 pub(super) unsafe fn sync_taskbar_tab(hwnd: HWND, app_window: bool) {
     let list: ITaskbarList =
         match unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) } {
@@ -115,18 +104,15 @@ pub(super) unsafe fn sync_taskbar_tab(hwnd: HWND, app_window: bool) {
     }
 }
 
-/// Give a `WS_EX_TOOLWINDOW` window of this app's the taskbar entry it is owed while the Shell has
-/// it minimized, and take that entry back when it comes up.
+/// Give a `WS_EX_TOOLWINDOW` hover-preview window its taskbar entry while the Shell minimizes it
+/// (`Win`+`D` makes it iconic) and take the entry back when restored.
 ///
-/// **The hover's preview window is a tool window**, which is what keeps it out of the taskbar and
-/// Alt+Tab while it is only a hover. The Shell still minimizes it with the desktop (`Win`+`D`), and
-/// a minimized window is one the user looks for in the taskbar: while it is iconic it wears
-/// `WS_EX_APPWINDOW` and not `WS_EX_TOOLWINDOW` and its tab is added, and once it is up again the
-/// two bits are restored and the tab removed.
-///
-/// **A window standing as its ordinary self is asked for nothing**: the bits are read first and the
-/// style re-read and the Shell's list are paid only where a bit changed, so a tick of a preview
-/// window that is not minimized costs one `IsIconic` and no COM or `SetWindowPos`.
+/// CONTRACT: iconic -> clear `WS_EX_TOOLWINDOW`, set `WS_EX_APPWINDOW`, add tab; non-iconic -> set
+/// `WS_EX_TOOLWINDOW`, clear `WS_EX_APPWINDOW`, delete tab. Writes happen only when a bit changes,
+/// then `ask_the_window_to_re_read_its_style` + `sync_taskbar_tab(hwnd, iconic)`. Steady state (not
+/// iconic, bits already tool/non-app): one `IsIconic` and two style reads, no COM, no `SetWindowPos`.
+/// GOTCHA: the non-iconic branch unconditionally restores TOOLWINDOW/APPWINDOW — call only with the
+/// hover preview window (`event_loop.rs` caller), never the real pin window.
 pub(super) unsafe fn sync_hidden_window_taskbar_when_minimized(hwnd: HWND) {
     let iconic = unsafe { IsIconic(hwnd) }.as_bool();
     let changed = if iconic {
@@ -144,12 +130,13 @@ pub(super) unsafe fn sync_hidden_window_taskbar_when_minimized(hwnd: HWND) {
     }
 }
 
-/// The windows whose taskbar bit this run has paid a show for: the one thing that road does that a
-/// style write behind a visible window's back cannot (see `set_the_pin_window_appwindow`).
+/// TEST-ONLY scaffolding: expected list of windows hidden/re-shown for a taskbar-bit change. Never
+/// pushed to since `write_the_pin_window_appwindow` updates the style live, so
+/// `the_appwindow_shows()` is always empty; tests only assert emptiness.
 #[cfg(test)]
 static APPWINDOW_SHOWS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
 
-/// The shows this run has put a window down and up again for (see `set_the_pin_window_appwindow`).
+/// Shows recorded since `forget_the_appwindow_shows`; always empty (`APPWINDOW_SHOWS` never written).
 #[cfg(test)]
 pub(super) fn the_appwindow_shows() -> Vec<isize> {
     APPWINDOW_SHOWS
@@ -158,7 +145,7 @@ pub(super) fn the_appwindow_shows() -> Vec<isize> {
         .unwrap_or_default()
 }
 
-/// Forget the shows paid before a test (see `APPWINDOW_SHOWS`).
+/// Clear `APPWINDOW_SHOWS` before a test.
 #[cfg(test)]
 pub(super) fn forget_the_appwindow_shows() {
     if let Ok(mut shown) = APPWINDOW_SHOWS.lock() {
@@ -166,12 +153,13 @@ pub(super) fn forget_the_appwindow_shows() {
     }
 }
 
-/// Put a bit of the pin window's extended style on or off, answering whether it changed.
+/// Toggle one extended-style bit on `hwnd`, returning whether it changed.
 ///
-/// **A style of zero is a style, and not a window that has gone.** The pin's own window wears one
-/// extended bit at a time on some roads — the app-window bit alone, the layered bit alone — so
-/// clearing it leaves nothing at all, and an early answer for that case is a bit nothing ever puts
-/// back (see `set_the_pin_window_appwindow`).
+/// GOTCHA: no `style == 0` early return here (unlike `pin_model.rs::pin_set_focusable`): a window
+/// legitimately carrying only this one ex bit becomes ex style 0 when the bit is cleared, and a
+/// guard treating 0 as an error would leave the bit set with nothing to clear it. Only
+/// `wanted == style` is no-change. Writes ignore `SetWindowLongPtrW` result (returns intended
+/// change, callers re-read/sync regardless).
 unsafe fn set_an_ex_style(hwnd: HWND, bit: WINDOW_EX_STYLE, on: bool) -> bool {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     let wanted = if on {
@@ -187,8 +175,10 @@ unsafe fn set_an_ex_style(hwnd: HWND, bit: WINDOW_EX_STYLE, on: bool) -> bool {
     true
 }
 
-/// A style is not a thing a window is told about live: without being asked to re-read it, a window
-/// keeps presenting the surface it was made with, and the Shell goes on listing it as it was.
+/// Re-read extended style after a direct `SetWindowLongPtrW` write: `SetWindowPos` with
+/// `SWP_FRAMECHANGED` and no move/size/z-order/activate.
+/// WHY: a style written behind a window's back is not presented until re-read, and the Shell keeps
+/// listing the window as it was.
 unsafe fn ask_the_window_to_re_read_its_style(hwnd: HWND) {
     let _ = unsafe {
         SetWindowPos(
@@ -203,14 +193,16 @@ unsafe fn ask_the_window_to_re_read_its_style(hwnd: HWND) {
     };
 }
 
-/// The pin's own window, where one has been made.
+/// Handle of the pin's own window; `0` until `real_pin_window_at` creates it, cleared by
+/// `destroy_real_pin_window` and `stand_real_pin_window_for_a_test(None)`.
 static REAL_PIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 static REAL_PIN_CLASS_REGISTERED: Once = Once::new();
 
-/// The class is registered the first time a pin asks for a window of its own, rather than at the
-/// loop's start: a run that never pins a picture has no reason to have one, and a class registered
-/// on the road that needs it cannot be out of step with the styles its window is made with.
+/// Register `REAL_PIN_CLASS` once on first `real_pin_window_at`: class carries `window_proc`, the
+/// module instance, and the app icon at both sizes (`crate::app::app_icon::app_icon`).
+/// WHY lazy: a run that never pins creates no class/window, and registration cannot drift from the
+/// styles its window is made with.
 unsafe fn register_real_pin_class() {
     REAL_PIN_CLASS_REGISTERED.call_once(|| {
         let hinstance = GetModuleHandleW(None).expect("the module's own handle");
@@ -228,37 +220,37 @@ unsafe fn register_real_pin_class() {
     });
 }
 
-/// Stand a window of the test's own as the pin's own window: what a test needs to ask a road which
-/// window it acts on without putting a real pin on the user's desktop.
+/// Test seam: store `hwnd` (`None` -> 0) in `REAL_PIN_HWND` so roads asking for the pin's own
+/// window act on a test window without creating a real pin on the desktop.
 #[cfg(test)]
 pub(super) fn stand_real_pin_window_for_a_test(hwnd: Option<HWND>) {
     REAL_PIN_HWND.store(hwnd.map_or(0, |hwnd| hwnd.0 as isize), Ordering::SeqCst);
 }
 
-/// The pin's own window, or nothing where it has not been made: asked by a road that only wants to
-/// know whether there is one.
+/// Current real pin window handle, or `None` when `REAL_PIN_HWND` is 0.
 pub(super) fn real_pin_window() -> Option<HWND> {
     let hwnd = REAL_PIN_HWND.load(Ordering::SeqCst);
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
 }
 
-/// The pin's own window, made where there is none and put at the box the pin says, off the screen.
+/// Return the pin's own window, creating it hidden at `window` (`ScreenRegion`: left, top, right,
+/// bottom) when `REAL_PIN_HWND` is empty; the reuse path moves it and re-applies strips + drop
+/// target.
 ///
-/// The window is made hidden and at the pin's box, so that the first show paints into a window that
-/// is already the right size: a layered window shown before its first paint is a window with nothing
-/// in it, and what it would show is the surface it does not have (see `show_pinned_window` for the
-/// same bargain made by the preview's window).
+/// WHY hidden and pre-sized: a layered window shown before its first paint displays an empty
+/// surface; creating at the pin's box lets the first show paint into a right-sized window (same
+/// bargain as `pin_lifecycle::show_pinned_window` for the preview window).
 pub(super) unsafe fn real_pin_window_at(window: ScreenRegion) -> Option<HWND> {
     let width = (window.2 - window.0).max(1);
     let height = (window.3 - window.1).max(1);
 
     if let Some(hwnd) = real_pin_window() {
         let _ = MoveWindow(hwnd, window.0, window.1, width, height, false);
-        // Kept with the window rather than made once: a take-up that finds them gone — a test
-        // that stood the window without them — stands them again (see `take_the_strips_up`).
+        // Re-assert both per-window hooks on reuse: strips are kept with the window, not made once,
+        // so missing ones (e.g. destroyed with a test window) are remade (`take_the_strips_up`).
         unsafe { super::pin_chrome_strips::take_the_strips_up(hwnd) };
-        // And so is the drop it answers for: a window made before this app asked is a window the
-        // Shell still refuses files at (see `pin_drop::take_files_dropped_on`).
+        // Drop target too: a window that never called `DragAcceptFiles` is refused drops by the
+        // Shell (`pin_drop::take_files_dropped_on`).
         unsafe { super::pin_drop::take_files_dropped_on(hwnd) };
         return Some(hwnd);
     }
@@ -284,32 +276,29 @@ pub(super) unsafe fn real_pin_window_at(window: ScreenRegion) -> Option<HWND> {
 
     REAL_PIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-    // The window's own icon, both sizes: the small one is what a taskbar button draws, and the
-    // large one what anything listing the window as a window draws.
+    // Both icon sizes: small is what a taskbar button draws, large what window listings draw.
     let icon = unsafe { crate::app::app_icon::app_icon() };
     let icon = LPARAM(icon.0 as isize);
     let _ = unsafe { SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), icon) };
     let _ = unsafe { SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), icon) };
 
-    // **The window that wears the button is the one that says it supplies the still of it.** What the
-    // Shell draws the hover of a window that is down from is the bitmap the app hands it, and a window
-    // that never said it would supply one is asked for nothing — the hover falls back to the icon (see
+    // Opt in to supplying the taskbar-hover still (`DWMWA_HAS_ICONIC_BITMAP`): a window that never
+    // opted in is asked for nothing and its hover falls back to the icon (see
     // `pin_taskbar::supply_the_stills_of_this_window`, `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
     unsafe { super::pin_taskbar::supply_the_stills_of_this_window(hwnd) };
-    // The chrome the pin is carried in is made with the window that carries it, on every road —
-    // a hosted film, a park, a cover, FFmpeg's player, or this app's own picture — and kept for
-    // the window's life (see `pin_chrome_strips`).
+    // Chrome strips are children of the real pin window, created with it on every road (hosted
+    // film, park, cover, FFmpeg player, own picture) and kept for the window's life
+    // (`pin_chrome_strips::take_the_strips_up`).
     unsafe { super::pin_chrome_strips::take_the_strips_up(hwnd) };
-    // A file dragged onto a pin is the pin's to show, which the Shell is told while the window is
-    // this frame's: a window that never said it takes files is one a drop is refused at, with no
-    // message to it at all (see `pin_drop::take_files_dropped_on`).
+    // Register the drop target while the window is this frame's: a window that never called
+    // `DragAcceptFiles` gets no `WM_DROPFILES` and no cursor change (`pin_drop::take_files_dropped_on`).
     unsafe { super::pin_drop::take_files_dropped_on(hwnd) };
     Some(hwnd)
 }
 
-/// Take the pin's own window down: hidden but kept, the way the preview's window is kept between
-/// hovers. A window that is kept holds its class, its styles and its place, and a pin taken up again
-/// is the same window rather than one made and shown in a frame.
+/// Hide the pin's own window and the pin info panel, keeping the window (class, styles, place) for
+/// the next pin instead of recreating it. Called on pin teardown/hover hide
+/// (`pin_bubble::hide_pinned_windows`, `pin_lifecycle.rs` hide and non-own-window take-up).
 pub(super) unsafe fn hide_real_pin_window() {
     super::pin_info_panel::hide();
     if let Some(hwnd) = real_pin_window() {
@@ -317,24 +306,21 @@ pub(super) unsafe fn hide_real_pin_window() {
     }
 }
 
-/// Take the pin's own window down for good: destroyed rather than hidden, so the next pin
-/// that stands in a window of its own is standing in one made fresh at its take-up — new
-/// handle, new chrome strips, no surface or still of the pin that stood in it before.
+/// Destroy the pin's own window for a fresh next take-up (Windows destroys its child strips and
+/// owned popups with it): new window, new strips, new surface.
 ///
-/// **The exception to keeping the window between pins** (`hide_real_pin_window`): a pin
-/// switched from holding its document whole in Chromium's viewer back to the page this app
-/// draws itself starts fresh, exactly as a pin taken up on a hover after the last one was
-/// closed by hand — the window the viewer stood in, and everything made with it or into it
-/// for that pin, goes with the mode rather than being repainted into the next pin, whose
-/// every regression a kept window would carry is the full pin's own (see the preview loop's
-/// repin ask). Asked only where the pin it stood for has ended, and only on the thread that
-/// made it: the loop's own, which is where a take-up makes the next one.
+/// ORDER/GOTCHA: the exception to keeping the window between pins (`hide_real_pin_window`); called
+/// only after the pin ended (`event_loop.rs` repin ask, leaving Full Mode, `!full`). A pin
+/// switched from Chromium's full viewer back to this app's drawn page starts fresh rather than
+/// inheriting the full pin's window state/strips/surface/still. Runs on the preview loop thread
+/// that created the window; `forget_layered_surface` drops its DIB before `DestroyWindow`, then
+/// the slot resets to 0 so no road gets a dead handle.
 ///
 /// # Safety
 ///
-/// The handle is this app's own window, made on the calling thread; destroying it and
-/// clearing the slot are the whole of it, and a take-up that finds no window stands one
-/// again (`real_pin_window_at`), strips and all.
+/// The handle is this app's own window created on the calling thread; this fn only calls
+/// `forget_layered_surface`, `DestroyWindow` and clears `REAL_PIN_HWND`. A later
+/// `real_pin_window_at` recreates window, strips and drop target.
 pub(super) unsafe fn destroy_real_pin_window() {
     if let Some(hwnd) = real_pin_window() {
         forget_layered_surface(hwnd.0 as isize);
@@ -353,9 +339,9 @@ mod tests {
         WM_GETICON, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
-    /// What makes a window a window as far as the Shell is concerned, and what makes it not one: the
-    /// styles are the whole answer, and they are the reason a pin cannot be made out of the hover's
-    /// window after the fact.
+    /// `real_pin_style()` contracts: popup, clipping children, layered, `WS_EX_APPWINDOW`; never
+    /// tool, non-activating or topmost (the Shell decides listing/activation from these styles once,
+    /// at creation, so a hover window cannot be turned into a pin after the fact).
     #[test]
     fn the_pins_own_window_is_listed_and_may_be_activated() {
         let (style, ex) = real_pin_style();
@@ -397,9 +383,8 @@ mod tests {
         );
     }
 
-    /// A window destroyed for a fresh start is made again at the next take-up: the slot is
-    /// cleared with it, and the road that stands a pin's window (`real_pin_window_at`) makes
-    /// the next one where there is none, as it does for the first pin of a run.
+    /// `destroy_real_pin_window` clears the slot and destroys the window; the next
+    /// `real_pin_window_at` creates a fresh one.
     #[test]
     fn a_destroyed_pin_window_is_made_again_at_the_next_take_up() {
         use windows::Win32::UI::WindowsAndMessaging::IsWindow;
@@ -433,13 +418,10 @@ mod tests {
         REAL_PIN_HWND.store(0, Ordering::SeqCst);
     }
 
-    /// A pin that is taken down is a window taken off the screen, and the style a take-down writes is
-    /// the hover's: `WS_EX_NOACTIVATE` is what keeps a preview from taking the caret out of a name being
-    /// typed, and it is the one thing a pin's own window must never wear. The window is kept between
-    /// pins rather than made again (see `hide_real_pin_window`), so a take-down that stamped it left
-    /// every pin of the run after the first refusing the very press that is meant to raise it: the style
-    /// is asked of the window rather than of the asker, and a window Windows will not activate is a
-    /// window no click brings to the front.
+    /// A take-down must not stamp `WS_EX_NOACTIVATE` on the kept real pin window: `pin_set_focusable`
+    /// skips `!focusable` for the window `real_pin_window()` names, so every pin in the run keeps
+    /// accepting the press that raises it; stood as no pin's own (`stand_real_pin_window_for_a_test(None)`),
+    /// the same handle is the hover's and does take the bit.
     #[test]
     fn a_taken_down_pin_leaves_its_own_window_one_a_click_may_activate() {
         use super::super::pin_model::pin_set_focusable;
@@ -456,7 +438,8 @@ mod tests {
 
         assert_eq!(keeps_out_of_the_keyboard(hwnd), WINDOW_EX_STYLE::default());
 
-        // What `end_pin` asks of the window it takes down: the style goes on and the window is kept.
+        // What `end_pin` asks of the window it takes down: `pin_set_focusable(hwnd, false)` is a no-op
+        // for the kept real pin window (style unchanged, window kept).
         unsafe { pin_set_focusable(hwnd, false) };
         assert_eq!(
             keeps_out_of_the_keyboard(hwnd),
@@ -464,8 +447,8 @@ mod tests {
             "the pin's own window is the Shell's to activate, so a take-down leaves it as it was made"
         );
 
-        // And the style is still the hover's to ask for: the same window, stood as no pin's at all,
-        // wears it, which is what makes the answer above about the window rather than about the call.
+        // Same window stood as no pin's at all: the bit is applied, proving the skip is about the
+        // window slot and not the call.
         stand_real_pin_window_for_a_test(None);
         unsafe { pin_set_focusable(hwnd, false) };
         assert_ne!(
@@ -480,9 +463,9 @@ mod tests {
         REAL_PIN_HWND.store(0, Ordering::SeqCst);
     }
 
-    /// **The show a taskbar bit costs leaves the window where it stands.** A window put down and up
-    /// again so the Shell reads its button is a window that keeps the box it was placed in — what
-    /// moves is whether the Shell lists it, not where it is (see `set_the_pin_window_appwindow`).
+    /// Updating `WS_EX_APPWINDOW` on a visible window must not hide/re-show it
+    /// (`SW_HIDE`/`SW_SHOWNOACTIVATE` unmap/flash live hosts): the bit is cleared in place,
+    /// the window stays visible in the same box, and no show is recorded (`the_appwindow_shows`).
     #[test]
     fn the_put_down_that_re_reads_a_button_leaves_the_window_where_it_stands() {
         let _room = the_room_to_itself();
@@ -497,7 +480,8 @@ mod tests {
             "the stand's window is a window, so its box is readable"
         );
 
-        // Toggling WS_EX_APPWINDOW on a visible window updates style without SW_HIDE/SW_SHOWNOACTIVATE.
+        // Toggling WS_EX_APPWINDOW on a visible window: style write + SWP_FRAMECHANGED + ITaskbarList
+        // tab delete only; no SW_HIDE/SW_SHOWNOACTIVATE, so the box and visibility stay unchanged.
         forget_the_appwindow_shows();
         unsafe { set_the_pin_window_appwindow(hwnd, false) };
 
@@ -532,15 +516,14 @@ mod tests {
         REAL_PIN_HWND.store(0, Ordering::SeqCst);
     }
 
-    /// The styles above are the styles of the window that is actually made: a plain `STATIC` window
-    /// created with them would prove the constants and nothing about this module. A pin with no
-    /// hosted FFmpeg film over it is the layered window it always was.
+    /// `real_pin_window_at` creates the window with `real_pin_style()`'s ex bits (`WS_EX_LAYERED`,
+    /// `WS_EX_APPWINDOW`, not tool, not non-activating) and sets both icons (`ICON_BIG`/`ICON_SMALL`
+    /// via `WM_SETICON`).
     #[test]
     fn the_window_the_module_makes_wears_them() {
-        // The window is the process's one pin window and the slot it stands in is cleared at the end:
-        // another test holding the lock while it asks for the same window is a test handed a handle
-        // this one took away, so the two are one at a time like every other stand of a pin
-        // (see `PIN_TESTS_ONE_AT_A_TIME`).
+        // The process has one real pin window slot, cleared at the end; another test asking for the
+        // same window must not get a handle this one destroyed, so tests serialise through
+        // `the_room_to_itself` (`pin_window::PIN_TESTS_ONE_AT_A_TIME`).
         let _room = the_room_to_itself();
 
         let box_ = (-20000, -20000, -19680, -19760);
