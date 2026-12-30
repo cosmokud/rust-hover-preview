@@ -1,16 +1,14 @@
 use super::*;
 use std::path::PathBuf;
 
-/// Which kind each list's names belong to, by the section the list is written under.
+/// `(section, key) -> PreviewType` map for every row in `lists::LISTS`.
 ///
-/// The two keys of the text section are the only pair anywhere that shares one, and they are
-/// the same kind: the extensions and the names are the two ways a file is a text file
-/// (see [`named_as`], which asks both). Everything else is one section to one kind.
-///
-/// It is keyed by section rather than written into the table because which kind a list
-/// belongs to is a fact about this app's kinds and not about a list: the `[ffmpeg]` list is
-/// the same kind as the `[video]` one — which engine plays a name rather than what a name is
-/// — and no row could say so without also having to say what a kind is.
+/// INVARIANT: covers every `LISTS` row; a new row missing here panics in `kind_of_section`.
+/// `[text] extensions` and `[text] names` are the only pair sharing a section: both map to
+/// `PreviewType::Text` (`named_as` asks both). Every other row is one section to one kind.
+/// `[ffmpeg]` maps to `Videos`: the two video rows select the engine, not the kind.
+/// WHY here and not on `List`: which kind a row belongs to is policy, not row data; `List` has
+/// no kind field.
 const KIND_OF_SECTION: &[(&str, &str, PreviewType)] = &[
     ("archive", "extensions", PreviewType::Archives),
     ("audio", "extensions", PreviewType::Audio),
@@ -31,25 +29,21 @@ const KIND_OF_SECTION: &[(&str, &str, PreviewType)] = &[
     ("video", "extensions", PreviewType::Videos),
 ];
 
-/// Every list this app ships, as the paths that reach it: an extension is reached by a name
-/// carrying it, and a text name is reached by the name itself, since that is the lookup the
-/// list is written for (see `text_formats::lookup_name`).
+/// Every shipped list's entries as synthetic paths, grouped by `PreviewType` via `KIND_OF_SECTION`.
 ///
-/// It is walked from the table rather than written out list by list, which is what the table
-/// is for: a list this test does not name is a list whose names nothing here says reach the
-/// kind they are written for, which is the one drift in this app nothing else in the tree
-/// would have caught (see `every_shipped_name_reaches_the_kind_its_list_is_written_for`).
+/// Extension rows (`Entries::Bare`/`Hashed`/`Compound`) are probed as `preview.<entry>`
+/// (`preview.tar.gz` for the archive compound entry); `Entries::Name` rows are probed as both
+/// `<name>` and `.<name>` because `src/formats/text_formats.rs::lookup_name` strips leading
+/// dots (`.gitignore` and `gitignore` are one entry).
+/// Walks `lists::LISTS` so a new row is covered without editing this helper.
 fn shipped_lists(config: &AppConfig) -> Vec<(PreviewType, Vec<PathBuf>)> {
     let mut lists: Vec<(PreviewType, Vec<PathBuf>)> = Vec::new();
 
     for list in crate::formats::lists::LISTS {
         let kind = kind_of_section(list);
 
-        // An extension is reached by a name carrying it, `preview.tar.gz` included — the
-        // archive row's compound entry is reached the only way it can be, by a name that ends
-        // in it. A name row has no extension at all and is reached by the name itself, and by
-        // the dotted one as well, since a `.env` and an `env` are one entry to the rule that
-        // reads it.
+        // Extension rows: `preview.<entry>` (compound `tar.gz` -> `preview.tar.gz`).
+        // Name rows: `<name>` and `.<name>`; `lookup_name` strips leading dots, so both hit.
         let paths = match list.entries {
             crate::formats::lists::Entries::Name => list
                 .entries(config)
@@ -72,8 +66,7 @@ fn shipped_lists(config: &AppConfig) -> Vec<(PreviewType, Vec<PathBuf>)> {
     lists
 }
 
-/// The kind a row's names belong to, or a panic where this test has no answer for it: a list
-/// added to the table without being named here is a list nothing says the kind of.
+/// `KIND_OF_SECTION` lookup for a `List` row; panics on an unlisted `(section, key)` row.
 fn kind_of_section(list: &crate::formats::lists::List) -> PreviewType {
     KIND_OF_SECTION
         .iter()
@@ -88,14 +81,12 @@ fn kind_of_section(list: &crate::formats::lists::List) -> PreviewType {
         })
 }
 
-/// The kinds whose own lists claim `path`, asked of each row the way the row itself reads a
-/// name.
+/// Distinct `PreviewType`s whose `lists::LISTS` row claims `path`.
 ///
-/// The rows are asked rather than their paths compared, because two lists can reach one file
-/// under two names of their own: a `[text] names` entry and an extension list are two lookups
-/// for the same file, and the archive row's `tar.gz` reaches a name whose extension the listing
-/// list carries. Both are overlaps this table owes an answer for, and neither is a pair of equal
-/// paths.
+/// Asks each row's own `List::claims` (`Entries` dispatch: extension, compound suffix, or
+/// whole-name lookup) instead of comparing paths: `[text] names` and an extension row are two
+/// lookups for one file, and `preview.tar.gz` is claimed by `[archive]` (compound `tar.gz`) and
+/// `[peazip]` (extension `gz`) though the paths differ. Same-kind rows collapse to one entry.
 fn kinds_claiming(path: &Path, config: &AppConfig) -> Vec<PreviewType> {
     let mut kinds: Vec<PreviewType> = Vec::new();
 
@@ -112,64 +103,56 @@ fn kinds_claiming(path: &Path, config: &AppConfig) -> Vec<PreviewType> {
     kinds
 }
 
-/// The names two lists hold, and the kind the order gives each of them.
+/// Deliberate two-list overlaps: `(path name, expected kind)`.
 ///
-/// Each is a name that is deliberately in two lists, and the winner is the kind asked
-/// first. Nothing else may be in two lists: a name that reaches two kinds is a file whose
-/// preview depends on the order rather than on the name, which is the thing this table
-/// exists to keep written down and small.
-///
-/// What is written down here is the *name's* answer. A file of one of these names may be
-/// settled by its own bytes before the order is ever asked — a `.ts` source, a `.vhd` of VHDL,
-/// a `.dif` that is a spreadsheet — and that half belongs to `content_type`, which every
-/// caller that draws a file asks of it (see `routing::resolve` and `probe::GUARDS`).
+/// INVARIANT: every shipped name claimed by more than one kind is listed here, and each listed
+/// name is still claimed by more than one kind (a stale entry fails the test). Any other overlap
+/// would make a file's preview depend on `CLAIMS` order rather than on its name.
+/// The winner recorded is the name-level answer: normally the kind `CLAIMS` asks first, except
+/// `ts`/`mts`, where a file without MPEG-TS packets falls through to `Text`
+/// (`routing::claim_video` -> `video_formats::matches_any_video_list`).
+/// This table holds NAME answers only. A file's bytes can override them before list order is
+/// consulted (`content_type::GUARDS` for `vhd`/`dif`; the `Asked::File` video probe for
+/// `ts`/`mts`); `routing::resolve` applies both and `HoverFacts` reads its route.
 const SHARED: &[(&str, PreviewType)] = &[
-    // A `.ts` and an `.mts` are a transport stream in the video list and TypeScript in the
-    // text lists, and the content settles which: a file of either name that is not a
-    // transport stream is the source the text lists claim.
+    // `.ts`/`.mts`: MPEG-TS in `[video]` + `[ffmpeg]`, TypeScript in `[text] extensions`.
+    // GOTCHA: a file without MPEG-TS sync packets falls through `claim_video` to `Text`
+    // (see `video_formats::has_mpegts_packets`), so the name-level winner is `Text`.
     ("preview.ts", PreviewType::Text),
     ("preview.mts", PreviewType::Text),
-    // A `.dif` is a DV stream in the video list and a Data Interchange Format spreadsheet
-    // in the render engine's list. The video list is asked first, so the name is the
-    // stream's — and the spreadsheet is the formats table's rather than the order's: a
-    // `.dif` whose head reads as the text its records are written in is the render
-    // engine's before the order is asked at all (see `spreadsheet_or_dv_stream`).
+    // `.dif`: DV stream in `[ffmpeg]`, DIF spreadsheet in `[libre]`; `claim_video` asks first,
+    // so the name answer is `Videos`. GOTCHA: text-head bytes answer `Kind(Libre)` in
+    // `content_type::probe::GUARDS` (`matchers::spreadsheet_or_dv_stream`) before list order;
+    // a DV signature (`1F 07 00 3F`) is caught earlier by `signatures::SIGNATURES`.
     ("preview.dif", PreviewType::Videos),
-    // A `.vhd` is a Virtual PC disk image the listing engine opens and VHDL source the
-    // text lists read, and the listing engine's is the name's answer, because that list is
-    // asked first. The language is the reading the order gets wrong and it is the common
-    // one, so the file's own head is what settles it: a `.vhd` that reads as text is a page
-    // of text, and one that is the disk image it is spelled like — a header of `conectix`, a
-    // fixed image's raw data — keeps the listing (see `vhdl_source_or_disk_image`).
+    // `.vhd`: Virtual PC disk image in `[peazip]`, VHDL source in `[text] extensions`;
+    // `claim_peazip` asks before `claim_text`, so the name answer is `Peazip`. Text-head bytes
+    // answer `Kind(Text)` via `matchers::vhdl_source_or_disk_image` (`GUARDS`); a binary image
+    // (dynamic `conectix` signature, or fixed raw data with NULs) stays with `[peazip]`.
     ("preview.vhd", PreviewType::Peazip),
-    // A `.mpc` is a Musepack sound and the persistent cache ImageMagick keeps for itself,
-    // and the two are told apart from the front of the file: an image cache opens with the
-    // `id=ImageMagick` the converter's own reader answers for (see the signature that names
-    // `miff`), and a Musepack file with its own `MPCK` or `MP+`. A name-level answer is
-    // what this table settles, and it is the sound's, because the sound list is asked
-    // first — and a file whose bytes named the converter is the converter's whatever the
-    // order says (see `HoverFacts::is_audio`).
+    // `.mpc`: Musepack sound in `[audio]`, ImageMagick persistent cache in `[magick]`;
+    // `claim_audio` asks first, so the name answer is `Audio`. Bytes settle a real file:
+    // `id=ImageMagick` (the `miff` signature) -> `Content::Kind(Magick)`; `MPCK`/`MP+` -> the
+    // Musepack signature; `HoverFacts::is_audio` returns false for `Kind(Magick)` regardless
+    // of list order.
     ("preview.mpc", PreviewType::Audio),
-    // A `.tar.gz` is a whole file's name to the archive list, which reads its dotted entry
-    // for what it is, and a `gz` stream to the listing list, which reads the extension the
-    // name ends in. The archive list is asked first, which is what keeps a tarball out of
-    // the engine's hands (see `peazip_formats::is_peazip_file`).
+    // `.tar.gz`: `[archive]` compound entry `tar.gz` matches the name suffix; `[peazip]` sees
+    // extension `gz`. `claim_archives` asks before `claim_peazip`, so `Archives` wins and
+    // `peazip_formats::is_peazip_file` excludes archive-claimed names from the engine.
     ("preview.tar.gz", PreviewType::Archives),
-    // A `.dxf` is a drawing the render engine imports and a scene the viewer reads the 3D half
-    // of, and the two are told apart by what the file holds rather than by the name: the one
-    // written down here is a sheet, which is what a file of the name that holds no mesh is
-    // (`preview.dxf` is not there at all, so this is the answer both reach). See `claim_libre`
-    // for the split and `model_formats::dxf` for the geometry that settles it.
+    // `.dxf`: `[libre]` (2D sheet) and `[f3d]` (3D mesh). Name answer is `Libre`
+    // (`claim_libre` asks first and declines only when `claim_models` can succeed).
+    // Bytes decide a real file via `model_formats/dxf.rs::is_3d` (`3DFACE`, or `POLYLINE`
+    // flags 8/16/64); nonexistent `preview.dxf` has no geometry, so `claims_content` is false
+    // and the router also answers `Libre`.
     ("preview.dxf", PreviewType::Libre),
 ];
 
-/// Every name this app ships reaches the kind its list is written for, and a name two
-/// lists hold reaches the kind that table names.
+/// Every shipped list name reaches the kind its `KIND_OF_SECTION` row names, and every
+/// two-list overlap reaches `SHARED`'s winner.
 ///
-/// It is the test that would have caught the two chains that had drifted apart: the hook
-/// asked the image converter's list before the design list and the loader asked the design
-/// list first, so a name in both was gated as one kind and drawn as another. Nothing this
-/// app ships was in both — which is why it went unnoticed — and this is what says so.
+/// Pins the router (`kind_of`) and the per-kind gate (`named_as`) to one answer per shipped
+/// name; `SHARED` is asserted minimal (each entry still claimed by >=2 kinds).
 #[test]
 fn every_shipped_name_reaches_the_kind_its_list_is_written_for() {
     let config = AppConfig {
@@ -208,13 +191,11 @@ fn every_shipped_name_reaches_the_kind_its_list_is_written_for() {
                 continue;
             }
 
-            // And the kind it was reached as is one whose own row says so, which is the half
-            // of this that used not to be testable at all: `named_as` is a second answer to
-            // the same question — asked of one kind rather than of the order — and a kind
-            // whose row was taken out of it, or pointed at the wrong row, would gate nothing
-            // while the router still answered with it. The eleven `is_<kind>_file` functions
-            // were that second answer, one per module, and nothing in the tree ever compared
-            // the two; this compares them for every name this app ships.
+            // INVARIANT: the reached kind's own `named_as` row also claims the name. `named_as`
+            // is the per-kind single-row answer (exhaustive match; a wrong row claims wrong
+            // names or nothing) used by preview gating (`previewed_as`) and layout; this
+            // replaces the per-module `is_<kind>_file` copies that previously drifted from
+            // `kind_of`.
             if let Some(reached) = reached {
                 if !named_as(path, &config, reached) {
                     unexpected.push(format!(
@@ -232,11 +213,9 @@ fn every_shipped_name_reaches_the_kind_its_list_is_written_for() {
         unexpected.join("\n  ")
     );
 
-    // And every name written down in the table is still one two lists hold. An entry whose name
-    // has left one of the two is an exception nothing would notice the table no longer needs —
-    // it asserts the same kind the order already gives — and the table is meant to be as small
-    // as the overlaps it records. It is how a `.cdr` entry outlived the list that carried the
-    // second name.
+    // INVARIANT: every `SHARED` entry is still claimed by >= 2 kinds; a stale entry is an
+    // exception the table no longer needs and would hide a real one. (`cdr` once outlived its
+    // second list.)
     let stale: Vec<String> = SHARED
         .iter()
         .map(|(shared, _)| (*shared, kinds_claiming(Path::new(shared), &config)))
@@ -251,22 +230,18 @@ fn every_shipped_name_reaches_the_kind_its_list_is_written_for() {
     );
 }
 
-/// The half of the `Ebook` kind is the one answer two tables used to work out for
-/// themselves, and the drift it can suffer is a file whose kind is the book's and whose
-/// reader is the comic's — which nothing above either would notice, because the kind was
-/// right and only the page underneath it was wrong.
+/// `page_of` answers the `Ebook` half for every shipped `[ebook]` name: `Page::Pdf` only for
+/// the page spellings (`pdf`/`pdfa`/`epdf`), `Page::Comic` for comic containers.
 ///
-/// It is asserted over every name the book list ships rather than over a sample, and both
-/// ways round: each name reaches the half its own spelling settles, and the two spellings
-/// that are a page and a comic of the same kind are told apart from each other. The first
-/// alone would pass a table that answered every name with a comic.
+/// Pins the half `native_formats::page_job` turns into `NativeJob::Pdf`/`Comic`; both halves
+/// must be present or the test proves nothing. `kind_of` must still answer `Ebook` either way.
 #[test]
 fn every_shipped_book_name_reaches_the_half_its_spelling_settles() {
     let config = AppConfig::default();
 
-    // The names the shipped list holds that are a page and a comic, read off the list
-    // rather than written here, so a name added to either list is covered by this without
-    // being added to this.
+    // Names come from `lists::EBOOK`; the page tier mirrors
+    // `src/formats/ebook_formats.rs::page_spelling` (`pdf`/`pdfa`/`epdf`), so a new spelling
+    // there must be added here too.
     let expected: Vec<(String, Page)> = lists::EBOOK
         .entries(&config)
         .iter()
@@ -300,8 +275,7 @@ fn every_shipped_book_name_reaches_the_half_its_spelling_settles() {
             ));
         }
 
-        // And the kind the router reaches is the book's either way: the half is what
-        // picks the reader, not whether the file is a book at all.
+        // Half picks the reader (`NativeJob::Pdf` vs `Comic`); the kind stays `Ebook` for both.
         assert_eq!(
             kind_of(&path, &config),
             Some(PreviewType::Ebook),
@@ -320,12 +294,16 @@ fn every_shipped_book_name_reaches_the_half_its_spelling_settles() {
     );
 }
 
-/// The half of a drawing is the second answer two tables used to work out for themselves,
-/// and it is asked in both directions: the image list asks it to reach the drawing's kind
-/// rather than the picture's, and the loader asks it to pick the reader. A name the two
-/// answered differently about is a metafile handed to the browser engine, so the assertion
-/// is that both directions agree for every shipped name — and that a name reaching either
-/// kind from the *other* list is still the drawing it is.
+/// `drawing_of` splits shipped `[vector]` + `[image]` names: `Svg` only for `svg`/`svgz`
+/// (reached as `Vector`), every other name `Replayed` (reached as its own list's kind).
+///
+/// Pins: at least one `Svg` and one `Replayed` name exist; `kind_of` returns `Vector` for
+/// SVG names and the listed kind otherwise; no name listed in `[image]` is reached as
+/// `Vector` (an SVG left in `[image]` would be redirected by
+/// `src/formats/routing.rs::claim_images`; shipped `[image]` has none).
+/// Note: the `half == expected_half` assert compares `half` with a value derived from `half`
+/// and is tautological — the real checks are `kind_of` vs `expected_kind` and the `[image]`
+/// guard below.
 #[test]
 fn every_shipped_drawing_name_reaches_one_half_and_the_list_agrees() {
     let config = AppConfig::default();
@@ -334,8 +312,7 @@ fn every_shipped_drawing_name_reaches_one_half_and_the_list_agrees() {
     let mut saw_svg = false;
     let mut saw_replayed = false;
 
-    // The drawings this app ships, read off the two lists that hold them rather than
-    // written here, so a name added to either is covered by this without being added here.
+    // Shipped drawing-like names from `lists::VECTOR` and `lists::IMAGE` with their list kind.
     let shipped: Vec<(String, PreviewType)> = lists::VECTOR
         .entries(&config)
         .iter()
@@ -377,9 +354,9 @@ fn every_shipped_drawing_name_reaches_one_half_and_the_list_agrees() {
             }
         }
 
-        // A drawing is reached from the vector list, and from the image list only where a
-        // hand-edited entry left it there — never the other way round, which is the whole
-        // of what the image entry is for.
+        // INVARIANT: no shipped `[image]` name is reached as `Vector`; a `[image]` name that
+        // `drawing_of` calls `Svg` (explicit `svg` entry) would be redirected here by
+        // `claim_images`, so shipped lists must not carry one.
         if reached == Some(PreviewType::Vector) && listed_as == PreviewType::Images {
             wrong.push(format!(
                 "`{name}` was reached as a drawing through the image list, which is the \
@@ -400,18 +377,20 @@ fn every_shipped_drawing_name_reaches_one_half_and_the_list_agrees() {
     );
 }
 
-/// The picture list is the master bucket for everything Windows decodes that *is* a picture, and
-/// only for those: the ten spellings of the codecs beside the ones that were always there, and the
-/// camera raws, the cursor and the run-length bitmap the engine's picture converter was the only
-/// home for. What is not a picture is another kind's however an engine draws it — a layered
-/// document, a scanner's dataset, a page of rich text — and that is the half of the rule this
-/// test is as much about as the names it does move.
+/// `[image]` is the master bucket for pictures Windows/WIC decodes and only for those.
+///
+/// Pins the WIC codec spellings added to `[image]` (see
+/// `src/formats/lists/built_ins.rs::IMAGE_EXTENSIONS_BEFORE_THE_WIC_SPELLINGS`) plus camera
+/// raws, `cur`, `rle`; each is `Images` by name and not `Magick`. Non-pictures stay elsewhere
+/// (`xcf`/`dcm`/`miff`/`jp2` -> `Magick`, `emf`/`wmf` -> `Vector`, `rtf` -> `Text`). Also pins
+/// `chain`: `Images = [Native, ImageMagick]`, `Magick = [ImageMagick]`, `Models = [F3d]`.
 #[test]
 fn the_pictures_windows_decodes_are_the_picture_lists() {
     let config = AppConfig::default();
 
     for name in [
-        // The ten spellings of the codecs there already were.
+        // WIC/Windows-codec spellings (`dib`, `exif`, `heics`, `heifs`, `avcs`, `avifs`, `hif`,
+        // `icon`, `jxr`, `wdp`).
         "picture.dib",
         "picture.exif",
         "picture.heics",
@@ -422,7 +401,7 @@ fn the_pictures_windows_decodes_are_the_picture_lists() {
         "picture.icon",
         "picture.jxr",
         "picture.wdp",
-        // And the camera raws, the cursor and the run-length bitmap.
+        // Camera raws, `cur`, `rle`: moved from `[magick]` to `[image]` (WIC decodes them).
         "shot.3fr",
         "shot.arw",
         "shot.cr2",
@@ -470,9 +449,8 @@ fn the_pictures_windows_decodes_are_the_picture_lists() {
         );
     }
 
-    // What is not a picture is another kind's, however an engine could rasterise it. The
-    // layered document and the scanner's dataset stay the image converter's, a metafile is the
-    // drawing layer's, and a page of rich text is the text kind's.
+    // Non-pictures stay other kinds' even though ImageMagick could rasterise them:
+    // `xcf`/`dcm`/`miff`/`jp2` -> `Magick`, `emf`/`wmf` -> `Vector`, `rtf` -> `Text`.
     for (name, kind) in [
         ("picture.xcf", PreviewType::Magick),
         ("scan.dcm", PreviewType::Magick),
@@ -494,17 +472,14 @@ fn the_pictures_windows_decodes_are_the_picture_lists() {
         );
     }
 
-    // And a page of rich text is the text kind's: it is drawn as a page rather than shown as a
-    // picture, and a name that is the text list's today is not to be moved by a later change.
+    // `rtf` stays `Text` (paged text, not `[image]`).
     assert_eq!(
         kind_of_name(Path::new("page.rtf"), &config),
         Some(PreviewType::Text),
         "a `.rtf` is a page of text"
     );
 
-    // The two readers of the picture kind, and the one of the converter's, are what the chains say
-    // as well: the pictures are read here first and developed by the engine only where that read
-    // answered nothing.
+    // `chain(Images) = [Native, ImageMagick]`; `chain(Magick) = [ImageMagick]` only.
     assert_eq!(
         chain(PreviewType::Images),
         &[Reader::Native, Reader::ImageMagick],
@@ -516,8 +491,7 @@ fn the_pictures_windows_decodes_are_the_picture_lists() {
         "the engine's own names have no reader in front of it"
     );
 
-    // A model is the kind whose only reader is an engine, and whose list is the one that says so:
-    // a `.stl` is a model by its name alone, and it is no other kind's read off the same name.
+    // `.stl` is `Models` by name only (sole reader `F3d`), and no other kind's `named_as`.
     let model = Path::new("model.stl");
     assert_eq!(
         kind_of_name(model, &config),
@@ -543,11 +517,13 @@ fn the_pictures_windows_decodes_are_the_picture_lists() {
     }
 }
 
-/// **A model's name is half of the claim and the file's own front is the other half.** A `.bin`
-/// is a name the `[f3d]` list carries and a name half this machine's formats share, so a file of
-/// that name which is not a point cloud is not a model at all: it is answered with no kind, which
-/// starts nothing, rather than with the kind that would launch the viewer for it (see
-/// `model_formats`). A mesh is still claimed, because its front says what its name promised.
+/// `Models` needs name AND content: `kind_of_name` claims a `.bin` from `[f3d]`, but a file whose
+/// head fails `model_formats::claims_content` routes to `None` (`Asked::File`), so nothing
+/// launches f3d for it.
+///
+/// Positive cases: TerraScan `.bin` header (version 20020715, identifier 970401) and a
+/// `solid`-prefixed `.stl`; negative: junk `.bin` -> no kind and `Reader::F3d` absent from
+/// `readers_for`.
 #[test]
 fn a_model_is_the_kind_its_own_head_confirms_and_no_other() {
     let config = crate::config::config::AppConfig::default();
@@ -573,7 +549,8 @@ fn a_model_is_the_kind_its_own_head_confirms_and_no_other() {
         "nothing of that route asks the viewer about a file that is not a model"
     );
 
-    // 56 bytes, version 20020715, identifier 970401: the header of a real TerraScan file.
+    // TerraScan header prefix for `model_formats.rs::terrasolid`: version 20020715 at byte 4
+    // (little-endian), identifier 970401 at byte 8; 64 zero bytes pad the rest.
     let cloud = folder.join("a-cloud.bin");
     let mut head = b"8\x00\x00\x00\xeb\x7d\x31\x01\xa1\xce\x0e\x00".to_vec();
     head.extend_from_slice(&[0u8; 64]);
@@ -595,16 +572,18 @@ fn a_model_is_the_kind_its_own_head_confirms_and_no_other() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// **A drawing is the one file two kinds can draw, and what settles it is the geometry it holds.**
-/// The viewer reads only the 3D half of the DXF format — a `3DFACE`, and a `POLYLINE` whose flag
-/// word says it is a 3D one, a mesh or a polyface — while the render engine beside it imports the
-/// 2D drafting sheet whole. So a file of the name is claimed by its own group codes rather than by
-/// the name, which is also why a `3DFACE` written as a label is still a sheet (see
-/// `model_formats::dxf`), and the one thing beyond the file that the answer needs is the machine:
-/// with no viewer here to draw it, the file stays the drawing it always was.
+/// For a real file (`Asked::File`), `.dxf` routes to `Models` only when f3d is available, the
+/// `3D` gate is open, and `src/formats/model_formats/dxf.rs::is_3d` finds a `3DFACE` or a
+/// `POLYLINE` with flags 8/16/64; otherwise `Libre`.
+///
+/// Group-code scan, not text search: a `3DFACE` used as a TEXT/layer value is not an entity,
+/// ACIS entities (`3DSOLID`/`REGION`) are not 3D geometry for the importer, a 2D `POLYLINE`
+/// (flags 1) is a sheet, and scanning stops at `SCAN_BYTES`/`SCAN_PAIRS`. Binary DXF fails
+/// `ascii_dxf` and stays `Libre`. No viewer (`f3d_render::available_in`, `3D` gate, or empty
+/// `[f3d]`) -> `Libre`.
 #[test]
 fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
-    // A drawing of one entity list, in the sections a real file carries in front of it.
+    // Minimal DXF: HEADER (`$ACADVER` AC1015) + ENTITIES section wrapping `entities`.
     fn drawing(entities: &str) -> String {
         format!(
             "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
@@ -615,9 +594,8 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
     let folder = std::env::temp_dir().join("rust-hover-preview-dxf-route");
     std::fs::create_dir_all(&folder).expect("a test folder");
 
-    // A machine with the viewer on it, without one being installed: the setting names a file, and
-    // what the claim asks is whether there is one to run (`f3d_render::available_in`), which
-    // nothing in the routing ever begins.
+    // Fake installed viewer: `f3d_path` points at an existing file, which is all
+    // `f3d_render::available_in` checks (filesystem lookup only; routing never launches f3d).
     let program = folder.join("f3d.exe");
     std::fs::write(&program, b"not a viewer, and never begun").expect("a program");
     let config = AppConfig {
@@ -636,9 +614,9 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         path
     };
 
-    // Verbatim DXF right-justifies each group code in three columns, so the file a machine writes
-    // opens `  0\r\nSECTION` rather than `0\r\nSECTION`: the padding is the drawing's own
-    // formatting, and the claim is the same one behind it.
+    // Verbatim DXF right-justifies group codes in 3 columns (`  0\r\nSECTION`); `ascii_dxf`
+    // allows a BOM plus up to `DXF_CODE_PAD` (4) spaces/tabs before `0\r\nSECTION`, and the
+    // body scan trims each code line before parsing.
     for (name, body, kind) in [
         (
             "a-padded-face.dxf",
@@ -660,15 +638,13 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         );
     }
 
-    // The geometry the viewer imports, an entity at a time, so a name that stopped being the
-    // viewer's says which one did.
+    // One entity per case so a regression names the entity that stopped being f3d's.
     for (name, entities) in [
         ("a-face.dxf", "0\n3DFACE\n8\n0\n10\n0\n11\n1\n"),
         ("a-3d-polyline.dxf", "0\nPOLYLINE\n66\n1\n70\n8\n"),
         ("a-mesh.dxf", "0\nPOLYLINE\n66\n1\n70\n16\n"),
         ("a-polyface.dxf", "0\nPOLYLINE\n66\n1\n70\n64\n"),
-        // Mixed geometry and annotations is still the viewer's: the labels are dropped rather
-        // than the scene.
+        // Mixed `3DFACE` + `MTEXT` + `DIMENSION`: annotations are ignored, geometry wins.
         (
             "a-labelled-solid.dxf",
             "0\nMTEXT\n1\nplate 3\n0\n3DFACE\n8\n0\n0\nDIMENSION\n70\n32\n",
@@ -693,13 +669,14 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
             "a-sheet.dxf",
             "0\nLWPOLYLINE\n90\n4\n70\n0\n0\nARC\n10\n0\n0\nTEXT\n1\nplate 3\n",
         ),
-        // The ACIS bodies, which the viewer's importer cannot read at all.
+        // ACIS solids (`3DSOLID`, `REGION`): importer cannot read them, so `Libre`.
         ("an-acis-body.dxf", "0\n3DSOLID\n70\n1\n0\nREGION\n70\n1\n"),
-        // A name written as a value, which is a label rather than an entity.
+        // `3DFACE` as group 8 (layer) / group 1 (TEXT) value: a label, not an entity.
         ("a-labelled-sheet.dxf", "0\nTEXT\n8\n3DFACE\n1\n3DFACE\n"),
-        // A 2D polyline: the flags say the entity the viewer would read nothing of.
+        // 2D `POLYLINE` (flags 1): no 3D flag bit, so a sheet.
         ("a-flat-polyline.dxf", "0\nPOLYLINE\n70\n1\n"),
-        // Past the bound the scan is bounded to, so the answer is the sheet's.
+        // Filler exceeds `SCAN_PAIRS` (20,000 pairs = 10,000 TEXT entities, 160 KB) before the
+        // trailing `3DFACE` and before `SCAN_BYTES` (256 KiB), so `Libre`.
         (
             "a-sheet-past-the-bound.dxf",
             &format!(
@@ -723,8 +700,7 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         );
     }
 
-    // The binary spelling is the render engine's whatever it holds: the viewer's importer reads
-    // the ASCII one only.
+    // Binary DXF (`AutoCAD Binary DXF` sentinel) fails `ascii_dxf` -> `Libre` whatever it holds.
     let binary = written(
         "a-binary-face.dxf",
         "AutoCAD Binary DXF\r\n\u{1a}\u{0}0\u{0}3\u{0}D\u{0}F\u{0}A\u{0}C\u{0}E\u{0}",
@@ -735,11 +711,10 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         "a drawing written as binary is the render engine's"
     );
 
-    // And the same file through the whole of a route: what its bytes say is no opinion, since the
-    // name it carries is the one the signature named, so the kind the loader draws it as is the
-    // router's — which is what a 3D drawing reaching the viewer depends on. A content tier that
-    // answered the render engine's kind here would hand the file to the engine that draws nothing
-    // of it (see `content_type::classify`).
+    // Whole route: the `dxf` signature names `dxf` and the file's own extension agrees, so
+    // `src/formats/content_type/probe.rs::classify` returns `Content::Unknown` (name decides)
+    // and `route.named` stays `Models`. If content answered `Kind(Libre)`, `drawn_by_of` would
+    // hand a 3D mesh to LibreOffice instead of f3d.
     let mesh = folder.join("a-face.dxf");
     let probe = crate::formats::content_type::Probe::read(&mesh);
     let route = resolve(&mesh, &config, &probe);
@@ -750,8 +725,8 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
     );
     assert_eq!(route.named, Some(PreviewType::Models));
 
-    // And the machine's half: with no viewer installed there is nothing to claim the scene, so
-    // the drawing is the sheet's — which is the answer it had before the viewer was asked at all.
+    // Machine half: `AppConfig::default()` has no chosen viewer, so result follows
+    // `f3d_render::available()` (`Models` if installed, else `Libre`).
     let mesh = folder.join("a-face.dxf");
     assert_eq!(
         kind_of_with_facts(&mesh, &AppConfig::default(), None),
@@ -763,9 +738,9 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         "a drawing of a mesh is the viewer's where one is installed and the sheet's where none is"
     );
 
-    // And the two settings that keep it a sheet: the tray's `3D` gate, which is a preview nobody
-    // asked for, and a list that no longer names the file — a machine with the viewer on it either
-    // way.
+    // Two overrides that keep `.dxf` `Libre` even with the fake viewer: `3D` gate off
+    // (`f3d_preview_enabled = false` -> `claim_libre`'s `the_viewers` false) and `[f3d]` no
+    // longer naming the file (`f3d_extensions = []`).
     for closed in [
         AppConfig {
             f3d_preview_enabled: false,
@@ -783,8 +758,8 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
         );
     }
 
-    // A name alone is answered without the file being read, which is the form `content_type`
-    // asks: the 2D/3D split is the body's question, and a name has no body.
+    // `Asked::Name`: `claim_libre` returns `Libre` without touching the body; this is the
+    // `kind_of_content_name` form `content_type` asks.
     assert_eq!(
         kind_of_name(&mesh, &config),
         Some(PreviewType::Libre),
@@ -794,9 +769,8 @@ fn a_drawing_is_the_kind_of_geometry_its_own_group_codes_name() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The walk narrows a chain and never reorders it: what a file can be asked of is what its
-/// kind declares, less whatever this machine cannot answer with, in the order the kind
-/// names them — so the reader asked first is the first of the chain that can answer.
+/// `readers_for` is a subsequence of `chain(kind)`: same order, only unavailable/refused
+/// readers dropped; first asked reader for a document equals the first declared one.
 #[test]
 fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
     for (name, kind) in [
@@ -819,8 +793,7 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
             "`{name}` cannot be asked of more readers than {kind:?} declares"
         );
 
-        // A subsequence rather than a set: every reader asked is one the chain names, and
-        // they come in the order it names them.
+        // Subsequence check (not set): order must match `chain`, duplicates impossible.
         let mut rest = declared.iter();
         for reader in &asked {
             assert!(
@@ -842,16 +815,17 @@ fn the_readers_a_file_is_asked_of_are_its_chain_narrowed() {
     );
 }
 
-/// Narrowing a chain while the configuration's lock is already held answers rather than
-/// deadlocking on that lock.
+/// `readers_for` answers under a held `CONFIG` lock instead of re-locking it (deadlock).
 ///
-/// `readers_for` takes the configuration in hand because its callers hold it (`request_engine_render`
-/// asks under the lock), and an availability asked through `available` reads that lock again on
-/// the same thread: the render engine's reader and the model renderer's both did, so a document
-/// or a model hover stopped the preview thread — and every other thread waiting on the lock —
-/// for good. The ask runs on a thread of its own under a timeout so a deadlock is a failed test
-/// rather than a stopped test binary (see `office_formats`'s held-lock test, which is the same
-/// defect on the engine chain).
+/// INVARIANT: the render-engine reader (`Reader::LibreOffice`) and model reader (`Reader::F3d`)
+/// inside `readers_for` use `*_available_in(config)`/`refused_in`, never `available()`/
+/// `program()` which lock `CONFIG` again on the same thread (non-reentrant mutex); other
+/// readers' `available()` helpers read process caches, not `CONFIG`
+/// (`src/formats/routing/readers.rs::can_answer`). Callers hold the guard:
+/// `src/ui/preview_window/engine_render.rs::request_engine_render` (`kind_of` + `readers_for`
+/// under one lock). Worker thread + 10 s `recv_timeout` turns a deadlock into a failed test.
+/// Same defect pinned for the engine chain in
+/// `src/formats/office_formats.rs::asking_for_an_engine_under_the_held_lock_answers_rather_than_deadlocks`.
 #[test]
 fn narrowing_a_chain_under_the_held_lock_answers_rather_than_deadlocks() {
     let config = AppConfig::default();
@@ -888,10 +862,9 @@ fn narrowing_a_chain_under_the_held_lock_answers_rather_than_deadlocks() {
     );
 }
 
-/// The two questions this module answers are the same question but in one place, and that
-/// place is the video list's two shared names: asked of a file that is not a transport
-/// stream, the content is read and the text lists win; asked of a name the content has
-/// already answered with, there is nothing to read and the video list's answer stands.
+/// The two video entry points for `ts`/`mts`: `kind_of_name` (`Asked::Name`) claims by list
+/// membership -> `Videos`; `kind_of` (`Asked::File`) reads the bytes -> `Text` for a
+/// nonexistent/non-MPEG-TS file.
 #[test]
 fn a_name_the_content_answered_with_is_asked_of_the_lists_alone() {
     let config = AppConfig::default();
@@ -909,10 +882,8 @@ fn a_name_the_content_answered_with_is_asked_of_the_lists_alone() {
     );
 }
 
-/// The fold the pin's own buttons walk by is the one a user would draw: a picture a
-/// converter develops is a picture, a book a converter converted and a page an engine
-/// drew are both a document, and a drawing is a drawing whether it was reached through
-/// the image list or the vector one.
+/// `nav_category` folds every `PreviewType` into its pin-navigation category
+/// (`src/formats/routing.rs::nav_category`): engine halves fold into their base kind's group.
 #[test]
 fn a_kind_folds_into_the_thing_a_user_would_call_it() {
     for (kind, expected) in [
@@ -936,9 +907,8 @@ fn a_kind_folds_into_the_thing_a_user_would_call_it() {
     }
 }
 
-/// A kind and the kind it shares a switch with are one category, always: the two answers
-/// `All` and `Category` give a folder are supposed to differ, and a pair of kinds the tray
-/// cannot switch apart is a difference they cannot have.
+/// Kinds sharing a tray switch (`PreviewType::enabled_in`/`set_enabled_in`) are one
+/// `nav_category`, so `PinNavFileTypes::Category` walks never split a switch group.
 #[test]
 fn the_kinds_that_share_a_switch_share_a_category() {
     let config = AppConfig::default();
@@ -960,9 +930,8 @@ fn the_kinds_that_share_a_switch_share_a_category() {
         PreviewType::Models,
     ];
 
-    // The whole set is switched off one kind at a time, and every kind whose own gate
-    // went down with it is the kind that shares its switch — which is the fold's own
-    // table, read back off the gates rather than off the arms that wrote it.
+    // Clear all 11 gate fields, then turn one kind's switch back on via `set_enabled_in` (engine
+    // halves flip their base kind's field): every other kind now enabled shares that switch.
     for kind in kinds {
         let mut probe = config.clone();
         probe.image_preview_enabled = false;
@@ -984,9 +953,9 @@ fn the_kinds_that_share_a_switch_share_a_category() {
             "{kind:?} is switched back on by the switch it is written for"
         );
 
-        // What one switch turns on is one category: the tray can only narrow a walk by
-        // something it can also switch, so a gate that brought up a kind of another
-        // category would put a file in a walk the user had turned off.
+        // INVARIANT: every kind brought up by this switch has the same `nav_category`; a
+        // switch turning on another category would leak files into a filtered walk the user
+        // turned off.
         for other in kinds {
             if other.enabled_in(&probe) {
                 assert_eq!(
@@ -999,10 +968,10 @@ fn the_kinds_that_share_a_switch_share_a_category() {
     }
 }
 
-/// The chain names the readers of each kind, and the two names whose preview was given up
-/// on purpose keep the single reader they have: a `.cdr` is a page an engine draws and
-/// nothing without one, and a `.chm` is a listing that is there immediately rather than a
-/// page that takes two seconds to draw.
+/// `chain` declarations: `Document = [Office, LibreOffice]`, `Images = [Native, ImageMagick]`,
+/// `Magick = [ImageMagick]`; `.cdr` routes to `Libre` (1 reader) and `.chm` to `Peazip`
+/// (1 reader, immediate listing; Calibre's page costs seconds — see
+/// `DEFAULT_PEAZIP_EXTENSIONS` history in `src/formats/lists/built_ins.rs`).
 #[test]
 fn the_chain_names_the_readers_of_each_kind() {
     let config = AppConfig::default();
@@ -1038,9 +1007,9 @@ fn the_chain_names_the_readers_of_each_kind() {
     }
 }
 
-/// A sound is reached by its name, and a container whose streams a probe found a sound in
-/// and no picture is reached by that verdict — the one thing a list cannot say, and the
-/// one thing that takes a file away from the video claim above it.
+/// `Audio`: by `[audio]` name, or by the `audio_formats::remember_audio_only` verdict for a
+/// video-named container whose streams hold sound and no picture (`claim_video` declines it,
+/// `claim_audio` accepts it; both `kind_of` and `kind_of_name` see the verdict).
 #[test]
 fn a_sound_is_the_name_it_carries_or_the_streams_a_probe_found() {
     let config = AppConfig::default();
@@ -1065,9 +1034,8 @@ fn a_sound_is_the_name_it_carries_or_the_streams_a_probe_found() {
         "a sound is played inside this app's own process before FFmpeg's player is asked"
     );
 
-    // A container the video list claims, whose own streams the probe found no picture in:
-    // the verdict is what answers it, and it is remembered under the file it was read from
-    // rather than under its name — so the path here is one no other test writes.
+    // `remember_audio_only` keys on `head::Key` (path + mtime + len), not extension, and the
+    // map is global with no per-test cleanup: use a path no other test names.
     let probed = Path::new("routing-test-audio-only-container.mkv");
     assert_eq!(
         kind_of(probed, &config),
@@ -1089,21 +1057,13 @@ fn a_sound_is_the_name_it_carries_or_the_streams_a_probe_found() {
     );
 }
 
-/// One route and the four questions it is made of are the same four answers, for every
-/// name this app ships.
+/// `resolve`'s fields equal the standalone questions for every shipped list path:
+/// `route.named == kind_of`, `route.drawing == drawing_of`, `route.page == page_of` for
+/// `Ebook` (else `Comic`), and `route.drawn_by == DrawnBy::Nothing` iff `route.named` is one
+/// of the five engine-drawn kinds (`Document|Libre|Calibre|Magick|Models`; see [`DrawnBy`]).
 ///
-/// `resolve` exists so that a caller asks once and reads fields, and what that is worth is
-/// only true if the record cannot say something the functions it replaced would have
-/// disagreed with — so this asks both, over the shipped lists rather than over a sample, and
-/// compares. The kind and the half of each kind are the two that were reached from different
-/// modules, which is how a book came to be drawn by the reader the comic's or a drawing by
-/// the browser engine's: the kind was right and the reader was another kind's (see
-/// [`every_shipped_drawing_name_reaches_one_half_and_the_list_agrees`]).
-///
-/// Who draws it is asserted too, since that is the answer none of the four has on its own:
-/// a kind this app ships is drawn by something for every name, and the four engine kinds
-/// are the ones whose answer is `Nothing` — the engine's own window is not a reader of this
-/// app's, which is what `chain` is for (see [`DrawnBy`]).
+/// Pins the record against the per-module answers it replaced; the shipped loop exercises
+/// `Probe::read` on absent paths (`Content::Unknown`, name lists decide).
 #[test]
 fn a_route_says_what_the_four_questions_it_is_made_of_say() {
     let config = AppConfig {
@@ -1146,10 +1106,9 @@ fn a_route_says_what_the_four_questions_it_is_made_of_say() {
                 );
             }
 
-            // The kinds an engine's own window draws rather than a reader of this app's, so they
-            // are the arms that answer `Nothing` — the only way a claimed kind has no hand to be
-            // drawn by. It is the four half-kinds an engine draws *for* another kind, and the one
-            // kind that has no reader here at all.
+            // Engine-drawn kinds map to `DrawnBy::Nothing` in `drawn_by_of`: the four engine
+            // halves (`Document`/`Libre`/`Calibre`/`Magick`) plus `Models` (sole reader `F3d`).
+            // Every other claimed kind has a reader or renderer here.
             let engine_kind = matches!(
                 route.named,
                 Some(PreviewType::Document)
@@ -1174,9 +1133,10 @@ fn a_route_says_what_the_four_questions_it_is_made_of_say() {
     }
 }
 
-/// **A custom preset claims a file only when its program resolves on this machine.**
-/// `is_custom_preview` asks the same resolved-program rule `show` and the cold press roads do,
-/// so a preset whose `.exe` is missing does not claim a file it cannot draw.
+/// A custom preset claims only when `exe_path()` resolves: `custom_preset_for` (name only)
+/// still finds it, `is_custom_preview` and `custom_preset_that_draws` return false/`None`
+/// until the resolver yields a path. Same rule as
+/// `src/ui/preview_window/custom_preview.rs::{show, open_fully, a_preset_claims}`.
 #[test]
 fn a_custom_preset_with_an_unresolved_exe_is_not_a_custom_preview() {
     let mut missing = crate::config::config::CustomPreset::named("MissingExe");
@@ -1204,6 +1164,8 @@ fn a_custom_preset_with_an_unresolved_exe_is_not_a_custom_preview() {
     );
 }
 
+/// `text_show_extensionless` gates extensionless names for `named_as(Text)` and `kind_of`;
+/// `.txt` stays `Text` both ways.
 #[test]
 fn extensionless_files_route_to_text_when_enabled() {
     let mut config = AppConfig::default();
@@ -1232,6 +1194,8 @@ fn extensionless_files_route_to_text_when_enabled() {
     assert_eq!(kind_of(txt_path, &config), Some(PreviewType::Text));
 }
 
+/// `text_dont_preview_secrets` (default true) hides `.env`/`.env.local` from `Text`; template
+/// exemption in `src/formats/secret_files.rs::is_secret_file` keeps `.env.example` previewed.
 #[test]
 fn secret_files_are_not_previewed_when_enabled_and_previewed_when_disabled() {
     let mut config = AppConfig::default();
@@ -1239,18 +1203,17 @@ fn secret_files_are_not_previewed_when_enabled_and_previewed_when_disabled() {
     let env_local = Path::new(".env.local");
     let env_example = Path::new(".env.example");
 
-    // Enabled by default: secrets are blocked
+    // Default true: `.env` and `.env.local` blocked.
     assert!(config.text_dont_preview_secrets);
     assert!(!named_as(env_file, &config, PreviewType::Text));
     assert_eq!(kind_of(env_file, &config), None);
     assert!(!named_as(env_local, &config, PreviewType::Text));
     assert_eq!(kind_of(env_local, &config), None);
 
-    // .env.example is an exempt template, so it is previewed
+    // `.env.example`: template suffix exempt in `is_secret_file`.
     assert!(named_as(env_example, &config, PreviewType::Text));
     assert_eq!(kind_of(env_example, &config), Some(PreviewType::Text));
 
-    // When disabled: secrets in text lists can be previewed
     config.text_dont_preview_secrets = false;
     assert!(named_as(env_file, &config, PreviewType::Text));
     assert_eq!(kind_of(env_file, &config), Some(PreviewType::Text));
@@ -1258,9 +1221,11 @@ fn secret_files_are_not_previewed_when_enabled_and_previewed_when_disabled() {
     assert_eq!(kind_of(env_local, &config), Some(PreviewType::Text));
 }
 
-/// **A global exclusion outranks every kind's list, every preset and the file's own bytes.**
-/// A `.zip` named by `excluded_extensions` is neither the archive list's nor a preset's, and
-/// nothing routes it at all, while a name the list does not carry still routes as before.
+/// `config.excludes` (dotted-tail match via `archive_formats::claims_in`) outranks every list,
+/// custom preset and content answer: excluded `.zip` is `None` from `kind_of*`, false from
+/// `named_as`/`previewed_as`/`is_custom_preview`, `Content::Foreign` from `content_type::of`.
+/// Non-excluded names (`png`, other archives) route unchanged; a dotted `tar.gz` exclusion
+/// matches only names ending in it.
 #[test]
 fn excluded_extensions_outrank_lists_custom_presets_and_content() {
     let zip = Path::new(r"C:\downloads\release.zip");
@@ -1315,7 +1280,8 @@ fn excluded_extensions_outrank_lists_custom_presets_and_content() {
     );
     assert!(named_as(png, &config, PreviewType::Images));
 
-    // A dotted entry matches the end of the whole file name, as the archive list reads one.
+    // Dotted exclusion entries use `archive_formats::claims_in` (Compound rule), same as
+    // `[archive]`: `tar.gz` matches the name tail, not extension `gz` alone.
     let dotted = AppConfig {
         excluded_extensions: vec!["tar.gz".into()],
         ..AppConfig::default()
