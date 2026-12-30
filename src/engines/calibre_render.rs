@@ -1,56 +1,35 @@
-//! Ebook pages produced by an installed Calibre.
+//! Ebook pages produced by an installed Calibre (`ebook-convert.exe`).
 //!
-//! This app draws a PDF from its own reader and nothing else as a book. Everything a person
-//! actually buys, borrows or scans is a format that reader does not open — the Kindle and
-//! Mobipocket families, the open EPUB, the FictionBook, the Sony container, the Palm databases the
-//! first ebooks arrived as, and the scanned book — and a hover onto one of them shows nothing at
-//! all today. Calibre is the tool that opens them, and what it hands back is a PDF of what it read,
-//! which is the one thing this app already knows how to draw.
+//! Scope: ebook formats this app has no reader for; `crate::formats::calibre_formats` is the
+//! format list and the reasons each name is or is not in it. The engine is the user's own
+//! installation, never bundled or linked, and is run as a user runs it: `<book>` in, one PDF out,
+//! no other arguments. The PDF is cached through `document_cache::store` under `ENGINE_NAME`
+//! (`"calibre"`) as `PageKind::Pdf`, keyed by book + version + engine, so every hover after the
+//! first reads the kept page instead of converting again. The page is drawn at
+//! `PreviewType::Calibre`'s scale, backdrop and gate, which share `PreviewType::Ebook`'s:
+//! `src/ui/preview_window/preview_scale.rs`, `src/formats/routing.rs::backdrop_of`,
+//! `src/config/config/setting_types.rs::PreviewType::enabled_in`.
 //!
-//! What is asked of it is the engine's own converter, `ebook-convert`, run the way a user runs it:
-//! a book in, a PDF out, nothing else on the command line. That PDF is what the preview is made
-//! from — the page at the `Ebook` kind's scale, over the `Ebook` kind's backdrop, under the
-//! `Ebook` kind's switch — and it is kept as a page in the document cache, named for the book, the
-//! version of it and this engine, so every hover after the first is a read of that file rather than
-//! another conversion (see `document_cache`).
+//! INVARIANT: only names `crate::formats::calibre_formats::is_engine_ebook` claims are asked
+//! about (bytes outrank name); `request` rechecks it plus `available()`. A book the engine will
+//! not convert leaves a refusal mark (`document_cache::refuse`), read via `refused(path)`; marks
+//! expire after `document_cache::REFUSAL_TTL` (120 s), so a bad list entry costs one conversion
+//! per window, not one forever.
 //!
-//! The engine is asked about the names its own input plugins declare and no others — see
-//! `calibre_formats`, which is the list and the reasons each name is or is not in it — so a picture
-//! or a document never pays for a conversion that could not answer. A name the engine cannot read
-//! is answered with no preview once and then remembered, so a name put in the list by mistake
-//! costs one conversion and never another.
+//! ORDER / THREADING: `ebook-convert` is a Python program that walks every page of the book and
+//! takes seconds at least, so it never runs on the preview loop. `request` queues on the single
+//! `WORKER` thread (`supervisor::Worker`: one conversion at a time, newest queued request replaces
+//! the waiting one) and returns without waiting. Callers poll `rendered_page` / `refused`; a hover
+//! that outlives the loop's 25 s cap (`OFFICE_RENDER_WAIT_SECS`,
+//! `src/ui/preview_window/media_data.rs`) stops waiting, the conversion runs on, and the landed
+//! page serves the next hover. A conversion past `engine_give_up()` (`engine_give_up_seconds` in
+//! `config.ini`; UNIT: seconds, default 60, clamp 1..=3600 in
+//! `src/config/config/defaults.rs::sanitize_engine_give_up_secs`) is ended and its book refused.
 //!
-//! A conversion is a whole book rather than a page, and it is seconds at the least: the engine is a
-//! Python program that boots itself and its whole framework before it reads a byte, and what it
-//! then does is walk every page of the book and write them out. So it is not something a preview
-//! can wait on — the caller is the preview loop, and a loop held inside a launch is a hover that
-//! does not come up, a tray that does not answer and a pointer that cannot leave the file it is on.
-//! The conversion therefore runs on a thread of its own. What the loop asks is [`request`], which
-//! returns at once, and what it waits for is the page appearing under [`rendered_page`] — the same
-//! wait a document an installed render engine draws has, in the same box, with the hover replayed
-//! when the page lands. One conversion runs at a time, and the book waiting behind it is the newest
-//! one asked for.
-//!
-//! An engine that has stopped answering is the other half of that, and here it is the ordinary
-//! case rather than the exception: a book the engine cannot read — one whose DRM it will not open,
-//! one whose scan it cannot decode — can take minutes to say so, and some do not say so at all. A
-//! conversion that has outrun the give-up bound (`engine_give_up_seconds` in `config.ini`) is therefore ended where it stands, and the
-//! book it was on is remembered as one the engine will not convert. What is bounded is also the
-//! *first* hover of a large book: a hover stops waiting after the app's own cap whatever the engine
-//! is doing, and the conversion runs on, so the book is drawn for the next hover rather than for
-//! the one that asked.
-//!
-//! **What this module is not is a process the app keeps, and that is why there is no `Calibre TTL`
-//! row in the `Engine` submenu.** It is the shape `imagemagick_render` and `peazip_render` have
-//! rather than the shape `office_render`, `libreoffice_render` and the browser have, and the reason
-//! is the engine's own: `ebook-convert` is a converter — it is handed a book, writes the book back
-//! out as a PDF and exits — so there is nothing to hold open between books and nothing for an idle
-//! time to bound. The three engines that have a TTL are the ones that are *applications*: an Office
-//! instance driven through automation, a LibreOffice kept running with a document of this app's own
-//! open beside it, and a browser whose whole point is to be pointed at the next page. None of that
-//! exists here. What a user who wants their books to open faster changes is not a TTL but the page
-//! cache: a second hover of a book whose page is still held costs no conversion at all — which is
-//! the same answer `peazip_render` gives, and the same reason.
+//! GOTCHA: no TTL row in the `Engine` submenu (`docs/tray.md`): `ebook-convert` converts one book
+//! and exits, so there is no process to keep warm (same shape as `imagemagick_render` /
+//! `peazip_render`, unlike `office_render` / `libreoffice_render` / the WebView2 hosts). The lever
+//! for repeat hovers is the page cache (`document_cache_mb`), not a TTL.
 
 use crate::config::config::{decode_budget_bytes, engine_give_up, AppConfig};
 use crate::engines::document_cache::{self, PageKind};
@@ -60,27 +39,24 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-/// The name this engine's pages are kept under, which is what tells one of its pages from the page
-/// an Office application or an installed render engine drew for the same file (see
-/// `document_cache::key`).
+/// Engine name in this engine's `document_cache` keys; distinct from the Office engine names, and
+/// not one of `src/engines/document_cache.rs::is_office_engine`'s names, so its page files carry
+/// the bare hash (`document_cache::key`).
 pub const ENGINE_NAME: &str = "calibre";
 
-/// The program inside an installation that reads a book: the engine's converter, which is the one
-/// entry point every one of these formats is opened through.
+/// Converter binary inside the Calibre installation; the one entry point for every format here.
 const ENGINE_IMAGE: &str = "ebook-convert.exe";
 
-/// How often the give-up wait looks.
+/// Poll interval of the give-up wait (`supervisor::wait`).
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
-/// Where Calibre keeps its programs, for the two places the installer puts them and for a portable
-/// copy a user may have put beside `config.ini`.
+/// Locate `ebook-convert.exe`, cached once per process in `FOUND`.
 ///
-/// The folder is the one the Windows installer writes by default — `Calibre2`, which is not a
-/// version but the name the application has installed itself under since its second major version
-/// — and the portable copies are the two places every other engine of this app's is looked for
-/// beside: the folder `config.ini` lives in, and the folder the app runs from. Nothing is guessed
-/// at from the `PATH`: the engine this app runs is the one inside a Calibre installation, and
-/// nothing else on the machine is asked as one.
+/// ORDER: (1) `C:\Program Files\Calibre2`, `C:\Program Files (x86)\Calibre2` (Windows installer
+/// default folder; `Calibre2` is the install name, not a version); (2) portable
+/// `calibre/ebook-convert.exe` beside `config.ini` (`AppConfig::config_path`), then beside the
+/// running exe (`std::env::current_exe`).
+/// GOTCHA: `PATH` is never searched; only a Calibre installation counts.
 fn converter() -> Option<PathBuf> {
     static FOUND: Lazy<Option<PathBuf>> = Lazy::new(|| {
         for candidate in [
@@ -113,38 +89,35 @@ fn converter() -> Option<PathBuf> {
     FOUND.clone()
 }
 
-/// Whether an engine is installed to convert these books with.
+/// Whether `converter` found an installed `ebook-convert.exe`.
 pub fn available() -> bool {
     converter().is_some()
 }
 
-/// The page already converted for this version of the book, if there is one: a PDF the PDF path
-/// reads the way it reads any other.
-///
-/// Nothing is started and nothing is waited on here. This is the question "has the engine answered
-/// yet?" asked of the document cache — a preview is laid out from what it finds, and a hover that
-/// is waiting for one keeps asking it until the answer is there (see [`request`]).
+/// Kept page for this version of `path`, if any (`document_cache::page`); the "has the engine
+/// answered yet?" poll, starting and waiting on nothing.
+/// CONTRACT: returns the cached path as-is with no PDF-header check (unlike
+/// `cli_office_render::rendered_page`); `document_cache::page` only checks the file still exists
+/// and stamps its LRU use. Callers poll this while waiting on [`request`].
 pub fn rendered_page(path: &Path) -> Option<PathBuf> {
     document_cache::page(path, ENGINE_NAME).map(|page| page.path)
 }
 
-/// Whether the engine has already turned this version of the book down: the mark a conversion that
-/// wrote no page leaves where a page would have been.
-///
-/// It is what a hover waiting on that book reads as "nothing is coming" — the spinner comes down
-/// rather than running out its wait — and what keeps the conversion from being paid for a second
-/// time. A mark ages out, so a book that was unreadable for a while — locked, or half-copied, or
-/// opened while the engine was still installing itself — is asked about again (see
-/// `document_cache`).
+/// Whether a refusal mark exists for this version of `path` (`document_cache::refused`).
+/// CONTRACT: `convert`/`run` leave the mark when no page is produced; it keeps an unreadable book
+/// from being converted again and ends a waiting hover's wait rather than running out its cap.
+/// Marks expire after `document_cache::REFUSAL_TTL` (120 s), so a transient failure (locked,
+/// half-copied, engine still installing) is retried.
 pub fn refused(path: &Path) -> bool {
     document_cache::refused(path, ENGINE_NAME)
 }
 
-/// Ask the engine for a page for `path`.
+/// Queue a conversion of `path` on `WORKER`; returns without waiting.
 ///
-/// Nothing is waited on and nothing is answered: the conversion runs on the engine thread below,
-/// and what a caller watches for is the page appearing in the folder it is kept in, or the mark
-/// that says it is not coming. A hover that asked for one is replayed when it is there.
+/// CONTRACT: no-op unless `crate::formats::calibre_formats::is_engine_ebook(path)` and
+/// `available()`; also no-op when a page (`rendered_page`) or refusal (`refused`) is already
+/// cached, or when `path` is already the run in flight (`supervisor::running_source`). Callers
+/// watch `rendered_page` / `refused`.
 pub fn request(path: &Path) {
     if !crate::formats::calibre_formats::is_engine_ebook(path) || !available() {
         return;
@@ -153,39 +126,33 @@ pub fn request(path: &Path) {
         return;
     }
 
-    // A conversion that has been inside one book for longer than any of them takes has stopped
-    // answering, so it is ended here rather than queued behind: what that frees is the thread it
-    // was holding and the book that is waiting for it.
+    // End a run past the give-up bound instead of queueing behind it: `supervisor::wait` then
+    // returns `None` (the book is refused) and the worker thread is freed for newer requests.
     supervisor::end_hung(Adapter::Calibre, engine_give_up());
 
-    // A request for the book already being converted is that request. One that arrives while
-    // another waits replaces it, the way the loader's slot does: the newest hover is the one the
-    // pointer is on, and a book whose hover has gone is one nobody is waiting for.
+    // This book is already the run in flight: the in-flight request covers it, and queueing it
+    // again would convert it a second time afterwards. A request for a different book replaces
+    // whatever waits in `WORKER`'s one-slot queue (newest hover wins, like the loader's slot).
     if supervisor::running_source(Adapter::Calibre).as_deref() == Some(path) {
         return;
     }
 
     let book = path.to_path_buf();
     WORKER.request(move || {
-        // Whatever the engine makes of the book is written where a page is kept, or left
-        // unwritten as a mark: there is nothing to answer with here, and nothing to send. The
-        // side that asked reads the folder the page lands in (see `request`). A panic is
-        // contained for the reason the loader contains one: one book's failure is that book's,
-        // and the thread goes on to the next hover.
+        // Outcome is only cache state (page or refusal mark); nothing is returned or sent. The
+        // inner `catch_unwind` is redundant with `supervisor::Worker::run`'s own, kept as in the
+        // other adapters so one book's panic cannot end the conversion thread.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert(&book)));
     });
 }
 
-/// The thread conversions run on, and the one book waiting behind whatever is being converted now.
-/// Nothing is done between conversions but the wait, so the thread is asked for nothing there.
+/// Single conversion thread; its one-slot queue holds the newest book waiting behind the current
+/// conversion. `on_idle` is `None` (nothing runs between conversions).
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
 
-/// Convert `source` into a page, by running the engine the way a user would: one book in, one PDF
-/// out, and a wait that ends rather than holding a hover for good.
-///
-/// What the engine wrote is kept as the book's page. A book it would not convert is answered with
-/// nothing, and that is written down where the page would have been, so the conversion is not paid
-/// for twice.
+/// Convert `source` to a PDF and keep it as the book's page.
+/// CONTRACT: any failure (no program, no stage folder, `run` returned `None`) leaves a refusal
+/// mark (`document_cache::refuse`) instead of a page.
 fn convert(source: &Path) {
     let Some(program) = converter() else {
         return;
@@ -195,8 +162,8 @@ fn convert(source: &Path) {
         return;
     };
 
-    // Whatever a run before this one left behind is not read: the conversion is given the name of
-    // the file it is to write, and only that file is looked for.
+    // Fresh stage per run: anything a previous run left is deleted, a fresh folder is created,
+    // and only the exact `written` path is read back.
     std::fs::remove_dir_all(&stage).ok();
     if std::fs::create_dir_all(&stage).is_err() {
         document_cache::refuse(source, ENGINE_NAME);
@@ -214,13 +181,12 @@ fn convert(source: &Path) {
     let _ = std::fs::remove_dir_all(&stage);
 }
 
-/// Run the engine over one book, and answer the bytes of the PDF it wrote — or nothing where it
-/// wrote none, ended badly, or was given up on.
-///
-/// The book is named to the engine by its whole path, and the page by a name of this app's own
-/// rather than by the book's: a conversion reads what it is given and writes what it is told, so
-/// nothing about the file's own name can move a file of this app's or be read as one of the
-/// engine's own switches.
+/// Run `ebook-convert <source> <written>` on one book and return the bytes of the PDF it wrote,
+/// or `None` when it produced none.
+/// CONTRACT: `written` is an app-chosen path (`stage/page.pdf`), never derived from the book's
+/// name. `supervisor::wait` only proves the process exited before `engine_give_up()` (exit status
+/// is not inspected); the output file must exist, fit `decode_budget_bytes()`, and start with
+/// `%PDF-` (5-byte magic) to count as converted.
 fn run(program: &Path, source: &Path, written: &Path) -> Option<Vec<u8>> {
     let mut child = supervisor::hidden_command(program)
         .arg(source)
@@ -231,19 +197,16 @@ fn run(program: &Path, source: &Path, written: &Path) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
 
-    // A process this app started is put in the job every other engine is put in, and held in a
-    // record beside it: one that outlives the app does not outlive it by much, one that is given
-    // up on is ended by name and id wherever it is asked about from, and one a run never got to
-    // end is answered for by the next run's reaper (see `engine_processes`).
+    // `engine_processes::record`: adopt the child into the app's job and persist image + pid +
+    // creation time so `supervisor::end_hung` or the next run's reaper can verify and end it.
     crate::app::engine_processes::record(ENGINE_IMAGE, child.id());
 
-    // What the engine is converting, published for the threads that may decide it has stopped
-    // answering while this one waits.
+    // Publish the in-flight source + pid so other threads can ask `supervisor::running_source`
+    // and `end_hung` while this thread waits.
     supervisor::begin(Adapter::Calibre, source, child.id());
 
-    // The conversion's own bound, which is the same give-up every other thread reads: a book still
-    // being converted and an engine that has stopped converting look the same from the outside,
-    // and time is what tells them apart.
+    // Same `engine_give_up()` bound callers use through `end_hung`: a slow conversion and a hung
+    // engine look identical from outside, so elapsed time is the only discriminator.
     let converted = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
 
     supervisor::stop(Adapter::Calibre);
@@ -253,21 +216,15 @@ fn run(program: &Path, source: &Path, written: &Path) -> Option<Vec<u8>> {
         return None;
     }
 
-    // Nothing of a conversion is believed but the file it wrote: an engine that ended well and
-    // wrote nothing, and one that wrote something that is not a PDF, are both a book it would not
-    // convert. What is read is bounded like every other read of this app's, by the ceiling one
-    // hover may decode for — a book of a thousand scanned pages is a PDF of gigabytes, and one
-    // past the budget is one no preview could draw.
+    // Trust only the file written: missing, over `decode_budget_bytes()`, or lacking `%PDF-` all
+    // mean "not converted" (a scanned book's PDF can exceed the decode budget).
     let page = supervisor::read_file_within_budget(written, decode_budget_bytes())?;
     page.starts_with(b"%PDF-").then_some(page)
 }
 
-/// The folder a conversion is staged in.
-///
-/// Nothing of the user's stays in it longer than a conversion takes — it is emptied before every
-/// one and taken away after it — and where it is is the app's own scratch folder under the temp
-/// folder, which is where every other scratch file an engine can only answer with is written (see
-/// `document_cache::temp_folder`).
+/// Staging folder for conversions: `<temp>/rust-hover-preview/calibre`
+/// (`document_cache::temp_folder`). `convert` removes it before and after every run; a leftover
+/// from a killed process is cleared at the next run's start.
 fn stage_folder() -> Option<PathBuf> {
     Some(document_cache::temp_folder().join("calibre"))
 }
@@ -276,10 +233,9 @@ fn stage_folder() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// The list of names this engine is asked about is the format list's, and the answer is the
-    /// same whichever side asks it: what the request side asks the engine about is what the box
-    /// and the loader ask it about, so a hover is never waiting for a conversion nothing was asked
-    /// to make.
+    /// With `calibre_extensions` set to `DEFAULT_CALIBRE_EXTENSIONS`, `is_engine_ebook` accepts
+    /// ebook names and rejects other kinds' names.
+    /// GOTCHA: mutates the process-global `crate::CONFIG` and never restores it.
     #[test]
     fn asks_about_the_books_its_own_list_names() {
         if let Ok(mut config) = crate::CONFIG.lock() {
@@ -309,8 +265,8 @@ mod tests {
         }
     }
 
-    /// What a page is kept under is a name of this engine's own, so that a book and a document
-    /// that is the same file cannot be handed each other's page (see `document_cache::key`).
+    /// `ENGINE_NAME` is `"calibre"` and differs from the Office engine names, so `document_cache::key`
+    /// never maps a Calibre page and an Office page of the same file to the same name.
     #[test]
     fn keeps_its_pages_under_its_own_name() {
         assert_eq!(ENGINE_NAME, "calibre");

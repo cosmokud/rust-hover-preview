@@ -1,19 +1,19 @@
 //! Office documents rendered by a command-line converter.
 //!
-//! ONLYOFFICE's Document Builder and the three ArtCraft CLIs (WordCraft, GridCraft and
-//! DeckCraft, one per Office family) are converters rather than applications: each reads a
-//! document, writes a page and exits. What they have in common is the whole of the work here, so they share one implementation and differ
-//! only in the program asked and the arguments it is given.
+//! Scope: ONLYOFFICE's Document Builder and the three ArtCraft CLIs (WordCraft, GridCraft and
+//! DeckCraft, one per Office family). All four are converters, not applications: each reads a
+//! document, writes a PDF and exits, so they share this one implementation and differ only in
+//! the program, install locations and arguments (`exe_name`, `engine_folder`, `candidates`,
+//! `artcraft_args`, `onlyoffice_script`).
 //!
-//! Nothing is bundled with this app and nothing is linked against: the engine is the user's own
-//! installation, looked for where it installs, and run as the user runs it. A conversion is a
-//! launch, so a page is converted once per document and kept as a page, named for the document,
-//! the version of it and this engine (see `document_cache`). One conversion runs at a time,
-//! because one converter at a time is what a hover needs.
+//! CONTRACT: nothing is bundled or linked; the engine is the user's own installation, run as the
+//! user runs it. A conversion is a launch, so a page is converted once per document+version+
+//! engine and kept in `document_cache` (see `artifact_engine`, `document_cache::key`). One
+//! conversion runs at a time (`WORKER` single thread + `CONVERTING` lock).
 //!
-//! The program is the first one found: a path the user pointed at in the tray, then the
-//! installation folders below, then the `PATH`. A pointed-at path that has gone is not fatal:
-//! what is installed is used instead, and the tray re-marks it.
+//! ORDER (`program_in`): an existing pointed-at path, then `detected_program` (`candidates`
+//! install folders, then `PATH`). A vanished pointed-at path is ignored, not fatal: the detected
+//! install answers instead and the tray marks it missing (`src/shell/tray/commands/setters.rs`).
 
 use crate::config::config::{engine_give_up, AppConfig, OfficeEngine};
 use crate::engines::document_cache::{self, Page, PageKind};
@@ -26,18 +26,20 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// How often the give-up wait looks.
+/// Poll interval of the give-up wait (`supervisor::wait`).
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
-/// The thread conversions run on, and the one document waiting behind whatever is being drawn
-/// now. One for both engines: a hover is one document, and a conversion is a launch either way.
+/// Single conversion thread shared by all CLI engines; its one-slot queue holds the newest
+/// document waiting behind the current conversion. `on_idle` is `None`.
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
 
-/// The one conversion running at a time, for the reason the worker is one.
+/// One-conversion seat held across `rendered`/`rendered_whole_for_hover` (poisoned lock ->
+/// conversion skipped); `discard_a_leftover_stage` `try_lock`s it to stand down while converting.
 static CONVERTING: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
-/// Clear a stage tree a previous run's conversion left behind, unless this run is converting
-/// right now. Called once, from the tray's startup sweep (`document_cache::discard_leftovers`).
+/// Delete the stage tree a previous run left behind (`workspace()/stage`) unless a conversion is
+/// in progress (`CONVERTING::try_lock` fails); caller `document_cache::discard_leftovers` (tray
+/// start, `src/main.rs`).
 pub(crate) fn discard_a_leftover_stage() {
     if CONVERTING.try_lock().is_err() {
         return;
@@ -50,8 +52,7 @@ pub(crate) fn discard_a_leftover_stage() {
     let _ = std::fs::remove_dir_all(folder.join("stage"));
 }
 
-/// The program an engine runs, by the name a record carries and the file a folder is searched
-/// for.
+/// Executable file name for a CLI engine (`""` for non-CLI engines).
 fn exe_name(engine: OfficeEngine) -> &'static str {
     match engine {
         OfficeEngine::OnlyOffice => "docbuilder.exe",
@@ -62,7 +63,7 @@ fn exe_name(engine: OfficeEngine) -> &'static str {
     }
 }
 
-/// The folder a portable copy may be put in, beside `config.ini`, the way LibreOffice's is.
+/// Portable folder name beside `config.ini` for `engine` (`""` for non-CLI engines).
 fn engine_folder(engine: OfficeEngine) -> &'static str {
     match engine {
         OfficeEngine::OnlyOffice => "onlyoffice",
@@ -73,7 +74,7 @@ fn engine_folder(engine: OfficeEngine) -> &'static str {
     }
 }
 
-/// The path the user pointed at, where one is set. Trimmed the way `config.ini` is read.
+/// Trimmed user-pointed path from `config` for `engine`; blank or non-CLI -> `None`.
 fn manual_path(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
     let path = match engine {
         OfficeEngine::OnlyOffice => &config.onlyoffice_path,
@@ -87,11 +88,11 @@ fn manual_path(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// The folders a program of this engine's may be in, in the order they are tried.
-///
-/// ONLYOFFICE's Document Builder is an SDK archive rather than an installer, so what is listed
-/// here is where one is sensibly unpacked; WordCraft's MSI installs into `%LOCALAPPDATA%` by
-/// default and into `Program Files` when it is installed for every user.
+/// Install locations probed for `engine`'s program in order; `detected_program` takes the first
+/// existing file. ORDER: `<config.ini dir>/<engine_folder>/<exe>`; per-user ONLYOFFICE
+/// (`Programs/ONLYOFFICE/DocumentBuilder`) or ArtCraft trio (`Programs/ArtCraft/<label>`,
+/// `engine.label()`) under `%LOCALAPPDATA%` (fallback `BaseDirs::data_local_dir`); then the same
+/// suffix under each `program_files()` root.
 fn candidates(engine: OfficeEngine) -> Vec<PathBuf> {
     let name = exe_name(engine);
     let mut found = Vec::new();
@@ -122,8 +123,8 @@ fn candidates(engine: OfficeEngine) -> Vec<PathBuf> {
             }
         }
         OfficeEngine::WordCraft | OfficeEngine::GridCraft | OfficeEngine::DeckCraft => {
-            // The ArtCraft installers put each app in a folder of its own name under
-            // `ArtCraft`, per-user by default and for every user where so installed.
+            // ArtCraft installers: `%LOCALAPPDATA%\Programs\ArtCraft\<label>` per-user, or
+            // `<ProgramFiles>\ArtCraft\<label>` all-users; folder name is `engine.label()`.
             let app = engine.label();
             if let Some(folder) = local_app_data.as_ref() {
                 found.push(
@@ -144,8 +145,8 @@ fn candidates(engine: OfficeEngine) -> Vec<PathBuf> {
     found
 }
 
-/// The `Program Files` folders this machine has: the 64-bit one, the 32-bit one and the
-/// architecture-neutral name, each where the environment names it.
+/// `Program Files` roots named by the environment, in order: `ProgramW6432` (64-bit),
+/// `ProgramFiles`, `ProgramFiles(x86)` (32-bit); unset vars skipped, duplicates removed.
 fn program_files() -> Vec<PathBuf> {
     let mut roots = Vec::new();
 
@@ -160,8 +161,7 @@ fn program_files() -> Vec<PathBuf> {
     roots
 }
 
-/// The first program of that name on the `PATH`, where the engine was put there rather than
-/// installed.
+/// First `<folder>/<name>` that is an existing file along `PATH`.
 fn on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
 
@@ -170,8 +170,8 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// The program this engine runs under `config`: the pointed-at path where it is still there,
-/// the first installation otherwise, and nothing at all where neither is.
+/// Program `engine` runs under `config`: the pointed-at path when it still exists as a file,
+/// else `detected_program`. Non-CLI engine -> `None`.
 pub fn program_in(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
     if !engine.is_cli() {
         return None;
@@ -186,8 +186,9 @@ pub fn program_in(config: &AppConfig, engine: OfficeEngine) -> Option<PathBuf> {
     detected_program(engine)
 }
 
-/// The program the machine's own folders and `PATH` answer with, whatever the user has pointed
-/// at: what the tray's detection row shows, and what is run when no pointed-at path is there.
+/// Program the machine itself offers for `engine`, ignoring user config: first existing file in
+/// `candidates`, else `exe_name` on `PATH`. Non-CLI engine -> `None`.
+/// XREF: shown by the tray's detection rows (`src/shell/tray/submenus.rs`).
 pub fn detected_program(engine: OfficeEngine) -> Option<PathBuf> {
     if !engine.is_cli() {
         return None;
@@ -199,8 +200,7 @@ pub fn detected_program(engine: OfficeEngine) -> Option<PathBuf> {
         .or_else(|| on_path(exe_name(engine)))
 }
 
-/// The program this engine runs here and now, read from the configuration. It is the same
-/// answer as [`program_in`], for a caller with no configuration in hand.
+/// [`program_in`] against `CONFIG`; poisoned lock -> `None`.
 pub fn program(engine: OfficeEngine) -> Option<PathBuf> {
     CONFIG
         .lock()
@@ -208,28 +208,27 @@ pub fn program(engine: OfficeEngine) -> Option<PathBuf> {
         .and_then(|config| program_in(&config, engine))
 }
 
-/// Whether there is a program to draw this engine's documents with, under `config`.
+/// Whether `program_in(config, engine)` is `Some`.
 pub fn available_in(config: &AppConfig, engine: OfficeEngine) -> bool {
     program_in(config, engine).is_some()
 }
 
-/// Whether there is a program to draw this engine's documents with, here and now.
+/// Whether `program(engine)` is `Some` (reads `CONFIG`).
 pub fn available(engine: OfficeEngine) -> bool {
     program(engine).is_some()
 }
 
-/// Whether this engine's hover is a ranged first page rather than the whole document, with
-/// the whole document kept apart under the `-full` name for a pin (see `document_cache`).
-///
-/// DeckCraft exports one slide, GridCraft the first sheet and WordCraft the first page;
-/// ONLYOFFICE's Document Builder has no page or sheet selection to ask for, so its one
-/// conversion is both, under its own name.
+/// Whether `engine`'s hover is a ranged first page with the whole document kept apart under the
+/// `-full` name (`document_cache::whole_engine`). Delegates to `OfficeEngine::ranges_hover`: true
+/// for LibreOffice and the ArtCraft trio; false for OnlyOffice (no page selection; one conversion
+/// is both), MicrosoftOffice, and the aggregate `ArtCraft` choice.
 fn ranges_hover(engine: OfficeEngine) -> bool {
     engine.ranges_hover()
 }
 
-/// The name an artifact of `engine` is kept under: the whole document's where the hover is
-/// ranged and this artifact is the whole one, the engine's own everywhere else.
+/// Cache engine name for an artifact of `engine`: `document_cache::whole_engine` (`<name>-full`)
+/// when `whole` and the hover is ranged, else the engine's own name (OnlyOffice's whole document
+/// stays under its own name).
 fn artifact_engine(engine: OfficeEngine, whole: bool) -> String {
     if whole && ranges_hover(engine) {
         document_cache::whole_engine(engine.as_str())
@@ -238,33 +237,31 @@ fn artifact_engine(engine: OfficeEngine, whole: bool) -> String {
     }
 }
 
-/// Whether a hover of `engine` asks for the whole document in one conversion instead of the
-/// ranged first page: the ArtCraft trio, where a pin of this document would start in Full Mode
-/// (see `AppConfig::pinned_document_starts_full`). The one conversion then answers both — the
-/// hover draws its first page from the whole PDF, and the pin opens the same artifact without
-/// a second launch — where a Full Mode pin of a page-only hover would otherwise commission
-/// another conversion of a document the engine lays out in full either way.
-///
-/// An Office document whose family `office_condense` handles never takes that road: its hover
-/// is the condensed first page, and a Full Mode pin commissions the whole document on take-up
-/// if it needs one. Asking for the whole document here would bypass condensing and make the
-/// hover pay for every slide, sheet or page again.
-///
-/// ONLYOFFICE's one conversion is its whole document already, and Microsoft Office exports one
-/// page by design: neither is ranged, so neither has a choice to make here.
+/// Whether a hover of `engine` asks for the whole document in one conversion instead of its
+/// ranged first page: `engine.is_cli() && ranges_hover(engine)` (the ArtCraft trio) and a pin of
+/// the document would start in Full Mode (`AppConfig::pinned_document_starts_full`: `pdf_full_mode`
+/// and either `solo_pin_mode` or not `only_a_hand_invoked_pin_is_available()`).
+/// WHY: one conversion answers both — the hover draws page 1 of the whole PDF and the pin opens
+/// the same kept artifact without a second launch; a page-only hover would commission another
+/// conversion of a document the engine lays out in full anyway.
+/// Not the whole story for condensing — `hover_asks_whole_for` adds the family filter. OnlyOffice
+/// (one whole conversion) and MicrosoftOffice (page export) are not ranged; LibreOffice and the
+/// aggregate `ArtCraft` choice are not `is_cli()`.
 fn hover_asks_whole_in(config: &AppConfig, engine: OfficeEngine) -> bool {
     engine.is_cli() && ranges_hover(engine) && config.pinned_document_starts_full()
 }
 
-/// Whether a hover of `path` and `engine` asks for the whole document in one conversion: the
-/// Full Mode one-conversion road (see [`hover_asks_whole_in`]) for the formats condensing does
-/// not cover, never for an Office family it does.
+/// [`hover_asks_whole_in`] for `path`, excluding every family `office_condense::family_of`
+/// covers (non-`None`).
+/// WHY: a condensable Office hover uses the condensed first page; asking whole would bypass
+/// condensing and make the hover pay for every slide/sheet/page, while a Full Mode pin
+/// commissions the whole document on take-up only if needed.
 fn hover_asks_whole_for(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool {
     hover_asks_whole_in(config, engine)
         && crate::engines::office_condense::family_of(path).is_none()
 }
 
-/// [`hover_asks_whole_for`] against the configuration in force.
+/// [`hover_asks_whole_for`] under `CONFIG`; poisoned lock -> `false`.
 fn hover_asks_whole(path: &Path, engine: OfficeEngine) -> bool {
     CONFIG
         .lock()
@@ -272,13 +269,13 @@ fn hover_asks_whole(path: &Path, engine: OfficeEngine) -> bool {
         .unwrap_or(false)
 }
 
-/// The page already drawn for this version of the document by this engine, if there is one:
-/// the hover's page — the first page, slide or sheet where the engine ranges its hover.
+/// Kept hover page for this version of `path` under `engine`, usable (`usable`: opens and starts
+/// with `%PDF-`).
 ///
-/// A ranged engine's whole artifact is a page too: the first page of the whole PDF is the
-/// hover's page, so where the hover asked for the whole document (see
-/// `hover_asks_whole_in`) and the engine's own ranged name holds nothing, the whole document
-/// stands in for it.
+/// CONTRACT: tries the engine's own key first; for a CLI ranged engine (`engine.is_cli() &&
+/// ranges_hover(engine)`, i.e. the ArtCraft trio) falls back to the `-full` artifact
+/// (`artifact_engine(engine, true)`), whose page 1 is the hover page. Own ranged page wins when
+/// both are usable. Does not consult Full Mode / `hover_asks_whole_in`.
 pub fn rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
     if let Some(page) = document_cache::page(path, engine.as_str()) {
         if usable(&page) {
@@ -297,9 +294,12 @@ pub fn rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
     None
 }
 
-/// The whole document this engine has already converted for this version of it, if there is
-/// one: the artifact a pin opens in the PDF viewer. Where the hover is not ranged it is the
-/// hover's own page, which is the whole document already.
+/// Kept whole-document artifact for this version of `path`, usable (`usable`).
+/// CONTRACT: for CLI engines only (`pdf_viewer::whole_pdf_is_present` gates `engine.is_cli()`);
+/// ranged engines (ArtCraft trio) read the `-full` key `artifact_engine(engine, true)`; non-ranged
+/// OnlyOffice returns `rendered_page` (its one conversion is already the whole document under the
+/// engine's own name). MicrosoftOffice/LibreOffice have their own modules (`office_render`,
+/// `libreoffice_render`) and must not be passed here.
 pub fn whole_rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
     if !ranges_hover(engine) {
         return rendered_page(path, engine);
@@ -310,13 +310,12 @@ pub fn whole_rendered_page(path: &Path, engine: OfficeEngine) -> Option<PathBuf>
     usable(&page).then_some(page.path)
 }
 
-/// Whether this engine has already turned this version of the document down, under `config`:
-/// a hover page is not in hand and neither conversion that would answer it is coming.
-///
-/// A hover that asks for the whole document (see `hover_asks_whole_in`) is only turned down
-/// once the whole conversion has been refused and the first-page fallback beside it as well
-/// (see `rendered_whole_for_hover`): a whole refused alone leaves the first page still to try,
-/// and one refused after the first page succeeded is answered by that page.
+/// Whether this engine has already turned this version of `path` down under `config`: no usable
+/// hover page (`rendered_page`) and no conversion that could answer it still pending.
+/// CONTRACT: when `hover_asks_whole_for(config, path, engine)` (Full-Mode one-conversion hover),
+/// BOTH the `-full` artifact and the engine's own ranged name must be refused; a whole refusal
+/// alone leaves the ranged first-page fallback to try (`rendered_whole_for_hover`). A usable
+/// hover page (own or `-full` fallback) makes this `false` first.
 pub fn refused_in(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool {
     if rendered_page(path, engine).is_some() {
         return false;
@@ -330,7 +329,8 @@ pub fn refused_in(config: &AppConfig, path: &Path, engine: OfficeEngine) -> bool
     }
 }
 
-/// Whether this engine has already turned this version of the document down.
+/// [`refused_in`] under `CONFIG`; poisoned lock falls back to `document_cache::refused` for the
+/// engine's own name only.
 pub fn refused(path: &Path, engine: OfficeEngine) -> bool {
     match CONFIG.lock() {
         Ok(config) => refused_in(&config, path, engine),
@@ -338,9 +338,11 @@ pub fn refused(path: &Path, engine: OfficeEngine) -> bool {
     }
 }
 
-/// Whether this engine has turned down the whole document for this version of it: a pin
-/// waiting on that conversion reads it as the whole conversion not coming, and keeps the
-/// hover's page it already has (see `pdf_viewer::whole_pdf_is_owed`).
+/// Whether the whole artifact for this version of `path` is refused: ranged engines read
+/// `document_cache::refused` for the `-full` key only; non-ranged engines delegate to `refused`
+/// (their own key is the whole document).
+/// XREF: `src/engines/pdf_viewer.rs::whole_pdf_was_refused` / `whole_pdf_is_owed` — a pin waits on
+/// this and keeps standing on the hover page when it is `true`.
 pub fn whole_refused(path: &Path, engine: OfficeEngine) -> bool {
     if !ranges_hover(engine) {
         return refused(path, engine);
@@ -349,17 +351,11 @@ pub fn whole_refused(path: &Path, engine: OfficeEngine) -> bool {
     document_cache::refused(path, &artifact_engine(engine, true))
 }
 
-/// Ask the engine for a page for `path`.
-///
-/// Where a pin would start in Full Mode and the engine ranges its hover (see
-/// `hover_asks_whole_for`), the hover asks for the whole document in one conversion — its
-/// page is the first page of that PDF, and the pin then opens the same kept artifact instead
-/// of commissioning a second conversion. Otherwise the hover asks for its ranged first page
-/// on its own, as it always did, condensed where this app can make one.
-///
-/// Nothing is waited on: the conversion runs on the worker above, and what a caller watches
-/// for is the page appearing in the folder it is kept in, or the mark that says it is not
-/// coming.
+/// Queue a hover conversion for `path` on `WORKER`; returns without waiting.
+/// CONTRACT: `hover_asks_whole(path, engine)` routes to `request_whole_for_hover` (Full-Mode pin,
+/// ranged CLI engine, non-condensable family; see `hover_asks_whole_for`); otherwise
+/// `request_artifact(path, engine, false)` asks for the ranged first page, condensed where
+/// `office_condense` can. Callers poll `rendered_page` / `refused`.
 pub fn request(path: &Path, engine: OfficeEngine) {
     if hover_asks_whole(path, engine) {
         request_whole_for_hover(path, engine);
@@ -368,8 +364,8 @@ pub fn request(path: &Path, engine: OfficeEngine) {
     }
 }
 
-/// Ask for the whole document on a hover's behalf, where one conversion is to serve both the
-/// hover's page and the pin's whole document (see `hover_asks_whole_in`).
+/// Queue `rendered_whole_for_hover` on `WORKER` (one conversion for hover + pin); no-op unless
+/// `engine.is_cli()`, `available(engine)`, and neither a usable hover page nor a refusal exists.
 fn request_whole_for_hover(path: &Path, engine: OfficeEngine) {
     if !engine.is_cli() || !available(engine) {
         return;
@@ -386,13 +382,16 @@ fn request_whole_for_hover(path: &Path, engine: OfficeEngine) {
     });
 }
 
-/// Ask the engine for the whole document for `path`, for a pin that will open it in the PDF
-/// viewer: the same ask with the whole artifact named, which is the hover's own conversion
-/// where the engine does not range its hover.
+/// Queue the whole-document conversion for a pin (`request_artifact(path, engine, true)`),
+/// cached under `artifact_engine(engine, true)` (the engine's own name when not ranged).
+/// XREF: `src/engines/pdf_viewer.rs::request_the_whole_pdf` for CLI engines.
 pub fn request_whole(path: &Path, engine: OfficeEngine) {
     request_artifact(path, engine, true);
 }
 
+/// Shared pin/hover queue gate: no-op for a non-CLI engine, missing program, usable kept
+/// artifact (`whole_rendered_page` / `rendered_page`), or matching refusal; else queues
+/// `rendered` on `WORKER` with `whole`.
 fn request_artifact(path: &Path, engine: OfficeEngine, whole: bool) {
     if !engine.is_cli() || !available(engine) {
         return;
@@ -415,15 +414,14 @@ fn request_artifact(path: &Path, engine: OfficeEngine, whole: bool) {
     });
 }
 
-/// The one-conversion hover of a ranged engine whose pins start in Full Mode: the whole
-/// document is converted first and kept under its `-full` name — which is the hover's page as
-/// much as the pin's document — and where that conversion is turned down the ranged first
-/// page is asked for instead, under the engine's own name.
-///
-/// A whole conversion refused while the first page still works is answered by that first
-/// page: the whole conversion is a way to answer both in one launch, never a reason to show
-/// nothing where a page could be drawn. A pin of such a document reads the whole refusal and
-/// keeps the first page standing (see `pdf_viewer::whole_pdf_is_owed`).
+/// One-conversion hover for a ranged CLI engine whose pins start in Full Mode: convert the whole
+/// document first under its `-full` name, falling back to the ranged first page under the
+/// engine's own name when the whole conversion is refused.
+/// ORDER: (1) `-full` conversion unless already refused; failure marks it refused; (2) own ranged
+/// conversion unless already refused; failure marks it refused. Page/refusal checks repeat after
+/// taking `CONVERTING` (conversion seat; poisoned -> `None`).
+/// WHY: a whole refusal alone must not hide a drawable first page; a pin reads `whole_refused`
+/// and keeps the hover page (`src/engines/pdf_viewer.rs::whole_pdf_is_owed`).
 fn rendered_whole_for_hover(path: &Path, engine: OfficeEngine) -> Option<PathBuf> {
     if let Some(kept) = rendered_page(path, engine) {
         return Some(kept);
@@ -463,12 +461,12 @@ fn rendered_whole_for_hover(path: &Path, engine: OfficeEngine) -> Option<PathBuf
     None
 }
 
-/// Convert a document whose page is not kept yet, and keep what the engine drew.
-///
-/// `whole` names which artifact is drawn: the hover's ranged first page, or the whole
-/// document a pin opens. The two are kept apart (see `artifact_engine`), and a refusal is
-/// marked under the artifact it was refused for, so a whole document a pin could not have
-/// does not refuse the hover its first page.
+/// Draw and keep the artifact `whole` (`false` = ranged first page, `true` = whole document) for
+/// `path` if it is not already cached or refused.
+/// CONTRACT: each artifact is cached/refused under its own `artifact_engine(engine, whole)` key,
+/// so a whole failure never refuses the hover's first page. ORDER: checks run twice — before and
+/// after taking `CONVERTING` (poisoned -> `None`) — so a page that landed while waiting is not
+/// drawn again.
 fn rendered(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
     let program = program(engine)?;
     let kept = if whole {
@@ -514,7 +512,7 @@ fn rendered(path: &Path, engine: OfficeEngine, whole: bool) -> Option<PathBuf> {
     Some(page.path)
 }
 
-/// Whether a kept page is there and is a PDF.
+/// Whether `page.path` opens and starts with `%PDF-` (first 5 bytes).
 fn usable(page: &Page) -> bool {
     let Ok(mut file) = std::fs::File::open(&page.path) else {
         return false;
@@ -523,7 +521,9 @@ fn usable(page: &Page) -> bool {
     std::io::Read::read_exact(&mut file, &mut header).is_ok() && &header == b"%PDF-"
 }
 
-/// The folder the converters work in, under this app's own data folder.
+/// Converters' working folder: `<data_root>/cli-office` in a portable run
+/// (`crate::paths::data_root`), else `%LOCALAPPDATA%/rust-hover-preview/cli-office`
+/// (`BaseDirs::data_local_dir`); `None` if neither is available.
 fn workspace() -> Option<PathBuf> {
     if let Some(portable) = crate::paths::data_root() {
         return Some(portable.join("cli-office"));
@@ -536,14 +536,12 @@ fn workspace() -> Option<PathBuf> {
     )
 }
 
-/// Convert `source` into a page, by running the engine the way a user would and reading what
-/// it wrote.
-///
-/// A hover (`whole` off) asks the ArtCraft CLIs for the first page only, where the engine
-/// can be asked for one — a deck's first slide, a workbook's first sheet, a document's first
-/// page — because a hover shows one page and a whole conversion lays out every page and
-/// sheet before it. A pin asks for the whole document, which is kept apart under the
-/// `-full` name (see `artifact_engine`).
+/// Convert `source` to a PDF and keep it under `artifact_engine(engine, whole)`.
+/// ORDER: fresh stage `<workspace>/stage/<engine>` (`TempDirGuard`); condense only for a ranged
+/// hover page (`!whole && ranges_hover(engine)`); run `convert_attempt`; on condensed-copy
+/// failure rebuild the stage and retry once with the original before refusing.
+/// CONTRACT: hover asks the ArtCraft trio for page/slide/sheet 1 only (`artcraft_args`); a pin
+/// asks for the whole document under `-full` (`artifact_engine`). CALLER: must hold `CONVERTING`.
 fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> Option<Page> {
     let folder = workspace()?;
     let stage = folder.join("stage").join(engine.as_str());
@@ -551,10 +549,9 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
     std::fs::create_dir_all(&stage).ok()?;
     let _stage_guard = supervisor::TempDirGuard::new(stage.clone());
 
-    // Only a ranged hover asks for a page rather than the whole document. ONLYOFFICE's one
-    // conversion is both the hover's page and the pin's whole document, so condensing its
-    // input would condense what a Full Mode pin later opens; the ArtCraft trio ranges its
-    // hover and is condensed here, while a whole conversion always uses the original.
+    // Condense only for a ranged hover page: whole conversions and OnlyOffice (one conversion
+    // is also the pin's whole document) must use the original, because the kept artifact is
+    // opened as the whole document later (`office_condense::prepare_for_request`).
     let condensed = crate::engines::office_condense::family_of(source).and_then(|family| {
         crate::engines::office_condense::prepare_for_request(
             source,
@@ -575,8 +572,8 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
         &stage,
     );
 
-    // A condensed copy the converter would not draw is this attempt's failure, not the
-    // document's: ask for the original in its place before anything is refused.
+    // A condensed copy the converter could not draw is the synthetic copy's failure, not the
+    // document's: drop its guard, rebuild the stage, retry once with the original before refusing.
     if page.is_none() && condensed.is_some() {
         drop(condensed_guard.take());
         std::fs::remove_dir_all(&stage).ok();
@@ -593,8 +590,11 @@ fn convert(program: &Path, source: &Path, engine: OfficeEngine, whole: bool) -> 
     )
 }
 
-/// One run of the converter for `input`, returning the PDF it wrote. The cache key and
-/// refusal remain the original `source`'s wherever the caller stores the result.
+/// One converter run reading `input` (original or condensed copy): returns `stage/page.pdf`'s
+/// bytes when it exists, fits `decode_budget_bytes()` and starts with `%PDF-`.
+/// CONTRACT: key/refusal stay the original `source`'s (caller's job); `input` only changes what
+/// is read. `supervisor::wait` is checked only for exiting before `engine_give_up()` (exit status
+/// ignored); missing/oversized/non-PDF output -> `None`.
 fn convert_attempt(
     program: &Path,
     input: &Path,
@@ -607,10 +607,10 @@ fn convert_attempt(
     let mut command = supervisor::hidden_command(program);
     match engine {
         OfficeEngine::OnlyOffice => {
-            // The SDK finds its own resources from the folder it was started in, so the
-            // converter runs where it is installed rather than where the app happens to be.
-            // The Document Builder has no page selection to ask for: its one conversion is
-            // the whole document whole, hover and pin alike.
+            // GOTCHA: Document Builder resolves its resources relative to its current directory,
+            // so run it with `current_dir` = the program's install folder, not the app's.
+            // CONTRACT: no page selection exists — one conversion is the whole document for
+            // hover and pin alike.
             if let Some(folder) = program.parent() {
                 command.current_dir(folder);
             }
@@ -633,6 +633,10 @@ fn convert_attempt(
         .spawn()
         .ok()?;
 
+    // `engine_processes::record` adopts it into the app's job and persists image+pid+creation so
+    // the reaper/`terminate_all_owned` can verify and end it (`forget` below on exit). CLI office
+    // has no `supervisor::Adapter` entry, so `supervisor::wait`'s `engine_give_up()` bound (kills
+    // child + descendants) is the only in-run give-up.
     crate::app::engine_processes::record(exe_name(engine), child.id());
 
     let drawn = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
@@ -652,12 +656,11 @@ fn convert_attempt(
     Some(page)
 }
 
-/// The arguments an ArtCraft CLI is run with to write `output` for `source`: the whole
-/// document where `whole`, the first page only where not — each engine asked the way its own
-/// command surface answers (see `convert`).
-///
-/// A path inside a command is a JSON string, escaped the way the Document Builder script's
-/// paths are (`js_string`).
+/// Arguments for an ArtCraft CLI writing `output` from `source`: ranged first page when
+/// `whole=false` (DeckCraft slide 1, GridCraft sheet 0 active, WordCraft print page 1), whole
+/// document when `whole=true` (GridCraft all sheets; WordCraft/DeckCraft `convert`).
+/// CONTRACT: paths embedded in `--cmd` JSON are escaped with `js_string`; `convert` takes raw
+/// paths.
 fn artcraft_args(engine: OfficeEngine, source: &Path, output: &Path, whole: bool) -> Vec<String> {
     match engine {
         OfficeEngine::DeckCraft if !whole => vec![
@@ -675,9 +678,8 @@ fn artcraft_args(engine: OfficeEngine, source: &Path, output: &Path, whole: bool
             "--in".to_owned(),
             source.to_string_lossy().into_owned(),
             "--cmd".to_owned(),
-            // The first sheet, not the active one: sheet 0 is activated in the same run, so
-            // the export that follows writes the first sheet's pages and no other sheet is
-            // laid out — the hover every other engine gives a workbook (its first sheet).
+            // GOTCHA: export the active sheet, not "first": activate sheet 0 in the same run so
+            // the export writes the first sheet's pages without laying out other sheets.
             "sheet.activate={\"sheet\":0}".to_owned(),
             "--cmd".to_owned(),
             format!(
@@ -690,18 +692,16 @@ fn artcraft_args(engine: OfficeEngine, source: &Path, output: &Path, whole: bool
             "--file".to_owned(),
             source.to_string_lossy().into_owned(),
             "--cmd".to_owned(),
-            // `file.exportPdf` takes no page selection — every parameter it might be given is
-            // silently ignored — but `file.printPdf` prints the pages it is asked for: page 1
-            // only, which is the whole of a hover.
+            // GOTCHA: `file.exportPdf` silently ignores any page selection; `file.printPdf` is
+            // the command that honors `"pages":"1"` for a hover page.
             format!(
                 "file.printPdf={{\"path\":{},\"pages\":\"1\"}}",
                 js_string(output)
             ),
         ],
         OfficeEngine::GridCraft => vec![
-            // `gridcraft-cli convert` writes the active sheet only, so the workbook is
-            // exported whole through its command surface instead: every sheet, honoring
-            // each sheet's Page Setup (verified against a two-sheet workbook).
+            // GOTCHA: `gridcraft-cli convert` writes only the active sheet, so whole workbooks
+            // use `run` + `file.exportPdf {"sheets":"all"}` (honors each sheet's Page Setup).
             "run".to_owned(),
             "--in".to_owned(),
             source.to_string_lossy().into_owned(),
@@ -711,8 +711,8 @@ fn artcraft_args(engine: OfficeEngine, source: &Path, output: &Path, whole: bool
                 js_string(output)
             ),
         ],
-        // WordCraft and DeckCraft convert a whole document to the format the output
-        // extension names, PDF included: a deck's slides, a word document's pages.
+        // Whole WordCraft/DeckCraft: `convert <in> <out>` infers the format from the output
+        // extension (`.pdf` here): every page / every slide.
         _ => vec![
             "convert".to_owned(),
             source.to_string_lossy().into_owned(),
@@ -721,10 +721,8 @@ fn artcraft_args(engine: OfficeEngine, source: &Path, output: &Path, whole: bool
     }
 }
 
-/// The Document Builder script that opens `source` and saves it as a PDF at `output`.
-///
-/// Paths are JavaScript string literals: a Windows path's backslashes are escapes there, so
-/// each one is written twice, and a quote in a file name is escaped as well.
+/// Document Builder script: `OpenFile(source)`, `SaveFile("pdf", output)`, `CloseFile()`.
+/// Paths go through `js_string` (Windows backslashes doubled; `"`, LF, CR escaped).
 fn onlyoffice_script(source: &Path, output: &Path) -> String {
     format!(
         "builderJS.OpenFile({});\nbuilderJS.SaveFile(\"pdf\", {});\nbuilderJS.CloseFile();\n",
@@ -733,7 +731,7 @@ fn onlyoffice_script(source: &Path, output: &Path) -> String {
     )
 }
 
-/// One path as a JavaScript string literal.
+/// `path` as a double-quoted JavaScript string literal, escaping `\`, `"`, LF and CR.
 fn js_string(path: &Path) -> String {
     let text = path.to_string_lossy();
 
@@ -757,8 +755,8 @@ fn js_string(path: &Path) -> String {
 mod tests {
     use super::*;
 
-    /// A Windows path is a JavaScript string with escapes in it, and a script with a path that
-    /// is not escaped is a script that opens the wrong file or no file at all.
+    /// `js_string` doubles backslashes and escapes `"`, LF and CR; unescaped paths would open
+    /// the wrong file or none.
     #[test]
     fn writes_a_path_as_a_javascript_string() {
         assert_eq!(
@@ -775,7 +773,8 @@ mod tests {
         );
     }
 
-    /// The script names the file it opens and the page it writes, and nothing else.
+    /// `onlyoffice_script` contains `OpenFile(<escaped source>)` and
+    /// `SaveFile("pdf", <escaped output>)`.
     #[test]
     fn asks_the_document_builder_for_a_pdf_of_the_document() {
         let script = onlyoffice_script(
@@ -787,10 +786,10 @@ mod tests {
         assert!(script.contains(r#"builderJS.SaveFile("pdf", "C:\\stage\\page.pdf");"#));
     }
 
-    /// A hover asks each ArtCraft CLI for its first page only, and a pin for the whole
-    /// document: the deck's first slide, the workbook's first sheet activated in the same
-    /// run (not the active one it was saved showing), and the document's first page through
-    /// the print road, whose page selection is the one that answers.
+    /// `artcraft_args` per engine: hover asks page/slide/sheet 1 only (DeckCraft `file.export`
+    /// `slides:"1"`, GridCraft `sheet.activate {"sheet":0}` + `file.exportPdf sheets:"active"`,
+    /// WordCraft `file.printPdf pages:"1"`); whole asks WordCraft/DeckCraft `convert`, GridCraft
+    /// `file.exportPdf sheets:"all"`.
     #[test]
     fn asks_the_artcraft_clis_for_a_first_page_for_a_hover_and_the_whole_for_a_pin() {
         let source = Path::new(r"C:\docs\book.xlsx");
@@ -853,9 +852,9 @@ mod tests {
         );
     }
 
-    /// The ArtCraft trio ranges its hover and keeps the whole apart under the `-full` name;
-    /// ONLYOFFICE has no page selection to ask for, so its one conversion is both artifacts
-    /// under its own name.
+    /// `ranges_hover` is true for the ArtCraft trio and false for OnlyOffice; `artifact_engine`
+    /// maps whole to `<engine>-full` only for ranged engines (OnlyOffice's whole keeps its own
+    /// name).
     #[test]
     fn the_whole_document_is_kept_apart_where_the_hover_is_ranged() {
         for engine in [
@@ -880,12 +879,13 @@ mod tests {
         );
     }
 
-    /// The hover and whole conversions through the worker, against the installed CLIs:
-    /// `RHP_CLI_PROBE="deckcraft=C:\\docs\\talk.pptx;gridcraft=C:\\docs\\book.xlsx;wordcraft=C:\\docs\\report.docx"`
-    /// then `cargo test -- --ignored --nocapture cli_conversion_probe`. Each engine named is
-    /// asked first for its hover page and then for the whole document, and what came back is
-    /// printed with its page count, which is the whole of what the split keys promise: the
-    /// hover's artifact is one page, the whole's is the document.
+    /// Manual probe against installed ArtCraft CLIs (ignored test):
+    /// `RHP_CLI_PROBE="deckcraft=<path>;gridcraft=<path>;wordcraft=<path>"`, then
+    /// `cargo test -- --ignored --nocapture cli_conversion_probe`. For each engine=path pair it
+    /// requests the hover then the whole artifact (`request` / `request_whole`), polls
+    /// `rendered_page`/`whole_rendered_page` and `refused`/`whole_refused` up to 90 s, and prints
+    /// byte size plus `/Count` values (expected hover = one page, whole = the document). Unknown
+    /// engine names are skipped; engines with no installed program print and skip.
     #[test]
     #[ignore = "starts the installed ArtCraft CLIs for the files named in RHP_CLI_PROBE"]
     fn cli_conversion_probe() {
@@ -976,7 +976,8 @@ mod tests {
         }
     }
 
-    /// Every engine this module draws for is a CLI engine with a program of its own.
+    /// The two engines listed here (OnlyOffice, WordCraft — a subset of the four CLI engines)
+    /// report `is_cli()`, non-empty `exe_name`/`engine_folder`, and distinct exe names.
     #[test]
     fn every_listed_engine_is_a_cli_engine_with_its_own_program() {
         let engines = [OfficeEngine::OnlyOffice, OfficeEngine::WordCraft];
@@ -993,8 +994,8 @@ mod tests {
         );
     }
 
-    /// A program the user pointed at is the one run, whatever is installed; a path that has
-    /// gone is not run, and what is installed answers instead.
+    /// `program_in` returns an existing `wordcraft_path` over any detected install; a vanished
+    /// `wordcraft_path` is never returned (falls back to `detected_program`, possibly `None`).
     #[test]
     fn a_pointed_at_program_wins_over_what_is_installed() {
         let folder = std::env::temp_dir().join("rust-hover-preview-cli-office-tests");
@@ -1027,11 +1028,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// The ArtCraft trio asks for the whole document on a hover where a pin of it would start
-    /// in Full Mode — one conversion serving the hover's page and the pin's document — and for
-    /// the ranged first page wherever Full Mode is off or the pin starts as the page (a solo
-    /// pin mode without its own Full Mode row). ONLYOFFICE's conversion is already whole, and
-    /// Microsoft Office's one page is never in this module's hands.
+    /// `hover_asks_whole_in` is true only for the ArtCraft trio with `pdf_full_mode` on (default)
+    /// and a pin that starts full (`AppConfig::pinned_document_starts_full`); false for
+    /// OnlyOffice/LibreOffice/MicrosoftOffice/ArtCraft. With `pdf_full_mode = false` it is false.
+    /// PinOnly + `pin_enabled` starts pins as the page unless `solo_pin_mode = true`.
     #[test]
     fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
         let defaults = AppConfig::default();
@@ -1076,7 +1076,7 @@ mod tests {
             );
         }
 
-        // A solo pin mode starts its pins as the page unless its own Full Mode row is on.
+        // PinOnly without `solo_pin_mode` starts pins as the page; `solo_pin_mode = true` starts full.
         let solo = AppConfig {
             preview_mode: crate::config::config::PreviewMode::PinOnly,
             pin_enabled: true,
@@ -1093,10 +1093,9 @@ mod tests {
         assert!(hover_asks_whole_in(&solo_full, OfficeEngine::WordCraft));
     }
 
-    /// An Office family the condense path covers keeps its hover on the ranged first page
-    /// even where a pin starts in Full Mode: condensing only makes the hover faster, and the
-    /// whole document is the pin's own conversion on take-up. A format no condense reader
-    /// covers keeps the one-conversion Full Mode hover.
+    /// `hover_asks_whole_for` is false for Office families `office_condense::family_of` covers
+    /// (`.pptx`/`.xlsx`/`.docx`) even when `hover_asks_whole_in` is true, and true for an
+    /// uncovered format (`.odt`).
     #[test]
     fn a_condensable_office_document_keeps_its_hover_on_the_first_page() {
         let defaults = AppConfig::default();
@@ -1120,10 +1119,9 @@ mod tests {
         );
     }
 
-    /// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's
-    /// page too: `rendered_page` answers with it where the engine's own ranged name holds
-    /// nothing, and prefers the ranged page where both are kept, while the pin's
-    /// `whole_rendered_page` always answers the whole document.
+    /// `rendered_page` falls back to the `-full` artifact when the ranged key is empty and
+    /// prefers the ranged page when both are kept; `whole_rendered_page` returns the `-full`
+    /// artifact.
     #[test]
     fn the_whole_artifact_stands_in_for_the_hover_page() {
         let folder = std::env::temp_dir().join("rust-hover-preview-cli-office-whole-hover-page");
@@ -1177,11 +1175,10 @@ mod tests {
         let _ = std::fs::remove_file(&source);
     }
 
-    /// A hover that asked for the whole document is only refused once both the whole
-    /// conversion and the first-page fallback beside it have been turned down: a whole
-    /// refused alone leaves the first page to try, and a page still standing answers the
-    /// hover however the whole conversion went. With Full Mode off the first-page refusal is
-    /// the hover's answer on its own.
+    /// `refused_in` with Full Mode on requires both the `-full` key and the engine's own key to
+    /// be refused for a non-condensable `.odt`; a stored first page makes it `false` regardless.
+    /// With Full Mode off, and for a condensable `.docx` (which never asks whole), the engine's
+    /// own refusal alone decides.
     #[test]
     fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
         let folder = std::env::temp_dir().join("rust-hover-preview-cli-office-whole-refusal");

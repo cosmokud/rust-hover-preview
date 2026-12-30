@@ -1,11 +1,16 @@
-//! Excel OOXML packages: keep the first worksheet and trim its cells to the top-left
-//! window a hover's first printed page can show, along with the shared strings, styles,
-//! theme and drawing parts that worksheet reaches.
+//! Excel OOXML condensing: keep only the first worksheet, trimmed to the top-left window of
+//! `<sheetData>` (`ROW_LIMIT` rows x `COLUMN_LIMIT` columns), plus workbook/relationship parts
+//! it reaches.
 //!
-//! Other sheets are removed from `xl/workbook.xml` and their parts never copied. The first
-//! sheet itself is cut to its first rows and leftmost columns — a printed page holds far
-//! fewer than these — so a workbook whose formatting runs down a hundred thousand empty
-//! rows does not make the engine lay out all of them before drawing page 1.
+//! CONTRACT: removes non-first `<sheet>` entries from `xl/workbook.xml`; prunes `<definedName>`
+//! entries scoped to another sheet (`localSheetId != "0"`) or referencing a removed sheet by
+//! name; drops their relationships and parts (other sheets never copied); keeps workbook
+//! auxiliary parts (`is_workbook_auxiliary`) and follows kept parts' relationships. Returns
+//! `false`/`None` when a required part (workbook, first sheet, rels, content types) is missing
+//! or malformed, so `src/engines/office_condense/mod.rs::prepare_for_hover` falls back to the
+//! original file; malformed sheet XML alone is kept unchanged.
+//! WHY: bounds a huge formatted used range (e.g. 100k empty styled rows) so page 1 renders
+//! without laying out the whole sheet.
 
 use super::opc::{
     close_tag_start, finish_package, internal_target, open_tag_end, referenced_ids_of_xml,
@@ -16,14 +21,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 
-/// How many rows of the first worksheet are kept. The Office renderer's own page window is
-/// 128 rows; this leaves a margin past a page while keeping a huge used range small.
+/// Rows of the first worksheet kept. The Office COM renderer's used-range export window is 128
+/// rows (`src/engines/office_render/renderers.rs::PAGE_MAX_ROWS`); 200 leaves a margin while
+/// keeping a huge used range small.
 const ROW_LIMIT: usize = 200;
-/// How many columns of each kept row are kept. The Office renderer's own page window is 64
-/// columns; 80 leaves the same kind of margin.
+/// Columns kept per row. The Office COM renderer's used-range window is 64 columns
+/// (`src/engines/office_render/renderers.rs::PAGE_MAX_COLUMNS`); 80 leaves a margin.
 const COLUMN_LIMIT: usize = 80;
 
-/// Keep the first worksheet of an `.xlsx` package in a condensed package at `target`.
+/// Condense the `.xlsx` at `source` into `target`; `true` if written, `false` on failure
+/// (caller keeps original).
 pub(crate) fn prune_xlsx(source: &Path, target: &Path) -> bool {
     prune_xlsx_inner(source, target).is_some()
 }
@@ -93,8 +100,8 @@ fn prune_xlsx_inner(source: &Path, target: &Path) -> Option<()> {
         kept.insert(main_rels_name);
     }
 
-    // The first worksheet's own XML is trimmed to the top-left window before its
-    // relationship part is followed; a drawing or table it still references comes along.
+    // Trim the first worksheet's `<sheetData>` before following its rels; parts it still
+    // references (drawings, tables, media) stay reachable through those rels.
     let sheet_xml = package.read_string(&sheet_part, XML_PART_CAP)?;
     let trimmed_sheet = condense_sheet_xml(&sheet_xml);
     if trimmed_sheet != sheet_xml {
@@ -116,9 +123,8 @@ fn prune_xlsx_inner(source: &Path, target: &Path) -> Option<()> {
         let mut kept_rels = Vec::new();
 
         if is_worksheet_part(&part) {
-            // A worksheet's relationship list also names comments, printer settings and
-            // other attachments its page does not show; only what the kept sheet XML
-            // references is needed.
+            // Worksheet/chartsheet rels also name comments, printer settings, etc. the page
+            // does not show: keep only rels referenced by the kept sheet XML.
             let xml = package.read_string(&part, XML_PART_CAP)?;
             let ids = referenced_ids_of_xml(&xml)?;
             for relationship in rels {
@@ -168,6 +174,9 @@ fn include_part(part: &str, kept: &mut HashSet<String>, queue: &mut VecDeque<Str
     }
 }
 
+/// Whether a workbook relationship part is auxiliary and kept even when not directly
+/// referenced: relationship type suffix (`kind.rsplit('/').next()`) is sharedStrings, styles,
+/// stylesWithEffects, theme, themeOverride, or metadata, or target is under `xl/theme/`.
 fn is_workbook_auxiliary(kind: &str, target: &str) -> bool {
     let kind = kind.rsplit('/').next().unwrap_or(kind);
     matches!(
@@ -176,13 +185,14 @@ fn is_workbook_auxiliary(kind: &str, target: &str) -> bool {
     ) || target.starts_with("xl/theme/")
 }
 
+/// Worksheet/chartsheet XML part (`xl/worksheets/*.xml` or `xl/chartsheets/*.xml`).
 fn is_worksheet_part(part: &str) -> bool {
     (part.starts_with("xl/worksheets/") || part.starts_with("xl/chartsheets/"))
         && part.ends_with(".xml")
 }
 
-/// The first `<sheet>` in a workbook's `<sheets>` list: its name and relationship id,
-/// together with the names of the sheets that would be dropped.
+/// First `<sheet>` of a workbook's `<sheets>` list: its relationship id (`r:id`) and the names
+/// of all other sheets (used to prune `<definedName>` entries referencing them).
 struct FirstSheet {
     rel_id: String,
     removed_names: Vec<String>,
@@ -210,8 +220,7 @@ fn first_sheet_of(workbook_xml: &str) -> Option<FirstSheet> {
     })
 }
 
-/// The `r:id` attribute of an element, whatever prefix the document gave the relationships
-/// namespace.
+/// Value of the `id` attribute in the `.../relationships` namespace (`r:id`), prefix-agnostic.
 fn relationship_id_attr(node: Node) -> Option<String> {
     node.attributes()
         .find(|attribute| {
@@ -223,8 +232,12 @@ fn relationship_id_attr(node: Node) -> Option<String> {
         .map(|attribute| attribute.value().to_owned())
 }
 
-/// Rewrite `xl/workbook.xml` to list only its first sheet and drop defined names that
-/// belonged to removed sheets or were scoped to one of them.
+/// Rewrite `xl/workbook.xml`: keep only the first `<sheet>` child of `<sheets>` and keep only
+/// `<definedName>` elements with `localSheetId` absent or `"0"` whose lowercased text does not
+/// reference a removed sheet (`<name>!` or `'<name>'!`, case-insensitive).
+///
+/// CONTRACT: returns `None` if the first sheet's byte range falls outside `<sheets>` inner bounds
+/// or `splice` finds overlapping ranges; self-closing `<definedNames/>` is left unchanged.
 fn condense_workbook_xml(workbook_xml: &str, first: &FirstSheet) -> Option<String> {
     let document = Document::parse(workbook_xml).ok()?;
     let sheets = document
@@ -281,8 +294,12 @@ fn condense_workbook_xml(workbook_xml: &str, first: &FirstSheet) -> Option<Strin
     splice(workbook_xml, replacements)
 }
 
-/// Trim a worksheet's `<sheetData>` to the first rows and columns. Anything outside
-/// `<sheetData>` — page setup, columns, merges, drawings, tables — is left as it was.
+/// Trim `<sheetData>` inner content to the first `ROW_LIMIT` `<row>` children, each via
+/// `trim_row`. Bytes outside `<sheetData>` (page setup, cols, merges, drawings, tables) are
+/// preserved verbatim.
+///
+/// CONTRACT: returns `sheet_xml.to_owned()` unchanged on XML parse failure, missing
+/// `<sheetData>`, or missing open/close tag bounds.
 fn condense_sheet_xml(sheet_xml: &str) -> String {
     let Ok(document) = Document::parse(sheet_xml) else {
         return sheet_xml.to_owned();
@@ -319,8 +336,12 @@ fn condense_sheet_xml(sheet_xml: &str) -> String {
     out
 }
 
-/// One kept row, with cells past `COLUMN_LIMIT` removed. A row that already fits is
-/// returned as its original slice.
+/// Row XML with `<c>` cells whose column (`r` attr, else previous column + 1) exceeds
+/// `COLUMN_LIMIT` removed. Returns the original slice when no cell is dropped or row tags are
+/// malformed.
+///
+/// GOTCHA: when any cell is dropped, only `<c>` children are re-emitted; other row children
+/// outside the kept cell ranges are lost too.
 fn trim_row(xml: &str, row: Node) -> String {
     let mut kept_ranges: Vec<Range<usize>> = Vec::new();
     let mut dropped_any = false;
@@ -361,8 +382,9 @@ fn trim_row(xml: &str, row: Node) -> String {
     out
 }
 
-/// The 1-based column number of a cell reference like `AB12`, or `None` when the reference
-/// has no leading letters.
+/// 1-based column number from a cell reference's leading ASCII letters (`A`=1, `Z`=26,
+/// `AA`=27); `None` if there are no leading letters or base-26 overflows. Stops at the first
+/// non-letter (row digits ignored).
 fn column_of_cell_reference(reference: &str) -> Option<usize> {
     let mut column = 0usize;
     let mut letters = 0usize;
@@ -379,8 +401,10 @@ fn column_of_cell_reference(reference: &str) -> Option<usize> {
     (letters > 0).then_some(column)
 }
 
-/// Replace byte ranges in `xml` with their replacement strings. Ranges must be disjoint;
-/// they are applied in document order.
+/// Replace byte ranges of `xml` with replacement strings, sorted by start offset.
+///
+/// CONTRACT: returns `None` if ranges overlap or fall outside `xml`; otherwise concatenates
+/// unchanged gaps + replacements + tail.
 fn splice(xml: &str, mut replacements: Vec<(Range<usize>, String)>) -> Option<String> {
     replacements.sort_by_key(|(range, _)| range.start);
     for pair in replacements.windows(2) {

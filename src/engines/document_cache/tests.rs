@@ -1,21 +1,19 @@
 use super::*;
 use crate::config::config::OfficeEngine;
 
-/// The name the Office application's pages are kept under, and the render engine's beside it.
-/// They are the names the callers pass rather than the enum they come from, because the cache
-/// is keyed by the engine's own name — which is what lets an engine that is neither of the two
-/// keep pages here as well (see `key`).
+/// Engine names for the two Office engines, as callers pass them (`OfficeEngine::as_str`):
+/// `document_cache::key` is keyed by name, not enum, so any engine name can share the cache.
 fn office() -> &'static str {
     OfficeEngine::MicrosoftOffice.as_str()
 }
 
+/// LibreOffice engine name (`"libreoffice"`); a ranged engine for the hover/whole split.
 fn libre() -> &'static str {
     OfficeEngine::LibreOffice.as_str()
 }
 
-/// A document under the tests' own folder, named for the test that asks for it: the folder
-/// is one folder for the whole process (see `folder`), so the names are what keeps one
-/// test's document from being another's.
+/// Write a small source file `name` into the shared test cache folder (`document_cache::folder`
+/// under `cfg(test)`); unique names keep parallel tests apart.
 fn document(name: &str) -> PathBuf {
     let folder = std::env::temp_dir().join("rust-hover-preview-document-tests");
     std::fs::create_dir_all(&folder).expect("a test folder");
@@ -26,7 +24,8 @@ fn document(name: &str) -> PathBuf {
     path
 }
 
-/// A page is named after the document, the version of it, and the engine that drew it.
+/// `key` is a pure function of document path, length/mtime (the version) and engine name: stable
+/// for the same version, different for another engine, and different after a rewrite.
 #[test]
 fn keys_a_page_by_the_document_its_version_and_its_engine() {
     let source = document("keyed.docx");
@@ -49,8 +48,8 @@ fn keys_a_page_by_the_document_its_version_and_its_engine() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A page is read back by the name it was kept under, and one that has been given up — or
-/// one another engine drew — is not found.
+/// Round trip: `page` is `None` before `store`, finds the kept page afterwards, returns `None`
+/// for an engine that did not draw it, and returns `None` after `forget`.
 #[test]
 fn keeps_reads_and_forgets_a_page() {
     let source = document("held.docx");
@@ -84,9 +83,8 @@ fn keeps_reads_and_forgets_a_page() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A hover's ranged first page and the whole document a pin opens are two artifacts of one
-/// version of one document, kept apart under the `-full` name: neither is read back as the
-/// other, and giving one up leaves the other standing (see `whole_engine`).
+/// `whole_engine(libre())` (`"libreoffice-full"`) and `"libreoffice"` are two keys for one
+/// document version: each lookup returns its own artifact; forgetting the whole keeps the first page.
 #[test]
 fn keeps_a_whole_document_apart_from_the_first_page() {
     let source = document("whole-and-first.docx");
@@ -129,8 +127,9 @@ fn keeps_a_whole_document_apart_from_the_first_page() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A mark left for a document an engine would not draw is read as one, and a mark past its
-/// age is dropped rather than believed for good.
+/// Refusal marks are per engine and expire: `false` before `refuse`, `true` for the marking
+/// engine only; once the index entry's `left` is past `REFUSAL_TTL`, `refused` answers `false` and
+/// deletes the `<key>.none` file.
 #[test]
 fn reads_a_refusal_until_it_ages_out() {
     let source = document("refused.cdr");
@@ -147,10 +146,8 @@ fn reads_a_refusal_until_it_ages_out() {
         "one engine's refusal is not another's"
     );
 
-    // A mark older than the age it is kept for is not an answer any more, and reading it
-    // is what drops it: the document is asked about again. The age is the table's own —
-    // what is on the disk is the mark, and when it was left is what this side remembers
-    // having written (see `FolderIndex`).
+    // Age the in-memory index entry past `REFUSAL_TTL`; `refused` trusts this `left` (seeded from
+    // the mark file's mtime by `FolderIndex::of` on first folder read).
     let refused_key = key(&source, libre());
     let marker = folder()
         .expect("a folder")
@@ -170,9 +167,9 @@ fn reads_a_refusal_until_it_ages_out() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// What a budget gives up is the page that has not been read for longest, and the page a
-/// hover is waiting for is never one of them — which is what a budget of nothing means:
-/// nothing kept *between* hovers rather than no page shown at all.
+/// `prune_folder` trims least-recently-used first (fresh folder: `last_used` = file mtime) and
+/// never removes the `held` key; with `limit = 0` only the held page survives, so a zero budget
+/// means "nothing kept between hovers", not "no page shown".
 #[test]
 fn gives_up_the_page_that_was_read_longest_ago() {
     let folder = std::env::temp_dir()
@@ -193,14 +190,13 @@ fn gives_up_the_page_that_was_read_longest_ago() {
             .expect("a page read that long ago");
     }
 
-    // Room for one page, and it is the one that was read most recently.
+    // Budget fits exactly the newer page's size; LRU eviction removes the older one.
     let one_page = std::fs::metadata(&newer).expect("a page").len();
     prune_folder(&folder, one_page, None);
     assert!(!older.is_file(), "the page read longest ago goes");
     assert!(newer.is_file(), "and the one read most recently stays");
 
-    // A budget of nothing gives that one up too — unless a hover is waiting for it, which
-    // is the one page a trim never touches.
+    // A zero limit relies on the held-key exemption: a hover's waiting page is never trimmed.
     prune_folder(&folder, 0, Some("newer"));
     assert!(
         newer.is_file(),
@@ -211,8 +207,8 @@ fn gives_up_the_page_that_was_read_longest_ago() {
     assert!(!newer.is_file(), "nothing is kept between hovers");
 }
 
-/// The size a page is placed by is its own, read from the file it is kept as — and it is
-/// read once: the same question is asked more than once per hover.
+/// `size` returns `None` until a page is stored, then the stored PNG's dimensions `(64, 32)`;
+/// it is memoized per document+version+engine key in `SIZES`, so another engine has no size.
 #[test]
 fn reads_and_remembers_a_pages_size() {
     let source = document("sized.png");
@@ -231,7 +227,7 @@ fn reads_and_remembers_a_pages_size() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A PNG of one colour, written the way a slide's export is.
+/// Minimal single-colour RGBA PNG fixture of `width` x `height` pixels (image crate encoder).
 fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     let mut written = std::io::Cursor::new(Vec::new());
     image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 255]))
@@ -241,8 +237,9 @@ fn png_bytes(width: u32, height: u32) -> Vec<u8> {
     written.into_inner()
 }
 
-/// An Office page's name carries the engine that drew it, so the folder says whose work a
-/// kept page is; another engine's pages keep the bare hash, and the two never share a name.
+/// The four engines `document_cache::is_office_engine` names (`microsoft_office`, `libreoffice`,
+/// `onlyoffice`, `wordcraft`) prefix page names with `<engine>-`; other names such as `calibre`
+/// keep the bare hash.
 #[test]
 fn an_office_pages_name_carries_its_engine() {
     let source = document("tagged.docx");
@@ -293,8 +290,8 @@ fn an_office_pages_name_carries_its_engine() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// The away timer's clear gives the page-size memo back with the folder index, rather than leaving
-/// sizes remembered for pages whose folder reading has been given up.
+/// `clear_index` (called by the away timer, `src/app/away_flush.rs`) clears `SIZES` beside the
+/// folder index, so a page size is re-read from its file instead of surviving the index drop.
 #[test]
 fn clearing_the_index_gives_the_page_sizes_back_too() {
     let source = document("cleared-size.docx");

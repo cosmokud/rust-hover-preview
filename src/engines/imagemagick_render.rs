@@ -1,63 +1,30 @@
-//! Pictures converted by an installed ImageMagick.
+//! ImageMagick engine adapter for engine-only pictures and camera raws.
 //!
-//! A camera raw is a sensor reading rather than a picture: a `.nef`, a `.cr3`, an `.arw`,
-//! a `.raf` or a `.dng` holds what the sensor saw, a picture wrapped around it and the
-//! recipe for turning one into the other, and every application that shows one does the
-//! same two things — demosaic the reading and develop it. So does the codec Windows has, where
-//! the Raw Image Extension is installed, and that is what the reader in `wic_image` asks; the
-//! engine is what answers on the machine without it. ImageMagick is the tool that has the
-//! reader for everything else beside them: the raw decoder it is built with, LibRaw, is the
-//! library the whole world develops raws with, and its coders cover the formats nothing else on
-//! the machine opens at all.
+//! Groups (`src/formats/magick_formats.rs`): `[magick]`-claimed names (`is_the_only_reader`) go
+//! straight to ImageMagick; master-list `[image]` names (`is_engine_picture`) are tried by
+//! in-app/WIC readers first and fall back to ImageMagick (`src/formats/routing.rs::chain`) when
+//! a codec package is missing or a WIC raw frame is only a thumbnail
+//! (`codec_frame_is_a_thumbnail`). Without an installed engine `[magick]`-only names show
+//! nothing and the fallback group simply has no second reader.
 //!
-//! So the engine is asked for two groups of files and they are asked differently. A name of
-//! `[magick]`'s is the engine's outright — nothing here opens one — and a picture of `[image]`'s
-//! is the readers of this app's first, with the engine behind them for the codec package the
-//! machine has not been given (see `magick_formats` and `routing::chain`). And what it hands
-//! back is a PNG — the picture, developed, turned the right way up and resized to the box the
-//! preview is shown at. That picture is read the way any picture of this app's is read: decoded
-//! into a frame, composited over `image_background`, held in the image cache under the file, its
-//! version and the pixel size it was made for. Nothing of the engine reaches the screen: what is
-//! drawn is a picture of this app's, which is why a `.nef` follows the picture scale and the
-//! picture backdrop rather than a scale and a backdrop of its own, and it is also the whole point
-//! of the kind — a developed raw shown at the size it hovers as a photograph rather than as a
-//! thumbnail.
+//! CONTRACT: `magick.exe` (ImageMagick 7) or `convert.exe` (ImageMagick 6) converts one file to
+//! an 8-bit PNG on stdout; nothing is bundled or linked. The PNG is decoded and scaled like any
+//! picture frame, composited over `image_background` (`Backdrop::Image` in
+//! `src/formats/routing.rs`), cached as a decoded frame under path + file version + pixel size
+//! (`src/ui/preview_window/image_cache.rs`), and persisted as a page in
+//! `src/engines/document_cache.rs` (engine name `ENGINE_NAME`) under `image_disk_cache_mb`
+//! (`Performance -> Disk Cache -> Image`). The disk page answers hovers whose frame the RAM
+//! cache could not hold (evicted, larger than the whole `image_cache_mb` budget, or first hover
+//! after a restart); when absent, answering costs one engine launch.
 //!
-//! The engine is a converter rather than an application: `magick.exe` reads a file, writes
-//! one and exits, so there is nothing to hold open between files, and what it writes is
-//! written to its own standard output rather than to a path. What is read there is decoded
-//! into the frame the hover that asked is drawn from, and written down as a page for the
-//! hovers after it — the cache `document_cache` keeps for every engine, in a folder and
-//! against a budget of this tier's own (`Disk Cache → Image`, `image_disk_cache_mb`),
-//! because the one thing that makes the next hover cheap is the picture this one already
-//! developed. Two things are therefore kept, and they are worth different things: the frame,
-//! in the image cache every picture is kept in, bounded by `image_cache_mb`, which answers a
-//! hover with no read at all; and the page, which answers the hovers the frame could not —
-//! one whose frame the budget has given up, one larger than the whole frame budget, which is
-//! never held there, and the first hover after a restart. What either of them saves is a
-//! launch, a fraction of a second to a second, on a file that has not changed; see Magick
-//! Previews.
-//!
-//! Nothing is bundled with this app and nothing is linked against: the engine is the user's
-//! own installation, looked for where it installs and beside `config.ini` for a portable
-//! copy, and run as the user runs it. What a conversion costs is a launch — a fraction of a
-//! second for an ordinary raw, a second for a large one — and it is not one a preview can
-//! wait on: the caller is the preview loop, and a loop held inside a launch is a hover that
-//! does not come up, a tray that does not answer and a pointer that cannot leave the file it
-//! is on. So the engine runs on a thread of its own. What the loop asks is [`request`],
-//! which returns at once, and what it waits for is the answer that thread sends back through
-//! the preview channel — the same wait an Office page has, in the same box, with the hover
-//! replayed when the answer lands. One conversion runs at a time, and the file waiting
-//! behind it is the newest one asked for.
-//!
-//! An engine that has stopped answering is the other half of that. A file a coder cannot
-//! decode does not always fail quickly — a damaged raw, or a name in the list whose format
-//! the engine reads through a delegate this machine was never given, can leave a conversion
-//! running past any bound a hover is owed — so a conversion that has outrun the give-up
-//! bound (`engine_give_up_seconds` in `config.ini`) is ended where it stands, and the file it was on is remembered as
-//! one the engine will not draw: the launch is paid for once and never again, and the hover
-//! that asked for it is answered rather than left spinning. What is remembered lives for the
-//! run rather than on disk, like the answer itself.
+//! ORDER: `request` returns immediately on the preview loop; conversion runs on `WORKER` (one
+//! conversion at a time, newest pending request replaces the queued one). Result is reported
+//! via `src/ui/preview_window/requests.rs::notify_magick_ready` (`PreviewMessage::MagickReady`),
+//! which replays the waiting hover. A conversion outrunning `engine_give_up()`
+//! (`engine_give_up_seconds`, clamp `1..=3600`, default `60` s) is killed by `supervisor::wait`
+//! (or `supervisor::end_hung` when a new request arrives first), and the file version is put in
+//! `REFUSED` so it is not relaunched for this run; like the answer, `REFUSED` is in-memory only
+//! and is cleared on sleep resume (`clear_refused`).
 
 use crate::config::config::{decode_budget_bytes, engine_give_up};
 use crate::engines::document_cache::{self, PageKind};
@@ -68,68 +35,48 @@ use std::process::Stdio;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime};
 
-/// How often the give-up wait looks.
+/// Poll interval of `supervisor::wait`'s give-up loop.
 const CONVERSION_POLL: Duration = Duration::from_millis(50);
-/// How long the bytes the engine wrote are waited for once the process that wrote them has
-/// ended.
+/// Bound on waiting for the stdout reader thread to deliver bytes after the child ended.
 ///
-/// The picture is read from the engine's own output as it is written, on a thread of its
-/// own, so that a conversion larger than the pipe between them does not deadlock: what is
-/// waited for here is the last of those bytes, which arrive as the process closes its end.
-/// A process that has ended has closed it, so the wait is a formality — it is bounded
-/// rather than endless for the one way it cannot be: a coder that leaves something else
-/// holding that end.
+/// GOTCHA: a descendant that inherits the stdout write end can hold the pipe open past the
+/// child's exit; `supervisor::wait` kills the descendant tree, this timeout is the final bound.
 const OUTPUT_WAIT: Duration = Duration::from_secs(5);
 
-/// The engine's own program, by the name it installs under, and the name the older one is
-/// installed as.
+/// Program names: `magick.exe` (ImageMagick 7) and `convert.exe` (ImageMagick 6).
 ///
-/// `magick.exe` is ImageMagick 7 and `convert.exe` is ImageMagick 6, and both are looked
-/// for because both are still installed. The older name is the one that has to be looked
-/// for carefully: Windows ships a `convert.exe` of its own in `System32` — the file system
-/// converter — and it is on the `PATH` of every machine, so a search that took the first
-/// file of that name would run a system tool with a photograph for an argument (see
-/// [`find_engine`]).
+/// GOTCHA: Windows ships its own `convert.exe` (file-system converter) in `System32` on `PATH`;
+/// `find_engine` only ever takes `convert.exe` from an ImageMagick/portable folder, never `PATH`.
 const ENGINE_IMAGE: &str = "magick.exe";
 const LEGACY_ENGINE_IMAGE: &str = "convert.exe";
 
-/// How many files the answers about a conversion are held for: what each engine developed
-/// for a file, and which files it would not draw.
-///
-/// One hover of one file asks for one answer, and a folder is swept a file at a time, so
-/// the list is a session's worth of files rather than a scan's: what it bounds is a pointer
-/// dragged across a large folder of raws, and what it costs when it is reached is everything
-/// held, the way every other cache of this app's shape answers that.
+/// Entry cap of `DEVELOPED_SIZE` and `REFUSED` (`BoundedCache`, LRU eviction on a new key).
+/// Bounds a hover sweep over a large folder of raws to one session's working set.
 const ANSWERS_MAX_ENTRIES: usize = 512;
 
-/// The name this engine's pages are kept under, which is what tells one of its pictures from the
-/// page an Office application, an installed render engine or the ebook engine drew for the same
-/// file (see `document_cache::key`).
+/// `document_cache` engine identity hashed into page keys (`src/engines/document_cache.rs::key`);
+/// separates this engine's pages from Office/LibreOffice/ebook pages for the same file.
 const ENGINE_NAME: &str = "imagemagick";
 
-/// What one pixel of a raw sample dump weighs, in bits, by the name it is written under, or
-/// nothing for a name that is not a dump.
+/// Bits per pixel of a headerless raw sample dump by lowercased extension, or `None` if not a
+/// dump. The name defines pixel packing only; dimensions must come from the file length
+/// (`raw_geometry`).
 ///
-/// A dump is samples and no container, which is why the engine has to be told a size before it can
-/// read one; what the name adds is the shape of a pixel — how many samples to it, and how wide a
-/// sample is. Eight bits to a sample everywhere except the two bi-level names, which are one bit
-/// to a pixel and the one place a dump says anything about its own packing, and the packed
-/// sixteen-bit name, whose pixel is a word rather than a triple.
+/// UNIT: 1 = bi-level (`mono`/`group4`); 16 = two 8-bit samples or packed 16-bit pixel
+/// (`rgb565`); 24/32/40 = 3/4/5 8-bit samples per pixel.
 fn raw_sample_bits(name: &str) -> Option<u64> {
     let bits = match name {
-        // One bit to a pixel: a bi-level bitmap, and a fax bitstream.
+        // 1 bpp: bi-level bitmap, fax bitstream.
         "mono" | "group4" => 1,
-        // One sample to a pixel: a grey, a colormap's index, a sensor's mosaic.
+        // 8 bpp: grey, colormap index, sensor mosaic.
         "gray" | "map" | "bayer" => 8,
-        // Two: a grey and its coverage, a mosaic and its coverage, a packed sixteen-bit pixel,
-        // and a pair of chroma samples beside their luma.
+        // 16 bpp: two 8-bit samples/pixel, packed 16-bit pixel, or 4:2:2 chroma with luma.
         "graya" | "bayera" | "rgb565" | "uyvy" | "yuv" | "pal" => 16,
-        // Three: the ordinary colour triple, and the three a video sample is carried in.
+        // 24 bpp: RGB/BGR/YCbCr triple.
         "rgb" | "bgr" | "ycbcr" => 24,
-        // Four: a triple with coverage beside it, the print's four inks, and the luma with both of
-        // its chroma samples and its coverage.
+        // 32 bpp: triple + alpha/coverage, CMYK inks, luma + chroma + coverage.
         "rgba" | "bgra" | "rgbo" | "bgro" | "cmyk" | "ycbcra" => 32,
-        // And the print's four inks with coverage beside them.
+        // 40 bpp: CMYK + coverage.
         "cmyka" => 40,
         _ => return None,
     };
@@ -137,8 +84,7 @@ fn raw_sample_bits(name: &str) -> Option<u64> {
     Some(bits)
 }
 
-/// Whether this file is a raw sample dump: samples and no container, whose shape has to be worked
-/// out rather than read (see [`raw_geometry`]).
+/// Whether `path` has a raw-sample-dump extension (case-insensitive; see `raw_sample_bits`).
 pub fn is_raw_sample(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -146,36 +92,21 @@ pub fn is_raw_sample(path: &Path) -> bool {
         .is_some_and(|extension| raw_sample_bits(&extension).is_some())
 }
 
-/// The proportions a picture is written in, the commonest first: what the shape of a dump is
-/// tried against. Every one of them has to divide the file's pixel count exactly (see
-/// [`raw_geometry`]), so the table is a list of the shapes pictures are actually made in rather
-/// than a set of approximations to one — and every one of them is a landscape or a square,
-/// because a shape and its transpose are the same number of pixels and there is nothing in a
-/// dump to say which way round it was made.
+/// Landscape/square shape table tried in order by `raw_geometry`; every entry must divide the
+/// pixel count exactly (`width * height == pixels`, exact ratio). Order breaks ties where one
+/// pixel count fits several shapes (e.g. 1920x1080 == 1440x1440); transposes are never tried
+/// because a dump has no orientation.
 const PICTURE_PROPORTIONS: [(u64, u64); 7] =
     [(4, 3), (3, 2), (16, 9), (16, 10), (1, 1), (5, 4), (21, 9)];
 
-/// The shape of a raw sample dump: the size the engine is to read the file at, worked out from the
-/// file's own length and from what one pixel of the name weighs.
+/// Shape `(width, height)` of a headerless raw sample dump, derived from file length and pixel
+/// bits (`raw_sample_bits`), or `None` if no proportion in `PICTURE_PROPORTIONS` fits exactly.
 ///
-/// A dump has no header, and that is what the format is: the samples, with the width, the height
-/// and the depth written down wherever the file was made — a data sheet, a script, a tool's
-/// command line — rather than in the file. There is nothing in the bytes to read, which is what
-/// the engine's own `must specify image size` says. What the length does say is how many pixels
-/// there are, and a picture is a whole number of pixels across and down in one of the proportions
-/// pictures are written in, so the proportions are tried in turn and the first that divides the
-/// pixel count exactly is the shape the file is read at.
-///
-/// Two things cannot be known, and both are properties of arithmetic rather than of this code:
-/// a shape and its transpose are the same length, so a portrait dump is read as the landscape
-/// shape of the proportion it comes out at; and a `.rgb` of a landscape photograph has the same
-/// length as a square one from time to time — a 1920x1080 picture is a 1440x1440 picture's worth
-/// of pixels — so the order of the table is what settles those, and it is the order pictures are
-/// mostly made in. A length that fits no proportion of the table is answered with no preview at
-/// all, since a preview of the wrong shape is worse than none.
-///
-/// Nothing is read here and nothing is started: the answer is arithmetic over the file's size, so
-/// a hover is placed by it before the engine is asked for anything.
+/// CONTRACT: pixel count = `len * 8 / bits` (must divide evenly, non-zero); each axis must be
+/// `8..=65535`; the first table entry with an exact integer solution wins (landscape/square
+/// only; portrait dumps are read as their landscape transpose). Only file metadata is read; no
+/// engine launch. WHY: ImageMagick refuses an un-sized raw (`must specify image size`), and a
+/// length fitting no proportion has no correct preview.
 pub fn raw_geometry(path: &Path) -> Option<(u32, u32)> {
     let name = path.extension()?.to_str()?.to_lowercase();
     let bits = raw_sample_bits(&name)?;
@@ -192,8 +123,7 @@ pub fn raw_geometry(path: &Path) -> Option<(u32, u32)> {
     }
 
     for (across, down) in PICTURE_PROPORTIONS {
-        // A shape of this proportion: `pixels = width * height` with `width * down = height *
-        // across`, so the height is the square root of what the file leaves for it.
+        // Exact ratio: `pixels = width * height` and `width * down == height * across`.
         let Some(square) = pixels.checked_mul(down).map(|scaled| scaled / across) else {
             continue;
         };
@@ -214,14 +144,13 @@ pub fn raw_geometry(path: &Path) -> Option<(u32, u32)> {
     None
 }
 
-/// The integer square root of a number: the largest whole number whose square is at most it.
+/// Exact floor(sqrt(value)): float estimate corrected by short adjust loops.
 fn integer_sqrt(value: u64) -> u64 {
     if value == 0 {
         return 0;
     }
 
-    // A float square root is right to within a unit over the range a file length reaches, and the
-    // two loops are what make it exact rather than nearly so.
+    // Float sqrt is accurate to a few units over u64 file lengths; adjust to exact floor.
     let mut root = (value as f64).sqrt() as u64;
 
     while root > 0 && root * root > value {
@@ -234,19 +163,15 @@ fn integer_sqrt(value: u64) -> u64 {
     root
 }
 
-/// Where ImageMagick keeps its program, for the three places it installs and for a
-/// portable copy a user may have put beside `config.ini`.
+/// Locate ImageMagick: installed `ImageMagick*` folders under `Program Files` and
+/// `Program Files (x86)`, then portable `imagemagick/` beside `config.ini` (`config_folder`)
+/// and beside the executable, then `magick.exe` on `PATH`.
 ///
-/// The two versioned folders are ImageMagick's own arrangement — `ImageMagick-7.1.2-Q16`
-/// and its kin, one folder per build — so what is looked for is the family rather than one
-/// of its members: the newest build installed is as good as the only one, and which of
-/// them is there is not something this app decides. A machine with more than one has them
-/// in the order the folder listing gives, which is the newest first where the version is
-/// being read and an arbitrary one otherwise, and either is a working engine.
-///
-/// The older `convert.exe` is only ever taken from one of those folders, never from the
-/// `PATH`: what is on the `PATH` under that name is Windows' own file system converter,
-/// and running it would be a system change in place of a preview (see [`ENGINE_IMAGE`]).
+/// ORDER: installed folders, portable config folder, exe-adjacent folder, `PATH`. Installed
+/// folders are sorted reverse-lexicographically by folder name (not semantic version order) so
+/// the same machine resolves deterministically. First folder holding `magick.exe` or
+/// `convert.exe` wins; `convert.exe` is never taken from `PATH` because `System32` has
+/// Windows' own `convert.exe` (`ENGINE_IMAGE`).
 fn find_engine() -> Option<PathBuf> {
     let mut folders: Vec<PathBuf> = Vec::new();
 
@@ -266,17 +191,15 @@ fn find_engine() -> Option<PathBuf> {
                         .is_some_and(|name| name.starts_with("ImageMagick"))
             })
             .collect();
-        // Newest first, by the folder's own name: `ImageMagick-7.1.2-31` after
-        // `ImageMagick-7.1.2-Q16` is a question about text rather than about versions, so
-        // what the order is really for is that the same machine answers the same way twice.
+        // Reverse name order (not version order): deterministic pick among installed builds.
         installed.sort();
         installed.reverse();
 
         folders.extend(installed);
     }
 
-    // A portable copy, beside `config.ini` the way the render engine's is looked for
-    // beside it, and a copy beside the app itself for the archive a user unpacks.
+    // Portable copies: `imagemagick/` beside `config.ini`, and beside the exe for an unpacked
+    // archive.
     if let Some(beside_config) = config_folder() {
         folders.push(beside_config.join("imagemagick"));
     }
@@ -297,9 +220,7 @@ fn find_engine() -> Option<PathBuf> {
         }
     }
 
-    // And the `PATH` last, for an installation that was put somewhere else entirely —
-    // for `magick.exe` alone, because the other name is Windows' own tool more often than
-    // it is ImageMagick's (see `ENGINE_IMAGE`).
+    // PATH last and `magick.exe` only; `convert.exe` there is Windows' own file-system tool.
     std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect::<Vec<PathBuf>>())
         .unwrap_or_default()
@@ -308,23 +229,22 @@ fn find_engine() -> Option<PathBuf> {
         .find(|program| program.is_file())
 }
 
-/// The folder `config.ini` lives in, which is where a portable engine is looked for beside.
+/// Folder holding `config.ini` (`src/config/config/settings_io.rs::AppConfig::config_path`).
 fn config_folder() -> Option<PathBuf> {
     crate::config::config::AppConfig::config_path()
         .and_then(|path| path.parent().map(Path::to_path_buf))
 }
 
-/// The engine this machine has, looked for once: the answer is a fact about an
-/// installation rather than a question about a hover.
+/// Resolved ImageMagick executable (`Lazy`: searched once per process).
 static ENGINE: Lazy<Option<PathBuf>> = Lazy::new(find_engine);
 
-/// Whether an engine is installed to develop these pictures with.
+/// Whether an ImageMagick installation was found.
 pub fn available() -> bool {
     ENGINE.is_some()
 }
 
-/// A file and the version of it an answer is about: its path, what it weighed and when it was
-/// last written, which is what says it is a file to develop again.
+/// File identity for in-memory answers: path + byte length + mtime; any change makes it a new
+/// version to develop again. Missing metadata yields `len = 0`, `modified = None`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     path: PathBuf,
@@ -345,70 +265,62 @@ fn key_of(path: &Path) -> Key {
     }
 }
 
-/// A picture the engine developed, waiting to be drawn: the size the picture says it is, and
-/// the bytes it wrote it as.
+/// A developed PNG waiting to be drawn: dimensions from its own PNG header plus the bytes.
 ///
-/// It is held in memory and nowhere else, and it is handed over rather than kept: what takes
-/// it is the loader building the frame for the hover that asked, and what is kept after that
-/// is the frame, in the image cache every other picture is kept in.
+/// Handed over once via `take_developed`; after drawing only the decoded frame
+/// (`image_cache`) and the disk page (`document_cache`) remain.
 pub struct Developed {
-    /// The size the picture says it is, read from its own header rather than from the box it
-    /// was asked for: what the engine writes is a picture fitted into the room, which is the
-    /// size it is shown at only when the file is larger than the display.
+    /// Dimensions the engine's PNG header reports (fitted into the requested room, not the
+    /// requested box itself).
     pub width: u32,
     pub height: u32,
     pub png: Vec<u8>,
 }
 
-/// The picture the engine developed for each file, waiting to be drawn, or nothing.
+/// Single in-hand slot: the most recently developed picture (`Held`), taken once by the loader.
+/// GOTCHA: not a cache; a newer conversion overwrites an untaken picture.
 static LAST: Lazy<Mutex<Option<Held>>> = Lazy::new(|| Mutex::new(None));
 
-/// A size the engine developed a file at, keyed the way the cache keys it: the file and the
-/// version of it the size belongs to.
-/// What each file's picture turned out to be, by file and version: the size a conversion
-/// developed it at.
+/// Developed picture sizes by file + version (`Key`), capped at `ANSWERS_MAX_ENTRIES` (LRU).
 ///
-/// It is what the layout measures a preview of one of these from, and what the loader keys
-/// the frame it builds by — and it is held for the run rather than on disk, since it is the
-/// engine's answer about a file rather than the file's picture: a file saved again is a file
-/// to develop again, and a run that has just started knows nothing about anything.
+/// Used by the layout (`dimensions`) and frame-cache keying; in-memory for the run only.
+/// Across runs `dimensions` falls back to the persisted page size (`document_cache::size_image`).
 static DEVELOPED_SIZE: Lazy<Mutex<crate::cache::BoundedCache<Key, (u32, u32)>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
 
-/// Give the remembered developed sizes back, which is what the away timer asks for (see
-/// `app::away_flush`). The refused marks stay: giving one up starts the engine again.
+/// Clear `DEVELOPED_SIZE`; called by the away timer
+/// (`src/app/away_flush.rs::flush_the_caches`).
+///
+/// INVARIANT: `REFUSED` is deliberately not cleared here (away flush keeps refusal marks; see
+/// `src/app/away_flush.rs` GOTCHA). Clearing a size forces re-measurement from the persisted
+/// page (or a fresh conversion if no page exists).
 pub(crate) fn clear_developed_sizes() {
     if let Ok(mut sizes) = DEVELOPED_SIZE.lock() {
         sizes.clear();
     }
 }
 
-/// Give the refused marks back, which is what a resume from sleep asks for: a conversion that
-/// was in flight when the machine slept can have been failed by the suspend rather than by the
-/// file, and a refusal remembered for the run would deny that one file/version its preview until
-/// the app restarted. The next hover asks the engine again; a file it genuinely cannot draw is
-/// refused again once.
+/// Clear `REFUSED`; called on sleep resume (`src/ui/preview_window/event_loop.rs`) because a
+/// conversion interrupted by suspend may have failed for suspend reasons rather than the file.
+/// The next hover asks the engine again; a genuinely unreadable file/version is refused again.
 pub(crate) fn clear_refused() {
     if let Ok(mut refused) = REFUSED.lock() {
         refused.clear();
     }
 }
 
-/// The files the engine would not draw, by file and version.
-///
-/// It is what keeps a name the list was wrong about — one whose format the engine reads
-/// through a delegate this machine has not been given, or a file that is not the picture it
-/// is called — from starting an engine on every hover to reach the same answer.
+/// File versions (`Key`) the engine failed to develop, in-memory, capped at
+/// `ANSWERS_MAX_ENTRIES` (LRU); prevents relaunching on every hover for an unreadable name or a
+/// missing delegate. Cleared by `clear_refused`.
 static REFUSED: Lazy<Mutex<crate::cache::BoundedCache<Key, ()>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(ANSWERS_MAX_ENTRIES)));
 
-/// The size a picture the engine developed for this file turned out to be, if it has developed
-/// one — in this run, or in an earlier one whose page is still there to be measured.
+/// Size of the developed picture for `path`, from `DEVELOPED_SIZE` or, if absent, the persisted
+/// page header (`document_cache::size_image`); `None` if neither exists.
 ///
-/// A page that answers no size is not a page: one a temp cleaner took between two hovers, or one
-/// a run ended before it was written whole. It is given up here, at the ask that found it — what
-/// that leaves is a file with no picture and a hover that develops one, rather than a preview
-/// that waits for a page nothing will read.
+/// CONTRACT: an unmeasurable page (deleted by a temp cleaner, truncated, bad header) is
+/// forgotten here (`document_cache::forget_image`) so the next hover develops it instead of
+/// waiting on a page nothing can read.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = key_of(path);
 
@@ -429,19 +341,16 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     Some(size)
 }
 
-/// Whether a page the engine developed for this version of the file is there, waiting to be read
-/// — which is the answer that keeps a hover from starting the engine over a picture that has
-/// already been developed.
+/// Whether a persisted page for this file version exists (`document_cache::image_page`).
 pub fn has_page(path: &Path) -> bool {
     document_cache::image_page(path, ENGINE_NAME).is_some()
 }
 
-/// The picture this version of the file was developed into, read back from the page the engine
-/// wrote — what answers a hover whose frame the image cache could not, and what makes the first
-/// hover after a restart a read rather than a launch.
+/// Read the persisted PNG page for this file version, returning its header size and bytes.
 ///
-/// A page that cannot be read is given up here, so that the file is developed again instead of
-/// answering nothing once the hover has already been placed by it.
+/// CONTRACT: an unreadable or bad-header page is forgotten (`forget_page`) and returns `None`,
+/// so the caller re-develops rather than showing nothing. Decoding happens in
+/// `src/ui/preview_window/load.rs::load_magick_picture`.
 pub fn read_page(path: &Path) -> Option<Developed> {
     let page = document_cache::image_page(path, ENGINE_NAME)?;
 
@@ -457,14 +366,14 @@ pub fn read_page(path: &Path) -> Option<Developed> {
     Some(Developed { width, height, png })
 }
 
-/// Give up the page kept for this version of this file, which is what the loader asks for when
-/// the bytes a page holds are not a picture it can draw: what is left is developed again rather
-/// than read into the same nothing on every hover.
+/// Delete the persisted page for this file version (`document_cache::forget_image`). Called by
+/// `read_page` on unreadable/bad-header pages and by the loader when page bytes fail to decode
+/// (`load_magick_picture`).
 pub fn forget_page(path: &Path) {
     document_cache::forget_image(path, ENGINE_NAME);
 }
 
-/// Whether the engine has already turned this file down, for this version of it.
+/// Whether this file version is in `REFUSED` (`false` on poisoned lock).
 pub fn refused(path: &Path) -> bool {
     let key = key_of(path);
 
@@ -474,7 +383,7 @@ pub fn refused(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a picture the engine developed for this file is in hand and not yet drawn.
+/// Whether `LAST` holds the picture for this file version (matches `Key`).
 pub fn developed(path: &Path) -> bool {
     let key = key_of(path);
 
@@ -483,18 +392,13 @@ pub fn developed(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Take the picture the engine developed for this file, if it is the one in hand.
-///
-/// What takes it is the loader building the frame for the hover that asked; a picture
-/// developed for another file is left where it is, and one nobody takes is replaced by the
-/// next conversion — what is held is one picture, and it is held for the milliseconds
-/// between the engine answering and the hover being drawn rather than as a cache.
+/// Take the in-hand picture (`LAST`) if its `Key` matches `path`; leaves another file's picture
+/// untouched for its own replayed hover. One-shot: a second call returns `None`.
 pub fn take_developed(path: &Path) -> Option<Developed> {
     let key = key_of(path);
     let mut last = LAST.lock().ok()?;
 
-    // A picture developed for another file is not one this caller asked for, and it is not
-    // this caller's to drop: what it is waiting for is its own hover, which is a replay away.
+    // Another file's picture is left for its own replayed hover; only the matching key is taken.
     if !last.as_ref().is_some_and(|held| held.key == key) {
         return None;
     }
@@ -506,9 +410,8 @@ pub fn take_developed(path: &Path) -> Option<Developed> {
     })
 }
 
-/// The picture in hand, with the key it belongs to: which file and which version of it the
-/// picture answers for, so that a hover of another file — or of this one since it was saved
-/// again — is not handed a picture of something else.
+/// In-hand picture plus its `Key` (file + version), so a different file or a re-saved file is
+/// never handed another version's picture.
 struct Held {
     key: Key,
     width: u32,
@@ -516,55 +419,43 @@ struct Held {
     png: Vec<u8>,
 }
 
-/// Ask the engine for a picture for `path`, at the room the preview may take.
+/// Queue a conversion of `path` at `room` (display room in pixels,
+/// `PendingLoad::room` in `src/ui/preview_window/load_dispatch.rs`), tagged with `generation`;
+/// returns immediately.
 ///
-/// What that room is, is the room the display has rather than the box the hover's own layout
-/// came out at (see `PendingLoad::room` in `preview_window`): a file like this cannot be
-/// measured before it is converted, so the hover that asks is laid out as the spinner's own
-/// box at the pointer, and the room *that* comes out at says nothing about how large the
-/// picture will be drawn. It matters here more than anywhere, because what comes back is
-/// developed *at* the size it is then shown at: the room is a ceiling on the size the picture
-/// can ever be drawn at, and the layout scales the answer down into the room the preview
-/// really takes — never up.
+/// `room` is the ceiling the engine writes to (`-resize WxH>`): the hover's own waiting layout
+/// is a spinner box at the pointer, not a size to develop for. Output dimensions come from the
+/// PNG header (`Developed`), and the layout scales via `scale_dimensions`.
 ///
-/// Nothing is waited on and nothing is answered: the conversion runs on the engine thread
-/// below, and what a caller watches for is the message it sends when it is done — or the
-/// mark that says the picture is not coming. A hover that asked for one is replayed when
-/// the answer lands.
+/// CONTRACT: no-op unless `magick_formats::is_engine_picture(path) && available() &&
+/// !refused(path)`; also no-op if `developed(path)` or `has_page(path)`. A duplicate of the
+/// in-flight `path` is dropped (`supervisor::running_source`); a queued request for another file
+/// is replaced (newest wins). Completion always notifies via
+/// `notify_magick_ready(path, generation, ok)`.
 pub fn request(path: &Path, room: (u32, u32), generation: u64) {
     if !crate::formats::magick_formats::is_engine_picture(path) || !available() || refused(path) {
         return;
     }
 
-    // A picture already in hand is one there is nothing to ask for: it is the hover that
-    // asked, waiting to be drawn, and a second conversion beside it would be a launch spent
-    // on a picture nothing would look at. A page written for this version of the file is the
-    // same answer a hover later: what the engine developed once is read back rather than
-    // developed again, and the reader that finds the page unreadable gives it up itself.
+    // Picture already in hand or persisted on disk for this version: nothing to ask for.
     if developed(path) || has_page(path) {
         return;
     }
 
-    // A conversion that has been inside one file for longer than any of them takes has
-    // stopped answering, so it is ended here rather than queued behind: what that frees is
-    // the thread it was holding and the file that is waiting for it.
+    // Kill an in-flight conversion that has outrun the give-up bound before queueing behind it.
     supervisor::end_hung(Adapter::ImageMagick, engine_give_up());
 
-    // A request for the file already being converted is that request. One that arrives
-    // while another waits replaces it, the way the loader's slot does: the newest hover is
-    // the one the pointer is on, and a file whose hover has gone is one nobody is waiting
-    // for.
+    // Same file already converting: this request is satisfied by that run. Otherwise
+    // `WORKER.request` replaces the queued (not yet started) request — newest hover wins.
     if supervisor::running_source(Adapter::ImageMagick).as_deref() == Some(path) {
         return;
     }
 
     let file = path.to_path_buf();
     WORKER.request(move || {
-        // Whatever the engine answers — a picture, or a conversion that wrote none — the
-        // hover waiting on this file is told either way. A panic is contained here for
-        // the reason the loader contains one: one file's failure is that file's, and the
-        // thread goes on to the next hover — a thread that died on one picture would take
-        // every picture after it with it, in silence.
+        // Always notify the waiting hover (ok = true/false). Panic is contained here so
+        // `notify_magick_ready` still fires; `Worker::run` contains it too, but would skip the
+        // notification and leave the hover waiting.
         let picture =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| develop(&file, room)))
                 .unwrap_or(None);
@@ -572,11 +463,8 @@ pub fn request(path: &Path, room: (u32, u32), generation: u64) {
         let ok = picture.is_some();
         if let Some(picture) = picture {
             remember(&picture.key, (picture.width, picture.height));
-            // The bytes are in hand, so the page costs a write and nothing else: it is what
-            // the hovers after this one read, and the next run, which has no memory of the
-            // conversion at all. The hover that asked is drawn from the frame held below,
-            // so nothing here waits on the write — and at a budget of nothing the page is
-            // not written at all (see `document_cache::store_image`).
+            // Persist the disk page for later hovers/runs before notifying; store_image writes
+            // nothing at image_disk_cache_mb = 0. The current hover draws from `hold` below.
             document_cache::store_image(&file, ENGINE_NAME, PageKind::Png, &picture.png);
             hold(picture);
         } else {
@@ -587,16 +475,13 @@ pub fn request(path: &Path, room: (u32, u32), generation: u64) {
     });
 }
 
-/// The thread conversions run on, and the one file waiting behind whatever is being converted
-/// now. Nothing is done between conversions but the wait, so the thread is asked for nothing
-/// there.
+/// Conversion thread (no idle hook): one conversion at a time; one pending request slot
+/// replaced by the newest request (`src/engines/supervisor.rs::Worker`).
 static WORKER: Lazy<Worker> = Lazy::new(|| Worker::new(None));
 
-/// Develop a file, by running the engine the way a user would.
-///
-/// What comes back is the picture it wrote to its own output, with the size its header says
-/// it is, or nothing where it wrote none — which is the answer for a file it cannot read, a
-/// conversion that was given up on, and a process that could not be started at all.
+/// Run the engine on `path` at `room` and return the PNG with its header size; `None` if no
+/// engine is resolved, conversion failed/timed out, stdout was empty or over budget, or the PNG
+/// header is invalid/zero-sized.
 fn develop(path: &Path, room: (u32, u32)) -> Option<Held> {
     let program = ENGINE.as_ref()?;
     let key = key_of(path);
@@ -612,55 +497,12 @@ fn develop(path: &Path, room: (u32, u32)) -> Option<Held> {
     })
 }
 
-/// Convert `source` with the engine, and answer the bytes it wrote.
+/// How `source` is passed to ImageMagick: direct path normally, stdin when the path contains
+/// ImageMagick syntax characters (`[`, `]`, leading `@`) that would be parsed as a subimage
+/// list/glob instead of a literal name.
 ///
-/// What is asked for is the picture the file holds, turned the way its own header says it
-/// should be shown, resized to the box the preview is drawn in and written as an eight-bit
-/// PNG on the engine's own output. Every one of those is a decision:
-///
-/// * What it is written to is `png:-`, its standard output, rather than a path under the
-///   app's folder: what is read back is decoded from memory and never written down, so a
-///   hover leaves nothing on the disk — no file to prune, no folder to watch, and nothing
-///   left behind by a run that ended badly. The bytes are read as they are written, on a
-///   thread of its own, because a picture larger than the pipe between the two processes
-///   would otherwise be a conversion that blocks forever on a write nobody is reading.
-/// * And it is started without a console window of its own (`CREATE_NO_WINDOW`): the engine
-///   is a console program and this app is not, so Windows would otherwise give every
-///   conversion a window of its own — a black rectangle over whatever the pointer was on,
-///   for as long as the launch lasted. See `engine_processes` for the flag and for what it is
-///   said of.
-/// * `-delete 1--1` keeps the first picture of a file that holds several, which is what makes
-///   the rest of this work at all: an astronomer's `.fits`, a multi-page `.dcx` and an
-///   animated `.mng` are more than one picture in one file, and what the engine writes for one
-///   of those asked of a single name is a *set* of files — or, on an output that has no names
-///   to number, several pictures one after another, which is a picture this side reads as one
-///   that is not whole. What is dropped is what the preview would not show: the frames after
-///   the first, on a file whose first frame is the only one a hover has anywhere to put. A
-///   file that holds one picture is untouched by it, which is every other format here.
-/// * `-auto-orient` asks the engine to apply the orientation a camera writes beside its
-///   reading. It is the one place in this app where orientation is applied at all — a picture
-///   of a phone's is drawn sideways here until that question is answered for the whole of the
-///   picture path — and it is asked here because a raw is the format that always carries one:
-///   a photograph developed without it is a photograph on its side, and there is no reader of
-///   this app's behind this engine to disagree with it.
-/// * `-resize {width}x{height}>` is the room the preview is drawn in — the room the display
-///   has, which is the most it can ever be, and the one thing here that is not a detail (see
-///   `request`) — and the `>` is what makes it a ceiling rather than a size: a picture smaller
-///   than the box keeps the size it has — which is the size the preview would be drawn at
-///   anyway — and one larger than it is developed at the size it is shown rather than at the
-///   size of the sensor, so a forty-megapixel raw costs the preview and not the file.
-/// * `-depth 8` is the eight bits to the channel a frame is composed in, so the engine gives
-///   up the sixteen an install is usually built for on this side rather than in the decoder,
-///   and the bytes it writes are half of what they would otherwise be.
-/// * `-strip` drops the metadata — the maker notes, the ICC profile, the thumbnail a raw
-///   carries inside it — which nothing here reads and which is most of what a converted raw
-///   would otherwise hold.
-///
-/// The output is named as a PNG explicitly rather than by what a file extension would say:
-/// the coder is what is being asked for, and the format is this side's business.
-/// How `source` is handed to ImageMagick: directly as a path, or via stdin (`<ext>:-` / `-`) when
-/// the path contains ImageMagick syntax characters (`[`, `]`, leading `@`) that would otherwise be
-/// glob-expanded or misparsed as a subimage/list spec.
+/// CONTRACT: `Stdin` argument is `<lowercased-ext>:-` when the extension is non-empty ASCII
+/// alphanumeric, else `-`; caller opens `source` as child stdin.
 #[derive(Debug, PartialEq, Eq)]
 enum MagickInput<'a> {
     Path(&'a Path),
@@ -683,15 +525,26 @@ fn magick_input_for(source: &Path) -> MagickInput<'_> {
     MagickInput::Stdin(arg)
 }
 
+/// Run ImageMagick on `source` at `room` and return raw stdout PNG bytes, or `None`.
+///
+/// Flags: for a raw-sample dump, `-size WxH -depth 8` precedes the input (`raw_geometry`);
+/// input is the path directly, or `<ext>:-` / `-` on stdin for syntax-character names
+/// (`magick_input_for`); then `-delete 1--1` (keep frame 0 of multi-frame FITS/DCX/MNG),
+/// `-auto-orient` (apply EXIF orientation; required because `-strip` removes EXIF before the
+/// loader sees the bytes and `load_magick_picture` does not re-orient), `-resize {w}x{h}>`
+/// (display-room ceiling; smaller pictures are not enlarged), `-depth 8` (8-bit channels for
+/// 32-bit BGRA frames), `-strip` (drop metadata/ICC/thumbnail), `png:-` (explicit PNG on
+/// stdout; the conversion itself writes no temp file).
+///
+/// GOTCHA: started via `supervisor::hidden_command` -> `CREATE_NO_WINDOW`
+/// (`src/app/engine_processes.rs::CREATE_NO_WINDOW`) so no console window appears per launch.
+/// GOTCHA: stdout is drained on a separate thread while the child runs (avoids pipe-buffer
+/// deadlock) with a strict `decode_budget_bytes()` cap.
 fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
-    // A dump is samples with no container, so how large it is *and* how wide a sample in it is are
-    // the two things the engine cannot work out for itself: what the file's own length settled is
-    // handed to it before the file is named, and the eight bits a sample that length was read at
-    // is handed to it beside the size. The depth is not a detail: an install built for sixteen
-    // bits a sample reads a dump as sixteen by default, so an eight-bit dump given a size and no
-    // depth is a file the engine finds half a picture short of what it asked for. A dump whose
-    // length settled nothing is a file the engine would refuse with `must specify image size`, so
-    // it is not started for one at all.
+    // Raw sample dump: no header, so geometry comes from file length (`raw_geometry`) and is
+    // passed as `-size WxH -depth 8` before the input. `-depth 8` stops a Q16 build defaulting
+    // raw samples to 16-bit. A dump whose length settles no exact geometry is skipped without
+    // launching (the engine would refuse with `must specify image size`).
     let dump = if is_raw_sample(source) {
         match raw_geometry(source) {
             Some((width, height)) => Some(format!("{width}x{height}")),
@@ -733,18 +586,13 @@ fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
 
-    // A process this app started is put in the job every other engine is put in, so that
-    // whatever ends the app ends it. It is adopted rather than recorded, the way a video's
-    // probes are: a conversion lives a second and writing it down would be a record made
-    // and struck off again inside the hover that started it, and the job is what answers
-    // for one left by a run that ended badly (see `engine_processes`).
+    // Put the child in the app's kill-on-close job object
+    // (`src/app/engine_processes.rs::adopt`) so exiting or crashing the app ends it; not
+    // recorded on disk because it is short-lived.
     crate::app::engine_processes::adopt(child.id());
 
-    // The picture is read as it is written rather than after the process has ended: a
-    // conversion that writes more than the pipe can hold would otherwise be waiting on a
-    // reader that is waiting on it. What is read is bounded like every other read of this
-    // app — by the ceiling one hover may decode for — so a coder that answers with a picture
-    // nobody asked for the size of costs the budget rather than the machine.
+    // Read stdout on its own thread while the child runs: prevents pipe-buffer deadlock.
+    // Strict read capped at `decode_budget_bytes()`; overflow or I/O error -> `None`.
     let output = child.stdout.take()?;
     let (written, written_rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -752,8 +600,7 @@ fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
         let _ = written.send(png);
     });
 
-    // What the engine is reading, published for the threads that may decide it has stopped
-    // answering while this one waits.
+    // Publish the in-flight run so `end_hung` from another `request` can kill it while waiting.
     supervisor::begin(Adapter::ImageMagick, source, child.id());
 
     let finished = supervisor::wait(&mut child, engine_give_up(), CONVERSION_POLL).is_some();
@@ -762,25 +609,20 @@ fn convert(program: &Path, source: &Path, room: (u32, u32)) -> Option<Vec<u8>> {
 
     let png = written_rx.recv_timeout(OUTPUT_WAIT).ok().flatten();
 
+    // Killed at the deadline -> `None` even if bytes arrived.
     if !finished {
         return None;
     }
 
-    // Whether the engine wrote a picture is the bytes' own answer rather than its exit code:
-    // a coder that failed writes nothing and says so on its error stream, so what came back
-    // empty is a conversion that wrote no picture — and what did come back is checked for the
-    // header of the format it was asked for before anything is decoded (see `png_dimensions`).
+    // Require non-empty stdout; the PNG header is validated by `develop` -> `png_dimensions`.
     png.filter(|png| !png.is_empty())
 }
 
-/// The size a PNG says it is, read from the header every one of them opens with: the eight
-/// bytes of its signature, the length of its first chunk and the name of that chunk, and the
-/// width and height that follow — four bytes each, most significant first, as every number in
-/// the format is written.
+/// Parse PNG dimensions from bytes: checks the 8-byte signature, then reads big-endian width
+/// and height at byte offsets 16..20 and 20..24 (IHDR data).
 ///
-/// Nothing is decoded to ask this: the size is what the layout places a preview by, and it is
-/// read here rather than by the decoder so that the bytes the engine wrote are decoded once,
-/// on the side that builds the frame.
+/// CONTRACT: `None` if shorter than 24 bytes, bad signature, or width/height is 0. GOTCHA: the
+/// IHDR chunk length/type bytes (8..16) are not validated; only signature + fixed offsets.
 fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     const IHDR_AT: usize = 16;
@@ -795,8 +637,7 @@ fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
     (width > 0 && height > 0).then_some((width, height))
 }
 
-/// Remember what a file's picture turned out to be, so that the layout can measure a preview
-/// of it without a second conversion.
+/// Insert `size` into `DEVELOPED_SIZE` (ignores poisoned lock).
 fn remember(key: &Key, size: (u32, u32)) {
     let Ok(mut developed) = DEVELOPED_SIZE.lock() else {
         return;
@@ -805,34 +646,27 @@ fn remember(key: &Key, size: (u32, u32)) {
     developed.insert(key.clone(), size);
 }
 
-/// Hold the picture the engine developed, for the hover that asked to draw.
+/// Put `picture` in `LAST` (replacing any untaken one) and trim `others_cache`.
 fn hold(picture: Held) {
     if let Ok(mut last) = LAST.lock() {
         *last = Some(picture);
     }
 
-    // A developed picture is one of the three the `Others` budget bounds, and it is the one that
-    // can be megabytes the moment it lands: what is over the budget goes now rather than at the
-    // next conversion (see `others_cache::trim`).
+    // The held PNG counts against the `Others` memory budget; trim immediately on arrival
+    // (`src/others_cache.rs::trim`).
     crate::others_cache::trim();
 }
 
-/// What the developed picture in hand costs, or nothing where there is none.
-///
-/// It is the PNG the engine wrote and nothing else: the size it was developed at and the key it
-/// came from are a handful of bytes beside a picture that can be tens of megabytes.
+/// Bytes reported for the in-hand picture: `png.capacity()`, or 0 if none/lock poisoned.
 pub(crate) fn developed_bytes_held() -> usize {
     LAST.lock()
         .map(|last| last.as_ref().map(|held| held.png.capacity()).unwrap_or(0))
         .unwrap_or(0)
 }
 
-/// Give the developed picture back, answering what it freed — which is what a trim over the
-/// `Others` budget does when the picture is the thing holding the room.
-///
-/// Nothing on screen is taken by it: the picture is held for the milliseconds between the engine
-/// answering and the hover being drawn (see `take_developed`), so a window that has already been
-/// drawn from it is not drawing *this* any more.
+/// Drop the in-hand picture and return its freed `png.capacity()`; used by the `others_cache`
+/// trim (`src/others_cache.rs::drop_one_from_each`). Safe for drawn frames: `take_developed`
+/// already moved the picture out before drawing.
 pub(crate) fn drop_the_developed_picture() -> Option<usize> {
     let mut last = LAST.lock().ok()?;
     let held = last.take()?;
@@ -840,14 +674,15 @@ pub(crate) fn drop_the_developed_picture() -> Option<usize> {
     Some(held.png.capacity())
 }
 
-/// Empty the developed picture, which is what the away timer asks for (see `app::away_flush`).
+/// Empty `LAST`; called by `src/others_cache.rs::flush` (away timer via
+/// `src/app/away_flush.rs::flush_the_caches`, and pin detach).
 pub(crate) fn clear_developed() {
     if let Ok(mut last) = LAST.lock() {
         *last = None;
     }
 }
 
-/// Remember that the engine will not draw this file, so that it is not asked twice.
+/// Insert `key` into `REFUSED` (ignores poisoned lock).
 fn refuse(key: &Key) {
     let Ok(mut refused) = REFUSED.lock() else {
         return;

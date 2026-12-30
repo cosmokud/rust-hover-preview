@@ -1,11 +1,11 @@
 use super::*;
 
-/// The engine is never started for a name its own filters do not read. A Photoshop
-/// document, a Krita project, a Sketch file and a Procreate document are this app's
-/// own readers' business, and asking an office suite about one would cost a launch and
-/// answer nothing. A Flash animation is the case that made the rule worth stating: the
-/// engine spins on one rather than failing, so a name like that must not reach it at
-/// all (see `libre_formats`).
+/// `libre_formats::engine_page_kind` is `None` for names owned by other readers/lists:
+/// `[design]` (`poster.psd`, `painting.kra`, `design.sketch`, `art.procreate`), `[vector]`
+/// (`icon.svg`), and `.swf` — the engine's filter chain spins a core without writing a page on
+/// a Flash file rather than failing, so it must never reach the engine.
+/// XREF: `src/formats/libre_formats.rs::engine_page_kind`,
+/// `src/formats/lists/built_ins.rs::DEFAULT_LIBRE_EXTENSIONS`.
 #[test]
 fn asks_the_engine_only_about_the_names_it_reads() {
     for name in [
@@ -23,8 +23,9 @@ fn asks_the_engine_only_about_the_names_it_reads() {
     }
 }
 
-/// And a name it does not read is not queued either: nothing about a document is asked
-/// of the engine that its list has not claimed.
+/// `request("animation.swf")` queues nothing: `request`/`request_whole_for_hover` return early
+/// when `libre_formats::engine_page_kind(path)` is `None`, even before `available()`. The
+/// one-slot `WORKER` stays empty.
 #[test]
 fn queues_nothing_for_a_name_it_does_not_read() {
     assert!(
@@ -40,16 +41,17 @@ fn queues_nothing_for_a_name_it_does_not_read() {
     );
 }
 
-/// And the give-up is not a decision on its own: what it names is ended, which is what
-/// frees the seat and the core the engine was holding and lets the document behind it be
-/// drawn. A process that stays up stands in for the engine — a test is not going to make
-/// LibreOffice spin on a file — recorded the way the engine is, by image name, which is
-/// the check that keeps an id from being acted on by itself.
+/// `end_hung_engine` ends the recorded stand-in once the run outruns `engine_give_up()`, freeing
+/// the engine seat/core for the document behind it:
+/// 1. fresh `supervisor::begin(Adapter::LibreOffice, ..)` + `end_hung_engine()` ->
+///    `supervisor::hung` is `None`, `ping.exe` stays alive;
+/// 2. `supervisor::end_hung(Adapter::LibreOffice, Duration::ZERO)` makes it outrun, then
+///    `end_hung_engine()` finds the pid and calls `terminate_owned` (verified by recorded image
+///    + start time) -> process gone.
 ///
-/// The bound is the one this engine gives itself rather than the one the give-up is
-/// decided by (`supervisor`): what is being asked here is that the two ends of the
-/// decision reach the process, and the number that decides is that module's business and
-/// tested there.
+/// Stand-in `ping.exe -n 30` holds `engine_processes::STAND_IN` and
+/// `supervisor::IN_FLIGHT_TAKEN` (process-wide test locks). The real bound is `engine_give_up()`
+/// / `supervisor::outran`; this test only checks the decision reaches the process.
 #[test]
 fn ends_the_engine_only_once_its_conversion_has_outrun_the_give_up() {
     let _stand_in = crate::app::engine_processes::STAND_IN
@@ -71,7 +73,7 @@ fn ends_the_engine_only_once_its_conversion_has_outrun_the_give_up() {
     );
     crate::app::engine_processes::record("ping.exe", pid);
 
-    // A conversion that has just started is a document being drawn, and is left to it.
+    // Fresh run, not yet over the bound: engine left alone.
     supervisor::begin(Adapter::LibreOffice, Path::new("drawing.cdr"), pid);
     end_hung_engine();
     assert!(
@@ -79,9 +81,7 @@ fn ends_the_engine_only_once_its_conversion_has_outrun_the_give_up() {
         "a conversion that has just started is not an engine to end"
     );
 
-    // One that has outrun the give-up is an engine that has stopped answering. A bound of
-    // nothing is the shortest a run can be outrun by, which says the same thing about
-    // the decision without waiting half a minute to say it.
+    // Duration::ZERO: run outrun; end_hung_engine ends launcher + engine behind it.
     supervisor::end_hung(Adapter::LibreOffice, Duration::ZERO);
     end_hung_engine();
     assert!(
@@ -93,8 +93,8 @@ fn ends_the_engine_only_once_its_conversion_has_outrun_the_give_up() {
     let _ = engine.wait();
 }
 
-/// And the names it does read are the CorelDRAW family and the formats of the same
-/// libraries, whatever case they are written in.
+/// `engine_page_kind` is `Some` for `[libre]` formats regardless of case: CorelDRAW
+/// `.cdr`/`.cmx` (libcdr), Publisher `.pub` (libmspub), Visio `.vsd` (libvisio).
 #[test]
 fn reads_coreldraw_and_the_formats_beside_it() {
     for name in [
@@ -111,9 +111,12 @@ fn reads_coreldraw_and_the_formats_beside_it() {
     }
 }
 
-/// A hover asks the engine for its first page only, and a pin for the whole document: the
-/// range is the typed-JSON option form, because the plain forms are silently ignored and
-/// convert the whole document anyway — a range nobody can tell did not range.
+/// `convert_filter`: hover (`false`) requests page 1 via the typed-JSON option form
+/// `pdf:draw_pdf_Export:{"PageRange":{"type":"string","value":"1"}}`; pin/whole (`true`) uses
+/// plain `pdf:draw_pdf_Export`. The typed-JSON form is required because the plain forms
+/// (`{"PageRange":"1"}`, `PageRange=1`) are silently ignored and the whole document is
+/// converted anyway. One filter serves every family, spreadsheets included (verified on a
+/// two-sheet workbook).
 #[test]
 fn a_hover_asks_for_the_first_page_and_a_pin_for_the_whole_document() {
     assert_eq!(
@@ -128,8 +131,13 @@ fn a_hover_asks_for_the_first_page_and_a_pin_for_the_whole_document() {
     );
 }
 
-/// What a kept engine is waited for is the document it holds being *open* — the lock file
-/// LibreOffice writes beside it — and a wait answers as soon as that is there.
+/// `wait_until_ready_for(pid, holder, bound)`: returns `true` as soon as LibreOffice's lock
+/// file `.~lock.<name>#` exists beside `holder` (`lock_file`); `false` at `bound` or as soon as
+/// `pid` is not running (`engine_processes::is_running`). `write_holder` writes
+/// `HOLDER_DOCUMENT` into `HOLDER_NAME`.
+/// Cases: lock + live pid (this process) -> true in < 1 s; no lock, live pid, 200 ms bound ->
+/// false after >= 200 ms; killed pid, 30 s bound -> false in < 2 s (dead process not waited
+/// for).
 #[test]
 fn waits_for_a_kept_engine_until_its_document_is_open() {
     let folder = std::env::temp_dir()
@@ -145,9 +153,7 @@ fn waits_for_a_kept_engine_until_its_document_is_open() {
         "and what it holds is the document the engine is given"
     );
 
-    // The lock file is what says the engine has its document open: with one there the
-    // wait is answered at once rather than at its bound. The wait is on this process,
-    // which is running, so what is measured is the lock file and nothing else.
+    // Lock file present + live pid (this process): true at once, not at the bound.
     std::fs::write(lock_file(&holder), b"").expect("a written lock file");
     let started = Instant::now();
     assert!(wait_until_ready_for(
@@ -160,8 +166,7 @@ fn waits_for_a_kept_engine_until_its_document_is_open() {
         "the wait ends when the engine is ready rather than at the bound"
     );
 
-    // Without it, the wait is the bound and no more — an engine that has not opened its
-    // document yet is waited for, and one that never does is not waited for forever.
+    // No lock file: waits out the 200 ms bound and returns false.
     std::fs::remove_file(lock_file(&holder)).expect("the lock file removed");
     let started = Instant::now();
     assert!(!wait_until_ready_for(
@@ -171,8 +176,7 @@ fn waits_for_a_kept_engine_until_its_document_is_open() {
     ));
     assert!(started.elapsed() >= Duration::from_millis(200));
 
-    // And a process that is gone is not waited for at all: what that costs is a launch
-    // for the document at hand, which is what a machine without an engine pays anyway.
+    // Dead pid: returns false immediately without paying the 30 s bound.
     let mut gone = crate::app::engine_processes::hidden_command("ping")
         .args(["-n", "30", "127.0.0.1"])
         .stdout(std::process::Stdio::null())
@@ -192,10 +196,10 @@ fn waits_for_a_kept_engine_until_its_document_is_open() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The idle setting is what says whether an engine is kept at all, and `0 seconds` — the
-/// bottom of the tray's list — is the setting that keeps none: every document is the
-/// launch it has always been. It is read through the app's own configuration, so what is
-/// asserted here is the shape of the answer rather than the value a machine holds.
+/// `kept_idle()` returns `None` exactly for `EngineIdle::Seconds(0)` (`Never (0 seconds)`,
+/// second from bottom in the tray's `ENGINE_IDLE_CHOICES` list, above `Until Away`); every
+/// other value (`Away`, `Indefinite`, positive `Seconds`) keeps an engine. Reads live
+/// `CONFIG.office_engine_idle`, so this asserts the relation, not a fixed machine value.
 #[test]
 fn a_setting_of_no_seconds_keeps_no_engine() {
     let keep = kept_idle().is_some();
@@ -211,9 +215,10 @@ fn a_setting_of_no_seconds_keeps_no_engine() {
     );
 }
 
-/// A program the user pointed at is the one run, whatever is installed — an installation
-/// outside the folders detection searches included; a path that has gone is not run, and
-/// what is installed answers instead.
+/// `program_in(&config)`: `libreoffice_path` (trimmed, non-empty) that exists wins over
+/// detection (covers installs outside the searched folders); a path that does not exist falls
+/// back to `detected_program()`. Test writes a dummy `soffice.exe` (never run) and a
+/// nonexistent path.
 #[test]
 fn a_pointed_at_program_wins_over_what_is_installed() {
     let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-tests");
@@ -246,10 +251,14 @@ fn a_pointed_at_program_wins_over_what_is_installed() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// What the idle setting buys, measured: the same document converted with nothing kept,
-/// and then again with the engine the first one started. Ignored because it starts the
-/// installed LibreOffice, and run when that setting is being looked at:
-/// `cargo test -- --ignored --nocapture engine_warmth_probe`.
+/// Manual probe (starts the installed LibreOffice), prints only — no assertions: converts the
+/// same `.fodt` source with nothing kept (`let_go()`), then again with the kept engine (only the
+/// page is forgotten), printing duration/success; reports whether launcher (`kept_pid`) and
+/// engine child (`engine_child`) are gone after `let_go()`; finally sets
+/// `office_engine_idle = Seconds(0)` and checks `let_go_if_expired()` releases a running
+/// engine (idle hook runs on the engine thread every `KEPT_IDLE_TICK` = 1 s), restoring
+/// `EngineIdle::Away`.
+/// Run: `cargo test -- --ignored --nocapture engine_warmth_probe`.
 #[test]
 #[ignore = "starts the installed LibreOffice"]
 fn engine_warmth_probe() {
@@ -270,8 +279,7 @@ fn engine_warmth_probe() {
     let source = folder.join("probe-source.fodt");
     std::fs::write(&source, HOLDER_DOCUMENT).ok();
 
-    // Nothing is kept to begin with, so the first row is the launch every document paid
-    // for on its own before there was a setting.
+    // Baseline: engine released (let_go) and page forgotten -> full launch.
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());
     let_go();
     let started = Instant::now();
@@ -282,7 +290,7 @@ fn engine_warmth_probe() {
         started.elapsed()
     );
 
-    // And the same document again, with the engine the first one started.
+    // Same document again with the engine kept; only the page is forgotten.
     document_cache::forget(&source, OfficeEngine::LibreOffice.as_str());
     let started = Instant::now();
     let next = convert(&program, &source, true);
@@ -298,8 +306,7 @@ fn engine_warmth_probe() {
 
     let_go();
 
-    // A process that has been terminated is still in the process table for a moment, so
-    // what is reported is the check that matters: whether it is still running.
+    // Reported check is `engine_processes::is_running`, not mere pid lookup.
     let gone = |pid: u32| !crate::app::engine_processes::is_running(pid);
     println!(
         "left after letting go: launcher gone {}, engine gone {}",
@@ -307,9 +314,8 @@ fn engine_warmth_probe() {
         child.map(gone).unwrap_or(true),
     );
 
-    // And the bottom row of the setting: `0 seconds` keeps no engine, so one that is
-    // running when it is chosen is let go of at the next look — which is this call, made
-    // from the engine thread once a second while it waits for documents.
+    // `Seconds(0)` (`Never (0 seconds)`): `kept_idle()` -> `None`, so `let_go_if_expired()`
+    // releases an already running engine at the next idle-hook tick (1 s on the engine thread).
     let Some(pid) = keep_engine(&program) else {
         println!("no engine started for the last check");
         return;
@@ -329,10 +335,11 @@ fn engine_warmth_probe() {
     std::fs::remove_file(lock_file(&holder)).ok();
 }
 
-/// A LibreOffice hover asks for the whole document where a pin of it would start in Full Mode
-/// — one conversion serving the hover's page and the pin's document — and for the ranged first
-/// page wherever Full Mode is off or the pin starts as the page (a solo pin mode without its
-/// own Full Mode row).
+/// `hover_asks_whole_in(config)` = `config.pinned_document_starts_full()`: true when a fresh
+/// pin starts in Full Mode, so one whole-document conversion serves both the hover's first page
+/// and the pin; false when `pdf_full_mode` is off or in solo pin mode without `solo_pin_mode`
+/// (`PinOnly` + `pin_enabled`, `solo_pin_mode: false` -> `pinned_document_starts_full()` false;
+/// `solo_pin_mode: true` -> `pdf_full_mode` decides again).
 #[test]
 fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
     let defaults = AppConfig::default();
@@ -354,7 +361,8 @@ fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
         "with Full Mode off the hover keeps its ranged first page"
     );
 
-    // A solo pin mode starts its pins as the page unless its own Full Mode row is on.
+    // Solo pin mode starts pins as the single page unless its own Full Mode row
+    // (`solo_pin_mode`) is on.
     let solo = AppConfig {
         preview_mode: crate::config::config::PreviewMode::PinOnly,
         pin_enabled: true,
@@ -371,10 +379,11 @@ fn a_hover_asks_for_the_whole_document_where_pins_start_in_full_mode() {
     assert!(hover_asks_whole_in(&solo_full));
 }
 
-/// An Office family the condense path covers keeps its hover on the ranged first page even
-/// where a pin starts in Full Mode: condensing only makes the hover faster, and the whole
-/// document is the pin's own conversion on take-up. A format no condense reader covers keeps
-/// the one-conversion Full Mode hover.
+/// `hover_asks_whole_for` excludes every family `office_condense::family_of` claims
+/// (`report.docx`, `book.xlsx`, `deck.pptx`, `legacy.doc`): even in Full Mode their hover stays
+/// on the ranged first page (condensed), and the pin commissions the whole document on take-up
+/// (`src/engines/libreoffice_render.rs::rendered_whole_for_hover`). Formats no condense reader
+/// covers (`drawing.cdr`, `paper.odt`) keep the one-conversion Full Mode hover.
 #[test]
 fn a_condensable_office_document_keeps_its_hover_on_the_first_page() {
     let defaults = AppConfig::default();
@@ -398,10 +407,11 @@ fn a_condensable_office_document_keeps_its_hover_on_the_first_page() {
     );
 }
 
-/// The whole artifact a one-conversion hover keeps under the `-full` name is the hover's page
-/// too: `rendered_page` answers with it where the engine's own ranged name holds nothing, and
-/// prefers the ranged page where both are kept, while the pin's `whole_rendered_page` always
-/// answers the whole document.
+/// `rendered_page` answer order: ranged page (`artifact_engine(false)`) if `usable`, else the
+/// `-full` whole artifact (`artifact_engine(true)`); `whole_rendered_page` answers only the
+/// `-full` artifact. Both check the `%PDF-` header (`usable`). A stored whole PDF stands in
+/// for the hover page until a ranged first page is stored; the ranged page is preferred once
+/// both exist, while the pin still gets the whole.
 #[test]
 fn the_whole_artifact_stands_in_for_the_hover_page() {
     let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-whole-hover-page");
@@ -455,10 +465,13 @@ fn the_whole_artifact_stands_in_for_the_hover_page() {
     let _ = std::fs::remove_file(&source);
 }
 
-/// A hover that asked for the whole document is only refused once both the whole conversion
-/// and the first-page fallback beside it have been turned down: a whole refused alone leaves
-/// the first page to try, and a page still standing answers the hover however the whole
-/// conversion went. With Full Mode off the first-page refusal is the hover's answer on its own.
+/// `refused_in(config, path)`: `false` if `rendered_page(path).is_some()`; otherwise
+/// `hover_asks_whole_for(config, path)` -> `refused(first) && refused(whole)`, else just
+/// `refused(first)`.
+/// Cases: `.cdr` (whole hover) needs both marks — a whole mark alone leaves the first-page
+/// fallback to try; a stored first page answers the hover regardless of the whole mark; with
+/// `pdf_full_mode: false` only the first-page mark decides; `condensable.docx` never asks whole
+/// (`hover_asks_whole_for` false), so a whole mark is ignored.
 #[test]
 fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
     let folder = std::env::temp_dir().join("rust-hover-preview-libreoffice-whole-refusal");
@@ -539,9 +552,11 @@ fn a_whole_refusal_alone_does_not_turn_the_hover_down() {
     let _ = std::fs::remove_file(&condensable);
 }
 
-/// Under `Away`, the kept LibreOffice engine is spared while a local hover is showing a document
-/// it draws, and let go once the hover shows another kind or goes. `Seconds` and `Indefinite`
-/// keep their own answers unchanged.
+/// `the_kept_engine_is_let_go(idle, idle_for)` = `afk::engine_is_idle(idle, idle_for)` &&
+/// !(idle == Away && `local_preview_uses_libreoffice()`). With `afk_timer_seconds = 60` and
+/// activity backdated 60 s (run is away), a local hover showing `letter.odt` spares the engine
+/// under `Away`; `Seconds(60)`/60 s still lets go (only `Away` consults the preview); hovering
+/// `photo.png` or no hover lets go; `Seconds(0)` always lets go; `Indefinite` never does.
 #[test]
 fn the_away_timer_spares_the_kept_engine_while_a_local_hover_shows_its_document() {
     use crate::app::afk;
@@ -598,8 +613,9 @@ fn the_away_timer_spares_the_kept_engine_while_a_local_hover_shows_its_document(
     afk::reset_activity_for_test();
 }
 
-/// And a local pin showing a LibreOffice document spares the engine the same way, letting it go
-/// once the pin has closed.
+/// Same rule as the hover test, with the local preview being a pin
+/// (`stand_the_local_pin_showing`): a pin on `letter.odt` spares the engine under `Away`;
+/// closing it (`None`) lets the engine go.
 #[test]
 fn the_away_timer_spares_the_kept_engine_while_a_local_pin_shows_its_document() {
     use crate::app::afk;
@@ -636,9 +652,10 @@ fn the_away_timer_spares_the_kept_engine_while_a_local_pin_shows_its_document() 
     afk::reset_activity_for_test();
 }
 
-/// Under `Away`, the kept engine is capped by its own idle time even while the user is present,
-/// so hovering unrelated files does not keep it alive forever. A local preview of its document
-/// still spares it, and `Seconds` and `Indefinite` keep their own answers.
+/// Under `Away` while the user is present (`afk::note_activity()`):
+/// `engine_is_idle(Away, t)` is `t >= afk_timer_seconds` (60 s), so hovering unrelated files
+/// cannot keep the engine forever. A local hover on `letter.odt` still spares it; `Seconds(30)`
+/// expires at >= 30 s and not at 29 s; `Indefinite` never expires.
 #[test]
 fn the_away_timer_caps_the_kept_engine_while_the_user_is_present() {
     use crate::app::afk;

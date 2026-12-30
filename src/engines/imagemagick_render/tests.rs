@@ -1,12 +1,16 @@
 use super::*;
 use std::time::Instant;
 
-/// The engine is never started for a format that is somebody else's alone: a picture this app
-/// decodes itself, a document an engine of its own draws and a video are all another reader's,
-/// and asking an image converter about one would cost a launch and answer nothing. And it is
-/// asked about two groups rather than one: the names nothing here opens, and the pictures of the
-/// master list whose format is a codec package — where it is the fallback for a machine the
-/// package is missing from (see `magick_formats::is_the_only_reader`).
+/// `magick_formats` routing for the three name groups, file-less (paths need not exist):
+/// - non-engine formats (`is_engine_picture` false): in-app reader, another engine or video —
+///   `photo.png`, `photo.jpg`, `render.exr`, `drawing.svg`, `report.pdf`, `notes.txt`,
+///   `font.ttf`, `clip.mp4`, `drawing.cdr`;
+/// - engine-only names (`is_the_only_reader` true): `scan.dcm`, `picture.xcf`, `picture.miff`;
+/// - `[image]` master-list WIC codec files (`is_engine_picture` true, `is_the_only_reader`
+///   false): `shot.nef`, `shot.CR3`, `shot.arw`, `shot.dng`, `photo.heic`, `texture.dds` —
+///   ImageMagick is the fallback behind the app/WIC readers.
+///
+/// XREF: `src/formats/magick_formats.rs::{is_engine_picture, is_the_only_reader}`.
 #[test]
 fn asks_the_engine_only_about_the_names_it_reads() {
     for name in [
@@ -26,7 +30,7 @@ fn asks_the_engine_only_about_the_names_it_reads() {
         );
     }
 
-    // The names it is the only reader of, which are its own list's.
+    // Engine-only names: claimed by the `MAGICK` list, no in-app/WIC reader first.
     for name in ["scan.dcm", "picture.xcf", "picture.miff"] {
         assert!(
             crate::formats::magick_formats::is_the_only_reader(Path::new(name)),
@@ -34,8 +38,7 @@ fn asks_the_engine_only_about_the_names_it_reads() {
         );
     }
 
-    // And the pictures whose format is a codec package, where it is the fallback behind the
-    // readers of this app rather than a reader in front of them.
+    // `[image]` master-list WIC codec files: app/WIC readers first, ImageMagick fallback.
     for name in [
         "shot.nef",
         "shot.CR3",
@@ -55,8 +58,9 @@ fn asks_the_engine_only_about_the_names_it_reads() {
     }
 }
 
-/// And a name it does not read is not queued either: nothing about a file is asked of
-/// the engine that its list has not claimed.
+/// `request` queues nothing for a name `is_engine_picture` rejects (routing predicate, not
+/// engine availability): the one-slot `WORKER` stays empty. (`request` also gates on
+/// `available()` and `refused()`.)
 #[test]
 fn queues_nothing_for_a_name_it_does_not_read() {
     assert!(
@@ -72,22 +76,20 @@ fn queues_nothing_for_a_name_it_does_not_read() {
     );
 }
 
-/// What the engine wrote is read for the size in its own header and for nothing else:
-/// the signature every PNG opens with, and the width and height of the picture that
-/// follows it. What is not a whole picture is not one to place a preview by — a
-/// conversion that was cut short, an error message, a file of another format.
+/// `png_dimensions` reads only the PNG header (no decode): 8-byte signature, then big-endian
+/// width/height at offsets 16..24; both must be > 0. Empty input, non-PNG, truncated before
+/// offset 24, or a zero dimension all answer `None`.
 #[test]
 fn reads_the_size_a_png_says_it_is() {
     let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-    png.extend_from_slice(&[0, 0, 0, 13]); // the length of the first chunk
+    png.extend_from_slice(&[0, 0, 0, 13]); // IHDR chunk length = 13
     png.extend_from_slice(b"IHDR");
     png.extend_from_slice(&1600u32.to_be_bytes());
     png.extend_from_slice(&1200u32.to_be_bytes());
 
     assert_eq!(png_dimensions(&png), Some((1600, 1200)));
 
-    // A conversion that wrote nothing, one that wrote something else, one that was cut
-    // short inside its header, and a picture that claims no size at all.
+    // Empty, non-PNG, truncated inside the header, zero width.
     assert_eq!(png_dimensions(b""), None);
     assert_eq!(png_dimensions(b"%PDF-1.4"), None);
     assert_eq!(png_dimensions(&png[..18]), None);
@@ -96,9 +98,8 @@ fn reads_the_size_a_png_says_it_is() {
     empty[16..20].copy_from_slice(&0u32.to_be_bytes());
     assert_eq!(png_dimensions(&empty), None);
 
-    // The size is what the picture says rather than what it was asked for: what the
-    // engine writes is a picture fitted into the room, which is the size it is shown at
-    // only when the file is larger than the display.
+    // Header size is the rendered size, not the requested room: `-resize WxH>` only shrinks,
+    // so a smaller source keeps its own dimensions.
     let mut smaller = png.clone();
     smaller[16..20].copy_from_slice(&800u32.to_be_bytes());
     smaller[20..24].copy_from_slice(&600u32.to_be_bytes());
@@ -129,9 +130,9 @@ fn bracketed_and_at_paths_use_stdin_literal_input_while_normal_paths_stay_direct
     );
 }
 
-/// What the engine developed is held for the hover that asked and handed over once: it
-/// is a picture waiting to be drawn, not a cache, and the second caller — a hover that
-/// was replayed twice — is answered with nothing rather than with the same picture again.
+/// `hold`/`developed`/`take_developed`: one `Held` picture in `LAST`, matched by `key_of(file)`
+/// (path + len + mtime). `take_developed` consumes it, so a replay of the same hover gets
+/// `None`; a take for another file returns `None` without consuming the held picture.
 #[test]
 fn hands_the_picture_it_developed_over_once() {
     let folder = std::env::temp_dir()
@@ -163,8 +164,7 @@ fn hands_the_picture_it_developed_over_once() {
         "which cannot be taken twice"
     );
 
-    // A picture developed for one file is left where it is by a caller asking about
-    // another: what it is waiting for is its own hover.
+    // Taking for another file does not consume the held picture.
     hold(held());
     assert!(take_developed(&other).is_none());
     assert!(
@@ -176,9 +176,10 @@ fn hands_the_picture_it_developed_over_once() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// What a file's size and its refusals are remembered by: the file and the version of it
-/// that was read. A file saved again is a file to develop again — and one the engine
-/// would not draw is asked about once, not once per hover.
+/// `DEVELOPED_SIZE`/`REFUSED` are keyed by `key_of` (path + len + mtime): a rewritten file gets
+/// a new key, so both its size and its refusal miss. `clear_refused` is the resume-from-sleep
+/// reset (`src/engines/imagemagick_render.rs::clear_refused`); otherwise a refusal lasts for
+/// the run.
 #[test]
 fn remembers_an_answer_for_the_version_of_the_file_it_was_read_from() {
     let folder = std::env::temp_dir()
@@ -194,7 +195,7 @@ fn remembers_an_answer_for_the_version_of_the_file_it_was_read_from() {
     assert_eq!(dimensions(&raw), Some((1600, 1200)));
     assert!(refused(&raw));
 
-    // A resume gives the refusal back so a conversion failed by the suspend is asked again.
+    // Resume-from-sleep reset: drops a refusal that the suspend may have caused.
     clear_refused();
     assert!(!refused(&raw));
     refuse(&key_of(&raw));
@@ -203,7 +204,7 @@ fn remembers_an_answer_for_the_version_of_the_file_it_was_read_from() {
     assert_eq!(dimensions(&folder.join("other.nef")), None);
     assert!(!refused(&folder.join("other.nef")));
 
-    // Saved again: what was known about the file it was is not what it is now.
+    // Rewritten file: new key, so size and refusal both miss.
     std::fs::write(&raw, b"a raw, edited and then some").expect("a written file");
     assert_eq!(dimensions(&raw), None);
     assert!(!refused(&raw));
@@ -211,15 +212,13 @@ fn remembers_an_answer_for_the_version_of_the_file_it_was_read_from() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// What a raw sample dump is, which is the one kind of file the engine cannot measure for
-/// itself: the name says what one pixel weighs and nothing says how many there are, so the
-/// shape comes out of the file's own length.
+/// `raw_geometry`: pixels = len * 8 / `raw_sample_bits` (extension -> bits/pixel, case-insensitive);
+/// tries `PICTURE_PROPORTIONS` in order and takes the first exact fit (`pixels % height == 0`,
+/// `width * down == height * across`, both sides 8..=65535).
 ///
-/// The arithmetic is checked on the lengths pictures are actually written at, and on the ones
-/// that settle nothing: a length that is not a whole number of pixels, and a length no
-/// proportion of the table divides exactly, are both answered with nothing rather than with a
-/// guess — while a length whose proportion is a landscape photograph's is answered even where
-/// it is also a square's, which is what the order of the table is for.
+/// Checked here: common photo lengths (24-bit rgb, 32-bit rgba, 8-bit gray, 1-bit mono), the
+/// 16:9 vs 1:1 tie (1920x1080 and 1440x1440 have equal pixel counts; table order picks 16:9),
+/// non-dump extensions (`.NEF`, `.png`), non-integral pixel lengths, and zero/tiny dumps.
 #[test]
 fn works_a_raw_samples_shape_out_of_its_own_length() {
     let folder = std::env::temp_dir()
@@ -229,14 +228,13 @@ fn works_a_raw_samples_shape_out_of_its_own_length() {
 
     let dump = |name: &str, bytes: u64| {
         let path = folder.join(name);
-        // A length rather than its contents: what is measured is the file's size, and a
-        // sparse file gets one without writing gigabytes of nothing to a disk.
+        // Sparse file: only the length matters, set via set_len without allocating bytes.
         let file = std::fs::File::create(&path).expect("a written dump");
         file.set_len(bytes).expect("a dump of that length");
         path
     };
 
-    // The lengths a photograph comes in: three bytes a pixel, four, and one.
+    // Common shapes: 24-bit rgb, 8-bit gray, 32-bit rgba.
     assert_eq!(
         raw_geometry(&dump("a.rgb", 640 * 480 * 3)),
         Some((640, 480))
@@ -255,21 +253,18 @@ fn works_a_raw_samples_shape_out_of_its_own_length() {
         Some((3840, 2160))
     );
 
-    // A 16:9 picture is a square's worth of pixels — 1920x1080 is 1440 of them to a side —
-    // and the picture is the answer rather than the square.
+    // 1920x1080 (16:9) also squares to 1440x1440 pixels; table order picks 16:9 first.
     let wide = raw_geometry(&dump("f.gray", 1920 * 1080)).expect("a shape");
     assert_eq!(wide, (1920, 1080));
     assert_ne!(wide.0, wide.1, "the longer side is the width");
 
-    // A bi-level bitmap is bits rather than bytes, and a fax bitstream is read the same way.
+    // mono/group4: 1 bit per pixel (1024 * 768 / 8 bytes).
     assert_eq!(
         raw_geometry(&dump("g.mono", 1024 * 768 / 8)),
         Some((1024, 768))
     );
 
-    // A name that is not a dump has no shape to work out at all — a camera raw is a container
-    // with a picture in it, which is a different thing entirely — and neither has a length
-    // that is not a whole number of pixels, or one that no proportion of the table divides.
+    // Non-dump extension, non-integral pixel count, zero length, tiny length: all None.
     assert!(
         !is_raw_sample(&dump("h.NEF", 1024)),
         "a camera raw is a container rather than a dump"
@@ -291,8 +286,8 @@ fn works_a_raw_samples_shape_out_of_its_own_length() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// The integer square root the shape is worked out with: exact at the ends a file length
-/// reaches, and never a unit off.
+/// `integer_sqrt`: floor square root, exact across the f64-sqrt boundary cases a file length
+/// reaches (0, 3, 8, 10_001, 2^32).
 #[test]
 fn takes_an_exact_square_root() {
     for (value, root) in [
@@ -310,15 +305,15 @@ fn takes_an_exact_square_root() {
     }
 }
 
-/// What the engine ends is only what it started, and only once that conversion has had
-/// its chance. A process that stays up stands in for the engine — a test is not going
-/// to make ImageMagick spin on a file — recorded the way the engine is, by image name,
-/// which is the check that keeps an id from being acted on by itself.
+/// `supervisor::end_hung` ends only the recorded process once the run has outrun the bound:
+/// first call with `engine_give_up()` leaves the stand-in running (not yet outrun); second with
+/// `Duration::ZERO` makes it outrun, `terminate_owned` verifies recorded image + start time
+/// and ends it.
 ///
-/// The bound is the one this engine gives itself rather than the one the give-up is
-/// decided by (`supervisor`): what is being asked here is that the two ends of the
-/// decision reach the process, and the number that decides is that module's business and
-/// tested there.
+/// Stand-in `ping.exe -n 30` holds `engine_processes::STAND_IN` and
+/// `supervisor::IN_FLIGHT_TAKEN` (process-wide test locks); `record("ping.exe", pid)` supplies
+/// the identity `terminate_owned` re-verifies. The real bound is `engine_give_up()` /
+/// `supervisor::outran`; this test only checks the decision reaches the process.
 #[test]
 fn ends_a_conversion_only_once_it_has_outrun_the_give_up() {
     let _stand_in = crate::app::engine_processes::STAND_IN
@@ -340,7 +335,7 @@ fn ends_a_conversion_only_once_it_has_outrun_the_give_up() {
     );
     crate::app::engine_processes::record("ping.exe", pid);
 
-    // A conversion that has just started is a file being read, and is left to it.
+    // Fresh run, not yet over the bound: process left alone.
     supervisor::begin(Adapter::ImageMagick, Path::new("shot.nef"), pid);
     supervisor::end_hung(
         Adapter::ImageMagick,
@@ -351,9 +346,7 @@ fn ends_a_conversion_only_once_it_has_outrun_the_give_up() {
         "a conversion that has just started is not an engine to end"
     );
 
-    // One that has outrun the give-up is an engine that has stopped answering. A bound of
-    // nothing is the shortest a run can be outrun by, which says the same thing about
-    // the decision without waiting half a minute to say it.
+    // Duration::ZERO: run outrun, so terminate_owned ends the recorded process.
     supervisor::end_hung(Adapter::ImageMagick, Duration::ZERO);
     assert!(
         !crate::app::engine_processes::is_running(pid),
@@ -364,11 +357,11 @@ fn ends_a_conversion_only_once_it_has_outrun_the_give_up() {
     let _ = engine.wait();
 }
 
-/// The engine's own program is found by name, and the older name only ever where
-/// ImageMagick is installed under it: a `convert.exe` on the `PATH` is Windows' own
-/// file system converter, and the one that is there on every machine must not be
-/// mistaken for the engine. Whatever this machine has is what the expectations are
-/// written from, and the rule is what is asserted.
+/// `find_engine()` returns only `ENGINE_IMAGE` (`magick.exe`) or `LEGACY_ENGINE_IMAGE`
+/// (`convert.exe`), and `convert.exe` only from an `ImageMagick*` install folder — never
+/// Windows' own `convert.exe` on `PATH` (the PATH search looks for `magick.exe` only).
+/// `available()` must agree with `find_engine().is_some()`. Expectations adapt to what this
+/// machine has installed.
 #[test]
 fn finds_the_engine_where_it_installs_and_never_a_system_tool() {
     let found = find_engine();
@@ -404,11 +397,12 @@ fn finds_the_engine_where_it_installs_and_never_a_system_tool() {
     );
 }
 
-/// What a conversion is asked for, measured against the installed engine: the picture
-/// comes back as bytes with the size its header says, a file the engine cannot read
-/// comes back as nothing at all, and neither leaves anything on the disk. Ignored because
-/// it starts the installed ImageMagick, and run when the command is being looked at:
-/// `cargo test -- --ignored --nocapture engine_conversion_probe`.
+/// Manual probe (starts the installed ImageMagick), prints only — no assertions:
+/// `magick -size 1200x800 gradient:red-blue` writes a source PNG, then `convert` runs twice
+/// (rooms 1920x1080 and 600x400) printing byte count + `png_dimensions`, and once on a
+/// non-picture `probe.xcf` (expected `None`). Removes its probe folder at the end; `convert`
+/// writes to stdout (`png:-`) so a conversion leaves nothing on disk.
+/// Run: `cargo test -- --ignored --nocapture engine_conversion_probe`.
 #[test]
 #[ignore = "starts the installed ImageMagick"]
 fn engine_conversion_probe() {
@@ -421,9 +415,7 @@ fn engine_conversion_probe() {
     let folder = std::env::temp_dir().join("rust-hover-preview-magick-probe");
     std::fs::create_dir_all(&folder).expect("a probe folder");
 
-    // A picture to convert, made with the same engine: what is being measured is the
-    // conversion rather than the format it is asked about, and every format is asked
-    // about the same way.
+    // Source picture generated by the engine itself (same -size + gradient for any format).
     let sample = folder.join("probe-source.png");
     let made = crate::app::engine_processes::hidden_command(program)
         .args(["-size", "1200x800", "gradient:red-blue"])
@@ -454,7 +446,7 @@ fn engine_conversion_probe() {
         again.as_deref().and_then(png_dimensions)
     );
 
-    // And a file the engine cannot read: nothing is written and nothing is held.
+    // Unreadable file: convert returns None (no bytes, nothing held).
     let broken = folder.join("probe.xcf");
     std::fs::write(&broken, b"not a picture at all").expect("a written file");
     println!(

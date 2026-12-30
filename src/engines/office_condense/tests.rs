@@ -91,9 +91,9 @@ fn a_whole_document_request_never_gets_a_condensed_copy() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
-/// Measure condensing one real file: `RHP_CONDENSE_PROBE=<path>` then
-/// `cargo test -- --ignored --nocapture condense_probe`. `RHP_CONDENSE_OUT=<path>` copies
-/// the synthetic document there for an engine to be pointed at.
+/// Manual probe for one real file: `RHP_CONDENSE_PROBE=<path>`,
+/// `cargo test -- --ignored --nocapture condense_probe`. `RHP_CONDENSE_OUT=<path>` copies the
+/// condensed result there for engine inspection.
 #[test]
 #[ignore = "reads the file named in RHP_CONDENSE_PROBE"]
 fn condense_probe() {

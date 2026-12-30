@@ -1,16 +1,23 @@
-//! A small read-only OLE compound-file reader for legacy Word documents.
+//! Small read-only OLE2 compound-file reader for legacy `.doc` condensing.
 //!
-//! A `.doc` is a compound file: a FAT, a directory of streams and the streams' sectors. Only
-//! the header, directory, FAT and the small ranges of `WordDocument`, `1Table` and `Data` a
-//! first-pages copy actually uses are read; the rest of a file that can be hundreds of
-//! megabytes — its embedded media, for one — is never touched. Stream chains are cached up
-//! to the sector a read needs, so walking the same formatted disk page twice costs nothing.
+//! A `.doc` is a compound file: header + DIFAT/FAT + directory + streams. `open` parses only
+//! the header, DIFAT, FAT, directory and mini FAT; stream bytes are read lazily via
+//! `read_stream_range`. Caller `src/engines/office_condense/legacy_doc.rs` reads only bounded
+//! ranges of `WordDocument` (FIB, FKP pages, text pieces), the table stream (`0Table` or
+//! `1Table`, selected by FIB `fWhichTblStm`) and inline pictures referenced from `Data`; the
+//! rest of a file that can be hundreds of MB is never read. Regular-stream sector chains are
+//! cached and extended lazily to the sector a read needs; the root mini stream backing small
+//! streams is cached on first small-stream read.
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+// UNIT: CFB sector-table sentinels (`ENDOFCHAIN`, `FREESECT`, `FATSECT`, `DIFSECT` are 32-bit
+// table values), `HEADER_LEN` = 512-byte CFB header (a v4 header is padded to a 4096-byte
+// sector 0), `DIR_ENTRY_LEN` = 128-byte directory entry. `MAX_*` bound allocations driven by an
+// untrusted file: directory bytes read, root mini-stream size, mini-FAT sector count.
 const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
 const FREESECT: u32 = 0xFFFF_FFFF;
 const FATSECT: u32 = 0xFFFF_FFFD;
@@ -41,7 +48,10 @@ impl StreamChain {
         }
     }
 
-    /// Follow the FAT until the sector at `needed` is in the chain or the chain ends.
+    /// Extend the cached chain along the FAT until sector index `needed` is present.
+    /// CONTRACT: `Some(())` iff `sectors.len() > needed`; `None` when the chain ends
+    /// (`ENDOFCHAIN`/`FREESECT`) or links out of `fat` bounds before reaching it, or when
+    /// `max_chain` is exceeded (cycle/loop guard).
     fn ensure(&mut self, fat: &[u32], needed: usize, max_chain: usize) -> Option<()> {
         while self.sectors.len() <= needed {
             let sector = self.next?;
@@ -60,7 +70,7 @@ impl StreamChain {
     }
 }
 
-/// A read-only compound file opened for partial stream reads.
+/// Read-only compound file opened for lazy, capped partial stream reads (see module docs).
 pub(crate) struct CompoundFile {
     file: File,
     file_len: u64,
@@ -77,7 +87,11 @@ pub(crate) struct CompoundFile {
 }
 
 impl CompoundFile {
-    /// Open a compound file at `path`, reading only its header, FAT and directory.
+    /// Open and parse a compound file at `path`: header (magic, major version 3/4, sector
+    /// shifts), DIFAT chain, FAT, directory entries and mini FAT; no stream data is read here.
+    /// CONTRACT: `None` on any malformed, out-of-bounds or oversized metadata (bad magic,
+    /// unsupported version/sector size, counts over file/max caps, duplicate or out-of-range
+    /// DIFAT sectors, broken directory chain, missing root entry, broken mini FAT chain).
     pub(crate) fn open(path: &Path) -> Option<Self> {
         let mut file = File::open(path).ok()?;
         let file_len = file.seek(SeekFrom::End(0)).ok()?;
@@ -91,6 +105,11 @@ impl CompoundFile {
             return None;
         }
 
+        // UNIT: CFB header fields (little-endian): magic 0..8, major version u16 at 26..28,
+        // sector shift u16 at 30..32 (9..=12), mini sector shift u16 at 32..34 (must be 6),
+        // num FAT sectors u32 at 44..48, first directory sector at 48..52, mini cutoff at
+        // 56..60, first/count mini FAT at 60..68, first/count DIFAT at 68..76, 109 FAT sector
+        // ids at 76..512.
         let major_version = u16::from_le_bytes([header[26], header[27]]);
         if major_version != 3 && major_version != 4 {
             return None;
@@ -124,8 +143,8 @@ impl CompoundFile {
             return None;
         }
 
-        // The DIFAT names the FAT's sectors: the 109 in the header, then the chain of
-        // DIFAT sectors that follows.
+        // DIFAT = list of FAT sector ids: 109 in the header, then a chain of DIFAT sectors,
+        // each holding `sector_size/4 - 1` ids plus the next DIFAT sector id as its last entry.
         let mut difat: Vec<u32> = Vec::with_capacity(num_fat_sectors as usize);
         for index in 0..109 {
             if difat.len() >= num_fat_sectors as usize {
@@ -200,6 +219,10 @@ impl CompoundFile {
         let mut root: Option<DirEntry> = None;
         let mut dir_entries = 0usize;
         for chunk in directory.as_chunks::<DIR_ENTRY_LEN>().0 {
+            // UNIT: directory entry layout — UTF-16LE name at +0 (byte length incl. NUL at
+            // +64..66), kind at +66 (0 unused, 1 storage, 2 stream, 5 root), start sector at
+            // +116, size low u32 at +120; v4 adds size high u32 at +124. Entries are keyed
+            // ASCII-lowercase (CFB names compare case-insensitively).
             let kind = chunk[66];
             if kind == 0 {
                 continue;
@@ -209,6 +232,7 @@ impl CompoundFile {
             }
             dir_entries += 1;
             let name_len = u16::from_le_bytes([chunk[64], chunk[65]]) as usize;
+            // Invalid name length (not even, or outside 2..=64 bytes): skip the entry, not the file.
             if !(2..=64).contains(&name_len) || !name_len.is_multiple_of(2) {
                 continue;
             }
@@ -238,7 +262,8 @@ impl CompoundFile {
         }
         let root = root?;
 
-        // The mini FAT holds the sector chains of streams smaller than the cutoff.
+        // Mini FAT: mini-sector chains for streams smaller than `mini_cutoff`, stored inside the
+        // root entry's stream; empty when `num_mini_fat_sectors == 0`.
         let mut mini_fat = Vec::new();
         if num_mini_fat_sectors > 0 {
             let mut chain = StreamChain::new(first_mini_fat_sector);
@@ -270,13 +295,19 @@ impl CompoundFile {
         })
     }
 
-    /// The stream's length, if the compound file holds a stream by that name.
+    /// Length in bytes of the named stream (`kind == 2`), or `None` if absent or not a stream;
+    /// name matched ASCII case-insensitively.
     pub(crate) fn stream_len(&self, name: &str) -> Option<u64> {
         let entry = self.entries.get(&name.to_ascii_lowercase())?;
         (entry.kind == 2).then_some(entry.size)
     }
 
-    /// Read `len` bytes at `offset` from the named stream, clamped to the stream's end.
+    /// Read up to `len` bytes at byte `offset` from the named stream.
+    /// CONTRACT: name matched ASCII case-insensitively; `None` if absent, not a stream
+    /// (`kind != 2`) or its chain is broken; `Some(vec![])` when `offset >= size` or `len == 0`;
+    /// otherwise clamped to `min(size, offset + len)`. Streams with `size < mini_cutoff` go
+    /// through the root mini stream (`read_mini_stream`); larger ones through the cached FAT
+    /// chain (`read_regular_range`).
     pub(crate) fn read_stream_range(
         &mut self,
         name: &str,
@@ -315,6 +346,10 @@ impl CompoundFile {
         )
     }
 
+    /// Read from a small stream (`size < mini_cutoff`) through the root mini stream and the mini
+    /// FAT; caches the root stream bytes in `mini_stream` on first use.
+    /// CONTRACT: `None` if root size > `MAX_MINI_STREAM_BYTES`, the mini chain hits
+    /// `ENDOFCHAIN`/`FREESECT`/out-of-range, or a slice leaves the cached mini stream.
     fn read_mini_stream(&mut self, start: u32, offset: u64, length: usize) -> Option<Vec<u8>> {
         if self.mini_stream.is_none() {
             if self.root_size > MAX_MINI_STREAM_BYTES {
@@ -373,11 +408,14 @@ impl CompoundFile {
     }
 }
 
+/// Read a little-endian u32 at `offset`, `None` if out of bounds.
 fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
     data.get(offset..offset + 4)
         .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+/// Read one `sector_size`-byte sector; CFB sector `n` starts at `(n + 1) * sector_size`
+/// (sector 0 is the header, padded to the sector size in v4). `None` if outside the file.
 fn read_sector_bytes(
     file: &mut File,
     file_len: u64,
@@ -394,6 +432,8 @@ fn read_sector_bytes(
     Some(bytes)
 }
 
+/// Read a whole sector chain (directory) up to `cap` bytes and `max_chain` steps; `None` when
+/// a sector is out of FAT bounds, the byte cap would be exceeded, or the chain loops.
 fn read_chain_all(
     file: &mut File,
     file_len: u64,
@@ -421,6 +461,9 @@ fn read_chain_all(
     Some(out)
 }
 
+/// Read `length` bytes at byte `offset` from a regular stream via its cached `StreamChain`
+/// (extended to the last sector needed); `None` on chain failure, out-of-file sector, or read
+/// error.
 #[allow(clippy::too_many_arguments)]
 fn read_regular_range(
     file: &mut File,

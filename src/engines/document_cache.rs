@@ -1,42 +1,23 @@
-//! The page a document's engine drew, kept on disk.
+//! On-disk page cache for rendered documents and developed images.
 //!
-//! Three engines draw pages for this app — Microsoft Office, driven through automation, the
-//! LibreOffice beside it, and the ebook engine that converts a book no reader here opens — and all
-//! of them are asked the same question: has a page been drawn for this version of this document, by
-//! this engine? The answer is the page itself, and it is kept here rather than in memory because
-//! producing one costs far more than reading one back: an Office start and an export, a conversion
-//! of one to three seconds, or an ebook converted at the length of the book, against a read of a
-//! file a few hundred kilobytes long. What is kept is worth keeping across a restart for the same
-//! reason, which is why it is a folder rather than a structure that goes when the process does.
+//! Two bounded LRU folders under `temp_folder()`: `document` (pages from Microsoft Office
+//! automation, LibreOffice, CLI Office converters, Calibre) bounded by `document_cache_mb`, and
+//! `image` (pictures ImageMagick developed) bounded by `image_disk_cache_mb`. Kept across
+//! restarts because rendering costs seconds while reading a page is cheap.
 //!
-//! Everything about a page is in its name. `<key>.pdf`, `<key>.png` and `<key>.bmp` are the
-//! pages the engines produce — a Word or Excel export and a conversion are PDFs, a slide is a
-//! PNG, a workbook whose Excel cannot export a page at all is a picture of its used range, and a
-//! book is a PDF too — and `<key>.none` is the mark an engine leaves for a document it would not
-//! draw. An Office engine's key carries the engine's own name in front of the hash
-//! (`onlyoffice-<key>.pdf`), so which engine drew a kept page can be read off the folder;
-//! the other engines' pages keep the bare hash (see `key`).
+//! Names: `<key>.pdf`, `<key>.png`, `<key>.bmp` (legacy) are pages; `<key>.none` is a refusal
+//! mark. `key` = hash(path lowercased, engine name, file len, mtime); engine is part of the key
+//! because engines render differently (`src/formats/office_formats.rs::page_engine`).
+//! Engines in `is_office_engine` prefix the file name (`onlyoffice-<key>.pdf`); all others keep
+//! the bare hash (`calibre`, `imagemagick`, `gridcraft`, `deckcraft`).
 //!
-//! The key is the document, the version of it, and the engine that drew it. The engine is
-//! part of it because the two do not draw the same page: LibreOffice's rendering of a `.docx`
-//! is not Word's, so a page one engine drew is never handed back as the other's work when the
-//! choice between them changes (see `office_formats::page_engine`) — and neither of them is the
-//! page the ebook engine writes for a book, which is a third name again.
+//! WHY two folders: `FolderIndex::of` seeds a table from file names, and a hash cannot say
+//! which budget a file was written under, so a shared folder would make both budgets
+//! unenforceable across restarts.
 //!
-//! What is kept is bounded by `document_cache_mb`, least recently used first — and "used" is
-//! what this process remembers reading, kept in a table beside the pages rather than written
-//! onto them. A page's file used to carry its own last-read stamp, which cost a write to the
-//! volume for every read of every page and a walk of the folder to find the oldest one; the
-//! table is read off the folder once, when a run first asks it anything, and after that neither
-//! a read nor a trim is a question for the disk (see `with_index` and `prune`).
-//!
-//! Two folders are kept this way, a table each. The one the documents' pages are kept in is
-//! bounded by `document_cache_mb`; the one beside it holds the pictures an image-developing
-//! engine developed a file into, and is bounded by `image_disk_cache_mb` (see `image_folder`).
-//! They are folders of their own rather than one shared folder because a run seeds its table
-//! from the names a folder holds, and a page's name is a hash that cannot say which budget the
-//! file under it was written under — two budgets in one folder would each be unenforceable
-//! across a restart.
+//! GOTCHA: LRU order lives only in memory (`FolderIndex` / `IndexEntry::last_used`); a restart
+//! seeds it from file mtime (write time, not last read). Reads still `metadata`-stat the page
+//! file to drop vanished entries; trims never walk the directory.
 
 use crate::config::config::{
     sanitize_document_cache_mb, sanitize_image_disk_cache_mb, OfficeEngine,
@@ -52,20 +33,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-/// Which of the files a page can be kept as.
+/// File kind a page is kept as (the extension under the page key).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PageKind {
-    /// A one-page PDF, which the PDF renderer draws: what Word and Excel export, and what the
-    /// engine beside Office writes for every document it converts.
+    /// PDF: hover first page or whole-document artifact (Microsoft Office export, LibreOffice /
+    /// CLI-office / Calibre conversion); also the `-full` artifact a pin opens.
     Pdf,
-    /// A PNG of the first slide.
+    /// PNG raster: a slide export, a workbook's used-range picture
+    /// (`src/engines/office_render/renderers.rs::write_png`), or a developed image in the image
+    /// folder (`store_image`).
     Png,
-    /// A bitmap of a workbook's used range, for a machine whose Excel cannot export a page at
-    /// all (see `office_render::render_excel`).
-    ///
-    /// It is not written any more — the picture is a PNG now — but it is still read and still
-    /// cleared away: a page a run before this one left keeps working until a new one replaces it
-    /// or a trim gives it up, and `store` and `forget` still remove the file under this name.
+    /// Legacy bitmap of a workbook's used range; no longer written — the picture is a PNG now
+    /// (`copy_used_range_picture`/`write_png`) — but still read (`read_size`) and cleaned up by
+    /// `write_page`, `forget_in` and `trim`. A leftover page keeps working until replaced or
+    /// trimmed.
     Bmp,
 }
 
@@ -78,7 +59,8 @@ impl PageKind {
         }
     }
 
-    /// The kind a name names, for the sizes `prune` reads a folder by.
+    /// `PageKind` for an extension found in a folder listing; `None` for anything else
+    /// (`FolderIndex::of`).
     fn from_extension(extension: &OsStr) -> Option<Self> {
         match extension.to_str()? {
             "pdf" => Some(Self::Pdf),
@@ -89,47 +71,45 @@ impl PageKind {
     }
 }
 
-/// The suffix the mark an engine leaves for a document it would not draw carries, where a page
-/// would have been put.
+/// Extension of a refusal mark (`<key>.none`): empty file written by `refuse` where a page
+/// would have gone.
 const REFUSED_SUFFIX: &str = "none";
 
-/// How long a document an engine would not draw is left alone.
+/// Age after which a refusal mark stops answering (`refused` drops it).
+/// UNIT: 120 s; same window as `src/engines/office_render/worker.rs::FAILURE_BACKOFF`.
 ///
-/// A mark kept for good would be a lie about a document that is only undrawable for now — one
-/// that was locked, or half-copied, or read while an engine was still installing a filter — so
-/// what it holds is that the engine would not draw it *then*. It is the same two minutes the
-/// render tier leaves a document it failed on (see `office_render`), and it is the mark's own
-/// timestamp rather than a clock written down: a refusal is the one thing here that is not
-/// read, so its file is the one timestamp a hit never touches.
+/// WHY: a refusal can be transient (locked file, half-copied file, filter still installing), so
+/// the mark only records that an engine would not draw the document then. `FolderIndex::of`
+/// seeds the mark's `left` from file mtime after a restart; nothing refreshes it (a mark is
+/// never read).
 const REFUSAL_TTL: Duration = Duration::from_secs(120);
 
-/// How many pages' sizes are remembered at once. A size is a pair of numbers and nothing else,
-/// so the number is high and what it costs is nothing; it is a ceiling so that a session spent
-/// hovering every document in a folder cannot grow the table without end.
+/// Capacity of the page-size memo (`SIZES`, an LRU `BoundedCache` keyed by page `key`).
+/// Ceiling so a session hovering a whole folder cannot grow the memo without bound.
 const SIZE_MEMO_MAX_ENTRIES: usize = 256;
 
-/// A page that is there: the file it is kept as, and which of the files it is.
+/// A kept page on disk: its file path and the `PageKind` that file is.
 #[derive(Clone, Debug)]
 pub(crate) struct Page {
     pub(crate) path: PathBuf,
     pub(crate) kind: PageKind,
 }
 
-/// One page a folder holds, or the mark an engine left for a document it would not draw.
+/// One entry of a folder table: a page, or a refusal mark.
 enum IndexEntry {
     Page {
         kind: PageKind,
         bytes: u64,
-        /// When the page was last read, on this table's clock.
+        /// In-memory read stamp (updated by `page_in`); seeded from file mtime by `of`.
         last_used: SystemTime,
     },
-    /// A mark left for a document an engine would not draw, and when it was left.
+    /// Refusal mark and when it was left (seeded from file mtime by `of`).
     Refused { left: SystemTime },
 }
 
 impl IndexEntry {
-    /// What this entry costs the budget: the page's own size, and nothing for a mark — an empty
-    /// file is nothing to give up.
+    /// Bytes this entry charges to the folder budget: the page file's size; a refusal mark is
+    /// an empty file and costs 0 (never raises `total`, but still evicted by `trim`).
     fn bytes(&self) -> u64 {
         match self {
             Self::Page { bytes, .. } => *bytes,
@@ -137,8 +117,7 @@ impl IndexEntry {
         }
     }
 
-    /// When this entry was last read, which is the order a trim gives pages up in: a page by
-    /// when it was read, and a mark by when it was left.
+    /// Sort key for `trim` eviction: page read time, or refusal mark write time.
     fn last_used(&self) -> SystemTime {
         match self {
             Self::Page { last_used, .. } => *last_used,
@@ -147,26 +126,26 @@ impl IndexEntry {
     }
 }
 
-/// The pages one folder holds, as this run knows them.
+/// In-memory table of one folder's entries, seeded once by `FolderIndex::of` (`with_index`).
 ///
-/// A page's file is the page; this is the reading of the folder — which key it holds, which of
-/// the files it is kept as, how large it is, and when it was last read — kept so that what a
-/// hover asks about a page is a lookup rather than a question for the disk. The folder is read
-/// once, when the table is first asked for: what a run before this one left there is the same
-/// cache, and the timestamps its files carry are all that is known about when they were last
-/// used (see `of`).
+/// INVARIANT: `entries` is the source of truth for key -> kind/size/last_used during the run;
+/// disk is consulted only on seed (`of`), on `page_in`'s existence `metadata` check, and on
+/// `remove_file`/`write_whole`/`refuse`.
+/// Seeded `last_used`/`left` = file mtime (write time, not last read; read stamps exist only in
+/// this process's table).
 #[derive(Default)]
 struct FolderIndex {
     entries: HashMap<String, IndexEntry>,
 }
 
 impl FolderIndex {
-    /// The pages a folder already holds, read off the names its files carry.
+    /// Read a folder's entries from its file names (`<key>.<ext>`): `pdf`/`png`/`bmp` are pages,
+    /// `none` is a refusal mark; anything else (e.g. `write_whole`'s `.writing` temp file) is
+    /// ignored. Unreadable folder => empty table. `last_used`/`left` = file mtime.
     ///
-    /// A file is one of the pages because of what it is called: `<key>.pdf`, `<key>.png` and
-    /// `<key>.bmp` are pages, and `<key>.none` is a mark for a document an engine would not
-    /// draw. Anything else in the folder — half a page under a `.writing` name, a file of some
-    /// other kind — is not a page and is left alone (see `write_whole`).
+    /// GOTCHA: if several kinds share one key (e.g. legacy `.bmp` beside `.png`), the last
+    /// `read_dir` entry wins and directory order is unspecified; `write_page` deletes the other
+    /// kinds to prevent this.
     fn of(folder: &Path) -> Self {
         let mut entries = HashMap::new();
 
@@ -215,16 +194,18 @@ impl FolderIndex {
     }
 }
 
-/// The index of every folder this run has been asked about.
+/// Per-folder tables keyed by folder path (lazily seeded by `with_index`).
 ///
-/// Per folder rather than one table, because a name in it means a file in *that* folder: the
-/// pages are kept in one folder and a test names one of its own, and what is read from one is
-/// not a page of the other (see `prune_folder`).
+/// WHY keyed by folder: a page key only names a file inside *that* folder; tests and the image
+/// folder use separate folders (`prune_folder`), and entries from one must never answer another.
+/// ORDER: a `HELD` or `SIZES` guard is never held across an `INDEX` lock (`prune` clones the
+/// held key before calling `prune_folder`; `write_page` locks `SIZES` after `with_index`).
 static INDEX: Lazy<Mutex<HashMap<PathBuf, FolderIndex>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// Give this run's reading of the page folders and the sizes remembered for its pages back, which
-/// is what the away timer asks for (see `app::away_flush`): each folder is read again the next time
-/// a page is asked of it, and each page's size is read from its file again.
+/// Drop every folder table (`INDEX`) and the size memo (`SIZES`); called by the away flush
+/// (`src/app/away_flush.rs::flush_the_caches`). The next ask re-seeds a folder via
+/// `FolderIndex::of` and re-reads page sizes from the page files. Refusal `.none` files on
+/// disk stay and are re-seeded by `FolderIndex::of` (only `refuse` writes them).
 pub(crate) fn clear_index() {
     if let Ok(mut indexes) = INDEX.lock() {
         indexes.clear();
@@ -235,7 +216,8 @@ pub(crate) fn clear_index() {
     }
 }
 
-/// Ask the index of `folder`, reading the folder itself the first time it is asked anything.
+/// Run `ask` against `folder`'s table, seeding it from disk on first use (`FolderIndex::of`).
+/// Returns `None` if the `INDEX` mutex is poisoned.
 fn with_index<T>(folder: &Path, ask: impl FnOnce(&mut FolderIndex) -> T) -> Option<T> {
     let mut indexes = INDEX.lock().ok()?;
     let index = indexes
@@ -245,22 +227,23 @@ fn with_index<T>(folder: &Path, ask: impl FnOnce(&mut FolderIndex) -> T) -> Opti
     Some(ask(index))
 }
 
-/// A page's own size, remembered by the document it was drawn from.
+/// Page-size memo keyed by page `key` (document + version + engine), bounded by
+/// `SIZE_MEMO_MAX_ENTRIES`; per-key invalidation in `write_page`/`forget_in`, cleared by
+/// `clear_index`.
 static SIZES: Lazy<Mutex<crate::cache::BoundedCache<String, (u32, u32)>>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(SIZE_MEMO_MAX_ENTRIES)));
 
-/// The page a hover is waiting for: the one stored a moment ago and not drawn yet, and the one
-/// page a trim never gives up (see `prune`). It is held with the document it was drawn from, which
-/// is what lets a hover that ends say which page to release without knowing which engine drew it
-/// (see `hover_ended`).
+/// `(page key, source path)` of the page stored for a hover and not yet drawn; `prune` passes
+/// the key as `trim`'s `held` so a trim never evicts it (`store` -> `prune`).
+///
+/// The source path lets `hover_ended` release the entry knowing only the document, not the
+/// engine (`key` hashes the engine name); `forget_in`/`refuse` release it by key
+/// (`release_held`).
 static HELD: Lazy<Mutex<Option<(String, PathBuf)>>> = Lazy::new(|| Mutex::new(None));
 
-/// Let go of the page a hover was waiting for, where the caller's own question says it is that page.
-///
-/// One helper for the three callers that release it, because what is held is a pair of things and
-/// what each of them knows differs: a page given up is asked about by its own name, while a hover
-/// that has ended knows the document it was drawn from and not the engine that drew it (see
-/// `hover_ended`).
+/// Clear `HELD` when `is_the_page(key, source)` matches. Callers pass a key comparison
+/// (`forget_in`, `refuse`) or a source-path comparison (`hover_ended`), since a hover that ends
+/// does not know which engine drew the page.
 fn release_held(is_the_page: impl Fn(&str, &Path) -> bool) {
     if let Ok(mut held) = HELD.lock() {
         if held
@@ -272,26 +255,27 @@ fn release_held(is_the_page: impl Fn(&str, &Path) -> bool) {
     }
 }
 
-/// The app's own folder under the temp folder: where a render writes the file an engine can
-/// only answer with, and where the pages are kept beside it.
+/// This app's root folder under `%TEMP%` (`rust-hover-preview`).
 ///
-/// A page is a cache and nothing else — a document whose page has gone is drawn again the next
-/// time it is hovered — so what is kept is allowed to be *gone* without anything having to
-/// notice, and the folder this app is given for files of that kind is the temp folder.
+/// Holds loose scratch files a render writes before reading them back (e.g.
+/// `src/engines/office_render/renderers.rs::scratch_folder`) plus stale `condensed-*` files,
+/// and, in subfolders, the caches (`document/`, `image/`, `calibre/`, `general/`, `bubble/`).
+/// `discard_leftovers` clears loose files directly here at startup, never subfolders.
+///
+/// WHY temp: pages are pure cache — `page` re-renders on miss — so anything swept is re-created
+/// on demand.
 pub(crate) fn temp_folder() -> PathBuf {
     std::env::temp_dir().join("rust-hover-preview")
 }
 
-/// The folder the pages are kept in.
+/// Root folder for rendered document pages: `temp_folder()/document` (non-test) or
+/// `%TEMP%/rust-hover-preview-document-tests` (`#[cfg(test)]`).
 ///
-/// The one thing that must not clear it is this app's own start: what a run before this one
-/// left behind in the temp folder is cleaned there, and the pages are not that (see
-/// `discard_leftovers`).
+/// `discard_leftovers` must not clear it: it only removes loose files under `temp_folder()`.
 fn folder() -> Option<PathBuf> {
-    // What a test writes is kept apart from what the app writes, and the folder is one folder for
-    // the whole test process: a probe whose render runs on a thread of its own has to see the page
-    // the thread that asked for it kept. What a test gives up it gives up in a folder of its own,
-    // named by the test rather than by the process (see `prune_folder`).
+    // GOTCHA: one folder for the whole test process, separate from the app's `document` folder:
+    // renders run on worker threads and must store into the folder the test reads. Tests that
+    // trim use their own folder via `prune_folder`.
     #[cfg(test)]
     let root = std::env::temp_dir().join("rust-hover-preview-document-tests");
     #[cfg(not(test))]
@@ -300,15 +284,12 @@ fn folder() -> Option<PathBuf> {
     Some(root)
 }
 
-/// The folder the pictures an image-developing engine developed are kept in.
-///
-/// A folder of its own beside the documents' one rather than a share of it: what a run reads a
-/// folder by is the names its files carry, and a page's name is a hash that says nothing about
-/// which budget it was written under, so two budgets in one folder would each be unenforceable
-/// across a restart (see `image_disk_cache_mb`).
+/// Root folder for developed pictures (`store_image`): `temp_folder()/image` (non-test) or
+/// `%TEMP%/rust-hover-preview-image-tests` (`#[cfg(test)]`), bounded by `image_disk_cache_mb`.
+/// Separate from `folder()` because `FolderIndex::of` seeds from file names and a hash cannot
+/// say which of two budgets a file belongs to.
 fn image_folder() -> PathBuf {
-    // The same split the documents' folder makes, and for the same reason: what a test writes is
-    // kept where the thread that asked for it can find it, and never in the folder the app writes.
+    // Same test/app split as `folder()`, same reason.
     #[cfg(test)]
     let root = std::env::temp_dir().join("rust-hover-preview-image-tests");
     #[cfg(not(test))]
@@ -317,9 +298,9 @@ fn image_folder() -> PathBuf {
     root
 }
 
-/// The budget the image folder is kept within, read from the configuration each time rather than
-/// captured: the tray can change it at any moment, and the next picture stored and the next trim
-/// both ask for it again.
+/// Image folder budget in bytes: `sanitize_image_disk_cache_mb(CONFIG.image_disk_cache_mb)` *
+/// 1024 * 1024 (`DEFAULT_IMAGE_DISK_CACHE_MB` on lock poison). Read per call, never cached:
+/// both `store_image` and `trim_image_now` must see a tray change immediately.
 fn image_limit_bytes() -> u64 {
     CONFIG
         .lock()
@@ -329,16 +310,18 @@ fn image_limit_bytes() -> u64 {
         * 1024
 }
 
-/// The name the page drawn for this version of this document by this engine is kept under.
+/// Cache key for the page of `source` drawn by `engine`: 16-hex SipHash of (lowercased path,
+/// engine name, file length, mtime nanos) via `crate::cache::StableHasher`.
 ///
-/// The engine is named by the name it writes its own setting under — `microsoft_office`,
-/// `libreoffice`, `onlyoffice`, `wordcraft`, or the ebook engine's own — because it is the
-/// engine's identity rather than its kind: a name is what goes into the key, and two engines
-/// that draw the same document draw different pages. An Office engine's pages carry that name
-/// in the file name itself (`onlyoffice-<key>.pdf`), so the folder a page is kept in says
-/// which engine drew it at a glance; every other engine's pages keep the bare hash. Either
-/// way the name is the document, its version and its engine, and a page kept under another
-/// engine's name is simply not found here (see `page`).
+/// Engine names: `OfficeEngine::as_str` (`microsoft_office`, `libreoffice`, `onlyoffice`,
+/// `wordcraft`, `gridcraft`, `deckcraft`), `calibre`
+/// (`src/engines/calibre_render.rs::ENGINE_NAME`), `imagemagick`
+/// (`src/engines/imagemagick_render.rs::ENGINE_NAME`), or a `whole_engine` name. Different
+/// engines must never share a key: their pages differ.
+///
+/// Office names matched by `is_office_engine` are prefixed in the file name
+/// (`onlyoffice-<hash>.pdf`); every other engine keeps the bare hash. Changing hashed fields or
+/// order invalidates every existing page (`src/cache.rs` module GOTCHA).
 fn key(source: &Path, engine: &str) -> String {
     let mut hasher = crate::cache::StableHasher::new();
     source.to_string_lossy().to_lowercase().hash(&mut hasher);
@@ -364,22 +347,26 @@ fn key(source: &Path, engine: &str) -> String {
     }
 }
 
-/// The engine name a whole-document artifact is kept under, for an engine that keeps
-/// its hover's first page and its whole document apart (see `cli_office_render`,
-/// `libreoffice_render`, and Microsoft Office's Word/PowerPoint whole export).
+/// Engine name for a whole-document artifact: `engine` plus `-full`.
 ///
-/// The name is the engine's own with `-full` added, which is part of the key the same way
-/// the engine is: the hover's one page and the whole document are two artifacts of one
-/// version of one document, kept side by side in the one folder and counted against the
-/// one budget, and neither is ever handed back as the other. An engine with no ranged
-/// hover keeps the one artifact under its own name and never asks for this one (ONLYOFFICE's
-/// one conversion and the book engine).
+/// Ranged engines (`OfficeEngine::ranges_hover`: LibreOffice, WordCraft, GridCraft,
+/// DeckCraft) and Microsoft Office's separate pin-demand export
+/// (`src/engines/office_render/worker.rs::whole_key`) keep the hover's first page and the pin's
+/// whole document as two artifacts of one version in one folder under one budget; the `-full`
+/// suffix gives the whole one a separate key so neither is returned as the other. Non-ranged
+/// engines never ask for this: ONLYOFFICE's single conversion is both hover page and whole
+/// document (`src/engines/cli_office_render.rs::artifact_engine`), and Calibre has no whole
+/// artifact.
 pub(crate) fn whole_engine(engine: &str) -> String {
     format!("{engine}-full")
 }
 
-/// Whether `engine` is one of the four Office engines, whose pages carry the engine's name
-/// in their file name (see `key`).
+/// Whether `engine`'s pages embed the engine name in the file name (`key`): exactly the four
+/// names `microsoft_office`, `libreoffice`, `onlyoffice`, `wordcraft`.
+///
+/// GOTCHA: `gridcraft` and `deckcraft` (ArtCraft CLIs, `OfficeEngine::as_str`) are not matched
+/// here, so their pages keep the bare hash (still keyed by engine, so no collision); `artcraft`
+/// is never used as a page key. Changing membership renames existing files on disk.
 fn is_office_engine(engine: &str) -> bool {
     engine == OfficeEngine::MicrosoftOffice.as_str()
         || engine == OfficeEngine::LibreOffice.as_str()
@@ -395,33 +382,29 @@ fn refused_path(folder: &Path, key: &str) -> PathBuf {
     folder.join(format!("{key}.{REFUSED_SUFFIX}"))
 }
 
-/// The page kept for this version of this document, if there is one.
+/// Kept page for this version of `source` under `engine`, if present and still on disk.
 ///
-/// Reading a page is what using it is: it is stamped as read in the table the budget is trimmed
-/// by, which is a write to a number in memory rather than to the file (see `FolderIndex`).
-///
-/// What the file *is* is not asked here. Whether a page can actually be read out of one is a
-/// question for the side that draws it — a side whose threads are multithreaded apartments and
-/// may talk to the PDF engine — and this is asked from threads that are not (see
-/// `office_preview`). What is asked of the disk is whether the file is still there: the table
-/// answers with the page a previous read found, and one something else has taken away is
-/// dropped here so that the document is drawn again rather than hovered into nothing.
+/// CONTRACT: a hit updates `last_used` in memory (no file write) and `metadata`-stats the file;
+/// a missing file drops the entry and returns `None` so the document is rendered again (startup
+/// housekeeping can race a hover; see `discard_leftovers`).
+/// File contents are NOT validated here (no PDF parse): that is the drawing side's job on MTA
+/// threads (`src/readers/office_preview.rs::usable_page`); callers here may be STA
+/// (`src/engines/office_render/worker.rs`).
+/// A refusal mark (`IndexEntry::Refused`) is not a page: `refused` answers for it.
 pub(crate) fn page(source: &Path, engine: &str) -> Option<Page> {
     page_in(&folder()?, source, engine)
 }
 
-/// The page kept for this version of this file in the image folder, if there is one.
-///
-/// It is the question above asked of the folder the developed pictures are kept in rather than
-/// the documents' one, and it is what the image tier's own due question is answered by: a hover
-/// that has a picture to read is one the engine is not started for again.
+/// Page kept for this version of `source` in `image_folder()` (`page_in` on the image folder).
+/// Used by `src/engines/imagemagick_render.rs::has_page`/`read_page`/`dimensions` so a picture
+/// already on disk does not start the engine again.
 pub(crate) fn image_page(source: &Path, engine: &str) -> Option<Page> {
     page_in(&image_folder(), source, engine)
 }
 
-/// The page kept for this version of this document in the folder the caller names, which is the
-/// documents' own for every page an engine drew and the image folder for the one an image is
-/// developed into.
+/// Shared body of `page`/`image_page`: look up `key(source, engine)` in `folder`'s table, stamp
+/// `last_used`, drop the entry if the file is gone. `None` on a missing/refused entry or a
+/// poisoned `INDEX` lock.
 fn page_in(folder: &Path, source: &Path, engine: &str) -> Option<Page> {
     let key = key(source, engine);
 
@@ -430,8 +413,7 @@ fn page_in(folder: &Path, source: &Path, engine: &str) -> Option<Page> {
             kind, last_used, ..
         } = index.entries.get_mut(&key)?
         else {
-            // A document an engine would not draw has no page here, which is the same answer as
-            // no page at all: what separates the two is asked for by name (see `refused`).
+            // A `Refused` mark is not a page; callers distinguish it with `refused` by name.
             return None;
         };
 
@@ -449,15 +431,14 @@ fn page_in(folder: &Path, source: &Path, engine: &str) -> Option<Page> {
     .flatten()
 }
 
-/// Keep a page an engine has just drawn, replacing whatever was kept for the same version of
-/// the same document, and hold it for the hover that asked.
+/// Store a freshly drawn page into the document folder (replacing any kept page/refusal for
+/// this key), hold it in `HELD` for the hover, then `prune()`.
 pub(crate) fn store(source: &Path, engine: &str, kind: PageKind, bytes: &[u8]) -> Option<Page> {
     let folder = folder()?;
     let page = write_page(&folder, source, engine, kind, bytes)?;
 
-    // The page just drawn is the one a hover is waiting for, so it is held whatever the budget
-    // says: giving it up here would leave the spinner with nothing to replace it. It is
-    // released when that hover ends.
+    // Hold before `prune`: even at budget 0 this page must survive until the hover draws it;
+    // released by `hover_ended`/`forget_in`/`refuse`.
     if let Ok(mut held) = HELD.lock() {
         *held = Some((key(source, engine), source.to_path_buf()));
     }
@@ -467,12 +448,11 @@ pub(crate) fn store(source: &Path, engine: &str, kind: PageKind, bytes: &[u8]) -
     Some(page)
 }
 
-/// Keep the picture an image-developing engine has just developed, in the folder those pictures
-/// are kept in and within that folder's own budget.
+/// Store a developed picture in `image_folder()` within `image_disk_cache_mb` (`prune_folder`).
 ///
-/// Nothing is held here, and nothing needs to be: the picture is in the engine's own hand until
-/// the hover that asked for it draws it, so a page given up before then costs that hover nothing.
-/// What the page is for is the hovers after it and the next run.
+/// Not held in `HELD`: the hover's picture lives in
+/// `src/engines/imagemagick_render.rs::LAST` until drawn, so evicting the disk page costs the
+/// asking hover nothing; the page serves later hovers and the next run.
 pub(crate) fn store_image(
     source: &Path,
     engine: &str,
@@ -482,9 +462,8 @@ pub(crate) fn store_image(
     let folder = image_folder();
     let limit = image_limit_bytes();
 
-    // At a budget of nothing no page is written at all, rather than written and given up inside
-    // the same hover: that size means there is nothing kept between hovers, and the picture in
-    // the engine's hand is what answers the hover that asked.
+    // Budget 0: write nothing rather than write-then-evict inside one hover; the in-memory
+    // `Developed` picture answers the current hover.
     if limit == 0 {
         return None;
     }
@@ -495,11 +474,10 @@ pub(crate) fn store_image(
     Some(page)
 }
 
-/// Write a page into `folder` and take it into that folder's table, replacing whatever was kept
-/// for the same version of the same document. Which folder a page goes into is the caller's
-/// question — `store` is the pages an engine drew, `store_image` the picture an image converter
-/// developed — and what the two do differently is what happens to the page afterwards rather
-/// than how it is written.
+/// Write a page into `folder` (via `write_whole`), delete any other-kind file and refusal mark
+/// for the same key, insert the table entry and drop the stale `SIZES` memo for the key.
+/// Called by `store` (document folder, then held) and `store_image` (image folder, then
+/// trimmed).
 fn write_page(
     folder: &Path,
     source: &Path,
@@ -511,8 +489,9 @@ fn write_page(
 
     let key = key(source, engine);
 
-    // Whatever was kept under this name is not the page any more: this render drew over it, and
-    // a page of another kind left beside it would be found first (see `page`).
+    // Delete every kind and the refusal mark for this key first: a leftover of another kind
+    // would otherwise be seeded as a second entry by `FolderIndex::of` next run (last `read_dir`
+    // entry wins).
     for other in [PageKind::Pdf, PageKind::Png, PageKind::Bmp] {
         let _ = std::fs::remove_file(path_of(folder, &key, other));
     }
@@ -532,9 +511,8 @@ fn write_page(
         );
     });
 
-    // A size remembered for the page this one replaces is not this page's size: what the
-    // document's own file has not changed about is the page, and a slide re-exported at another
-    // width is exactly that.
+    // Drop the memo: the same key (same source version) can hold a page re-exported at another
+    // width/size (e.g. a slide rendered for a wider display), so the memoized size is stale.
     if let Ok(mut sizes) = SIZES.lock() {
         sizes.remove(&key);
     }
@@ -542,9 +520,12 @@ fn write_page(
     Some(Page { path, kind })
 }
 
-/// Write a file whole, under a name nothing reads until it is complete: a run ended inside the
-/// write leaves half a page under a name of its own rather than a page a reader would open and
-/// draw from.
+/// Write `bytes` to `<path>.writing`, then rename onto `path` (replaces an existing file on
+/// Windows). A run killed mid-write leaves only a `.writing` file, ignored by `FolderIndex::of`,
+/// never a half-written page under the real name.
+///
+/// GOTCHA: `.writing` comes from `Path::with_extension`, so the page key must not contain a dot
+/// (keys are hex or `<engine>-<hex>`).
 fn write_whole(path: &Path, bytes: &[u8]) -> Option<()> {
     let writing = path.with_extension("writing");
     std::fs::write(&writing, bytes).ok()?;
@@ -553,9 +534,10 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Give up the page kept for this version of this document: bytes that cannot be drawn — one a
-/// render cut short, or one something else corrupted — are not a page, and what this gets is
-/// the document drawn again rather than a preview that blinks away every time it is hovered.
+/// Drop the kept page for this version of `source` under `engine`: page files, table entry,
+/// `SIZES` memo and `HELD` by key. Used when a page cannot be drawn (truncated/corrupt) so the
+/// document is rendered again instead of showing nothing.
+/// Does not remove a `<key>.none` refusal mark (only `write_page`/`refuse` overwrite it).
 pub(crate) fn forget(source: &Path, engine: &str) {
     let Some(folder) = folder() else {
         return;
@@ -564,14 +546,15 @@ pub(crate) fn forget(source: &Path, engine: &str) {
     forget_in(&folder, source, engine);
 }
 
-/// Give up the page kept for this version of this file in the image folder, for the reason the
-/// function above gives up a document's page: a page that cannot be read is not a page, and what
-/// this gets is the picture developed again rather than a hover that shows nothing.
+/// `forget` for the image folder (`forget_in(&image_folder(), ..)`): used by
+/// `src/engines/imagemagick_render.rs::forget_page`/`dimensions` when a stored picture cannot
+/// be read.
 pub(crate) fn forget_image(source: &Path, engine: &str) {
     forget_in(&image_folder(), source, engine);
 }
 
-/// Give up the page kept for this version of this file in `folder`.
+/// Remove all page-kind files for `key(source, engine)` in `folder`, drop the table entry and the
+/// `SIZES` memo, and release `HELD` if it holds this key. Leaves a `.none` mark untouched.
 fn forget_in(folder: &Path, source: &Path, engine: &str) {
     let key = key(source, engine);
 
@@ -589,8 +572,11 @@ fn forget_in(folder: &Path, source: &Path, engine: &str) {
     release_held(|held, _| held == key);
 }
 
-/// Write down that an engine would not draw this version of this document, where a page would
-/// have been put.
+/// Write an empty `<key>.none` refusal mark (creating the folder if needed), insert/replace the
+/// `Refused { left: now }` entry, release `HELD` for this key, then `prune()`.
+///
+/// GOTCHA: does not delete page files under this key; if one exists, `FolderIndex::of` next run
+/// seeds whichever `read_dir` entry wins (see `write_page`).
 pub(crate) fn refuse(source: &Path, engine: &str) {
     let Some(folder) = folder() else {
         return;
@@ -616,12 +602,12 @@ pub(crate) fn refuse(source: &Path, engine: &str) {
     prune();
 }
 
-/// Whether an engine has already turned this version of the document down.
+/// Whether a live (age < `REFUSAL_TTL`) refusal mark exists for this version of `source` under
+/// `engine`.
 ///
-/// A mark past its age is not an answer any more: what it says is that an engine would not draw
-/// the document once, and a document that was locked, or half-copied, or read while a filter
-/// was still being installed is one worth asking about again. The mark is dropped here rather
-/// than left for a trim to find, because the ask itself is what says it is stale.
+/// CONTRACT: a stale mark is dropped here (memory entry + `.none` file removed) and answers
+/// `false`, so the document is asked about again; a live mark answers `true` without touching
+/// its file/mtime. `false` on missing folder, non-`Refused` entry or poisoned lock.
 pub(crate) fn refused(source: &Path, engine: &str) -> bool {
     let Some(folder) = folder() else {
         return false;
@@ -638,11 +624,8 @@ pub(crate) fn refused(source: &Path, engine: &str) -> bool {
                 return true;
             }
 
-            // A mark past its age is not an answer any more: what it says is that an engine
-            // would not draw the document once, and a document that was locked, or half-copied,
-            // or read while a filter was still being installed is one worth asking about again.
-            // The mark is dropped here rather than left for a trim to find, because the ask
-            // itself is what says it is stale.
+            // Stale mark: the ask itself proves it aged out, so drop it now (memory + disk)
+            // rather than waiting for a trim.
             index.entries.remove(&key);
             let _ = std::fs::remove_file(refused_path(&folder, &key));
 
@@ -653,49 +636,48 @@ pub(crate) fn refused(source: &Path, engine: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// The hover a page was drawn for is over: it is no longer being waited on, so at a budget of
-/// nothing it goes now rather than lingering until the next render happens to make room.
-///
-/// What is released is the page of *this* document, whichever engine drew it, because the side
-/// that ends a hover knows the document and not which of the engines was asked for a page.
+/// Hover for `source` ended: release `HELD` when its source path equals `source` (whichever
+/// engine drew it — the caller does not know which engine was asked), then `prune()` so at
+/// budget 0 the page goes now. Caller: `src/engines/office_render/worker.rs::hover_ended`
+/// (invoked from the preview event loop).
 pub(crate) fn hover_ended(source: &Path) {
     release_held(|_, held| held == source);
 
     prune();
 }
 
-/// Trim the cache to the configured size now, which is what the tray asks for when a smaller
-/// size is chosen: what is over the new budget goes at the moment it is set rather than at the
-/// next render that happens to pass through here.
+/// `prune()` now with the current `document_cache_mb`; called from `trim_caches`
+/// (`src/ui/preview_window/requests.rs`) when the tray changes a budget, so over-budget pages
+/// go immediately instead of at the next store.
 pub(crate) fn trim_now() {
     prune();
 }
 
-/// The same, for the image folder: what the tray asks for when a smaller `image_disk_cache_mb` is
-/// chosen, so what is over the new budget goes when it is set rather than at the next picture
-/// that happens to be stored.
+/// `prune_folder(&image_folder(), image_limit_bytes(), None)`: `trim_now` for the image folder,
+/// called from `src/ui/preview_window/requests.rs::trim_caches`. Passes no held key (nothing is
+/// ever held in that folder).
 pub(crate) fn trim_image_now() {
     prune_folder(&image_folder(), image_limit_bytes(), None);
 }
 
-/// The size of the page kept for this document: what a layout places a preview by, and what a
-/// wider display compares a slide's export against.
+/// Pixel size of the page kept for this version of `source` under `engine`, from the document
+/// folder. Read from the page file once (`read_size`) and memoized in `SIZES` by page `key`.
+/// Callers: preview layout, and `src/engines/office_render/worker.rs::page_is_narrower_than`.
 ///
-/// It is read from the page the first time it is asked for and remembered from then on — the
-/// same question is asked more than once per hover, and reading a size out of a PDF is a parse
-/// of the document. What is remembered is keyed by the document, its version and its engine
-/// rather than by the file the page is kept as: that file's timestamp says when the page was
-/// last *used*, which is not a version to read a size against (see `touch`).
+/// Memo key is the page key (source path/version + engine), not the page file's identity: the
+/// page file's mtime is its write time, not a source version (`FolderIndex` tracks reads only
+/// in memory).
 pub(crate) fn size(source: &Path, engine: &str) -> Option<(u32, u32)> {
     size_in(&folder()?, source, engine)
 }
 
-/// The size of the page kept for this version of this file in `folder`, read the way the size of
-/// any page is and remembered the same way.
+/// `size` for the image folder (`size_in(&image_folder(), ..)`); caller
+/// `src/engines/imagemagick_render.rs::dimensions`.
 pub(crate) fn size_image(source: &Path, engine: &str) -> Option<(u32, u32)> {
     size_in(&image_folder(), source, engine)
 }
 
+/// Shared body of `size`/`size_image`: memo hit, else `page_in` + `read_size` + memo insert.
 fn size_in(folder: &Path, source: &Path, engine: &str) -> Option<(u32, u32)> {
     let key = key(source, engine);
 
@@ -713,12 +695,12 @@ fn size_in(folder: &Path, source: &Path, engine: &str) -> Option<(u32, u32)> {
     Some(size)
 }
 
-/// A page's own size, read from the file it is kept as.
+/// Pixel dimensions read from a kept page file: PDF via `pdf_preview::page_dimensions`;
+/// PNG/BMP via `image::ImageReader::into_dimensions` (header only, no pixel decode).
 fn read_size(page: &Page) -> Option<(u32, u32)> {
     match page.kind {
         PageKind::Pdf => pdf_preview::page_dimensions(&page.path),
-        // A slide's PNG and a workbook's bitmap are both read the way any picture is: the
-        // header answers with the size and the decode is not paid for.
+        // Header-only decode: slide PNG, workbook picture PNG, or legacy workbook `.bmp`.
         PageKind::Png | PageKind::Bmp => image::ImageReader::open(&page.path)
             .ok()?
             .with_guessed_format()
@@ -729,22 +711,18 @@ fn read_size(page: &Page) -> Option<(u32, u32)> {
 }
 
 impl FolderIndex {
-    /// Drop pages, least recently used first, until the folder fits inside `limit`.
+    /// Evict entries until the folder's charged bytes fit `limit`, oldest `last_used` first.
     ///
-    /// What a page costs is the size of its file, and a page that cannot be drawn is worth the
-    /// same as one that can until it is read: a mark left for a document an engine would not
-    /// draw is given up with the rest, since it is the same folder's room either way.
+    /// Order is `IndexEntry::last_used` (page read time, refusal mark write time). `held` (the
+    /// hover's pending page key from `prune`) is never evicted; at `limit == 0` it is the only
+    /// entry left (nothing kept between hovers, current hover still shown).
     ///
-    /// The page a hover is waiting for is never one of them — it was stored a moment ago and has
-    /// not been drawn yet. At a budget of nothing it is the only page left, which is what that
-    /// size means: nothing kept *between* hovers rather than no page shown at all.
+    /// Refusal marks cost 0 bytes (`IndexEntry::bytes`) so they never raise `total`, but once
+    /// `total > limit` the LRU pass still removes them when their turn comes. A page whose
+    /// `remove_file` fails is re-inserted so a later trim retries it.
     ///
-    /// Nothing here asks the disk what the folder holds. What is given up is what this table
-    /// knows: the folder as it was found, and every page kept since (see `of` and `store`). A
-    /// trim that a hover ends runs on the thread that draws the hover, and a walk of the folder
-    /// with a timestamp read per file — which is what this was — is a walk of every page of
-    /// every document the session has looked at, on that thread, every time a document's hover
-    /// ends.
+    /// WHY no directory walk: trim runs on the thread ending a hover (`hover_ended`); it evicts
+    /// only what the table knows (seeded by `of`, updated by `write_page`/`refuse`/`page_in`).
     fn trim(&mut self, folder: &Path, limit: u64, held: Option<&str>) {
         let mut total: u64 = self.entries.values().map(IndexEntry::bytes).sum();
         if total <= limit {
@@ -774,8 +752,8 @@ impl FolderIndex {
                 IndexEntry::Refused { .. } => refused_path(folder, &key),
             };
 
-            // A page that could not be given up is one this table goes on holding: it is still
-            // taking up the folder's room, and the next trim is where it is tried again.
+            // Remove failed (locked, or file already gone): re-insert the entry so its bytes stay
+            // charged until a later trim succeeds.
             if std::fs::remove_file(&path).is_ok() {
                 total = total.saturating_sub(entry.bytes());
             } else {
@@ -785,15 +763,12 @@ impl FolderIndex {
     }
 }
 
-/// Drop pages, least recently used first, until the folder fits inside the configured budget.
+/// `prune_folder(folder(), document_cache_mb bytes, held key)`.
 ///
-/// What a page costs is the size of its file, and a page that cannot be drawn is worth the same
-/// as one that can until it is read: a mark left for a document an engine would not draw is
-/// counted and given up with the rest, since it is the same folder's room either way.
-///
-/// The page a hover is waiting for is never one of them — it was stored a moment ago and has
-/// not been drawn yet. At a budget of nothing it is the only page left, which is what that size
-/// means: nothing kept *between* hovers rather than no page shown at all.
+/// Budget = `sanitize_document_cache_mb(CONFIG.document_cache_mb)` * 1024 * 1024
+/// (`DEFAULT_DOCUMENT_CACHE_MB` on lock poison), read per call. `HELD` is cloned into a plain
+/// key before `prune_folder` locks `INDEX` (lock ORDER: no `HELD` guard held across `INDEX`).
+/// Budget 0 keeps only the held hover page until `hover_ended` releases it.
 fn prune() {
     let limit = CONFIG
         .lock()
@@ -809,22 +784,21 @@ fn prune() {
     }
 }
 
-/// The same, for a folder the caller names rather than the one pages are kept in — a test's own,
-/// since what a trim gives up is given up for good. What such a folder holds is read off the
-/// disk the first time it is named, and trimmed from the table after that (see `with_index`).
+/// Run `FolderIndex::trim` on `folder` with `limit` bytes and an optional `held` key. Used for the
+/// image folder (`store_image`, `trim_image_now`), the document folder (`prune`), and tests'
+/// own folders. First use seeds the table from disk (`with_index` -> `FolderIndex::of`).
 fn prune_folder(folder: &Path, limit: u64, held: Option<&str>) {
     with_index(folder, |index| index.trim(folder, limit, held));
 }
 
-/// Delete whatever a render that was ended mid-flight left behind in the temp folder.
+/// Startup housekeeping: delete loose files directly under `temp_folder()` (renders' scratch
+/// files, stale `condensed-*` copies) and call each engine's leftover-stage sweep; subfolders
+/// (`document/`, `image/`, `calibre/`, `general/`, `bubble/`) are left alone.
 ///
-/// The pages themselves are not that, and are left where they are — what is cleared there is
-/// the files beside the folder they are kept in, since a scratch file a previous run never got
-/// to read is not one the next attempt is allowed to find.
-///
-/// The folders older versions cached in are not this function's business any more: they were
-/// written by builds that are gone, and the installer takes them once (see `preinstall-section`
-/// in the packaging metadata) rather than every start of the app taking them.
+/// WHY safe to race the first hover: `page_in` `metadata`-stats a page before returning it and
+/// drops missing entries (`src/main.rs` housekeeping comment), so a swept page is re-rendered.
+/// Folders older builds cached in are removed once by the installer's `preinstall-section`
+/// (`Cargo.toml`), not on every start.
 pub(crate) fn discard_leftovers() {
     if let Ok(entries) = std::fs::read_dir(temp_folder()) {
         for entry in entries.flatten() {
@@ -838,9 +812,9 @@ pub(crate) fn discard_leftovers() {
         }
     }
 
-    // A conversion's stage folder is a scratch tree under each engine's own workspace, and one
-    // left by a run that was ended mid-flight is not a page either. Both sweeps stand down while
-    // this run is converting, and this runs on the tray's startup housekeeping.
+    // Engine stage trees live under each engine's workspace (`workspace()/stage`), not in temp;
+    // both sweeps no-op while their `CONVERTING` lock is held (a conversion in progress). Runs
+    // on the startup housekeeping thread (`src/main.rs`).
     crate::engines::libreoffice_render::discard_a_leftover_stage();
     crate::engines::cli_office_render::discard_a_leftover_stage();
 }
