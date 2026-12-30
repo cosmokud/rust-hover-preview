@@ -1,77 +1,60 @@
-//! The wheel's own view of a pinned picture: how large it is drawn and where it sits.
+//! Wheel zoom for a pinned picture: drawn size, pan, bounce, and the window box that follows.
 //!
-//! A pinned picture's window *is* its media — the chrome is drawn over it rather than in bands
-//! around it (see `pin_overlay_chrome`) — so a zoom has two stages and one number between them.
-//! The window grows about the picture's centre until it reaches the size `Fit to Screen` would give
-//! that picture, and stops there; what a notch asks for beyond that is the picture growing inside a
-//! window that has stopped. Both stages are the same arithmetic: the size the picture is *drawn* at
-//! is taken one step further and the window is the smaller of that and the cap, so the share between
-//! the two is one until the cap is reached and more than one after it — and walking back out
-//! consumes the share again before the window starts shrinking.
+//! Applies only to `MediaType::is_zoomable_picture`; those kinds are `PinFrame::Shaped` with overlay
+//! chrome, so window box == media box == band (`pin_overlay_chrome`, `pinned_band_rows`).
 //!
-//! A picture already larger than a fit — a huge photograph taken up at `100%`, or a box a hand has
-//! dragged out past it — is given a cap of its own size rather than of the fit's, because the cap is
-//! there to stop a window growing and never to shrink one (see `pin_zoom_after`).
+//! Two stages, one number: the window grows about the picture's centre until it reaches the
+//! `Fit to Screen` cap (`pin_zoom_cap`), then stays there while the picture keeps growing inside it.
+//! Both stages are `window_w = min(drawn_w, cap)`; `drawn_w / window_w` is 1 below the cap and > 1
+//! above it, and a zoom out spends that overhang before the window shrinks (`pin_zoom_to`).
 //!
-//! An image a hand has carried off its window — the backdrop showing around it — is brought home by
-//! the zoom out that takes the picture back toward the fit, and swings a little past its place on the
-//! way: the *image* inside the window is what bounces there, and the window's own box is the wheel's
-//! and nothing else (see `pin_zoom_step`).
+//! A picture already wider than its fit gets its own width as the cap: the cap only stops a window
+//! growing and never shrinks one (`pin_zoom_cap`).
+//!
+//! A pan carried off the window (backdrop showing) is brought home by a zoom out over the last
+//! notch's worth of overhang (`home_share`), with an optional bounce over the end that moves the
+//! image inside the window only, never the window box (`pin_zoom_step`, `bounce_swing`).
 
 use super::*;
 
-/// What one wheel notch multiplies a pinned picture by.
+/// Wheel multiplier per notch.
 ///
-/// Out is this step divided rather than a step of its own, so a notch in and a notch out leave the
-/// picture exactly where it was — which is the whole of what "zoom in and zoom out" has to mean if a
-/// hand is to come back from either end without counting notches.
-///
-/// It is the step of a *whole* notch, and a wheel may report less than one: the count a notch is
-/// turned into is fractional, and what the part of a notch is worth is this step taken by a fractional
-/// exponent (see `notch_step`).
+/// CONTRACT: zoom out divides by this factor (negative exponent in `notch_step`), so one notch in
+/// and one notch out cancel. A fractional notch (high-resolution wheel: `PIN_ZOOM_DELTA` raw delta
+/// divided by `WHEEL_DELTA`) uses a fractional exponent of the same factor.
 pub(super) const PIN_ZOOM_PER_NOTCH: f32 = 1.10;
 
-/// How near the size it was asked for a zoom has to come before it is *there*: a quarter of a pixel.
+/// Arrival threshold for a release, in drawn px: within this of `toward`, `pin_zoom_release` snaps
+/// to `toward`.
 ///
-/// A chase closes on what it was asked for and never quite arrives, and what that costs is not the
-/// picture — a quarter of a pixel is not a pixel — but the *window*, which is whole pixels on a screen
-/// and would otherwise be given a `SetWindowPos` and a repaint on every frame for the rest of the pin's
-/// life. It is also what ends a travel, and therefore what says when a picture has stopped long enough
-/// to be worth laying out again at the size it has settled on (see `pin_zoom_release` and
-/// `pin_zoom_step`).
-///
+/// WHY: the chase never lands by itself; without the snap the loop would keep the frame cadence
+/// forever for sub-pixel movement. Settling to `toward` also ends `PinZoom::travelling`, after
+/// which the loop stops animating and `pin_zoom_oversize_box` may relayout at the settled size.
 pub(super) const PIN_ZOOM_SETTLED_PIXELS: f32 = 0.25;
 
-/// How long a wheel's ask takes to be carried out: nine tenths of what is left of it within this, and
-/// the rest of it behind that.
+/// Time constant of a release, in seconds: 90% of the remaining ask is carried out in this time
+/// (`released_share`).
 ///
-/// It is a share of the *remainder* rather than of the ask, which is the whole of what makes the curve
-/// the same on a machine that takes its frames twice as often: a share of the ask is a curve in frames,
-/// and two frames of half the length are one frame of the whole (see `released_share`).
-///
-/// A tenth of a second is the rate the viewer this is modelled on releases its own wheel by, and what
-/// it is worth to an eye is the same thing a notch is: long enough to be seen as a movement, and short
-/// enough that the picture is never far behind the hand — measured on a spin of twelve notches in a
-/// third of a second, the picture trails the wheel by a seventh of itself and the glide that follows
-/// the last notch is a third of a second long.
-///
+/// WHY share-of-remainder in seconds: frame-rate independent (two half-length frames equal one full
+/// frame) and stateless (no velocity carried between frames).
 pub(super) const PIN_ZOOM_RELEASE_SECONDS: f32 = 0.1;
 
-/// The share of the ask that is still left to carry out at `PIN_ZOOM_RELEASE_SECONDS`: a tenth, which
-/// is what makes the release nine tenths of the ask in a tenth of a second and ninety-nine hundredths
-/// of it in twice that.
+/// Fraction of the remaining ask still left after `PIN_ZOOM_RELEASE_SECONDS`: 0.1, giving
+/// `released_share = 1 - 0.1^(dt / PIN_ZOOM_RELEASE_SECONDS)` (0.9 carried out in one time
+/// constant, 0.99 in two).
 const PIN_ZOOM_RELEASE_LEFT: f32 = 0.1;
 
-/// How long the image inside a window takes to swing back to its place once a zoom out has brought the
-/// picture within a notch of the fit: a tenth of a second or so.
+/// Fallback for `pin_zoom_bounce_seconds` when the `CONFIG` lock is poisoned: 100 ms
+/// (`crate::config::config::DEFAULT_PIN_ZOOM_BOUNCE_MS`).
 ///
-/// It is a *landing* and not a slower zoom: the image is brought home by the zoom itself, over the last
-/// of the picture's overhang, and this is the bounce laid over the end of it — long enough to be read as
-/// a movement and short enough that the image is never left behind the wheel (see `pin_zoom_step`).
+/// It is the phase-1 home glide of a bounce (image pan factor 1 -> 0); `bounce_swing` lays the
+/// optional phase-2 overshoot after it.
 pub(super) const PIN_ZOOM_BOUNCE_SECONDS: f32 =
     crate::config::config::DEFAULT_PIN_ZOOM_BOUNCE_MS as f32 / 1000.0;
 
-/// The smooth return duration in seconds, read from the configuration (defaulting to 100 ms).
+/// Bounce phase-1 (return home) duration in seconds: `config.pin_zoom_bounce_ms / 1000` (default
+/// 100 ms; `sanitize_pin_zoom_bounce_ms` clamps 0..=10000; 0 disables the bounce). Falls back to
+/// `PIN_ZOOM_BOUNCE_SECONDS` if the `CONFIG` lock is poisoned.
 pub(super) fn pin_zoom_bounce_seconds() -> f32 {
     crate::CONFIG
         .lock()
@@ -79,7 +62,9 @@ pub(super) fn pin_zoom_bounce_seconds() -> f32 {
         .unwrap_or(PIN_ZOOM_BOUNCE_SECONDS)
 }
 
-/// Whether the subtle bounce past center is enabled after the image moves home.
+/// Whether bounce phase 2 (overshoot past centre) is enabled: `config.pin_zoom_bounce_gate`
+/// (default `true`, `DEFAULT_PIN_ZOOM_BOUNCE_GATE`). Effective only with
+/// `pin_zoom_bounce_speed_ms > 0` and `pin_zoom_bounce_power > 0` (`bounce_swing`).
 pub(super) fn pin_zoom_bounce_gate() -> bool {
     crate::CONFIG
         .lock()
@@ -87,7 +72,9 @@ pub(super) fn pin_zoom_bounce_gate() -> bool {
         .unwrap_or(crate::config::config::DEFAULT_PIN_ZOOM_BOUNCE_GATE)
 }
 
-/// How fast the image snaps back to the correct position after bouncing, in seconds.
+/// Bounce phase-2 (overshoot) duration in seconds: `config.pin_zoom_bounce_speed_ms / 1000`
+/// (default 0 = phase 2 disabled; `sanitize_pin_zoom_bounce_speed_ms` clamps 0..=5000). Phase 2
+/// swings `-power * sin(pi * t)` over this duration (`bounce_swing`).
 pub(super) fn pin_zoom_bounce_speed_seconds() -> f32 {
     crate::CONFIG
         .lock()
@@ -95,8 +82,9 @@ pub(super) fn pin_zoom_bounce_speed_seconds() -> f32 {
         .unwrap_or(crate::config::config::DEFAULT_PIN_ZOOM_BOUNCE_SPEED_MS as f32 / 1000.0)
 }
 
-/// How far past its place the image swings at the top of that bounce, as a share of the offset it is
-/// being brought home from: read from config (defaulting to 0.04).
+/// Overshoot amplitude of bounce phase 2: `config.pin_zoom_bounce_power` (default
+/// `DEFAULT_PIN_ZOOM_BOUNCE_POWER` = 0.04), as a share of the pan offset being brought home.
+/// UNIT: factor; peak offset is `-power * pan` (`bounce_swing`).
 pub(super) fn pin_zoom_bounce_power() -> f32 {
     crate::CONFIG
         .lock()
@@ -104,110 +92,91 @@ pub(super) fn pin_zoom_bounce_power() -> f32 {
         .unwrap_or(crate::config::config::DEFAULT_PIN_ZOOM_BOUNCE_POWER)
 }
 
-/// The least a bounce is worth taking: the pixels the image would be swung by.
+/// Minimum bounce travel, in px: `max(|pan.x|, |pan.y|) * (1 + power)` must exceed this for a
+/// bounce to start (`pin_zoom_bounce`).
 ///
-/// A picture sitting in the middle of its window has no offset to give up and one a hair off the middle
-/// has a hair's swing, and a swing under a pixel is not a movement — so neither is worth the frames it
-/// would cost the loop, and the zoom out of them is the motion it always was (see `pin_zoom_bounce`).
+/// WHY: a picture at or near the window centre has almost no offset to swing; the frames are not
+/// worth it and the zoom out stays a plain motion.
 const PIN_ZOOM_BOUNCE_LEAST_PIXELS: f32 = 1.0;
 
-/// The longest a single frame of a travel is taken to have lasted, in seconds.
+/// Clamp for one frame's elapsed time in a release, in seconds.
 ///
-/// A release is arithmetic on how much time has passed, and the loop that takes its frames wakes on
-/// input as well as on its own cadence: a tick that has been away for a second — a hover answered, a
-/// file read, a machine that went to sleep — would otherwise carry a second's worth of the wheel's ask
-/// out in one step, which is a picture that jumps. It is above the frame cadence rather than at it, so
-/// an ordinary frame is never shortened by it.
-///
+/// GOTCHA: the loop wakes on input as well as on cadence, so a tick can be arbitrarily late (hover
+/// answered, file read, machine asleep); releasing a whole second's ask at once would jump. Above
+/// `FRAME_WAIT_MS` (16 ms, `tick.rs`) so ordinary frames are never clamped (`released_share`).
 pub(super) const PIN_ZOOM_LONGEST_FRAME: f32 = 0.033;
 
-/// The share of the display's room a picture may be zoomed down to, in either direction: the hard
-/// limit a zoom out stops at.
+/// Zoom-out floor as a share of the display's work area (`PinZoomInputs::room`), in either
+/// direction: the hard limit a zoom out stops at (`pin_zoom_floor`).
 ///
-/// It is a share of the room rather than a size in logical pixels because the limit is about the
-/// screen rather than about what is on it: a picture taken to a hundredth of a display is a mark that
-/// can still be found and grown again, and a limit in pixels would be a different one on every
-/// monitor.
+/// WHY share of room, not logical px: the limit is about the screen, not the picture; 1% keeps a
+/// mark that can be found and grown again on any monitor.
 pub(super) const PIN_ZOOM_FLOOR_SHARE: f32 = 0.01;
 
-/// The largest a picture may be *drawn* at, which is not a limit on a zoom in but on the arithmetic:
-/// a step is a power of a count the wheel hook accumulates, and a single wheel message can carry a
-/// delta of thirty thousand notches, so a device — or a driver — sending one would ask for a size no
-/// number holds.
+/// Upper clamp on `PinZoom::drawn.0`, in physical px: arithmetic guard, not a zoom-in limit.
 ///
-/// What it is set to keep is the *placement*: the box a picture lands in is a whole-pixel rectangle
-/// on a screen, and a drawn width at a billion is a rectangle its half still fits in an `i32` with
-/// room to spare. Nothing can be looking at a picture four hundred million pixels wide, so the
-/// ceiling is past every size any eye or any engine will ever be shown.
+/// WHY: `notch_step` is an exponent of the accumulated wheel delta (`src/shell/wheel_input.rs::wheel_hook_proc`
+/// adds the raw signed 16-bit delta to `PIN_ZOOM_DELTA`; `take_pin_zoom_delta` drains it), so a
+/// large or repeated delta asks for a size no float holds. At 1e9 the placement term
+/// `(width - drawn_w) / 2` in `picture_box` still fits an `i32` with room to spare.
 pub(super) const PIN_ZOOM_CEILING: f32 = 1.0e9;
 
-/// How a pinned picture is drawn inside its window, or `None` for a kind the wheel does not zoom.
+/// Wheel-zoom view of a pinned picture: drawn size, pan, travel target/anchor, ideal window centre,
+/// and bounce clock.
 ///
-/// It is a field of the pin rather than a local of the paint because it outlives both: a picture
-/// zoomed into its window keeps that view across every repaint, and it is what the *hit tests* are
-/// answered against as well — whether a press on the media carries the window or the picture is this.
+/// Held as `PinnedPreview::zoom` (`Some` only for `MediaType::is_zoomable_picture`). Persists
+/// across repaints and answers hit tests: a press on the media pans instead of moving the window
+/// when `picture_box(size) != (0, 0, size.0, size.1)` (`pin_input.rs::begin_pin_pan`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct PinZoom {
-    /// The size the picture is drawn at, in device pixels: the window's own size while the picture
-    /// fills it, and larger once the window has stopped growing and the picture has not.
+    /// Drawn picture size, `(width, height)` in physical px: equal to the window while the picture
+    /// fills it, larger once the window stops at `pin_zoom_cap` and the picture does not.
     ///
-    /// It is a size of the *picture's* rather than of the window's, and it is the number the whole
-    /// of the arithmetic walks. A step is this multiplied out, which is what keeps a picture's shape
-    /// exactly the shape it started with however many notches a hand turns: a window's own box is
-    /// whole pixels on a screen and a picture's shape is not, so a zoom that re-derived its shape
-    /// from a rounded window would walk it out of true over a long scroll.
-    ///
-    /// It is where the picture *is* and not where it is going: a notch writes `toward` and this
-    /// follows it over the frames of a travel (see `pin_zoom_step`).
+    /// INVARIANT: `drawn.1 / drawn.0` (`shape`) is the picture's aspect and never changes: every
+    /// step multiplies this pair, never a rounded window box, so aspect cannot drift over a long
+    /// scroll. `drawn.0` follows `toward` over the travel frames (`pin_zoom_step`); it is where the
+    /// picture *is*, not where it is going.
     pub(super) drawn: (f32, f32),
-    /// Where the picture's centre sits inside the window, in device pixels, measured from the
-    /// window's own centre. Nothing until a hand has carried it, and nothing at all while the picture
-    /// is the window's own size — a picture that size has no room to be moved into.
+    /// Picture-centre offset from the window centre, in physical px (positive = picture centre
+    /// right/down of the window centre; `picture_box` adds `pan.round()` to the centred box).
+    /// INVARIANT: `(0, 0)` while the picture fills the window (`fills` gate in `pin_zoom_to`);
+    /// scaled by `home_share` on zoom out and by `bounce_swing` at draw time (`swung_pan`); pan
+    /// drags add pointer travel (`pin_geometry.rs::apply_pin_drag`).
     pub(super) pan: (f32, f32),
-    /// The width the wheel has asked the picture to be drawn at: where `drawn` is on its way to.
-    ///
-    /// A width rather than a pair, because a picture's height is its width through its shape — the one
-    /// thing about it a zoom never changes — so the width is the whole of what a travel carries.
+    /// Target drawn width asked for by the wheel: where `drawn.0` is travelling to. One width
+    /// because height = width * `shape`; `still`/`filling` set `toward == drawn.0` (settled),
+    /// `aim_pin_zoom` writes the new target, `pin_zoom_after` sets it to its landed `drawn.0`.
     pub(super) toward: f32,
-    /// The screen point the travel is anchored on: the point of the picture that stays where it is
-    /// while the picture grows and shrinks about it.
+    /// Screen px point captured at the last wheel notch (`cursor_screen_point`), kept for every
+    /// frame of the travel so the picture does not follow a moving cursor.
     ///
-    /// It is read from the pointer once per notch and *kept* for every frame of the travel, which is
-    /// the whole of why it is written down: a picture anchored on the pointer afresh each frame is a
-    /// picture that follows a hand moving the mouse while the wheel is turning — a slide nobody asked
-    /// for, since what is being turned is the wheel and not the picture.
-    ///
-    /// Nothing before the cap, where the anchor is the picture's own middle: a window growing with the
-    /// picture has no overhang for an anchor to move the picture into, and the middle is what a
-    /// picture that has not been carried is measured about (see `pin_zoom_to`).
+    /// CONTRACT: `pin_zoom_inputs` passes it as `PinZoomInputs::pointer`. `pin_zoom_to` uses it
+    /// only while the picture does not fill the window (`!fills(drawn, bounce, size)`); below the
+    /// cap the picture fills the window, so pan is `(0, 0)` and the window grows about the picture's
+    /// centre. `None` (no pointer) forces pan `(0, 0)`.
     pub(super) anchor: Option<(i32, i32)>,
-    /// The window's ideal centre on the screen, in the floats the zoom is walked in: the one point
-    /// every frame of a travel places the box about.
+    /// Ideal window centre on screen, in `f32` px: the point every travel frame places the box
+    /// about. `pin_zoom_to` rounds the ideal rect outward once per edge about this centre and never
+    /// reads the placed whole-pixel box back as the next frame's centre (that caused half-pixel
+    /// shake on odd-width boxes).
     ///
-    /// It is *ideal* because a window's box is whole pixels and this is not: the box is this centre
-    /// with half the window's ideal size taken either side of it, and each of the four edges rounded
-    /// once (see `pin_zoom_to`). Reading the centre back off the rounded box every frame is what made
-    /// a zoom shake — the middle of an odd-width box is a half pixel, and a division that drops it hands
-    /// the next frame a centre half a pixel off, which the frame after hands back again.
-    ///
-    /// It is private for that reason. "The centre agrees with the box unless a travel carries it" is the
-    /// whole of what this field is, and a field written from three modules is a comment rather than a
-    /// type: every road that chooses a box for the whole of the window — a fill, a walk, a maximize, a
-    /// double-click, a reset, a bubble restore — seats it with `reseat`, a hand that carried the window
-    /// moves it by the distance the box went with `carried`, and a travel carries it unchanged.
+    /// Only `still`/`filling`, `reseat` (`aim_pin_zoom` when not travelling; `pin_bubble.rs::restore_pin`
+    /// on a carried-bubble re-place) and `carried` (`pin_geometry.rs::apply_pin_drag` Move, with the
+    /// clamped box delta) choose its value; `pin_zoom_to` copies it through unchanged. Private so
+    /// no other module can add a fourth rule.
     centre: (f32, f32),
-    /// How far into its bounce the image inside the window is, in seconds: nothing except while a zoom
-    /// out is bringing a panned image back to its place (see `pin_zoom_step`).
-    ///
-    /// It is the *image's* own motion and never the window's: what a bounce swings is where the picture
-    /// sits inside its window, and the frame the window is drawn in is the wheel's own and stays exactly
-    /// where the wheel put it (see `swung_pan`).
+    /// Bounce clock in seconds: 0 = no bounce. Non-zero only while a zoom out that reaches the fit
+    /// animates the image home and overshoots (`pin_zoom_bounce`); `travelling()` stays true while
+    /// `bounce > 0`.
+    /// Image-only motion: `swung_pan` scales the drawn pan by this; the window box never depends on
+    /// it, and `fills` treats `bounce > 0` as not filling so the swung pan keeps being drawn.
     pub(super) bounce: f32,
 }
 
 impl PinZoom {
-    /// The picture filling its window: where every pin of a kind the wheel zooms starts, and where a
-    /// box that is laid out again puts it back (see `reset_pin_zoom`).
+    /// Fill `content` (media box, physical px): the initial view for a zoomable take-up/swap
+    /// (`pin_install.rs::take_up_pinned_window_with_facts`) and the reset of any whole-window box
+    /// change (`reset_pin_zoom`). Settled: `toward = drawn.0`, `anchor = None`, `bounce = 0`.
     pub(super) fn filling(content: ScreenRegion) -> Self {
         let (width, height) = region_size(content);
 
@@ -218,12 +187,9 @@ impl PinZoom {
         )
     }
 
-    /// A picture standing at a size and a place with nothing on its way anywhere: what a zoom that has
-    /// arrived is, and the shape a test about where a picture *lands* is written in.
-    ///
-    /// `centre` is the middle of the window the picture stands in, in the floats the placement walks:
-    /// the one fact about the box that is not the picture's, and the one the box is grown about (see
-    /// `PinZoom::centre`).
+    /// Settled view at `drawn`/`pan` about `centre`: what an arrived zoom is, and the constructor
+    /// tests use to spell a landing state. `toward = drawn.0` (not travelling), `anchor = None`,
+    /// `bounce = 0`. `centre` is the window middle in the `f32` px placement walks (`PinZoom::centre`).
     pub(super) fn still(drawn: (f32, f32), pan: (f32, f32), centre: (f32, f32)) -> Self {
         Self {
             drawn,
@@ -235,41 +201,33 @@ impl PinZoom {
         }
     }
 
-    /// Seat the centre on a box a road has just chosen for the whole window — a fresh fill, a walk to
-    /// another file, a maximize, a double-click's re-centre, a reset, a window put back beside a bubble
-    /// the hand carried — so that the centre is that box's exact middle, half pixel and all.
-    ///
-    /// It and `carried` are the only two ways the centre moves, and between them they are the invariant
-    /// the field is: the centre agrees with the box unless a travel carries it. A road that wrote the
-    /// field itself would be a third rule about it (see `PinZoom::centre`).
+    /// Seat `centre` on a box just chosen for the whole window: `centre = centred_on(content)`
+    /// (exact middle, odd-width half pixel kept). Callers: `aim_pin_zoom` when `!travelling()`, and
+    /// `pin_bubble.rs::restore_pin` after re-placing a carried bubble. Together with `carried` and
+    /// `still`/`filling` (which rebuild the view on other box roads) these are the only writers of
+    /// `centre` (`PinZoom::centre`).
     pub(super) fn reseat(&mut self, content: ScreenRegion) {
         self.centre = centred_on(content);
     }
 
-    /// Carry the centre with the whole window a hand has moved by `moved` pixels, so that the box the
-    /// next notch grows about is the one the hand left and not the one it was carried from.
-    ///
-    /// A move changes no size, so the centre moves by exactly the distance the box did. It is a delta
-    /// and not the new box because the box a hand moves is the one the desk allows rather than the one
-    /// the pointer asked for (see `clamp_pinned_box`): what the zoom is owed is where the window *went*.
+    /// Translate `centre` by `moved` px when a hand moves the whole window (no size change):
+    /// `pin_geometry.rs::apply_pin_drag` Move branch passes the clamped delta `content - was`, so
+    /// the next notch grows about the box the hand left. The delta is the clamped movement (not the
+    /// pointer ask); resize resets the view through `reset_pin_zoom` instead.
     pub(super) fn carried(&mut self, moved: (i32, i32)) {
         self.centre.0 += moved.0 as f32;
         self.centre.1 += moved.1 as f32;
     }
 
-    /// Whether this view is still on its way to the size the wheel asked for, or swinging the image
-    /// inside it back to its place — either of which is what the loop keeps the frame cadence for (see
-    /// `pin_zoom_in_flight`).
+    /// Whether there is animation work for the loop: `drawn.0 != toward` (release in flight) or
+    /// `bounce > 0` (swing in flight). Drives `pin_zoom_in_flight` and the loop's frame cadence.
     pub(super) fn travelling(&self) -> bool {
         self.drawn.0 != self.toward || self.bounce > 0.0
     }
 
-    /// The pan the picture is *drawn* with: the offset the wheel and the hand left it with, swung a
-    /// little past its place while the bounce of a return is still running (see `bounce_swing`).
-    ///
-    /// It is where the *image* is inside the window and not where the window is: the box the window takes
-    /// is the wheel's own and never this one, so an image carried off its window comes home without the
-    /// window moving with it (see `pin_zoom_to`).
+    /// Pan used for drawing: `pan` scaled by `bounce_swing(bounce)` while a bounce runs (phase 1
+    /// glides 1 -> 0, optional phase 2 overshoots negative and returns to 0); `pan` unchanged
+    /// otherwise. Image-only: the window box comes from `pin_zoom_to` and never uses this.
     fn swung_pan(&self) -> (f32, f32) {
         if self.bounce <= 0.0 {
             return self.pan;
@@ -280,45 +238,39 @@ impl PinZoom {
         (self.pan.0 * swing, self.pan.1 * swing)
     }
 
-    /// The size the picture is drawn at in whole pixels, which is what a repaint crops against and what
-    /// the file itself is asked for once a travel has ended (see `drawn_pixels`).
+    /// Whole-pixel drawn size (`drawn_pixels`): the box `pin_zoom_oversize_box` asks
+    /// `relayout_pinned_media` to decode at once a travel settles. Paint uses
+    /// `picture_box`/`picture_place` instead.
     pub(super) fn drawn_size(&self) -> (i32, i32) {
         drawn_pixels(self.drawn)
     }
 
-    /// The shape the picture is drawn at: the one thing about it a zoom never changes, and the reason
-    /// the drawn size is carried in floats rather than worked out afresh from the window each notch.
+    /// Aspect ratio `drawn.1 / drawn.0` (height per unit width): constant for the pin's life;
+    /// kept in floats so window rounding never distorts it.
     pub(super) fn shape(&self) -> f32 {
         self.drawn.1 / self.drawn.0
     }
 
-    /// Whether the picture *is* its window: the whole band is the picture's, so there is nowhere for a
-    /// pan to put it and no overhang for a sampler to reach into.
+    /// Whether the picture *is* its window (`fills(drawn, bounce, window)`): the whole band is the
+    /// picture, with no pan to place and no overhang to sample.
     ///
-    /// The answer is `fills`, and it is asked of the same box by the placement's pan gate: a frame the
-    /// gate carries and this fills is a pan the paint ignores (see `pin_zoom_to`).
-    ///
-    /// It is here once because the two halves of the answer are two functions: a frame written into the
-    /// band as a fill and drawn as a carried picture is a picture shifted half a pixel inside a box that
-    /// cropped it (see `picture_box` and `picture_place`).
+    /// INVARIANT: `pin_zoom_to`'s pan gate asks the same `fills` of the placed whole-pixel box, and
+    /// `picture_box`/`picture_place` ask this. The two roads must agree, or a pan is written into
+    /// state that this frame's paint ignores and the next overhanging frame jumps.
     fn fills_window(&self, window: (i32, i32)) -> bool {
         fills(self.drawn, self.bounce, window)
     }
 
-    /// Where the picture *really* lands inside its window: the place in the floats the zoom's own
-    /// arithmetic walks, which is what a sampler is owed and what a box of whole pixels is a rounding of.
+    /// Exact float landing rect in band-local px `(left, top, width, height)`: what the sampler is
+    /// handed as `BandTarget::exact` (`resample_into_band`), and the float counterpart of
+    /// `picture_box`. Returns `(0, 0, w, h)` while `fills_window`.
     ///
-    /// **The fraction is the whole of what the wheel's anchoring is worth.** The release walks the size by
-    /// a fraction of a pixel a frame and the place with it, and a frame mapped through a whole-pixel box is
-    /// a picture placed on the pixel grid: every time the place crosses a half pixel the whole picture steps
-    /// a pixel — which a hand that is holding still reads as the picture jolting *backwards* at the end of a
-    /// zoom, because the jolt is the same size whatever the frame's own travel was. Measured on six notches
-    /// taken at the cap, the point of the picture under the wheel stepped 1.00 pixels back on a frame whose
-    /// travel was 0.33 forwards, and the place handed to the sampler is where that stops (see
-    /// `BandTarget::exact` and `resample_into_band`).
+    /// WHY floats: the release moves `drawn`/pan by fractions of a pixel per frame; mapped through
+    /// a whole-pixel box, the picture steps one px at each half-px crossing and jolts backwards at
+    /// the end of a zoom. `BandTarget::exact` carries this rect to the sampler's fixed-point map.
     ///
-    /// The box the picture is written *into* is `picture_box`, and the two are the same place rounded: a
-    /// caller wants the exact one or the whole-pixel one and never a third answer.
+    /// GOTCHA: `picture_place` and `picture_box` agree only up to rounding (`picture_box` rounds
+    /// `drawn` and `pan` separately); a caller uses one or the other, never a mix.
     pub(super) fn picture_place(&self, window: (i32, i32)) -> (f32, f32, f32, f32) {
         let (width, height) = (window.0.max(1), window.1.max(1));
         if self.fills_window(window) {
@@ -335,21 +287,16 @@ impl PinZoom {
         )
     }
 
-    /// Where the picture lands inside its window: the box in the window's own coordinates, which is
-    /// the whole of what a repaint and a crop both need.
+    /// Whole-pixel landing box in band-local px `(left, top, right, bottom)`: where fill/backdrop
+    /// and `compose_media_into_band`'s copy road (`copy_frame_into_band`) write the picture.
     ///
-    /// A picture the size of its window has nowhere to be but the whole of it, and one drawn larger
-    /// is centred and then carried by the pan — so the box is the window's own wherever the picture
-    /// fits, whatever the pan remembers of a larger one, and the pan only ever moves a picture with
-    /// room to move in. The pan is the picture's centre's own offset from the window's, so the box
-    /// steps the way the pan names: a hand carried to the right shows the left of the picture, which
-    /// is a box that steps left.
+    /// CONTRACT: `(0, 0, w, h)` whenever `fills_window`, regardless of a stale pan; otherwise
+    /// centred (`(w - drawn_w) / 2`) plus `pan.round()`, sized by `drawn_pixels`. Positive `pan`
+    /// moves the box right/down: a hand dragging right (pan.x increases) steps the box right and the
+    /// window shows the picture's left side.
     ///
-    /// It is the box the picture's pixels are written *into* — which is what a fill has to know, and what a
-    /// frame drawn at its own size is copied through — and where they are *drawn* is the place beside it, in
-    /// the floats this box is a rounding of (see `picture_place`). The half pixel of place a copy gives up is
-    /// what a copy is worth here: a frame the size of its own box sampled rather than copied is the sampler's
-    /// several milliseconds a frame (see `copy_frame_into_band`).
+    /// WHY the whole-pixel box: an opaque source whose size equals `frame` is copied 1:1 rather
+    /// than resampled (`compose_media_into_band`; the sampler costs milliseconds per frame).
     pub(super) fn picture_box(&self, window: (i32, i32)) -> (i32, i32, i32, i32) {
         let (width, height) = (window.0.max(1), window.1.max(1));
         if self.fills_window(window) {
@@ -366,19 +313,13 @@ impl PinZoom {
     }
 }
 
-/// How much of a panned picture's offset is still its own, by how far the picture overhangs its window:
-/// the whole of it while the overhang is worth more than a notch, and none of it at the fit itself.
+/// Share of a panned picture's offset kept, by overhang `overhang = drawn_w - window_w`: 1.0 when
+/// `overhang >= window * (PIN_ZOOM_PER_NOTCH - 1)` (one notch's worth), else smoothstep of
+/// `overhang / last` (0 at the fit, 1 at the threshold).
 ///
-/// **This is what brings an image home.** A hand may carry a picture clean off its window — the backdrop
-/// showing around it — and the wheel will follow it rather than undoing it; what is not free is the *end*
-/// of that: the moment the picture is the window's own size again there is no room to sit off the middle
-/// in, and an offset given up there is given up at once — a picture's worth of a jump. So it is given up
-/// over the last of the overhang instead, one notch's worth of it, and the share is a smooth step, so that
-/// the offset neither starts nor stops being given up with a jerk (see `pin_zoom_to`).
-///
-/// The share is asked of the overhang and not of a clock, which is the whole of why the image is *already*
-/// home by the time the picture reaches the fit: whatever the wheel does — however fast it is turned,
-/// wherever it is stopped — the fit is the one size at which the offset is nothing.
+/// CONTRACT: called only on zoom out (`pin_zoom_to` when `drawn.0 < input.zoom.drawn.0`) and on pan
+/// drags (`pin_geometry.rs::apply_pin_drag`), so the offset reaches 0 exactly as the picture
+/// reaches the fit — no jump when the fit leaves no room to pan.
 pub(super) fn home_share(overhang: f32, window: f32) -> f32 {
     let last = window * (PIN_ZOOM_PER_NOTCH - 1.0);
     if last <= 0.0 || overhang >= last {
@@ -390,10 +331,11 @@ pub(super) fn home_share(overhang: f32, window: f32) -> f32 {
     left * left * (3.0 - 2.0 * left)
 }
 
-/// The swing a bounce has the image at by the time `at` of it has passed, as a factor on the offset the
-/// image is being brought home from:
-/// - Phase 1: for `at < move_duration`, smoothly glides from offset (1.0) to center (0.0).
-/// - Phase 2: if gated on, swings subtly past center to `-power` and snaps back to 0.0 over `pin_zoom_bounce_speed_seconds()`.
+/// Swing factor on the pan being brought home, at `at` seconds into a bounce. Phase 1
+/// (`at < move_duration = pin_zoom_bounce_seconds()`): smoothstep glide 1.0 -> 0.0. Phase 2 (only
+/// when `pin_zoom_bounce_gate()`, power > 0 and `pin_zoom_bounce_speed_seconds() > 0`):
+/// `-power * sin(pi * t / bounce_duration)` — overshoots to `-power`, returns to 0. `at <= 0`,
+/// `move_duration <= 0` or past phase 2 -> 0.0.
 fn bounce_swing(at: f32) -> f32 {
     let move_duration = pin_zoom_bounce_seconds();
     if at <= 0.0 || move_duration <= 0.0 {
@@ -422,47 +364,43 @@ fn bounce_swing(at: f32) -> f32 {
     }
 }
 
-/// The box the window ends up with after a wheel notch, and the view the picture is left with.
+/// Result of one zoom decision: the window/media box (`content`) and the picture view inside it.
 pub(super) struct PinZoomPlan {
     pub(super) content: ScreenRegion,
     pub(super) zoom: PinZoom,
 }
 
-/// Everything a notch is decided from, read out of a pin in one look: the box the picture is drawn
-/// in, the view the last notch left, the display it is on, and where the hand is.
+/// Inputs to one zoom decision, snapshotted from the pin once (`pin_zoom_inputs`): current media
+/// box, current view, display DPI, work area, and the anchor point.
 ///
-/// The display's room is read at the middle of the *window* rather than at a corner of it, because
-/// the middle is what the pair asks for: a window half over the seam of two displays is not one
-/// either of them can be said to own by a corner (see `reset_pinned_size`).
+/// UNIT/CONTRACT: `content` is `PinnedPreview::content` (media box; equals the window box for
+/// overlay zoomable pins); `room` is `work_area_at` at the middle of `pin.window_box()`, so a window
+/// straddling two displays gets the work area of the display under its middle (`pin_zoom_inputs`).
+/// `dpi` is the pin's stored DPI (`PinnedPreview::dpi`).
 pub(super) struct PinZoomInputs {
     pub(super) content: ScreenRegion,
     pub(super) zoom: PinZoom,
     pub(super) dpi: u32,
     pub(super) room: ScreenBounds,
-    /// Where the pointer is on the screen, if it is anywhere: the anchor every notch after the cap is
-    /// measured from, and `None` — which is a hand that has left, or a machine with no pointer to
-    /// read — is a notch that keeps the picture's centre instead.
+    /// Anchor captured at the last notch (`PinZoom::anchor`), NOT the live cursor: `Some` in screen
+    /// px, used by `pin_zoom_to` only while `!fills(drawn, bounce, size)`; `None` forces pan
+    /// `(0, 0)` (centred).
     pub(super) pointer: Option<(i32, i32)>,
 }
 
-/// Take a pinned picture one wheel's worth further in or out, or nothing where the notch asks for
-/// nothing: the box the window ends up with and how the picture is drawn inside it.
+/// Take a pinned picture one wheel's worth further in or out: the landed plan (`pin_zoom_to` at
+/// `pin_zoom_toward`), or `None` when `notches == 0.0`.
 ///
-/// `notches` is the wheel's own turn in notches and is signed, up being positive — a positive notch
-/// zooms in — and fractional, because a wheel may report a fraction of a notch at a time and a count
-/// rounded to whole ones is a count that throws most of a high-resolution wheel's travel away (see
-/// `notch_step`). More than one notch at once is the same gesture taken further: the step is the one
-/// notch multiplied out, so a fast wheel and a slow one land on the same sizes.
+/// `notches` is signed (positive = zoom in) and fractional: `event_loop.rs` passes
+/// `take_pin_zoom_delta() as f32 / WHEEL_DELTA as f32` (`src/app/seam.rs`); more than one notch is
+/// the same gesture multiplied out, so fast and slow wheels land on the same sizes (`notch_step`).
 ///
-/// The cap, the floor and the share between the picture and its window are all here and nothing of
-/// them is in the window calls, because this is the whole of what a zoom decides: a caller that
-/// placed a box of its own would be a second opinion about the size a picture is drawn at, which is
-/// what the tests of this function exist to prevent.
-///
-/// What it answers is where the notches *ask* the picture to be, which is the size a travel is aimed
-/// at rather than the size it is drawn at this frame: a notch is counted on a hook every wheel
-/// message on the desktop waits for, so what it can do is write one number down, and the drawing
-/// follows over the frames of the travel (see `pin_zoom_toward` and `pin_zoom_step`).
+/// CONTRACT: pure — the cap, floor and picture/window split live here and in `pin_zoom_to`, never in
+/// the window calls; a caller placing a box itself would be a second size rule. The plan is the
+/// state the picture would have if the notches landed at once (`toward = drawn.0`): tests step it
+/// notch by notch, while `aim_pin_zoom` reads only `plan.zoom.toward` and leaves the travel to
+/// `pin_zoom_step` (the wheel hook never zooms; it only atomically adds the raw delta to
+/// `PIN_ZOOM_DELTA` in `src/shell/wheel_input.rs::wheel_hook_proc`).
 pub(super) fn pin_zoom_after(
     input: &PinZoomInputs,
     notches: f32,
@@ -473,18 +411,19 @@ pub(super) fn pin_zoom_after(
     }
 
     let mut plan = pin_zoom_to(input, pin_zoom_toward(input, notches), displays);
-    // The plan is the view the picture would have if the notches landed at once, so the size it is drawn
-    // at in it is a size it has *arrived* at rather than one it is still on its way to: a caller that
-    // reads the plan as a state — which is what a test does, one notch at a time — is handed a settled
-    // one, and a caller that wants only where the wheel has asked for reads it straight off it (see
-    // `aim_pin_zoom`).
+    // CONTRACT: the returned plan is a *settled* view (the notches landed at once): `toward` is
+    // set to `drawn.0` so `travelling()` is false and tests can step it notch by notch.
+    // `aim_pin_zoom` reads only `plan.zoom.toward`; its box/pan are discarded because the next
+    // `pin_zoom_step` recomputes them from the travel width.
     plan.zoom.toward = plan.zoom.drawn.0;
 
     Some(plan)
 }
 
-/// The largest a window may grow to: the picture's own width at the size `Fit to Screen` would give it.
-/// A window already past that is given a cap of its own size instead.
+/// Zoom cap in physical px: the `Fit to Screen` width of the current `input.content` shape in
+/// `input.room` (`pinned_media_box(..., PreviewScale::FitToScreen)`). If `input.content` is already
+/// at least that wide (taken up at 100% or dragged past fit), the cap is the current width, so the
+/// cap only stops a window growing and never shrinks one.
 pub(super) fn pin_zoom_cap(input: &PinZoomInputs) -> f32 {
     let (width, height) = region_size(input.content);
     let (fit_width, _) = pinned_media_box(
@@ -499,14 +438,15 @@ pub(super) fn pin_zoom_cap(input: &PinZoomInputs) -> f32 {
     }
 }
 
-/// The width a wheel's notches ask a pinned picture to be drawn at: the number a zoom accumulates
-/// into, and the whole of what "a notch is a tenth" means.
+/// Target drawn width for a wheel turn: `input.zoom.toward * notch_step(notches)`, clamped to
+/// `pin_zoom_floor(input, input.zoom.toward)..=PIN_ZOOM_CEILING`.
 ///
-/// It accumulates on what the wheel has *asked for* rather than on where the picture has got to, and
-/// that is the whole of what makes a fast wheel and a slow one land in the same place: a notch taken
-/// while the last one is still travelling would otherwise be counted from the size the picture
-/// happened to be passing, and two hands turning the same number of notches would come out at two
-/// different sizes (see `pin_zoom_step`).
+/// INVARIANT: accumulates on `toward` (what the wheel asked for), not on `drawn` (where the picture
+/// is), so a notch taken mid-travel counts from the previous target and fast/slow wheels land on
+/// the same size.
+///
+/// CONTRACT: a zoom out (`notches < 0`) starting above `pin_zoom_cap` and landing below it clamps
+/// to the cap exactly, so the window stops at fit rather than crossing it.
 pub(super) fn pin_zoom_toward(input: &PinZoomInputs, notches: f32) -> f32 {
     let step = notch_step(notches);
     let floor = pin_zoom_floor(input, input.zoom.toward);
@@ -522,43 +462,31 @@ pub(super) fn pin_zoom_toward(input: &PinZoomInputs, notches: f32) -> f32 {
     toward
 }
 
-/// What a wheel's own turn is worth as a factor: the step of a notch taken as many times as the wheel
-/// was turned.
+/// Wheel turn as a multiplicative factor:
+/// `PIN_ZOOM_PER_NOTCH.powi(trunc(notches)) * PIN_ZOOM_PER_NOTCH.powf(frac(notches))`.
 ///
-/// A whole notch is the exact power — which is what makes a notch in and a notch out leave the picture
-/// where it was — and the part of a notch a high-resolution wheel sends is the same step taken by a
-/// fractional exponent, because a wheel that reports less than a notch per message is a wheel whose
-/// every unit is worth the same share of a notch. A count rounded to whole notches would throw two of
-/// every three of a 40-unit wheel's messages away and turn the third into a whole notch, which is a
-/// zoom that moves in lurches of a tenth of a picture rather than in the thirds it was asked for.
+/// WHY split exponent: a whole notch uses the exact power (notch in then out cancels); a sub-notch
+/// delta from a precision wheel gets the same factor by fractional exponent instead of being
+/// rounded to whole notches (which would discard most messages of a 1/3-notch wheel).
 fn notch_step(notches: f32) -> f32 {
     let whole = notches.trunc();
     let part = notches - whole;
 
-    // A whole notch is the exact power, and a turn with no part to it is the whole of what a wheel of
-    // detents ever sends: the fractional step is the same factor and is exactly one where the part is
-    // nothing, so the two are one expression rather than a branch either side of it.
+    // Whole notch = exact `powi`; `powf(0.0)` is exactly 1.0, so a detent wheel (integer notches)
+    // takes the same product with no branch.
     PIN_ZOOM_PER_NOTCH.powi(whole as i32) * PIN_ZOOM_PER_NOTCH.powf(part)
 }
 
-/// The narrowest a zoom may leave a picture: the display's own room at a hundredth of itself, in
-/// *either* direction.
+/// Zoom-out floor width in physical px: `PIN_ZOOM_FLOOR_SHARE * max(room_w, room_h / shape)`,
+/// capped at `already` (the width the zoom is currently targeting), so the floor stops a zoom out
+/// without ever growing a box already below it.
 ///
-/// It is a share of the room rather than a size in logical pixels because the limit is about the
-/// screen rather than about what is on it: a picture taken to a hundredth of a display is a mark that
-/// can still be found and grown again, and a limit in pixels would be a different one on every
-/// monitor.
-///
-/// A picture has a shape, so the two directions are asked together and it is the wider of the two
-/// shares that is the floor — the one that keeps both sides of it above the limit rather than only
-/// the one the room happened to be proportioned for.
-///
-/// And never more than `already`, which is the width the zoom is at: the floor is there to stop a
-/// zoom out and not to take one back, so a box taken up already below it is left where it is rather
-/// than grown by the notch that asked to shrink it.
-// shortcut: that leaves such a pin below the floor until it has been grown and shrunk again — which
-// needs a display wider than six thousand pixels before the 48-pixel floor a resize keeps stops
-// covering it; upgrade if a display that wide is seen.
+/// WHY max of both axes: the picture has a shape; the wider of the two shares keeps both width
+/// and height above the 1% limit.
+// GOTCHA: `.min(already)` leaves a box that starts below the floor below it until it is zoomed in
+// past the floor and back out. The resize floor `PIN_MIN_MEDIA_PIXELS` (48 logical px,
+// `src/ui/preview_window/pin_geometry.rs`) exceeds this 1% floor on common displays; the gap only
+// shows on displays wider/taller than ~4800 logical px.
 fn pin_zoom_floor(input: &PinZoomInputs, already: f32) -> f32 {
     let shape = input.zoom.shape();
     let (room_width, room_height) = input.room.room();
@@ -566,12 +494,9 @@ fn pin_zoom_floor(input: &PinZoomInputs, already: f32) -> f32 {
     (PIN_ZOOM_FLOOR_SHARE * (room_width as f32).max(room_height as f32 / shape)).min(already)
 }
 
-/// Where a pinned picture drawn `drawn_width` across is left: the box its window ends up with, and the
-/// view the picture has inside it.
-///
-/// `drawn_width` is the width the picture is drawn at in the answer — the number a travel walks frame
-/// by frame, and the number the wheel's notches come to when they are taken as landing at once — and it
-/// is the whole of what the two stages of a zoom are decided from.
+/// Place a picture drawn `drawn_width` across: the window box (`content`) and the resulting
+/// `PinZoom`. Single placement rule for a zoom: window = `min(drawn, cap)`, centred on
+/// `input.zoom.centre`, desk-clamped; pan anchored on `input.pointer` unless the picture fills.
 pub(super) fn pin_zoom_to(
     input: &PinZoomInputs,
     drawn_width: f32,
@@ -580,43 +505,27 @@ pub(super) fn pin_zoom_to(
     let content = input.content;
     let shape = input.zoom.shape();
 
-    // The picture at the size it is being drawn at, held inside the floor it may not be taken under and
-    // the ceiling the arithmetic can hold. The floor is asked of the width the picture *is* rather than
-    // of the width being asked for, so that a zoom out that has arrived at the floor stops there
-    // instead of being taken under it by the next frame of its own travel (see `pin_zoom_floor`).
+    // Clamp drawn width to [floor, ceiling]. The floor is asked of the width the picture currently
+    // *is* (`input.zoom.drawn.0`), so a travel that reached the floor cannot be taken below it by
+    // its own next frame (`pin_zoom_floor`).
     let drawn_width = drawn_width
         .max(pin_zoom_floor(input, input.zoom.drawn.0))
         .min(PIN_ZOOM_CEILING);
     let drawn = (drawn_width, drawn_width * shape);
 
-    // The largest the window may grow to: the picture's own width at the size `Fit to Screen` would
-    // give it — the whole of what "a maximum the size of a fit" means (see `pin_zoom_cap`).
+    // Window cap = Fit-to-Screen width of the current box shape (`pin_zoom_cap`).
     let cap = pin_zoom_cap(input);
 
-    // The window is the smaller of what the picture asks for and the cap, which is the whole of the
-    // two stages in one line: while the picture is under the cap the window is the picture, and once
-    // it is over it the window is the cap and the share below is what the picture overhangs by.
-    //
-    // The height is the width through the picture's shape rather than a clamp of its own, so that the
-    // two stages are decided by one number: two clamps would be two chances for the window to come
-    // out of a shape no picture ever had.
+    // Two stages in one number: `window_w = min(drawn_w, cap)` (min 1.0). Height follows from
+    // `shape` (no independent height clamp, so the window never takes a shape no picture has).
     let window_width = drawn_width.min(cap).max(1.0);
 
-    // Where the window is put: about the one centre the travel carries, never about the box the last
-    // frame placed. The ideal rect is that centre with half the ideal window taken either side of it,
-    // and it is quantized exactly once — one rounding per edge, to the nearest whole pixel, a tie taken
-    // *outward* (the left and top down, the right and bottom up).
-    //
-    // The tie is taken outward because the window's whole pixels and its ideal middle do not line up: a
-    // tie rounded to the same side twice — which is what rounding each edge with `round` does, the tie
-    // going away from zero on both sides — would shift the box half a pixel right and down on exactly
-    // those frames whose ideal size is a whole odd number, and the frame after would shift it back.
-    // Rounded outward, a tie leaves the box a pixel wider and the centre where the travel put it.
-    //
-    // A size and an origin rounded separately would be two roundings of the one rect, and the shaken
-    // window this replaces is what comes of it: the middle read back off a rounded box is a half pixel
-    // on an odd frame and not on the next, so the same ideal centre places a box half a pixel one way
-    // and then half a pixel the other, frame after frame (see `PinZoom::centre`).
+    // Place the ideal rect about `input.zoom.centre` and quantize once: one rounding per edge, to
+    // nearest with ties outward (left/top `ceil(v - 0.5)`, right/bottom `floor(v + 0.5)`).
+    // WHY ties outward: `round` (half away from zero) rounds both edges out on an odd-width ideal
+    // rect, shifting the box half a px right/down and back the next frame; outward ties widen by
+    // 1 px while keeping the travel's centre. NEVER re-derive the centre from the rounded box
+    // (`PinZoom::centre`).
     let (half_width, half_height) = (window_width / 2.0, window_width * shape / 2.0);
     let placed = (
         (input.zoom.centre.0 - half_width - 0.5).ceil() as i32,
@@ -625,21 +534,14 @@ pub(super) fn pin_zoom_to(
         (input.zoom.centre.1 + half_height + 0.5).floor() as i32,
     );
 
-    // And the box the desk allows in its place. There is no "same size, keep the box" early-out: the
-    // ideal rect of a box's own size and place is that box, so the early-out would return the same
-    // answer for the frame that matters — while for a frame whose size is the one the box already has
-    // it would hold a box the ideal rect has moved on from, which is the freeze a slow travel then
-    // jumps out of.
-    //
-    // The clamp is asked of this frame's whole-pixel rect alone and of nothing the frame before left:
-    // it reads that rect's own middle to choose the display and pins an edge to a constant, so a box
-    // held at the desk's edge cannot take turns between two answers as a travel crosses a pixel, and
-    // no jump can arrive from the previous box. It is asked after the rounding rather than in the
-    // floats before it because the rounding is of the ideal rect and the clamp is of the box that rect
-    // is drawn as; a float clamp would be a second placement rule for the desk's edge, and the edge is
-    // not what shakes.
-    // A window already carried past the top border keeps that place as it zooms, while a box
-    // still on the display is kept under its top border exactly as before.
+    // Clamp the already-rounded whole-pixel rect (`clamp_pinned_box*`: reads the rect's own middle
+    // to choose the display, pins edges to constants), never the float ideal rect: a float clamp
+    // would be a second desk-edge rule and the edge does not shake. No "same size keep box"
+    // early-out: an ideal rect of the same size may have moved, and holding the old box freezes a
+    // slow travel until it jumps.
+    // GOTCHA: a window already carried above the work-area top (`input.content.1 <
+    // input.room.top`) keeps that place (`clamp_pinned_box` allows past-top); any other box is
+    // pinned under the top (`clamp_pinned_box_within_top`).
     let placed = if input.content.1 < input.room.top {
         clamp_pinned_box(placed, input.dpi, displays)
     } else {
@@ -651,44 +553,25 @@ pub(super) fn pin_zoom_to(
         (placed.1 + placed.3) as f32 / 2.0,
     );
 
-    // And where the picture sits inside it. A picture the window's own size — or one a hand has
-    // shrunk under the window's floor, which is smaller than it — fills it and has nowhere to sit,
-    // whatever it was carrying before a zoom out brought it back to that size; one drawn larger is
-    // anchored on the pointer, which is what lets a hand zoom into a corner it has pointed at. It is
-    // the question `picture_box` asks, in the same whole pixels, because the two are one rule: what a
-    // pan may move is exactly what a box has room for (see `PinZoom::picture_box`).
+    // Pan gate: allowed only where the picture has room to move — the same `fills(drawn,
+    // bounce, size)` question `picture_box`/`picture_place` ask of this frame's box, evaluated on
+    // the placed whole-pixel `size`. Must stay the same predicate: a pan the gate allows but the
+    // paint fills sits in state and lands as a jump on the first overhanging frame after it.
+    // (A picture the window's own size, or at the 1 px floor where the window can be wider than
+    // `drawn`, fills and gets pan `(0, 0)` whatever it was carrying.)
     //
-    // The anchor is the point of the picture under the pointer staying under the pointer: its own
-    // offset from the picture's middle is carried out by however much the picture grew, and the
-    // picture's middle is then put wherever the window's own middle leaves it. Nothing bounds that
-    // placement, and nothing has to while the pointer is over the *picture*: an offset inside the
-    // picture is at most half of it, so the middle moves by at most half of what the picture grew by
-    // — and that is at most what the picture has outgrown the window by, since the window grows to
-    // meet the picture and never past it. What is left over is the pointer over the backdrop, which
-    // is a hand that has already carried the picture off its window: the drag is free to place it
-    // there, and the wheel now follows it rather than undoing it.
+    // Anchor rule: the picture point under `pointer` stays put while the picture scales by `grown`:
+    // new absolute picture centre = point + (current picture centre - point) * grown. Current
+    // centre is `exact_x/exact_y` below; `dx/dy` is its offset from the pointer.
     //
-    // The bound this replaces was there for the one notch that takes the window out to the cap in the
-    // same breath as the picture past it, where the whole of the pointer's offset would have pulled
-    // the picture off the far side of a window it was covering. That notch grows the window by a tenth
-    // at the very most, since the window grows with the picture a frame at a time (see `pin_zoom_step`),
-    // and the rule above covers it by the same arithmetic as every other notch.
-    // The same centre in the floats the zoom is walked in, which is what the pan below is measured from
-    // and not the whole-pixel one the window's place is chosen about: a centre rounded to the pixel grid
-    // is half a pixel of the last frame's rounding carried into the anchor of every frame that follows,
-    // and it compounds — measured on six notches taken at the cap, the point of the picture under the
-    // wheel drifted 3.49 pixels off it and this centre holds it to 0.75, which the place beside it then
-    // takes to nothing (see `picture_place`).
+    // Current picture centre on screen, unrounded: `input.content`'s float middle (odd-width box
+    // keeps its .5 px) + `input.zoom.pan`. Anchor preservation is exact in floats; deriving this
+    // from a rounded middle or rounded pan accumulates drift in the point under the anchor across
+    // frames.
     let (exact_x, exact_y) = (
         (content.0 + content.2) as f32 / 2.0 + input.zoom.pan.0,
         (content.1 + content.3) as f32 / 2.0 + input.zoom.pan.1,
     );
-    // Whether the pointer may carry the picture is whether the picture has anywhere to be carried to,
-    // which is `fills` — the very question `picture_box` and `picture_place` answer this frame's band
-    // with, asked of this frame's whole pixels and its bounce. It has to be that same question and not
-    // a second one beside it: a pan written here is the pan the next frame's paint is handed, so a
-    // frame the gate carries and the paint fills is a pan that goes into the state and is ignored, and
-    // it lands on the first frame after it where the picture really does overhang — as a jump.
     let pan = match input
         .pointer
         .filter(|_| !fills(drawn, input.zoom.bounce, size))
@@ -705,11 +588,8 @@ pub(super) fn pin_zoom_to(
         None => (0.0, 0.0),
     };
 
-    // And what a picture coming *back* to the fit gives up of it, which is the whole of what brings an
-    // image home: over the last notch's worth of overhang the offset is handed back a share at a time, so
-    // that the size the hand is aiming at — the one where a picture its window's own size has nowhere to
-    // sit off its middle — is reached with nothing left to give up at once. A zoom *in* gives up nothing:
-    // a hand turning the wheel the other way is opening room for the offset, not taking it away.
+    // Bring the pan home on zoom out only: scale by `home_share(overhang, window_w)` over the last
+    // notch of overhang. A zoom in leaves the pan (and opens room for it).
     let pan = if drawn.0 < input.zoom.drawn.0 {
         let share = home_share(drawn.0 - size.0 as f32, size.0 as f32);
 
@@ -723,39 +603,24 @@ pub(super) fn pin_zoom_to(
         zoom: PinZoom {
             drawn,
             pan,
-            // What the travel is aimed at and what it is anchored on are not this function's
-            // business and are carried through it: where a picture *lands* is the whole of what is
-            // decided here, and a caller that is walking a size is the caller that knows what it is
-            // walking toward (see `pin_zoom_step`).
+            // Travel target and anchor are not decided here: carried through so this function
+            // only decides where the picture lands (`pin_zoom_step` walks the size).
             toward: input.zoom.toward,
             anchor: input.zoom.anchor,
-            // The one centre the travel is placed about, carried through frame after frame: it is
-            // seeded where a box is chosen and never read back off the box it placed (see `centre`).
+            // Travel centre carried through unchanged (`PinZoom::centre`).
             centre: input.zoom.centre,
             bounce: input.zoom.bounce,
         },
     }
 }
 
-/// How far a travel has got by the time `elapsed` has passed: the width the picture is drawn at after a
-/// frame, on its way to the width the wheel asked for and never past it.
+/// One release step: drawn width after `elapsed` seconds toward `toward`. Returns `toward` once
+/// `|toward - drawn| < PIN_ZOOM_SETTLED_PIXELS`.
 ///
-/// A notch is a step, and a step landed whole is a jump: what a hand turning a wheel is looking at is a
-/// *movement*, and a wheel that has stopped would be doing nothing at all. So the ask is carried out
-/// over the frames that follow it, and the part of it that is left when the hand stops is what the
-/// picture is still doing — a fast wheel builds a longer glide than a slow one, because every notch
-/// leaves its own remainder behind it.
-///
-/// It is a share of what is *left* rather than of the ask, which is the whole of what makes the curve
-/// the same on a machine that takes its frames twice as often: two frames of half the length are one
-/// frame of the whole (see `released_share`). And it is a chase written in seconds rather than a spring:
-/// what a spring remembers between one frame and the next is where the picture is *and* how fast it was
-/// going, and a step taken from the size alone arrives at the rate the seconds say rather than at the
-/// rate the frames happen to come.
-///
-/// And the last quarter of a pixel of it is not a release but an arrival: a chase closes on what it was
-/// asked for and never quite arrives, and a release left dribbling a hundredth of a pixel a frame would
-/// keep the loop at the frame cadence for the rest of the pin's life (see `PIN_ZOOM_SETTLED_PIXELS`).
+/// CONTRACT: moves monotonically toward `toward`, never past it; each frame carries
+/// `released_share(elapsed)` of the remaining distance. Share-of-remainder in seconds (no spring
+/// velocity) makes the curve frame-rate independent: two half-length frames equal one full one
+/// (`released_share`).
 pub(super) fn pin_zoom_release(drawn: f32, toward: f32, elapsed: f32) -> f32 {
     let left = toward - drawn;
     if left.abs() < PIN_ZOOM_SETTLED_PIXELS {
@@ -765,29 +630,26 @@ pub(super) fn pin_zoom_release(drawn: f32, toward: f32, elapsed: f32) -> f32 {
     drawn + left * released_share(elapsed)
 }
 
-/// The share of what is left of a wheel's ask that one frame carries out: nine tenths of it within
-/// `PIN_ZOOM_RELEASE_SECONDS`, and the rest of it behind that.
+/// Fraction of the remaining ask one frame of `elapsed` seconds carries out:
+/// `1 - PIN_ZOOM_RELEASE_LEFT.powf(dt.clamp(0, PIN_ZOOM_LONGEST_FRAME) / PIN_ZOOM_RELEASE_SECONDS)`
+/// (90% in `PIN_ZOOM_RELEASE_SECONDS`).
 ///
-/// It is the *curve in seconds* and not the shape of the release, which is the whole of what a share of
-/// the remainder buys: a share of the ask itself would be a curve in frames, and a machine that takes
-/// its frames twice as often would take the same notch in half the time.
+/// WHY share of remainder: a share of the ask would be a curve in frames, so frame rate would
+/// change travel duration. Clamped to `PIN_ZOOM_LONGEST_FRAME` so a late tick cannot jump.
 fn released_share(elapsed: f32) -> f32 {
     let dt = elapsed.clamp(0.0, PIN_ZOOM_LONGEST_FRAME);
 
     1.0 - PIN_ZOOM_RELEASE_LEFT.powf(dt / PIN_ZOOM_RELEASE_SECONDS)
 }
 
-/// Carry a travel one frame further on: where the picture has got to by the time `elapsed` has passed,
-/// and the box that comes with it — or nothing at all for a picture already at the size the wheel asked
-/// for.
+/// Advance a travel one frame: release `drawn.0` toward `toward`, compute the bounce clock, and
+/// return the plan from `pin_zoom_to` — or `None` when `!input.zoom.travelling()` (settled and no
+/// bounce).
 ///
-/// The frame is the wheel's ask *released* and not the ask itself, which is the whole of what a notch is
-/// worth to an eye: a step landed whole is a jump, and a hand that has stopped turning is a picture that
-/// goes on moving for as long as the rest of the ask takes to carry out (see `pin_zoom_release`).
-///
-/// And the *image* inside the window is brought home as the picture comes back to the fit, with a bounce
-/// laid over the end of it — the window's own box is nothing to do with either, and is the wheel's own to
-/// the pixel (see `home_share` and `bounce_swing`).
+/// CONTRACT: bounce never changes the window box (`plan.content`). While a bounce runs
+/// (`bounce > 0`), pan is frozen at `input.zoom.pan` (the anchor-computed pan from `pin_zoom_to` is
+/// discarded); on the frame it ends (`input.zoom.bounce > 0 && bounce == 0`), pan is set to `(0, 0)`.
+/// Otherwise pan is `pin_zoom_to`'s (already home-share scaled).
 pub(super) fn pin_zoom_step(
     input: &PinZoomInputs,
     elapsed: f32,
@@ -811,13 +673,17 @@ pub(super) fn pin_zoom_step(
     Some(plan)
 }
 
-/// How far into its bounce a picture's image is after this frame: the clock the image's swing is measured
-/// by, started on the one frame a zoom out first brings the picture within a notch of the fit.
+/// Bounce clock after this frame, in seconds (0 = not bouncing).
 ///
-/// The trigger is that *edge* and not the state, so a picture that spends many frames inside the last
-/// notch's worth of overhang — a slow release, a wheel turned on — swings once rather than on every frame
-/// of it; and it is asked of the size the release is passing rather than of the size it was aimed at, so
-/// the swing is laid over the last frames of the travel that brought it there.
+/// Edge-triggered, not state-triggered: starts on the frame a zoom out first has
+/// `drawn < input.zoom.drawn.0`, `input.zoom.drawn.0 > cap`, `input.zoom.toward <= cap` and
+/// `drawn - cap <= cap * (PIN_ZOOM_PER_NOTCH - 1)` (within one notch's overhang of the cap), and
+/// only if `max(|pan|) * (1 + power) > PIN_ZOOM_BOUNCE_LEAST_PIXELS`. Once started it counts
+/// `bounce + elapsed` until `total_duration` (`move_duration`, plus `bounce_duration` when gated on
+/// with power > 0), then returns 0.
+///
+/// GOTCHA: returns 0 immediately while `input.zoom.toward > cap` (a zoom-in notch cancels an
+/// in-flight bounce; `pin_zoom_step` then zeroes pan) or when phase-1 duration <= 0.
 fn pin_zoom_bounce(input: &PinZoomInputs, drawn: f32, elapsed: f32) -> f32 {
     let move_duration = pin_zoom_bounce_seconds();
     if move_duration <= 0.0 {
@@ -850,10 +716,8 @@ fn pin_zoom_bounce(input: &PinZoomInputs, drawn: f32, elapsed: f32) -> f32 {
         && input.zoom.toward <= cap
         && drawn - cap <= last;
 
-    // And a swing worth taking, which is a swing an eye could see: a picture sitting in the middle of its
-    // window has no offset to give up, and one a hair off the middle has a hair's swing — neither is a
-    // movement, and neither is worth the loop's frame cadence (see `PIN_ZOOM_SETTLED_PIXELS` for what a
-    // hair is worth, and `pin_zoom_bounce_power` for how much of an offset a swing moves).
+    // A swing is worth the frame cadence only if visible: `max(|pan|) * (1 + power)` is the full
+    // travel from home through overshoot (`bounce_swing` peaks at `-power * pan`).
     let swung = input.zoom.pan.0.abs().max(input.zoom.pan.1.abs()) * (1.0 + power);
 
     if crossing && swung > PIN_ZOOM_BOUNCE_LEAST_PIXELS {
@@ -863,20 +727,18 @@ fn pin_zoom_bounce(input: &PinZoomInputs, drawn: f32, elapsed: f32) -> f32 {
     }
 }
 
-/// The view of a pinned picture the wheel is the owner of, or nothing at all where it is not this pin's
-/// to take.
-///
-/// Three of the four refusals are here and the fourth is the pin's existence itself: a pin whose media
-/// is a kind the wheel does not zoom has no view, a pin put away as a bubble has no window on the screen
-/// to point at or to draw, and a pin whose box is under a hand already is a *drag* rather than a zoom — a
-/// wheel notch landing in the middle of one would be two answers to the same question.
+/// The zoom view if the wheel may take this pin: `pin.zoom` filtered by
+/// `!collapsed && dragging.is_none()`. Refusals: kind not zoomable (`pin.zoom` is `None`), collapsed bubble
+/// (`pin.collapsed`), any active drag (`pin.dragging`: a notch mid-drag would be a second answer),
+/// and no pin up (callers ask `pin_state` / `pin()`).
 pub(super) fn pin_zoom_view(pin: &PinnedPreview) -> Option<PinZoom> {
     pin.zoom
         .filter(|_| !pin.collapsed && pin.dragging.is_none())
 }
 
-/// Everything a notch is decided from, read out of the pin in one look — or nothing at all where the
-/// wheel is not this pin's to take (see `pin_zoom_view`).
+/// Snapshot the inputs for one zoom decision from the standing pin, or `None` when no pin or
+/// `pin_zoom_view` refuses. Reads `work_area_at` at the middle of `pin.window_box()` so a window
+/// straddling two displays takes the work area of the display under its middle.
 fn pin_zoom_inputs() -> Option<PinZoomInputs> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
@@ -888,36 +750,31 @@ fn pin_zoom_inputs() -> Option<PinZoomInputs> {
         zoom,
         dpi: pin.dpi,
         room: work_area_at((window.0 + window.2) / 2, (window.1 + window.3) / 2),
-        // The point the travel is anchored on, which is the one the wheel last read and not where the
-        // pointer is now: a picture anchored afresh on every frame is a picture that follows a hand
-        // moving the mouse while the wheel is turning (see `PinZoom::anchor`).
+        // CONTRACT: the anchor captured at the last notch (`PinZoom::anchor`), not the live cursor,
+        // so the picture cannot follow mouse movement while the wheel turns.
         pointer: zoom.anchor,
     })
 }
 
-/// Whether a pinned picture's travel is still going, which is what the loop keeps the frame cadence
-/// for: a travel takes its frames at the frame cadence or it is a jump (see
-/// `wait_before_the_next_tick`).
+/// Whether the pin's zoom is still animating (`travelling()`): the loop keeps the frame cadence
+/// while true (`event_loop.rs` -> `wait_before_the_next_tick`).
 ///
-/// What it asks is the same question `pin_zoom_inputs` asks and nothing else, so that a travel the loop
-/// could not take a frame of is not a travel it keeps the cadence for: a pin with a drag under its hand
-/// is a pin the wheel has given over to the hand, and a loop waking sixty times a second for one is a
-/// loop waking for nothing. The room the display has is deliberately not read for it, since a travel
-/// being in flight is not a question about the desk.
+/// Asks the same gate as `pin_zoom_inputs` (no `work_area_at`/window call): a collapsed or dragging
+/// pin reports false, so the loop does not wake for a travel it could not step.
 pub(super) fn pin_zoom_in_flight() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().and_then(pin_zoom_view))
         .is_some_and(|zoom| zoom.travelling())
 }
 
-/// The box a pinned picture is drawn in when it is *larger than its window* — or nothing where there
-/// is no picture the wheel zooms, and nothing where the picture is the size of its window.
+/// Relayout box `(0, 0, drawn_w, drawn_h)` when the rounded drawn size exceeds the media box in
+/// either axis, else `None` (only the extents are used by `relayout_pinned_media`). `Some` only
+/// when `pin.zoom` exists and the picture overhangs its window; a picture at its window size needs
+/// no re-decode.
 ///
-/// It is what the loop asks for when the wheel has stopped: a picture drawn larger than its window is
-/// a frame the window is holding scaled up, and the file itself is what it is owed. A picture that
-/// fills its window is the whole of that question already — there is nothing a decode of another size
-/// could add to it — so the box is nothing for one, and the loop asks nothing of the file for every pin
-/// of every picture that has never been zoomed (see `relayout_pinned_media`).
+/// Used by `event_loop.rs` once `pin_zoom_in_flight()` is false, to call
+/// `relayout_pinned_media(.., PinRelayoutRoad::Zoom)` at the settled size (sharp re-decode of a
+/// scaled-up frame).
 pub(super) fn pin_zoom_oversize_box() -> Option<ScreenRegion> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
@@ -927,32 +784,29 @@ pub(super) fn pin_zoom_oversize_box() -> Option<ScreenRegion> {
     (drawn_width > width || drawn_height > height).then_some((0, 0, drawn_width, drawn_height))
 }
 
-/// Aim a pinned picture at the size a wheel's notches ask for, from the hook's own count.
+/// Record the wheel's ask on the standing pin: writes `PinZoom::toward` and `PinZoom::anchor`
+/// (from `cursor_screen_point`), reseats `centre` when the view was settled, and leaves `drawn`
+/// untouched — the travel frames belong to `step_pin_zoom` on the loop tick.
 ///
-/// The picture is left exactly where it is: what is written down is where it is *going*, and the frames
-/// that take it there are the loop's (see `step_pin_zoom`). That is the whole of why a notch is cheap
-/// enough to be counted on a hook every wheel message on the desktop waits for — it is one number
-/// written under one lock — and it is what lets a hand turning the wheel twice as fast come out twice as
-/// far in, since a notch taken mid-travel moves the size the last one was already going to rather than
-/// the size the picture happens to be passing (see `pin_zoom_toward`).
+/// Runs on the preview loop after `take_pin_zoom_delta` (`event_loop.rs`); the low-level hook only
+/// atomically adds the raw wheel delta (`src/shell/wheel_input.rs::wheel_hook_proc`). Accumulating
+/// on `toward` lets a fast wheel land where a slow one would (`pin_zoom_toward`).
 pub(super) fn aim_pin_zoom(notches: f32) {
     let Some(input) = pin_zoom_inputs() else {
         return;
     };
-    // What the notches ask for, as if the picture landed there at once: the plan is that landed view, so
-    // the size it is drawn at in it is the size the travel below is aimed at — and the box and the pan it
-    // carries are where the travel is going rather than where it is (see `pin_zoom_step`).
+    // Landed plan for this turn (`pin_zoom_after`): only its target `toward` is kept; the plan's
+    // box/pan are where the travel is headed and are not written (`pin_zoom_step` recomputes them).
     let Some(plan) = pin_zoom_after(&input, notches, &DESKTOPS) else {
         return;
     };
     let toward = plan.zoom.toward;
     let (content, zoom) = (input.content, input.zoom);
 
-    // The reading and the write are one lock and one step, as they are for a resize: a walk taken
-    // between the two has put another file in the window, and a size decided from the file that was
-    // there is not the size this one wants (see `reset_pinned_size`). The tick that answers such a walk
-    // is already queued, so the right answer here is to leave it to that rather than to write over the
-    // top of it — which is a decision not to write, so it is made beside the write.
+    // INVARIANT: compare-and-write under one `pin_state` lock: skip if a walk/reset/other box road
+    // changed `pin.content` or `pin.zoom` since the snapshot — that road's tick lays out its own
+    // box (`reset_pinned_size` uses the same guard). Skipping rather than writing over it is the
+    // decision, so it is made beside the write.
     pin_state().and_then(|mut pinned| {
         let pin = pinned.pin_mut()?;
         if pin.content != content || pin.zoom != Some(zoom) {
@@ -960,46 +814,38 @@ pub(super) fn aim_pin_zoom(notches: f32) {
         }
 
         let view = pin.zoom.as_mut()?;
-        // A notch on a box that is not on its way anywhere is a notch on the box the hand is looking
-        // at, and that box's own middle is where the window grows from (see `PinZoom::centre`). A box
-        // mid-travel already carries the one centre its travel is placed about, and the wheel turning
-        // again is the same travel aimed at a new size: taking the centre off the box under it would
-        // put the second notch's start half a pixel beside the first's, which is the shake.
+        // Not travelling: seat the centre on the box the hand is looking at (`PinZoom::centre`).
+        // Mid-travel: keep the travel's centre; re-deriving it from the placed box would shift the
+        // next notch's start half a pixel (the shake).
         if !view.travelling() {
             view.reseat(content);
         }
         view.toward = toward;
-        // The point this travel is anchored on: read from the pointer once, here, and kept for every
-        // frame of the travel rather than re-read by each of them.
+        // Capture the anchor once per notch; every travel frame reuses `zoom.anchor`.
         view.anchor = cursor_screen_point();
         Some(())
     });
 }
 
-/// Carry a pinned picture's travel one frame further on and draw it where it has got to.
+/// Advance the pin's zoom travel one frame and repaint where it landed.
 ///
-/// It is the loop's road and not the window procedure's, because the clock a travel is measured by is
-/// the loop's: a release is written in seconds, and the loop is the one thing here that knows how long
-/// its own last tick was (see `PIN_ZOOM_LONGEST_FRAME`).
+/// SAFETY: preview-loop thread only (takes `pin_state`, calls `render_pinned_preview_at`);
+/// `elapsed` = seconds since the previous tick (`event_loop.rs` resets its clock every tick, not
+/// only while travelling).
 ///
-/// The frame, its place and the window's size go to `UpdateLayeredWindow` in one call, exactly as the
-/// drag of an edge does it: a window sized first and painted after is a moment in which the surface
-/// holds the old box and the window the new one, which an eye reads as the picture jumping (see
-/// `apply_pin_drag`).
+/// WHY loop-side: the release is measured in seconds and only the loop knows its own tick length
+/// (`PIN_ZOOM_LONGEST_FRAME`). `render_pinned_preview_at(pinned_window(), x, y)` places, sizes and
+/// paints in one `UpdateLayeredWindow` (sizing then painting separately shows the old surface in
+/// the new box, same reason as `apply_pin_drag`).
 ///
-/// **The window is the pin's own**, asked here rather than carried down from the loop: the loop's own
-/// handle is the hover's window, and a picture pin has put that one down and stands in a window of its
-/// own. A frame painted into the hover's window was never on the screen at all, so what a travel showed
-/// was the tick's restore, once per tick, by the one road there is for a pin the user cannot see — and
-/// that road moves the window to the box the pin's state holds before it draws anything into it (see
-/// `real_pin_window_at`), so each frame of a travel was the frame before it stretched into the box the
-/// frame after it was drawn for, and only then replaced by a re-composite of the media at that box. The
-/// wheel's own frame never arrived (see `the_pin_window_is_down`).
+/// WHY `pinned_window()` and not a handle from the loop: loop messages carry the hover's window,
+/// which an own-window pin has put down; painting into it never reaches the screen and the tick
+/// restore would stretch each frame into the next box (`real_pin_window_at`,
+/// `the_pin_window_is_down`).
 ///
-/// Nothing is answered about whether the travel has ended: what a caller does with a size a picture has
-/// settled at — laying the file out again for it — is asked of the size itself and not of the moment it
-/// stopped, so that a travel ended by a hand taking the picture is owed the same frame as one that ran
-/// its course (see `pin_zoom_oversize_box`).
+/// CONTRACT: returns `()`; settlement is detected by asking the state (`pin_zoom_in_flight`,
+/// `pin_zoom_oversize_box`), so a travel ended by a hand is relaid out the same as one that ran
+/// its course.
 pub(super) unsafe fn step_pin_zoom(elapsed: f32) {
     let Some(input) = pin_zoom_inputs() else {
         return;
@@ -1012,21 +858,20 @@ pub(super) unsafe fn step_pin_zoom(elapsed: f32) {
     let written = pin_state()
         .and_then(|mut pinned| {
             let pin = pinned.pin_mut()?;
+            // INVARIANT: compare-and-write under one `pin_state` lock: skip if the pin changed
+            // since `pin_zoom_inputs` (walk/reset/other box road), leaving the frame to that road's
+            // tick.
             if pin.content != input.content || pin.zoom != Some(input.zoom) {
                 return None;
             }
 
-            // A window the wheel has taken hold of has given up whatever maximize it was carrying,
-            // for the reason a dragged one has: a maximize is the button's own arrangement of the box,
-            // and this is another one (see `pin_restore_box`).
+            // Any box change drops a carried maximize (`pin_restore_box` returns `Some` only when
+            // the box did not change): the wheel's arrangement replaces the button's.
             pin.restore = pin_restore_box(pin.restore, pin.content, plan.content);
-            // **A zoom that sizes the window is a resize of it, as a pulled edge is.** While the
-            // picture is under the cap the window is the picture, so a travel through that stretch
-            // leaves the window at this frame's size — and the files that follow are fitted into
-            // that size rather than back into the scaling settings', exactly as a drag's are (see
-            // `PinnedPreview::bound` and `apply_pin_drag`). Past the cap the window stands still
-            // while the picture grows inside it: this frame's box is then the box already there,
-            // nothing is written, and a size the wheel never gave the window is no bound either.
+            // A zoom that changes the window is a resize (same bound rule as `apply_pin_drag`):
+            // while under the cap the window is the picture, so the longest side of this frame's box
+            // becomes `PinnedPreview::bound` for later files. Past the cap `plan.content` keeps the
+            // same size, so nothing is written.
             if region_size(plan.content) != region_size(pin.content) {
                 pin.bound = Some(
                     (plan.content.2 - plan.content.0)
@@ -1040,26 +885,28 @@ pub(super) unsafe fn step_pin_zoom(elapsed: f32) {
         })
         .is_some();
 
+    // ORDER: the `pin_state` guard is dropped at the end of the `let` above before
+    // `render_pinned_preview_at` (never paint Win32 while holding `PIN_STATE`).
     if written {
         render_pinned_preview_at(pinned_window(), plan.content.0, plan.content.1);
     }
 }
 
-/// Put a pinned picture back to filling its window, for the kinds the wheel zooms and nothing at all
-/// for any other.
-///
-/// It is what every road that lays a box out again owes: a walk to another file, a maximize or a
-/// restore, the re-centre a double-click asks for, and an edge dragged to a new size are each a box
-/// chosen for the whole of a window rather than for a picture inside one, and a picture left zoomed
-/// into a box of another size is a picture hanging off it.
+/// Reset a zoomable pin's view to filling its current `content` (`PinZoom::filling`); no-op when
+/// `pin.zoom` is `None`.
+/// Called by every whole-window box road in `pin_geometry.rs` (`replace_pinned_window`,
+/// `toggle_pin_maximized`, `reset_pinned_size`, `apply_pin_drag` Resize, `centre_pinned_window`,
+/// `carry_pinned_window_to_the_display_beside_with`); a take-up/swap builds `PinZoom::filling`
+/// directly (`pin_install.rs::take_up_pinned_window_with_facts`).
 pub(super) fn reset_pin_zoom(pin: &mut PinnedPreview) {
     if pin.zoom.is_some() {
         pin.zoom = Some(PinZoom::filling(pin.content));
     }
 }
 
-/// The size a drawn picture is whole pixels at: what a paint, a crop and a pan's own limit are all
-/// asked for, and not what the arithmetic walks (see `PinZoom::drawn`).
+/// Whole-pixel drawn size: each axis `round().max(1.0)` as `i32`. Used by `fills` (with 1 px
+/// tolerance), `picture_box` and `drawn_size`; the travel arithmetic itself walks `PinZoom::drawn`
+/// in floats.
 fn drawn_pixels(drawn: (f32, f32)) -> (i32, i32) {
     (
         drawn.0.round().max(1.0) as i32,
@@ -1067,20 +914,14 @@ fn drawn_pixels(drawn: (f32, f32)) -> (i32, i32) {
     )
 }
 
-/// Whether a picture drawn at `drawn`, with `bounce` of it still swinging inside the window, *is* the
-/// window `window` wide: the whole band is the picture's, so there is nowhere for a pan to put it and no
-/// overhang for a sampler to reach into.
+/// Whether a picture drawn at `drawn` (bounce clock `bounce`) *is* the window `window` px:
+/// `bounce <= 0.0 && drawn_px <= window + 1` per axis.
 ///
-/// The box a travel places is its ideal rect rounded outward, a pixel wider or narrower than the picture
-/// it holds; a picture within that pixel of its window is its window, so the road a travel takes does not
-/// flip with the rounding.
-///
-/// It is one answer in one place because two callers ask it of the same frame: `pin_zoom_to` gates the
-/// pan on it and `picture_box`/`picture_place` choose the road a frame is drawn by with it. Asked in two
-/// places it was asked two ways — the gate in whole pixels with no tolerance and no bounce, the paint
-/// with both — and a frame could be *carried* for the gate and *filling* for the paint: the pan was
-/// computed, carried in the state, ignored by that frame's paint, and used by the frame after it, where
-/// the picture first overhangs. So an edge of that frame's picture jumped.
+/// CONTRACT: one predicate for both roads: `pin_zoom_to` gates the pan on it (placed box) and
+/// `picture_box`/`picture_place` choose the fill road with it. The +1 px tolerance absorbs the
+/// outward rounding of a placed box (up to 1 px wider/narrower than the picture). `bounce > 0`
+/// never fills so the swung pan keeps being drawn. A gate/paint disagreement would put a pan into
+/// state the paint ignores and land it as a jump on the next overhanging frame.
 fn fills(drawn: (f32, f32), bounce: f32, window: (i32, i32)) -> bool {
     let (width, height) = (window.0.max(1), window.1.max(1));
     let (drawn_width, drawn_height) = drawn_pixels(drawn);
@@ -1088,18 +929,14 @@ fn fills(drawn: (f32, f32), bounce: f32, window: (i32, i32)) -> bool {
     bounce <= 0.0 && drawn_width <= width + 1 && drawn_height <= height + 1
 }
 
-/// The size of a screen region, width first, and never less than one pixel in either direction: a box
-/// with no room in it is a divide waiting to happen on every road this app measures one.
+/// Width/height of a `ScreenRegion`, each at least 1 px (no zero-size boxes downstream).
 pub(super) fn region_size(region: ScreenRegion) -> (i32, i32) {
     ((region.2 - region.0).max(1), (region.3 - region.1).max(1))
 }
 
-/// The middle of a box in the floats a zoom is placed in: where a window that has not been carried is
-/// grown about, and the ideal centre every road that chooses a box for the whole of the window owes the
-/// zoom that follows it (see `PinZoom::centre`).
-///
-/// It is the middle the box's own whole pixels have, halved in the floats rather than in them, so that
-/// an odd width keeps its half pixel: that half is exactly what the placement used to drop.
+/// Middle of a whole-pixel box as `f32` screen px: `(l + r) / 2`, `(t + b) / 2`, summed in `i32`
+/// then halved in `f32` so an odd width keeps its 0.5 px. Seeds and reseats `PinZoom::centre`; never
+/// truncate it to an integer.
 pub(super) fn centred_on(content: ScreenRegion) -> (f32, f32) {
     (
         (content.0 + content.2) as f32 / 2.0,

@@ -1,14 +1,12 @@
-//! The layered surfaces a preview is painted onto: the two windows of somebody else's memory a
-//! frame is written into, and the device contexts they are read back through.
+//! Reusable layered-window DIB surfaces (`LayeredSurface`) and pixel capture (`screen_pixels`,
+//! `print_window_pixels`) for preview layers. INVARIANT: every cache here is `thread_local!`
+//! (preview thread only); `DibSurface` is `src/text/text_paint.rs::DibSurface`.
 
 use super::*;
 
-/// Give back every layered-window and scratch surface this thread keeps between paints.
-///
-/// Called only once nothing of this app's is on screen: every paint builds the surface it wants
-/// lazily (see `ensure_layered_surface`, and the `DibSurface` the strips paint into), so an
-/// empty set is rebuilt by the next preview that lands. Nothing is taken from a window that is
-/// still showing, because the surfaces are the pixels it is drawn from.
+/// Drop every layered-window and scratch surface this thread keeps between paints.
+/// CONTRACT: preview-thread only, called only when nothing of this app's is on screen (guard in
+/// `src/ui/preview_window.rs::release_idle_surfaces`, the only caller); a borrowed cell is skipped.
 pub(super) fn release_layered_surfaces() {
     LAYERED_SURFACES.with(|cell| {
         if let Ok(mut surfaces) = cell.try_borrow_mut() {
@@ -42,12 +40,14 @@ pub(super) fn release_layered_surfaces() {
     release_surface!(FIND_SURFACE);
 }
 
-/// Reusable layered-window surface: one memory DC with one DIB section selected
-/// into it, replaced only when the preview dimensions change.
+/// Cached layered-window surface: one memory DC with one DIB section selected into it, replaced
+/// when `ensure_layered_surface` is asked for another size.
 ///
-/// A repaint used to create and destroy both objects and allocate a fresh
-/// `width * height * 4` block for every animation frame. The surface belongs to
-/// the preview thread, which owns the window and every repaint.
+/// UNIT: top-down 32-bit `BI_RGB` DIB (`biHeight = -height`), `width * height * 4` bytes, B,G,R,A.
+///
+/// INVARIANT: `bits`/`mem_dc` valid until resize, eviction, `forget_layered_surface` or
+/// `release_layered_surfaces`; never hold across ticks. WHY cached: `render_layered_preview_at`
+/// repaints per frame and a fresh DC + DIB would churn a display-sized buffer.
 pub(super) struct LayeredSurface {
     pub(super) mem_dc: HDC,
     pub(super) bitmap: HBITMAP,
@@ -59,6 +59,8 @@ pub(super) struct LayeredSurface {
 
 impl Drop for LayeredSurface {
     fn drop(&mut self) {
+        // SAFETY: `mem_dc`/`bitmap`/`old_bitmap` come from `ensure_layered_surface` (or a failed
+        // `SelectObject`); restore the DC's previous bitmap if any, then delete DIB and DC.
         unsafe {
             if !self.old_bitmap.0.is_null() {
                 let _ = SelectObject(self.mem_dc, self.old_bitmap);
@@ -70,85 +72,50 @@ impl Drop for LayeredSurface {
 }
 
 thread_local! {
-    /// The surfaces this thread paints layered windows on, one per window and kept between
-    /// repaints. The windows at most are six, and all of them are painted by the preview
-    /// thread: the preview — which is the pinned window while a pin is up — the round bubble a
-    /// collapsed pin leaves, the window of the card's own over the screen, and the three strips a
-    /// hosted film's pin carries over its film — the caption's, the transport's, and the volume
-    /// popup's while it is open (see `pin_chrome_strips`). A surface rebuilt per repaint would be a
-    /// display's worth of pixels allocated for every frame of a video.
+    /// Per-thread cache of layered surfaces keyed by window handle (`isize`), kept between repaints
+    /// and capped at `LAYERED_SURFACE_WINDOWS` by `ensure_layered_surface` (oldest evicted). Users:
+    /// preview/pin window, hover chrome bar, bubble, menu window, info panel, four strips, caption
+    /// and tooltip popups. WHY: avoids a display-sized `width * height * 4` allocation per frame.
     pub(super) static LAYERED_SURFACES: RefCell<Vec<(isize, LayeredSurface)>> = const { RefCell::new(Vec::new()) };
-    /// Mutable box for the corner spinner: the small piece of a frame the arc is drawn into
-    /// and then composed back over the frame's own pixels, so that drawing the spinner costs
-    /// a copy of the box rather than a copy of the frame — which at the size of a display is
-    /// the difference between a few kilobytes and thirty megabytes, every eighty milliseconds
-    /// (see `render_layered_preview_at`).
+    /// Reusable pixel box for the streaming spinner (bottom-right corner):
+    /// `render_layered_preview_at` copies only `spinner_overlay_box`, draws the arc there, and
+    /// composites it back. WHY: a KB-sized copy instead of a ~33 MB 4K frame copy every 83 ms
+    /// (`event_loop.rs`).
     pub(super) static OVERLAY_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    /// The membrane a pinned window's caption is painted on: the strip is drawn by
-    /// `pin_chrome`, which is GDI's business, into a surface of its own and copied onto the
-    /// window's, which is this module's. It is kept between paints for the reason the windows'
-    /// surfaces are — a pinned video repaints sixty times a second.
+    /// Caption strip's `DibSurface`: `pin_chrome` paints the caption (GDI text),
+    /// `pin_chrome_strips.rs::paint_a_strip` copies it into the strip's (or caption popup's) layer.
     pub(super) static CHROME_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a pinned window's transport bar is painted on, kept for the reason the
-    /// caption's is: a pinned video repaints while it plays, and the two strips are painted one
-    /// after the other — so they cannot share one surface without one of them being rebuilt.
+    /// Transport strip's `DibSurface`, kept like `CHROME_SURFACE`. Separate because caption and
+    /// transport are painted in turn; one shared surface would be rebuilt for each.
     pub(super) static TRANSPORT_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a pinned window's volume popup is painted on, for the reason the caption's and
-    /// the transport's are: it is carried by a strip of its own over a hosted film, and it is only
-    /// the popup's footprint rather than the whole window. It is cleared before each use, because
-    /// what is carried off it is the popup on a transparency the strip shows through.
+    /// Volume popup's `DibSurface`, popup-footprint sized and carried by the volume strip; cleared
+    /// to zero before each paint because `paint_volume_popup` blends onto transparency (`paint.rs`).
     pub(super) static VOLUME_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-/// The membrane a pinned picture's FPS popup is painted on, for the reason the volume panel's is —
-/// and because its figure is written through GDI, which needs a device context of its own.
-///
-/// The pace's panel is painted where the volume panel's is: over a band of whatever draws the
-/// picture, so it rides in a strip of its own exactly as the volume panel does (see
-/// `pin_chrome_strips` and `VOLUME_SURFACE`).
-pub(super) static FPS_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a caption's tooltip is written on. It is the size of the tooltip's panel
-    /// rather than of the window, because a name is measured and drawn through GDI and needs a
-    /// device context of its own, and a panel is a few hundred pixels where a window can be a
-    /// display's. It is kept between paints for the reason the surfaces above are: a pinned
-    /// video repaints sixty times a second, and a name is up for as long as a pointer rests on
-    /// a button.
-    ///
-    /// It is cleared before each use, because what is carried off it is decided by the alpha
-    /// byte GDI leaves behind — a run's box is sealed opaque and the rest of the surface is
-    /// nothing, and a name from the last frame left opaque on this one would be a second name
-    /// drawn over the first.
+    /// FPS popup's `DibSurface` (same geometry/carry as `VOLUME_SURFACE`), cleared to zero before
+    /// each paint; the pace number is GDI text (`pin_chrome::paint_fps_popup_text`).
+    pub(super) static FPS_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
+    /// In-surface caption tooltip's `DibSurface`, panel-sized for GDI text. Cleared to zero before
+    /// each use: `pin_chrome::paint_tooltip` carries non-zero-alpha pixels only (no stale ghosting).
     pub(super) static TOOLTIP_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a card's menu is written on, for the reason the tooltip's is: the
-    /// rows' labels are measured and drawn through GDI, which needs a device context of
-    /// its own, and it is the size of the menu's panel for that reason rather than of the
-    /// window it floats in. It is kept between paints for the reason the surfaces above are,
-    /// and cleared before each use for the reason the tooltip's is.
+    /// Bubble menu's `DibSurface`: panel-sized, GDI row labels need a DC. Cleared to zero before
+    /// each use (`pin_bubble.rs`), same reason as `TOOLTIP_SURFACE`.
     pub(super) static MENU_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane the card's menu is written on in the window of its own over the screen, for
-    /// the reason the tooltip's membrane is. It is the menu window's rather than the card's
-    /// (`MENU_SURFACE`) because the two windows are painted in turn, and a surface rebuilt for
-    /// each of them is one made and thrown away on every repaint of either. It is cleared
-    /// before each use, for the reason the tooltip's is.
+    /// `pin_menu_window`'s `DibSurface`, separate from `MENU_SURFACE` because bubble and menu window
+    /// paint in turn; cleared to zero before each use (`pin_menu_window.rs`).
     pub(super) static MENU_WINDOW_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// The membrane a pinned page's find bar is written on, for the reason the tooltip's is: its
-    /// query, its count and its two switch names are measured and drawn through GDI, which needs a
-    /// device context of its own. It is the card's own size rather than the window's, because the card
-    /// is all that is carried off it, and it is cleared before each use for the reason the tooltip's
-    /// is.
+    /// Find bar's `DibSurface`, sized by `pin_chrome::find_bar_surface_size` (card + tooltip row),
+    /// GDI text; cleared to zero before each use because `paint_find_bar` carries non-zero alpha
+    /// (`paint.rs`).
     pub(super) static FIND_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
 }
 
-/// The pixels the desktop is showing in a screen rectangle, or nothing where there is no picture to
-/// take.
-///
-/// It is read off the desktop with `BitBlt` rather than asked of a window for the frame it last
-/// presented, and the reason is what is being taken: a picture the user is looking at is read where it
-/// is. A window that draws through D3D — which FFmpeg's player does whenever the decoder is
-/// hardware-accelerated, which a page's own window does, and which a layered window like a preview does
-/// whatever it holds — answers an ask for that frame with a black rectangle or with nothing, and that is
-/// the one thing a picture of a pin cannot be (see `take_the_pin_picture`).
-///
-/// GDI writes colour and not alpha, since the desktop has nothing behind it to be transparent over: a
-/// caller that composites these pixels premultiplied has to fill it in.
+/// Pixels the composed desktop shows in screen rectangle `area`, or `None` when empty, DIB creation
+/// fails, or `BitBlt` fails.
+/// UNIT: `area` in screen px (`GetDC(NULL)`); returns top-down 32-bit BGRA `(pixels, width, height)`,
+/// `width * height * 4` bytes.
+/// WHY desktop `BitBlt`: `src/ui/preview_window/still_probe.rs::the_pin_is_lit` measures what the
+/// user sees; D3D/WebView2/layered windows answer a window capture black or empty.
+/// GOTCHA: GDI writes colour only; alpha is not opacity — premultiplied callers must fill it in.
 pub(super) fn screen_pixels(area: RECT) -> Option<(Vec<u8>, u32, u32)> {
     let width = (area.right - area.left).max(0) as u32;
     let height = (area.bottom - area.top).max(0) as u32;
@@ -158,8 +125,9 @@ pub(super) fn screen_pixels(area: RECT) -> Option<(Vec<u8>, u32, u32)> {
 
     let surface = DibSurface::create(width, height)?;
 
-    // SAFETY: the surface is this call's own, of `width` by `height` pixels, and the screen DC is
-    // released on the way out of the block whatever `BitBlt` answers.
+    // SAFETY: `surface` is this call's own `width` x `height` DIB (`bits()` valid for
+    // `width * height * 4` bytes); the screen DC is released before return whatever `BitBlt`
+    // answers.
     unsafe {
         let screen = windows::Win32::Graphics::Gdi::GetDC(HWND(std::ptr::null_mut()));
         let copied = windows::Win32::Graphics::Gdi::BitBlt(
@@ -175,7 +143,7 @@ pub(super) fn screen_pixels(area: RECT) -> Option<(Vec<u8>, u32, u32)> {
         )
         .is_ok();
         let _ = windows::Win32::Graphics::Gdi::ReleaseDC(HWND(std::ptr::null_mut()), screen);
-        // GDI batches its calls and what is read next is not a GDI call.
+        // ORDER: flush batched GDI (`BitBlt`) before reading the DIB bits, which is not a GDI call.
         let _ = GdiFlush();
 
         if !copied {
@@ -189,14 +157,21 @@ pub(super) fn screen_pixels(area: RECT) -> Option<(Vec<u8>, u32, u32)> {
     }
 }
 
-/// How many windows keep a surface of their own: the preview — pinned or not — the bubble,
-/// the card's menu, the three strips a hosted film's pin carries over it, and the hover
-/// preview's chrome bar.
+/// Cap on `LAYERED_SURFACES` entries: adding a new window's surface evicts the oldest entry (FIFO
+/// on insertion, see `ensure_layered_surface`). More than 7 distinct windows can request one
+/// (preview/pin window, hover chrome bar, bubble, menu window, info panel, four strips, popups), so
+/// an evicted window's surface is dropped and rebuilt on its next paint.
 pub(super) const LAYERED_SURFACE_WINDOWS: usize = 7;
 
-/// DIB bits for a `width` x `height` frame in one window's own surface, reusing what
-/// that window already has when the size is unchanged. `None` means the surface could
-/// not be created and the frame is skipped, as a failed `CreateDIBSection` did before.
+/// DIB bits for a `width` x `height` frame in the cached `LayeredSurface` for `window`, reused
+/// when the size is unchanged.
+/// CONTRACT: `None` when DC/DIB creation or the bit pointer fails (handles released); callers skip
+/// the frame. A size change drops the old surface for `window`; at `LAYERED_SURFACE_WINDOWS` the
+/// oldest entry is evicted first (FIFO on insertion; same-size hits do not reorder, not LRU).
+///
+/// UNIT: top-down 32-bit `BI_RGB`, `width * height * 4` bytes, B,G,R,A; bitmap stays selected in
+/// `mem_dc` for `UpdateLayeredWindow` (`layered_surface_dc`). Returned pointer dies at next resize,
+/// eviction, `forget_layered_surface` or `release_layered_surfaces`.
 pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> Option<*mut u8> {
     LAYERED_SURFACES.with(|cell| {
         let mut surfaces = cell.borrow_mut();
@@ -207,8 +182,7 @@ pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> 
             }
         }
 
-        // Dropping the previous surface releases its DC and bitmap — this window's only,
-        // since the surface of the other one is left where it is.
+        // Drop this window's previous surface (frees its DC/bitmap); other windows' entries stay.
         surfaces.retain(|(key, _)| *key != window);
         while surfaces.len() >= LAYERED_SURFACE_WINDOWS {
             surfaces.remove(0);
@@ -231,6 +205,9 @@ pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> 
             bmiColors: [Default::default()],
         };
 
+        // SAFETY: handles are created in this block (`CreateCompatibleDC`, `CreateDIBSection`) and
+        // owned by the `LayeredSurface` pushed below; `Drop` frees them. `CreateDIBSection` writes
+        // the bit pointer to `bits`, and `SelectObject` keeps the bitmap selected in `mem_dc`.
         unsafe {
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.0.is_null() {
@@ -250,8 +227,8 @@ pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> 
                 return None;
             }
 
-            // Kept selected for the surface's lifetime: `UpdateLayeredWindow`
-            // reads the bitmap through this DC.
+            // GOTCHA: keep the bitmap selected for the surface's lifetime;
+            // `UpdateLayeredWindow` reads it through `mem_dc`.
             let old_bitmap = SelectObject(mem_dc, bitmap);
 
             surfaces.push((
@@ -271,8 +248,8 @@ pub(super) fn ensure_layered_surface(window: isize, width: u32, height: u32) -> 
     })
 }
 
-/// Forget the layered surface kept for one window: the window has been destroyed, and a surface
-/// keyed by a handle that no longer names a window is memory kept for a window nothing paints.
+/// Drop the cached layered surface for `window` (destroyed/retired handle), freeing its DC and DIB
+/// before the handle is reused. GOTCHA: skips a currently borrowed cell (`try_borrow_mut`).
 pub(super) fn forget_layered_surface(window: isize) {
     LAYERED_SURFACES.with(|cell| {
         if let Ok(mut surfaces) = cell.try_borrow_mut() {
@@ -281,8 +258,8 @@ pub(super) fn forget_layered_surface(window: isize) {
     });
 }
 
-/// The memory DC of the surface this thread last ensured for a window, which is what
-/// `UpdateLayeredWindow` reads the bits through.
+/// Memory DC of the cached `LayeredSurface` for `window`, or `None` when no entry exists. It is
+/// the DC whose selected bitmap `UpdateLayeredWindow` reads (`ensure_layered_surface`).
 pub(super) fn layered_surface_dc(window: isize) -> Option<HDC> {
     LAYERED_SURFACES.with(|cell| {
         cell.borrow()
@@ -292,7 +269,9 @@ pub(super) fn layered_surface_dc(window: isize) -> Option<HDC> {
     })
 }
 
-/// Copy our own in-memory BGRA layered surface for `window`, never reading the desktop DC.
+/// Copy cached layered-surface pixels for `window` out of this process's DIB (never the desktop DC).
+/// UNIT: BGRA, top-down, `width * height * 4` bytes; `None` if no entry, zero size or null bits.
+/// Caller: `src/ui/preview_window/pin_taskbar_mirror.rs::capture_window_pixels`.
 pub(super) fn layered_surface_pixels(window: isize) -> Option<(Vec<u8>, u32, u32)> {
     LAYERED_SURFACES.with(|cell| {
         let surfaces = cell.borrow();
@@ -301,14 +280,19 @@ pub(super) fn layered_surface_pixels(window: isize) -> Option<(Vec<u8>, u32, u32
             return None;
         }
         let len = surface.width as usize * surface.height as usize * 4;
-        // SAFETY: `surface.bits` is valid for `width * height * 4` bytes while borrowed.
+        // SAFETY: `surface.bits` is valid for `width * height * 4` bytes for as long as the
+        // `RefCell` borrow and the cached surface live.
         let pixels = unsafe { std::slice::from_raw_parts(surface.bits, len) }.to_vec();
         Some((pixels, surface.width, surface.height))
     })
 }
 
-/// Per-window offscreen capture via `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`.
-/// Ignores overlapping windows (unlike `GetDC(NULL)` desktop `BitBlt`).
+/// Per-window offscreen capture of the client area into `(pixels, width, height)`; overlapping
+/// windows never appear (unlike desktop `BitBlt` in `screen_pixels`). Tries
+/// `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`, then `PW_RENDERFULLCONTENT` alone; `None`
+/// on zero-size client rect, DIB failure, or both failing.
+/// UNIT: `GetClientRect` px; top-down 32-bit BGRA, `width * height * 4` bytes. Callers:
+/// `src/ui/preview_window/pin_taskbar_mirror.rs::capture_window_pixels`.
 pub(super) fn print_window_pixels(hwnd: HWND) -> Option<(Vec<u8>, u32, u32)> {
     const PW_CLIENTONLY: u32 = 0x1;
     const PW_RENDERFULLCONTENT: u32 = 0x2;
@@ -327,7 +311,9 @@ pub(super) fn print_window_pixels(hwnd: HWND) -> Option<(Vec<u8>, u32, u32)> {
     }
 
     let surface = DibSurface::create(width, height)?;
-    // SAFETY: `surface.dc` is our own DIB section DC of `width * height` pixels.
+    // SAFETY: `surface.dc` is this call's own DIB section DC of `width * height` pixels;
+    // `PrintWindow` writes into it, and `GdiFlush` makes those writes visible to the non-GDI
+    // `surface.bits()` read below.
     unsafe {
         let ok = PrintWindow(hwnd, surface.dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT).as_bool()
             || PrintWindow(hwnd, surface.dc, PW_RENDERFULLCONTENT).as_bool();

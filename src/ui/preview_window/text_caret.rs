@@ -1,71 +1,52 @@
-//! The caret a pinned page of text holds, and the keys that move it.
+//! Caret state and key handling for a pinned text page (read-only; the file is never modified).
 //!
-//! **The page is a document, not a scroll box.** A reader's `↑`/`↓` move a caret a line at a time
-//! and keep the column they were in over the short lines in between, `←`/`→` cross a line end the way
-//! an editor's do, `Ctrl` and an arrow take a word by the page's own run rule, `Home`/`End` are the
-//! line's two ends and `Ctrl`+`Home`/`Ctrl`+`End` the document's, and `PgUp`/`PgDn` are a screenful
-//! (see `text_preview::moved`). `Shift` with any of them grows a selection instead of moving the
-//! caret, and a bare move collapses one. The page scrolls **only to keep the caret visible**, which
-//! is what tells this from the page keys the same arrows used to be.
+//! CONTRACT: the page is a document. `↑`/`↓` keep the aimed column across short lines; `←`/`→`
+//! cross line ends; Ctrl+arrow moves by word; Home/End are line ends, Ctrl+Home/End document ends;
+//! PgUp/PgDn are a screenful and keep the column (`src/text/text_preview/caret.rs::moved`).
+//! Shift extends from the selection anchor, a bare move collapses it (`settle`). Scrolling only
+//! keeps the caret visible (`TextPreviewState::scroll_to_show`, 2-line lead).
 //!
-//! **The file on disk is never touched, so nothing here may change the text.** The page is a view of
-//! a file: a typed character, a `Backspace`, a `Delete`, a `Ctrl`+`X` and a `Ctrl`+`V` all change
-//! nothing — deliberately, because a cut that cannot cut is worse than a chord that does nothing,
-//! and a page that accepted a keystroke would be a page that lost it at the next hover. `Ctrl`+`A`
-//! and `Ctrl`+`C` are the page's (they read, they do not write), and a press on the page, a drag, a
-//! double press and `Ctrl`+`F` are untouched (see `text_selection` and `text_find`).
+//! CONTRACT: read-only — typed chars, Backspace, Delete, Ctrl+X/V change nothing (`window_proc`
+//! swallows them); Ctrl+A/C, press/drag/double-press and Ctrl+F belong to `text_selection` /
+//! `text_find`.
 //!
-//! **The page answers the caret's keys only once it has the reader's focus.** A pin is drawn
-//! unfocused, with no caret and no key of the page's: every walk key — `←`/`→`, `↑`/`↓`,
-//! `PgUp`/`PgDn`, `Home`/`End` — steps the folder, exactly as it does over a picture. A press
-//! inside the page's body focuses it, which is the press that already put the caret down or began a
-//! selection; a press on the pin's caption takes the focus away again — its walk, its buttons and the
-//! empty drag area, and nothing else, so the scrollbar, the transport bar, the find bar, an edge, the
-//! menu and the wheel all leave the page focused. **Focus is not the caret**: taking it away clears no
-//! caret, no column and no selection, and only stops the bar being drawn and the keys being answered,
-//! so a page pressed into again comes back where it was left (see `page_has_focus`).
+//! CONTRACT: caret keys and bar need `holds_a_page() && page_has_focus()`. A pin starts unfocused
+//! (`src/ui/preview_window/load.rs::painted_text_media`), so walk keys step the folder via
+//! `pin_command_request`; a body press focuses (`text_selection::begin_text_selection`), a caption
+//! band press unfocuses (`src/ui/preview_window/pin_input.rs` -> `unfocus_page`, the only caller).
+//! Unfocus keeps caret/goal/selection; it only hides the bar and returns keys to the folder walk.
 //!
-//! **A move is queued rather than made where it lands.** The keys arrive in the window procedure, on
-//! the message road, where a document may not be read and a page may not be painted — so the move is
-//! written down and the tick that may take the lock runs it (see `settle`). That is the same road the
-//! find bar's edits take, and for the same reason.
+//! ORDER: `src/ui/preview_window/window_proc.rs::{pinned_key_command, hook_pin_key_command}`
+//! queues `PinCommand`; tick `pin_command_request` -> `command_move` notes a `CaretMove`; `settle`
+//! later same tick resolves moves and scrolls/repaints (same split as `text_find::note`/`settle`).
 
 use super::*;
 
-/// One move a key asked the caret to make, with whether `Shift` was held when it was asked.
-///
-/// The flag travels with the move rather than being read when the move runs, because the key is
-/// pressed at one moment and the tick that answers it is another: a `Shift` let go of in between
-/// would otherwise turn an extending move into a collapsing one.
+/// One queued caret move with the `Shift` state captured at press time.
+/// WHY: `settle` runs later; a Shift released between press and tick must not collapse the move.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct CaretMove {
     pub(super) motion: text_preview::Motion,
     pub(super) extend: bool,
 }
 
-/// What a command pressed on a pinned page asks its caret for, or `None` for one the caret does not
-/// own — a pin that holds no page, a page nobody has pressed into, or a command that is not a move.
-/// Answering `Some(())` is the page taking the key, which is what tells the page's caret from the
-/// folder's walk (see `pin_command_request` and `page_has_focus`).
+/// Maps a `PinCommand` to the caret move it asks for; `Some(())` = the page took the key
+/// (consumed in `src/ui/preview_window/pin_geometry.rs::pin_command_request`), `None` leaves it to
+/// the folder walk / playlist band.
 ///
-/// The table is the reader's own: the four arrows, the two page keys, the two ends, and the two
-/// document ends under `Ctrl`. `Home`/`End` are the *line's* ends and `Ctrl`+`Home`/`Ctrl`+`End` the
-/// document's — the opposite of a browser's page keys and the same as every editor's, because the page
-/// is a document. `PgUp`/`PgDn` are a screenful, and they keep the caret's column, so a page turned
-/// through short lines comes out where a `↓` held down would (see `Motion::ScreenDown`).
+/// CONTRACT: `None` when `!holds_a_page() || !page_has_focus()`, when `visible_lines()` fails
+/// (poisoned lock/no `text_state`), or for non-caret commands. Table: `CaretUp`/`CaretDown` ->
+/// `Up`/`Down`; `Previous`/`Next` -> `Left`/`Right` (Ctrl: `WordLeft`/`WordRight`); `PageTop`/
+/// `PageBottom` -> `LineStart`/`LineEnd` (Ctrl: `DocumentStart`/`DocumentEnd`); `PageBack`/`PageOn`
+/// -> `ScreenUp`/`ScreenDown(visible_lines)`.
 ///
-/// **The command is what the key became, not what the key was.** The pin's keyboard hook swallows
-/// these keys on key-down and hands the loop a command, so `VK_LEFT` arrives here as `Previous` and
-/// `VK_PRIOR` as `PageBack`; the modifiers are the only thing left to ask the keyboard for, and they
-/// are read here rather than at the press because a command carries none (see `Modifiers::polled`
-/// and `CaretMove`).
-///
-/// **Nothing that writes is here.** A letter, a `Backspace`, a `Delete` and the two clipboard chords
-/// that would cut and paste are all absent, and `window_proc` swallows them rather than passing them
-/// on (see the module documentation).
+/// GOTCHA: `PinCommand` is already the mapped key (`VK_LEFT` -> `Previous`, `VK_PRIOR` ->
+/// `PageBack` in `src/ui/preview_window/window_proc.rs::pinned_key_command`), carries no
+/// modifiers, so `text_find::Modifiers::polled` is read here. No editing command exists here (see
+/// module doc).
 pub(super) fn command_move(command: PinCommand) -> Option<()> {
-    // A page nobody has pressed into has no keys of its own: every one of them is the folder's, which
-    // is what `None` here becomes at each of `pin_command_request`'s arms.
+    // Unfocused or no held page -> `None`: `pin_command_request` then answers the command as
+    // the folder walk / playlist band (the page has no keys of its own until focused).
     if !holds_a_page() || !page_has_focus() {
         return None;
     }
@@ -116,7 +97,7 @@ pub(super) fn command_move(command: PinCommand) -> Option<()> {
     Some(())
 }
 
-/// The lines the box the page is drawn in holds, which is what a screenful is.
+/// `TextPreviewState::visible_lines` — screenful step for PgUp/PgDn; `None` if state/lock lost.
 fn visible_lines() -> Option<usize> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -126,8 +107,8 @@ fn visible_lines() -> Option<usize> {
     })
 }
 
-/// Write a move down for the tick to make, the way a find bar's edit is written down (see
-/// `text_find::note`). Nothing is read of the document here: the window procedure may not.
+/// Queues a caret move on `TextPreviewState::pending_caret` for `settle` later in the same tick;
+/// no document read or paint here. Same note-then-settle split as `text_find::note`.
 pub(super) fn note(movement: CaretMove) {
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
@@ -136,19 +117,10 @@ pub(super) fn note(movement: CaretMove) {
     }
 }
 
-/// Whether the pin on screen is holding a page of text, which is what tells a key that is the page's
-/// from one the folder's: a pin holding a page has somewhere for the caret's keys to go, and one
-/// holding anything else has not.
-///
-/// **The page's focus is a second question and this is not it.** A page can be held and unfocused —
-/// every page is, until it is pressed into — and until then its keys are the folder's (see
-/// `page_has_focus`).
-///
-/// **The page on the screen is asked first and the media second, and in that order.** What the last
-/// paint published is the answer to whether the preview is a page (see `TEXT_PREVIEW_HOLDING`), and a
-/// pin whose page is being replaced this tick is still a pin holding one — while a page of text left
-/// in the media by the file before it is a page that is no longer standing, and reading that one
-/// would turn a walk of the folder into a caret move over a document nobody is looking at.
+/// Whether the on-screen pin holds a text page: `TEXT_PREVIEW_HOLDING` (published by
+/// `src/ui/preview_window/pointer.rs::publish_pointer_hold`, cleared by `clear_pointer_hold`) AND
+/// non-empty `text_state.lines`. CONTRACT: focus is separate (`page_has_focus`), `command_move`
+/// needs both. ORDER: flag before lock so non-text pins skip it; `false` on poisoned lock.
 pub(super) fn holds_a_page() -> bool {
     if !TEXT_PREVIEW_HOLDING.load(Ordering::Acquire) {
         return false;
@@ -166,16 +138,10 @@ pub(super) fn holds_a_page() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether the page on screen has the reader's focus, which is what the caret and the caret's keys
-/// are the page's by.
-///
-/// **Asked beside `holds_a_page` rather than folded into it**, because a page can be held and
-/// unfocused: what a key means is the two questions together, and a pin holding no page at all
-/// answers this one whatever it says.
-///
-/// Focus is taken by a press inside the page's body — the same press that puts the caret down or
-/// begins a selection (see `text_selection::begin_text_selection`) — and given up by a press on the
-/// pin's caption (see `unfocus_page`). Nothing else on the pin takes or gives it.
+/// Whether the held text page has keyboard focus (`TextPreviewState::focused`), required with
+/// `holds_a_page` for caret keys/bar. CONTRACT: set only by `text_selection::begin_text_selection`
+/// (body press), cleared only by `unfocus_page` (caption band); new pages start unfocused
+/// (`src/ui/preview_window/load.rs::painted_text_media`). Focus does not clear caret/goal/selection.
 pub(super) fn page_has_focus() -> bool {
     CURRENT_MEDIA
         .lock()
@@ -189,11 +155,9 @@ pub(super) fn page_has_focus() -> bool {
         .unwrap_or(false)
 }
 
-/// Give up the page's focus, which is what a press on the pin's caption asks for.
-///
-/// **Nothing of where the caret stands is cleared**: not the place, not the column a vertical move
-/// aims at, not the selection. Only the drawing of the bar and the answering of the keys stop, so a
-/// page pressed into again comes back exactly where it was left rather than homed.
+/// Caption-band press handler (`src/ui/preview_window/pin_input.rs`, `y < caption.height`, only
+/// caller): clears `TextPreviewState::focused` only — caret, goal, selection and blink phase are
+/// kept; the bar stops drawing (`caret_mark`) and caret keys return to the folder walk.
 pub(super) fn unfocus_page() {
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) {
@@ -202,15 +166,19 @@ pub(super) fn unfocus_page() {
     }
 }
 
-/// Run every move the page was told since the last tick, and draw what changed.
+/// Applies every queued caret move and scrolls/repaints.
 ///
-/// The moves are run in the order they were pressed, and each one starts where the one before it
-/// left the caret — so a hand that pressed `↓` twice in one tick arrives two lines down rather than
-/// twice on the first line. A move that changes nothing draws nothing.
+/// ORDER: snapshot under `CURRENT_MEDIA` (empty queue -> return; queue is drained even if a later
+/// step bails); `drawn_lines_held` once per batch (empty lines -> return, moves dropped); resolve
+/// moves in press order via `text_preview::moved` from the previous place/kept goal. `extend` moves
+/// build `Selection { anchor, caret }` from the pre-batch `selection.anchor` (or the move's own
+/// place if none); bare moves set `selection = None`. Re-lock, store `caret`/`caret_goal`/
+/// `selection`, restart blink solid, then scroll (`scroll_to_show` != `first_line` ->
+/// `scroll_text_preview`) or repaint (`render_layered_preview`).
 ///
-/// The document is read once for the whole batch rather than once per move: a held arrow on a tick
-/// that has been slow is several moves, and styling the document for each of them would be several
-/// reads of a file for one paint.
+/// INVARIANT: `CURRENT_MEDIA` not held across `drawn_lines_held`/`moved` (paint takes it too).
+/// GOTCHA: no no-op path — every non-empty batch scrolls or repaints. SAFETY: `hwnd` must be a
+/// valid preview window handle for `scroll_text_preview`/`render_layered_preview`.
 pub(super) unsafe fn settle(hwnd: HWND) {
     let Some((path, options, moves, visible, first_line, selection)) =
         CURRENT_MEDIA.lock().ok().and_then(|mut media| {
@@ -232,15 +200,15 @@ pub(super) unsafe fn settle(hwnd: HWND) {
         return;
     };
 
-    // Held: the page is drawn from a document already read, and a move is a question about that
-    // page rather than about whether the file has changed since (see `drawn_lines_held`).
+    // Held-first: `drawn_lines_held` returns the cached page (`document_held`), falling back to a
+    // read only on a cache miss; moves resolve against that page.
     let lines = text_preview::drawn_lines_held(&path, options);
     if lines.is_empty() {
         return;
     }
 
-    // The moves are worked out with the lock let go of, because a page is styled here and the lock is
-    // the one a paint takes (see `scroll_text_preview`).
+    // Lock released: `drawn_lines_held`/`moved` run outside `CURRENT_MEDIA`, which painting also
+    // locks (`render_layered_preview_at`, `scroll_text_preview`).
     let mut caret = caret_now();
     let mut goal = caret_goal_now();
     let mut next = None;
@@ -271,8 +239,8 @@ pub(super) unsafe fn settle(hwnd: HWND) {
         return;
     };
 
-    // What the page owes after the batch: the caret where the moves left it, the selection grown or
-    // collapsed, and the page taken far enough that the caret is on it.
+    // Commit the batch: caret at the last move's place, kept goal column, selection grown or
+    // collapsed, blink restarted solid, then scroll only if the caret is off-screen.
     let scrolled = {
         let Ok(mut media) = CURRENT_MEDIA.lock() else {
             return;
@@ -284,8 +252,7 @@ pub(super) unsafe fn settle(hwnd: HWND) {
         state.caret = Some(place);
         state.caret_goal = goal;
         state.selection = extended;
-        // Solid from every move, so the reader sees the bar they just moved rather than a blink that
-        // happened to be off (see `CaretBlink::restart`).
+        // Solid after every move so the bar is visible at once (`CaretBlink::restart`).
         state
             .caret_blink
             .restart(Instant::now(), text_find::caret_blink());
@@ -298,15 +265,17 @@ pub(super) unsafe fn settle(hwnd: HWND) {
     match scrolled {
         Some(line) => scroll_text_preview(hwnd, line),
         None => {
-            // A caret that is already on screen is a mark over the frame, so the frame itself has not
-            // changed — and a repaint of the band is what draws the bar (see `paint_text_caret`).
+            // Caret already on screen: pixels did not scroll, so repaint only; the bar is an
+            // overlay from `caret_mark` drawn by `paint_pin_caret`
+            // (`src/text/pin_chrome/page_marks.rs::paint_text_caret`). GOTCHA: `visible` is
+            // unused here (`let _ = visible` silences the warning).
             let _ = visible;
             render_layered_preview(hwnd);
         }
     }
 }
 
-/// The caret the page is holding, if it has one.
+/// The page's stored caret place (`TextPreviewState::caret`), if any.
 pub(super) fn caret_now() -> Option<text_preview::Place> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -316,7 +285,7 @@ pub(super) fn caret_now() -> Option<text_preview::Place> {
     })
 }
 
-/// The column the page's next vertical move aims at.
+/// The aimed column for the next vertical move (`TextPreviewState::caret_goal`), if any.
 fn caret_goal_now() -> Option<usize> {
     CURRENT_MEDIA.lock().ok().and_then(|media| {
         media
@@ -326,19 +295,16 @@ fn caret_goal_now() -> Option<usize> {
     })
 }
 
-/// The caret this page draws this frame, or nothing where the page holds none or the bar is in its
-/// dark half of the blink.
-///
-/// **A selection draws the bar solid at its focus end**, and a page with a caret draws it blinking:
-/// a bar that blinked inside a selection would be a bar the reader could not find, and one that
-/// blinked over nothing would be a mark with no text to stand in.
+/// Caret overlay for this frame: `None` with no focused text state, or no non-empty selection and
+/// no caret. CONTRACT: non-empty selection -> solid (`lit = true`) at its `caret` end; else
+/// `state.caret` with `lit = caret_blink.lit()`. Callers filter on `lit` — a dark blink half is
+/// `Some(TextCaret { lit: false })`, not `None`.
 pub(super) fn caret_mark() -> Option<text_preview::TextCaret> {
     let media = CURRENT_MEDIA.lock().ok()?;
     let state = media.as_ref()?.text_state.as_ref()?;
 
-    // Nothing is drawn for a page the reader has not pressed into, whether or not it holds a caret and
-    // a selection from the last time it did: the bar is the page's focus made visible, and the wash a
-    // selection lays is the frame's own and stays drawn (see `page_has_focus`).
+    // Unfocused page hides the bar even if a caret/selection is stored; the selection wash is
+    // painted into the frame pixels independently and stays drawn.
     if !state.focused {
         return None;
     }
@@ -353,12 +319,9 @@ pub(super) fn caret_mark() -> Option<text_preview::TextCaret> {
     Some(text_preview::TextCaret { at, lit })
 }
 
-/// Whether the page holds a caret that is blinking, which is the one thing about a page that
-/// changes with nothing having happened (see `the_caret_turned`).
-///
-/// Asked without turning the blink over, by the loop that has to decide how long it may sleep: a
-/// page holding a blinking caret is a page the loop keeps its short cadence for, and one holding
-/// none has nothing to wake for.
+/// Whether the page can draw a blinking bar: focused, `caret` set, no non-empty selection (solid).
+/// Read-only (no `CaretBlink::advance`); used by
+/// `src/ui/preview_window/pin_chrome_layout.rs::the_pin_asks_the_pointer` for the short cadence.
 pub(super) fn a_caret_is_blinking() -> bool {
     let Ok(media) = CURRENT_MEDIA.lock() else {
         return false;
@@ -374,8 +337,10 @@ pub(super) fn a_caret_is_blinking() -> bool {
             .is_some_and(|selection| !selection.is_empty())
 }
 
-/// Whether the caret's blink has turned over since the last time this was asked, which is the one
-/// thing about a page that changes with nothing else having happened (see `CaretBlink::advance`).
+/// Advances the page caret blink (`CaretBlink::advance`), returning `true` only on a phase flip
+/// (repaint owed). Guards: unfocused, no caret, or non-empty selection -> `false` without
+/// advancing. Called from the tick after `settle` (`src/ui/preview_window/event_loop.rs`) and
+/// `text_find::settle` when no edit is pending.
 pub(super) fn the_caret_turned() -> bool {
     let Ok(mut media) = CURRENT_MEDIA.lock() else {
         return false;
@@ -383,9 +348,7 @@ pub(super) fn the_caret_turned() -> bool {
     let Some(state) = media.as_mut().and_then(|media| media.text_state.as_mut()) else {
         return false;
     };
-    // A selection holds the bar solid, and a page with no caret has no bar at all: neither is a bar
-    // that blinks, so neither asks for a repaint twice a second. Nor is one on a page nobody has
-    // pressed into, which draws no bar to turn over (see `caret_mark`).
+    // Same guard as `a_caret_is_blinking`: no blinking bar -> do not advance or repaint.
     if !state.focused
         || state.caret.is_none()
         || state
