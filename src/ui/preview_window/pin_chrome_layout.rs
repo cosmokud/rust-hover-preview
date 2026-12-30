@@ -1,91 +1,86 @@
-//! The pin's chrome: the heights and near-misses its caption, transport bar and volume button
-//! are drawn at, and the level they are at.
+//! Pin chrome state/geometry (caption, transport bar, bubble), pointer-near tracking, and the
+//! pin's volume level ownership/settling.
 
 use super::pin_trace::note_pin_trace;
 use super::playback_trace::note_playback_trace;
 use super::*;
 
-/// What a pinned preview adds to the box its media is in, in the units every other margin
-/// this app's placement is written in and multiplied by the display's scale: the caption
-/// above the media, the transport bar below it, and the round bubble the pin collapses into.
+/// Pin chrome sizes; UNIT: logical px, scaled via `logical_px(dpi, ...)`: caption strip height
+/// (`pinned_caption_height`, 0 for `Audio`), transport strip height (`pinned_transport_height`,
+/// 0 when `transport_bar` is false), collapsed bubble diameter (`PIN_BUBBLE_PIXELS`, min 16 px).
 pub(super) const PIN_CAPTION_PIXELS: f32 = 30.0;
 pub(super) const PIN_TRANSPORT_PIXELS: f32 = 30.0;
 pub(super) const PIN_BUBBLE_PIXELS: f32 = 44.0;
-/// How far from the strip it is drawn in the pointer asks for a pinned window's chrome, and how
-/// long a pin shows its chrome for whether or not the pointer is near it — a moment after the pin
-/// is taken up, which is when a hand is looking for the buttons.
-///
-/// There is no fade between those two states, and none is wanted: the chrome is carried in
-/// windows of its own rather than composited over anything, so a half-shown one is a strip with
-/// the picture missing behind it rather than a fainter strip — and what is cheap is the state
-/// rather than a level, since a chrome that has been asked for is drawn whole in the paint that
-/// notices.
+/// Pointer-near reach for a chrome strip; UNIT: logical px (`logical_px(dpi, ...).max(1)`), used
+/// by `pin_chrome_near` and `refresh_pin_volume`'s panel margin.
+/// WHY no fade: `PinChrome` carries one boolean per strip and `pin_chrome_strips` draws a strip
+/// whole or not at all; there is no half-shown state.
+/// Test-only arrival window: `PIN_CHROME_ARRIVAL_SECONDS`.
 pub(super) const PIN_CHROME_NEAR_PIXELS: f32 = 24.0;
-/// The arrival window tests still exercise; no real install arms one — every pin comes up hidden
-/// and only the pointer asks a strip back (see `PinChrome::hidden`).
+/// Test-only arrival window length; UNIT: seconds (used by `PinChrome::on_arrival`). Production
+/// never arms a timed arrival: hides-chrome pins start `PinChrome::hidden()`, band kinds `PinChrome::always()`.
 #[cfg(test)]
 pub(super) const PIN_CHROME_ARRIVAL_SECONDS: f32 = 1.5;
-/// The volume a pinned preview is playing at.
+/// Per-pin volume state: applied level, wheel glide, kind split and popup/drag flags.
 ///
-/// A pin is given the level the tray names at the moment it is taken up — which is the level the
-/// preview it came from is already playing at — and everything done to it after that belongs to
-/// that window alone. In an ordinary pin a hand on the volume control writes the setting under
-/// `Volume → Video` or `Volume → Audio` only where its `Remember Level` row is on; a detached
-/// window's level is its own and is never written to the setting or the file, and no shared volume
-/// change reaches it (see `app::detach::detached_volume`). That is why the level is kept here
-/// rather than read from the configuration where it is needed.
+/// CONTRACT: `level`/`audio` belong to this pin window; `pin_volume_taken_up` initialises them via
+/// `pin_level_for` (same kind -> pin's own level; other kind -> `kept` when Remember says so, else
+/// the tray setting for the kind). Ordinary pin: `remember_pin_volume` writes in-memory `CONFIG`
+/// under `Volume → Audio/Video → Remember Level` (`remember_*_volume`), and
+/// `save_remembered_pin_volume` writes the file on settle — only when that switch is on. Detached
+/// window: never writes shared CONFIG or the file, and ignores tray changes (`tray_volume_moved`
+/// early-returns); its per-kind levels live in `src/app/detach.rs::detached_volume` /
+/// `remember_the_detached_windows_level` (read by `current_*_volume`).
 #[derive(Clone, Copy, Default)]
 pub(super) struct PinVolume {
-    /// Which of the tray's two level settings this level is: `Volume → Audio` where it is a sound's
-    /// card's, `Volume → Video` for every other kind.
-    ///
-    /// The two settings stay apart, and this is what says which one the level in hand belongs to —
-    /// so that a file of another kind is played at its own setting rather than at the level the pin
-    /// is holding. One knob and one bar serve both, and the bar a hand moved is a hand on the file
-    /// under it, not on the file that comes to it next (see `pinned_level`).
+    /// Which kind this level belongs to: `true` = sound card (`Volume → Audio`), `false` = every
+    /// other kind (`Volume → Video`).
+    /// CONTRACT: `pin_level_for` returns this pin's `level` only when `holding.audio == audio`; a file
+    /// of the other kind resolves via `kept` (Remember on) or the tray setting for that kind.
     pub(super) audio: bool,
-    /// The level this pin is playing at, 0-100: the *applied* level, which the popup is drawn at
-    /// and the engine is told. A wheel notch moves `target` and this glides there (see
-    /// `ramp_pin_volume`).
+    /// Applied level, `0..=100` percent: drawn in popup/bar and told to the player. Wheel notches
+    /// move `target`; `ramp_pin_volume` glides this toward it.
     pub(super) level: u32,
-    /// The level a wheel notch asked for, in the wheel's own fine units (1/24 percent, 120 to a
-    /// notch), while the applied level is still on its way there, and nothing once it has landed.
-    ///
-    /// Fine units rather than whole percent because that is where a notch is exact: a 5% notch is
-    /// 120 units and the applied level settles on it precisely.
+    /// Wheel target in wheel units: `WHEEL_LEVEL_UNITS_PER_PERCENT` (24) per percent, one
+    /// `WHEEL_DELTA` (120) notch = 5%. `Some` while `ramp_pin_volume` glides `level`/`applied`
+    /// toward it; cleared on landing or by a direct `set_pin_volume`.
     pub(super) target: Option<u32>,
-    /// Where the glide has got to, in `target`'s units; only meaningful while `target` is set.
+    /// Glide position in wheel units (1/24 percent); meaningful while `target` is `Some`, otherwise
+    /// re-based to `level * WHEEL_LEVEL_UNITS_PER_PERCENT`.
     pub(super) applied: u32,
-    /// The level this pin was playing a file of the *other* kind at, and which kind that was:
-    /// the level one slot cannot hold across a walk from a sound onto a film and back.
-    ///
-    /// Only a level `Remember` says is kept is kept, and it is only asked for while it says so —
-    /// with the switch off the knob belongs to the window it was turned on and to no other file
-    /// whatever, so there is nothing here for a walk to come back to (see `pin_level_is_remembered`).
+    /// `(audio_kind, level)` left behind when the pin walked to the other kind; lets a walk back
+    /// restore that kind's level.
+    /// CONTRACT: written by `pin_volume_taken_up` only when `pin_level_is_remembered(holding.audio)`;
+    /// read by `pin_level_for` only when the stored kind matches the requested kind and that kind's
+    /// Remember row is still on. Switch off -> never stored or read.
     pub(super) kept: Option<(bool, u32)>,
-    /// The level the player that is running now was started at. FFmpeg's player is told nothing
-    /// while it runs — a level is another player begun at that level — so what says whether one is
-    /// owed is this against `level`, and what the bar is drawn from is always `level`.
+    /// Claim of the level the current player has been told/took (set to `level` when the pin's player
+    /// begins, and when a live write lands). A level is owed while `playing_at != level`:
+    /// `settle_pin_volume` skips the player match when equal (after quiet clear/flush/save);
+    /// `PinLevelSettling::OwedToTheNextPlayer` leaves it stale so
+    /// `src/ui/preview_window/ffplay_window.rs::pinned_level_is_owed_to_the_next_player` stays true.
+    /// The bar and popup draw `level`, never this.
     pub(super) playing_at: u32,
-    /// Whether the popup is open.
+    /// Whether the volume popup is open.
     pub(super) open: bool,
-    /// Whether the knob is being held: a drag is a hand on the level, and what a drag must not be
-    /// mistaken for is the pointer having gone away from the popup (see `refresh_pin_volume`).
+    /// Whether the knob is held/dragged. INVARIANT: while true, `refresh_pin_volume` never closes the
+    /// popup and `tray_volume_moved` ignores tray rows — the hand owns the level.
     pub(super) dragging: bool,
-    /// The popup's box as it stood when the drag began, held so the panel and the groove the hand is
-    /// measured against are the ones that were drawn under it: a pin whose chrome or card re-lays
-    /// out mid-drag would otherwise move the groove out from under the pointer and the thumb would
-    /// jump (see `pinned_volume_panel`).
+    /// Popup box (`pin_chrome::VolumePopup`) captured at drag start; `pinned_volume_panel` returns it
+    /// verbatim while `dragging`, so a mid-drag re-layout cannot move the groove under the pointer.
     pub(super) held: Option<pin_chrome::VolumePopup>,
-    /// Whether the level in hand is still owed to the engine, which one write per preview tick
-    /// coalesces a drag or wheel burst to the latest level (see `flush_pin_volume_level`).
+    /// Whether `level` is still owed to the current player; set by `pin_level_is_immediate()` (media
+    /// engine, mpv route, running ffplay mixer) and drained once per tick by `flush_pin_volume_level`,
+    /// coalescing a drag/wheel burst to the latest level.
     pub(super) pending: bool,
-    /// Ticks left before a level is quiet enough to settle, FFmpeg's player taking one only by
-    /// being begun again (see `settle_pin_volume_after_quiet`).
+    /// Settle countdown in preview loop ticks (`PIN_VOLUME_SETTLE_TICKS` restarted on every change).
+    /// Decremented per tick by `settle_pin_volume_after_quiet`; at 1, held while a wheel glide is
+    /// pending (`pin_volume_target_pending`), else cleared and `settle_pin_volume` runs.
     pub(super) quiet: u32,
 }
 
-/// Answer about the pin that is up with a change to it, where there is one.
+/// Apply `change` to the pin that is up, if any; no-op when no pin is up or `PIN_STATE` is poisoned
+/// (`src/ui/preview_window/pin_window.rs::pin_state` reads poison as no pin).
 pub(super) fn with_pin(change: impl FnOnce(&mut PinnedPreview)) {
     if let Some(mut pinned) = pin_state() {
         if let Some(pin) = pinned.pin_mut() {
@@ -94,25 +89,20 @@ pub(super) fn with_pin(change: impl FnOnce(&mut PinnedPreview)) {
     }
 }
 
-/// The level the pin that is up plays a film at, and the setting where there is no pin: what a
-/// player this app starts for a pinned file is given (see `restart_pinned_player`).
+/// `audio = false` (`Volume → Video`) level for the standing pin: `pinned_level(false)`; no pin ->
+/// tray setting for the kind (`current_video_volume`, or the detached per-kind level). Used by
+/// `src/ui/preview_window/pin_playback.rs::relaunch_pinned_player`,
+/// `adopt_the_hovered_film_in_the_host` and `src/ui/preview_window/pin_bubble.rs`'s volume mark.
 pub(super) fn pinned_volume_level() -> u32 {
     pinned_level(false)
 }
 
-/// The level the pin that is up plays at, for a file of the kind named: the pin's own where the
-/// level it is holding belongs to that kind — a knob turned on the bar is a hand on the file the bar
-/// is under, and it is kept for the next file of that kind — the level it was playing that kind at
-/// before it walked off it, where `Remember` says a level moved on a knob is kept — and the tray's
-/// setting for the kind otherwise.
-///
-/// Reading the two apart is the whole of what a pin walking off a sound and onto a film needs: the
-/// level in hand is the sound's, so a film played at `Volume → Video` — 0% and silent, as the tray
-/// is set more often than not — is played at `Volume → Audio` if the sound's level is carried onto
-/// it, which is a film at full volume out of a tray that says it should make no noise at all. And
-/// the walk back is what one slot cannot answer on its own: a sound at 100% walked onto a film and
-/// back is a sound at 100% again while `Remember` says so, and one slot has been holding the film's
-/// 0% by then (see `PinVolume::kept`).
+/// Level the current pin plays a file of kind `audio` at (`true` = sound; `false` = every other kind,
+/// i.e. `Volume → Video`).
+/// CONTRACT: `pin_level_for(pin.volume, audio)`; no pin -> tray setting for the kind
+/// (`current_audio_volume` / `current_video_volume`).
+/// WHY kinds stay apart: a sound's level must not leak onto a film (tray `Volume → Video` defaults
+/// to 0%/silent); `PinVolume::kept` handles the walk-back only when Remember Level is on.
 pub(super) fn pinned_level(audio: bool) -> u32 {
     pin_level_for(
         pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume)),
@@ -120,9 +110,15 @@ pub(super) fn pinned_level(audio: bool) -> u32 {
     )
 }
 
-/// The same answer as `pinned_level`, over a level in hand rather than over the pin it is on — the
-/// one place both the read above and the take-up below are asked it, so the level a swap is made
-/// with and the level a player is begun at cannot be two answers to one question.
+/// Resolve the level for requested kind `audio` from an optional held `PinVolume`; single source for
+/// `pinned_level` and `pin_volume_taken_up`.
+/// ORDER:
+/// 1. `holding.audio == audio` -> `holding.level` (pin's own level for its current kind).
+/// 2. detached -> `tray()` (`current_*_volume` -> `src/app/detach.rs::detached_volume`: this window's
+///    own remembered per-kind level, seeded at detach and moved only by its own knob; config fallback).
+/// 3. `holding.kept == Some((kind, level))` with `kind == audio` and
+///    `pin_level_is_remembered(audio)` -> `level`.
+/// 4. else -> `tray()` setting for the kind.
 pub(super) fn pin_level_for(holding: Option<PinVolume>, audio: bool) -> u32 {
     let tray = || {
         if audio {
@@ -140,9 +136,9 @@ pub(super) fn pin_level_for(holding: Option<PinVolume>, audio: bool) -> u32 {
         return holding.level;
     }
 
-    // A detached window owns its own level for each kind. Walking onto the other kind is answered
-    // by that window's remembered level rather than by a `Remember` row or by the shared setting,
-    // which another pin or the tray may have moved since the window detached.
+    // Detached window: `tray()` resolves through `current_*_volume` ->
+    // `src/app/detach.rs::detached_volume` (this window's own remembered per-kind level, seeded at
+    // detach), never `kept` or the shared setting.
     if crate::app::detach::is_detached() {
         return tray();
     }
@@ -153,18 +149,18 @@ pub(super) fn pin_level_for(holding: Option<PinVolume>, audio: bool) -> u32 {
     }
 }
 
-/// What a pin is up at after it has been taken up on a file of the kind named: `pin_level_for`'s
-/// answer, of that kind, with the level it was holding kept for the kind it walked off.
-///
-/// A file of the kind the pin is already showing carries its level whole rather than coming through
-/// here, so what this is for is the walk from one kind to the other: the level in hand is that other
-/// kind's and is answered by that other kind's setting, and the level it is replaced with is kept so
-/// that walking back is answered by the pin rather than by whatever the setting says by then.
+/// Initial `PinVolume` for a take-up on kind `audio` from the previous pin's `holding` (`None` for a
+/// first pin).
+/// CONTRACT: `level = pin_level_for(holding, audio)`, `playing_at = level`; `kept` = previous
+/// `(holding.audio, holding.level)` iff `pin_level_is_remembered(holding.audio)`, else `None`; other
+/// fields default. Detached: also records `level` via
+/// `src/app/detach.rs::remember_the_detached_windows_level(audio, level)`.
+/// Caller `src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts` skips this for a
+/// same-kind carry (`carried.volume.audio == audio_kind`); this handles a first pin or a kind walk.
 pub(super) fn pin_volume_taken_up(holding: Option<PinVolume>, audio: bool) -> PinVolume {
     let level = pin_level_for(holding, audio);
-    // Kept where `Remember` says the level in hand is the level the next file of its kind is played
-    // at, and nowhere else: with it off the knob belongs to the window it was turned on, so a level
-    // that leaves this window's kind leaves it (see `pin_level_is_remembered`).
+    // `kept` records the level being left only when Remember Level is on for the kind being left
+    // (`pin_level_is_remembered(holding.audio)`); otherwise the knob does not survive a kind walk.
     let kept = holding.and_then(|holding| {
         pin_level_is_remembered(holding.audio).then_some((holding.audio, holding.level))
     });
@@ -188,9 +184,10 @@ pub(super) fn pin_volume_taken_up(holding: Option<PinVolume>, audio: bool) -> Pi
     taken
 }
 
-/// Whether a level moved on a pin's own knob is the level the next file of that kind is played at:
-/// the `Remember` row under the level it was moved against, which is what says whether a level
-/// outlives a walk onto a file of another kind (see `PinVolume::kept` and `remember_pin_volume`).
+/// Whether `Remember Level` is on for kind `audio`: `config.remember_audio_volume` /
+/// `config.remember_video_volume` (tray `Volume → Audio/Video → Remember Level`).
+/// CONTRACT: poisoned `CONFIG` -> `false`. Gates `PinVolume::kept` write/read
+/// (`pin_volume_taken_up`, `pin_level_for`).
 pub(super) fn pin_level_is_remembered(audio: bool) -> bool {
     CONFIG
         .lock()
@@ -204,33 +201,23 @@ pub(super) fn pin_level_is_remembered(audio: bool) -> bool {
         .unwrap_or(false)
 }
 
-/// A level one of the tray's `Volume` rows names was moved, and the pin up on that kind is
-/// told it now rather than at the next file it is shown.
+/// A tray `Volume → Audio/Video` row was moved (`PreviewMessage::TrayVolume` or a config-reload diff):
+/// apply the row's new level to the standing pin of that kind now.
+/// ORDER:
+/// 1. detached window -> no-op.
+/// 2. `pin.volume.dragging` -> no-op (hand owns the knob; publishers must not move the thumb).
+/// 3. `pin.volume.audio == audio` -> `set_pin_volume(row_level)` then `settle_pin_volume()`, the same
+///    road as a drag/release (live players told via `pending`/`flush_pin_volume_level` or mpv/engine
+///    arms; ffplay-video settle via `pin_level_settled_by`).
+/// 4. else if no pin is up (`!pinned()`) and `current_media_type()` matches the row ->
+///    `ask_the_ffplay_its_level(row_level)` (gated by `ffplay_holds_the_level`: only an FFmpeg
+///    player's mixer session is told; mpv/media-engine hovers read the setting at player start).
 ///
-/// A pin's level is its own, which is the whole of what a knob is for and why the setting is
-/// not read back where a level is needed: the two are separate on purpose, and a level moved
-/// on a knob never belongs to the tray (see `PinVolume`). What this is for is the one road the
-/// other way — a row moved in the tray is a hand on the level whatever is already up should
-/// be heard at, and a pin left at the level it was taken up at goes on being heard at that
-/// until the window is closed and opened again, which reads as a tray that has stopped
-/// working.
-///
-/// It is the knob's own road rather than a second one beside it: the level is moved exactly as
-/// a drag moves it and settled exactly as a release settles it, so every route answers with
-/// what it always has — mpv and the media engine are told the level while they run, FFmpeg's
-/// player is told it at its mixer session, and a *held* film is left holding its
-/// level for the player that begins when it is let go of (see `set_pin_volume` and
-/// `settle_pin_volume`).
-///
-/// The other half's row is about the other kind of file, and a pin answers only the half it is
-/// playing: a sound's level moved is not a hand on a film, which is the same answer a film
-/// stepped onto from a sound is given (see `pinned_level`). Where no pin of that kind is up, the row
-/// is a hover's player's instead, which is FFmpeg's and is told at the mixer (see
-/// `ask_the_ffplay_its_level`). A detached window is left alone altogether: its volume is the
-/// window's own, and neither a tray row nor a normal pin's level moved into the setting reaches it.
+/// The other kind's pin is untouched: a sound's row is not a hand on a film (`pinned_level`).
+/// WHY: otherwise a standing pin keeps its take-up level until reopened, reading as a dead tray row.
 pub(super) fn tray_volume_moved(audio: bool) {
-    // A detached window's volume is its own: a row moved in the tray, a level moved on a normal
-    // pin or a hand-edited setting is the shared setting's, and none of it reaches this window.
+    // Detached window's volume is its own: no tray row or config reload reaches it
+    // (`src/app/detach.rs::detached_volume`).
     if crate::app::detach::is_detached() {
         note_playback_trace!("volume tray audio {} detached left alone", u8::from(audio));
         return;
@@ -248,8 +235,7 @@ pub(super) fn tray_volume_moved(audio: bool) {
         row_level,
         u8::from(held == Some(true))
     );
-    // A hand holding the knob owns the level: a publisher of any kind — the config watcher, the
-    // tray's own reload, a wheel notch — must not move the thumb under the pointer.
+    // Dragging hand owns the level: a tray row or config reload must not move the thumb under it.
     if held == Some(true) {
         note_playback_trace!(
             "volume tray audio {} level {} dragging 1 left to the hand",
@@ -266,8 +252,8 @@ pub(super) fn tray_volume_moved(audio: bool) {
         return;
     }
 
-    // **A hover follows the row too**, and it is not a pin's level to settle: the player is FFmpeg's
-    // and its level is its mixer session's, asked for at once (see `ask_the_ffplay_its_level`).
+    // Hover path: no pin up and the hovered kind matches the row -> ask the ffplay mixer at once
+    // (`ask_the_ffplay_its_level`, itself gated by `ffplay_holds_the_level`).
     let on_screen = current_media_type();
     let row = if audio {
         Some(MediaType::Audio)
@@ -279,28 +265,36 @@ pub(super) fn tray_volume_moved(audio: bool) {
     }
 }
 
-/// Whether the pin that is up has its volume popup open, which is what the tick's re-assertion of
-/// the player's window is held off by: the popup is drawn over the media, and the media of a video
-/// FFmpeg plays is that window.
+/// Whether the pin that is up has its volume popup open and is not collapsed
+/// (`pin.volume.open && !pin.collapsed`).
+/// CONTRACT: input to `src/ui/preview_window/video_playback.rs::player_order` (player raise held off
+/// while any strip/popup/menu is up; checked by
+/// `src/ui/preview_window/ffplay_window.rs::apply_noactivate_to_hwnd` and
+/// `src/ui/preview_window/video_playback.rs::ensure_video_window_topmost`), and
+/// `bring_the_video_window_to_the_front` raises the pin instead of the player so the popup stays over
+/// the band the player's window occupies.
 pub(super) fn pin_volume_open() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.volume.open && !pin.collapsed))
         .unwrap_or(false)
 }
 
-/// The level the pin that is up is at, which is what a wheel notch over its volume control
-/// is taken from — the popup and the button are the same level (see `set_pin_volume`).
+/// Applied level of the pin that is up (`pin.volume.level`), `None` with no pin. Used by the wheel
+/// notch base (`src/ui/preview_window/event_loop.rs`), drag logging (`src/ui/preview_window/pin_input.rs`)
+/// and `settle_pinned_audio_volume`; popup and button read this same level.
 pub(super) fn pin_volume_level() -> Option<u32> {
     pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume.level))
 }
 
-/// Whether the pin that is up is showing any strip of its chrome — a pin that is up
-/// rather than collapsed into its bubble, with its caption or its transport bar drawn.
-/// This is the popup's hold-off, generalized: a strip is painted into the pin's own
-/// rows, and the rows of a video FFmpeg plays are that window, which is the one on top
-/// for as long as no strip is showing. Both raises of it are held off while any strip
-/// is up (see `apply_noactivate_to_hwnd`, `ensure_video_window_topmost`), and the tick
-/// answers a strip coming up with a raise of the pin's own window in return.
+/// Whether the pin that is up shows any chrome strip: `!pin.collapsed && (pin.chrome.caption ||
+/// pin.chrome.bar)`.
+/// CONTRACT: input to `src/ui/preview_window/video_playback.rs::player_order`; a player raise is held
+/// off while true (`src/ui/preview_window/ffplay_window.rs::apply_noactivate_to_hwnd`,
+/// `src/ui/preview_window/video_playback.rs::ensure_video_window_topmost`), generalizing
+/// `pin_volume_open`. Strips are layered child windows over the band
+/// (`src/ui/preview_window/pin_chrome_strips.rs`), so a raise would bury them. `event_loop.rs`
+/// answers true by putting the player under the pin or re-raising the pin when the player stands over
+/// it (AOT pins).
 pub(super) fn pin_chrome_up() -> bool {
     pin_state()
         .and_then(|pinned| {
@@ -311,8 +305,8 @@ pub(super) fn pin_chrome_up() -> bool {
         .unwrap_or(false)
 }
 
-/// Put the pin's volume popup away, answering whether it was open — which is whether the window
-/// owes a repaint for it.
+/// Close the volume popup, clearing `open`/`dragging`/`held`. Returns previous `open` (repaint owed
+/// when true; e.g. `pin_input.rs` press-away, `event_loop.rs` `PreviewMessage::PinBox`, swap/install).
 pub(super) fn close_pin_volume() -> bool {
     let mut closed = false;
     if let Some(mut pinned) = pin_state() {
@@ -327,19 +321,19 @@ pub(super) fn close_pin_volume() -> bool {
     closed
 }
 
-/// Whether the player on screen is playing, for a caller that has no transport in hand.
-///
-/// It is the pin's own answer where there is a pin, and `true` where there is not — which is the
-/// honest answer rather than a convenient one. A player with no pin in front of it is a hover, and
-/// a hover is begun at zero and given FFmpeg's own loop, so it is never the player a rewind is owed
-/// to; and nothing is holding it, because there is no transport that could be holding it (see
-/// `pin_is_playing` and `video_loop_tick`).
+/// `playing` input for `video_loop_tick` (`src/ui/preview_window/event_loop.rs`), for a caller with
+/// no transport in hand.
+/// CONTRACT: `false` while `src/ui/preview_window/pin_film_host.rs::pin_handover_armed()` (hosted
+/// handover wait: player is begun paused on the hover's frame via
+/// `src/ui/preview_window/video_launch.rs::mpv_args` hold;
+/// `VideoLoopAction::Held` rebases instead of rewinding); else `pin_is_playing(&pin.transport)` when
+/// a pin is up; `true` when no pin is up (a hover has no transport to be held; mpv's loop is the
+/// app's, ffplay's `-loop 0` self-loops unless seeked).
 pub(super) fn pin_is_playing_current() -> bool {
-    // **A pin waiting on its hosted film's frame is holding that film, whatever its transport
-    // says.** The player is begun paused on the frame the hover froze on (see
-    // `pin_film_host::settle_pin_handover`), and the transport's clock is the only thing that says
-    // otherwise — so the loop is told the truth here, and a film frozen a tenth of a second from its
-    // end is not rewound and set going underneath the wait.
+    // Handover wait holds the film whatever transport says:
+    // `src/ui/preview_window/pin_playback.rs::begin_the_adopted_film_in_the_host` ->
+    // `begin_the_pinned_film_at_the_hovers_frame` starts the player paused on the hover's frozen frame
+    // (`--pause`), so `false` keeps `video_loop_tick` on `Held` instead of rewinding under the wait.
     if pin_film_host::pin_handover_armed() {
         return false;
     }
@@ -349,47 +343,32 @@ pub(super) fn pin_is_playing_current() -> bool {
         .unwrap_or(true)
 }
 
-/// Whether the pin's keyboard should be asked for again: it was claimed, and Windows says the pin
-/// does not have it.
-///
-/// This is the whole of what makes an arrow a walk of the pin's own folder rather than a key of
-/// whatever is in front of it. The claim is written when a press hands the pin the keyboard and
-/// dropped when the pin is activated away from it (`pin_take_focus`, `pin_release_focus`), so the
-/// two can disagree for as long as it takes the tick that notices — and something *can* activate the
-/// pin away: the player is launched again on every navigation, every seek and every resize, and
-/// FFmpeg's window is created without `WS_EX_NOACTIVATE` (measured) and only styled after this app
-/// finds it on a monitor thread's next pass. A window that is briefly activatable, in front of the
-/// pin, and coming and going on every arrow press is a window an arrow press can be swallowed by.
-///
-/// The two facts are the whole question and neither is asked for. The claim is this app's own
-/// record and needs no window to read. `GetFocus` is Windows' own answer about where the caret is,
-/// and it is the only answer that cannot be wrong about a window that does not exist in any test.
+/// Whether the pin must ask for its claimed keyboard again: `claimed && !has_focus`.
+/// CONTRACT: `claimed` = `src/ui/preview_window/pin_window.rs::pin_claims_the_keyboard()`;
+/// `has_focus` = `pin_is_focused()` (live `GetFocus == pinned_window`, false with no pin).
+/// WHY: the claim is written on `pin_take_focus`'s answer (`take_keyboard`), not on the ask; a player
+/// relaunch (every navigation/seek/resize) or a briefly activatable ffplay window
+/// (`src/ui/preview_window/ffplay_window.rs`: created without `WS_EX_NOACTIVATE`, styled on monitor
+/// passes) can take focus between ticks, and a pin that would go deaf to arrow keys must ask again.
 pub(super) fn pin_keyboard_wanted_back(claimed: bool, has_focus: bool) -> bool {
     claimed && !has_focus
 }
 
-/// Ask the keyboard back into a pin that still holds a claim and no longer has it, answering
-/// whether it was asked for.
-///
-/// It is `pin_take_focus` with the press left out, and everything in that function's long note
-/// applies to it unchanged — including the rule that the claim is written on the *answer* rather
-/// than on the asking, so a refusal by the foreground lock leaves the pin holding nothing and
-/// asking again on the next tick rather than stuck believing it holds a keyboard it was never given.
-///
-/// **And a document standing in the pin's band is the window the keyboard is for.** A pinned PDF's
-/// band is Chromium's, and the controller is asked for the caret the moment the document is revealed
-/// (`engines::pdf_viewer::Host::take_the_caret`), so that a wheel over the page is the document's and
-/// `Ctrl` with it is the document's own zoom. Asking the pin's window for the keyboard back then is
-/// this app taking it off the page it just put it in — a document no wheel scrolls and every key
-/// typed into it eaten by the pin's own table. So a document's band answers nothing here.
+/// Ask for the claimed-but-lost pin keyboard back (`pin_take_focus` without a press).
+/// SAFETY: `hwnd` must be the pin's real/preview window handle, valid for the Win32 focus/style calls
+/// `pin_take_focus` forwards it to.
+/// CONTRACT: returns `false` without asking when `src/engines/pdf_viewer.rs::pdf_autofocus`
+/// (`Document → Pin Mode → Get Focused`) is on and the current media is `Pdf` with a live viewer for
+/// the pin's window (`a_documents_band_is_the_viewers(kind, pinned_window())` -> `is_up_for`), or when
+/// `pin_keyboard_wanted_back(pin_claims_the_keyboard(), pin_is_focused())` is false; else calls
+/// `pin_take_focus(hwnd, &Win32PinWindow)` and returns `true` (asked, not necessarily granted:
+/// `take_keyboard` records the claim only when `pin_is_focused()` answers true).
+/// WHY PDF skip: `src/engines/pdf_viewer.rs::Host::take_the_caret` puts the caret in the viewer on reveal so wheel and
+/// Ctrl+wheel go to the page; reclaiming for the pin would strip its keys.
 pub(super) unsafe fn pin_ask_keyboard_back(hwnd: HWND) -> bool {
-    // **Only where the row has put the caret in the document, which is the row this answers.** With
-    // `Document → Pin Mode → Get Focused` on, a viewer revealed into the pin's band is the window the
-    // keyboard is for — so asking the pin's own window for it back is this app taking it off the page
-    // it has just put it in. With the row off, nothing put the caret in the document at all, and the
-    // pin claiming it back is the whole of what the row is for: the arrows walk the folder, and a
-    // press on the frame puts the caret back where a press on any other pin's frame puts it (see
-    // `engines::pdf_viewer::pdf_autofocus`).
+    // Skip only when `pdf_autofocus()` is on AND the current media is Pdf with a live viewer for the
+    // pin's window (`a_documents_band_is_the_viewers`): the viewer holds the caret there. With the row
+    // off no caret was put in the document, so the pin reclaims the keyboard for folder arrows.
     let owner = pinned_window();
     if !owner.is_invalid()
         && crate::engines::pdf_viewer::pdf_autofocus()
@@ -407,34 +386,30 @@ pub(super) unsafe fn pin_ask_keyboard_back(hwnd: HWND) -> bool {
     true
 }
 
-/// Which strips of a pinned window's chrome are showing, and what is asking for them.
+/// Which strips of a pinned window's chrome are showing (`pin.hides_chrome` kinds only; band kinds
+/// use `PinChrome::always`).
 ///
-/// Only the kinds whose chrome is drawn over their media have anything to show or hide: for those
-/// the caption is a strip over the top of the picture and the transport bar a strip over the
-/// bottom, and each is in the way of the thing the window is for. The two are asked about *apart*,
-/// because they are two different things a hand reaches for: a pointer at the bottom of a video has
-/// not asked for its title bar, and a bar drawn across the picture for a hand that was nowhere near
-/// it is the thing this whole arrangement exists to avoid. What asks for a strip is the pointer
-/// being near that strip and nothing else — a press or a drag on the media is a hand on the
-/// picture, which is not a hand asking for a title bar — and coming up is one of the moments a hand
-/// is looking for a close button, so a pin shows the whole of its chrome for a moment whether or
-/// not the pointer is near it (see `PIN_CHROME_ARRIVAL_SECONDS`).
+/// CONTRACT: `caption` and `bar` are independent (`pin_chrome_near` asks each strip); `bar` is also
+/// forced on while the transport bar's Volume/Fps popup is open; both false while
+/// `pin_chrome_is_held_down` or occluded (`pin_chrome_occluded`); `until` arms a test-only arrival
+/// window showing both. No half-shown state: each strip is whole or absent (`pin_chrome_strips`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct PinChrome {
-    /// Whether the pointer is asking for the caption, and for the transport bar. There is no
-    /// half-shown state: a strip stands in a window of its own, so one painted at a share of
-    /// itself would be a strip with the picture gone behind it. Each is drawn whole or not at
-    /// all (see the note over `PIN_CHROME_NEAR_PIXELS`).
+    /// Whether the caption strip is showing (set only when `pin.hides_chrome`; `always()` true,
+    /// `hidden()` false).
     pub(super) caption: bool,
+    /// Whether the transport bar strip is showing (`refresh_pin_chrome` forces true while
+    /// `pin.transport_bar` and `pin.volume.open` or `pin.fps.open`).
     pub(super) bar: bool,
-    /// When the arrival window closes, while one is open. While it is open both strips are shown.
+    /// End of the test-only arrival window (`PinChrome::on_arrival`); while `Some` and unexpired both
+    /// strips show unless `pin_chrome_is_held_down` or `film_window_without_a_picture`. Production is
+    /// always `None`.
     pub(super) until: Option<Instant>,
 }
 
 impl PinChrome {
-    /// The chrome a pinned window comes up with in the tests that still exercise an arrival
-    /// window: both strips, and staying that way for a moment whether or not the pointer is near
-    /// them. Nothing in the app arms one: every install comes up hidden.
+    /// Test-only timed arrival chrome: both strips shown until `now + PIN_CHROME_ARRIVAL_SECONDS`,
+    /// regardless of pointer. Production never calls this (`hidden()`/`always()` instead).
     #[cfg(test)]
     pub(super) fn on_arrival(now: Instant) -> Self {
         Self {
@@ -444,8 +419,10 @@ impl PinChrome {
         }
     }
 
-    /// The chrome of a kind that draws it in bands around its media: always there, never hidden,
-    /// and not something the pointer can ask for or away.
+    /// Chrome for a kind whose chrome is not pointer-asked (`!pin.hides_chrome`: Text/Archive/Peazip/
+    /// full Pdf/Audio/None/EngineSvg+EngineFont with page running): both flags true, `until: None`;
+    /// `refresh_pin_chrome` leaves it alone.
+    /// What is actually drawn follows `pin.caption`/`pin.transport_bar`.
     pub(super) fn always() -> Self {
         Self {
             caption: true,
@@ -454,9 +431,10 @@ impl PinChrome {
         }
     }
 
-    /// The chrome of a kind that hides it after a step: neither strip showing, and no arrival
-    /// window armed — what the swap's cover shows under, until the pointer asks for a strip back
-    /// (see `take_up_pinned_window`).
+    /// Hidden chrome: both strips off, `until: None`. Used for a new or kind-changed hides-chrome pin
+    /// (`src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts`) and the hosted-film
+    /// handover (`pin_film_host::settle_pin_handover`, `pin_lifecycle`); only the pointer asks a strip
+    /// back (`refresh_pin_chrome`).
     pub(super) fn hidden() -> Self {
         Self {
             caption: false,
@@ -466,15 +444,18 @@ impl PinChrome {
     }
 }
 
-/// Whether the chrome is held down by something other than the pointer: a hosted film's handover.
-/// The cheap term only, so a hand that moves over the pin can ask it; the player read is
-/// `refresh_pin_chrome`'s alone (see `film_window_without_a_picture` there).
+/// Whether a hosted-film handover holds chrome down: `pin_film_host::pin_handover_armed()` (pin taken
+/// up on a hover's film, waiting on the hosted player's first frame; pin window not yet on screen,
+/// within `VIDEO_START_WAIT_SECS`).
+/// Cheap path (no player IPC): hosted-player/frame reads (`the_hosted_player_is_drawing`,
+/// `the_hosted_frame_is_up`) happen in `refresh_pin_chrome` (`film_window_without_a_picture`).
 pub(super) fn pin_chrome_is_held_down() -> bool {
     pin_film_host::pin_handover_armed()
 }
 
-/// Ask the chrome question now, outside the loop's tick, answering whether it changed. The caller
-/// decides what that is owed — the strips are synced where they are (see `refresh_pin_chrome`).
+/// Run `refresh_pin_chrome(pin, Instant::now(), cursor_screen_point())` out of band; `false` with no
+/// pin. Caller `event_loop.rs` (after a swap install) treats `true` as repaint owed; strips are synced
+/// by the tick's chrome block (`refresh_pin_chrome`).
 pub(super) fn refresh_the_pin_chrome_now() -> bool {
     let Some(mut pinned) = pin_state() else {
         return false;
@@ -485,23 +466,23 @@ pub(super) fn refresh_the_pin_chrome_now() -> bool {
     refresh_pin_chrome(pin, Instant::now(), cursor_screen_point())
 }
 
-/// Ask which strips of a pinned window's chrome the pointer is calling for, answering whether
-/// either answer changed — which is whether the window owes a repaint, since there is nothing
-/// between shown and hidden for a frame to be drawn at.
-///
-/// What is asked is the pointer's place on the screen rather than anything the window was sent: a
-/// strip that has gone is not a region the mouse can be over, so a window that waited to be told
-/// the pointer had arrived would never be told (see `pin_chrome_near`).
+/// Per-tick chrome/hover poll for `pin`; returns whether anything changed (window owes repaint).
+/// CONTRACT: updates `POINTER_NEAR_PIN` first (no return effect); returns true if any of strip
+/// visibility (`shown`), volume popup closed (`closed`), card hover (`card`), playlist row (`playlist`),
+/// card menu (`menu`), caption tooltip (`spoken`) or find-bar hover (`find`) changed. All polls are
+/// evaluated unconditionally before the final OR (no short-circuit). Collapsed pins return early after
+/// popup/menu/tooltip-clear only.
+/// WHY cursor: a hidden strip is not a hit-test region, so no mouse message arrives when the pointer
+/// nears it; strip position is read from `cursor` (screen coords); `pin.hovered` is used only for the
+/// caption-button tooltip.
 pub(super) fn refresh_pin_chrome(
     pin: &mut PinnedPreview,
     now: Instant,
     cursor: Option<(i32, i32)>,
 ) -> bool {
-    // Whether the pointer is close enough to the pin that its chrome could be asked for — the one
-    // thing the loop has to keep asking the desktop while it is up, and the reason a pinned static
-    // tick stays at its short cadence while a hand is near and sleeps when none is (see
-    // `the_pin_asks_the_pointer`). It is asked of the box the wheel hook reads, so the tick and the
-    // hook answer the one question the one way.
+    // Update `POINTER_NEAR_PIN` from the tick's cursor and `PIN_WINDOW_BOX` (the same box the wheel
+    // hook reads in `note_the_pointer_near_a_pin`, so hook and tick agree). `the_pin_asks_the_pointer`
+    // reads it to keep the short pinned cadence while a hand is near and sleep when none is.
     set_pointer_near_the_pin(
         !pin.collapsed
             && crate::app::seam::PIN_WINDOW_BOX
@@ -510,63 +491,56 @@ pub(super) fn refresh_pin_chrome(
                 .is_some_and(|(window, point)| pointer_is_near_the_pin_box(window, point)),
     );
 
-    // The volume popup is asked about on this clock before the strips are, and asked about for
-    // every kind: it is the transport bar's own, and a kind whose chrome is never hidden still has
-    // a popup that belongs on screen only while it is being used (see `refresh_pin_volume`).
+    // ORDER: refresh the volume popup before the strips — a popup it closes must not keep holding the
+    // transport bar up in the `bar` expression below. Runs for every kind and before the collapsed
+    // return; the panel hangs off the transport's Volume button or the sound card's volume button
+    // (`pinned_volume_panel`), not only off a strip.
     let closed = refresh_pin_volume(pin, cursor);
 
-    // The box a wheel notch over the volume control belongs to is published on this clock as well,
-    // because the tick is where the panel's own state is asked of the pin rather than of a lock the
-    // hook cannot take (see `publish_pin_volume_region`).
+    // Publish the wheel-hook volume region (button + open panel) from the tick: the hook cannot take
+    // `PIN_STATE`; the hook checks `PIN_VOLUME_REGION` before `PIN_ZOOM_REGION`
+    // (`src/shell/wheel_input.rs::wheel_hook_proc`).
     publish_pin_volume_region(Some(pin));
-    // And the pace's control, published on the same clock for the same reason: the hook asks the box
-    // before it asks the picture's own, so a notch over a pace panel is never the zoom's (see
-    // `PIN_FPS_REGION`).
+    // Publish the FPS-control region on the same clock; the hook checks `PIN_FPS_REGION` before the
+    // picture zoom box so a notch over the pace panel is never the zoom's.
     publish_pin_fps_region(Some(pin));
 
-    // The card's menu is asked about on this clock as well: it is a panel over the card, and
-    // where the pointer is on it is a question the same tick answers — the row under the hand
-    // to wash, the Seek row's hover timer, and whether a flyout that is up is still wanted (see
-    // `refresh_pin_menu`). It is asked of every kind and answers nothing where no menu is up.
+    // Card menu: row under the hand, flyout hover timer and whether an open flyout is still wanted
+    // (`src/ui/preview_window/pin_menu.rs::refresh_pin_menu`); returns false immediately when
+    // `!pin.menu.open`, so it is cheap on every kind.
     let menu = refresh_pin_menu(pin, now, cursor);
 
-    // A bubble has no caption and no window of its own on the screen, so it has no name to be
-    // saying and no button to say it about: a name is put away with the window it belongs to.
+    // Collapsed: pin window hidden behind the bubble, no caption strip or caption buttons. Clear the
+    // caption tooltip (`refresh(None, now)`) and return only popup/menu/tooltip changes; strip, card,
+    // playlist and find polls do not run for a bubble.
     if pin.collapsed {
         return closed || menu || pin.tooltip.refresh(None, now);
     }
 
-    // A kind whose chrome the pointer can ask for has strips the pointer asks for, and this is
-    // the question about them. A kind whose chrome is in bands around its media and is never
-    // hidden — a page of text, an archive listing — has a caption that is always there instead,
-    // and so has nothing to be asked: `PinChrome::always` already carries that answer in the pin
-    // (see `pin_hides_chrome`).
+    // Pointer-asked strips exist only when `pin.hides_chrome` (overlay kinds: chrome drawn over the
+    // media). Band kinds (`!hides_chrome`: Text/Archive/Peazip/full Pdf/Audio/None, plus
+    // EngineSvg/EngineFont with page running) carry `PinChrome::always` and are not touched here
+    // (`pin_hides_chrome`, `pin_overlay_chrome`).
     let mut shown = false;
     if pin.hides_chrome {
-        // A pin waiting on its hosted film's first frame shows no chrome meanwhile: the strips
-        // belong to the pin-mode frame, and that frame is not on screen yet. The handover shows
-        // no chrome either — it is the pin's first frame, not an arrival, and only the pointer
-        // asks a strip back (see `pin_film_host::settle_pin_handover`).
+        // Hosted-film handover (`pin_chrome_is_held_down` -> `pin_handover_armed`) forces both strips
+        // off: the pinned player is waiting for its first frame and the pin window is not on screen
+        // yet; a handover is not an arrival, only the pointer asks strips back
+        // (`src/ui/preview_window/pin_film_host.rs::settle_pin_handover`).
         //
-        // A file step holds the strips down while it is on its way: the strips go down with the
-        // step, not with the ask, and the file that replaces it asks them back (see
-        // `pin_chrome_is_held_down`).
-        //
-        // A hosted film whose player has a window but no frame yet is a band that would be black
-        // behind an *arrival's* chrome: the strips of an arrival window wait for the picture the
-        // player itself says it drew. What they do not wait for is the pointer's chrome, which is
-        // the strip a hand is already resting on: a file step's incoming player has its window under
-        // the host for a tick or more before its frame is proved, and a step is not an arrival —
-        // taking the hand's strip down there is the blink a step used to have (see
-        // `take_up_pinned_window`).
+        // `film_window_without_a_picture`: hosted player has its window up
+        // (`the_hosted_player_is_drawing`) but no proved frame (`!the_hosted_frame_is_up`). GOTCHA: a
+        // file step's incoming player is in this state while its frame is not proved; a step is not an
+        // arrival, so the arrival branch waits for the frame while the pointer branch keeps an
+        // already-shown strip up (see below).
         let pid = VIDEO_PID.load(Ordering::SeqCst);
         let film_window_without_a_picture = pin_film_host::the_hosted_player_is_drawing(pid)
             && !pin_film_host::the_hosted_frame_is_up(pid);
         let (caption, bar) = if pin_chrome_is_held_down() {
             (false, false)
         } else {
-            // The arrival window is spent the moment it closes, and there is no bringing it back:
-            // what asks for a strip after it is the pointer and nothing else.
+            // Arrival window is one-shot: clear `until` once `now >= until`; afterwards only the
+            // pointer asks strips (`PinChrome::on_arrival` is the only setter).
             if pin.chrome.until.is_some_and(|until| now >= until) {
                 pin.chrome.until = None;
             }
@@ -576,18 +550,16 @@ pub(super) fn refresh_pin_chrome(
                 true => (true, true),
                 false => {
                     let (caption, bar) = pin_chrome_near(pin, cursor);
-                    // Near is only geometric: a pointer over a window standing over the pin is near
-                    // it without hovering it, so the strips stay hidden there (see
-                    // `pin_chrome_occluded`).
+                    // `pin_chrome_near` is geometric only; a window standing over the pin is near
+                    // without hovering it, so hide both strips when occluded (`pin_chrome_occluded`).
                     let (caption, bar) = if (caption || bar) && pin_chrome_occluded(pin, cursor) {
                         (false, false)
                     } else {
                         (caption, bar)
                     };
-                    // **A strip that is already on the screen stays while the film it belongs to has
-                    // no frame yet**: the band behind it is black either way, and taking it out from
-                    // under a hand resting on it is the blink a step's wait used to be. What the gate
-                    // above keeps is a strip that is *down* down (see `PinChrome::hidden`).
+                    // While `film_window_without_a_picture`, intersect with previous state: a strip
+                    // that is down stays down (`PinChrome::hidden`), an up strip stays only if still
+                    // asked (`caption && pin.chrome.caption`) — no blink under a resting hand.
                     if film_window_without_a_picture {
                         (caption && pin.chrome.caption, bar && pin.chrome.bar)
                     } else {
@@ -597,14 +569,10 @@ pub(super) fn refresh_pin_chrome(
             }
         };
 
-        // The strip the popup came out of stays showing while it is open, whatever the pointer
-        // is doing: the popup is drawn in this window's own rows above that strip, and a bar
-        // that went away underneath it would take the button that opened it with it. Only a kind
-        // that draws one is held up by it, though — a sound's popup hangs off a button on the
-        // card rather than off a strip, and `bar` for a kind with no strip would otherwise be
-        // stuck true for as long as the popup is open.
-        // A strip the popup came out of stays showing while it is open, whichever of the bar's two
-        // own controls opened it (see `TransportPart::Volume` and `TransportPart::Fps`).
+        // Transport bar stays up while its Volume or Fps popup is open (`TransportPart::Volume`,
+        // `TransportPart::Fps`): hiding the bar would hide the button that opened the popup. Gated by
+        // `pin.transport_bar` so a sound card's popup (button on the card, no strip) cannot force a
+        // nonexistent bar on.
         let bar = pin.transport_bar && (bar || pin.volume.open || pin.fps.open);
 
         shown = (pin.chrome.caption, pin.chrome.bar) != (caption, bar);
@@ -612,40 +580,24 @@ pub(super) fn refresh_pin_chrome(
         pin.chrome.bar = bar;
     }
 
-    // A sound's card carries its own buttons, and what the pointer is on one of them is a question
-    // asked on this clock as well as on the pointer's, for the same reason the strips are: a button
-    // lit under a pointer that has walked away from the window is exactly what a caption refuses to
-    // let happen to its own. It is asked here and not only in `pinned_mouse_move` because a pointer
-    // that leaves the window sends no more moves — the lit button would simply stay lit. It is asked
-    // of every kind rather than of the ones whose chrome hides, because a card is a media frame and
-    // has no arrival window to be spent in: it is showing for as long as the window is up.
+    // Sound card hover (controls, window buttons, facts line): asked here and on
+    // `src/ui/preview_window/pin_input.rs::pinned_mouse_move`; the tick is what notices the pointer
+    // leaving, since no more moves arrive. Runs for every kind (outside `hides_chrome`): a card is a
+    // media frame with no pointer-asked/arrival chrome (`pin_audio_hover_refresh`).
     let card = pin_audio_hover_refresh(pin, cursor);
 
-    // And the playlist band under a card, which is a band of rows the same way: the pointer that
-    // has left the pin sends it no more moves, and a row left marqueed under one that is somewhere
-    // else is a name travelling across a row nobody is looking at (see
-    // `pin_playlist::pin_playlist_hover_refresh`, which asks the window the pointer is in for the
-    // row rather than the box the pin is laid out in).
+    // Playlist band row hover (same tick reason: a departed pointer sends no moves); asks the window
+    // the pointer is in for the row, not the pin's laid-out box
+    // (`src/ui/preview_window/pin_playlist.rs::pin_playlist_hover_refresh`).
     let playlist =
         pin_playlist::pin_playlist_hover_refresh(pin, pin_lifecycle::pinned_window(), cursor);
 
-    // A name belongs to a button, and a button belongs to a pointer that is still on it. The
-    // pointer is read from the cursor rather than from `pin.hovered`, because that is only
-    // written on a move *this* window is sent, and a pointer that has left the pin — over a
-    // modal dialog, or simply off to one side — sends it nothing more. A name left up for a
-    // pointer that has gone is a caption naming a button the hand is not on. This is the same
-    // reading `pin_chrome_near` does, and for the same reason: a strip that is not under the
-    // pointer cannot be asked for by looking at where the pointer was.
-    //
-    // It is asked on every kind, because a caption is a caption whichever kind it belongs to and
-    // the two hand-off buttons are on all of them — the name hangs below the strip rather than
-    // inside it, so it is drawn over the media band a kind without a hidden caption still has.
-    //
-    // It is asked *before* the two above are answered, and that is the whole of why: `||`
-    // short-circuits, so a tick that was already going to repaint because a strip came or went
-    // would never reach this question — and the name it was about to start saying, or stop
-    // saying, would sit wrong on the caption until the pointer happened to move again. All
-    // three are asked every tick; whether any of them changed is the answer.
+    // Caption tooltip: `pin.hovered` (caption button, written only by moves this window receives)
+    // ANDed with `cursor` still inside the caption band, so a departed pointer (which sends no more
+    // moves) clears the name; written-line part from `caption_text_tooltip_target` (cursor). Runs on
+    // every kind (caption exists for all; tooltip layout hangs below the strip over the media band —
+    // `src/text/pin_chrome/bubble.rs::tooltip_layout`), and every tick: all polls below are evaluated
+    // unconditionally before the OR return (no short-circuit).
     let spoken = cursor
         .filter(|(x, y)| {
             let window = pin.window_box();
@@ -656,11 +608,10 @@ pub(super) fn refresh_pin_chrome(
     let text_spoken = caption_text_tooltip_target(pin, cursor);
     let spoken = pin.tooltip.refresh_with_text(spoken, text_spoken, now);
 
-    // And the find bar's card over a pinned page, which is a card over a media band the same way a
-    // sound's is: the pointer that has left the pin sends it no more moves, and a control left lit
-    // under a pointer that is somewhere else is exactly what a caption refuses to let happen to its
-    // own. It is asked of the pin in hand rather than through `text_find::hover`, which asks for this
-    // lock again (see `text_find::hover_over`).
+    // Find-bar card over a pinned page: same tick poll (a departed pointer sends no moves). Asked of
+    // the pin in hand via `src/ui/preview_window/text_find.rs::hover_over(pin, local_x, local_y)`;
+    // outside the window box passes `(-1, -1)` to clear the hover. `text_find::hover` re-locks
+    // `PIN_STATE`, so it is not used here.
     let window = pin.window_box();
     let find = cursor
         .filter(|(x, y)| *x >= window.0 && *x < window.2 && *y >= window.1 && *y < window.3)
@@ -670,16 +621,17 @@ pub(super) fn refresh_pin_chrome(
     spoken || shown || closed || card || playlist || menu || find
 }
 
-/// Which part of the caption's written line owes a tooltip for the pointer at `cursor`, or nothing
-/// where the pointer is not on a run with something to say.
+/// Caption text part whose tooltip the pointer at `cursor` asks for, or `None`.
+/// CONTRACT: `None` when no cursor, collapsed, `pin.caption <= 0`, `!pin.chrome.caption`, pointer
+/// outside `window.1..window.1 + pin.caption`, or
+/// `!pin_chrome::caption_fits(width, pin.dpi, pin.frame != PinFrame::None)` (false when width <= 0).
+/// Otherwise `CaptionTextLayout::tooltip_part_at(local_x, local_y)` (`src/text/pin_chrome/caption.rs`):
+/// - `Detail` on the detail or separator run;
+/// - `Filename` on the title run only when `!detail_complete` (facts cut or omitted);
+/// - `Filename` in the empty title room `0..name_right` when both runs are absent and `line_present`
+///   (caption narrowed past its name).
 ///
-/// The name owes the caption's whole line — the name and the facts after it — as a tooltip where
-/// the facts did not fit whole beside it, whether they were cut short or left off altogether for
-/// want of room. The facts owe their own whole wording as a tooltip wherever they are drawn, even
-/// where every fact is already said: the strip's run is the whole line only when the window is
-/// wide enough for it, and the tooltip is where the rest is read. A caption narrowed past even its
-/// name draws no run at all, and the empty title room at its top left still owes that whole line
-/// to the pointer over it (see `CaptionTextLayout::tooltip_part_at`).
+/// `caption_tooltip_text`: `Detail` -> facts string; `Filename` -> name + separator + facts.
 fn caption_text_tooltip_target(
     pin: &PinnedPreview,
     cursor: Option<(i32, i32)>,
@@ -707,15 +659,16 @@ fn caption_text_tooltip_target(
     layout.tooltip_part_at(x - window.0, y - window.1)
 }
 
-/// The card's own control the pointer is on, asked of the cursor's place on the screen rather than
-/// of anything the window was sent, and answered whether it changed — which is whether the card
-/// owes itself a repaint.
-///
-/// A pointer resting on the card is asked about every control at once rather than one at a time,
-/// because the card is a media frame and not a strip of chrome: there is no band of it to come and
-/// go, so what a hand is on is settled on this clock and nowhere else. What the hand must also be
-/// near is the card's own command bar, so that a hand on the artwork asks for nothing (see
-/// `pin_audio_control_revealed`).
+/// Poll the sound card's hover state from screen-space `cursor`; returns true if any state changed
+/// (card needs repaint, marks `AUDIO_CARD_DIRTY`).
+/// CONTRACT: updates `pin.audio_hovered` (control from `pin_audio_control_at`, filtered by
+/// `pin_audio_control_revealed`), `pin.audio_window_buttons` (four window buttons band/span via
+/// `pin_audio_window_buttons_at`) and `pin.audio_facts_hovered` (facts line via `pin_audio_facts_at`).
+/// Asked both here (tick) and from `src/ui/preview_window/pin_input.rs::pinned_mouse_move` (via
+/// `refresh_pin_chrome` and its own copy); the tick is what clears hover after the pointer leaves (no
+/// more moves arrive). Non-window controls require the pointer in the card's command-bar band (±16
+/// logical px, `pin_audio_control_revealed` -> `pin_audio_command_bar_band`), so artwork hover asks
+/// nothing.
 pub(super) fn pin_audio_hover_refresh(pin: &mut PinnedPreview, cursor: Option<(i32, i32)>) -> bool {
     let window = pin.window_box();
     let hovered = cursor.and_then(|(x, y)| {
@@ -725,13 +678,10 @@ pub(super) fn pin_audio_hover_refresh(pin: &mut PinnedPreview, cursor: Option<(i
             .filter(|control| pin_audio_control_revealed(pin, y - window.1, *control))
     });
 
-    // The two window buttons come and go with the hand as well, and are
-    // asked here as well as on every move because the tick is what paints
-    // the card again: a hand in the top band — the band as tall as the
-    // buttons' own hit boxes — and across the columns the buttons stand in
-    // is a hand near the buttons themselves, and a hand anywhere else is a
-    // hand asking for the name's corner back (see
-    // `pin_audio_window_buttons_at`).
+    // The card's four window buttons (AlwaysOnTop, Detach, Minimize, Close) show only when the cursor
+    // is in both `src/text/audio_preview/page.rs::window_button_band` (top band as tall as the hit
+    // boxes) and `window_button_span` (columns from leftmost to rightmost button ± margin) — see
+    // `pin_audio_window_buttons_at`; anywhere else hides them again so the name corner shows.
     let shown = cursor.is_some_and(|(x, y)| {
         x >= window.0
             && x < window.2
@@ -744,9 +694,9 @@ pub(super) fn pin_audio_hover_refresh(pin: &mut PinnedPreview, cursor: Option<(i
     pin.audio_hovered = hovered;
     pin.audio_window_buttons = shown;
 
-    // And the facts line, which is the one band of the card that is not a control: a pointer resting
-    // on it is what engages its scroll, and one that has left it winds the line home (see
-    // `pin_audio_facts_at` and `audio_preview::NameScroll::set_engaged`).
+    // Facts line (not a control): resting on it engages its marquee scroll, leaving winds it home
+    // (`pin_audio_facts_at`; read by `src/ui/preview_window/pin_lifecycle.rs::audio_facts_line_engaged`
+    // -> `src/text/audio_preview/card.rs::NameScroll::set_engaged` in `event_loop.rs`).
     let on_the_line = cursor.is_some_and(|(x, y)| {
         x >= window.0
             && x < window.2
@@ -757,9 +707,9 @@ pub(super) fn pin_audio_hover_refresh(pin: &mut PinnedPreview, cursor: Option<(i
     let changed = changed || pin.audio_facts_hovered != on_the_line;
     pin.audio_facts_hovered = on_the_line;
 
-    // The card is a media frame and not chrome, so repainting the window alone would redraw the
-    // *old* card with the old button still lit under it: what shows the wash is the card's own
-    // paint, and this is the one place in the pin that has to know that.
+    // Card is a media frame, not chrome: a bare window repaint reuses the cached card (old button
+    // wash), so a change must mark `AUDIO_CARD_DIRTY` (drained by the loop's audio arm and by
+    // `pin_chrome_owes_a_repaint` for non-Audio pins).
     if changed {
         AUDIO_CARD_DIRTY.store(true, Ordering::Release);
     }
@@ -767,23 +717,20 @@ pub(super) fn pin_audio_hover_refresh(pin: &mut PinnedPreview, cursor: Option<(i
     changed
 }
 
-/// Whether the volume popup is still wanted, answering whether it has been put away — which is
-/// whether the window owes a repaint for it.
-///
-/// It belongs to the button that opened it and to nothing else, so it is kept while the pointer is
-/// anywhere in that control — the panel itself, or the strip the button sits in — and put away once
-/// the pointer is away from the whole of it. A knob being held keeps it whatever the pointer is
-/// doing: a drag is the pointer's, and a drag that has left the panel is a level being taken to an
-/// end rather than a popup being dismissed.
+/// Poll whether the volume popup is still wanted; returns true only if it was open and is now closed
+/// (repaint owed).
+/// CONTRACT: false with no change when `!pin.volume.open || pin.volume.dragging` (a held knob keeps
+/// the popup whatever the pointer does) or when `pinned_volume_panel`/`pinned_volume_button` is
+/// `None`. Otherwise keeps it open while cursor is in the button rect, in the panel rect expanded by
+/// `logical_px(dpi, PIN_CHROME_NEAR_PIXELS).max(1)`, or in either `pin_chrome_near` band; otherwise
+/// sets `pin.volume.open = false` and returns true.
 pub(super) fn refresh_pin_volume(pin: &mut PinnedPreview, cursor: Option<(i32, i32)>) -> bool {
     if !pin.volume.open || pin.volume.dragging {
         return false;
     }
 
-    // Asked of the pin this function is handed rather than of whichever pin is installed, because
-    // this is the tick's reader and it must be talking about the window under the hand: a panel
-    // answered against another window is a panel that closes while the pointer is still on it (see
-    // `pinned_volume_panel`).
+    // Ask `pinned_volume_panel(pin)` of the pin in hand, not the installed pin: the tick must measure
+    // the window under the hand or the popup closes while the pointer is still on it.
     let Some(popup) = pinned_volume_panel(pin) else {
         return false;
     };
@@ -795,9 +742,9 @@ pub(super) fn refresh_pin_volume(pin: &mut PinnedPreview, cursor: Option<(i32, i
     let window = pin.window_box();
     let on_the_popup = cursor.is_some_and(|(x, y)| {
         let (x, y) = (x - window.0, y - window.1);
-        // The button itself counts as the control it is, and not only what its margin
-        // reaches: a wheel notch there opens the panel, and one that closed it on the next
-        // tick would flash a panel the user is still turning.
+        // Button rect is tested exactly, while the panel is expanded by `margin`: a wheel notch on the
+        // button opens the panel (`src/ui/preview_window/pin_input.rs::open_pin_volume`) and must not
+        // be closed on the next tick.
         (x >= button.left && x < button.right && y >= button.top && y < button.bottom)
             || (x >= popup.panel.left - margin
                 && x < popup.panel.right + margin
@@ -814,19 +761,15 @@ pub(super) fn refresh_pin_volume(pin: &mut PinnedPreview, cursor: Option<(i32, i
     true
 }
 
-/// Which of the strips a pinned window's chrome is drawn in the pointer is near — near enough that
-/// the strip comes out.
-///
-/// They are answered one at a time rather than as one question, and that is the whole of what this
-/// function is for: the caption is over the picture's first rows and the bar over its last, and a
-/// hand at one end of a window is not a hand that has asked for what is at the other end of it. What
-/// they have in common is the room beside them — a strip is asked for from either side of the
-/// window's own edge, since a pointer that has not quite arrived is on its way there — so a pointer
-/// out beyond the window's sides is near neither.
-///
-/// Near is geometric only: whether the pointer is really over the pin rather than over a window
-/// standing over it is the hover question's own, asked where the answer is used (see
-/// `pin_chrome_occluded`).
+/// Geometric pointer-near test for the two chrome strips; returns `(near_caption, near_bar)`.
+/// CONTRACT: `None` cursor -> `(false, false)`. `margin = logical_px(dpi, PIN_CHROME_NEAR_PIXELS).max(1)`;
+/// `None` if `x < window.0 - margin || x > window.2 + margin`.
+/// `at_the_top`: `y` in `[window.1 - margin, window.1 + caption + margin]` (`caption = pin.caption`).
+/// `at_the_bottom`: `transport > 0 && y` in `[window.3 - transport - margin, window.3 + margin]`
+/// (`transport = pinned_transport_height(dpi, pin.transport_bar)`).
+/// Geometric only: occlusion/hover is checked by `pin_chrome_occluded` where strips are decided;
+/// strip selection calls this only under `pin.hides_chrome`, while `refresh_pin_volume` uses both
+/// bands to keep the popup open.
 pub(super) fn pin_chrome_near(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -> (bool, bool) {
     let Some((x, y)) = cursor else {
         return (false, false);
@@ -841,11 +784,9 @@ pub(super) fn pin_chrome_near(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -
     let caption = pin.caption;
     let transport = pinned_transport_height(pin.dpi, pin.transport_bar);
 
-    // A caption drawn *over* its media comes out when the pointer is near it and nowhere else,
-    // because it is in the way of the picture the window is for. A caption in a band of its own
-    // above the media is in the way of nothing and is never asked for, and a kind with no caption
-    // at all is not asked about either: `caption` is nothing and the first band of the window is
-    // the media's own first row (see `pinned_caption_height`).
+    // `caption = pin.caption` (`pinned_caption_height`; 0 for Audio, so `at_the_top` is then just the
+    // margin band around `window.1`). `transport = pinned_transport_height(dpi, pin.transport_bar)`;
+    // 0 -> `at_the_bottom` always false.
     let at_the_top = y >= window.1 - margin && y <= window.1 + caption + margin;
     let at_the_bottom =
         transport > 0 && y >= window.3 - transport - margin && y <= window.3 + margin;
@@ -853,17 +794,15 @@ pub(super) fn pin_chrome_near(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -
     (at_the_top, at_the_bottom)
 }
 
-/// How near the pointer has to come to a standing pin's window for the loop to keep its short
-/// cadence: past the window's own edge, so that the 24 logical pixels the chrome asks within are
-/// covered on a display scaled up as well as one at 100%.
+/// Pointer-near reach for keeping the loop's short pinned cadence.
+/// UNIT: screen px, fixed (not DPI-scaled); 48 = 2 * `PIN_CHROME_NEAR_PIXELS` (24 logical), covering
+/// the chrome reach up to 200% display scaling and wider than needed at 100%.
 pub(super) const POINTER_NEAR_PIN_PIXELS: i32 = 48;
 
-/// Whether `point` is close enough to the pin's window `window` that the pointer may be asking it
-/// for its chrome (see `pin_chrome_near`, which asks the same question of the same box).
-///
-/// It is the band across the top and the band across the bottom, the two places a strip is drawn
-/// at, and not the whole window: a pointer resting in the middle of a picture is asking it for
-/// nothing and is not a reason to keep the loop ticking.
+/// Whether `point` is near `window`'s top/bottom chrome bands (loop cadence + hook wake; looser than
+/// `pin_chrome_near`, fixed 48 px margin).
+/// CONTRACT: `across = x in [window.0 - 48, window.2 + 48]`; top band `y in [window.1 - 48,
+/// window.1 + 96]`; bottom band `y in [window.3 - 96, window.3 + 48]`; middle of the window false.
 pub(super) fn pointer_is_near_the_pin_box(window: ScreenRegion, point: (i32, i32)) -> bool {
     let (x, y) = point;
     let margin = POINTER_NEAR_PIN_PIXELS;
@@ -874,24 +813,24 @@ pub(super) fn pointer_is_near_the_pin_box(window: ScreenRegion, point: (i32, i32
     across && (at_the_top || at_the_bottom)
 }
 
-/// Whether the pointer was last seen near the standing pin's window (see
-/// `note_the_pointer_near_a_pin` and `the_pin_asks_the_pointer`).
+/// Whether the pointer was last seen near the standing pin's window. Written by the wheel hook
+/// (`note_the_pointer_near_a_pin`, AcqRel swap) and the tick (`set_pointer_near_the_pin`, Release);
+/// read Acquire by `pointer_is_near_the_pin` / `the_pin_asks_the_pointer`.
 static POINTER_NEAR_PIN: AtomicBool = AtomicBool::new(false);
 
-/// Whether the pointer is near the standing pin, as the wheel hook and the tick last answered it.
+/// Whether the pointer is near the standing pin (`POINTER_NEAR_PIN`, Acquire), as last written by
+/// the wheel hook or the tick.
 pub(super) fn pointer_is_near_the_pin() -> bool {
     POINTER_NEAR_PIN.load(Ordering::Acquire)
 }
 
-/// Note whether the pointer is near the standing pin's window, waking the preview loop where the
-/// answer changed.
-///
-/// **It is the wheel hook's own read**, on every move the desktop reports: the hook is the one
-/// thing this app has that sees the pointer while it is over nobody of ours, and a pin whose
-/// hidden chrome is asked for by a hand approaching its top edge has to be told — a loop that
-/// slept until the pointer entered the window would keep the caption from appearing for the 24
-/// pixels a hand travels before it gets there (see `pin_chrome_near`). A move that changes nothing
-/// costs the hook one comparison and no wake.
+/// Record whether `point` is near the standing pin's window; wakes the preview loop only when the
+/// answer changed (`POINTER_NEAR_PIN.swap`, `wake_preview_loop`).
+/// Called from the low-level mouse hook on every `WM_MOUSEMOVE` (`src/shell/wheel_input.rs`): the
+/// hook sees the pointer outside any of this app's windows, so a hand approaching a hidden caption
+/// edge wakes a sleeping loop before entering the window (fixed 48 px band,
+/// `pointer_is_near_the_pin_box`; the chrome itself asks within `PIN_CHROME_NEAR_PIXELS` logical px).
+/// Unchanged moves cost one comparison and no wake.
 pub(crate) fn note_the_pointer_near_a_pin(point: (i32, i32)) {
     let near = pinned()
         && crate::app::seam::PIN_WINDOW_BOX
@@ -903,28 +842,26 @@ pub(crate) fn note_the_pointer_near_a_pin(point: (i32, i32)) {
     }
 }
 
-/// Set the near answer from the tick that has the pin's own box and the cursor in hand, without
-/// waking anything: the loop is already awake and is the one asking.
+/// Store the near answer from the tick/move (`refresh_pin_chrome`) without waking: the loop is
+/// already awake and asking. Release store; the hook path uses `note_the_pointer_near_a_pin`.
 pub(super) fn set_pointer_near_the_pin(near: bool) {
     POINTER_NEAR_PIN.store(near, Ordering::Release);
 }
 
-/// Whether the standing pin still has something the loop has to ask the desktop about on its own
-/// clock, and so keeps the short pinned cadence instead of sleeping until a message or a wake.
+/// Whether a standing pin keeps the short pinned cadence (`STATIC_PIN_WAIT_MS`, 50 ms) instead of
+/// sleeping until a message/wake (`STATIC_PIN_IDLE_WAIT_MS`, 1500 ms;
+/// `src/ui/preview_window/tick.rs::the_wait_a_tick_takes`).
+/// CONTRACT: `false` when `!pinned()`. True when any of:
+/// - `pin_window::pin_claims_the_keyboard() && !pin_is_focused()`;
+/// - `text_find::is_open()`, `text_caret::a_caret_is_blinking()`, `pin_playlist::search_has_focus()`;
+/// - `!pin.collapsed && pointer_is_near_the_pin()`;
+/// - `a_pin_asks_the_pointer(pin)` (drag, arrival `until`, visible hiding strips, caption hover/press,
+///   volume/fps/menu open, tooltip asking, card hover/press/window-buttons/facts).
 ///
-/// What is asked of a pin and not told to it by a message is the pointer's own place: a strip a
-/// hand asked for (so the loop notices when the hand leaves), a caption button it is on, a tooltip
-/// it is waiting on or reading, a volume or pace panel or a menu that is open, a card's hover
-/// states, an arrival window still running, or a drag in progress. The pointer being near the pin
-/// at all is one of them, because that is what asks a hidden strip for its chrome.
-///
-/// And the two things outside the pin's own state: a keyboard claim the pin is still waiting to be
-/// given back (one it holds no longer, so the next tick asks again), and a text page's caret blink,
-/// which is the one mark that turns over with nothing having happened.
-///
-/// **Nothing on this list is true of an idle pinned picture**, which is the whole of what lets its
-/// loop sleep through a wheel's travel that is not running, a pointer that is elsewhere and a
-/// window that is doing nothing: it wakes for a message or a wake, not twenty times a second.
+/// Falls back to `pointer_is_near_the_pin()` when `pinned()` is true but `pin_state()`/`pin()` is
+/// absent (poisoned lock).
+/// WHY: an idle pinned picture has none of these true, so its loop sleeps at the long idle ceiling
+/// (~2 ticks per 3 s).
 pub(super) fn the_pin_asks_the_pointer() -> bool {
     if !pinned() {
         return false;
@@ -943,8 +880,8 @@ pub(super) fn the_pin_asks_the_pointer() -> bool {
     let Some(pin) = pinned.pin() else {
         return pointer_is_near_the_pin();
     };
-    // A collapsed pin is a bubble that stands in a window of its own, so the box the pointer would
-    // be near is the hidden window's rather than the bubble's: it asks for no chrome.
+    // Collapsed bubble is its own window; the pin's hidden window box must not keep the short
+    // cadence via `pointer_is_near_the_pin` (`refresh_pin_chrome` stores near=false when collapsed).
     if !pin.collapsed && pointer_is_near_the_pin() {
         return true;
     }
@@ -952,12 +889,12 @@ pub(super) fn the_pin_asks_the_pointer() -> bool {
     a_pin_asks_the_pointer(pin)
 }
 
-/// Whether the pin's own state has something the pointer or a clock is asked about (see
-/// `the_pin_asks_the_pointer`).
+/// Whether `pin`'s own state has something the pointer or a clock is asked about (see
+/// `the_pin_asks_the_pointer`); a collapsed pin checks only `menu.open` / `tooltip.is_asking()`.
 pub(super) fn a_pin_asks_the_pointer(pin: &PinnedPreview) -> bool {
     if pin.collapsed {
-        // A bubble is a window of its own that answers its own presses, and it has no chrome the
-        // pointer asks for: what is left on this clock is a panel or a name over it.
+        // Collapsed bubble: its own window answers its own presses, no pointer-asked chrome; only an
+        // open menu panel or an asking tooltip keeps the clock.
         return pin.menu.open || pin.tooltip.is_asking();
     }
 
@@ -976,44 +913,26 @@ pub(super) fn a_pin_asks_the_pointer(pin: &PinnedPreview) -> bool {
         || pin.audio_facts_hovered
 }
 
-/// Whether the pointer the chrome's hover question is about is over another window rather than
-/// the pin's own: a hand past the pin's edge counts as near, but one over a window standing over
-/// the pin is a hand somewhere else — Notepad over the pin is not a hand asking for the pin's
-/// caption (see `refresh_pin_chrome`).
+/// Whether a window other than the pin's own stands over the pin at `cursor` (see
+/// `refresh_pin_chrome`): a hand over Notepad standing over the pin is not asking for the pin's
+/// caption.
 ///
-/// **A window of the film the pin is showing is the pin, not a window over it.** A player begun for
-/// the pin is born at the band and shows itself there before the host has it (see
-/// `pin_film_thumbnail::the_source_launch_origin`), so the hand resting on a strip during a step is
-/// over a window of a player this app began for a film — the incoming one, or the outgoing one it is
-/// kept on screen until the incoming one draws — and a film the pin is showing is not a program
-/// standing over it. The film's host answers the same way for a step whose player is already drawing
-/// in it.
+/// CONTRACT: `false` when `cursor` is `None`, outside `pin.window_box()`, or there is no
+/// `real_pin_window`; the desktop margin `pin_chrome_near` reaches (`PIN_CHROME_NEAR_PIXELS` past
+/// the edge) is never occluded, so a hand one pixel above the caption still gets it. Otherwise
+/// `under = window_at_point(x, y)` is occluded iff `under != hwnd` and
+/// `!a_window_of_the_pins_own(under)` (traced when occluded).
 ///
-/// **The player is asked of the app's own record rather than of the pid the host happens to hold**,
-/// and that is what makes the answer the same at every tick of a handover: the host names whichever
-/// player the step last recorded, while the window under the hand is whichever of the two is in
-/// front, and a rule keyed on that one pid answers the same window as somebody else's on the ticks
-/// where the two disagree — the intermittent strip (see `engine_processes::holds_a_player`).
+/// WHY the window under the point rather than z-order: the strips are disabled children
+/// (`pin_chrome_strips`), skipped by `WindowFromPoint`, so over the pin's own chrome the pin window
+/// comes back.
 ///
-/// **A window of this app's own is the pin, not a window over it**, whether it is a window of a film
-/// the pin is showing or one of the app's own: with `Pin Mode → Always On Top` off a pin on the screen
-/// wears the taskbar stand-in, which is a window of this app's own and can stand over the pin's
-/// caption — the intermittent strip the user's trace named, by a window that was neither the film's
-/// host nor the player. The question of whose window it is is the one the rest of the app asks (see
-/// `pin_lifecycle::pid_is_the_previews`), asked here of the same pids.
-///
-/// Asked of the window under the point rather than of the order, because the pin's children —
-/// the strips — are disabled and `WindowFromPoint` skips them, so the pin's own window comes back
-/// wherever the pointer is genuinely over the pin's chrome; the film host standing over the band is
-/// read as the pin's own as well, because the band is the pin's picture (see
-/// `a_window_of_the_pins_own`). A pin with no window of its own has nothing standing over it to ask
-/// about, so there the geometric question stands as it did.
-///
-/// **The margin is no place a window can stand over the pin**: `pin_chrome_near` reaches
-/// `PIN_CHROME_NEAR_PIXELS` past the pin's own edge, and the desktop there answers whatever
-/// the hand left — Explorer, the desktop — which is not a cover of this pin but the world
-/// outside it. So only a point inside `pin.window_box()` is asked what stands under it, and
-/// the hand one pixel above the caption gets the caption it is reaching for.
+/// A window of the pin's film counts as the pin, not as a cover: the film host
+/// (`pin_film_host::film_host`), a player window this app began (`engine_processes::holds_a_player`)
+/// — the incoming player or the outgoing one kept until its replacement draws, so the one pid the
+/// host names is not enough — and any window of this app's own process or its player
+/// (`pin_lifecycle::pid_is_the_previews`, e.g. the taskbar stand-in worn with `Always On Top` off).
+/// See `a_window_of_the_pins_own`.
 fn pin_chrome_occluded(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -> bool {
     let Some((x, y)) = cursor else {
         return false;
@@ -1037,28 +956,23 @@ fn pin_chrome_occluded(pin: &PinnedPreview, cursor: Option<(i32, i32)>) -> bool 
     occluded
 }
 
-/// Whether a window under the pointer belongs to the pin rather than to somebody else: the pin's own
-/// window and its children, the film's host — a window of this app's standing at the band the pin is in
-/// — a window of any player this app began for a film, and a window of this app's own process at all
-/// (see `pin_chrome_occluded`). No window at all under the point is nobody's, which is the same answer
-/// as the pin's: nothing stands over a pin in open space.
+/// Whether `under` (`WindowFromPoint`'s answer) is the pin's own rather than somebody else's (see
+/// `pin_chrome_occluded`).
 ///
-/// The player is asked for by its process, which is the same question the hover's own probe asks of
-/// a film's window — and of the app's record of the players it began rather than of the host, because
-/// the host names one player and the handover has two (see `pin_chrome_occluded`). A window of any
-/// other process is somebody else's however close it stands.
+/// CONTRACT: `true` for `0` (no window in open space), the pin window or any of its children
+/// (`GetAncestor(GA_ROOT) == real_pin_window`), `pin_film_host::film_host`, and any window whose
+/// pid is this app (`pin_lifecycle::pid_is_the_previews`), a player this app recorded
+/// (`engine_processes::holds_a_player`), or the host's player (`hosted_player_pid`). Any other
+/// process's window -> `false`.
 fn a_window_of_the_pins_own(under: isize) -> bool {
-    // **Nothing at all under the point is nothing standing over the pin.** `WindowFromPoint` answers
-    // no window where no window is there — a hand past every window the desktop has — and a rule that
-    // read that as somebody else's would take a strip away from a pointer that is near the pin in
-    // open space.
+    // CONTRACT: no window under the point is nothing standing over the pin; treating 0 as somebody
+    // else's would hide a strip from a pointer near the pin in open space.
     if under == 0 {
         return true;
     }
 
-    // **The pin's own children are the pin.** The chrome strips are children of its window, and a
-    // strip that `WindowFromPoint` does answer (a platform or a setting that lets it) is the chrome
-    // the pointer is asking for rather than a window over it.
+    // The pin's own children are the pin: a strip `WindowFromPoint` does return is the chrome the
+    // pointer asked for, not a cover.
     if pin_real_window::real_pin_window()
         .is_some_and(|pin| unsafe { GetAncestor(HWND(under as *mut _), GA_ROOT) == pin })
     {
@@ -1075,9 +989,8 @@ fn a_window_of_the_pins_own(under: isize) -> bool {
         || pin_film_host::hosted_player_pid() == Some(owner)
 }
 
-/// The window under a screen point, which a test stands in rather than reading off the desktop:
-/// a headless run has no pointer, and the desktop under it has no pin in it (see
-/// `pin_chrome_occluded`).
+/// Window under screen point (x, y). Tests stand an answer in (`stand_window_at_point_in`): a
+/// headless run has no pointer and the desktop has no pin (see `pin_chrome_occluded`).
 fn window_at_point(x: i32, y: i32) -> isize {
     #[cfg(test)]
     if let Ok(held) = WINDOW_AT_POINT_STAND_IN.lock() {
@@ -1090,8 +1003,7 @@ fn window_at_point(x: i32, y: i32) -> isize {
     unsafe { WindowFromPoint(POINT { x, y }) }.0 as isize
 }
 
-/// Stand an answer for `window_at_point` in place of the desktop's own, or give the desktop's
-/// own answer back with `None` — put back the same way.
+/// Stand `window_at_point`'s answer for a test, or restore the desktop's with `None`.
 #[cfg(test)]
 pub(super) fn stand_window_at_point_in(answer: Option<isize>) {
     if let Ok(mut held) = WINDOW_AT_POINT_STAND_IN.lock() {
@@ -1099,40 +1011,33 @@ pub(super) fn stand_window_at_point_in(answer: Option<isize>) {
     }
 }
 
-/// The answer `window_at_point` gives while a test stands one in (see `stand_window_at_point_in`).
+/// Test stand-in read by `window_at_point` (`Some` overrides the desktop; see
+/// `stand_window_at_point_in`).
 #[cfg(test)]
 static WINDOW_AT_POINT_STAND_IN: Mutex<Option<isize>> = Mutex::new(None);
 
-/// Whether a pinned window's chrome — the caption and the transport bar — is drawn *over* the
-/// media rather than in bands above and below it.
+/// Whether the pin's caption and transport strips are painted *over* the media rather than in
+/// bands above and below it (`PinnedPreview::overlay`; `pin_hides_chrome` returns the same answer for
+/// `PinnedPreview::hides_chrome`).
 ///
-/// Two things have to be true of a kind for that. The band has to be one this app can
-/// paint on: the page the browser draws an SVG or a font on is a window of somebody else's
-/// standing *in* the band while that page runs, so a caption this app drew over one of those would
-/// be a caption underneath it. The window FFmpeg's player has is the other window of somebody else's, and it
-/// is drawn over all the same: the pin's own window is the one on top for as long as any strip
-/// of its chrome is showing, and the player's own raise is held off for that while (see
-/// `pin_chrome_up`), so what this app paints in the band is what is seen. And the frame has to
-/// be the media's own shape, which is what makes the window box and the media box the same box:
-/// the strips the chrome is drawn in are then inside the picture rather than beside it, and
-/// there is no band of empty window where a bar used to be.
+/// CONTRACT:
+/// - `EngineSvg` / `EngineFont`: overlay iff `!page_runs`. A running page
+///   (`webview_preview::page_runs`; `src/engines/webview_preview/host.rs::put_window`) is a normal
+///   window in front of the pin, so a strip painted over it sits underneath; a non-running page is
+///   a source window the pin samples through the Shell thumbnail (`pin_page_thumbnail`) and paints
+///   over.
+/// - Any other non-engine kind: overlay iff `pin_frame(Some(kind), document_is_full) ==
+///   PinFrame::Shaped` — the window box is then the media box, so strips lie inside the picture, not
+///   in empty bands. `Free` kinds (`Text`, `Archive`, `Peazip`, Full-Mode `Pdf` Chromium viewer)
+///   and `Audio` (`PinFrame::None` card) -> `false`; Preview-Mode `Pdf` is `Shaped` (this app's
+///   raster page) -> `true`; every other kind (`_ => Shaped`) -> `true`.
+/// - `None` -> `false`.
 ///
-/// A page that is laid out to whatever box it is given — a text preview, an archive listing — and
-/// a sound's card are neither: the first two keep their bars the way they have always had them,
-/// the card is its own size with no band to fill, and a pin collapsed into its bubble has no
-/// chrome of either kind.
-///
-/// **A page the browser draws is the two answers in one kind, and `page_runs` is the whole of
-/// which**: a document or a specimen is a picture the pin draws through the Shell's thumbnail of a
-/// source window, so its band is this app's to paint a strip over; a page that runs is a window of
-/// the user's standing in front of the pin, and a caption painted over one of those would be a
-/// caption underneath it (see `webview_preview`'s `put_window`). `page_runs` is read and unused by
-/// every other kind.
-///
-/// **And a PDF asks the pin's own mode as well** (`document_is_full`): Full Mode's band is
-/// Chromium's viewer, so its chrome keeps to strips outside it, while Preview Mode's band is the
-/// single raster page this app draws itself — a shaped picture whose chrome is drawn over it, the
-/// same as any other picture's (see `pin_frame`).
+/// `page_runs` is meaningful only for the two browser kinds
+/// (`src/ui/preview_window/pin_install.rs::take_up_pinned_window_with_facts` passes `false` for all
+/// others). Collapse to the bubble is not part of this answer (`pin_hides_chrome` consumers check
+/// `collapsed`). An FFmpeg player window is covered by the `Shaped` rule: the pin's own window is on
+/// top while any strip shows and the player's raise is held off (`pin_chrome_up`).
 pub(super) fn pin_overlay_chrome(
     kind: Option<MediaType>,
     page_runs: bool,
@@ -1147,33 +1052,26 @@ pub(super) fn pin_overlay_chrome(
     }
 }
 
-/// The second of a pinned sound a press on its card's bar asked the file to be taken to, which
-/// the preview loop answers on its next tick.
-///
-/// The clock a card is drawn from is the loop's, and so is the player behind a sound this app
-/// plays, and a seek in one of those is a player ended and another begun. The engine Windows has
-/// is the exception — it is told where to go rather than replaced — and the seek is left for the
-/// loop all the same, so that a press has one door and the card is asked for again in the same
-/// tick the file was taken (see `settle_pinned_audio_seek`).
+/// Seek requested by a press on a pinned sound's card bar: `Some(seconds)`, answered on the preview
+/// loop's next tick by `settle_pinned_audio_seek`.
+/// WHY deferred: the card clock and the app's sound player belong to the loop; window proc only
+/// stores the request (`pin_input.rs::pinned_audio_control_press`) and marks `AUDIO_CARD_DIRTY`.
 pub(super) static PIN_AUDIO_SEEK: Lazy<Mutex<Option<f64>>> = Lazy::new(|| Mutex::new(None));
 
-/// That a play/pause pressed on a pinned sound's card has been asked for, which the loop
-/// answers on its next tick for the same reason a seek is left for it (see
-/// `settle_pinned_audio_seek`): the clock a card is drawn from and the player behind a sound this
-/// app plays are both the preview loop's, and the window procedure cannot touch either.
+/// Play/pause requested by a click on a pinned sound's card (`ask_pin_audio_toggle`); drained on the
+/// preview loop's next tick by `settle_pinned_audio_toggle`.
+/// WHY deferred: the card clock and the player are the loop's (`toggle_pinned_audio`).
 pub(super) static PIN_AUDIO_TOGGLE: AtomicBool = AtomicBool::new(false);
 
-/// Ask for a pinned sound to be held or set going again, from a play/pause button on its card.
+/// Ask for a pinned sound to be held/resumed from the card's play button; sets `PIN_AUDIO_TOGGLE`.
 pub(super) fn ask_pin_audio_toggle() {
     PIN_AUDIO_TOGGLE.store(true, Ordering::Release);
 }
 
-/// Hold a pinned sound where it stands, or set it going again, on the loop's tick — the whole of
-/// what a click on the card's own play button asks for (see `toggle_pinned_audio`).
-///
-/// It is asked here rather than acted on in the window procedure because the three things it acts
-/// on — the clock, the player and whether either is running — are the loop's own, and a pin's
-/// button that reached for them directly would be reaching under a lock this thread holds.
+/// Drain `PIN_AUDIO_TOGGLE` and toggle the pinned sound (`toggle_pinned_audio`).
+/// ORDER: runs on the preview loop tick right after `settle_pinned_audio_seek` and before the
+/// collapse handling (`event_loop.rs`); it owns the loop-local audio clock (`audio_started` /
+/// `offset` / `paused`) and the player, which the window proc must not touch.
 pub(super) fn settle_pinned_audio_toggle(
     started: &mut Option<Instant>,
     offset: &mut f64,
@@ -1186,19 +1084,14 @@ pub(super) fn settle_pinned_audio_toggle(
     toggle_pinned_audio(started, offset, paused);
 }
 
-/// Where a pinned sound's clock stands after a seek has been answered, and whether the sound is
-/// left being held: the player's start, the second it was started at, and the second it is held at.
+/// Transport state after a seek on a pinned sound: `(started, offset, paused)`.
+/// CONTRACT:
+/// - was playing: clock restarts at `seconds`, no hold; `player_came_up == false` leaves
+///   `started = None` (no clock rather than a hold over a sound nothing is playing);
+/// - was held (`!was_playing`): the hold moves to `seconds` (`(None, seconds, Some(seconds))`) — a
+///   seek never starts a sound the user is not listening to; the next key begins the player there.
 ///
-/// A sound that was playing is taken to the second and goes on playing it, so what is left is a
-/// clock begun there and no hold. A sound a key was holding is not begun again by a seek — it is
-/// held at the second instead, and the player that takes the hold's place is begun there when the
-/// key comes — so what is left is the hold and no clock. A player that did not come up at all is
-/// neither: a card with no clock rather than a hold over a sound that is not playing.
-///
-/// The one answer this must never give is a hold standing over a sound a player is playing. That
-/// is a card frozen at a single second over a sound going on, and — because a hold is what a later
-/// press reads as a pause rather than a sound to take somewhere — a seek after it does nothing at
-/// all until a key is pressed and lifted again.
+/// INVARIANT: a hold (`paused.is_some()`) is never returned for a sound a player is playing.
 pub(super) fn pinned_audio_after_seek(
     was_playing: bool,
     player_came_up: bool,
@@ -1211,19 +1104,16 @@ pub(super) fn pinned_audio_after_seek(
     (player_came_up.then(Instant::now), seconds, None)
 }
 
-/// Take a pinned sound to the second a press on its card's bar asked for, in the way the player
-/// playing it answers to.
+/// Apply a requested seek (`PIN_AUDIO_SEEK`) to the pinned sound on the loop tick.
+/// - Native engine: `video_player::seek(seconds)`; the engine seeks itself and the card clock reads
+///   it, so nothing is recorded.
+/// - FFmpeg (`Player::Ffmpeg`): if playing, `restart_pinned_audio(path, seconds)` (a new player
+///   begun at that second; see `restart_pinned_audio`); if held, no restart and
+///   `pinned_audio_after_seek` moves the hold.
+/// - No request / no pinned media / unplayable track: no-op (card not marked).
 ///
-/// The engine is told where to go and gets there on its own clock, which is the clock the card is
-/// drawn from, so nothing is written down for it. A player of this app's is ended and another
-/// begun at that second, with the clock the card is measured against set to it — the same bargain
-/// a resume from a hold makes, and the same one the bubble's park makes (see
-/// `restart_pinned_audio`).
-///
-/// A seek made while a sound is held is a hold that has moved: the second it is held at is the
-/// one the press named, so a key pressed afterwards lets it go from where the hand put it rather
-/// than from where it was left, and the press does not begin a sound the user is not listening to
-/// (see `pinned_audio_after_seek`).
+/// ORDER/CONTRACT: marks `AUDIO_CARD_DIRTY` so the card repaints at the sought second this tick;
+/// runs before the collapse block in `event_loop.rs` so a held sound parks at the new second.
 pub(super) fn settle_pinned_audio_seek(
     started: &mut Option<Instant>,
     offset: &mut f64,
@@ -1243,8 +1133,8 @@ pub(super) fn settle_pinned_audio_seek(
         return;
     };
 
-    // Which player is playing the file is the answer of the player itself, not the probe's (see
-    // `playing_player`).
+    // GOTCHA: which player plays the file is asked of `playing_player`, not `track.player`
+    // (normalization can force ffplay).
     let Some(track) = audio_track::playable(&path) else {
         return;
     };
@@ -1262,25 +1152,20 @@ pub(super) fn settle_pinned_audio_seek(
         }
     }
 
-    // The card is at the second the hand named, and is asked for again at once (see
-    // `AUDIO_CARD_DIRTY`).
+    // Card must redraw at the sought second now (see `AUDIO_CARD_DIRTY`).
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// Tell the pin's running video player a level, and move the guard's own record of it where the
-/// player was told.
+/// Tell mpv (the pin's running video player) `level` over its IPC pipe; if the write landed, move
+/// `audio_guard`'s record (`audio_guard::the_level_moved`) to match and return `true`.
 ///
-/// **The guard stands for the level this app last asked a player for** (see
-/// `audio_guard::the_level_moved`), and every road a hand reaches a running player by arrives here:
-/// a step of the knob's drag, the wheel and the press behind it (`pin_input`), the release's
-/// re-assertion, and a row moved in the tray — which is the knob's road and not a second one (see
-/// `tray_volume_moved`). A level of nothing is the whole of what this closes: a pin dragged to 0
-/// leaves a player with its track and `volume 0`, which a guard holding the launch's level would
-/// take for a film something else had silenced and take back up ten seconds later.
-///
-/// Only a write that reached a player moves it, which is `PinVolume::playing_at`'s rule as well: a
-/// level no player was told is still owed to the next one, and the player behind the bar is still at
-/// the level the guard already holds.
+/// CONTRACT: called only on the mpv road (`flush_pin_volume_level`, `settle_pin_volume`'s mpv arm);
+/// `mpv_ipc::set_volume` itself must not call `the_level_moved` (`tick` calls it holding the guard
+/// lock; see `audio_guard::the_level_moved`).
+/// INVARIANT: the guard records the last level this app asked mpv for; recording 0 is what stops the
+/// guard's level rung re-asserting the launch level over a pin dragged to 0 (the player keeps its
+/// track; `mpv_ipc::set_volume` only moves the property). Only a landed write moves it — the same
+/// rule as `PinVolume::playing_at`: a level no player was told is still owed to the next one.
 fn set_the_pin_players_level(level: u32) -> bool {
     let pid = VIDEO_PID.load(Ordering::SeqCst);
     let told = mpv_ipc::set_volume(pid, level);
@@ -1290,64 +1175,43 @@ fn set_the_pin_players_level(level: u32) -> bool {
     told
 }
 
-/// Move the pin's level to `level`, giving it to a player that can be told one while it runs.
-///
-/// The media engine takes a level while it plays, which is what makes a knob dragged on the pin
-/// heard as it moves — and the engine plays sounds as well as videos, so a knob dragged on a
-/// sound's card is heard as it moves for exactly the same reason. FFmpeg's player takes one only by
-/// being started at it, so nothing is given there and nothing is marked as settled: a level marked
-/// as given to a player that was never told it is a level `settle_pin_volume` has nothing left to
-/// do about, which is what a sound normalized on FFmpeg used to get (see
-/// `audio_preview_level_is_owed_to_the_engine`). Where the level is remembered, the configuration
-/// is written as the knob moves rather than at the end of the drag, because the next sound's player
-/// is started from it and a drag is not over until the hand lets go (see
-/// `remember_pin_volume`).
-///
-/// A level moved on a knob is recorded as the kind of the file under it as well, which is what makes
-/// it the pin's own: the pin keeps the level a hand moved on a bar for the next file *of that kind*
-/// and not for the next file whatever it is (see `pinned_level`). A walk off a sound and onto a film
-/// is answered by the tray, and a knob turned on the film's bar afterwards makes the level the
-/// film's, again.
-/// How much of the full range one wheel notch over a pin's volume control moves the level:
-/// five percent, which is the smallest step a hand turning a wheel can aim at.
+/// Level moved by one wheel notch over the pin's volume control.
+/// UNIT: percent (5); one `WHEEL_DELTA` (120) notch = `VOLUME_WHEEL_STEP` percent.
 pub(super) const VOLUME_WHEEL_STEP: u32 = 5;
 
-/// How many ticks a level must be quiet for before FFmpeg's player is begun again at it — the
-/// ~250 ms a hand needs to stop turning, at the loop's ~60 ticks a second (see
-/// `settle_pin_volume_after_quiet`).
+/// Ticks of quiet after the last wheel/drag level change before `settle_pin_volume_after_quiet`
+/// settles the level: 15 ticks at `FRAME_WAIT_MS` (16 ms) is ~250 ms for the hand to stop turning.
+/// UNIT: preview loop ticks.
 pub(super) const PIN_VOLUME_SETTLE_TICKS: u32 = 15;
 
-/// A wheel's own units per percent of the level: one 120-unit notch is still exactly
-/// `VOLUME_WHEEL_STEP` percent (`WHEEL_DELTA / VOLUME_WHEEL_STEP`).
+/// Wheel-unit level per percent: `WHEEL_DELTA` (120) / `VOLUME_WHEEL_STEP` (5) = 24.
+/// UNIT: wheel units per percent (one notch = 120 units = 5%).
 pub(super) const WHEEL_LEVEL_UNITS_PER_PERCENT: i64 = WHEEL_DELTA as i64 / VOLUME_WHEEL_STEP as i64;
 
-/// The pace's own fine units: one whole frame, which is what one wheel notch moves it by. A level is a
-/// percent and a pace is a count of frames a second, so the notch a hand turns is one frame either way
-/// and a smooth wheel's sub-notch travel is kept as the fraction of one it reported.
+/// Wheel-unit pace per frame/s: one whole frame, which is what one wheel notch moves the pace by.
+/// UNIT: wheel units per frame/s (`WHEEL_DELTA` = 120); sub-notch travel is kept as a fraction.
 pub(super) const WHEEL_FPS_UNITS_PER_FRAME: i64 = WHEEL_DELTA as i64;
 
-/// One wheel message's travel added to a requested pace held in wheel units, so that a smooth wheel
-/// or a precision touchpad moves the pace continuously rather than only once a whole notch has
-/// accumulated. A pace has no zero: the bottom of its range is one frame a second and the top is the
-/// file's own ceiling, so that is where it is held.
+/// Add one wheel message's `delta` to a requested pace held in wheel units, clamped to 1..=`max`
+/// frames/s (`WHEEL_FPS_UNITS_PER_FRAME` per frame; `max` <= 0 is treated as 1).
+/// WHY: a smooth wheel / precision touchpad moves the pace continuously before a whole notch lands.
 pub(super) fn fps_after_wheel_delta(units: i64, delta: i32, max: u32) -> i64 {
     let top = i64::from(max.max(1));
     (units + i64::from(delta)).clamp(WHEEL_FPS_UNITS_PER_FRAME, top * WHEEL_FPS_UNITS_PER_FRAME)
 }
 
-/// The whole pace a wheel-unit request is drawn and played at, rounded to the nearest frame.
+/// Whole frame/s a wheel-unit request is drawn and played at: rounded to nearest, at least 1.
 pub(super) fn fps_from_wheel_units(units: i64) -> u32 {
     let per = WHEEL_FPS_UNITS_PER_FRAME;
     ((units + per / 2) / per).max(1) as u32
 }
 
-/// Which wheel-unit pace a notch in hand is added to: the carry it kept, but only where the carry
-/// still belongs to the pace the pin is at.
-///
-/// The level's own re-base one control along, and for the level's own reason: a drag or a tray row
-/// moved the pace since, and applying the notch to that carry would move the knob back to where the
-/// older pace was. A glide in flight is the pin's own pace still on its way to where the wheel asked,
-/// so its carry is where the wheel is going and is kept whole (see `ramp_pin_fps`).
+/// Wheel-unit base a pace notch is added to: `carry` when it still rounds
+/// (`fps_from_wheel_units(carry) == pace`), else `pace * WHEEL_FPS_UNITS_PER_FRAME`.
+/// `pace` is `PinnedPreview::fps.pace()` (`PinFps::pace`): the wanted/detected pace, or during a
+/// glide the rounded applied pace.
+/// GOTCHA: unlike `wheel_base_units` there is no `glide_pending` override — a drag/tray change in
+/// between re-bases the carry so the next notch does not jump the knob back toward the older pace.
 pub(super) fn fps_wheel_base_units(carry: Option<i64>, pace: u32) -> i64 {
     let fresh = i64::from(pace) * WHEEL_FPS_UNITS_PER_FRAME;
     match carry {
@@ -1356,28 +1220,27 @@ pub(super) fn fps_wheel_base_units(carry: Option<i64>, pace: u32) -> i64 {
     }
 }
 
-/// Ask the pin's pace to go to `units`, a wheel's request in its own fine units (one frame a notch):
-/// the slider is drawn at once from where the pace is and the applied pace glides there on the next
-/// ticks (see `ramp_pin_fps`).
+/// Ask the pin's pace to move to `units` (wheel units, `WHEEL_FPS_UNITS_PER_FRAME` per frame/s),
+/// clamped to 1..=`current_animated_fps_max()`; the slider is drawn from `pace()` and the applied
+/// pace glides there on following ticks (`ramp_pin_fps`).
 pub(super) fn set_pin_fps_target(units: i64) {
     let top = i64::from(current_animated_fps_max().max(1));
     let target = units.clamp(WHEEL_FPS_UNITS_PER_FRAME, top * WHEEL_FPS_UNITS_PER_FRAME);
     note_playback_trace!("fps target {}", fps_from_wheel_units(target));
     with_pin(|pin| {
-        // The glide begins where the slider is drawn, which is what `pace()` answers before `target`
-        // is set — hence the order (see `PinFps::pace`).
+        // ORDER: read `pace()` before setting `target`; the glide starts where the slider is drawn
+        // (`PinFps::pace`).
         let shown = i64::from(pin.fps.pace());
         pin.fps.applied = shown * WHEEL_FPS_UNITS_PER_FRAME;
         pin.fps.target = Some(target);
     });
 }
 
-/// Step the applied pace one tick toward a wheel's target, never past it and never backwards.
-///
-/// The level's glide one control along, and for its reason: a notch that landed on its pace the
-/// moment it was turned would be a notch that jumped, and the picture's delays are re-scaled only
-/// once the pace has arrived (see `ramp_pin_fps` and `PinFps::pace`). The last tick writes the exact
-/// target, so a whole notch settles on precisely one frame rather than near it.
+/// Step the applied pace one tick toward `PinFps::target` (never past it, never backwards): closes
+/// `PIN_VOLUME_RAMP_SHARE` of the gap (at least one fine unit), then writes `PinFps::wanted` and, for
+/// animations, `AnimationPlayback::wanted` to the rounded applied pace so the delay scale follows
+/// the glide (`AnimationPlayback::delay_scale`; see `effective_frame_delay_ms`). The last tick
+/// writes the exact target so a notch settles on a whole frame; returns the rounded applied pace.
 pub(super) fn ramp_pin_fps() {
     let pace = {
         let Some(mut pinned) = pin_state() else {
@@ -1397,16 +1260,15 @@ pub(super) fn ramp_pin_fps() {
             return;
         }
 
-        // A share of the gap, and at least one fine unit while any gap is left: a small gap would
-        // otherwise round to no step at all and the pace would stick short of its target.
+        // At least 1 fine unit while a gap remains; a small gap would round to 0 and stick.
         let share = (gap as f32 * PIN_VOLUME_RAMP_SHARE).round() as i64;
         let step = share.abs().max(1) * gap.signum();
         let applied = fps.applied + step;
         let landed = applied == target;
         let applied = if landed { target } else { applied };
         fps.applied = applied;
-        // The pace the slider shows is written as it goes, so the glide that lands leaves the pace it
-        // landed on behind rather than falling back on whatever a hand set before it.
+        // INVARIANT: `wanted` follows the glide each tick so the landed pace stays after `target`
+        // clears.
         fps.wanted = Some(fps_from_wheel_units(applied));
         if landed {
             fps.target = None;
@@ -1414,9 +1276,8 @@ pub(super) fn ramp_pin_fps() {
         fps_from_wheel_units(applied)
     };
 
-    // The picture is played at the pace the slider has got to, which is what the delay scale is read
-    // from: a pace only written at the end of the glide would be a picture that jumped a frame time
-    // once the knob stopped (see `AnimationPlayback::delay_scale`).
+    // The animation plays at the pace the slider has got to (delay scale reads `wanted`); writing it
+    // only at the end would jump the picture when the knob stops (`AnimationPlayback::delay_scale`).
     if let Ok(mut media) = CURRENT_MEDIA.lock() {
         if let Some(media) = media.as_mut() {
             if media.media_type.is_animation() {
@@ -1426,10 +1287,10 @@ pub(super) fn ramp_pin_fps() {
     }
 }
 
-/// Whether a pace is still on its way: a wheel's target not yet reached, or a wheel notch waiting to
-/// be read. It is what keeps the loop at the frame cadence while a wheel is turning the pace — the
-/// glide is only as smooth as the ticks it lands on, and the pin's own wait is four times the frame's
-/// (see `pin_volume_is_moving`).
+/// Whether the pace is still moving: a wheel notch not yet drained (`pin_fps_delta_pending`) or a
+/// glide target pending (`PinFps::target`). Keeps the loop at `FRAME_WAIT_MS` (16 ms) rather than
+/// the pinned static wait (`STATIC_PIN_WAIT_MS`, 50 ms) while the wheel turns the pace (see
+/// `pin_volume_is_moving`, `wait_before_the_next_tick`).
 pub(super) fn pin_fps_is_moving() -> bool {
     if crate::app::seam::pin_fps_delta_pending() {
         return true;
@@ -1440,30 +1301,24 @@ pub(super) fn pin_fps_is_moving() -> bool {
         .unwrap_or(false)
 }
 
-/// One wheel message's travel added to a requested level held in wheel units, so that a smooth
-/// wheel or a precision touchpad moves the level continuously rather than only once a whole
-/// notch has accumulated. The units are exact — no travel is dropped or rounded per message.
+/// Add one wheel message's `delta` to a level held in wheel units, clamped to 0..=100 percent
+/// (`WHEEL_LEVEL_UNITS_PER_PERCENT` per percent). Units are exact: no per-message rounding/drop.
 pub(super) fn volume_after_wheel_delta(level_units: i64, delta: i32) -> i64 {
     (level_units + i64::from(delta)).clamp(0, 100 * WHEEL_LEVEL_UNITS_PER_PERCENT)
 }
 
-/// The integer level a wheel-unit request is drawn and played at, rounded to the nearest percent.
+/// Whole percent a wheel-unit level is drawn and played at: rounded to nearest, clamped 0..=100.
 pub(super) fn volume_from_wheel_units(level_units: i64) -> u32 {
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
     ((level_units + per / 2) / per).clamp(0, 100) as u32
 }
 
-/// Which wheel-unit level a notch in hand is added to: the carry it kept, but only where the carry
-/// still belongs to the level the pin is at.
-///
-/// A carry is sub-notch travel on top of a level, so the level it was built from is
-/// `volume_from_wheel_units(carry)` within a percent. A drag, a tray row or a key moved the level
-/// since, and applying the notch to that carry would move the thumb back to where the older level
-/// was — the jump a wheel turned straight after a drag used to make.
-///
-/// A glide in flight is the pin's own level still on its way to where the wheel asked, so its carry
-/// is where the wheel is going and is kept whole rather than re-based on a level it has already
-/// passed through (see `ramp_pin_volume`).
+/// Wheel-unit base a volume notch is added to: `carry` when `glide_pending` or when `carry` still
+/// rounds (`volume_from_wheel_units(carry) == level`), else `level * WHEEL_LEVEL_UNITS_PER_PERCENT`.
+/// `carry` is a full level in wheel units (sub-notch fraction kept), not relative travel.
+/// GOTCHA: a drag/tray row/key moves `level` in between; re-basing on `fresh` stops the next notch
+/// jumping the thumb back toward the older level. A glide in flight keeps the carry whole — it is
+/// where the wheel is going, not a level passed through (`ramp_pin_volume`, `pin_volume_target_pending`).
 pub(super) fn wheel_base_units(carry: Option<i64>, level: u32, glide_pending: bool) -> i64 {
     let fresh = i64::from(level) * WHEEL_LEVEL_UNITS_PER_PERCENT;
     match carry {
@@ -1472,6 +1327,19 @@ pub(super) fn wheel_base_units(carry: Option<i64>, level: u32, glide_pending: bo
     }
 }
 
+/// Set the pin's level to `level` (clamped 0..=100) from a drag, tray row, key or wheel-less
+/// control.
+///
+/// - Records the media kind (`PinVolume::audio`) so the pin keeps this level only for files of that
+///   kind (`pinned_level`).
+/// - Drops any wheel glide (`target = None`, `applied` re-based) — a level in hand is heard at once.
+/// - `pending |= pin_level_is_immediate()`: a live-take player (media engine, mpv, or a running
+///   ffplay's mixer session) gets the level coalesced on the next tick (`flush_pin_volume_level`);
+///   with no live road the level waits for `settle_pin_volume`.
+/// - `remember_pin_volume(level)` updates the in-memory CONFIG under the `Remember` switch (later
+///   players start from it; the file is saved on settle by `save_remembered_pin_volume`).
+/// - `quiet = PIN_VOLUME_SETTLE_TICKS` restarts the settle countdown; `AUDIO_CARD_DIRTY` marks the
+///   sound card and pin chrome for repaint (`pin_chrome_owes_a_repaint`).
 pub(super) fn set_pin_volume(level: u32) {
     let level = level.min(100);
     let audio = matches!(current_media_type(), Some(MediaType::Audio));
@@ -1480,27 +1348,28 @@ pub(super) fn set_pin_volume(level: u32) {
     with_pin(|pin| {
         pin.volume.level = level;
         pin.volume.audio = audio;
-        // A drag, a tray row or a key is a level in hand: it is heard at once, and no glide left over
-        // from a wheel notch before it is carried on with (see `ramp_pin_volume`).
+        // A drag, tray row or key is a level in hand: no wheel glide is carried on (`ramp_pin_volume`).
         pin.volume.target = None;
         pin.volume.applied = level * WHEEL_LEVEL_UNITS_PER_PERCENT as u32;
-        // A level a running player can be told is coalesced: the knob and the bar move now, the
-        // engine hears the latest level once on the next tick (see `flush_pin_volume_level`).
+        // Coalesced: knob/bar move now, the player hears the latest level once on the next tick
+        // (`flush_pin_volume_level`).
         pin.volume.pending |= immediate;
         pin.volume.quiet = PIN_VOLUME_SETTLE_TICKS;
     });
 
     remember_pin_volume(level);
 
-    // The speaker on a sound's card says what the level is, and the card is a media frame rather
-    // than chrome: repainting the window alone would redraw the *old* card with the old speaker on
-    // it. A video's level is drawn in the strip, which the repaint does reach (see
-    // `pin_audio_hover_refresh`).
+    // The sound card is a media frame, not chrome: a bare repaint redraws the cached card with the
+    // old speaker level, so mark it dirty for the card arm (`AUDIO_CARD_DIRTY`, `event_loop.rs`); a
+    // video's level lives in the strip, which repaint does reach.
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// Whether the player behind the pin takes a level while it runs, which is what decides whether a
-/// moved level is owed the engine on the next tick (see `flush_pin_volume_level`).
+/// Whether the player behind the pin takes a level while it runs, deciding whether a moved level is
+/// coalesced into `PinVolume::pending` for the next tick (`flush_pin_volume_level`).
+/// CONTRACT: `NativeVideo` and engine-played audio (`audio_preview_level_is_owed_to_the_engine`) ->
+/// true; `Audio`/`Video` also true while an ffplay process holds the level (`ffplay_holds_the_level`
+/// -> mixer ask); `Video` true for the mpv route (`mpv_takes_a_level_as_it_moves`); else false.
 fn pin_level_is_immediate() -> bool {
     match current_media_type() {
         Some(MediaType::NativeVideo) => true,
@@ -1512,13 +1381,14 @@ fn pin_level_is_immediate() -> bool {
     }
 }
 
-/// How much of the gap between the applied level and a wheel's target one tick closes: about a
-/// third, which is a glide of a handful of 16 ms ticks per notch (see `ramp_pin_volume`).
+/// Share of the remaining gap closed per tick by `ramp_pin_volume` and `ramp_pin_fps`: 0.35 of the
+/// gap (at least one fine unit), a glide of a handful of 16 ms ticks per notch.
+/// UNIT: fraction of gap, 0..1.
 pub(super) const PIN_VOLUME_RAMP_SHARE: f32 = 0.35;
 
-/// Ask the pin's level to go to `units`, a wheel's request in its own fine units (1/24 percent,
-/// 120 to a notch): the popup is drawn at once from where the level is and the applied level glides
-/// there on the next ticks (see `ramp_pin_volume`).
+/// Ask the pin's level to move to `units` (wheel units, `WHEEL_LEVEL_UNITS_PER_PERCENT` per percent;
+/// clamped 0..=100%): sets `PinVolume::target`, re-bases `applied` on the currently shown `level`,
+/// and restarts the quiet countdown. `ramp_pin_volume` glides `level` there on following ticks.
 pub(super) fn set_pin_volume_target(units: i64) {
     let target = units.clamp(0, 100 * WHEEL_LEVEL_UNITS_PER_PERCENT) as u32;
     let audio = matches!(current_media_type(), Some(MediaType::Audio));
@@ -1527,20 +1397,19 @@ pub(super) fn set_pin_volume_target(units: i64) {
         pin.volume.audio = audio;
         pin.volume.target = Some(target);
         pin.volume.applied = pin.volume.level * WHEEL_LEVEL_UNITS_PER_PERCENT as u32;
-        // Every notch is a hand still turning, so the FFmpeg settle waits for the last of them (see
-        // `settle_pin_volume_after_quiet`).
+        // Every notch restarts the quiet countdown so settle waits for the last notch
+        // (`settle_pin_volume_after_quiet`).
         pin.volume.quiet = PIN_VOLUME_SETTLE_TICKS;
     });
 
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// Step the applied level one tick toward a wheel's target, never past it and never backwards.
-///
-/// The point of the glide is that a notch is heard as a short ramp rather than as a step of five
-/// percent: the engine is told the applied level once a tick (see `flush_pin_volume_level`) and the
-/// popup is drawn at it, so the thumb moves continuously. The last tick writes the exact target, so
-/// a whole notch settles on precisely `VOLUME_WHEEL_STEP` percent rather than near it.
+/// Step the applied level one tick toward `PinVolume::target` (never past it, never backwards): a
+/// notch is heard as a short ramp rather than a 5% step — `flush_pin_volume_level` tells the player
+/// the applied level once a tick and the popup is drawn at it. The last tick writes the exact target
+/// so a whole notch lands on precisely `VOLUME_WHEEL_STEP` percent. Sets `pending` when the player
+/// takes a live level, remembers the rounded `level`, and marks `AUDIO_CARD_DIRTY`.
 pub(super) fn ramp_pin_volume() {
     let per = WHEEL_LEVEL_UNITS_PER_PERCENT;
     let immediate = pin_level_is_immediate();
@@ -1562,8 +1431,7 @@ pub(super) fn ramp_pin_volume() {
             return;
         }
 
-        // A share of the gap, and at least one fine unit while any gap is left: a small gap would
-        // otherwise round to no step at all and the level would stick short of its target.
+        // At least 1 fine unit while a gap remains; a small gap would round to 0 and stick.
         let share = (gap as f32 * PIN_VOLUME_RAMP_SHARE).round() as i64;
         let step = share.abs().max(1) * gap.signum();
         // Never past the target: the share is under the gap, and the floor above only fires on a gap
@@ -1580,8 +1448,7 @@ pub(super) fn ramp_pin_volume() {
         if landed {
             volume.target = None;
         }
-        // Told to a player that takes a level while it runs, once for every tick of the glide (see
-        // `flush_pin_volume_level`).
+        // Told to a player that takes a live level each tick of the glide (`flush_pin_volume_level`).
         volume.pending |= immediate;
         (volume.level, applied != before, volume.target)
     };
@@ -1599,12 +1466,10 @@ pub(super) fn ramp_pin_volume() {
     AUDIO_CARD_DIRTY.store(true, Ordering::Release);
 }
 
-/// Whether a level is still on its way: a wheel's target not yet reached, a level the engine is
-/// still owed, a wheel notch waiting to be read, or FFmpeg's settle window running.
-///
-/// It is what keeps the loop at the frame cadence while a wheel is turning the volume — the glide
-/// and the flush are only as smooth as the ticks they land on — and what lets it drop back to the
-/// pin's own slower wait once the level has settled (see `wait_before_the_next_tick`).
+/// Whether the level is still moving: an undrained wheel notch (`pin_volume_delta_pending`), a glide
+/// target, a level still owed (`PinVolume::pending`), or the settle countdown (`quiet > 0`).
+/// Keeps the loop at `FRAME_WAIT_MS` (16 ms) while the wheel turns the volume; once settled it drops
+/// back to the normal wait (`wait_before_the_next_tick`, `event_loop.rs`).
 pub(super) fn pin_volume_is_moving() -> bool {
     if crate::app::seam::pin_volume_delta_pending() {
         return true;
@@ -1619,34 +1484,33 @@ pub(super) fn pin_volume_is_moving() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a pinned preview owes its window one repaint for its chrome alone, spending the flag a
-/// wheel notch left: `AUDIO_CARD_DIRTY` is the pin's chrome as much as a sound's card, but only a
-/// sound's arm is where a card is refreshed, so without this drain a film's thumb stepped on
-/// whatever incidental repaint came next (see the preview loop's tick).
+/// Whether a pinned preview owes one repaint for its chrome, draining `AUDIO_CARD_DIRTY`: volume
+/// changes set that flag for the pin's chrome as well as for a sound card, and only the audio arm
+/// repaints a card, so a film's thumb would otherwise wait for an incidental repaint (see
+/// `event_loop.rs`).
 ///
-/// One flag per tick however many notches landed in it, and a sound's card is left to its own arm:
-/// its paint is the card rather than the chrome, which is the one thing a bare repaint cannot
-/// redraw.
+/// CONTRACT: `false` unless `pinned()` and the current kind is not `PreviewType::Audio`; drains via
+/// `swap(false)` so many notches in one tick cost one repaint. Audio cards are excluded: their paint
+/// is the card, which a bare window repaint cannot redraw.
 pub(super) fn pin_chrome_owes_a_repaint() -> bool {
     pinned()
         && current_media_kind() != Some(PreviewType::Audio)
         && AUDIO_CARD_DIRTY.swap(false, Ordering::AcqRel)
 }
 
-/// Whether a wheel's target is still waiting for the glide, which is what says a knob that moved
-/// the level between ticks was a hand other than the wheel's (see the wheel's own carry in the
-/// preview loop).
+/// Whether a wheel target is still waiting for its glide (`PinVolume::target.is_some()`); read by
+/// the loop's wheel arithmetic (`wheel_base_units` keep-whole rule, re-base skip).
 pub(super) fn pin_volume_target_pending() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.volume.target.is_some()))
         .unwrap_or(false)
 }
 
-/// Tell the engine the latest level a knob or wheel asked for, at most once per preview tick.
-///
-/// A drag and a smooth wheel ask for a level on every message; opening, writing and closing mpv's
-/// pipe on each of those is what made the knob stutter. The level stays in `PinVolume::level` — so
-/// the popup is drawn at it at once — and only the engine command waits here for the tick.
+/// Tell the current player the latest `PinVolume::level` if `pending`, at most once per preview tick.
+/// WHY: a drag/smooth wheel asks on every message; opening a pipe per message made the knob stutter.
+/// `level` is updated immediately (popup drawn at it); only the player write waits for the tick.
+/// CONTRACT: sets `playing_at` only when a write landed (`told`) and `level` has not moved past
+/// `pending` meanwhile; a level not told stays owed to the next player (`settle_pin_volume`).
 pub(super) fn flush_pin_volume_level() {
     let pending = {
         let Some(mut pinned) = pin_state() else {
@@ -1687,9 +1551,8 @@ pub(super) fn flush_pin_volume_level() {
         }
         _ => false,
     };
-    // The claim of what the player is playing at moves only where the player was actually told:
-    // writing it for a command that never reached one would leave the bar claiming a level the
-    // film never took, and the player that begins next owed nothing (see `settle_pin_volume`).
+    // Claim moves only where the player was actually told: a claimed level never taken leaves the
+    // bar lying and the next player owed nothing (`PinVolume::playing_at`, `settle_pin_volume`).
     if told {
         with_pin(|pin| {
             if pin.volume.level == pending {
@@ -1699,22 +1562,20 @@ pub(super) fn flush_pin_volume_level() {
     }
 }
 
-/// Whether the film on screen is mpv's, the one player here that takes a level while it runs.
-///
-/// It is asked of the route rather than of a player's liveness: a level turned with no player up is
-/// written down for the player that begins next either way, and it is the route that says whether
-/// that player can be told a level live at all (see `set_pin_volume` and `mpv_ipc`).
+/// Whether the pin's current film route is mpv (`VideoRoute::Mpv`) — the one player told a level over
+/// its own IPC pipe (`set_the_pin_players_level` -> `mpv_ipc::set_volume`).
+/// Asked of the route, not of a player's liveness: the route decides whether the next player can be
+/// told live at all; a dead player's failed write falls to `settle_pin_volume`.
 fn mpv_takes_a_level_as_it_moves() -> bool {
     pinned_media_owner().is_some_and(|(path, _)| video_route(&path) == VideoRoute::Mpv)
 }
 
-/// Write a pin's level into the configuration where the setting beside it says the level is
-/// remembered, and only then: this is the configuration a *later* player is started from, so a
-/// knob that is not remembered leaves the next sound where this one is.
-///
-/// The file is written once and when the knob is let go of, not once per pixel of a drag (see
-/// `settle_pin_volume`). A detached window writes no setting at all: its level is kept for that
-/// window alone (see `app::detach::remember_the_detached_windows_level`).
+/// Write `level` into the in-memory `CONFIG` setting (`audio_volume` / `video_volume`) only when the
+/// matching `remember_*_volume` switch is on: a later player starts from it, so an unremembered
+/// knob leaves the next file where it was.
+/// CONTRACT: no file write here — `save_remembered_pin_volume` saves once on settle
+/// (`settle_pin_volume`). Detached window: kept for that window only via
+/// `remember_the_detached_pins_level` (`src/app/detach.rs::remember_the_detached_windows_level`).
 pub(super) fn remember_pin_volume(level: u32) {
     if crate::app::detach::is_detached() {
         remember_the_detached_pins_level(level);
@@ -1735,18 +1596,14 @@ pub(super) fn remember_pin_volume(level: u32) {
     }
 }
 
-/// Write the file a pin's level is remembered in once the knob is let go of, so that a drag is one
-/// write rather than the hundred the knob moved through.
-///
-/// One write, and it is the write the `Remember` row beside the level promises: where the row is on
-/// the file is brought up to the level in hand, and where it is off nothing is written at all (see
-/// `put_remembered_pin_volume`). It is asked for whether or not a player was owed a level: a knob
-/// turned on a paused pin settles nothing to a player but is still a level the next sound is wanted
-/// at (see `remember_pin_volume`). A detached window never writes the file: its own level is
-/// remembered in this process and nowhere else.
+/// Save the remembered-level file once the level has settled (knob release or wheel quiet countdown),
+/// so a drag is one write instead of one per pointer move.
+/// CONTRACT: `put_remembered_pin_volume` brings the in-memory config up to `level` and returns whether
+/// the file is owed a save; switch off -> nothing written. Called before the `playing_at == level`
+/// early return in `settle_pin_volume`, so a level no player was owed is still saved
+/// (`remember_pin_volume`). Detached window never writes the file: remembered in this process only.
 pub(super) fn save_remembered_pin_volume(level: u32) {
-    // A detached window's own level is never written to the setting or the file: it belongs to
-    // that window, and another window hearing of it is the leak this keeps closed.
+    // Detached window's level is its own: never written to the setting or the file (leak kept closed).
     if crate::app::detach::is_detached() {
         remember_the_detached_pins_level(level);
         return;
@@ -1759,9 +1616,10 @@ pub(super) fn save_remembered_pin_volume(level: u32) {
     }
 }
 
-/// Remember a level moved on a detached window's own pin under the kind of the media it is
-/// showing. The window keeps one level per kind, read by `current_*_volume` in place of the
-/// shared settings (see `crate::app::detach::detached_volume`).
+/// Record `level` for a detached window's own pin under the current media kind (Audio -> audio slot,
+/// Video/NativeVideo -> video slot; see `src/app/detach.rs::remember_the_detached_windows_level`).
+/// The window keeps one level per kind; `current_audio_volume` / `current_video_volume` read it via
+/// `src/app/detach.rs::detached_volume` in place of the shared settings.
 fn remember_the_detached_pins_level(level: u32) {
     match current_media_type() {
         Some(MediaType::Audio) => {
@@ -1774,17 +1632,11 @@ fn remember_the_detached_pins_level(level: u32) {
     }
 }
 
-/// Put the level a pin's knob was let go at where `Remember` says a level moved on that knob is
-/// kept, answering whether the file is owed a write because of it.
-///
-/// Nothing here compares the level against what the configuration already holds, and that is the
-/// whole of what it used to get wrong: by the time the knob is let go the configuration holds
-/// exactly this level, because every step of the drag put it there and so did the click that moved
-/// nothing before the release (`remember_pin_volume`). A comparison of the two is a comparison of a
-/// thing with itself, which is why the file was never written at all.
-///
-/// What it answers is asked of a configuration in hand rather than of the running one, so the
-/// question can be asked of a level without a file being written for the asking.
+/// Put `level` into `config`'s `audio_volume` / `video_volume` when the matching `Remember` switch is
+/// on; returns whether the file is owed a save (`save_remembered_pin_volume`). Pure over a config in
+/// hand so tests can ask without writing a file.
+/// GOTCHA: never compare `level` against `config`'s current value — `remember_pin_volume` already
+/// wrote every move into the same config, so the comparison is always equal and would skip the save.
 pub(super) fn put_remembered_pin_volume(
     config: &mut AppConfig,
     kind: Option<MediaType>,
@@ -1803,42 +1655,35 @@ pub(super) fn put_remembered_pin_volume(
     }
 }
 
-/// What a level let go of on a pinned FFmpeg video is settled by.
+/// How a moved level on a pinned FFmpeg (non-mpv) video is settled (`pin_level_settled_by`,
+/// `settle_pin_volume`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PinLevelSettling {
-    /// A player is behind the pin and takes the level at its mixer session, so nothing is begun,
-    /// ended or restarted: the level is asked for and the claim moves (see
-    /// `ask_the_ffplay_its_level`).
+    /// A player is behind the pin and takes the level at its mixer session (`ask_the_ffplay_its_level`):
+    /// nothing is begun/ended/restarted, and `playing_at` moves to the level.
     Mixed,
-    /// A player is behind the pin and it is *holding* the file, so it is left exactly where it is
-    /// and the level is owed to the player that begins when the file is let go of.
+    /// A player is behind the pin and holding the file (`held && running`): left as it is, and the
+    /// level is owed to the player begun when the file is let go of.
     ///
-    /// Nothing is written for it here, and what is not written is the point: the claim of what the
-    /// running player was begun at stays standing, which is what says a level is owed and what
-    /// makes that player refuse a pause key until it has been replaced (see `video_key_pause`).
+    /// INVARIANT: `playing_at` is NOT moved, which is what keeps the level owed and makes
+    /// `video_key_pause` (`ffplay_window::pinned_level_is_owed_to_the_next_player`) refuse a pause
+    /// key until that player has been replaced.
     OwedToTheNextPlayer,
-    /// No player is behind the pin at all. Nothing is begun: the level is written down as the one
-    /// playing, and the player that takes it is the one a later press begins at it.
+    /// No player behind the pin: nothing is begun; `playing_at` is set to the level, and the next
+    /// player is begun at the pin's level.
     Recorded,
 }
 
-/// Whether a level moved on a pinned FFmpeg video is told to the running player, is left owed to the
-/// player that begins next, or is simply written down.
+/// Which settling a moved level gets on a pinned FFmpeg video.
+/// ORDER: `held && running` -> `OwedToTheNextPlayer`; else `playing || running` -> `Mixed`; else
+/// `Recorded`.
+/// - `playing`: `pin_is_playing(&transport)` (a claim that the film is playing; false while held).
+/// - `running`: `is_video_process_running()` (a live player process, even one whose handle is lost).
+/// - `held`: `transport.paused_at.is_some()`.
 ///
-/// The question is whether a *player* is behind the pin rather than whether the film is playing,
-/// which is what makes a held file a case of its own: a held file is still a file playing at a
-/// level, and the knob moved while it was held would otherwise reach a player that never learns of
-/// it — the film would go on at the level it was at when the hand stopped it while the bar claimed
-/// the level it was set to (see `settle_pin_volume`).
-///
-/// **A held file's level is still left to the next player**, because a tune at the mixer of a player
-/// that is holding a frame is not a thing the user asked for until the film is let go of; and the
-/// claim of what the running player was begun at is what keeps it owed.
-///
-/// A player this app has lost the handle to is still a player while it is running, so a process
-/// behind a bar that has stopped claiming playback is still owed the level; only a pin with neither
-/// a claim nor a process is owed nothing, and a held pin with neither is owed nothing for the same
-/// reason — there is no player holding it to owe the level to.
+/// WHY held wins over playing/running: a tune at the mixer of a player holding a frame is not what
+/// the user asked for until the film is let go of; `settle_pin_volume` does nothing for it, leaving
+/// `playing_at` stale so the level stays owed (`PinLevelSettling::OwedToTheNextPlayer`).
 pub(super) fn pin_level_settled_by(playing: bool, running: bool, held: bool) -> PinLevelSettling {
     if held && running {
         PinLevelSettling::OwedToTheNextPlayer
@@ -1849,28 +1694,24 @@ pub(super) fn pin_level_settled_by(playing: bool, running: bool, held: bool) -> 
     }
 }
 
-/// Give the pin's level to the player it is owed to, where a player is running to take it.
-///
-/// **FFmpeg's player takes the level where it runs**: the write is the mixer session's, and nothing
-/// is begun, ended or restarted for it (see `ask_the_ffplay_its_level`). The claim then moves, which
-/// is what says the player owes nothing more (see `PinVolume::playing_at`).
-///
-/// A pin that is *held* owes the level to the player that begins when the file is let go of, and
-/// what is asked in that arm is which of three things the level is settled by (see
-/// `pin_level_settled_by`). What is genuinely owed nothing is a pin whose player has gone, where the
-/// file is held because there is nothing holding it: the player that begins when the file is let go
-/// of is begun at the level this reads.
-///
-/// A sound is the one kind whose settling is the loop's rather than this one's: the clock behind
-/// its card and the player a level is owed to are both the loop's, so the door is a flag rather
-/// than a call (see `settle_pinned_audio_volume`).
-///
-/// A level that is remembered is written to the file here, before anything is settled: this is
-/// where the knob is let go of, and it is the one moment a drag is over (see
-/// `save_remembered_pin_volume`).
+/// Settle the pin's current level with the player it is owed to (knob release or wheel quiet
+/// countdown, see `settle_pin_volume_after_quiet`).
+/// ORDER:
+/// 1. Clear `PinVolume::quiet` and `flush_pin_volume_level()` so the latest level is told before
+///    `playing_at == level` is checked (a live-told level makes this a no-op below).
+/// 2. `save_remembered_pin_volume(level)` runs BEFORE the `playing_at == level` early return, so a
+///    remembered level is saved even when no player is owed.
+/// 3. By kind: `NativeVideo` -> `video_player::set_volume` (moves `playing_at` only if it landed);
+///    `Video` on the mpv route -> `set_the_pin_players_level` (moves `playing_at` only if told; a
+///    failed write falls to the arm below); other `Video` -> `pin_level_settled_by(playing, running,
+///    held)` (`Mixed`: `ask_the_ffplay_its_level` + `playing_at`; `OwedToTheNextPlayer`: leave
+///    `playing_at` standing; `Recorded`: `playing_at = level`); `Audio` -> engine road
+///    (`audio_preview_level_is_owed_to_the_engine`): `video_player::set_volume` if a session takes
+///    it, else (ffplay sound) set `PIN_AUDIO_VOLUME` for the loop's next tick
+///    (`settle_pinned_audio_volume`).
 pub(super) fn settle_pin_volume() {
-    // A release settles what it was dragging, so any wheel's quiet countdown is over too, and the
-    // latest level is told before anything asks whether the player already has it.
+    // Release ends any wheel quiet countdown; flush tells the latest level before asking whether
+    // the player already has it.
     with_pin(|pin| pin.volume.quiet = 0);
     flush_pin_volume_level();
 
@@ -1889,9 +1730,8 @@ pub(super) fn settle_pin_volume() {
 
     match current_media_type() {
         Some(MediaType::NativeVideo) => {
-            // The engine takes a level while it plays, and the claim moves only where it did: a
-            // session that has already gone heard nothing, and the level stays owed to the next
-            // player rather than being recorded as given (see `video_player::set_volume`).
+            // Engine takes a level live; claim moves only if a session took it — a gone session heard
+            // nothing, so the level stays owed to the next player (`video_player::set_volume`).
             if video_player::set_volume(volume.level) {
                 with_pin(|pin| pin.volume.playing_at = pin.volume.level);
             }
@@ -1899,10 +1739,9 @@ pub(super) fn settle_pin_volume() {
         Some(MediaType::Video)
             if video_route(&path) == VideoRoute::Mpv && set_the_pin_players_level(volume.level) =>
         {
-            // mpv was told the level as the knob moved (see `set_pin_volume`), so there is no player
-            // to replace here: the command is re-asserted and the claim moves only where it reached
-            // the player. One that did not falls to the arm below, which is FFmpeg's player told at
-            // its mixer session (see `pin_level_settled_by`).
+            // mpv was told live as the knob moved (`set_pin_volume`); re-assert. Claim moves only if
+            // it landed; a failed write falls through to `pin_level_settled_by` (only a live ffplay
+            // mixer takes it there; a dead player records the level).
             with_pin(|pin| pin.volume.playing_at = pin.volume.level);
         }
         Some(MediaType::Video) => match pin_level_settled_by(
@@ -1915,9 +1754,9 @@ pub(super) fn settle_pin_volume() {
                 with_pin(|pin| pin.volume.playing_at = pin.volume.level);
             }
             PinLevelSettling::OwedToTheNextPlayer => {
-                // Nothing is done, and nothing is written: the claim of what the running player
-                // was begun at stays standing, which is the whole of what says the level is owed
-                // (see `PinVolume::playing_at` and `video_key_pause`).
+                // Nothing done or written: the claim of what the running player was begun at
+                // stands, which is what keeps the level owed (`PinVolume::playing_at`,
+                // `video_key_pause`).
             }
             PinLevelSettling::Recorded => {
                 with_pin(|pin| pin.volume.playing_at = pin.volume.level);
@@ -1926,16 +1765,14 @@ pub(super) fn settle_pin_volume() {
         Some(MediaType::Audio) => {
             let playing = audio_preview_level_is_owed_to_the_engine();
             if playing {
-                // The live path already gave it to the engine, so this arm is normally a no-op —
-                // and it is kept for the case where the knob was turned before a session was
-                // there to take it (see `set_pin_volume`).
+                // Live path usually told the engine already; kept for a level turned before a
+                // session existed (`set_pin_volume`).
                 if video_player::set_volume(volume.level) {
                     with_pin(|pin| pin.volume.playing_at = pin.volume.level);
                 }
             } else {
-                // Otherwise the player at the mixer is owed it, and the clock behind a sound's card
-                // is the loop's: so the flag, and the loop asks for the level on its next tick (see
-                // `settle_pinned_audio_volume`).
+                // FFmpeg sound: the loop settles it on its next tick via `PIN_AUDIO_VOLUME`
+                // (`settle_pinned_audio_volume`).
                 PIN_AUDIO_VOLUME.store(true, Ordering::Release);
             }
         }
@@ -1943,9 +1780,11 @@ pub(super) fn settle_pin_volume() {
     }
 }
 
-/// Settle a level once the wheel or drag has left it alone for `PIN_VOLUME_SETTLE_TICKS`: a knob is a
-/// burst of notches, and one settle when the hand stops is what keeps the claims in step with the
-/// player rather than a write per notch.
+/// Settle a level once wheel/drag has left it alone for `PIN_VOLUME_SETTLE_TICKS`: a knob is a burst
+/// of notches, and one settle after the hand stops keeps claims in step with the player.
+/// ORDER: quiet == 0 -> no-op; quiet > 1 -> decrement; last tick is held while a wheel glide is
+/// pending (`pin_volume_target_pending`) and retried next tick; else quiet = 0 and
+/// `settle_pin_volume()`.
 pub(super) fn settle_pin_volume_after_quiet() {
     let quiet = pin_state()
         .and_then(|pinned| pinned.pin().map(|pin| pin.volume.quiet))
@@ -1957,9 +1796,8 @@ pub(super) fn settle_pin_volume_after_quiet() {
         with_pin(|pin| pin.volume.quiet = quiet - 1);
         return;
     }
-    // The last tick is held while a wheel's level is still gliding: settling FFmpeg's player on a
-    // level the glide has not reached yet would leave it playing at one level and the bar claiming
-    // another, with nothing left to settle the rest (see `ramp_pin_volume`).
+    // Hold the last tick while the wheel's level is still gliding: settling mid-glide would settle
+    // a level the bar has already left (`ramp_pin_volume`); retried next tick.
     if pin_volume_target_pending() {
         return;
     }
@@ -1967,14 +1805,14 @@ pub(super) fn settle_pin_volume_after_quiet() {
     settle_pin_volume();
 }
 
-/// That a pin's level has been settled for a sound, which the loop answers on its next tick
-/// because the clock behind a sound's card and the player that takes a level are both its own
-/// (see `settle_pin_volume`).
+/// Set by `settle_pin_volume` for an FFmpeg sound; drained next tick by `settle_pinned_audio_volume`
+/// on the loop (the card clock and that player's level are the loop's).
 pub(super) static PIN_AUDIO_VOLUME: AtomicBool = AtomicBool::new(false);
 
-/// Whether the sound on screen is played by the media engine, which is the one player of the two
-/// that can be told a level while it is running. It is asked of the player and not of the probe,
-/// for the same reason the clock is (see `playing_player`).
+/// Whether the pinned sound is played by the Windows media engine (`playing_player == Player::Native`)
+/// rather than ffplay; picks the level road — `video_player::set_volume` vs the mixer ask
+/// (`ask_the_ffplay_its_level`). Asked of the player, not the probe (`playing_player`: a
+/// normalization gain forces ffplay); false with no pinned owner / unplayable track.
 pub(super) fn audio_preview_level_is_owed_to_the_engine() -> bool {
     let Some((path, _)) = pinned_media_owner() else {
         return false;
@@ -1986,12 +1824,11 @@ pub(super) fn audio_preview_level_is_owed_to_the_engine() -> bool {
     playing_player(&path, &track) == Player::Native
 }
 
-/// Give a pinned sound's player the level the pin was moved to, where that player is FFmpeg's.
-///
-/// **The write is the mixer session's**, so the player is neither restarted nor seeked and the clock
-/// behind the card is left exactly where it was: the level a sound plays at is not a fact of when it
-/// was begun any more (see `audio_session::ask_the_mixer`). A sound that is held, or one whose player
-/// has gone, is left alone — the player that begins next is begun at the pin's level.
+/// Give a pinned FFmpeg sound's player the pin's level through its mixer session (no restart/seek;
+/// card clock untouched — `audio_session::ask_the_mixer`). `Native` sounds are skipped (the engine was
+/// told live as the knob moved); a held sound has no ffplay process and `ask_the_ffplay_its_level` is
+/// gated by `ffplay_holds_the_level`, so it is left alone — the next player begins at the pin's
+/// level. Marks `AUDIO_CARD_DIRTY` when it reaches the ask so the card repaints.
 pub(super) fn settle_pinned_audio_volume() {
     if !PIN_AUDIO_VOLUME.swap(false, Ordering::AcqRel) {
         return;
@@ -2001,8 +1838,8 @@ pub(super) fn settle_pinned_audio_volume() {
         return;
     };
 
-    // Only the player of this app's is owed anything, and only while it is the one playing: the
-    // engine was given the level as the knob moved, and there is nothing left to settle.
+    // Only ffplay needs this: the engine was given the level live as the knob moved, so Native
+    // returns early.
     let Some(track) = audio_track::playable(&path) else {
         return;
     };

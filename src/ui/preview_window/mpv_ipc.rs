@@ -1,31 +1,35 @@
-//! Telling a running mpv what to do, over its own JSON IPC.
+//! JSON IPC client for a running mpv: fire-and-forget commands and bounded property reads over
+//! mpv's named pipe.
 //!
-//! mpv is the one player here that can be spoken to while it plays, and that is the whole reason
-//! the mpv route exists as something other than FFmpeg's player (see `video_route`): a volume, a
-//! seek, a pause and a track step are lines written down a named pipe rather than a player ended
-//! and begun again.
+//! WHY: mpv is the only player here that can be commanded while it plays, which is why the mpv
+//! road exists apart from FFmpeg's player (`src/ui/preview_window/video_hw.rs::video_route`):
+//! volume, seek, pause, track step and ontop are JSON lines down a named pipe, not a player
+//! ended and begun again.
 //!
-//! **A command is written and its reply left unread.** The pipe is opened, one JSON command line is
-//! written, and the handle is dropped: there is no reader thread and no reply parsed — the app knows
-//! what it needs without asking, the sidecar from the filesystem and the level from the pin. A
-//! command that wants no answer says so with `"async": true` rather than leaving a reply nobody
-//! reads in the pipe.
+//! Commands are fire-and-forget: open `\\.\pipe\<name>`, write one newline-terminated JSON line,
+//! drop the handle. No reader thread and no parsed reply; every command carries `"async":true`.
+//! The app asserts what it already knows (sidecar from the filesystem, level from the pin).
 //!
-//! **Two facts are the player's own, and they are read.** Where its picture is standing, and whether
-//! the video output has drawn the frame it is standing on, are things this app cannot assert: a hover
-//! is frozen on mpv's last frame and the pin begins on that same frame, so the second it is at is
-//! asked of the player rather than estimated, and the swap is made on the player's own word that the
-//! frame is up (see `get_property`, `pin_playback::freeze_the_hover` and
-//! `pin_film_host::the_hosted_frame_is_presented`). **A read is always bounded**: it is asked on the
-//! thread that is waiting for it, it is answered out of what has already landed on the pipe, and a
-//! player that has not answered in ten milliseconds is one this app does not wait for.
+//! Reads are the player's own facts the app cannot assert:
+//! - `time-pos` and `vo-configured` for the frozen hover frame and the presented hosted frame
+//!   (`src/ui/preview_window/pin_playback.rs::freeze_the_hover`,
+//!   `src/ui/preview_window/pin_film_host.rs::the_hosted_frame_is_presented`).
+//! - `duration` once per mpv pid when the probe found no length
+//!   (`src/ui/preview_window/pin_playback.rs::settle_pin_duration`).
+//! - Node properties `video-params` and `osd-dimensions` for picture geometry
+//!   (`src/ui/preview_window/pin_film_thumbnail.rs::{the_players_picture_size, the_outputs_area}`).
+//! - The six audio answers (`aid`, `audio-device`, `current-ao`, `audio-out-params`, `volume`,
+//!   `mute`) for the playback trace and audio guard
+//!   (`src/ui/preview_window/playback_trace.rs::ask_the_engine`).
 //!
-//! The pipe the launch names is remembered against the player's own process id, and forgotten when
-//! that player is killed or parked, so a command can never reach a player this app has stopped
-//! holding (see `kill_player_process` and `restart_pinned_player`). What is remembered beside the
-//! name is what the launch itself said of its player — whether it was given any audio — because a
-//! level moved on a player begun with none has a track to ask back for (see `HeldPlayer` and
-//! `set_volume`). The name is unique per launch (a counter) so two previews could never share one.
+//! Every read is bounded: issued on the calling thread, answered only from bytes already on the
+//! pipe via `PeekNamedPipe`, never waiting past its deadline (`READ_WAIT` = 10 ms for the answer;
+//! open patience is per caller).
+//!
+//! `CURRENT_PIPE` remembers a launch's pipe name and `--aid=no` state against the player's pid
+//! until `forget_pipe` on kill, resident end, or pinned replacement (see `HeldPlayer`,
+//! `next_pipe_name`). A launch at volume 0 has no audio track, so the first level above 0 asks
+//! `aid` back to `auto` (`set_volume`).
 
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,18 +37,14 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{BOOL, HANDLE};
 
-// `PeekNamedPipe`, which is the one call that says how much of an answer has landed without waiting
-// for what has not.
-//
-// **It is declared here because a read has to be bounded and this build's `windows` features carry no
-// pipes module.** The alternative — a thread of its own and a wait on it — is a read that outlives its
-// deadline on the pipe, and mpv serves one client at a time: a client that never lets go of the pipe
-// is every later command to that player lost (see `deliver`). kernel32 is in every process already, so
-// this is a link and not a dependency.
+// GOTCHA: `Win32_System_Pipes` is enabled and the `windows` crate does export `PeekNamedPipe`
+// (returning `windows_core::Result<()>`); this raw extern keeps the direct `BOOL` signature and
+// non-optional out-pointers that `the_answer_to` calls. kernel32 is already loaded in every
+// process, so this is a link declaration, not a dependency or feature requirement.
 #[link(name = "kernel32")]
 extern "system" {
-    // The same call, declared: `PeekNamedPipe(pipe, buffer, size, read, available, left)`, which
-    // copies what has landed on the pipe into the buffer and reports both counts.
+    // Raw declaration: `PeekNamedPipe(pipe, buffer, size, read, available, left)` copies up to
+    // `size` bytes of what is already in the pipe without consuming; `left` is null.
     fn PeekNamedPipe(
         pipe: HANDLE,
         buffer: *mut std::ffi::c_void,
@@ -55,16 +55,13 @@ extern "system" {
     ) -> BOOL;
 }
 
-/// The pipe a launch names, unique to that launch and to this run of the app.
+/// Pipe name unique to one launch in this app run: `rust-hover-preview-mpv-<app pid>-<counter>`.
 ///
-/// A counter rather than the process id because the name is written into the argument list before
-/// there is a process to name: `mpv_args` builds the command line, and the player only exists once
-/// it has been spawned. It is one apart from the last, so two previews never share a pipe. **The
-/// app's own process id is what the counter alone cannot do**: a counter begins at one every run,
-/// and a player left listening by a run that was killed holds the very first name the next run
-/// asks for, answers its lines as though they were meant for it, and the app's `deliver` reports
-/// success for a command the player on screen never heard (see `CURRENT_PIPE`, which is a single
-/// slot rather than a map of them).
+/// The counter rather than the player's pid because the name is built into `mpv_args` before
+/// the player process exists (`src/ui/preview_window/video_launch.rs::mpv_args`). The app's own
+/// pid disambiguates runs: the counter restarts at 1, so a leftover mpv from a killed run could
+/// hold the new run's first name, answer its lines, and make `deliver` report success for a
+/// command the visible player never heard.
 pub(super) fn next_pipe_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!(
@@ -74,30 +71,33 @@ pub(super) fn next_pipe_name() -> String {
     )
 }
 
-/// A player this app holds while it runs: the pipe it listens on, and whether the launch gave it
-/// no audio at all.
+/// Record of the one mpv player this app currently holds: pid, pipe name, and whether its launch
+/// selected no audio track.
 ///
-/// **The audio is a fact of the launch and the pipe is where it is needed.** A level of nothing is
-/// begun with `--aid=no` rather than a level of nothing (see `video_launch::mpv_args`), and a level
-/// moved on to such a player has no track to be heard at until one is asked for (see `set_volume`).
-/// The two are one player's facts, so they are kept together and forgotten together: a kill or a
-/// park drops the record, and a stale launch can never leave an answer behind for the player that
-/// replaces it.
+/// `audio_off` mirrors `--aid=no` from `src/ui/preview_window/video_launch.rs::mpv_args` (level 0
+/// -> `mpv_launched_without_audio`). A level moved above 0 on such a player has no track to be
+/// heard through until `aid` is asked back to `auto` (`set_volume`, `ask_for_a_track`); the flag
+/// clears only after that ask lands, so a drag does not re-ask on every step.
+///
+/// INVARIANT: pid, pipe and audio_off are replaced together by `remember_pipe` and dropped
+/// together by `forget_pipe`; no stale record survives into a replacement player.
 #[derive(Clone)]
 struct HeldPlayer {
     pid: u32,
-    /// The pipe name, without the `\\.\pipe\` the delivery adds.
+    /// Pipe name without the `\\.\pipe\` prefix added by `deliver`/`deliver_within`.
     pipe: String,
-    /// Whether the player has no audio track selected, which is what the first level above nothing
-    /// asks back for (see `set_volume`).
+    /// True while the launch gave the player no audio track (`--aid=no`); first level above 0
+    /// asks it back (`set_volume`).
     audio_off: bool,
 }
 
-/// The player behind a pid this app holds while it runs.
+/// The single mpv player this app holds a pipe to, if any.
+/// INVARIANT: at most one `HeldPlayer` slot; `remember_pipe` overwrites it and `forget_pipe`
+/// clears only when the pid matches, so a late forget of a retired pid cannot drop its
+/// replacement.
 static CURRENT_PIPE: Mutex<Option<HeldPlayer>> = Mutex::new(None);
 
-/// Remember the pipe a launch named for the player it has just begun, and whether that launch gave
-/// the player any audio at all (see `HeldPlayer`).
+/// Record `pid`'s pipe and launch audio state (`HeldPlayer`), overwriting any previous player.
 pub(super) fn remember_pipe(pid: u32, name: &str, audio_off: bool) {
     if let Ok(mut slot) = CURRENT_PIPE.lock() {
         *slot = Some(HeldPlayer {
@@ -108,7 +108,10 @@ pub(super) fn remember_pipe(pid: u32, name: &str, audio_off: bool) {
     }
 }
 
-/// Forget the pipe of `pid`, where it is that player's — a kill drops it too.
+/// Clear `CURRENT_PIPE` iff it holds `pid`. Callers: process kill
+/// (`src/ui/preview_window/video_playback.rs::kill_player_process`), resident end/exit
+/// (`src/ui/preview_window/mpv_resident.rs::{end, serve, tick}`), and pinned relaunch before the
+/// replacement is remembered (`src/ui/preview_window/pin_playback.rs::restart_pinned_player`).
 pub(super) fn forget_pipe(pid: u32) {
     if let Ok(mut slot) = CURRENT_PIPE.lock() {
         if slot.as_ref().is_some_and(|held| held.pid == pid) {
@@ -117,7 +120,8 @@ pub(super) fn forget_pipe(pid: u32) {
     }
 }
 
-/// The player this app holds behind `pid`, or nothing where `pid` names no such player.
+/// Clone of the held record for `pid`, or `None` if `pid` is not the held player.
+/// INVARIANT: returns a clone so callers never hold `CURRENT_PIPE` across pipe I/O.
 fn held_player(pid: u32) -> Option<HeldPlayer> {
     CURRENT_PIPE
         .lock()
@@ -125,16 +129,16 @@ fn held_player(pid: u32) -> Option<HeldPlayer> {
         .and_then(|slot| slot.as_ref().filter(|held| held.pid == pid).cloned())
 }
 
-/// Whether this player can be asked a property at all: the pipe this app opened to it when it was
-/// begun. FFmpeg's player is begun with none, so it answers nothing and has no video output to
-/// report — the source being up is the whole of what it proves (see
-/// `pin_film_host::the_hosted_frame_is_up`).
+/// Whether `pid` has an mpv IPC pipe held at all (`CURRENT_PIPE` matches it).
+///
+/// CONTRACT: `false` for FFmpeg's player (no pipe). Callers then skip property reads and treat
+/// the source being up as the whole proof of a picture
+/// (`src/ui/preview_window/pin_film_host.rs::the_hosted_frame_is_up`).
 pub(super) fn answers_properties(pid: u32) -> bool {
     held_player(pid).is_some()
 }
 
-/// Where a command actually goes: the pipe of the player behind `pid`, or nothing where there is
-/// no such player.
+/// Send `line` to the held player behind `pid`; `false` if no player is held or delivery fails.
 fn write(pid: u32, line: String) -> bool {
     let Some(held) = held_player(pid) else {
         return false;
@@ -142,9 +146,7 @@ fn write(pid: u32, line: String) -> bool {
     deliver(&held.pipe, line)
 }
 
-/// Where a line that is worth waiting for goes: the same pipe, offered until `within` has passed
-/// (see `deliver_within`). A pid this app holds no pipe for is still nobody's player, so nothing is
-/// waited on for it.
+/// `write` with an open/retry deadline `within` (`deliver_within`); `false` if no player is held.
 fn write_within(pid: u32, line: String, within: std::time::Duration) -> bool {
     let Some(held) = held_player(pid) else {
         return false;
@@ -152,47 +154,45 @@ fn write_within(pid: u32, line: String, within: std::time::Duration) -> bool {
     deliver_within(&held.pipe, line, within)
 }
 
-/// How many times a line is offered to the pipe, and how long the wait between two offers is.
+/// Delivery attempts per line (`PIPE_OFFERS`) and sleep between failed opens (`PIPE_OFFER_WAIT`,
+/// UNIT: 1 ms).
 ///
-/// mpv serves one client at a time and frees the next instance of its pipe a moment after the
-/// client before it has been let go of, so two lines written in one breath — the pair the tick's
-/// rewind is (see `video_loop_tick`) — can have the *second* refused with `ERROR_PIPE_BUSY`.
-/// Measured against mpv 0.41.0 with a film playing: 60 such pairs written back to back the way
-/// `deliver` writes them had the second line refused 3 times, and none at all with a millisecond
-/// between the two. A couple of milliseconds of patience covers that moment, and only a refused
-/// line ever pays it; anything still busy is dropped rather than blocking the UI thread, and a
-/// coalesced level is re-asserted by the next tick or by the release's settle (see
-/// `flush_pin_volume_level`).
+/// GOTCHA: mpv serves one client at a time and frees the next pipe instance shortly after the
+/// previous client closes, so two back-to-back lines — the rewind's `seek_absolute` +
+/// `set_paused` pair (`src/ui/preview_window/video_hw.rs::video_loop_tick`) — can see the second
+/// open refused with `ERROR_PIPE_BUSY`. Measured on mpv 0.41.0: 60 back-to-back pairs had the
+/// second line refused a few times, none with a 1 ms gap. Only a busy open sleeps; an exhausted
+/// delivery is dropped rather than blocking the caller's thread. A coalesced level is re-sent on
+/// the next tick or by the release settle
+/// (`src/ui/preview_window/pin_chrome_layout.rs::{flush_pin_volume_level, settle_pin_volume}`).
 const PIPE_OFFERS: usize = 3;
 const PIPE_OFFER_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// Windows' own `ERROR_PIPE_BUSY`, which is what an open that finds every instance of the pipe
-/// taken answers — the one failure worth waiting for rather than reporting.
+/// Win32 `ERROR_PIPE_BUSY` (231): every pipe instance is in use; `deliver` retries it.
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// Windows' own `ERROR_FILE_NOT_FOUND`, which is what an open answers before the player has made
-/// the pipe it was told to listen on: mpv creates its end of it while it starts, and a line offered
-/// before it is there has nowhere to go (see `deliver_within`).
+/// Win32 `ERROR_FILE_NOT_FOUND` (2): mpv has not created its IPC pipe yet (40–211 ms after
+/// spawn on mpv 0.41.0; `src/ui/preview_window/mpv_resident.rs::PIPE_UP_WAIT`); retried by
+/// `deliver_within`.
 const ERROR_FILE_NOT_FOUND: i32 = 2;
 
-/// Windows' own `ERROR_PIPE_NOT_CONNECTED`, which is the pipe a player has made but is not yet
-/// listening on — the moment between the name existing and mpv taking the one client it serves.
+/// Win32 `ERROR_PIPE_NOT_CONNECTED` (233): the pipe name exists but mpv has no listener attached
+/// yet; retried by `deliver_within`.
 const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
 
-/// Write one command line down the pipe and close it. MPV holds the other end; a pipe that cannot
-/// be opened is a player that is not there, and a command for one is not an error.
+/// Write one newline-terminated command line to `\\.\pipe\<name>` and close it.
 ///
-/// **And a pipe with every instance taken is tried again rather than answered `false`**, because
-/// that is a line the player is ready to hear: what a line refused there costs is not the waiting
-/// but the command — the rewind's settle is the half that holds a film at its top, and one lost to
-/// the pipe is a film that plays on from the first frame instead (see `video_loop_tick`).
+/// CONTRACT: `false` if the pipe cannot be opened (no player), the write fails, or
+/// `ERROR_PIPE_BUSY` persists past `PIPE_OFFERS`; busy is retried because the caller's line is
+/// otherwise lost (e.g. the rewind's second line). A dropped line is re-sent next tick or at the
+/// release settle (`src/ui/preview_window/pin_chrome_layout.rs::flush_pin_volume_level`).
 ///
-/// **A test run notes the line instead and writes nothing**, which is what keeps the suite from
-/// opening a pipe to a player it never began (see `NOTED`); the one test that has a real player to
-/// hand a line to says so first (see `write_to_a_real_pipe`). It is one function rather than two so
-/// that the bytes a real mpv is handed are the bytes that test writes: the missing newline these
-/// lines are read by was a fault in exactly this code, and the copy an ordinary test writes its
-/// asserted string from is the copy that could not see it.
+/// `#[cfg(test)]`: unless `WRITE_TO_A_REAL_PIPE` is set, push `line` to `NOTED` and return
+/// `true` so the suite opens no pipe.
+///
+/// WHY one path: the bytes the app writes and the bytes the ignored real-mpv tests write are the
+/// same code. A missing trailing newline was previously invisible to string-asserting tests and
+/// is caught by `a_real_mpv_quits_on_the_line_this_app_writes`.
 fn deliver(name: &str, line: String) -> bool {
     #[cfg(test)]
     if !WRITE_TO_A_REAL_PIPE.load(Ordering::Acquire) {
@@ -217,9 +217,8 @@ fn deliver(name: &str, line: String) -> bool {
     }
 }
 
-/// Whether an open that failed is one worth offering the line again for: every instance of the pipe
-/// is taken, or the pipe is not there yet, or it is there with nobody listening on it yet (see
-/// `deliver_within`).
+/// Whether a failed open is transient for `deliver_within` and `get_property_within`:
+/// `ERROR_PIPE_BUSY`, `ERROR_FILE_NOT_FOUND`, or `ERROR_PIPE_NOT_CONNECTED`.
 fn worth_offering_again(error: &std::io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -227,23 +226,21 @@ fn worth_offering_again(error: &std::io::Error) -> bool {
     )
 }
 
-/// Write one command line down the pipe and close it, offering it again until `within` has passed
-/// or the pipe takes it: `deliver`'s write, with the patience a player that has only just been begun
-/// needs.
+/// `deliver` with an open/retry deadline `within`, retrying transient errors
+/// (`worth_offering_again`) until the pipe accepts the line or the deadline passes.
 ///
-/// **A player is a process before a pipe is a player's.** mpv makes its end of the JSON IPC while
-/// it starts, and measured on this machine with mpv 0.41.0 the pipe appears 40 ms after the spawn
-/// with the file cache warm and 211 ms after it on a first run: a line offered before that is
-/// answered `ERROR_FILE_NOT_FOUND`, which `deliver` reports at once. Every other command wants that
-/// immediate answer — a line for a player that is not there is not a line worth half a second of
-/// anybody's hover — so the waiting is this second function, and its one caller is the first
-/// `loadfile` of a resident that has just been begun (see `mpv_resident::serve`).
+/// GOTCHA: mpv creates its IPC pipe 40–211 ms after spawn (measured on mpv 0.41.0: 40 ms warm
+/// cache, 211 ms cold first run); before that `deliver` returns `false` with
+/// `ERROR_FILE_NOT_FOUND`. Only the first `loadfile` of a freshly spawned resident wants this
+/// patience (`src/ui/preview_window/mpv_resident.rs::serve`, `PIPE_UP_WAIT` = 120 ms); other
+/// command writes want the immediate answer.
 ///
-/// **A probe connection would not do the job it looks like it does.** The obvious way to wait for a
-/// pipe is to open one and count that as the player being ready — but mpv serves a single client at
-/// a time, so the probe's own instance is the one the file would then be waiting behind, and the
-/// write would be late by exactly as much as the probe was early. Offering the line itself costs
-/// the same opens and lands it the moment there is somewhere to put it.
+/// WHY not a probe connection: mpv serves one client at a time, so an opened probe would hold
+/// the single instance the real write then waits behind. Retrying the write itself costs the same
+/// opens and lands as soon as the pipe is listening.
+///
+/// CONTRACT: same `#[cfg(test)]` noting as `deliver`; `false` on timeout, non-transient error, or
+/// a failed write.
 fn deliver_within(name: &str, line: String, within: std::time::Duration) -> bool {
     #[cfg(test)]
     if !WRITE_TO_A_REAL_PIPE.load(Ordering::Acquire) {
@@ -267,51 +264,41 @@ fn deliver_within(name: &str, line: String, within: std::time::Duration) -> bool
     }
 }
 
-/// Whether a line is written down a real pipe rather than noted.
-///
-/// A test run notes every line, so that the suite opens no pipe and starts no player (see
-/// `deliver`); the one test that runs against a real mpv sets this first, and the same function
-/// then writes the bytes. A flag rather than a second delivery so that the write under test is the
-/// write the app does.
+/// Test-build switch: when true, `deliver`/`deliver_within` write real pipes instead of noting.
+/// Set only by the `#[ignore]` real-mpv tests via `write_to_a_real_pipe`, which must run one at
+/// a time because the flag and `NOTED` are process-global.
 #[cfg(test)]
 static WRITE_TO_A_REAL_PIPE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Write what is told from here on down a real pipe, for the one test that has a player to write to
-/// (see `WRITE_TO_A_REAL_PIPE`).
+/// Toggle real pipe writes in test builds (`WRITE_TO_A_REAL_PIPE`).
 #[cfg(test)]
 pub(super) fn write_to_a_real_pipe(real: bool) {
     WRITE_TO_A_REAL_PIPE.store(real, Ordering::SeqCst);
 }
 
-/// Set the level mpv is playing at, in the 0–100 the pin's knob is drawn in.
+/// Set mpv's `volume` property to `level` (UNIT: percent 0..=100, the pin knob's scale).
 ///
-/// **A level above nothing is a track asked back for where the launch turned the audio off.** mpv
-/// is begun with `--aid=no` rather than `--volume=0` at a level of nothing (see
-/// `video_launch::mpv_args`), and such a player has no track for a level to be heard at: the level
-/// alone moved a property nothing played at, which is why a knob dragged up on a film the tray had
-/// at 0% went on being silent. The track is asked for with the first level above nothing — `aid`
-/// back to `auto`, the selection a launch with audio leaves the property at, since the app names no
-/// track of its own — and with the *level already in hand*, so a track asked for first cannot open
-/// the audio at mpv's own default of full for the moment the level line takes to follow.
+/// ORDER: write `volume` first; then, only if `level > 0` and `HeldPlayer::audio_off`, write
+/// `aid=auto` (`ask_for_a_track`). A launch at level 0 uses `--aid=no`
+/// (`src/ui/preview_window/video_launch.rs::mpv_args`), so a level alone moves a property nothing
+/// plays through; asking the track first would briefly open audio at mpv's default volume. A
+/// landed track ask clears `audio_off`, so later drag steps and the release settle send `volume`
+/// alone. `level == 0` never asks for a track.
 ///
-/// The ask leaves a player that has its track, and that is remembered as what it is: the next step
-/// of a drag, and a release's re-assertion, are the level alone (see `HeldPlayer`). A level of
-/// nothing asks for nothing, since a film a hand has taken back down to silence wants the property
-/// it already has and not a decoder turned off behind it.
+/// CONTRACT: `false` if no player is held, the `volume` write fails, or the track ask fails
+/// (the volume write has then already landed; `audio_off` stays set so a retry asks again).
 ///
-/// **It is also the level rung of the playback guard's ladder**, which is why nothing second was
-/// written for it: a player with a track and an output that reports `volume 0` or `mute yes` is
-/// brought back to the level its launch asked for by this same call, with `set_muted` beside it (see
-/// `audio_guard`).
+/// XREF: also the level rung of the audio guard ladder (`src/ui/preview_window/audio_guard.rs::tick`),
+/// which re-asserts the guard level with this and then `set_muted(pid, false)`.
 pub(super) fn set_volume(pid: u32, level: u32) -> bool {
     let Some(held) = held_player(pid) else {
         return false;
     };
 
-    // mpv's JSON IPC reads a message up to its newline, and a line with none is a command it
-    // never sees — closing the pipe does not deliver it either — so the newline is part of
-    // the line rather than of the write (see `write`).
+    // GOTCHA: mpv's JSON IPC reads one message per newline; an unterminated line is ignored
+    // (closing the pipe does not flush it), so every caller-built line ends in `\n` (see
+    // `deliver`).
     if !write(
         pid,
         format!(r#"{{"command":["set_property","volume",{level}],"async":true}}"#) + "\n",
@@ -323,8 +310,8 @@ pub(super) fn set_volume(pid: u32, level: u32) -> bool {
         if !ask_for_a_track(pid) {
             return false;
         }
-        // The ask landed, so the player has its track: the fact moves with it, which is what keeps
-        // a drag from asking again on its next step.
+        // Track ask landed: clear `audio_off` only if `pid` is still the held player, so the rest
+        // of the drag and the release settle send `volume` only.
         if let Ok(mut slot) = CURRENT_PIPE.lock() {
             if let Some(held) = slot.as_mut().filter(|held| held.pid == pid) {
                 held.audio_off = false;
@@ -335,17 +322,12 @@ pub(super) fn set_volume(pid: u32, level: u32) -> bool {
     true
 }
 
-/// Ask mpv to select a track for the file it is playing again — `aid` back to `auto`, which is the
-/// selection a launch with audio leaves the property at, since this app names no track of its own.
+/// Ask mpv to select an audio track again: `set_property aid auto` (the value a launch with
+/// audio leaves; this app names no track).
 ///
-/// **It is the cure for a player that has no track at all**, and there are two roads to one: a launch
-/// whose level resolved to nothing gave the player `--aid=no` rather than `--volume=0` (see
-/// `video_launch::mpv_args`), and a pin that begins a film silent records that beside its pipe so
-/// that the first level above nothing asks the track back for (see `set_volume`). The second road is
-/// a player this app can see is silent — and the first is not, which is what the playback guard is
-/// for: it asks the same question of a player that was begun with a level and has no track anyway
-/// (see `audio_guard`).
-///
+/// Callers: `set_volume` (first level above 0 on a player launched with `--aid=no`) and the audio
+/// guard's `NoTrack` rung (`src/ui/preview_window/audio_guard.rs::tick`), which covers a running
+/// player whose read answer has `aid == "no"`.
 pub(super) fn ask_for_a_track(pid: u32) -> bool {
     write(
         pid,
@@ -353,12 +335,12 @@ pub(super) fn ask_for_a_track(pid: u32) -> bool {
     )
 }
 
-/// Ask mpv to open an audio output again, by handing `audio-device` its own `auto` back.
+/// Ask mpv to reinitialise its audio output: `set_property audio-device auto`.
 ///
-/// **A runtime write of `audio-device` is an audio output reinitialised**, which is what makes this a
-/// cure rather than a restatement: a device that was refused while the film was starting — another
-/// player holding it, a driver that had not come up — is asked for once more, on a player that is
-/// already drawing, with nothing of its picture or its clock moved (see `audio_guard`).
+/// WHY: a runtime write to `audio-device` reloads the output, the cure for the audio guard's
+/// `NoDevice` verdict (ladder rung 2, `src/ui/preview_window/audio_guard.rs::tick`). A first
+/// `opening`-shaped read (driver present, no `audio-out-params`) asks again instead of writing;
+/// the second consecutive read earns this write.
 pub(super) fn ask_for_an_audio_device(pid: u32) -> bool {
     write(
         pid,
@@ -366,13 +348,11 @@ pub(super) fn ask_for_an_audio_device(pid: u32) -> bool {
     )
 }
 
-/// Take mpv's own mute off, or put it on.
+/// Set mpv's own `mute` property to `muted`.
 ///
-/// **It is the second half of the one cure and has no other caller**: a player at a level it was asked
-/// for that still reports `mute yes` is silent for a reason the level alone cannot move, so the guard
-/// re-asserts the level through `set_volume` and takes the mute off beside it (see `audio_guard`). A
-/// mute is mpv's own property and not this app's, which is why nothing of the pin's chrome writes it:
-/// the level is the knob, and this is the flag that silences a film without the level moving at all.
+/// Caller: audio guard's `Silent` rung (`src/ui/preview_window/audio_guard.rs::tick`), issued as
+/// `set_volume(pid, guard.volume) && set_muted(pid, false)`. No pin chrome writes mpv's mute:
+/// the knob controls `volume`; this only clears a player-level mute the guard found.
 pub(super) fn set_muted(pid: u32, muted: bool) -> bool {
     write(
         pid,
@@ -380,7 +360,7 @@ pub(super) fn set_muted(pid: u32, muted: bool) -> bool {
     )
 }
 
-/// Take mpv to a second of its file.
+/// Seek mpv to `seconds` (UNIT: seconds, 3 decimals) in absolute mode.
 pub(super) fn seek_absolute(pid: u32, seconds: f64) -> bool {
     write(
         pid,
@@ -388,22 +368,20 @@ pub(super) fn seek_absolute(pid: u32, seconds: f64) -> bool {
     )
 }
 
-/// Load a file on a player that is standing, replacing whatever it holds: the whole of what a hover
-/// costs the resident, which is a file opened rather than a process started (see `mpv_resident`).
+/// Load `file` on a standing mpv, replacing what it holds (`loadfile ... "replace"`): the hover
+/// resident's per-hover cost is one command instead of a spawn
+/// (`src/ui/preview_window/mpv_resident.rs::serve`).
 ///
-/// `replace` rather than `append`, because a hover plays one film and the one before it is the hover
-/// the pointer left. The per-file options the launch named — no `--start`, no `--pause`, the
-/// subtitle answer, `--aid=no` where the launch was muted — are given to this file as they were to
-/// the first, which is what makes a served hover the launch a hover would have had (see
-/// `video_launch::mpv_args`).
+/// The launch's per-file options stay in force for every file mpv loads (`--volume`,
+/// `--aid=no` at level 0, `--sid=no`/`--sub-auto=no` when subtitles are off; `--start`/`--pause`
+/// were omitted for a hover launch; see `src/ui/preview_window/video_launch.rs::mpv_args`). The
+/// resident re-sets `volume` and `pause=false` after each load (`serve`).
 pub(super) fn load_file(pid: u32, file: &std::path::Path) -> bool {
     write(pid, load_file_line(file))
 }
 
-/// The same line for a player whose pipe may not be there yet, offered until `within` has passed:
-/// the first `loadfile` of a resident that has just been begun, which is the one line in this
-/// module written to a player that is still starting (see `deliver_within` and
-/// `mpv_resident::PIPE_UP_WAIT`).
+/// `load_file` with an open/retry deadline for the first `loadfile` of a just-spawned resident
+/// (`src/ui/preview_window/mpv_resident.rs::PIPE_UP_WAIT` = 120 ms; see `deliver_within`).
 pub(super) fn load_file_within(
     pid: u32,
     file: &std::path::Path,
@@ -412,12 +390,8 @@ pub(super) fn load_file_within(
     write_within(pid, load_file_line(file), within)
 }
 
-/// The line a file is loaded with: the command, the file, `replace` and the newline the JSON IPC
-/// reads a message up to (see `deliver`).
-///
-/// It is one function because the resident offers this very line by two roads — at once to a player
-/// that is standing, and patiently to one that has just been begun — and a line built at each call
-/// site is a line one of the two can get wrong (see `load_file` and `load_file_within`).
+/// Build `{"command":["loadfile",<json path>,"replace"],"async":true}` plus its trailing newline.
+/// Single builder so `load_file` and `load_file_within` send identical bytes.
 fn load_file_line(file: &std::path::Path) -> String {
     format!(
         r#"{{"command":["loadfile",{},"replace"],"async":true}}"#,
@@ -425,8 +399,9 @@ fn load_file_line(file: &std::path::Path) -> String {
     ) + "\n"
 }
 
-/// Drop the file a player holds and leave it idle rather than ended: what a hover ending leaves the
-/// resident as (see `mpv_resident::finish`).
+/// Send `{"command":["stop"],"async":true}` plus newline: drop the current file and leave mpv
+/// idle, not exited. Called when a served hover ends and when a failed serve is left standing by
+/// (`src/ui/preview_window/mpv_resident.rs::{finish, serve}`).
 pub(super) fn stop_playing(pid: u32) -> bool {
     write(
         pid,
@@ -434,7 +409,7 @@ pub(super) fn stop_playing(pid: u32) -> bool {
     )
 }
 
-/// Hold mpv where it is, or set it going again.
+/// Set mpv's `pause` property: `true` holds the current frame, `false` resumes playback.
 pub(super) fn set_paused(pid: u32, paused: bool) -> bool {
     write(
         pid,
@@ -442,16 +417,13 @@ pub(super) fn set_paused(pid: u32, paused: bool) -> bool {
     )
 }
 
-/// Take a picture of the film mpv is drawing, into the named file: mpv's own `screenshot-to-file`,
-/// down the same pipe every other command here goes.
+/// Ask mpv to write a screenshot of its current frame to `file`:
+/// `screenshot-to-file <json path> "video"` plus newline.
 ///
-/// **It is how a bubble shows a picture of a film nobody on this side holds.** The film is drawn in a
-/// window of mpv's, and the frame a collapsed pin's circle is painted from is read out of the player
-/// rather than out of the file — which is the difference between a preview needing `ffmpeg.exe` and
-/// one that needs nothing but the player it is already showing (see `pin_bubble::grab_bubble_frame`).
-///
-/// `"video"` is the frame without the on-screen subtitles, which is the picture the film is rather
-/// than the lettering a bubble is too small to read.
+/// `"video"` omits subtitles/OSD. Used by
+/// `src/ui/preview_window/pin_bubble.rs::screenshot_of_the_film` (from `grab_bubble_frame`) so a
+/// collapsed mpv pin's bubble picture comes from the player's already-decoded frame without
+/// spawning `ffmpeg`; the caller polls for the written file.
 pub(super) fn screenshot_to_file(pid: u32, file: &std::path::Path) -> bool {
     write(
         pid,
@@ -462,36 +434,32 @@ pub(super) fn screenshot_to_file(pid: u32, file: &std::path::Path) -> bool {
     )
 }
 
-/// Ask mpv how long the file it is playing is, in seconds — the seekbar's own total where this app
-/// has not read one from the file itself.
+/// Ask mpv for its file's duration (UNIT: seconds); `None` if unanswered or unparseable.
 ///
-/// **It is the one fact a film's bar cannot be drawn without that only the player knows**, and the only
-/// answer there is for a container the media stack will not open: a file nothing on this side could
-/// measure is a file the player holding it has measured (see `pin_playback::pin_duration`).
-///
-/// The question is asked on the thread that is about to draw the bar, so its patience is a frame's
-/// rather than a hover's: a player that has not answered in `A_DURATION_WAIT` is a bar drawn with no
-/// total, which is the answer every unread film used to give.
+/// Caller: `src/ui/preview_window/pin_playback.rs::settle_pin_duration`, once per mpv pid on the
+/// preview tick when the probe produced no duration; the result is stored in `transport.duration`
+/// and the loop length. The bar reads only the stored value
+/// (`src/ui/preview_window/pin_playback.rs::pin_duration`), never a pipe. Open retry is
+/// `A_DURATION_WAIT` (50 ms), then the reply read is bounded by `READ_WAIT`.
 pub(super) fn duration(pid: u32) -> Option<f64> {
     get_property_within(pid, "duration", A_DURATION_WAIT).and_then(|answer| answer.parse().ok())
 }
 
-/// How long the length above is waited for: longer than a frame's read and shorter than anything a
-/// hover pays, since it is asked on the thread that is about to draw the bar (see `duration`).
+/// Open/retry budget for `duration`'s question, UNIT: ms (50). Used from the preview tick
+/// (`src/ui/preview_window/pin_playback.rs::settle_pin_duration`), never inside paint; longer
+/// than `READ_WAIT` (10 ms) and shorter than `src/ui/preview_window/mpv_resident.rs::PIPE_UP_WAIT`
+/// (120 ms).
 const A_DURATION_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Hold mpv's own window above every other window, or let it go back into the ordinary band.
+/// Set mpv's `ontop` property: whether the player window stays above other windows.
 ///
-/// **It is the pin's `Pin Mode → Always On Top` asked of a player that was begun before the pin
-/// was.** A film is launched `--ontop` for the preview's sake — a hover is a window nothing may
-/// cover, and the band the pin draws over the film is this app's own pixels — and a *pin* that is
-/// not Always On Top is the opposite: a window the user may put a program in front of. A film left
-/// topmost there stands over that program and takes the clicks in the band they overlap, which is
-/// the setting doing the opposite of what it says (see `video_launch::mpv_args`).
-///
-/// A film adopted by a take-up and a setting changed under a running film are both this same ask:
-/// the player is told what the pin wants rather than begun again, which is the whole of what makes
-/// this route not FFmpeg's (see `settle_pinned_mpv_ontop`).
+/// WHY: films launch `--ontop` unless drawn into the pin host (`behind_the_host` in
+/// `src/ui/preview_window/video_launch.rs::mpv_args`), right for a hover but wrong for a pin
+/// without `Pin Mode → Always on Top` (`config.pin_always_on_top`), which must sit behind other
+/// programs; a topmost player would cover them and take clicks in the overlap. Both a pin
+/// adopting a hover player and a setting change under a running pin send this instead of
+/// relaunching (`src/ui/preview_window/video_playback.rs::settle_pinned_mpv_ontop`; also at
+/// launch in `src/ui/preview_window/video_playback.rs::start_mpv_video_playback`).
 pub(super) fn set_ontop(pid: u32, ontop: bool) -> bool {
     write(
         pid,
@@ -499,7 +467,9 @@ pub(super) fn set_ontop(pid: u32, ontop: bool) -> bool {
     )
 }
 
-/// Walk mpv's own subtitle tracks, off and round again — mpv's own word for the `T` key's step.
+/// Send `cycle sub`: mpv's own subtitle-track cycle for the pin's `T` key step
+/// (`src/ui/preview_window/pin_playback.rs::step_pinned_subtitle`; `src/shell/key_input.rs` maps
+/// `VK_T`).
 pub(super) fn cycle_subtitles(pid: u32) -> bool {
     write(
         pid,
@@ -507,13 +477,13 @@ pub(super) fn cycle_subtitles(pid: u32) -> bool {
     )
 }
 
-/// Give a running mpv a subtitle file and draw it, which is the one thing that makes a film's late
-/// copy cost no relaunch.
+/// Add `file` as a subtitle track and select it: `sub-add <json path> "select"` plus newline.
 ///
-/// **A copy that becomes ready while the pin is up needs no player begun again** so that the file it
-/// names is drawn — a player begun again is the black frame and the second decode this road removes (see
-/// `pin_playback::reload_pinned_subtitles`). mpv can simply be handed the file: the copy is a whole
-/// subtitle with no streams of its own, so `select` is what says to draw it.
+/// WHY: a subtitle copy that becomes ready while a pin is up is handed to the running mpv instead
+/// of relaunching it — no black frame, no second decode
+/// (`src/ui/preview_window/pin_playback.rs::reload_pinned_subtitles` ->
+/// `add_the_subtitles_to_the_player`). The copy is a whole subtitle with no streams, so `select`
+/// draws it.
 pub(super) fn add_subtitles(pid: u32, file: &std::path::Path) -> bool {
     write(
         pid,
@@ -524,45 +494,47 @@ pub(super) fn add_subtitles(pid: u32, file: &std::path::Path) -> bool {
     )
 }
 
-/// One command argument as the JSON IPC reads it.
+/// Quote `text` as a JSON string argument: escape `\` as `\\` and `"` as `\"`.
 ///
-/// **A Windows path is backslashes**, and a backslash in a JSON string is an escape: an unescaped one
-/// is a line mpv cannot parse, so the file would never be added and every test that asserted the
-/// string would still be green (see `a_real_mpv_quits_on_the_line_this_app_writes` for why that is
-/// the half a string cannot hold). A quote is escaped with it, because a quote ends the string.
+/// GOTCHA: Windows paths are backslash-heavy; an unescaped `\` or `"` makes mpv reject the JSON
+/// line, while a test asserting only the produced string would stay green.
+/// Shortcut: no other JSON escapes (no control characters in expected paths).
 fn a_json_string(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// How long an answer is waited for, and how long between two looks at a pipe that has not answered
-/// yet.
+/// Read-answer budget (`READ_WAIT`, UNIT: 10 ms) and sleep between peeks (`READ_POLL`, UNIT: 1 ms).
 ///
-/// A read is asked on the thread that is waiting for it — the press that freezes a hover, and the
-/// tick that waits for a film's first frame — so it is bounded by something shorter than a frame: a
-/// local mpv answers a `get_property` in microseconds, and a player that has not answered in ten
-/// milliseconds is one this app does not wait for (see `get_property`).
+/// Reads run on the caller's thread — hover freeze
+/// (`src/ui/preview_window/pin_playback.rs::freeze_the_hover`), hosted frame checks
+/// (`src/ui/preview_window/pin_film_host.rs::the_hosted_frame_is_presented`), resident frame
+/// wait (`src/ui/preview_window/mpv_resident.rs::await_the_file`), picture geometry
+/// (`src/ui/preview_window/pin_film_thumbnail.rs`), duration on the preview tick
+/// (`src/ui/preview_window/pin_playback.rs::settle_pin_duration`) — so a silent player must
+/// cost at most this peek loop, never a blocking read (mpv serves one client at a time).
 const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 const READ_POLL: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// The most of one reply line that is looked at: mpv writes a reply as one line and a scalar property
-/// is a short one, so a line that does not fit in this is not a reply this app asked for (see
+/// Max reply bytes copied per peek (UNIT: bytes, 512). mpv replies on one line with short
+/// scalars; a line that fills this buffer without `\n` is treated as no reply (see
 /// `the_answer_to`).
 const REPLY_BYTES: usize = 512;
 
-/// Ask a running mpv where one of its properties stands, and read the one line it answers with.
+/// Ask mpv for scalar property `property` as text; `None` on any failure.
 ///
-/// **The one thing this app cannot know without asking** (see the module note). Everything else mpv
-/// is told is an assertion of this app's; these two are the player's, and both callers want the same
-/// answer out of them: the second its picture is standing at, which is the frame a hover freezes on
-/// and the pin begins on (see `pin_playback::freeze_the_hover`), and whether its video output has
-/// drawn that frame, which is the difference between a window mpv has made and a picture it is
-/// showing (see `pin_film_host::the_hosted_frame_is_presented`).
+/// CONTRACT: `None` when no pipe is held, the open fails (only `ERROR_PIPE_BUSY` retried, for
+/// `PIPE_OFFER_WAIT * PIPE_OFFERS`), the write fails, the property is unavailable (mpv replies
+/// with an error and no `data`, e.g. `time-pos` before a file is loaded), or no complete reply
+/// line arrives within `READ_WAIT`. Callers treat `None` as "not known yet".
 ///
-/// `None` is every way the answer can fail to arrive: no pipe held for the player, a pipe that cannot
-/// be opened, a property mpv has no value for — `time-pos` before a file is loaded is exactly what a
-/// player still opening answers — and a reply that has not landed inside `READ_WAIT`. It is one
-/// answer because the callers want the same thing from it: nothing is known yet, so nothing is done
-/// on it.
+/// Callers: `src/ui/preview_window/pin_playback.rs::freeze_the_hover` (`time-pos`),
+/// `src/ui/preview_window/pin_film_host.rs::{the_hosted_frame_is_presented, the_hosted_frame_is_up}`
+/// (`time-pos`, `vo-configured`), `src/ui/preview_window/mpv_resident.rs::await_the_file`
+/// (`video-params`), `src/ui/preview_window/pin_film_thumbnail.rs::{the_players_picture_size, the_outputs_area}`
+/// (`video-params`, `osd-dimensions`).
+///
+/// `#[cfg(test)]`: unless `WRITE_TO_A_REAL_PIPE`, returns `noted_answer(pid, property)` if a
+/// player is held (recording the question in `READ_REQUESTS`).
 pub(super) fn get_property(pid: u32, property: &str) -> Option<String> {
     #[cfg(test)]
     if !WRITE_TO_A_REAL_PIPE.load(Ordering::Acquire) {
@@ -570,25 +542,22 @@ pub(super) fn get_property(pid: u32, property: &str) -> Option<String> {
     }
 
     let held = held_player(pid)?;
-    // Only a pipe whose every instance is taken is worth the read again: this question is asked on
-    // the thread that is waiting for its answer, so the patience it is offered is the offers a
-    // command is (see `deliver`) rather than the patience a read of a player that has just been begun
-    // is (see `get_property_within`).
+    // Only busy is retried here: this asks on the thread waiting for the answer, so open patience
+    // is the command's 3 offers (`deliver`) rather than `get_property_within`'s caller budget.
     let pipe = open_for_a_question(&held.pipe, PIPE_OFFER_WAIT * PIPE_OFFERS as u32, |error| {
         error.raw_os_error() == Some(ERROR_PIPE_BUSY)
     })?;
     the_answer_to(pipe, property_request(property))
 }
 
-/// The same question, offered to a player that has only just been begun: the open is tried again for
-/// as long as `within` has to run and the pipe is one worth trying again — not there yet, or there
-/// with nobody listening on it (see `worth_offering_again`, whose patience a resident's first
-/// `loadfile` is written with). The answer itself is read exactly as `get_property` reads one, and is
-/// bounded at `READ_WAIT` once the question has been asked.
+/// `get_property` with a caller-chosen open/retry budget `within` for a player that may still be
+/// starting (retries `worth_offering_again`); the reply read is still bounded at `READ_WAIT`.
 ///
-/// **It is on no road a hover waits on.** Its one caller is the trace of a launch, which runs on a
-/// thread of its own (see `playback_trace::watch_the_engine`), so the patience it is willing to spend
-/// is a patience the preview loop never pays.
+/// Callers: `src/ui/preview_window/playback_trace.rs::ask_the_engine` on the playback-trace probe
+/// thread (six properties, `AN_ANSWER_WAIT` = 400 ms) and `duration` on the preview tick
+/// (`A_DURATION_WAIT` = 50 ms). The trace thread's patience is never paid by the preview loop.
+///
+/// `#[cfg(test)]`: same noting as `get_property`.
 pub(super) fn get_property_within(
     pid: u32,
     property: &str,
@@ -604,23 +573,21 @@ pub(super) fn get_property_within(
     the_answer_to(pipe, property_request(property))
 }
 
-/// The one line a property is asked with: the command, the property, and the newline the JSON IPC
-/// reads a message up to (see `deliver`).
+/// Build `{"command":["get_property","<property>"],"request_id":1}` plus newline.
 ///
-/// It is one function rather than a format string at each site for the reason this module's tests
-/// exist at all: a line written by two hands is a line one of them can get wrong, and the newline is
-/// exactly what was missing from every command this module wrote while every test stayed green.
+/// One builder for production and the real-mpv test helper (`ask_a_real_mpv` filters replies on
+/// `"request_id":1`). The trailing newline is required by mpv's JSON IPC.
 fn property_request(property: &str) -> String {
     format!(r#"{{"command":["get_property","{property}"],"request_id":1}}"#) + "\n"
 }
 
-/// Open the pipe, ask the one question and read the one line back, all inside `READ_WAIT`.
+/// Write `request` on the open pipe and return `reply_data` of the first complete line seen
+/// within `READ_WAIT`; `None` on write failure, `PeekNamedPipe` failure, or timeout.
 ///
-/// **The answer is peeked rather than read**, and that is what makes it bounded: `PeekNamedPipe`
-/// copies what has already landed without waiting for what has not, so a player that says nothing
-/// costs one look a millisecond and nothing else — where a read would be this thread stopped until
-/// the player spoke, on a pipe that player will not hand to anyone else meanwhile. The pipe is
-/// dropped at the end, which takes the line with it: nothing here is a conversation.
+/// GOTCHA: replies are peeked, never read. `PeekNamedPipe` copies bytes already available
+/// without consuming them and returns immediately when none are, so a silent player costs one
+/// `READ_POLL` sleep per peek; a blocking read would hold this thread and mpv's single client
+/// slot against every other command. Dropping the pipe discards the reply — no conversation.
 fn the_answer_to(mut pipe: std::fs::File, request: String) -> Option<String> {
     use std::io::Write;
 
@@ -634,9 +601,10 @@ fn the_answer_to(mut pipe: std::fs::File, request: String) -> Option<String> {
     loop {
         let mut read = 0u32;
         let mut available = 0u32;
-        // SAFETY: `handle` is the pipe this function has just opened and still holds, and the buffer
-        // and the two counts are this frame's own. The call copies at most `size` bytes into the
-        // buffer, reports how many it copied and how many are waiting, and removes nothing.
+        // SAFETY: `handle` wraps `pipe.as_raw_handle()` and `pipe` stays alive for the call;
+        // `landed`, `read` and `available` are live locals (`left` is null/optional).
+        // PeekNamedPipe copies at most `landed.len()` bytes, writes the copied and available
+        // counts, and consumes nothing.
         let peeked = unsafe {
             PeekNamedPipe(
                 handle,
@@ -651,8 +619,8 @@ fn the_answer_to(mut pipe: std::fs::File, request: String) -> Option<String> {
             return None;
         }
 
-        // A reply is one line, and a line that has not ended yet is a reply still being written:
-        // what is read is the line, never the part of it that has landed.
+        // A reply is one line; only a newline-terminated line is complete. A partial line is
+        // re-peeked next poll (PeekNamedPipe consumes nothing).
         let seen = &landed[..read as usize];
         if let Some(end) = seen.iter().position(|byte| *byte == b'\n') {
             return reply_data(&String::from_utf8_lossy(&seen[..end]));
@@ -665,13 +633,10 @@ fn the_answer_to(mut pipe: std::fs::File, request: String) -> Option<String> {
     }
 }
 
-/// Open a player's pipe to ask one question down it, offering the open again while `worth_it` says a
-/// failed open is one worth waiting for and `within` has not run out.
-///
-/// The two things a failed open can mean are the two readings of `worth_it`: a pipe whose every
-/// instance is taken is a player serving somebody else for a moment, and a pipe that is not there yet
-/// is a player that has not got to it (see `get_property` and `get_property_within`, which are the two
-/// patiences).
+/// Open `\\.\pipe\<name>` read/write, retrying while `worth_it(&error)` and `within` has not
+/// expired (sleep `PIPE_OFFER_WAIT`); `None` on a non-retryable error or deadline.
+/// `get_property` passes busy-only with a 3 ms budget; `get_property_within` passes
+/// `worth_offering_again` with its caller's budget.
 fn open_for_a_question(
     name: &str,
     within: std::time::Duration,
@@ -694,21 +659,17 @@ fn open_for_a_question(
     }
 }
 
-/// The value out of one JSON reply line: what stands after `"data":`, and nothing where the reply
-/// carries none.
+/// Extract the `"data"` value from one JSON reply line.
 ///
-/// It is a read of the one field rather than a parser, and the scalar properties it is used for are
-/// numbers and booleans, so the value is taken up to the next `,` or `}` and handed back as the text
-/// it is. A property mpv has no value for is answered with an error and no `data` at all, which is the
-/// `None` a caller reads as "not known yet" (see `get_property`).
+/// CONTRACT: scalar -> text up to `,` or `}` with surrounding `"` trimmed; missing, empty, or
+/// JSON `null` `data` (mpv error reply, e.g. property unavailable) -> `None`; an object value
+/// (`video-params`, `osd-dimensions`; see
+/// `src/ui/preview_window/pin_film_thumbnail.rs::{the_players_picture_size, the_outputs_area}`)
+/// -> the whole balanced `{...}` slice. Unterminated object -> `None`.
 ///
-/// **A `data` that opens an object is handed back whole**, up to the brace that closes it: a node
-/// property (`video-params`, see `pin_film_thumbnail::the_players_picture_size`) is the one answer on
-/// this pipe with more than one field in it, and cutting it at its first `,` would be handing the
-/// caller the first field of a film's geometry and calling it the geometry.
-///
-/// shortcut: a string value with a `,` in it would be cut at it, and a brace inside a string would
-/// close an object early, which no property read here is; upgrade to a parser when one that is is.
+/// Shortcut: not a JSON parser — a string containing `,` or a brace inside a string breaks it;
+/// current property reads are scalars and plain node objects. Upgrade to a parser if such a
+/// string is ever read.
 fn reply_data(line: &str) -> Option<String> {
     let at = line.find(r#""data""#)? + r#""data""#.len();
     let rest = line[at..].trim_start().strip_prefix(':')?.trim_start();
@@ -733,34 +694,30 @@ fn reply_data(line: &str) -> Option<String> {
     (!value.is_empty() && value != "null").then(|| value.trim_matches('"').to_string())
 }
 
-/// The JSON lines this app would have written, in order, for a test build.
+/// Test-build log of command lines `deliver`/`deliver_within` would have written, in order.
 ///
-/// The pipe is the one seam under `#[cfg(test)]` in the same spirit as `spawn_player`'s noted
-/// player: a test run opens no pipe and starts no player, and what a command would have said is
-/// noted instead (see `video_playback::spawn_player`).
+/// Test seam like `spawn_player`'s noted player
+/// (`src/ui/preview_window/video_playback.rs::spawn_player`): suite runs open no pipe and start
+/// no player. Cleared by `clear_noted`.
 #[cfg(test)]
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// The lines noted so far (see `NOTED`).
+/// Snapshot of the lines in `NOTED`.
 #[cfg(test)]
 pub(super) fn noted_lines() -> Vec<String> {
     NOTED.lock().map(|noted| noted.clone()).unwrap_or_default()
 }
 
-/// The answers a test build gives instead of opening a pipe, and the questions it was asked.
-///
-/// The same seam as `NOTED`'s and for the same reason: a test run opens no pipe and talks to no
-/// player, so what a read would have said is written down here and what it would have asked is noted
-/// (see `get_property`). A question nothing was written down for is answered by silence, which is a
-/// player that has not said yet — the state every wait here is bounded by.
+/// Test-build stub answers for property reads: `(pid, property, answer)`. `noted_answer` picks
+/// the last matching entry; no entry means silence (`None`), like a player that has not answered.
 #[cfg(test)]
 static READ_ANSWERS: Mutex<Vec<(u32, String, Option<String>)>> = Mutex::new(Vec::new());
 
-/// The questions a test build has been asked, in order, as `pid:property`.
+/// Test-build log of property questions asked, as `"<pid>:<property>"` in order.
 #[cfg(test)]
 static READ_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Answer what a test build reads of `property` on the player behind `pid`.
+/// Push a stub answer for `(pid, property)` in a test build; the last match wins.
 #[cfg(test)]
 pub(super) fn answer_a_read(pid: u32, property: &str, answer: Option<&str>) {
     if let Ok(mut answers) = READ_ANSWERS.lock() {
@@ -768,7 +725,7 @@ pub(super) fn answer_a_read(pid: u32, property: &str, answer: Option<&str>) {
     }
 }
 
-/// The questions asked so far (see `READ_REQUESTS`).
+/// Snapshot of `READ_REQUESTS`.
 #[cfg(test)]
 pub(super) fn noted_reads() -> Vec<String> {
     READ_REQUESTS
@@ -777,7 +734,7 @@ pub(super) fn noted_reads() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Forget the answers and the questions, so a test reads its own.
+/// Clear stub answers and recorded questions (test isolation).
 #[cfg(test)]
 pub(super) fn clear_reads() {
     if let Ok(mut answers) = READ_ANSWERS.lock() {
@@ -788,8 +745,8 @@ pub(super) fn clear_reads() {
     }
 }
 
-/// The answer a test build gives: the last one written down for this player and property, and
-/// silence where none was.
+/// Test-build read: record `"<pid>:<property>"` in `READ_REQUESTS`, then return the last matching
+/// answer in `READ_ANSWERS`, or `None`.
 #[cfg(test)]
 fn noted_answer(pid: u32, property: &str) -> Option<String> {
     if let Ok(mut asked) = READ_REQUESTS.lock() {
@@ -804,7 +761,7 @@ fn noted_answer(pid: u32, property: &str) -> Option<String> {
     })
 }
 
-/// Forget the lines noted so far, so a test reads its own commands.
+/// Clear the test-build command log (`NOTED`).
 #[cfg(test)]
 pub(super) fn clear_noted() {
     if let Ok(mut noted) = NOTED.lock() {
@@ -817,8 +774,7 @@ mod tests {
     use super::super::tests::the_room_to_itself;
     use super::*;
 
-    /// The name a launch names is one apart from the last, so no two previews can share a pipe —
-    /// the last thing a write-only client can afford is a command reaching the wrong player.
+    /// Consecutive `next_pipe_name` calls differ, so two launches cannot share a pipe.
     #[test]
     fn the_pipe_a_launch_names_is_never_one_another_launch_named() {
         assert_ne!(
@@ -829,8 +785,8 @@ mod tests {
         );
     }
 
-    /// A command is written for the player this app holds and for no other, which is what the
-    /// pid guard is for: the pipe outlives a kill by nothing, so a stale pid names no pipe.
+    /// Commands go only to the pid currently held in `CURRENT_PIPE`: a forgotten or unknown pid
+    /// gets `false` and writes nothing.
     #[test]
     fn a_command_reaches_the_player_it_names_and_no_other() {
         let _room = the_room_to_itself();
@@ -863,28 +819,23 @@ mod tests {
         clear_noted();
     }
 
-    /// **A level moved above nothing on a player the launch gave no audio asks the track back**,
-    /// once per player and after the level rather than before it.
+    /// A level above 0 on a launch with `--aid=no` (`audio_off = true`) writes `volume` then
+    /// `aid=auto` once; level 0 writes only `volume`; later levels skip the track ask.
     ///
-    /// A launch at a level of nothing is given `--aid=no` rather than `--volume=0` (see
-    /// `video_launch::mpv_args`), so the property a level is set on is one nothing plays at: a
-    /// knob dragged up on such a film moved the level and stayed silent, which is the fault this
-    /// pair of lines is for. The order is the point of the second line being second — a track
-    /// opened before the level lands opens the audio at mpv's own default of full — and the record
-    /// moving with the ask is the point of the pair being written once and not once per pixel.
+    /// ORDER: the level line precedes the track ask so audio opens at the requested level, not
+    /// mpv's default; `audio_off` clears only after the ask lands.
     #[test]
     fn a_level_moved_above_nothing_on_a_player_begun_without_audio_asks_for_the_track_once() {
-        // The noted log is one the pin's own tests write in as well, and the three tests here that
-        // read it are one at a time only because they hold the pin's own lock: without it a
-        // sibling's clear lands between the two lines this test is counting.
+        // `NOTED` is shared with other pin tests; `the_room_to_itself` (the pin test mutex,
+        // `src/ui/preview_window/pin_window.rs::PIN_TESTS_ONE_AT_A_TIME`) serialises the three tests here that read or
+        // clear it, so no sibling clears between the lines counted below.
         let _room = the_room_to_itself();
 
         clear_noted();
-        // A player of the kind a level of nothing is begun as.
+        // Launch shape at volume 0: no audio track selected (`--aid=no`).
         remember_pipe(31, "a-muted-launch-pipe", true);
 
-        // A level of nothing asks for nothing: the property already says silence, and a film the
-        // knob has not been taken up on is left as the launch left it.
+        // Level 0: volume only; no track asked back.
         assert!(set_volume(31, 0));
         assert_eq!(
             noted_lines(),
@@ -896,8 +847,7 @@ mod tests {
         );
         clear_noted();
 
-        // The first level above nothing moves the property and then asks for the track, in that
-        // order, so that the audio the track opens at is the level just named.
+        // First level above 0: volume first, then `aid=auto`, in that order.
         assert!(set_volume(31, 40));
         assert_eq!(
             noted_lines(),
@@ -915,7 +865,7 @@ mod tests {
              audio leaves the property at"
         );
 
-        // And the player has a track from here: the rest of a drag is the level alone.
+        // `audio_off` has cleared: later drag steps send volume only.
         assert!(set_volume(31, 55));
         assert_eq!(
             noted_lines().len(),
@@ -927,8 +877,8 @@ mod tests {
         clear_noted();
     }
 
-    /// One command of every kind is a JSON command line with the one property, the one seek or the
-    /// one flag the manual names, and each says it wants no reply.
+    /// Wire format of the seek, pause, ontop, mute, subtitle-cycle and sub-add commands: one
+    /// newline-terminated JSON line each, `"async":true`, and Windows paths JSON-escaped.
     #[test]
     fn each_command_is_the_line_mpv_is_told_with() {
         let _room = the_room_to_itself();
@@ -989,9 +939,8 @@ mod tests {
         clear_noted();
     }
 
-    /// **A read is asked of the player this app holds and no other, and its answer is what the
-    /// player said** — the value out of the reply's own `data`, and nothing where mpv has no value to
-    /// give.
+    /// Test seam for reads (`noted_answer`): a held pid gets its stubbed answer, an unstubbed
+    /// property or unheld pid returns `None`, and `READ_REQUESTS` logs only the held pid's asks.
     #[test]
     fn a_property_is_read_back_from_the_player_that_is_held() {
         let _room = the_room_to_itself();
@@ -1025,9 +974,8 @@ mod tests {
         clear_reads();
     }
 
-    /// The value is taken out of the reply's `data` field whatever else the line carries: an answer is
-    /// `{"error":…,"data":…,"request_id":…}`, and a property mpv has no value for carries no `data`
-    /// at all — which is the silence a caller waits past rather than a value of nothing.
+    /// `reply_data` extracts the `"data"` value: number/bool scalar, `None` for missing data or
+    /// `null`, whole `{...}` object for a node property, `None` for an unterminated object.
     #[test]
     fn the_value_is_the_one_after_data_and_an_unavailable_property_has_none() {
         assert_eq!(
@@ -1050,9 +998,9 @@ mod tests {
             None,
             "and a null is a value of nothing, which is the same answer here"
         );
-        // A node property's answer is one object, and the whole of it: `osd-dimensions` is how this
-        // app asks mpv what its output is really drawing (see `pin_film_thumbnail`), and a reply cut
-        // at its first field would be a geometry of which only the width was read.
+        // Node-property reply (`osd-dimensions` shape;
+        // `src/ui/preview_window/pin_film_thumbnail.rs::the_outputs_area` reads this kind of
+        // value): must come back whole, not cut at the first comma.
         assert_eq!(
             reply_data(
                 r#"{"data":{"w":640,"h":300,"par":1.000000,"aspect":2.133333,"mt":0,"mb":0,"ml":53,"mr":54},"request_id":5,"error":"success"}"#
@@ -1068,27 +1016,13 @@ mod tests {
         );
     }
 
-    /// The pipe, end to end: one command line handed to a real mpv down its own pipe, and the player
-    /// doing what the line says.
+    /// End-to-end: write one `quit` line to a real installed mpv's IPC pipe and verify the
+    /// process exits. `#[ignore]`: starts a real mpv (`src/formats/codecs.rs::resolve_mpv`),
+    /// which the normal suite must never do (see `write_to_a_real_pipe`). Run alone:
+    /// `cargo test a_real_mpv_quits_on_the_line_this_app_writes -- --ignored`.
     ///
-    /// **Ignored, and it has to be.** It starts a real mpv — found the way the app finds it, in the
-    /// installs this machine has, by the app's own list and its own rule for choosing between them —
-    /// and it needs one to be installed at all, while the suite proper must start no player and open
-    /// no pipe (see `write_to_a_real_pipe`). A machine with no mpv, or one where mpv will not start,
-    /// is answered with a printed reason and no failure: this machine cannot ask is not the same
-    /// answer as the line is wrong.
-    ///
-    /// **What a run of it proves is the half nothing else in this module can.** Every other test here
-    /// asserts the *string* this app meant to send, and a string is not what a player reads: the
-    /// delimiter the JSON IPC reads a message up to was missing from every command line this module
-    /// wrote, and every test in it stayed green, because the string they asserted was the very string
-    /// written here. This one asserts what the bytes do to a real player, and `quit` is the one
-    /// command whose answer is visible from outside it — no film, no ffmpeg, no window and no reply
-    /// to read: mpv is gone, or it is not.
-    ///
-    /// It writes for real, so run it alone, the way the ignore asks for — `cargo test
-    /// a_real_mpv_quits_on_the_line_this_app_writes -- --ignored` — and not beside the tests that
-    /// read the noted lines.
+    /// WHY: other tests assert only the strings built here; a missing trailing newline was
+    /// invisible to them while mpv ignored the line. `quit` is observable without a film or reply.
     #[test]
     #[ignore = "starts a real mpv, which a test run must never do; needs one installed"]
     fn a_real_mpv_quits_on_the_line_this_app_writes() {
@@ -1102,13 +1036,13 @@ mod tests {
             return;
         };
 
-        // The app's own flag and the app's own name, one apart from the last launch's.
+        // The app's own pipe name generator and IPC argument shape.
         let name = next_pipe_name();
         let ipc = format!(r#"--input-ipc-server=\\.\pipe\{name}"#);
 
-        // Headless and idle: no window to open, no sound to open, no configuration of the user's to
-        // read (the app's own launches pass `--no-config` for the same reason), and no console of
-        // its own. What is left is a player waiting for a line.
+        // Headless and idle like the app's own launches (`--no-config`,
+        // `src/ui/preview_window/video_launch.rs::mpv_args`), plus no audio/video output and no
+        // console (`src/app/engine_processes.rs::hidden_command`).
         let started = engine_processes::hidden_command(&program)
             .args([
                 "--no-config",
@@ -1137,8 +1071,7 @@ mod tests {
         remember_pipe(player.id(), &name, false);
         write_to_a_real_pipe(true);
 
-        // The player puts its end of the pipe up while it starts, and a line written before it is
-        // there is a line no player received — so the handover is tried until it lands.
+        // The pipe appears after spawn; retry the handover until the line lands.
         let quit = r#"{"command":["quit"]}"#.to_string() + "\n";
         let patience = Instant::now() + Duration::from_secs(5);
         let look = Duration::from_millis(25);
@@ -1150,9 +1083,8 @@ mod tests {
             }
         }
 
-        // **The assertion this test exists for.** A line mpv cannot read is one it never acts on,
-        // and the player is then still up when it is asked about — which is exactly what the missing
-        // newline did, and what no assertion about the note could ever have shown.
+        // Assertion this test exists for: mpv must exit after reading the line. A line mpv cannot
+        // read (e.g. missing newline) leaves the player running, which string tests never caught.
         let gone_by = Instant::now() + Duration::from_secs(5);
         let mut gone = false;
         while !gone && Instant::now() < gone_by {
@@ -1182,20 +1114,13 @@ mod tests {
         );
     }
 
-    /// **Both lines of a pair written in one breath reach the player, over and over.**
+    /// A back-to-back `seek_absolute` + `set_paused` pair sent 60 times must all be accepted by a
+    /// real mpv. `#[ignore]`, alone, same requirements as the real-mpv test above.
     ///
-    /// The tick's rewind is such a pair — a seek, and the line that settles the state the film is
-    /// left in (see `video_loop_tick`) — and mpv serves one client at a time, freeing the next
-    /// instance of its pipe only once the client before it has been let go of. Measured on mpv
-    /// 0.41.0 with this exact write, 60 pairs back to back had the *second* line refused with
-    /// `ERROR_PIPE_BUSY` six times. A refused line is a command the player never reads, and for the
-    /// rewind's own pair the half that is lost is the hold: the film is taken to its top and then
-    /// plays on from there where it was meant to stand, pass after pass — which is the fault this
-    /// test is here to keep out (see `deliver`).
-    ///
-    /// Run it the way the ignore asks for — `cargo test
-    /// a_real_mpv_takes_every_line_of_a_pair -- --ignored` — and one at a time beside the other test
-    /// here that writes for real, for the reason its own note gives.
+    /// WHY: this pair is the loop rewind (`src/ui/preview_window/video_hw.rs::video_loop_tick`);
+    /// mpv serves one client at a time and frees the pipe instance shortly after close, so the
+    /// second line can be refused with `ERROR_PIPE_BUSY` without `deliver`'s retry (see
+    /// `PIPE_OFFER_WAIT`).
     #[test]
     #[ignore = "starts a real mpv, which a test run must never do; needs one installed"]
     fn a_real_mpv_takes_every_line_of_a_pair_written_back_to_back() {
@@ -1239,10 +1164,9 @@ mod tests {
         remember_pipe(player.id(), &name, false);
         write_to_a_real_pipe(true);
 
-        // The player puts its end of the pipe up while it starts, so the first line is tried until
-        // it lands. An idle player has no film for a seek to move and answers the command with an
-        // error nobody reads, which is the point: what is under test is the pipe under a pair, not
-        // what mpv does with either half.
+        // Wait for the first line to land (pipe appears after spawn). An idle player has no film
+        // for a seek to move and ignores the command; the test targets pipe acceptance under a
+        // pair, not mpv's handling of either line.
         let patience = Instant::now() + Duration::from_secs(5);
         let look = Duration::from_millis(25);
         let mut handed = false;
@@ -1277,34 +1201,19 @@ mod tests {
         );
     }
 
-    /// **A real player begun the way a film at 0% is begun has its track selected back by the pair,
-    /// and is playing at the level the knob is at.**
+    /// End-to-end: a real mpv launched by `src/ui/preview_window/video_launch.rs::mpv_args` at
+    /// volume 0 (`--aid=no`) must select a track and play at 40 after `set_volume(pid, 40)`.
+    /// `#[ignore]`, alone.
     ///
-    /// This is the assertion the fault itself asks for and the one nothing else in the module can
-    /// make. Every other test here asserts the *string* this app means to write — that the pair is
-    /// the level and then `aid`, in that order, once per player — and the string being exactly right
-    /// is not the same as a player doing what it says: a level and a track asked for on a player
-    /// given no audio is the whole of what a knob dragged up from 0% does (see `set_volume`).
+    /// Fixture: writes a 16x16 24-bit BMP and a 1 s mono 8 kHz 16-bit PCM WAV into a temp dir and
+    /// hands the WAV to mpv via `--audio-file`, with `--image-display-duration=inf`, `--vo=null`,
+    /// `--ao=null`. WHY two files: a WAV alone with `--aid=no` exits 2 before its pipe exists
+    /// (measured), while an mpv film always has a picture keeping the player alive.
     ///
-    /// **A film with a picture *and* a soundtrack out of two files the test writes itself.** A file
-    /// with no track left at all is one mpv quits on — measured: a WAV with `--aid=no` is exit code
-    /// 2 before its pipe is even there — and the app's own films always have a picture to keep the
-    /// player up. So the test writes a BMP (read as a still picture) and a second of PCM WAV, and
-    /// hands mpv the WAV as the picture's own audio track through its `--audio-file`: two files of a
-    /// few hundred bytes rather than a muxer or a binary fixture. `--image-display-duration=inf`
-    /// keeps the still from reaching its end while the pair is delivered.
-    ///
-    /// **The reading is what makes it fiddly, and it is a fact of the test rather than of the
-    /// app.** mpv serves one client at a time, so a connection held open while `set_volume` writes
-    /// has the app's own `deliver` retrying and giving up (see `deliver`): every ask here opens the
-    /// pipe, asks its one property, reads the one answer and lets go again, and the pair is written
-    /// with no client on the pipe at all. The player is otherwise the app's own — `video_launch::mpv_args`
-    /// builds its command line, `--aid=no` among the arguments — with the two switches a machine
-    /// with nobody in front of it needs: no window, no sound device.
-    ///
-    /// Run it the way the ignore asks for — `cargo test
-    /// a_real_mpv_begun_without_audio_takes_the_track_back -- --ignored` — and one at a time beside
-    /// the other tests here that write for real, for the reason their own notes give.
+    /// Reads (`aid`, `audio-codec-name`, `volume`) use `ask_a_real_mpv`, one short connection per
+    /// question: mpv serves one client at a time, so a connection held open would make
+    /// `set_volume`'s `deliver` retry and give up. The answer poll (see `the_level_was_taken`)
+    /// loops because the write landing and mpv reading it are two moments.
     #[test]
     #[ignore = "starts a real mpv, which a test run must never do; needs one installed"]
     fn a_real_mpv_begun_without_audio_takes_the_track_back() {
@@ -1334,8 +1243,8 @@ mod tests {
             return;
         }
 
-        // The app's own launch for a film at 0%: the level of nothing is `--aid=no` rather than a
-        // level of zero (see `video_launch::mpv_args`), and the name is the app's own pipe.
+        // The app's launch shape for a film at 0%: `mpv_args` yields `--aid=no` at volume 0, and
+        // the pipe name comes from `next_pipe_name`.
         let name = next_pipe_name();
         let args = video_launch::mpv_args(
             &picture, 0, 0, 320, 240, 0.0, false, 0, None, false, false, None, &name, false, true,
@@ -1376,9 +1285,8 @@ mod tests {
         );
         write_to_a_real_pipe(true);
 
-        // The player has the film once it lists both of its tracks: a pipe that is not listening
-        // yet answers nothing, and a film still being opened lists fewer tracks than the two it
-        // was given. Asking about the audio before this is asking a player that may not be there.
+        // Wait until mpv lists both tracks (picture + `--audio-file`): a pipe not listening yet
+        // answers nothing, and a film still opening lists fewer than the two it was given.
         let patience = Instant::now() + Duration::from_secs(15);
         let mut tracks = String::new();
         while Instant::now() < patience {
@@ -1390,10 +1298,8 @@ mod tests {
         }
         let loaded = data_of(&tracks).and_then(|count| count.parse::<u32>().ok()) == Some(2);
 
-        // The pair, by the production call and with the production record beside the pipe: a level
-        // moved up on a player the launch gave no audio is the level and then the track asked back
-        // (see `set_volume`). The first line is tried until it lands, as it is in the other tests
-        // here that write for real: the pipe is freed a moment after the last client let go of it.
+        // The production pair with production state (`remember_pipe` recorded `audio_off` =
+        // `mpv_launched_without_audio(0)`); retry while the pipe settles after the last client.
         let mut told = false;
         if loaded {
             let by = Instant::now() + Duration::from_secs(5);
@@ -1404,16 +1310,11 @@ mod tests {
             }
         }
 
-        // **The player's own answer**, asked down the same pipe: the track it has selected, the
-        // codec of that track, and the level it is playing at. A player that heard the level and
-        // nothing else answers the second with an error — which is exactly the silent-film fault
-        // this pair is for, and the reason the assertion is on mpv's answer rather than on the line
-        // the app wrote.
-        //
-        // It is asked until the answers are those (see `the_level_was_taken`) and not once, because
-        // a line written to a player and the player having read it are two moments: a read that
-        // lands between the level and the ask for the track answers for the state before the pair,
-        // and a player that never gets there fails the assertions below with what it did say.
+        // mpv's own answers, asked on the same pipe: selected track (`aid`), its codec
+        // (`audio-codec-name`), and level (`volume`). A player that heard only the volume has no
+        // audio codec/selected track — the silent-film fault this pair fixes — so assertions use
+        // mpv's answers, not the line this app wrote. Poll until `the_level_was_taken` (or
+        // timeout) because a read between the volume line and the track ask sees the old state.
         let by = Instant::now() + Duration::from_secs(5);
         let (mut aid, mut codec, mut volume) = (String::new(), String::new(), String::new());
         while loaded && Instant::now() < by {
@@ -1463,9 +1364,8 @@ mod tests {
         );
     }
 
-    /// A 16x16 picture in the one shape every player on the machine reads without a library: an
-    /// uncompressed BMP. What the test above wants of it is a track that keeps a player up while its
-    /// soundtrack is asked back — the picture itself is never drawn, since the launch is headless.
+    /// Write a 16x16 uncompressed 24-bit BMP (54-byte header + 16*16*3 pixel bytes at 0x60). Its
+    /// only role in the test above is a picture track keeping mpv alive while audio is asked for.
     fn write_a_picture(path: &std::path::Path) -> std::io::Result<()> {
         let side = 16u32;
         let pixels = side * side * 3;
@@ -1490,9 +1390,8 @@ mod tests {
         std::fs::write(path, bmp)
     }
 
-    /// A second of silence in the one shape every player on the machine reads: PCM WAV, one
-    /// channel, 8000 samples a second, sixteen bits a sample. The smallest soundtrack mpv opens,
-    /// which is all the test above wants of it — the track is the subject and the sound is not.
+    /// Write a 1 s mono 8 kHz 16-bit PCM WAV (44-byte header + 16000 zero bytes): the audio track
+    /// the test above attaches with `--audio-file`.
     fn write_a_second_of_silence(path: &std::path::Path) -> std::io::Result<()> {
         let samples = 8000u32;
         let data = samples * 2;
@@ -1513,9 +1412,8 @@ mod tests {
         std::fs::write(path, wav)
     }
 
-    /// Whether a player's own answers say the level was taken: a track selected, a codec for that
-    /// track, and the level the knob was moved to. It is the rule for when to stop *asking* in the
-    /// test above; the assertions after it are what decide what the answers have to be.
+    /// Poll predicate for the real-mpv test: `aid` parses to a track id > 0, `audio-codec-name`
+    /// has non-empty data, and `volume` is 40 ± 0.01. Final assertions decide the result.
     fn the_level_was_taken(aid: &str, codec: &str, volume: &str) -> bool {
         data_of(aid)
             .and_then(|id| id.parse::<i64>().ok())
@@ -1526,26 +1424,22 @@ mod tests {
                 .is_some_and(|level| (level - 40.0).abs() < 0.01)
     }
 
-    /// One answer from a real player: open its pipe, ask the one property, read the line it answers
-    /// with, and let go of the pipe again. **The letting go is the fiddly part** — mpv serves one
-    /// client at a time, so a connection held open while `set_volume` writes makes its `deliver`
-    /// retry and give up (see `deliver`) — so the connection lives inside the thread and is closed
-    /// when the thread's own work is done, before the answer is handed back. The opening is patient
-    /// for the same reason `deliver`'s is: the instance the last client held is freed a moment after
-    /// the client let go of it, and an ask that lands in that moment is one nothing was asked by.
+    /// Ask a real mpv `property` on its own connection: open with busy retries, write
+    /// `property_request`, read lines until one contains `"request_id":1` (max 4), and close the
+    /// pipe before returning (mpv serves one client at a time; a held connection blocks
+    /// `set_volume`'s `deliver`). The caller waits at most 10 s (`recv_timeout`); a stalled reader
+    /// thread exits when the player closes its pipe.
     ///
-    /// The wait is bounded and a silent player is answered with nothing, because a test that hangs
-    /// on a pipe no player ever writes to cannot say which of the two is at fault. `None` therefore
-    /// means no answer at all — a pipe that could not be opened, a request mpv refused, or a player
-    /// that wrote nothing in the time given — and every caller reads it as a fact of that kind
-    /// rather than as a failure.
+    /// CONTRACT: `None` on open failure, write failure, EOF, no matching reply within 4 lines, or
+    /// timeout. A refused request still carries `"request_id":1` with no `data`, which `data_of`
+    /// turns into `None`.
     fn ask_a_real_mpv(name: &str, property: &str) -> Option<String> {
         use std::io::{BufRead, Write};
 
         let path = format!(r"\\.\pipe\{name}");
-        // The line is built here rather than inside the thread, so what the thread owns is its bytes
-        // and its pipe, and nothing borrowed has to outlive the call. It is the app's own line, from
-        // the one place the app builds it (see `property_request`).
+        // Build the request before spawning: the thread then owns only its `String` line and
+        // pipe, with nothing borrowed outliving the call. Same builder as production
+        // (`property_request`).
         let line = property_request(property);
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1569,9 +1463,9 @@ mod tests {
                 };
                 pipe.write_all(line.as_bytes()).ok()?;
 
-                // A client is sent the property-change events of the properties it observed and
-                // nothing else, so the first line that comes back is the reply — and the request id
-                // is what makes that a fact read off the line rather than a hope about the order.
+                // A fresh connection observes no properties, so the reply is normally the first
+                // line; up to 4 lines are scanned and matched by `"request_id":1` (from
+                // `property_request`) rather than relying on order.
                 let mut reader = std::io::BufReader::new(pipe);
                 let mut answer_line = String::new();
                 for _ in 0..4 {
@@ -1594,9 +1488,9 @@ mod tests {
             .flatten()
     }
 
-    /// What the `data` field of an answer says, as the text it says it with — a number left as its
-    /// digits, a string without its quotes — and nothing at all for an answer that carries no
-    /// `data`, which is how mpv refuses a request.
+    /// Test-side `data` extractor: text after `"data":`, strings unquoted, scalars cut at `,`/`}`;
+    /// `None` when no `data` (mpv error reply). Unlike `reply_data`, `"data":null` yields
+    /// `Some("null")`; only the ignored tests call this.
     fn data_of(answer: &str) -> Option<String> {
         let data = answer.split("\"data\":").nth(1)?.trim_start();
         match data.strip_prefix('"') {
@@ -1605,18 +1499,10 @@ mod tests {
         }
     }
 
-    /// **The read, end to end: the app's own question down a real player's pipe, and the app's own
-    /// parse of the one line that answers it.** Everything else here asserts a string this app meant
-    /// to write; the peeked read is the half nothing but a real player can answer for — whether mpv
-    /// hands an answer to a client that has asked and is looking, and whether the line it hands is the
-    /// shape `reply_data` reads.
-    ///
-    /// An idle player is asked two things it can answer without a film: `idle-active`, which is true,
-    /// and `time-pos`, which has no value at all until a file is loaded — the same "not yet" the
-    /// handover waits past (see `pin_film_host::the_hosted_frame_is_presented`).
-    ///
-    /// Ignored for the reason the tests above it are, and run the same way: `cargo test
-    /// a_real_mpv_answers_the_property_this_app_asks_it -- --ignored`, alone.
+    /// End-to-end read: `get_property` over a real mpv pipe. An idle player is asked
+    /// `idle-active` (expects `"true"`) and `time-pos` (expects `None` until a file is loaded —
+    /// the same not-yet state the handover waits past:
+    /// `src/ui/preview_window/pin_film_host.rs::the_hosted_frame_is_presented`). `#[ignore]`, alone.
     #[test]
     #[ignore = "starts a real mpv, which a test run must never do; needs one installed"]
     fn a_real_mpv_answers_the_property_this_app_asks_it() {
@@ -1660,9 +1546,7 @@ mod tests {
         remember_pipe(player.id(), &name, false);
         write_to_a_real_pipe(true);
 
-        // The player puts its end of the pipe up while it starts, so the question is asked until one
-        // is answered: a pipe that cannot be opened is not a player that said nothing (see
-        // `get_property`).
+        // The pipe appears after spawn; poll until `get_property` returns an answer.
         let patience = Instant::now() + Duration::from_secs(5);
         let look = Duration::from_millis(25);
         let mut idle = None;
@@ -1673,7 +1557,7 @@ mod tests {
             }
         }
 
-        // And the property a player with no film has no value for, asked of the same idle player.
+        // Unloaded property: mpv error reply with no data -> `None`.
         let unloaded = get_property(player.id(), "time-pos");
 
         let _ = player.kill();

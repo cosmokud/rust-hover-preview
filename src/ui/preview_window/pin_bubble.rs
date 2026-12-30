@@ -1,115 +1,130 @@
-//! The pin's bubble: the smaller window that stands beside it for a collapsed pin, what is drawn
-//! inside it, and the drag that carries it.
+//! The pin's bubble: the round window a collapsed pin leaves on the desktop, its painted art,
+//! its menu, and the drag that carries it.
 //!
-//! What is drawn inside it is the pin's own media where a bubble can show it — the frame a film is
-//! on, the first plate of a page, the picture a picture is — and a mark saying what kind of thing
-//! it stands for where it cannot (see `bubble_art` and `pin_chrome::BubbleMark`). A film a player of
-//! somebody else's is drawing is the one kind that is both: it holds no frame on this side at all, so
-//! one is taken out of the file for the still a bubble goes up with (see `grab_video_frame`), and the
-//! frames of the film *moving* are read beside that player (see `bubble_stream`).
+//! `bubble_art` picks what is painted: `Video` -> newest `bubble_stream` frame else
+//! `BUBBLE_FRAME`; `NativeVideo` -> `bubble_thumbnail` of the engine frame; `Pdf` -> page one in
+//! `BUBBLE_FRAME`; other `has_bubble_picture()` kinds -> `bubble_thumbnail`; `Audio` while playing
+//! -> `audio_meter::output_bands()` or `Level` fallback; else none. Over it goes the kind's
+//! `pin_chrome::BubbleMark` (`media_types.rs::MediaType::bubble_mark`: Play/Pause for
+//! Video/NativeVideo/Audio, Page for Text/Archive/Peazip, Picture otherwise; Play/Pause also over
+//! art). An external-player `Video` holds no in-process frame: its still is grabbed on a thread
+//! (`grab_bubble_frame` -> `screenshot_of_the_film` for mpv else `grab_video_frame`) and its moving
+//! frames are decoded beside the player (`bubble_stream`).
 
 use super::*;
-// The one call a window's own minimize is asked for with: a pin put away into the taskbar is the pin's
-// window minimized, rather than a window hidden (see `collapse_pin_to`). And the style word that lets
-// the Shell's Show Desktop minimize the bubble, so a collapsed pin is still found in the taskbar.
+// `SW_MINIMIZE`: `ask_the_pin_down` minimizes the window wearing the pin's taskbar button
+// (`put_the_pins_window_in_the_taskbar`) instead of hiding it. `WS_MINIMIZEBOX`: on the bubble
+// window (`pin_bubble_window`) so the Shell's Show Desktop can minimize it (`bubble_is_minimized`
+// -> `pin_taskbar::a_button_is_owed`, making the stand-in supply the taskbar button).
 use windows::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, WS_MINIMIZEBOX};
 
-/// The class the round bubble a collapsed pin leaves is created from.
+/// Window class name for the bubble: registered once in `event_loop.rs` (`bubble_class`, wndproc
+/// `pin_bubble_proc`, no `CS_DBLCLKS`) and passed to `CreateWindowExW` in `pin_bubble_window`.
 pub(super) const PIN_BUBBLE_CLASS: PCWSTR = w!("RustHoverPreviewPinBubble");
 
-/// The bubble's window, or zero while no pin is collapsed.
+/// The bubble window handle (`crate::app::seam::PIN_BUBBLE_HWND`), `0` before the run's first
+/// bubble is created and after `destroy_pin_bubble`/`retire_the_bubble_window`.
 ///
-/// It is read where a press is told apart from a press that landed on the bubble rather
-/// than somewhere else, out on the Explorer hook's side: a collapsed pin's window is
-/// hidden, so the bubble is the only window of the pin's own a press can land on while
-/// a pin is one (see `bubble_window_is_at`). It lives in `app::seam` for that reader, and
-/// this is the name it is written by.
+/// Nonzero does not mean visible: a restored pin keeps the hidden HWND for reuse
+/// (`hide_pin_bubble`), so visibility questions ask `showing_bubble_window`. The Explorer hook
+/// reads it via `crate::app::seam::the_bubble_window` and
+/// `src/shell/explorer_hook/window_state.rs::bubble_window_is_at`: the collapsed pin's own window
+/// is hidden, so a press on the bubble belongs to the pin, not to the file under it.
 pub(crate) use crate::app::seam::PIN_BUBBLE_HWND;
 
-/// One frame of a film a player of somebody else's is drawing, as the bubble shows it: the picture,
-/// already scaled to cover a square and cropped to the middle of it, and the side of that square.
+/// One square bubble frame: `pixels` is straight-alpha BGRA, `side * side * 4` bytes,
+/// cover-scaled and centre-cropped; `side` is the square edge in physical px.
 ///
-/// It is held as one thing rather than as a pair of statics because the two are one fact — a
-/// picture of `side × side` BGRA is what the bubble paints — and a reader that could see the
-/// picture without the size it was cropped for would be reading a frame of nothing.
+/// INVARIANT: every producer crops to the same square (`bubble_thumbnail`,
+/// `screenshot_of_the_film`, `grab_a_frame`, `bubble_stream`); one value keeps picture and square
+/// from being read apart.
 #[derive(Clone)]
 pub(super) struct BubbleFrame {
     pub(super) pixels: Vec<u8>,
     pub(super) side: u32,
 }
 
-/// The frame taken for the bubble a collapsed film left, if it has landed yet — or the frame a
-/// pause of that film handed over in its place (see `keep_bubble_frame`).
+/// The bubble's still/fallback frame: grabbed at collapse by `grab_bubble_frame` (external-player
+/// `Video` screenshot/FFmpeg frame; `Pdf` page one), or replaced by the paused stream frame
+/// `bubble_stream::settle` hands over (`keep_bubble_frame`). Read by `bubble_art` for `Video`
+/// (fallback, and ring colour while streaming) and for `Pdf` (always).
 ///
-/// It is a slot beside the bubble rather than a part of the pin, because that is what it is: the
-/// frame belongs to the *collapsed* window, whose own media is off the screen and whose process is
-/// drawing somewhere else — and a pin put back up has no bubble for it to be shown in.
+/// Slot for the collapsed bubble, not pin state: cleared before each grab
+/// (`grab_bubble_frame`), by `destroy_pin_bubble`, and on every non-collapsed tick of
+/// `event_loop.rs::run_preview_window`.
 pub(super) static BUBBLE_FRAME: Lazy<Mutex<Option<BubbleFrame>>> = Lazy::new(|| Mutex::new(None));
 
-/// Whether a frame has landed in the slot above since the bubble was last painted, **a frame has
-/// been read out of a film beside its player** (see `bubble_stream`), or **the media engine has
-/// handed over a new frame** for a film it plays.
+/// Repaint latch for the collapsed bubble: set when the `grab_bubble_frame` thread finishes
+/// (frame or not), on every decoded stream frame (`bubble_stream::read_frames`), when
+/// `bubble_stream::settle` ends or refuses a stream (`bubble_stream::end`/`refuse`), or when
+/// `MediaData::take_native_video_frame` delivers a new engine frame
+/// (`event_loop.rs::run_preview_window`).
 ///
-/// The grab is a process on a thread of its own, so the paint that put the bubble up cannot be the
-/// one that shows what the grab found: this is the note it leaves, and the loop's next tick reads
-/// it and paints the bubble again (see the bubble repaint in `run_preview_window`). It is raised
-/// whether or not a frame came back — a file with no frame to give is a bubble that stays as it
-/// was, and a flag left standing for a grab that answered nothing is a repaint every tick. The same
-/// note is what a live frame leaves, and for the same reason: nothing else about a bubble over a
-/// film at a level of nothing moves (see `bubble_bars_are_moving`) — and the media engine's own
-/// frames are no different, since a muted film has no bars on the clock to bring the bubble back to
-/// paint either (see `take_native_video_frame`).
+/// The preview loop `swap(false)`s it in the collapsed branch and repaints on `true`
+/// (`repaint_pin_bubble`), so each raise costs one repaint; raising it for a grab that answered
+/// nothing is one repaint of the unchanged bubble, not a flag left standing (which would repaint
+/// every tick). Live frames need the latch because at volume 0 a film has no moving clock bars
+/// (`bubble_bars_are_moving` is false: mpv gets `--aid=no` via
+/// `video_launch::launched_without_audio`, ffplay/media engine run at volume 0).
 pub(super) static BUBBLE_FRAME_READY: AtomicBool = AtomicBool::new(false);
 
-/// How fast the wave in the bars a mixer's peak is drawn as travels, in radians a second.
-///
-/// A rate of its own rather than a period counted in repaints, because the phase is worked out from
-/// the wall clock and nothing else: the loop's cadence is what makes that row *move*, and this is
-/// what says how far a bar has moved between two of its ticks (see `render_pin_bubble` and
-/// `pin_chrome::peak_bars`).
+/// Wave speed for the `BubbleArtOwned::Level` fallback bars.
+/// UNIT: radians/sec; `render_pin_bubble` computes `phase = UNIX_EPOCH secs * this` and passes it
+/// to `pin_chrome::peak_bars(level, phase)`; `Bands`/`Picture` ignore `phase`.
+/// WHY wall-clock rather than a repaint counter: bar travel tracks elapsed time regardless of the
+/// loop cadence (`BUBBLE_REPAINT` in `event_loop.rs::run_preview_window`).
 const BUBBLE_PHASE_RADIANS_PER_SECOND: f32 = 2.4;
 
-/// A drag of the bubble in progress, as the two things the press measured: where in the bubble the
-/// hand took hold of it — the pointer's offset from the window's own corner — and where the pointer
-/// itself was on the screen. The offset is what the bubble is placed by, so that it is carried from
-/// the point it was grabbed at rather than having its middle put under the hand; the press point is
-/// what a press that turns out to be a click is measured against (see `drag_pin_bubble`).
+/// A live bubble drag: `((offset_x, offset_y), (press_x, press_y))` in physical px, measured at
+/// `WM_LBUTTONDOWN` in `pin_bubble_proc` — pointer offset from the window's top-left
+/// (`window_origin`) and pointer screen position.
+/// UNIT: offset places the window in `drag_pin_bubble` (`cursor - offset`, so the bubble is
+/// carried at the grabbed point, not centred); press point is the click/slop baseline.
 pub(super) type BubbleDrag = ((i32, i32), (i32, i32));
 
+/// Active drag slot (`Some` between `WM_LBUTTONDOWN` and release/capture loss/menu-open release);
+/// read by `bubble_is_being_dragged`/`carry_bubble_drag`, cleared by `drop_bubble_drag`,
+/// `destroy_pin_bubble` and `pin_lifecycle.rs::end_pin_beside_the_state`.
 pub(super) static PIN_BUBBLE_DRAG: Lazy<Mutex<Option<BubbleDrag>>> = Lazy::new(|| Mutex::new(None));
 
-/// How long the bubble's own wait runs before the drag is looked at again, while the button that
-/// took hold of it is down.
+/// Message-wait timeout inside `carry_bubble_drag` (`MsgWaitForMultipleObjectsEx`, ms).
 ///
-/// The wait itself ends on the pointer's next message — a mouse either moves or it does not, and
-/// the one message that is not a move is the release — so this is only the ceiling on a drag that
-/// has lost its capture without one being sent, which is what keeps the wait from being a hang.
+/// The wait returns on queued input (normally pointer move/release) or this timeout; the timeout
+/// re-checks exit conditions (`GetCapture() != hwnd`, `!bubble_is_being_dragged()`, `!RUNNING`,
+/// `Carry::is_exhausted`) when no message arrives, e.g. capture lost without
+/// `WM_CAPTURECHANGED`.
 pub(super) const PIN_BUBBLE_DRAG_WAIT_MS: u32 = 100;
 
-/// How long a bubble drag may hold its loop before the drag is given back.
+/// Outer bound on `carry_bubble_drag` (ms), same value and role as
+/// `src/ui/preview_window/tick.rs::PIN_DRAG_WAIT_MS` used by `carry_pin_drag_with_the_hand`:
+/// `Carry::begin` sets the deadline and the loop exits once `Carry::is_exhausted()`.
 ///
-/// The same shape as `PIN_DRAG_WAIT_MS` and for the same reason: the wait above is a ceiling on a
-/// drag whose capture has gone, not a bound on how long a hand may be moving. A drag that has
-/// lost its capture without a message saying so ended at the first wait that returned; a drag
-/// with the button genuinely held down is bounded by this instead, and past it the drag is
-/// looked at again by whatever asked for it rather than by a loop that never gives it back.
+/// WHY: a held button can otherwise keep the pump loop forever; past the bound `carry_bubble_drag`
+/// returns to the message loop with `PIN_BUBBLE_DRAG` still set, so further moves still apply
+/// through `WM_MOUSEMOVE` (`drag_pin_bubble`) and release or capture loss ends the drag.
 pub(super) const PIN_BUBBLE_DRAG_CARRY_MS: u64 = 2_000;
 
-/// Whether the drag in progress has moved at all: what tells a click on the bubble — which puts
-/// the window back up — from a hand that was carrying it somewhere.
+/// Whether the current press passed the drag slop: set by `drag_pin_bubble` past
+/// `logical_px(96, PIN_DRAG_SLOP_PIXELS).max(2)` Manhattan px; cleared at each `WM_LBUTTONDOWN`,
+/// by `destroy_pin_bubble`, and at pin end (`pin_lifecycle.rs::end_pin_beside_the_state`). Read at
+/// `WM_LBUTTONUP` by `bubble_click_restores`.
 pub(super) static PIN_BUBBLE_MOVED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the bubble has been carried anywhere since it was put up: a restore from a bubble
-/// standing where the collapse left it puts the pin back at its own box, and one the hand has
-/// carried somewhere places the window beside it (see `restore_pin`).
+/// Whether the hand has dragged this bubble since `show_pin_bubble` cleared it: set past the slop
+/// by `drag_pin_bubble`; read by `restore_pin` — false restores the pin at its own box, true
+/// re-places the window beside the bubble (`placed_pin_box`), and every restore clears it.
 pub(super) static PIN_BUBBLE_CARRIED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the press that is down landed on a bubble already holding the keyboard: the first
-/// click focuses, the second restores (see `pin_bubble_proc`).
+/// Whether the left press in progress landed on a bubble that already held focus: stored at
+/// `WM_LBUTTONDOWN`, consumed at `WM_LBUTTONUP` by `bubble_click_restores` (first click focuses,
+/// second unmoved click restores), cleared by `open_bubble_menu`.
 pub(super) static BUBBLE_PRESS_FOCUSED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the bubble is the window the user is in: the gate on the SPACE below, so a SPACE typed
-/// into whatever is behind the bubble stays that window's key.
+/// Whether the bubble window holds keyboard focus (`GetFocus()` matches `PIN_BUBBLE_HWND`, read on
+/// the preview loop thread). Read by `pin_bubble_proc` for first-click vs restore-click, and by
+/// `event_loop.rs::run_preview_window` as the `bubble_focused` gate of
+/// `pin_walk.rs::pin_key_restores_bubble` (a focused bubble answers Space itself through
+/// `bubble_space_command`; the collapsed pin-key path must not double-answer).
 pub(super) fn bubble_is_focused() -> bool {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -118,7 +133,7 @@ pub(super) fn bubble_is_focused() -> bool {
     unsafe { GetFocus() == HWND(hwnd as *mut _) }
 }
 
-/// Whether a SPACE with the bubble focused holds anything: a film or a sound, and nothing else.
+/// Whether Space in a focused bubble means play/pause for `kind`: `Video`, `NativeVideo`, `Audio`.
 pub(super) fn bubble_space_toggles(kind: Option<MediaType>) -> bool {
     matches!(
         kind,
@@ -126,12 +141,13 @@ pub(super) fn bubble_space_toggles(kind: Option<MediaType>) -> bool {
     )
 }
 
-/// What a Space pressed in a focused bubble asks for.
+/// Command a non-repeat Space keydown in a focused bubble asks for (`pin_bubble_proc`
+/// `WM_KEYDOWN`).
 ///
-/// A film's or a sound's Space is its play/pause unless `Prioritize Shortcuts` turns that conflict
-/// over — the same rule a focused pin's own window answers by (see `pin_command_request`'s
-/// `PinCommand::PinKey` arm). Every other file has no Space shortcut of its own, so the pin key's
-/// answer stands: a collapsed pin's second press brings it back (`PinCommand::PinKey`).
+/// CONTRACT: `PinCommand::TogglePlayback` for `Video`/`NativeVideo`/`Audio` unless
+/// `prioritize_shortcuts` (`Prioritize Shortcuts` config) is on; otherwise `PinCommand::PinKey`,
+/// whose `pin_geometry.rs::pin_command_request` arm restores a collapsed pin — the same conflict
+/// rule as a focused standing pin's `PinKey` arm.
 pub(super) fn bubble_space_command(
     kind: Option<MediaType>,
     prioritize_shortcuts: bool,
@@ -143,117 +159,111 @@ pub(super) fn bubble_space_command(
     }
 }
 
-/// Whether a press that is up puts the window back: a click — no move — on a bubble the hand was
-/// already in. The focusing click stays a bubble, so the SPACE below has a window to hold.
+/// Whether releasing the left button restores the pin: true only for an unmoved click on a
+/// bubble that already held focus (`was_focused && !moved`). The first, focusing click stays a
+/// bubble so its own Space (`bubble_space_command`) has a window to land on.
 pub(super) fn bubble_click_restores(was_focused: bool, moved: bool) -> bool {
     was_focused && !moved
 }
 
-/// One row of the menu a bubble opens — the same rows a pinned window's own menu carries, and
-/// answered the same way on both wherever the two meet (see `shared_menu_row_press`).
+/// One row of the bubble/pinned-window menu. Order and inclusion: `bubble_menu_rows`; shared
+/// press handling: `shared_menu_row_press` (`pin_menu.rs::shared_menu_press` and
+/// `bubble_menu_press`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum BubbleMenuRow {
-    /// Hand a pinned document to Chromium's viewer whole, or take it back to the single page this
-    /// app draws itself — `Preview Settings → Document → Pin Mode → Full Mode` turned over from
-    /// the pin's own menu, by ending the pin and taking it up again through a hover of its file
-    /// (see `switch_document_mode`). It stands at the top of a **standing document pin's** menu, over a rule,
-    /// on the chrome's page and on the media's alike, and on no other menu: a bubble has no
-    /// document standing in it to convert, and a kind no document stands behind has no use for
-    /// the row (see `bubble_menu_rows`). It is named for the mode a press switches to, the way
-    /// the maximize is named for what it will do (see `bubble_menu_row_label`).
-    FullMode,
-    /// Maximize the window, or restore one that is maximized — one row the way the caption carries
-    /// one button: it leaves the same ask with the loop the caption's own maximize button does, so
-    /// the two roads reach the same box (see `toggle_pin_maximized`). A collapsed pin has no window
-    /// to put up, which is why only a standing pin's menu carries it.
-    Maximize,
-    /// Hold what is playing where it stands, or set it going again.
-    Toggle,
-    /// The file after the one pinned, the same walk the pin's own arrow takes.
-    NextFile,
-    /// The file before the one pinned.
-    PreviousFile,
-    /// The rule under the walk, the one under the maximize and the hold where a window has them,
-    /// the one between the switch and the two picks below it, and the one between those picks and
-    /// the ways out of the menu.
-    Separator,
-    /// Whether a pin the minimize button puts away holds what it is playing where it stands: the
-    /// switch the kind's own `Pin Mode` in the tray carries, on the bubble a minimize is what
-    /// left here (see `pin_pause_video` and `pin_pause_audio`).
-    PauseOnMinimize,
-    /// Where a pin the minimize button puts away goes: the round bubble on the desktop. One of
-    /// the two picks a group only one of which can be in force carries (see `PinMinimizeTo`).
-    MinimizeToBubble,
-    /// And the other: the app's own stand-in in the taskbar.
-    MinimizeToTaskbar,
-    /// Put the pin away into the round bubble rather than the taskbar, gone to now instead of at
-    /// the next press of the minimize button: the row only a pin still standing in its own window
-    /// carries, because the bubble the other menu is drawn in is already the place this one names.
-    ToBubble,
-    /// Hand this window to a process of its own, where the file in it is nobody's preview: no
-    /// hover, no listing, nothing this app's Explorer watch can reach (see `pin_detach` and
-    /// `crate::app::detach`).
+    /// Toggle this pin's document mode: `Preview Settings → Document → Pin Mode → Full Mode` turned
+    /// over for this pin only, setting untouched (`switch_document_mode` ends the pin and re-takes
+    /// it through a hover of its file in the other mode).
     ///
-    /// It stands above the two collapses because it is the same kind of row: the pin stops being
-    /// this process's pin, and what is left in hand is a window of its own.
+    /// First row, over a `Separator`, only when `standing` and `a_document_kind(kind)`
+    /// (`bubble_menu_rows`); a bubble's menu (`standing == false`) never carries it. Label names
+    /// the mode a press switches to (`bubble_menu_row_label`).
+    FullMode,
+    /// Maximize the pin's window, or restore it when maximized: `PinCommand::Maximize`, the same
+    /// command the caption's Maximize button asks (`pin_input.rs`), handled by
+    /// `pin_geometry.rs::toggle_pin_maximized`. Standing menus only (`bubble_menu_rows`).
+    Maximize,
+    /// Play/pause the pinned media (`PinCommand::TogglePlayback` ->
+    /// `pin_playback.rs::toggle_pinned_by_key`).
+    Toggle,
+    /// Next file in the folder (`PinCommand::NextFile`), like the pin's arrow.
+    NextFile,
+    /// Previous file in the folder (`PinCommand::PreviousFile`).
+    PreviousFile,
+    /// Divider rule (`MenuMark::Separator`); a press on it is a no-op and the panel stays up.
+    /// Placed under `FullMode`, under the walk, under the standing window group, under
+    /// `PauseOnMinimize`, and under the minimize-place picks.
+    Separator,
+    /// Toggle `Pause on Minimize` for the pinned kind: `config.pin_pause_video` (Video/NativeVideo)
+    /// or `config.pin_pause_audio` (Audio), read via
+    /// `pin_lifecycle.rs::pin_pause_video`/`pin_pause_audio`; the tray switch is
+    /// `Preview Settings → Video|Audio → Pin Mode → Pause on Minimize`.
+    PauseOnMinimize,
+    /// Pick the next minimize's place: the desktop bubble (`config.pin_minimize_to =
+    /// PinMinimizeTo::Bubble` via `set_pin_minimize_to`).
+    MinimizeToBubble,
+    /// Pick the other place: the app's taskbar stand-in (`PinMinimizeTo::Taskbar`).
+    MinimizeToTaskbar,
+    /// Collapse this standing pin now into a bubble centred where the row was pressed
+    /// (`pin_menu.rs::shared_menu_press` -> `PinCommand::MinimizeToAt(Bubble, point)`); standing
+    /// menus only (`bubble_menu_rows`), as a bubble is already collapsed.
+    ToBubble,
+    /// Detach this pin into a standalone window: this viewer leaves the hover/preview ring and the
+    /// tray spawns a replacement hover viewer, so the window is no longer a tray pin, preview
+    /// target or listing follower (`pin_detach::detach_the_pinned_window`, `crate::app::detach`).
+    ///
+    /// Stands above `ToBubble`/`ToTaskbar` because it exits the pin model rather than moving the
+    /// pin; listed disabled when already detached (`bubble_menu_chrome_rows`,
+    /// `pin_chrome::MenuRow::disabled`).
     Detach,
-    /// Put the pin away into the taskbar rather than the bubble: the stand-in the pick above
-    /// names, gone to now instead of at the next press of the minimize button — and on a bubble,
-    /// which is a pin already away, the only thing the two picks beside it can mean.
+    /// Collapse this pin now into the taskbar: standing pin -> `PinCommand::MinimizeTo(Taskbar)`
+    /// (`pin_menu.rs::shared_menu_press`); collapsed bubble -> `bubble_to_taskbar`
+    /// (`bubble_menu_press`). On a bubble the `MinimizeTo*` rows above only change the setting.
     ToTaskbar,
-    /// Take the pin down.
+    /// End the pin (`PinCommand::Close`).
     Close,
 }
 
-/// The rows the bubble's menu holds, from the top of the panel to the bottom: the walk of the folder
-/// the file stands in, the maximize a standing window's caption offers with the playback of the file
-/// glued under it, the switch that decides what a minimize holds back, the two places a minimize can
-/// put the pin, and the two ways out of any pin — with the third a pin still standing in its own
-/// window has. The maximize, the hold and the switch are rows only where the window or the kind has
-/// something to answer about; the two places are every menu's, because a minimize is a thing any pin
-/// has (see `bubble_space_toggles`, `bubble_pause_on_minimize` and `PinMinimizeTo`).
+/// Ordered menu rows for a bubble (`standing == false`, `settings == true`) or a pinned window's
+/// own menu (`standing == true`, `settings` from `pin_menu::PinMenuPage::settings`).
 ///
-/// `standing` is whether the panel is a pinned window's own rather than a bubble's: a pin still
-/// standing in its own window has a caption to be maximized by and a bubble to be put away into
-/// now, and the bubble the other menu is drawn in has neither — so a bubble opens on the hold where
-/// the kind plays and on the walk otherwise (see `BubbleMenuRow::Maximize` and
-/// `BubbleMenuRow::ToBubble`).
+/// Order: `FullMode` + rule (standing document kinds), then `Toggle` for a playing bubble
+/// (`!standing && bubble_space_toggles(kind)`), the walk (`NextFile`, `PreviousFile`), a rule;
+/// standing: `Maximize`, optional `Toggle`, rule; if `settings`: optional `PauseOnMinimize`
+/// (`bubble_pause_on_minimize(kind).is_some()`) + rule, `MinimizeToBubble`, `MinimizeToTaskbar`,
+/// rule; then `Detach`, `ToBubble` (standing only), `ToTaskbar`, `Close`.
 ///
-/// `settings` is whether the panel holds the three rows that write a setting — the switch and the
-/// two places a minimize can put the pin. A pinned window's own menu asks for them only from its
-/// chrome: a right-click out on the media is a hand that has come for the file, and the window's
-/// settings are a strip away rather than in the way of that (see `pin_menu::PinMenuPage`). A
-/// bubble has no chrome to divide, so its menu holds them everywhere. The document's mode row
-/// above the walk is the one exception: it stands on a standing document pin's menu whichever
-/// page opened it, because the conversion it asks for is a question about the document under
-/// the hand on either page (see `BubbleMenuRow::FullMode`).
+/// `standing`: a pinned window has a caption to maximize and a bubble to collapse into; a bubble
+/// has neither, so it opens on `Toggle` when the kind plays and on the walk otherwise
+/// (`BubbleMenuRow::Maximize`, `BubbleMenuRow::ToBubble`).
+///
+/// `settings`: adds the up-to-three setting rows (`PauseOnMinimize`, the two `MinimizeTo*` picks).
+/// `PinMenuPage::settings` is true for `Chrome`, `CaptionText`, `InfoPanel`, false for `Body`,
+/// `Text`; a bubble passes `true`. `FullMode` ignores `settings` (not a setting row) and appears
+/// on every page of a standing document pin (`BubbleMenuRow::FullMode`).
 pub(super) fn bubble_menu_rows(
     kind: Option<MediaType>,
     standing: bool,
     settings: bool,
 ) -> Vec<BubbleMenuRow> {
     let mut rows = Vec::with_capacity(14);
-    // A standing document pin's menu opens on the mode the document is held in, over its rule:
-    // the one setting row the media's page carries as well as the chrome's, because a document
-    // is worked in on both — a right-click on the caption and one on the frame around the
-    // viewer ask for the same conversion. A bubble holds no document standing in it, so its
-    // menu opens as it always has (see `FullMode`). A window of its own carries the row live
-    // too: its own process repins the document (see `bubble_menu_chrome_rows`).
+    // `FullMode` leads a standing document pin's menu on every page (including `Body`, where
+    // `settings` is false): conversion is about the document, not a setting row. Bubbles never
+    // get it. A detached window keeps it live (`switch_document_mode`; `bubble_menu_chrome_rows`
+    // only disables `Detach`).
     if standing && a_document_kind(kind) {
         rows.push(BubbleMenuRow::FullMode);
         rows.push(BubbleMenuRow::Separator);
     }
-    // The walk tops every standing window's menu, so the file after this one is one row off the top
-    // of it. A bubble has no caption to maximize and no window under the walk, so its hold opens
-    // the menu instead.
+    // Walk rows: below `FullMode` when present, else at the top. A playing bubble puts `Toggle`
+    // above the walk because it has no standing `Maximize` group below.
     if !standing && bubble_space_toggles(kind) {
         rows.push(BubbleMenuRow::Toggle);
     }
     rows.push(BubbleMenuRow::NextFile);
     rows.push(BubbleMenuRow::PreviousFile);
     rows.push(BubbleMenuRow::Separator);
-    // The window's own group under the walk: the maximize, with the hold glued under it where the
-    // kind behind it plays (see `BubbleMenuRow::Maximize`).
+    // Standing window group: `Maximize`, plus `Toggle` when the kind plays, then a rule.
     if standing {
         rows.push(BubbleMenuRow::Maximize);
         if bubble_space_toggles(kind) {
@@ -270,14 +280,11 @@ pub(super) fn bubble_menu_rows(
         rows.push(BubbleMenuRow::MinimizeToTaskbar);
         rows.push(BubbleMenuRow::Separator);
     }
-    // The row that stops the pin being a pin is the last of the window's own group, and stands
-    // above the collapses that only move it: the road out of this process is the one that is not
-    // undone afterwards. A bubble carries it too — a collapsed pin is still a pin, and handing it
-    // on is not the same choice as putting it away (see `BubbleMenuRow::Detach`).
+    // `Detach` precedes `ToBubble`/`ToTaskbar`: it exits the pin model instead of moving the pin,
+    // and a collapsed pin is still a pin that can be detached.
     rows.push(BubbleMenuRow::Detach);
-    // A pin still standing in its own window is a pin with a bubble to be put away into, and the
-    // row for it stands above the taskbar's: the two ways out of the pin are one pair (see
-    // `BubbleMenuRow::ToBubble`).
+    // `ToBubble` for a standing pin only (a bubble has nowhere further to collapse); `ToTaskbar`
+    // and `Close` close every menu.
     if standing {
         rows.push(BubbleMenuRow::ToBubble);
     }
@@ -286,11 +293,10 @@ pub(super) fn bubble_menu_rows(
     rows
 }
 
-/// Whether a kind is a document a pin can hold whole in Chromium's viewer — a PDF file, an
-/// Office or engine-drawn document, or a book an engine converted whole — and so has the mode
-/// row a standing pin's menu opens on (see `BubbleMenuRow::FullMode`). Asked of the kind alone
-/// rather than of whether a viewer stands there now, so the row is there with Full Mode off
-/// too: off is the state the row switches out of.
+/// Whether `kind` is a document kind that can be held whole in Chromium's viewer (`Pdf`, `Office`,
+/// `Libre`, `Calibre`), and so carries `BubbleMenuRow::FullMode` on a standing pin's menu. Asked
+/// of the kind alone, not of whether a viewer is up, so the row exists with Full Mode off (off is
+/// the state the row switches out of).
 fn a_document_kind(kind: Option<MediaType>) -> bool {
     matches!(
         kind,
@@ -298,20 +304,20 @@ fn a_document_kind(kind: Option<MediaType>) -> bool {
     )
 }
 
-/// Whether the pin on screen offers the caption's **Full Mode** button: the kinds whose menu rows
-/// carry `FullMode` (see `a_document_kind`) and so the kinds a document pin can be held whole for.
+/// Whether the pin on screen offers the caption's Full Mode button (`a_document_kind` of
+/// `current_media_type()`): a document pin in either mode (Full Mode media is the viewer's `Pdf`
+/// kind; outside it the source kind; both are document kinds).
 ///
-/// It is asked of the media the pin is showing rather than of the pin's menu so that the caption
-/// button, the press read against its boxes and the hook's box strip all agree: in Full Mode a
-/// document's media is the viewer's `Pdf` kind, and outside it the source kind, and both are a
-/// document kind here.
+/// Asked of the media type rather than the menu so caption paint (`paint.rs`), hit-testing
+/// (`pin_input.rs::pinned_caption_geometry`/`caption_button_at`), tooltip layout
+/// (`pin_chrome_layout.rs`) and the seam box strip (`preview_window.rs::publish_pin_button_boxes`)
+/// agree.
 pub(super) fn full_mode_button_offered() -> bool {
     a_document_kind(current_media_type())
 }
 
-/// What the kind behind the bubble has the `Pause on Minimize` switch at, or nothing where the
-/// kind has no switch: whether a pin the minimize button puts away holds what it is playing
-/// where it stands is a question a film and a sound have an answer to and nothing else has.
+/// `Pause on Minimize` value for `kind`: `Some(pin_pause_video())` for `Video`/`NativeVideo`,
+/// `Some(pin_pause_audio())` for `Audio`, `None` for kinds whose menu carries no switch row.
 fn bubble_pause_on_minimize(kind: Option<MediaType>) -> Option<bool> {
     match kind {
         Some(MediaType::Video) | Some(MediaType::NativeVideo) => Some(pin_pause_video()),
@@ -320,10 +326,9 @@ fn bubble_pause_on_minimize(kind: Option<MediaType>) -> Option<bool> {
     }
 }
 
-/// Turn the `Pause on Minimize` switch over for the kind behind the bubble: written under the
-/// configuration's lock and saved, the way every setting this app's own menus write is (see
-/// `pin_menu::toggle_pin_audio_shuffle`). A kind with no switch of its own writes nothing,
-/// because its menu carries no row to press.
+/// Flip `config.pin_pause_video` (`Video`/`NativeVideo`) or `config.pin_pause_audio` (`Audio`)
+/// under `CONFIG` lock and `save()`; other kinds are a no-op. Callers arrange repaint
+/// (`bubble_menu_press` rebuilds `BUBBLE_MENU.rows` and calls `render_pin_bubble`).
 fn toggle_pause_on_minimize(kind: Option<MediaType>) {
     if let Ok(mut config) = CONFIG.lock() {
         match kind {
@@ -337,12 +342,10 @@ fn toggle_pause_on_minimize(kind: Option<MediaType>) {
     }
 }
 
-/// Where a pin the minimize button puts away goes, written the way the switch above it is. The
-/// two picks are one group — a minimize leaves a pin either on the desktop as its bubble or in
-/// the app's own place in the taskbar, never both — so the setting one of them writes is also
-/// what the disc on the row is read from the next time the menu is painted (see
-/// `bubble_menu_row_mark`), and nothing on screen moves: the pin already away is left where it
-/// was put, and the answer is the next minimize's (see `pin_minimize_to`).
+/// Write `config.pin_minimize_to = target` under `CONFIG` lock and `save()`; only changes where
+/// the next minimize goes (`pin_minimize_to`), nothing moves now. The next menu paint reads it for
+/// the `Bullet` mark (`bubble_menu_row_mark` via `bubble_menu_chrome_rows`); the two picks are
+/// one radio group (`PinMinimizeTo`).
 fn set_pin_minimize_to(target: PinMinimizeTo) {
     if let Ok(mut config) = CONFIG.lock() {
         config.pin_minimize_to = target;
@@ -350,31 +353,27 @@ fn set_pin_minimize_to(target: PinMinimizeTo) {
     }
 }
 
-/// Turn this pin's document mode over from its own menu, by taking the pin up again on its
-/// file through a hover — **for this pin alone, with the setting left standing**.
+/// Switch this pin's document mode from its menu row: ask a repin on the pinned file in the other
+/// mode (`crate::app::seam::ask_for_a_repin(path, !the_pinned_document_is_full())`). No-op
+/// without a pinned path.
 ///
-/// **The setting is not touched.** `Document → Pin Mode → Full Mode` is where a pin's mode
-/// starts, and this row is a way to read this document in the other mode from where it stands:
-/// turning the setting over here would move every pin that follows, and would fight this
-/// pin's own ending and reloading with a configuration reload and a viewer close of its own
-/// in the same ticks. So the mode is the pin's (see `the_pinned_document_is_full`), the ask
-/// carries the other one, and the take-up it makes starts in it.
+/// WHY not the setting: `Preview Settings → Document → Pin Mode → Full Mode`
+/// (`config.pdf_full_mode` via `pin_lifecycle.rs::a_new_pins_document_is_full`) only picks what
+/// new pins start in; changing it here would affect later pins and race the repin's own end/reload
+/// with a config reload and viewer close. The pin's mode is `the_pinned_document_is_full()`; the
+/// ask carries the other.
 ///
-/// **The pin itself is not converted where it stands.** A live swap has no road under it: with
-/// Full Mode on the pin holds a one-pixel placeholder rather than a page (see
-/// `media_data::a_documents_media`), so going off live leaves an empty band, and going on live
-/// asks Chromium for a standing window whose chrome was settled around a page this app drew.
-/// So the pin is ended and its file loaded again exactly as a hover of it loads, and promoted
-/// back to a pin the moment that hover settles — the road every pin taken up on a preview
-/// arrives by, with the mode this ask carries deciding what the take-up hands the document to
-/// (see `pin_lifecycle::pin_what_is_on_screen` and the loop's repin ask). **Leaving the whole
-/// mode closes the pin's window itself as it ends**: destroyed rather than hidden, so the pin
-/// promoted from the hover stands in a window made fresh at its take-up, with nothing of the
-/// full pin's window — its strips, its surface, its still — repainted into it (see
-/// `pin_real_window::destroy_real_pin_window` and the loop's repin ask). **A window of its own
-/// takes this road too**: the repin runs in its own process and ends its own pin for the
-/// moment, and `detach_open::settle` keeps that process alive until the pin is promoted back —
-/// no other window or process is asked for the switch.
+/// WHY not convert in place: in Full Mode the pin's media is a 1x1 placeholder
+/// (`media_data::a_documents_media`), so a live switch leaves an empty band, or asks Chromium for
+/// a viewer over chrome laid out for an in-app page. Instead `event_loop.rs::run_preview_window`
+/// ends the pin (`end_pin_state(Reason::Asked)`), raises a synthetic hover of the file, waits for
+/// `pin_lifecycle.rs::pin_what_is_on_screen`, notes the mode (`note_the_next_pins_document_mode`)
+/// and promotes the hover back to a pin in it.
+///
+/// Leaving Full Mode (`!full`) also destroys the real pin window
+/// (`pin_real_window::destroy_real_pin_window`) so the promoted pin gets a fresh window without
+/// the full pin's strips/surface/still. A detached window runs this road in its own process (the
+/// ask slot is process-local) and `detach_open::settle` keeps it alive until promotion.
 pub(super) fn switch_document_mode() {
     let Some(path) = pinned_path() else {
         return;
@@ -382,26 +381,22 @@ pub(super) fn switch_document_mode() {
     crate::app::seam::ask_for_a_repin(path, !the_pinned_document_is_full());
 }
 
-/// What a press on one of the rows a bubble's menu and a pinned window's menu answer does, where
-/// the two answer it the same way — which is every row they both hold but `ToBubble` and `ToTaskbar`,
-/// whose roads are handed in because the two menus walk them differently: a pin already collapsed
-/// moves the bubble it left on the desktop into the app's stand-in, and one still standing puts
-/// itself away from its own window, into a bubble centred where the hand pressed the row rather than
-/// on a minimize button (see `bubble_menu_press` and `pin_menu`). `ToBubble` is one menu's own, a
-/// standing window's — a bubble has no second bubble to be put away into — and `Maximize`'s ask a
-/// bubble has no window for (see `bubble_menu_rows`). Answers whether the panel stays up.
+/// Answer a press on a `BubbleMenuRow` shared by both menus (bubble: `bubble_menu_press`;
+/// pinned window: `pin_menu.rs::shared_menu_press`). Returns whether the panel stays up.
 ///
-/// A row that picks one of two answers goes away with the pick, the way a menu a choice was made
-/// in does; the switch above them stays up with the mark it now carries, because there is
-/// nothing to pick from and the mark is the answer.
+/// `to_bubble`/`to_taskbar` are injected roads for the rows the menus handle differently:
+/// `pin_menu` passes `PinCommand::MinimizeToAt(Bubble, point)` / `MinimizeTo(Taskbar)`;
+/// `bubble_menu_press` passes a `MinimizeTo(Bubble)` (unused: `ToBubble` is standing-only) and
+/// `bubble_to_taskbar`. `PauseOnMinimize`, `Separator` and the already-detached `Detach` arm
+/// return `true` (panel stays); every active pick returns `false` (panel closes).
 pub(super) fn shared_menu_row_press(
     row: BubbleMenuRow,
     to_bubble: impl FnOnce(),
     to_taskbar: impl FnOnce(),
 ) -> bool {
     match row {
-        // The caption's own button's ask, and nothing else: a maximize puts the window into the
-        // box the button would have given it (see `toggle_pin_maximized`).
+        // Asks `PinCommand::Maximize`, the caption Maximize button's own command (`pin_input.rs`);
+        // `pin_geometry.rs::toggle_pin_maximized` handles it.
         BubbleMenuRow::Maximize => {
             ask_pin(PinCommand::Maximize);
             false
@@ -414,10 +409,9 @@ pub(super) fn shared_menu_row_press(
             ask_pin(PinCommand::NextFile);
             false
         }
-        // The document's mode turned over by ending the pin and taking it up again through
-        // its hover (see `switch_document_mode`), and the menu goes away with the pick so the
-        // pin is seen coming down and back up in the other mode — a window of its own included,
-        // whose process stays alive across the repin (see `detach_open::settle`).
+        // Mode switch via repin (`switch_document_mode`); panel closes so the pin is seen come
+        // down and back up in the new mode. A detached window stays alive across the repin
+        // (`detach_open::settle`).
         BubbleMenuRow::FullMode => {
             switch_document_mode();
             false
@@ -450,11 +444,9 @@ pub(super) fn shared_menu_row_press(
             to_taskbar();
             false
         }
-        // The window handed to a process of its own: the row goes away with the choice, and the
-        // window it named is taken down by that process's first paint rather than by this press
-        // (see `pin_detach`). A bubble that is already a window of its own has nothing left to hand
-        // on — its row is drawn faded — so a press on it is a press on nothing and the panel stays
-        // up (see `pin_chrome::MenuRow::disabled`).
+        // Detach into a standalone window (`pin_detach::detach_the_pinned_window`); panel closes.
+        // Already detached: row is drawn disabled (`bubble_menu_chrome_rows`) and this arm is a
+        // no-op that keeps the panel up (`pin_chrome::MenuRow::disabled`).
         BubbleMenuRow::Detach if crate::app::detach::is_detached() => true,
         BubbleMenuRow::Detach => {
             super::pin_detach::detach_the_pinned_window();
@@ -464,22 +456,23 @@ pub(super) fn shared_menu_row_press(
     }
 }
 
-/// What a row of the bubble's menu says: the maximize named for what it will do — the same word
-/// the caption's button answers to, which restores a window it maximized — the hold named the same
-/// way, a document's mode named for the other one, the two walks named for the file they step
-/// to, the switch spelled the way the tray spells
-/// it, the two places a minimize can put the pin under the words the panel has room for, and the
-/// ways out the same way, both of them named for where they go. A rule carries nothing at all,
-/// because there is nothing on one to read.
+/// Text for a row (`crate::lang::tr!`): `Maximize` -> `pin.bubble.restore` when `maximized` else
+/// `pin.bubble.maximize`; `Toggle` -> `pin.menu.pause` when `playing` else `pin.menu.play`;
+/// `FullMode` -> `tray.preview_mode` when the pin is in Full Mode else `tray.pdf_full_mode`
+/// (names the mode a press switches to; same keys as the caption tooltip in
+/// `pin_model.rs::text_for`); walks -> `pin.menu.next_file`/`previous_file`; `PauseOnMinimize` ->
+/// `tray.pause_on_minimize` (tray's word); picks/ways out -> `pin.bubble.minimize_to_bubble`,
+/// `pin.bubble.minimize_to_taskbar`, `pin.menu.to_bubble`/`detach`/`to_taskbar`/`close`;
+/// `Separator` -> empty string.
 pub(super) fn bubble_menu_row_label(row: BubbleMenuRow, playing: bool, maximized: bool) -> String {
     match row {
         BubbleMenuRow::Maximize if maximized => crate::lang::tr!("pin.bubble.restore"),
         BubbleMenuRow::Maximize => crate::lang::tr!("pin.bubble.maximize"),
         BubbleMenuRow::Toggle if playing => crate::lang::tr!("pin.menu.pause"),
         BubbleMenuRow::Toggle => crate::lang::tr!("pin.menu.play"),
-        // The document's mode named for the other one: `Preview Mode` while Full Mode holds the
-        // document in Chromium's viewer — the single page this app draws — and `Full Mode`
-        // while it stands as that page, so the row says what a press will do (see `FullMode`).
+        // Label names the mode a press switches to: `Preview Mode` while Full Mode holds the
+        // document in Chromium's viewer, `Full Mode` while the pin shows the single page this app
+        // draws (`tray.preview_mode` / `tray.pdf_full_mode`).
         BubbleMenuRow::FullMode if the_pinned_document_is_full() => {
             crate::lang::tr!("tray.preview_mode")
         }
@@ -497,9 +490,9 @@ pub(super) fn bubble_menu_row_label(row: BubbleMenuRow, playing: bool, maximized
     }
 }
 
-/// The mark a row of the bubble's menu carries: nothing anywhere, except the hairline on the
-/// rule, the check the switch stands for, and the disc on the one of the two picks that is the
-/// setting in force (see `pin_chrome::MenuMark`).
+/// Mark for a row: `Separator` -> `MenuMark::Separator`; `PauseOnMinimize` ->
+/// `MenuMark::Check(pause_on_minimize.unwrap_or(false))`; `MinimizeToBubble`/`MinimizeToTaskbar`
+/// -> `MenuMark::Bullet` when it equals `minimize_to`; all else `MenuMark::None`.
 fn bubble_menu_row_mark(
     row: BubbleMenuRow,
     pause_on_minimize: Option<bool>,
@@ -520,17 +513,15 @@ fn bubble_menu_row_mark(
     }
 }
 
-/// The rows the bubble's menu is painted with: the same panel a pinned sound's card opens, so a
-/// bubble's menu reads as the same menu (see `pin_chrome::paint_menu_popup`) — and the same rows
-/// a pinned window's own menu is painted with, `standing` being which of the two it is, and
-/// `maximized` being whether that window is maximized, which is the word its maximize row carries
-/// (see `pin_menu::pinned_menu_paint`).
+/// Build painted `MenuRow`s from `bubble_menu_rows(kind, standing, settings)`: labels via
+/// `bubble_menu_row_label`, marks via `bubble_menu_row_mark` (reads `pin_minimize_to()`), and
+/// `disabled` only on `Detach` when `detached`. Shared by bubble menus (`open_bubble_menu`), the
+/// non-card pinned window menu (`pin_menu.rs::pinned_menu_paint`), and detach tests.
 ///
-/// `detached` is whether this process is a window of its own, which the bubble a hand-off ended in is:
-/// the row that hands the window on is still listed and is listed faded, because there is no window
-/// left to hand it to. A standing document pin's mode row stays live there, because that window is
-/// still the pin its own process draws and turns over through its own repin (see
-/// `pin_bubble::switch_document_mode` and `pin_chrome::MenuRow::disabled`).
+/// `maximized` selects the maximize row's Restore/Maximize label. `detached`
+/// (`crate::app::detach::is_detached`) keeps `Detach` listed but faded (`pin_chrome::MenuRow`; a
+/// press is a no-op via `shared_menu_row_press`); a standing document pin's `FullMode` row stays
+/// live in a detached window because that process handles its own repin (`switch_document_mode`).
 pub(super) fn bubble_menu_chrome_rows(
     kind: Option<MediaType>,
     playing: bool,
@@ -551,12 +542,11 @@ pub(super) fn bubble_menu_chrome_rows(
         .collect()
 }
 
-/// The bubble's menu while it is up: the rows it holds, the panel they were placed in, the row
-/// the pointer is on, and the scale both were worked out at.
+/// Open bubble menu state: the chrome rows, the panel placed in window-relative px, the hovered
+/// row index (`pin_chrome::menu_row_at`), and the DPI the layout/paint scale was computed at.
 ///
-/// It is a slot beside the bubble rather than a part of the pin for the reason the bubble's
-/// frame is (see `BUBBLE_FRAME`): it belongs to the collapsed window, and a pin put back up has
-/// no menu for it to be shown in.
+/// INVARIANT: a menu never survives hiding the bubble — cleared by `hide_pin_bubble`,
+/// `show_pin_bubble`, `destroy_pin_bubble` and `hide_this_bubble_window`.
 pub(super) struct BubbleMenu {
     pub(super) rows: Vec<pin_chrome::MenuRow>,
     pub(super) popup: pin_chrome::MenuPopup,
@@ -564,11 +554,12 @@ pub(super) struct BubbleMenu {
     pub(super) dpi: u32,
 }
 
+/// Open bubble menu slot (`None` while closed); see `BubbleMenu`.
 pub(super) static BUBBLE_MENU: Lazy<Mutex<Option<BubbleMenu>>> = Lazy::new(|| Mutex::new(None));
 
-/// Place the bubble's menu panel at a point in the window: the shared placement, with the flyout
-/// arrow cleared — no flyout hangs off this menu, and none of its rows is a door, so no row of it
-/// carries an arrow (see `MenuArrow`).
+/// Place the menu panel at `point` in the `width x height` window rect
+/// (`pin_chrome::menu_popup_from_point`), forcing `arrow = MenuArrow::None`: this menu has no
+/// flyout/door rows (`bubble_menu_row_mark` never yields `MenuMark::Door`).
 pub(super) fn bubble_menu_popup(
     point: (i32, i32),
     width: i32,
@@ -581,7 +572,7 @@ pub(super) fn bubble_menu_popup(
     popup
 }
 
-/// Whether the bubble's menu is up.
+/// Whether `BUBBLE_MENU` holds an open menu (poisoned lock -> false).
 pub(super) fn bubble_menu_is_open() -> bool {
     BUBBLE_MENU
         .lock()
@@ -589,12 +580,15 @@ pub(super) fn bubble_menu_is_open() -> bool {
         .unwrap_or(false)
 }
 
-/// Open the bubble's menu at the pointer: the window grows down to hold the circle and the panel
-/// beneath it, so the menu is painted with the theme's own panel the way a card's menu is
-/// rather than with a menu of the Shell's (see `paint_menu_popup`).
+/// Open or move the bubble's menu at the cursor: build rows via `bubble_menu_chrome_rows`
+/// (`standing=false`, `settings=true`), measure natural panel size in a large box, grow the window
+/// to `max(side, panel.right) x max(side, panel.bottom)` clamped by `clamp_pinned_box`, place the
+/// panel at `cursor - window origin` inside it, store `BUBBLE_MENU` (`hover: None`), clear
+/// `BUBBLE_PRESS_FOCUSED`, `MoveWindow`, `SetCapture`, `render_pin_bubble`. Painted as a themed
+/// popup (`pin_chrome::paint_menu_popup_at`), not a Shell menu.
 ///
-/// A second right-click while the panel is up moves it to the new point rather than putting it
-/// away, the way a card's menu does (see `open_pin_menu`).
+/// A second right-click while open re-runs this at the new cursor (moves the panel), like
+/// `pin_menu.rs::open_pin_menu`.
 pub(super) unsafe fn open_bubble_menu(hwnd: HWND) {
     let Some(cursor) = cursor_screen_point() else {
         return;
@@ -610,13 +604,13 @@ pub(super) unsafe fn open_bubble_menu(hwnd: HWND) {
         false,
         true,
         false,
-        // A bubble of this process opened in a window of its own says the same of its hand-off row
-        // as a standing window's does (see `bubble_menu_press`).
+        // Same `is_detached()` flag `pin_menu.rs::pinned_menu_paint` passes: `Detach` is disabled
+        // in both menus once this process is a standalone window.
         crate::app::detach::is_detached(),
     );
 
-    // The panel's natural size first, so the window grows only as big as the circle and the
-    // panel beneath it: measured with room to spare, then held inside the grown window below.
+    // Natural size first in an oversized box at (0, side) (below the circle); the window grows to
+    // hold circle + panel and the panel is re-placed inside that grown window.
     let natural = bubble_menu_popup((0, side), 10_000, 10_000, dpi, &rows);
     let width = side.max(natural.panel.right);
     let height = natural.panel.bottom.max(side);
@@ -637,19 +631,20 @@ pub(super) unsafe fn open_bubble_menu(hwnd: HWND) {
             dpi,
         });
     }
-    // A press the menu answers is not a press on the bubble: the focusing click it could have
-    // been is spent opening the menu instead.
+    // Clear the left-press focus latch: the open menu owns the next press (`bubble_menu_press`),
+    // not a focus/restore click.
     BUBBLE_PRESS_FOCUSED.store(false, Ordering::Release);
     let _ = MoveWindow(hwnd, x, y, width, height, true);
-    // The menu is this window's own, so the window takes the pointer while it is up: a press
-    // anywhere else arrives here first, and the first one puts the menu away rather than reaching
-    // through to whatever was aimed at (see `open_pin_menu`).
+    // Capture the pointer while the menu is up (as `pin_menu.rs::open_pin_menu` does): a press
+    // anywhere lands on this window and `bubble_menu_press` dismisses the menu instead of the
+    // press reaching the window behind.
     let _ = SetCapture(hwnd);
     render_pin_bubble(hwnd);
 }
 
-/// Put the bubble's menu away where it is up, answering whether it came down: the window shrinks
-/// back to the circle, and the pointer with it, while the bubble itself is left standing.
+/// Close the bubble's menu if open: clear `BUBBLE_MENU`, release capture if held
+/// (`release_pin_capture`), shrink the window back to `side x side` at its current origin, and
+/// repaint. Returns whether a menu was open; the bubble stays visible.
 pub(super) unsafe fn close_bubble_menu(hwnd: HWND) -> bool {
     let was_up = BUBBLE_MENU
         .lock()
@@ -670,15 +665,15 @@ pub(super) unsafe fn close_bubble_menu(hwnd: HWND) -> bool {
     true
 }
 
-/// Put the bubble's menu away from the preview loop's own tick, where one is up: the
-/// answer the hook's ask for a press that landed on another window gets.
+/// Close the bubble's menu on the preview loop tick in answer to the hook's dismiss request
+/// (`pin_menu.rs::take_pin_menu_dismiss` <-
+/// `src/shell/explorer_hook/window_state.rs::pin_menu_dismiss_ask`). Returns false when
+/// `PIN_BUBBLE_HWND == 0` or no menu was open.
 ///
-/// The bubble is `WS_EX_NOACTIVATE` and is the foreground window only once a hand has
-/// pressed it, and only the foreground window's capture carries a press that lands
-/// elsewhere to it — so a press on the browser under the bubble, or on the desktop,
-/// arrives at the bubble's own procedure not at all. The hook's poll is the one side
-/// that reads every press, and this is its answer on the bubble's own road, the way
-/// `take_pin_menu_dismiss` is the card's (see `pin_menu_dismiss_ask`).
+/// WHY: the bubble is `WS_EX_NOACTIVATE` until first pressed, and capture only routes a press
+/// elsewhere to the foreground window; a press on another window (browser, desktop) may never
+/// reach `pin_bubble_proc`. The hook poll sees every press and raises the dismiss request — the
+/// bubble's half of `pin_menu.rs::take_pin_menu_dismiss`, alongside the card's own menu.
 pub(super) unsafe fn close_pin_bubble_menu() -> bool {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -687,19 +682,21 @@ pub(super) unsafe fn close_pin_bubble_menu() -> bool {
     close_bubble_menu(HWND(hwnd as *mut _))
 }
 
-/// A press with the bubble's menu up, answering whether it was the menu's: a press on a row is
-/// that row's own and the menu goes away with the answer, while a press anywhere else is a press
-/// that has left the menu, which puts it away (see `pinned_menu_press`).
+/// Answer a left press while the bubble's menu is up (`pin_bubble_proc` `WM_LBUTTONDOWN`):
+/// returns false when no menu is open, true when the press was consumed by the menu.
 ///
-/// Nothing is held, because a menu is a thing a hand reads rather than a thing it carries: the
-/// press is answered where it landed, and the panel is one paint away from being gone.
+/// Row hit-test uses the stored `menu.popup`; `Separator` is a no-op keeping the panel up;
+/// `PauseOnMinimize` toggles, rebuilds `menu.rows` and repaints, keeping the panel up; any other
+/// row closes the menu first (`close_bubble_menu`) then runs `shared_menu_row_press` with
+/// `bubble_to_taskbar` as the taskbar road. A press off all rows closes the menu and returns
+/// true. A row hit records `pin_menu::note_pin_menu_pressed`.
 pub(super) unsafe fn bubble_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
     if !bubble_menu_is_open() {
         return false;
     }
 
-    // The row the press landed on, read before the menu goes: the panel a press is answered
-    // against is the panel that is drawn, and closing first is what takes the answer away.
+    // Hit-test the stored popup before closing: `close_bubble_menu` takes `BUBBLE_MENU` (and the
+    // drawn panel) away.
     let row = BUBBLE_MENU.lock().ok().and_then(|menu| {
         let menu = menu.as_ref()?;
         let index = pin_chrome::menu_row_at(&menu.popup, x, y)?;
@@ -712,24 +709,21 @@ pub(super) unsafe fn bubble_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
         pin_menu::note_pin_menu_pressed();
     }
 
-    // The chrome rows above are built from the same list in the same order, so an index into the
-    // panel is an index into the rows the menu holds.
-    //
-    // A rule is not a row a hand answers, so a press on one is nothing at all — and the menu
-    // stays up, the way a press on a rule anywhere else does.
+    // `bubble_menu_chrome_rows` maps `bubble_menu_rows` one-to-one in order, so a panel index
+    // addresses this list. A rule is not a row a hand answers: a press on it is a no-op and the
+    // panel stays up (`pin_menu.rs::card_menu_press`/`shared_menu_row_press` Separator arms).
     if row == Some(BubbleMenuRow::Separator) {
         return true;
     }
 
-    // The switch the `Pause on Minimize` row carries is turned over where it is pressed, and the
-    // panel stays up with the mark it now carries — the way the card's own `Shuffle` row answers
-    // (see `pin_menu::toggle_pin_audio_shuffle`). Nothing is asked of the pin: what a collapse
-    // holds back is read by the tick that keeps a collapsed pin's playback in step, so a switch
-    // turned over here is answered on that tick's next pass (see `settle_bubble_playback`).
+    // `PauseOnMinimize` is the one switch row answered in place: toggle the config
+    // (`toggle_pause_on_minimize`), keep the panel up with the new check (the card's Shuffle row
+    // answers the same way, `pin_menu.rs::toggle_pin_audio_shuffle`). Nothing is asked of the pin
+    // now; `settle_bubble_playback` re-reads the switches on the next tick.
     if row == Some(BubbleMenuRow::PauseOnMinimize) {
         toggle_pause_on_minimize(current_media_type());
-        // The rows the panel is painted from are the ones the menu was opened with, so the check
-        // it now carries is written into them here rather than being read again at the paint.
+        // Rows are snapshotted in `BUBBLE_MENU` at open, so rebuild them here for the repaint
+        // (`render_pin_bubble` paints `menu.rows`).
         let rows = bubble_menu_chrome_rows(
             current_media_type(),
             bubble_is_playing(),
@@ -748,10 +742,9 @@ pub(super) unsafe fn bubble_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
     }
 
     close_bubble_menu(hwnd);
-    // Every row but the taskbar's is the same row a pinned window's own menu carries, and is
-    // answered the same way there (see `shared_menu_row_press`); the rule and the switch above
-    // were answered where they were pressed, with the panel left standing.
-    // A press outside both the rows and the circle is a press that has left the menu.
+    // Remaining rows go through `shared_menu_row_press`; `ToTaskbar` is the one road overridden
+    // here (`bubble_to_taskbar` moves an already-collapsed pin). A press off all rows has left the
+    // menu (`close_bubble_menu` already put it away).
     if let Some(row) = row {
         shared_menu_row_press(
             row,
@@ -762,12 +755,13 @@ pub(super) unsafe fn bubble_menu_press(hwnd: HWND, x: i32, y: i32) -> bool {
     true
 }
 
-/// Ask what the bubble's menu is saying about the pointer, answering whether anything about it
-/// changed — which is whether the bubble owes a repaint for it.
+/// Update `BUBBLE_MENU.hover` from the screen cursor converted to window-relative px (same frame
+/// `open_bubble_menu` placed `menu.popup` in: `cursor_screen_point - window_origin`), repaint
+/// when it changed, and return whether it changed (`WM_MOUSEMOVE` ignores the bool).
 ///
-/// The pointer is read as a place on the screen and taken against the window's own box, because a
-/// pointer that has left the bubble sends it nothing more, so a wash left up under one is a mark
-/// on a hand that is gone (see `refresh_pin_menu`).
+/// While the menu holds capture (`open_bubble_menu`) moves keep arriving even outside the window;
+/// screen-cursor coordinates outside every row clear the wash so no stale hover remains
+/// (`pin_menu.rs::refresh_pin_menu` does the same from the loop).
 pub(super) unsafe fn bubble_menu_hover(hwnd: HWND) -> bool {
     let Some(cursor) = cursor_screen_point() else {
         return false;
@@ -798,62 +792,62 @@ pub(super) unsafe fn bubble_menu_hover(hwnd: HWND) -> bool {
     changed
 }
 
-/// Whether this app is asking its own pin's window down right now.
+/// True while `ask_the_pin_down` is inside `ShowWindow(SW_MINIMIZE)`, read by
+/// `the_pin_is_being_put_down`.
 ///
-/// A collapse into the taskbar minimizes the window the pin stands in, and the one message that says a
-/// window has *come back* — `WM_SIZE` with `SIZE_RESTORED` — is a message the same call can send on its
-/// way to the minimized state, since a window that was hidden is shown before it is put down. What tells
-/// the two apart is who asked, and this is the only thing that says so (see `window_proc`'s `WM_SIZE` and
-/// `ask_the_pin_down`).
+/// GOTCHA: minimizing a hidden window shows it first, so the call can deliver `WM_SIZE` /
+/// `SIZE_RESTORED` on the way down — exactly what a Shell restore sends. The flag lets
+/// `pin_lifecycle.rs::the_pin_came_back` (from `window_proc.rs` `WM_SIZE`) and
+/// `pin_film_host.rs::the_shell_brought_the_host_back` ignore this app's own ask and treat only
+/// real restores as `PinCommand::CameBack`.
 static ASKING_THE_PIN_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Ask the pin's own window down, saying that anything arriving during the ask is this app's own.
+/// Minimize `hwnd` (`ShowWindow(hwnd, SW_MINIMIZE)`) with `ASKING_THE_PIN_DOWN` set around the
+/// call, so `the_pin_is_being_put_down()` suppresses restore detection for messages it delivers.
 ///
-/// The collapse and the bubble's `To Taskbar` row both put a pin in the taskbar by minimizing the window
-/// it stands in, which is the one form of it that keeps the window's own taskbar button (see
-/// `collapse_pin_to`).
+/// Only caller: `put_the_pins_window_in_the_taskbar` (minimizes the film host owning the pin's
+/// chrome, or `pinned_window()`), which keeps the window's own taskbar button.
 unsafe fn ask_the_pin_down(hwnd: HWND) {
     ASKING_THE_PIN_DOWN.store(true, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, SW_MINIMIZE);
     ASKING_THE_PIN_DOWN.store(false, Ordering::SeqCst);
 }
 
-/// Whether the pin's window was put down by this app rather than restored by the Shell.
+/// Whether `ask_the_pin_down` is minimizing right now: tells this app's own minimize apart from a
+/// Shell restore in `pin_lifecycle.rs::the_pin_came_back` and
+/// `pin_film_host.rs::{the_shell_brought_the_host_back, the_chrome_wears_the_pins_button}`.
 pub(super) fn the_pin_is_being_put_down() -> bool {
     ASKING_THE_PIN_DOWN.load(Ordering::SeqCst)
 }
 
-/// Put a pin that stands in a window of its own away into the taskbar: the window the pin stands in is
-/// minimized, and what stands in it goes down with it.
+/// Put an own-window pin away into the taskbar: hide band siblings (`hide_pinned_siblings`), then
+/// minimize the window wearing the pin's taskbar button — the film host when
+/// `pin_film_host::the_pins_chrome_is_owned()` (its owned pin window goes down with it and a
+/// minimized pin over a host on screen would leave a film standing), else `pinned_window()`.
 ///
-/// It is the one door both roads into a taskbar take for such a pin — the minimize button and the bubble's
-/// `To Taskbar` row — because a window that wears its own taskbar button is put away by being minimized,
-/// and a window that is hidden has no button at all. Hiding it is what took the button with it: this pin is
-/// refused the stand-in that would wear one, so the pin left the screen and the taskbar together (see
-/// `hide_pinned_siblings` and `a_button_is_owed`).
+/// WHY minimize, not hide: `a_button_is_owed` returns false for `pin_is_its_own_window()`, so this
+/// pin has no stand-in to wear a taskbar button; a hidden window has no button at all. Both roads
+/// into a taskbar for such a pin (minimize button, bubble's `To Taskbar`) come here.
 ///
-/// Nothing is taken for a stand-in either: no stand-in wears this pin's button, so a picture of the pin
-/// taken for one is a picture of nothing. What *is* taken is the picture of the window that wears the
-/// button — the film host where the pin has one, and the pin's own window where it has none — because
-/// the hover of a button that is down is a still of the window and a host's own rows are the black
-/// behind its film (see `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
+/// Before hiding siblings, take the still for the button: `film_host()` when the pin has one, else
+/// the real pin window only if it is already down (`pin_lifecycle::the_pin_window_is_down`), via
+/// `pin_film_host::keep_the_pins_picture_for_the_taskbar` (stills out of date + button holds the
+/// app's own bitmap; `take_the_pins_picture` no-ops on a down window).
 unsafe fn put_the_pins_window_in_the_taskbar() {
-    // **The picture the button is to hold is taken before the pin leaves the screen**, and of the host
-    // itself: a picture of a window that has been taken off the screen is a picture of nothing, and the
-    // film in a host is composed over it rather than in its rows (see
-    // `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
+    // Take the button's still before the pin leaves the screen, of the host itself: a picture of a
+    // window already off screen is nothing, and a host's film is composed over its rows rather
+    // than in them (`pin_film_host::keep_the_pins_picture_for_the_taskbar`).
     if let Some(host) = pin_film_host::film_host() {
         unsafe { pin_film_host::keep_the_pins_picture_for_the_taskbar(host) };
     } else if pin_is_its_own_window() {
-        // **A pin whose button is its own window's, reaching here from the bubble.** The picture of that
-        // window was taken at its collapse — the last moment it was on the screen — so what this row owes
-        // is the rest of the same call: the stills told to be out of date, and the button told to hold the
-        // app's own bitmap, since a window that has been off the screen since has no composition of its
-        // own for the Shell to freeze (see `pin_film_host::keep_the_pins_picture_for_the_taskbar`).
+        // Own-window pin reaching here from the bubble (its button is its own window's): the
+        // picture was taken at collapse, the last moment it was on screen, so only the rest of the
+        // call is owed — stills told out of date and the button told to hold the app's own bitmap
+        // (`pin_film_host::keep_the_pins_picture_for_the_taskbar`).
         //
-        // **Only for a window that is already down**, which is what tells this row's two roads apart: the
-        // direct minimize has the window still on the screen here, and the Shell's own freeze of it is the
-        // picture that road has always had, so nothing is forced over it.
+        // Only for a window already down (`pin_lifecycle::the_pin_window_is_down`): the direct
+        // minimize road arrives with the window still on screen, where the Shell's own freeze is
+        // the picture it has always used, so nothing is forced over it.
         if let Some(pin) = pin_real_window::real_pin_window() {
             if pin_lifecycle::the_pin_window_is_down(pin) {
                 unsafe { pin_film_host::keep_the_pins_picture_for_the_taskbar(pin) };
@@ -862,11 +856,10 @@ unsafe fn put_the_pins_window_in_the_taskbar() {
     }
 
     hide_pinned_siblings();
-    // **A pin whose chrome is owned by its film host is put away by the host.** The host is the
-    // window the Shell's button belongs to on this road, and minimizing it hides the pin with it —
-    // the owned window goes down with its owner — while a minimized pin over a host on the screen
-    // would be a chrome gone and a film left standing on the desktop (see
-    // `pin_film_host::own_the_pin_window`).
+    // Chrome owned by the film host: minimize the host, not the pin window. The host is the window
+    // the Shell's taskbar button belongs to, and its owned pin window goes down with it; a
+    // minimized pin over a host left on screen would be chrome gone and film left on the desktop
+    // (`pin_film_host::own_the_pin_window`).
     let window = if pin_film_host::the_pins_chrome_is_owned() {
         pin_film_host::film_host().unwrap_or_else(pinned_window)
     } else {
@@ -875,16 +868,19 @@ unsafe fn put_the_pins_window_in_the_taskbar() {
     ask_the_pin_down(window);
 }
 
-/// Put the pin away into the taskbar rather than the bubble: the bubble goes, the stand-in comes
-/// up, and the pin stays collapsed until it is brought back (see `show_pin_taskbar`).
+/// Put a collapsed pin away into the taskbar: hide the bubble first, then either minimize an
+/// own-window pin (`put_the_pins_window_in_the_taskbar`; no stand-in) or fit the stand-in to the
+/// preview picture captured at collapse
+/// (`pin_taskbar_mirror::prepare_stand_in_for_taskbar_from_bubble`, using `PIN_PICTURE`) and show
+/// it (`show_pin_taskbar`). The pin stays collapsed until restored.
 ///
-/// The picture the hover is to hold is taken *before* the bubble goes, and the bubble is what it is
-/// taken from: the pin's own windows are off the screen behind a bubble, the bubble is the pin's
-/// picture of itself, and a frame taken after it would be a frame of nothing (see
-/// `keep_the_pin_for_the_taskbar` and `pin_taskbar_mirror::mirror_source`).
+/// WHY hide the bubble first: the stand-in/mirror must never adopt the bubble's square/menu-grown
+/// rect (`pin_taskbar_mirror::mirror_source` refuses a showing bubble), and the hover picture is
+/// `PIN_PICTURE` taken at collapse (`capture_pin_picture_before_collapse`), never the bubble.
 pub(super) fn bubble_to_taskbar() {
     let its_own = pin_is_its_own_window();
-    // Hide bubble first so stand-in never mirrors or adopts bubble's square/menu rect.
+    // Hide the bubble first so the stand-in/mirror never adopts its square/menu rect
+    // (`pin_taskbar_mirror::mirror_source`).
     hide_pin_bubble();
     unsafe {
         if its_own {
@@ -896,36 +892,29 @@ pub(super) fn bubble_to_taskbar() {
     }
 }
 
-/// Collapse a pinned window into the place the configuration has it put: the round bubble it
-/// leaves on the desktop, or the app's own stand-in in the taskbar (see `pin_minimize_to`).
-///
-/// This is what a minimize button and a `Pin Command → Minimize` ask for; a place chosen by
-/// what asked for it goes through `collapse_pin_to` (see `PinCommand::MinimizeTo`).
+/// Collapse the pin where `pin_minimize_to()` says: desktop bubble or taskbar stand-in.
+/// Askers: caption/audio-card Minimize and `Win`+Down (`PinCommand::Minimize` ->
+/// `pin_geometry.rs` command loop); a caller-named target uses `collapse_pin_to`/`collapse_pin_to_at`.
 pub(super) fn collapse_pin() {
     collapse_pin_to(pin_minimize_to());
 }
 
-/// Collapse a pinned window into a place of the asker's own choosing, the bubble it leaves standing
-/// on the minimize button's own box.
+/// Collapse into `target`, anchored on the minimize button's box (`collapse_pin_to_at(target, None)`).
 pub(super) fn collapse_pin_to(target: PinMinimizeTo) {
     collapse_pin_to_at(target, None);
 }
 
-/// Collapse a pinned window into a place of the asker's own choosing: the window and
-/// everything standing in it come off the screen, and a small circle takes their place — or the
-/// app is left standing in the taskbar with the pin off the screen instead.
+/// Collapse the pin into `target`. `point` (screen px) centres the bubble where the asker named a
+/// place (`To Bubble` menu row, `MinimizeToAt`) instead of the minimize button box. No-op without a
+/// pin or when already `pin.collapsed`.
 ///
-/// `point` is where the bubble is centred, in screen coordinates, where the asker named a place
-/// rather than leaving it to the layout — a right-click menu's `To Bubble` row is a press at a
-/// place the hand chose, so the bubble goes there rather than onto the minimize button the same
-/// collapse asked for by a press on a button goes to (see `collapse_pin`).
+/// A collapsed pin is still a pin: previews stay held back and its playback is parked/released by
+/// the tick's `settle_bubble_playback` under the `Preview Settings → Video|Audio → Pin Mode →
+/// Pause on Minimize` switches (`pin_lifecycle.rs::pin_pause_video`, `pin_pause_audio`).
 ///
-/// A collapsed pin is still a pin — previews are still held back until it is restored or
-/// closed, and what it is playing is held where it is by the two `Pin Mode → Pause on
-/// Minimize` switches (see `PIN_COLLAPSED` and `settle_bubble_playback`).
-///
-/// Everything but the last step is the same either way — which is why only the last step of a
-/// collapse differs between the two places (see `pin_minimize_to`).
+/// ORDER: anchor computed and `pin.collapsed = true` under one `pin_state()` guard; keyboard handed
+/// back after the guard drops; then the `unsafe` collapse road (pictures -> hide -> stand-in).
+/// Own-window pin going to `Taskbar` returns early through `put_the_pins_window_in_the_taskbar`.
 pub(super) fn collapse_pin_to_at(target: PinMinimizeTo, point: Option<(i32, i32)>) {
     let anchor = {
         let Some(mut pinned) = pin_state() else {
@@ -938,13 +927,9 @@ pub(super) fn collapse_pin_to_at(target: PinMinimizeTo, point: Option<(i32, i32)
             return;
         }
 
-        // The bubble takes the place of the button the hand went for, which is
-        // looked up in the layout of what the pin is showing — a sound's
-        // minimize is one of the two window buttons its card carries, and that
-        // question is asked while the pin still shows its card, before the
-        // collapse below takes it off it (see `pinned_minimize_box`). A place
-        // the asker named is where the hand pressed instead, and the bubble is
-        // centred on it the same way: one point is a box no wider than itself.
+        // ORDER: `pinned_minimize_box` must run before `pin.collapsed = true` — it asks
+        // `pin_lifecycle.rs::pin_shows_an_audio_card(pin)`, which requires `!pin.collapsed`. A named `point` becomes
+        // the zero-size box `(x, y, x, y)` so `bubble_box` centres the circle on it.
         let anchor = match point {
             Some((x, y)) => (x, y, x, y),
             None => pinned_minimize_box(pin),
@@ -952,8 +937,8 @@ pub(super) fn collapse_pin_to_at(target: PinMinimizeTo, point: Option<(i32, i32)
 
         pin.collapsed = true;
 
-        // A bubble has no bar and no level to be read off: the popup goes with the window it was
-        // drawn over, and a pin put back up is put back up without it.
+        // Clear `pin_chrome_layout.rs::PinVolume::{open, dragging, held}`: a bubble has no bar/volume popup, and a pin
+        // restored later must not bring the popup of the window the collapse took down.
         pin.volume.open = false;
         pin.volume.dragging = false;
         pin.volume.held = None;
@@ -961,53 +946,47 @@ pub(super) fn collapse_pin_to_at(target: PinMinimizeTo, point: Option<(i32, i32)
         anchor
     };
 
-    // A window that is being taken off the screen is not a window the user is in, and the bubble
-    // that takes its place cannot be — it is a circle standing in for a window, and it is made the
-    // way every preview is. The keyboard goes back now rather than whenever Windows notices the
-    // window has gone, so that a pin collapsed with the caret on it does not leave the caret on a
-    // window that is not there.
-    //
-    // Asked for outside the lock above because giving a focus up is a message to this app's own
-    // window procedure, and a window procedure that arrives back here while the lock is held would
-    // be a second thread waiting on it — this one, from its own loop.
+    // Hand the keyboard back now: the collapsed window is not the user's window and the bubble
+    // cannot take focus (`give_the_keyboard_back`).
+    // ORDER: must run after the `pin_state()` guard above drops — `give_the_keyboard_back` locks
+    // `PIN_STATE` itself, and `SetWindowLongPtrW`/`SetFocus` can synchronously re-enter this
+    // thread's window procedure, which also locks it (non-reentrant mutex -> deadlock).
     give_the_keyboard_back(&Win32PinWindow);
 
-    // Where the pin goes is the target it was collapsed into: the
-    // round bubble stands on the desktop where the minimize button was, and the taskbar
-    // stand-in leaves the app in the taskbar instead with the pin off the screen. Everything
-    // above is the same either way — which is why only the last step of a collapse differs.
+    // ORDER: take pictures while windows are still on screen
+    // (`pin_taskbar_mirror::keep_the_pin_for_the_taskbar` / `capture_pin_picture_before_collapse`,
+    // `pin_film_host::take_the_pins_picture`), then `hide_pinned_windows`, then raise the chosen
+    // stand-in (`pin_taskbar::show_pin_taskbar` vs `hide_pin_taskbar` + `present_pin_bubble_on` +
+    // `grab_bubble_frame`).
     unsafe {
-        // **A pin that stands in a window of its own is put away into the taskbar the way a window is put
-        // away**, which is one door both of the pin's own roads into a taskbar take (see
-        // `put_the_pins_window_in_the_taskbar`). What is past this point is the stand-in's business: the
-        // round bubble on the desktop, or the app's own window in the taskbar for a kind that has none.
+        // Own-window pin -> taskbar: minimize the window that wears the taskbar button
+        // (`put_the_pins_window_in_the_taskbar`, shared with `bubble_to_taskbar`) and return before
+        // the hide/bubble road below, which is for pins standing in the preview window.
         if pin_is_its_own_window() && target == PinMinimizeTo::Taskbar {
             put_the_pins_window_in_the_taskbar();
             return;
         }
 
         if target == PinMinimizeTo::Taskbar {
-            // The button's hover keeps the pin's own picture, and a picture of a window that has been
-            // taken off the screen is a picture of nothing: what the hover is to hold is taken while
-            // the windows it is made of are still up (see `keep_the_pin_for_the_taskbar`).
+            // ORDER: `pin_taskbar_mirror::keep_the_pin_for_the_taskbar` takes the mirror + `PIN_PICTURE` while the
+            // pin's windows are still up; after `hide_pinned_windows` there is nothing to picture.
             keep_the_pin_for_the_taskbar();
         } else if !pin_is_its_own_window() {
-            // Capture preview picture & aspect before hiding windows so bubble -> taskbar keeps it.
+            // Bubble collapse in the preview window: capture `PIN_PICTURE` before hiding so
+            // `bubble_to_taskbar` -> `pin_taskbar_mirror::prepare_stand_in_for_taskbar_from_bubble` fits the stand-in
+            // to the preview's aspect.
             pin_taskbar_mirror::capture_pin_picture_before_collapse();
         }
 
-        // **And the film host's own picture is taken on every collapse, because this is the last moment
-        // it is on the screen.** A pin put away into the bubble wears no button of the host's, and one
-        // the bubble's own row moves on to the taskbar does: its hover is a still of a window that has
-        // been off the screen since, so the frame composed here — the last one the user saw — is what
-        // that button is handed (see `pin_film_host::take_the_pins_picture`).
+        // GOTCHA: take the film host's picture on every collapse, not only for `Taskbar` — a pin
+        // moved bubble -> taskbar later wears the host's button, whose hover still is this frame
+        // (the last one on screen). `pin_film_host::take_the_pins_picture` no-ops if the host is already down.
         if let Some(host) = pin_film_host::film_host() {
             pin_film_host::take_the_pins_picture(host);
         } else if pin_is_its_own_window() {
-            // **A pin whose window wears the button has no host to be pictured**, and its own window is
-            // what the bubble's own row later puts away: a window taken off the screen then is no picture
-            // at all, so the frame composed here is the one its button is handed (see
-            // `put_the_pins_window_in_the_taskbar`).
+            // Own-window pin with no host: its window wears the button and is hidden later by
+            // `put_the_pins_window_in_the_taskbar`, whose `take_the_pins_picture` no-ops once the
+            // window is down — so take the picture here while it is still visible.
             if let Some(pin) = pin_real_window::real_pin_window() {
                 pin_film_host::take_the_pins_picture(pin);
             }
@@ -1017,63 +996,50 @@ pub(super) fn collapse_pin_to_at(target: PinMinimizeTo, point: Option<(i32, i32)
         if target == PinMinimizeTo::Taskbar {
             show_pin_taskbar();
         } else {
-            // A pin put away into the bubble is a pin on the desktop, and the button a pin on the
-            // screen was shown in is not a button for it: what the stand-in was showing is of a window
-            // that has gone, and a pin put away into the bubble is reached by the bubble rather than by
-            // the taskbar. So the two forms of it go down together with the pin, and the taskbar is
-            // left as it was before it came up (see `pin_taskbar`).
+            // Bubble target: `pin_taskbar::hide_pin_taskbar` stops the mirror registration and hides the
+            // stand-in. A pin on the desktop is reached by the bubble, not by a taskbar button.
             hide_pin_taskbar();
             present_pin_bubble_on(&Win32PinWindow, anchor);
 
-            // And the frame the bubble of a film is to show until its player is read: every player
-            // a film here is drawn by is somebody else's process and holds no frame on this side, so
-            // it is read out of the file at the second the pin's bar was showing, on a thread of its
-            // own, and the bubble goes up on the theme's face until it lands (see
-            // `grab_bubble_frame`). It is also the colour the ring is drawn in, and the picture the
-            // bubble falls back to wherever the frames read beside the player are not there (see
-            // `bubble_stream`).
+            // Grab the bubble still/fallback (`grab_bubble_frame`): acts only for `MediaType::Video`
+            // (mpv screenshot else FFmpeg read of the file at the pin's playhead) and `MediaType::Pdf`
+            // (page one via `grab_the_pages_first`); `NativeVideo` samples its frame from
+            // `CURRENT_MEDIA`. `BUBBLE_FRAME` is also the `Video` ring colour and the fallback when
+            // `bubble_stream` has no frame.
             grab_bubble_frame(bubble_box(anchor));
         }
     }
 }
 
-/// Take the frame the bubble a collapsed film leaves is to show, and leave it in the slot above.
+/// Ask for the collapsed bubble's still: clear `BUBBLE_FRAME` and `BUBBLE_FRAME_READY`, then (for
+/// `Video` / `Pdf` only) spawn a short unnamed thread that fills the slot and sets
+/// `BUBBLE_FRAME_READY`.
 ///
-/// **A film a player of somebody else's is drawing holds no frame on this side**, which is the whole
-/// of why this exists: that player draws in a window of its own and what this app has of the film is
-/// a process and a second on a bar, so the one picture a bubble can show of it is a frame read out
-/// of the file (see `grab_video_frame`). Every other kind has its picture already — a
-/// picture, a page and an engine's document are decoded or drawn by this app and the bubble samples
-/// what the pin is holding, a film the media engine plays keeps its frame in memory, and a sound is
-/// drawn as a meter rather than as a picture (see `bubble_art`).
+/// Arms: `MediaType::Video` (external player, no in-process frame) -> `screenshot_of_the_film`
+/// (mpv only) else `grab_video_frame` (FFmpeg read at `pinned_playhead`); `MediaType::Pdf` -> page
+/// one at bubble side (`grab_the_pages_first`, since `bubble_art` always reads `BUBBLE_FRAME` for
+/// `Pdf`). Other kinds return early: `bubble_art` samples `CURRENT_MEDIA` (`bubble_thumbnail`),
+/// uses its in-memory frame (`NativeVideo`) or draws a meter/mark (`Audio`, `Text`, ...).
 ///
-/// It is spawned rather than waited for because a grab is a process launch: the bubble is up before
-/// the launch has finished, and what the frame changes is the picture inside the circle rather than
-/// whether there is a bubble at all. The thread is deliberately short and unnamed — it spawns a
-/// child, waits for it under a bound, and leaves one frame in a slot (see `BUBBLE_FRAME_READY`).
-///
-/// **The pin's lock is not held across the spawn and neither is the media's.** Everything the grab
-/// needs — the kind, the file, the second the bar is showing and the size the bubble was made — is
-/// read here, one ask at a time, and what the thread is handed is the answers rather than the pin.
-///
-/// It is asked for once per collapse, and the slot is emptied before the ask rather than when the
-/// frame lands: a grab that never answers — no FFmpeg on the machine, a file it will not open —
-/// leaves a bubble with nothing in it rather than one still showing a frame of the film before this
-/// one.
+/// WHY spawned: a grab is a process launch; the bubble goes up on the theme face until it lands.
+/// CONTRACT: no lock is held across `thread::spawn` — kind, path, playhead and side are read one
+/// ask at a time and the thread receives plain values. INVARIANT: the slot is cleared before the
+/// ask, so a grab that never answers (no FFmpeg, unreadable file) leaves no frame of the previous
+/// pin. Called once per bubble collapse (`collapse_pin_to_at`).
+/// `#[cfg(test)]`: no process; the ask `(path, at, side)` goes to `NOTED_GRABS`.
 pub(super) fn grab_bubble_frame(box_: ScreenRegion) {
-    // A frame from the last collapse is a frame of another file: the slot is emptied here rather
-    // than when the frame lands, so a grab that never answers leaves a bubble with nothing in it
-    // rather than one showing the film before this one.
+    // INVARIANT: empty the slot + flag before the ask, so a grab that never answers cannot leave
+    // the previous pin's frame in the bubble.
     if let Ok(mut frame) = BUBBLE_FRAME.lock() {
         *frame = None;
     }
     BUBBLE_FRAME_READY.store(false, Ordering::Release);
 
-    // **Two kinds have a picture this side does not hold, and both are read off the file for the bubble**:
-    // a film somebody else's player is drawing, which is a frame at the second the bar was showing (see
-    // `grab_video_frame`), and a pinned page, whose picture is Chromium's window — the one kind whose
-    // band no frame of this app's ever fills (see `a_documents_media`). Every other kind's picture is in
-    // the media already, and the bubble samples it (see `bubble_thumbnail`).
+    // Only `Video` and `Pdf` are grabbed. `Video`: an external player has no in-process frame
+    // (`screenshot_of_the_film` for mpv, else `grab_video_frame`). `Pdf`: `bubble_art` always reads
+    // `BUBBLE_FRAME` for `Pdf` (in Full Mode `CURRENT_MEDIA` is `media_data::a_documents_media`'s 1x1
+    // placeholder; in Preview Mode the raster is at the pin's box), so page one is rendered fresh.
+    // Every other kind samples `CURRENT_MEDIA` (`bubble_thumbnail`) or draws a mark.
     let kind = current_media_type();
 
     if !matches!(kind, Some(MediaType::Video) | Some(MediaType::Pdf)) {
@@ -1087,9 +1053,8 @@ pub(super) fn grab_bubble_frame(box_: ScreenRegion) {
     let at = pinned_playhead().unwrap_or(0.0);
     let side = bubble_side(box_);
 
-    // **The suite starts no process at all**, and a grab is a process: what a test build answers is
-    // the ask — the film, the second and the side — and the frame is left exactly as it stands (see
-    // `mpv_ipc::deliver`, where the same rule is kept for the pipe).
+    // Test build starts no process (same rule as `mpv_ipc::deliver`): record `(path, at, side)` in
+    // `NOTED_GRABS` and return; the slot stays cleared.
     #[cfg(test)]
     if let Ok(mut noted) = NOTED_GRABS.lock() {
         noted.push((path, at, side));
@@ -1100,17 +1065,14 @@ pub(super) fn grab_bubble_frame(box_: ScreenRegion) {
 
     std::thread::spawn(move || {
         let pixels = if a_page {
-            // **A pinned page has no frame of this app's to ask a player for**: its picture is page
-            // one read out of the file (see `grab_the_pages_first`), and whatever film was playing
-            // before this pin is not it.
+            // `Pdf`: render page one from the file at bubble size (`grab_the_pages_first`); a
+            // previous film's frame is not this pin's picture.
             grab_the_pages_first(side)
         } else {
-            // **The player on screen is asked for the picture before the file is read**, where it is
-            // one that can be asked: an mpv film's frame is already decoded, so a screenshot of it
-            // costs no second decode of the film — and no FFmpeg, which is the half of this that
-            // made an mpv pin need `ffmpeg.exe` to show its own bubble (see
-            // `mpv_ipc::screenshot_to_file`). The read of the file is every other player's answer,
-            // and this one's where the screenshot did not land.
+            // `Video`: ask the live player first — `screenshot_of_the_film` answers Some only for
+            // mpv with a held IPC pipe (`VideoRoute::Mpv`, `VIDEO_PID != 0`), avoiding a second
+            // decode and an `ffmpeg` launch (`mpv_ipc::screenshot_to_file`); otherwise (ffplay,
+            // mpv without pipe, screenshot failure) read one frame from the file (`grab_video_frame`).
             screenshot_of_the_film(&path, side).or_else(|| grab_video_frame(&path, at, side))
         };
 
@@ -1124,24 +1086,20 @@ pub(super) fn grab_bubble_frame(box_: ScreenRegion) {
     });
 }
 
-/// One frame of a pinned page's first page, cut to the `side × side` square a bubble is drawn in.
+/// Render page one of the pinned document at `side × side` (then cover-cropped by `bubble_thumbnail`).
 ///
-/// **The bubble's picture of a document is not a frame of this app's**, because a pinned page has none:
-/// the pinned media carries the kind and nothing more, and Chromium's window has no frame to copy (see
-/// `a_documents_media`). So the file is read once — a page is decoded here the way a hover draws one,
-/// at the bubble's own size — and the picture the circle shows is the page it stands for. The read is a
-/// thread's, because it is a file opened and a page rendered rather than a frame in hand, and the
-/// bubble is up before it answers.
+/// `bubble_art` paints `MediaType::Pdf` only from `BUBBLE_FRAME`, never from `CURRENT_MEDIA`: in
+/// Full Mode the pinned media is `media_data::a_documents_media`'s 1x1 placeholder (Chromium covers the band);
+/// in Preview Mode its raster is at the pin's box, not bubble size. Runs on `grab_bubble_frame`'s
+/// thread; `None` if no pinned path or the reader fails.
 pub(super) fn grab_the_pages_first(side: u32) -> Option<Vec<u8>> {
     let path = pinned_path()?;
-    // The file the pin names is the document; the page in it is the cached whole PDF where an
-    // engine converted one (see `pdf_viewer::viewer_pdf_for`), which is the file Chromium has
-    // open and the only one of the two the PDF reader can read page one of.
+    // `crate::engines::pdf_viewer::viewer_pdf_for` returns the file itself for a PDF, else the cached whole PDF an engine
+    // converted (the file Chromium opens); `Windows.Data.Pdf` can only read page one of that one.
     let path = crate::engines::pdf_viewer::viewer_pdf_for(&path).unwrap_or(path);
 
-    // The reader is `Windows.Data.Pdf`, which needs an apartment of its own, and this is a thread
-    // that has none: the same call a hover's or a pin's loader takes before its first read (see
-    // `pdf_preview::initialize_apartment`).
+    // GOTCHA: `Windows.Data.Pdf` needs a COM apartment; this spawned thread has none. Same call a
+    // hover/pin loader makes before its first read (`pdf_preview::initialize_apartment`, MTA).
     pdf_preview::initialize_apartment();
 
     let (pixels, width, height) = pdf_preview::render_first_page(&path, side, side)?;
@@ -1154,15 +1112,11 @@ pub(super) fn grab_the_pages_first(side: u32) -> Option<Vec<u8>> {
     bubble_thumbnail(&media, side)
 }
 
-/// Keep a frame read beside a film's player as the picture the bubble falls back to, in place of
-/// the still the collapse grabbed.
+/// Store `pixels` (BGRA, `side × side`) in `BUBBLE_FRAME` as the bubble's fallback/still frame.
 ///
-/// **The picture a bubble falls back to is the newest frame of the film this app has**, and a pause
-/// is a newer one than the grab: a film held behind a bubble is one whose read stopped on a frame
-/// of the film at the second it stopped at, while the grab is a frame of the second the pin went
-/// down. A bubble that fell back to the grab the moment the film was let go of again would show the
-/// second the pin was collapsed at, for as long as the read it has just begun takes to land its
-/// first frame (see `bubble_stream::settle`).
+/// Called by `bubble_stream::settle` when a playing stream stops: the paused frame is newer than
+/// the collapse grab and also becomes the `Video` ring colour. Without it, letting the film go
+/// again would show the collapse second until the new read's first frame lands.
 pub(super) fn keep_bubble_frame(pixels: &[u8], side: u32) {
     if let Ok(mut frame) = BUBBLE_FRAME.lock() {
         *frame = Some(BubbleFrame {
@@ -1172,12 +1126,11 @@ pub(super) fn keep_bubble_frame(pixels: &[u8], side: u32) {
     }
 }
 
-/// The films a still has been asked for, with the second and the side it was asked at, for a test
-/// build (see `grab_bubble_frame`).
+/// `#[cfg(test)]` log of `grab_bubble_frame` asks as `(path, playhead_secs, side)` (`Video`/`Pdf`).
 #[cfg(test)]
 static NOTED_GRABS: Mutex<Vec<(PathBuf, f64, u32)>> = Mutex::new(Vec::new());
 
-/// The grabs noted so far (see `NOTED_GRABS`).
+/// Drain the grabs noted so far (see `NOTED_GRABS`).
 #[cfg(test)]
 pub(super) fn take_noted_grabs() -> Vec<(PathBuf, f64, u32)> {
     NOTED_GRABS
@@ -1186,27 +1139,21 @@ pub(super) fn take_noted_grabs() -> Vec<(PathBuf, f64, u32)> {
         .unwrap_or_default()
 }
 
-/// One frame of a film a player of somebody else's is drawing, taken for the bubble the pin
-/// collapses into: `grab_a_frame` cut to a `side × side` square — the same shape, and from the same
-/// corner, that every other bubble's picture is cut to (see `bubble_thumbnail`).
+/// FFmpeg fallback for a `Video` bubble still: one frame at `at` secs, cover-scaled + centre-cropped
+/// to `side × side` BGRA, 3 s bound (`grab_a_frame`; same cover/crop rule as `bubble_thumbnail`).
 pub(super) fn grab_video_frame(path: &Path, at: f64, side: u32) -> Option<Vec<u8>> {
     grab_a_frame(path, at, (side, side), Duration::from_secs(3))
 }
 
-/// The picture the *player* on screen has of its film, cut to the bubble's own square, where that
-/// player is one this app can ask: mpv's `screenshot-to-file`, and nothing for FFmpeg's.
+/// Ask the live mpv player for a screenshot of the current frame, cover-cropped to `side × side`
+/// BGRA; `None` unless `VIDEO_PID != 0`, `mpv_ipc::answers_properties(pid)` holds, and
+/// `video_route(path) == VideoRoute::Mpv` (ffplay has no pipe).
 ///
-/// **A film nobody on this side holds a frame of does not need a second decode to be pictured.** mpv
-/// has the decoded frame in front of it, and asking it for a screenshot is one command down the pipe
-/// it already listens on — so a bubble of an mpv film costs the player nothing and costs this app no
-/// `ffmpeg` process at all. The file is only read where nothing can be asked, which is FFmpeg's
-/// player's road (see `grab_a_frame`).
-///
-/// The screenshot is written to a file under this app's temp folder and read back as a PNG, which is
-/// the only form the pipe can hand a picture over in. The scale and the cover crop are this side's
-/// rather than the player's: mpv's screenshot is the film's own frame, and what a bubble shows is the
-/// middle of it cut to a square (see `bubble_thumbnail`, whose rule this reproduces in the same
-/// arithmetic).
+/// WHY: mpv already has the decoded frame; `screenshot-to-file` avoids a second decode and an
+/// `ffmpeg` launch. PNG is the only form the pipe hands a picture over in; it is written under
+/// `crate::engines::document_cache::temp_folder()/bubble` (`screenshot_path`), polled up to
+/// `SCREENSHOT_WAIT`, then scaled/cropped here with the same cover arithmetic as `bubble_thumbnail`
+/// (keep the two in sync).
 pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> {
     let pid = VIDEO_PID.load(Ordering::SeqCst);
     if pid == 0 || !mpv_ipc::answers_properties(pid) || video_route(path) != VideoRoute::Mpv {
@@ -1219,9 +1166,10 @@ pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> 
         return None;
     }
 
-    // The player writes the file, and it has not finished writing when the command returns: what is
-    // waited for is the file being complete rather than the line being delivered, which is the same
-    // wait `video_probe::wait_bounded` gives a child (see `SCREENSHOT_WAIT`).
+    // GOTCHA: `screenshot_to_file` sends an async command and returns before mpv writes the file:
+    // poll `fs::read` until it succeeds (deadline `SCREENSHOT_WAIT`, interval `SCREENSHOT_POLL`). A
+    // read can still catch a partial write; the PNG header + `decode_png` below reject it (bubble
+    // keeps its still) instead of retrying.
     let deadline = Instant::now() + SCREENSHOT_WAIT;
     let bytes = loop {
         if let Ok(bytes) = std::fs::read(&file) {
@@ -1234,9 +1182,8 @@ pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> 
     };
     let _ = std::fs::remove_file(&file);
 
-    // An empty file is a screenshot that has been created and not written yet, which the read above
-    // cannot tell from one that is whole: PNG's own header is the answer, and a decode of nothing is
-    // a bubble that keeps its still.
+    // GOTCHA: a newly created empty/partial file reads Ok; require the 8-byte PNG signature and
+    // let `decode_png` reject truncated bytes (both -> None -> bubble keeps its still).
     if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
@@ -1247,9 +1194,7 @@ pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> 
         return None;
     }
 
-    // Scaled to *cover* the circle rather than to fit inside it, and cropped to the middle: the same
-    // two steps `bubble_thumbnail` makes, on a picture the player handed over rather than a frame the
-    // engine delivered.
+    // Cover-scale + centre-crop, same arithmetic as `bubble_thumbnail` (keep in sync).
     let scale = (side as f32 / width as f32).max(side as f32 / height as f32);
     let scaled_width = ((width as f32 * scale).round() as u32).max(side);
     let scaled_height = ((height as f32 * scale).round() as u32).max(side);
@@ -1271,18 +1216,15 @@ pub(super) fn screenshot_of_the_film(path: &Path, side: u32) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// How long a player is given to write its screenshot, and how often the file is looked for.
-///
-/// A screenshot of a 4K film is a few megabytes written over a local file, so the wait is a bound
-/// rather than a budget: measured on mpv 0.41.0 the file is whole within 30 ms of the command
-/// landing, and a hundred times that is a player that has stopped answering (see
-/// `screenshot_of_the_film`).
+/// Screenshot file poll bound and interval (`screenshot_of_the_film`).
+/// UNIT: `SCREENSHOT_WAIT` 3 s (100x the ~30 ms measured on mpv 0.41.0 for a 4K PNG);
+/// `SCREENSHOT_POLL` 10 ms. A bound, not a budget: past it the player is treated as not answering.
 const SCREENSHOT_WAIT: Duration = Duration::from_secs(3);
 const SCREENSHOT_POLL: Duration = Duration::from_millis(10);
 
-/// Where a player's screenshot is written: a name of this app's own under the temp folder, made
-/// unique by the player it belongs to so that two pins collapsing at once cannot write over each
-/// other's picture.
+/// Screenshot file under `crate::engines::document_cache::temp_folder()/bubble`:
+/// `shot-<player_pid>-<hash>.png`, where hash is `crate::cache::StableHasher` over the lowercase
+/// path — unique per player and file.
 fn screenshot_path(path: &Path, pid: u32) -> PathBuf {
     let mut hasher = crate::cache::StableHasher::new();
     std::hash::Hash::hash(&path.to_string_lossy().to_lowercase(), &mut hasher);
@@ -1293,43 +1235,28 @@ fn screenshot_path(path: &Path, pid: u32) -> PathBuf {
         .join(format!("shot-{pid}-{stamp:016x}.png"))
 }
 
-/// One frame of a film at a second, scaled to cover `width × height` and cropped to the middle of
-/// that shape, as raw BGRA on stdout.
+/// Run FFmpeg for one frame of `path` at `at` secs, cover-scaled + centre-cropped to `width × height`
+/// as raw BGRA on stdout; `None` on spawn failure, timeout or short output.
 ///
-/// The frame is *read* rather than copied, and that is the whole of the difference between this and
-/// every other kind's picture: what a bubble shows of a film the media engine plays is the frame
-/// already in memory, where this engine's picture is on the screen and nowhere else. So the file is
-/// opened at the second named, one frame is decoded, and it comes back the shape asked for — which
-/// is a bubble's square.
+/// The external player's picture is on screen and nowhere else (the media engine keeps its frame in
+/// memory), so the file is decoded at `at`. `-pix_fmt bgra` is named explicitly because that is the
+/// preview's own frame format (no encode/decode across the process boundary).
 ///
-/// The output is raw BGRA, which is what the preview's own frame is in: a picture is not
-/// encoded and decoded again for a process boundary when the bytes are what is wanted either side
-/// of it. `-pix_fmt bgra` is asked for by name rather than left to the file, because what the file
-/// holds is a codec's own arrangement of the colour and this side wants the one the compositor
-/// reads.
+/// GOTCHA: the cover is cut in square-pixel space. `force_original_aspect_ratio=increase` alone
+/// weighs a frame in its own SAR (a 9:16-pixel film is portrait before the cover); `reset_sar=true`
+/// normalises while the scale is proportional, so one scale covers and squares and the following
+/// `crop` takes the centre. Measured on a 1080x1080 frame with SAR 9:16: `s:100x178 sar:1/1` then
+/// `s:100x100 sar:1/1`; normalising first cost a second scale.
 ///
-/// **The cover is cut in square-pixel space**, because `force_original_aspect_ratio` weighs a frame
-/// in its own space: a film whose pixel is 9:16 wide is already a portrait picture, but the cover
-/// crop would be chosen as if it were square and the middle of the film would be cut in the wrong
-/// place. `reset_sar=true` normalises the ratio only while the scale is proportional — which
-/// `force_original_aspect_ratio=increase` is — so this one scale both covers and squares, and the
-/// crop that follows takes the middle of a square-pixel picture: measured on a 1080 x 1080 frame
-/// through `sar 9:16`, `s:100x178 sar:1/1` then `s:100x100 sar:1/1`, where normalising first cost a
-/// second scale of the same frame.
+/// CONTRACT: `bound` is enforced by `video_probe::wait_bounded` (kills the child at deadline);
+/// timeout and an unreadable file both answer `None` (bubble keeps its painted face). Child is
+/// started hidden and adopted into the job object (`engine_processes::{hidden_command, adopt}`), so
+/// a crash mid-grab leaves no `ffmpeg` behind.
 ///
-/// It is bounded by the caller and it is a *bound* on the wait rather than a budget for it
-/// (`video_probe::wait_bounded`): a grab that outlasts it is a process killed rather than a thread
-/// held, and the answer is the same `None` a file FFmpeg cannot open gives — the bubble keeps the
-/// face it was painted with. The child is hidden and adopted like
-/// every other process this app starts, so a machine closed mid-grab leaves no `ffmpeg` behind.
-///
-/// **The frame is drained on a thread of its own, and the bound is what that thread is for.** A
-/// child has to write the whole of its frame before it can leave, and a pipe that nobody is
-/// reading takes only its own buffer's worth: a frame bigger than that — a bubble at a high display
-/// scale is a few tens of kilobytes, which is at or past the buffer — blocks `ffmpeg` in the middle
-/// of its write, so the wait below would expire on a grab that was never given the chance to
-/// finish. Reading as the child writes is what lets it reach the end of its one frame and exit; the
-/// answer is the first `width × height × 4` bytes of what was read.
+/// GOTCHA: stdout is drained on a reader thread before waiting. A frame larger than the pipe buffer
+/// (a bubble at high DPI is tens of KB) would block the child mid-write while `wait_bounded` waits
+/// and kills it; reading concurrently lets the child finish and exit. Answer is the first
+/// `width * height * 4` bytes.
 pub(super) fn grab_a_frame(
     path: &Path,
     at: f64,
@@ -1356,8 +1283,8 @@ pub(super) fn grab_a_frame(
         .arg("-frames:v")
         .arg("1")
         .arg("-vf")
-        // `reset_sar` rule: the cover carries the ratio, so the square is cut in square-pixel
-        // space — a film through a 9:16 pixel is portrait, its middle is not its frame's.
+        // GOTCHA: `reset_sar=true` normalises SAR while `increase` scales proportionally, so the
+        // cover and crop are computed in square-pixel space (see `grab_a_frame`).
         .arg(format!(
             "scale={width}:{height}:force_original_aspect_ratio=increase:reset_sar=true,crop={width}:{height}"
         ))
@@ -1373,9 +1300,8 @@ pub(super) fn grab_a_frame(
     let mut child = command.spawn().ok()?;
     let _ = engine_processes::adopt(child.id());
 
-    // The frame is read as the child writes it, on a thread of its own: the child cannot exit
-    // until the whole of it is out, and a pipe read only after the wait would leave the child
-    // blocked mid-write on any frame larger than the pipe's own buffer (see the note above).
+    // GOTCHA: drain stdout concurrently; waiting first would deadlock a child writing more than
+    // the pipe buffer (see `grab_a_frame`).
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         use std::io::Read;
@@ -1388,26 +1314,21 @@ pub(super) fn grab_a_frame(
     let landed = video_probe::wait_bounded(child, bound);
     let bytes = reader.join().unwrap_or_default();
 
-    // A grab that ran past its bound answered nothing, whatever the reader had taken by the time
-    // the child was killed.
+    // `landed?` first: a timed-out grab answers `None` even if the reader collected bytes before
+    // the kill.
     landed?;
     (bytes.len() >= expected).then(|| bytes[..expected].to_vec())
 }
 
-/// The box of a pinned window's minimize button, in screen coordinates: what each collapse puts its
-/// bubble on.
+/// Screen box of the pin's minimize button — the anchor `collapse_pin_to_at` centres the bubble on.
 ///
-/// The button is *found* rather than the window's corner assumed, because the two are not the same
-/// place and never were: a caption puts its buttons against its right edge in Windows' order —
-/// minimize, maximize, close — so a window's corner is the *close* button's place, and a pin with
-/// nothing to maximize carries two buttons where another carries three, which moves the minimize
-/// without moving the corner (see `pin_chrome::button_boxes`). What the buttons are laid out in is
-/// the caption strip across the top of the window (see `pinned_caption_height`).
-///
-/// A sound has no caption, and its minimize is one of the two window buttons its card carries in
-/// its top margin instead: the box a press on it is answered against, which reaches to the window's
-/// own top edge and so puts the bubble in the top-right corner where every other pin's bubble
-/// stands (see `audio_preview::control_box`).
+/// Audio card (`pin_lifecycle.rs::pin_shows_an_audio_card`): the card's Minimize window button in
+/// its top margin (`audio_preview::control_box`); its hit box reaches the window's top edge, so the
+/// bubble lands in the top-right corner. Other pins: the caption's `CaptionButton::Minimize` box
+/// from `pin_chrome::button_boxes` (strip height `pin.caption`), not the window corner — buttons are
+/// packed from the right as Close, Maximize, Minimize, so the corner is Close and a non-maximizable
+/// pin shifts Minimize right. Falls back to `pin.window_box()` when the caption is too narrow to
+/// keep Minimize.
 pub(super) fn pinned_minimize_box(pin: &PinnedPreview) -> ScreenRegion {
     let window = pin.window_box();
 
@@ -1431,9 +1352,9 @@ pub(super) fn pinned_minimize_box(pin: &PinnedPreview) -> ScreenRegion {
 
     let caption = pin.caption;
 
-    // A document's Full Mode button sits left of OpenWith and the buttons are packed from the right
-    // edge, so whether a pin carries one cannot move the minimize box below: the rightmost buttons
-    // keep their places either way.
+    // `full_mode_offered` is passed `false`: `FullMode` sits left of `OpenWith` in
+    // `caption_button_kinds` and `button_boxes` keeps a right-hand suffix, so it cannot move or
+    // drop Minimize.
     let minimize = pin_chrome::button_boxes(
         window.2 - window.0,
         caption,
@@ -1444,9 +1365,8 @@ pub(super) fn pinned_minimize_box(pin: &PinnedPreview) -> ScreenRegion {
     .into_iter()
     .find(|button| button.kind == pin_chrome::CaptionButton::Minimize);
 
-    // A caption carries a minimize only while it has room for one: a narrow one has dropped it along
-    // with everything to the left of it, and a window whose caption did not is a window whose own box
-    // is the place a bubble goes (see `pin_chrome::button_boxes`).
+    // `button_boxes` drops buttons from the left when the caption is too narrow (and returns empty
+    // at `capacity == 0`); with no Minimize the window's own box is the anchor.
     let Some(button) = minimize else {
         return window;
     };
@@ -1459,43 +1379,34 @@ pub(super) fn pinned_minimize_box(pin: &PinnedPreview) -> ScreenRegion {
     )
 }
 
-/// What asked for a window to be brought back, which is what decides whether the window is owed the
-/// front as well as its place on the screen.
+/// Why the pin is being restored; only `Pressed` also gets it the front and keyboard
+/// (`pin_model.rs::pin_take_focus` in `restore_pin`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PinRestore {
-    /// A press on the stand-in this app leaves standing for the pin while it is away: the round
-    /// bubble, or the app's own taskbar button. Both are windows of this app's that the hand has
-    /// pressed, and the window put back is the window the hand is in.
+    /// Press on the stand-in (bubble or taskbar button): the hand is in the pin's window, so
+    /// `restore_pin` gives it front + keyboard (`pin_model.rs::pin_take_focus`).
     Pressed,
-    /// The pin key, pressed over the listing the file was picked in. The user is working in the
-    /// listing, and the key picks the file rather than moving the keyboard out of it (see
-    /// `pin_bubble_pick`).
+    /// Pin key pressed while the listing holds the keyboard: restore without taking focus; the
+    /// held listing pick (`pin_bubble_pick` in `event_loop.rs`) is swapped in after the restore.
     Key,
-    /// An update named a file, and `Pin Mode → Update Preview → Move To Top` has the pin come forward
-    /// for it: a pin that is away has no window in any band to come forward, so the file the update
-    /// names is the file it comes back up on. The user is picking in the listing, so the keyboard stays
-    /// there rather than following the window up; the front is asked for after the restore, by the
-    /// update's own raise (see `bring_a_put_away_pin_back`).
+    /// `Pin Mode → Update Preview → Move To Top` update named a file: restore on it without touching
+    /// focus (the user is walking the listing); `bring_a_put_away_pin_back` asks the raise afterwards
+    /// (`raise_pinned_preview`).
     Update,
-    /// Windows brought the pin's window back, and nothing of this app's was pressed for it: a pin put
-    /// away as a window is the window minimized, and the button that restores it is the Shell's own. What
-    /// is owed is the pin's own state and what the collapse parked — never the front, which the Shell has
-    /// already decided, and never the keyboard, since the pin may not even be the window it gave it to
-    /// (see `collapse_pin_to`).
+    /// Shell restored the minimized own-window pin (`the_pin_came_back` -> `PinCommand::CameBack`):
+    /// follow with state + parked playback; no `pin_take_focus` (no foreground/focus steal).
     TheShell,
 }
 
-/// Put a collapsed pin back up: the bubble goes, the window comes back where it was, whatever
-/// stands in its media band — the player's window, the browser's — is put back with it, and what
-/// the collapse parked is started again by the tick this runs in (see `settle_bubble_playback`).
+/// Restore the collapsed pin: clear `pin.collapsed` + `bubble_run`, hide the stand-in, show the
+/// window (placed beside the bubble if `PIN_BUBBLE_CARRIED` and not from taskbar), re-place media
+/// siblings / re-show the engine page, bring the film host back and drop forced stills. Parked
+/// playback is put back by this tick's `settle_bubble_playback`. No-op unless `pin.collapsed`.
 ///
-/// A window the hand pressed its stand-in for is a window the hand is in, so it is put in front and
-/// given the keyboard with the place it comes back to (see `PinRestore::Pressed`).
+/// Only `PinRestore::Pressed` takes front + keyboard (`pin_model.rs::pin_take_focus`).
 pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
-    // Whether the pin was put away into the taskbar is read before anything is hidden, because
-    // hiding the stand-in is what takes the answer away. A pin restored from the taskbar goes
-    // back exactly where it stood: there is no bubble on the desktop to place it beside, and the
-    // pointer the button was clicked with is on the taskbar rather than on the work area.
+    // ORDER: read `pin_taskbar::pin_taskbar_is_showing()` before `pin_taskbar::hide_minimized_pin()` hides the stand-in.
+    // From the taskbar: restore at the stored box (no bubble to place beside).
     let from_taskbar = pin_taskbar_is_showing();
 
     {
@@ -1510,17 +1421,14 @@ pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
         }
 
         pin.collapsed = false;
-        // The playback goes back to being the switches' rather than the hand's: a pin up again is
-        // a window a park would be written for, and a claim carried up out of the bubble would be
-        // one the next collapse is answered with (see `pin_bubble_pause`).
+        // Clear `bubble_run` (set by `pin_playback.rs::toggle_pinned_by_key` on a bubble press): a pin up again is
+        // governed by the `Pause on Minimize` switches, not the hand's bubble claim.
         pin.bubble_run = false;
 
-        // The window goes back up where it went down while the bubble is the one the collapse
-        // left standing: a pin put back up is the window that went down, and placing it beside a
-        // bubble that has not moved would be a window that walks sideways with every collapse and
-        // restore until it runs out of screen (see `PIN_BUBBLE_CARRIED`). A bubble the hand has
-        // carried somewhere is the place the hand asked for, so the window is placed beside it the
-        // way this app places everything else (see `placed_pin_box`).
+        // GOTCHA: an unmoved bubble must not re-place the window beside itself — each
+        // collapse/restore would walk the window sideways (`PIN_BUBBLE_CARRIED` is set only by a
+        // drag, `drag_pin_bubble`). A carried bubble is the hand's chosen place, so the window is
+        // placed beside it (`placed_pin_box`).
         if !from_taskbar && PIN_BUBBLE_CARRIED.load(Ordering::Acquire) {
             if let Some(window) = placed_pin_box(pin, &DESKTOPS) {
                 pin.content = content_box_of(
@@ -1529,23 +1437,20 @@ pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
                     pin.transport_bar,
                     pin.overlay,
                     pin.caption,
-                    // The band under a card is window the pin carries rather than media the bubble
-                    // was placed for: a restore that read it back as content would hand the card the
-                    // rows of its own playlist (see `content_box_of`).
+                    // Pass the playlist band height so `pin_input.rs::content_box_of` subtracts it: the band is
+                    // window rows below the card, not content (else the card is sized to include
+                    // its own playlist rows).
                     pin_playlist::playlist_rows(pin),
                 );
-                // The box has been placed beside a bubble the hand carried rather than chosen by the
-                // wheel, so the middle a notch on it would grow about is the middle of the box it has
-                // just been given: the box the pin went down in is not the box it came back to (see
-                // `PinZoom::reseat`).
+                // Re-seat zoom on the newly placed box: a notch grows about the current box's
+                // centre, and the restore box differs from the collapse box (`PinZoom::reseat`).
                 if let Some(zoom) = pin.zoom.as_mut() {
                     zoom.reseat(pin.content);
                 }
             }
         }
-        // The carried claim is answered by every restore: the bubble is taken down right after, so a
-        // later collapse and restore must come back to `pin.content` rather than to the hidden
-        // bubble's old place (see `drag_pin_bubble`).
+        // INVARIANT: every restore clears `PIN_BUBBLE_CARRIED` (the bubble is hidden right after);
+        // otherwise a later collapse/restore would place the window beside the hidden bubble again.
         PIN_BUBBLE_CARRIED.store(false, Ordering::Release);
     }
 
@@ -1554,27 +1459,26 @@ pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
     unsafe {
         let hwnd = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
         if !hwnd.is_invalid() {
-            // A pin the hand asked for owes no band for it: this restore takes the focus below, and
-            // the window the hand is in is the window Windows activates — an activated window is
-            // already the one in front, and one that also held the topmost band would be a pin with
-            // `Always On Top` off standing over the user's work (see `band_place` and
-            // `PIN_FRONT_OWED`).
+            // `pin_lifecycle.rs::show_pinned_window` places the window in `band_place()`: topmost
+            // only when `pin_holds_the_front()` (Always On Top / `PIN_FOLLOWING_BAND`) or a held
+            // band (`PIN_BAND_HELD`, `PIN_STEP_BAND_HELD`). For `Pressed`,
+            // `pin_model.rs::pin_take_focus` below activates the window (already the front) without
+            // leaving an Always-On-Top-off pin in the topmost band over the user's work.
             show_pinned_window(hwnd);
-            // A window the hand pressed its stand-in for is a window the hand is in, so it is the one
-            // in front and the one holding the keyboard — and with `Pin Mode → Always On Top` off
-            // that is the difference between a window that comes back over what the user was working
-            // in and one that comes back underneath it: an ordinary window can be raised, but the
-            // window the hide above left in front is the one Windows activates, and an activated
-            // window stands over a raised one.
+            // `Pressed` only: `pin_model.rs::pin_take_focus` gives the window the foreground + focus. With
+            // `Always On Top` off this is what puts it over the window that was in front — an
+            // activated window outranks a merely raised one. Other restores keep the user's
+            // keyboard where it is.
             if asked_for == PinRestore::Pressed {
                 pin_take_focus(hwnd, window);
             }
         }
     }
 
-    // A document or a specimen the browser was drawing went down with the window it stood in,
-    // so it is asked for again the way a hover asks for it — and a player's window, which
-    // nothing of this app's owns, is simply put back where the media band is.
+    // Engine-drawn pages (`EngineSvg`/`EngineFont`): ask the browser again with
+    // `webview_preview::show` (the hover road). Every other kind:
+    // `pin_lifecycle.rs::place_pinned_siblings()` re-places the PDF viewer, the Video/Model sibling
+    // (`ensure_pinned_sibling_box`) and the page thumbnail registration.
     if let Some((path, _)) = pinned_media_owner() {
         let kind = CURRENT_MEDIA
             .lock()
@@ -1601,15 +1505,14 @@ pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
         }
     }
 
-    // **The film comes back with the pin.** A pin whose chrome is owned by its film host was put away
-    // by hiding that host, so a restore that only placed the windows left the band black: the host and
-    // the source the Shell draws through it are shown here, with the still the button was holding given
-    // up for the live picture a pin that is up owes its button (see `pin_film_host::bring_the_film_back`).
+    // Film host pins: collapse hid the host, so restore must show it
+    // (`pin_film_host::bring_the_film_back`: un-iconics, sets host + DWM thumbnail source visible,
+    // drops the forced still and forgets `PIN_PICTURE`).
     unsafe { pin_film_host::bring_the_film_back() };
 
-    // **And a pin whose own window wears the button is drawn live again.** The still stood for a window
-    // that is not on the screen, and a forced one would freeze the hover of a pin the user is watching —
-    // the same two things the film host's restore answers (see `pin_film_host::bring_the_film_back`).
+    // Own-window pin: its window wears the taskbar button — drop the forced still
+    // (`pin_taskbar::the_buttons_still_is_the_apps_own(pin, false)`) and the stored `PIN_PICTURE`
+    // (`pin_taskbar_mirror::forget_the_pin_picture`), or the hover stays frozen now that the window is live.
     if pin_is_its_own_window() {
         if let Some(pin) = pin_real_window::real_pin_window() {
             unsafe { pin_taskbar::the_buttons_still_is_the_apps_own(pin, false) };
@@ -1618,35 +1521,34 @@ pub(super) fn restore_pin(window: &dyn PinWindow, asked_for: PinRestore) {
     }
 }
 
-/// What the bubble a collapsed pin left has parked, if anything (see `BubblePause`).
+/// Parked playback of the collapsed pin (`pin.bubble_pause`), if any (see `BubblePause`).
 pub(super) fn pin_bubble_pause() -> Option<BubblePause> {
     let pinned = pin_state()?;
     let pin = pinned.pin()?;
     pin.bubble_pause
 }
 
-/// Write an answer about what the bubble has parked back into the pin, if there is still one.
+/// Write `pin.bubble_pause` under the pin lock; no-op without a pin.
 pub(super) fn update_pin_bubble_pause(park: Option<BubblePause>) {
     with_pin(|pin| pin.bubble_pause = park);
 }
 
-/// Keep a pin's playback in step with its bubble: hold what is playing when the pin is collapsed
-/// — each kind behind the switch of its own, a film behind the one the video's own `Pin Mode →
-/// Pause on Minimize` carries and a sound behind the audio's — and put it back the way it was
-/// when the pin comes up again.
+/// Reconcile a collapsed pin's playback with the `Pause on Minimize` switches
+/// (`Preview Settings → Video|Audio → Pin Mode`; `pin_lifecycle.rs::pin_pause_video` /
+/// `pin_pause_audio`).
 ///
-/// It runs on the tick beside the pin's own commands, and the sound's clock is half of why: a
-/// sound FFmpeg plays is timed by this app over the moment its player was started and the second
-/// of the file it was started at, both of which are the loop's own (see `audio_clock`), so a park
-/// made anywhere else would be a sound put back at the beginning of its file. The other half is
-/// that the media, the player and the engine's session are this thread's, so this is the thread
-/// the whole of it can be asked of (see `video_player`).
+/// Collapsed: if nothing is parked and `bubble_run` is false, park what plays
+/// (`bubble_playback_to_park` -> `pin.bubble_pause`). Restored: put the park back
+/// (`put_back_bubble_playback`) and clear it.
 ///
-/// The switches are read every tick rather than once at the collapse, so one thrown while the pin
-/// is a bubble is answered on the next tick: a film left running because its switch was off is
-/// held the moment the switch is turned on. The other way round is deliberately not symmetric — a
-/// park is not given back until the pin is up again, because a player started beside a bubble
-/// would be a picture on screen next to the one thing a collapse leaves there.
+/// INVARIANT: switches are re-read every tick, so turning one on while collapsed parks on the next
+/// tick; turning one off does NOT unpark — a park is released only when the pin is up again, so no
+/// player starts beside the bubble. A bubble press (`pin_playback.rs::toggle_pinned_by_key`) sets
+/// `bubble_run` and the switches stand down until restore.
+///
+/// Runs on the preview loop tick (`event_loop.rs::run_preview_window`) because `audio_started` /
+/// `audio_start_offset` (the FFmpeg sound clock, `audio_engine.rs::audio_clock`), `CURRENT_MEDIA` and the
+/// `video_player` session belong to that thread.
 pub(super) fn settle_bubble_playback(
     audio_started: &mut Option<Instant>,
     audio_start_offset: &mut f64,
@@ -1663,11 +1565,8 @@ pub(super) fn settle_bubble_playback(
     };
 
     if collapsed {
-        // What the switches parked is not theirs to hold a second time: a press on the bubble
-        // gave it back, and the pin is down because a *hold* is a thing the user asked for rather
-        // than a park the collapse made. The switches read the other way round too — one thrown
-        // while the pin is a bubble is answered on the next tick — so the claim is written down
-        // where the park was and stands until the pin is up again (see `toggle_pinned_by_key`).
+        // Already parked or claimed by a bubble press (`bubble_run`): do not re-park — the hand
+        // asked for this state, so the switches stand down until restore (`pin_playback.rs::toggle_pinned_by_key`).
         if parked.is_some() || taken_over {
             return;
         }
@@ -1681,8 +1580,9 @@ pub(super) fn settle_bubble_playback(
     }
 }
 
-/// What the bubble owes the media on screen, if anything: what is playing, behind the switch that
-/// kind answers to, and what it takes to put it back (see `BubblePause`).
+/// Park the playing media behind its kind's `Pause on Minimize` switch; `None` if nothing plays or
+/// the switch is off. `Video` -> `BubblePause::Player(playhead)`, `NativeVideo` -> `Engine`; `Audio`
+/// ffplay -> `Player(secs)` after killing the process, engine -> `Engine` after `set_paused(true)`.
 pub(super) fn bubble_playback_to_park(
     audio_started: &mut Option<Instant>,
     audio_start_offset: &mut f64,
@@ -1693,9 +1593,8 @@ pub(super) fn bubble_playback_to_park(
         MediaType::NativeVideo | MediaType::Video if pin_pause_video() => {
             let (path, content, transport, _) = pinned_playback_state()?;
 
-            // What is not playing is not parked: a video the bar was used to pause before the
-            // pin was collapsed is one a restore has nothing to put back, and the second it is
-            // held at is the bar's business rather than the bubble's.
+            // Not playing -> nothing to park: a film paused from the bar before collapse keeps its
+            // own `transport.paused_at`; restore must not resume it.
             if !pin_is_playing(&transport) {
                 return None;
             }
@@ -1709,11 +1608,10 @@ pub(super) fn bubble_playback_to_park(
             })
         }
         MediaType::Audio if pin_pause_audio() => {
-            // A sound FFmpeg plays is a process, and a process is parked by being ended: where it
-            // had got to is read before it goes, because the clock that measures it goes with it,
-            // and the player that takes its place is begun at that second (see
-            // `put_back_bubble_playback`). A sound the engine Windows has is held where it
-            // stands, the way a video is.
+            // Audio ffplay route: `CURRENT_MEDIA.video_process.is_some()`. Park = kill the player
+            // (`kill_player_process`) and record the clock second first (`audio_engine.rs::audio_clock`), because
+            // the clock dies with the player; restore starts a new player at that second
+            // (`put_back_bubble_playback`). Engine route below: `set_paused(true)`.
             let playing = CURRENT_MEDIA
                 .lock()
                 .ok()
@@ -1722,9 +1620,8 @@ pub(super) fn bubble_playback_to_park(
 
             if playing {
                 let (path, _) = pinned_media_owner()?;
-                // Nothing to do about a hold here: a sound a key has paused has no player to
-                // park, and a restore that parks nothing is a restore that changes nothing
-                // (see `toggle_pinned_audio`).
+                // No paused check needed: a key-paused ffplay sound was killed by
+                // `pin_playback.rs::toggle_pinned_audio`, so `video_process` is `None` and `playing` is false.
                 let played = audio_clock(&path, *audio_started, *audio_start_offset, None)
                     .0
                     .unwrap_or(0.0);
@@ -1734,17 +1631,15 @@ pub(super) fn bubble_playback_to_park(
                         kill_player_process(media);
                     }
                 }
-                // The clock the card is drawn from is taken down with the player: seconds that
-                // went on moving under a bubble would be a card claiming a sound is playing, and
-                // the park is what put this one where it is (see `audio_clock`).
+                // Stop the app clock (`*audio_started = None`) with the player: left set,
+                // `audio_engine.rs::audio_clock` keeps advancing and the card would read as playing under the bubble.
                 *audio_started = None;
 
                 Some(BubblePause::Player(played))
             } else if video_player::is_playing() && !video_player::is_paused() {
-                // What is not going is not parked, which is the same rule the sound's own key
-                // reads by: a sound the engine is already holding is one a restore must put back
-                // the way it found it, and a park of it would be a sound played again by the
-                // press that brought its window back (see `toggle_pinned_audio`).
+                // Engine already paused -> do not park (`BubblePause::Engine` on restore would
+                // resume a sound the user paused); same rule `pin_playback.rs::toggle_pinned_audio`
+                // reads via `audio_engine.rs::a_sound_that_is_held`.
                 video_player::set_paused(true);
 
                 Some(BubblePause::Engine)
@@ -1756,14 +1651,13 @@ pub(super) fn bubble_playback_to_park(
     }
 }
 
-/// Put back what the bubble parked, in the way the engine that parked it answers to.
+/// Undo `bubble_playback_to_park`: resume what the park held, matched on current media kind + park.
 ///
-/// A video goes back through the transport, which is where a pause of this app's is kept: the
-/// media engine is told to go on and the second the bar was held at is cleared, and a player
-/// FFmpeg's is begun again at that second (see `toggle_pinned_playback`). A sound the engine
-/// Windows has is simply told to go on; one FFmpeg plays is begun again at the second the park
-/// wrote down, with the clock the card is drawn from set to it, so the card goes on from where
-/// the sound was rather than from the beginning of the file or from the moment the pin returned.
+/// Video (`Video`/`NativeVideo`): if `!pin_is_playing(&transport)`, `pin_playback.rs::toggle_pinned_playback` tells
+/// the engine to resume (`set_paused(false)` + `released`) or the player to go on (mpv pipe / ffplay
+/// key, relaunch fallback). Audio `Engine`: `video_player::set_paused(false)`. Audio `Player(from)`:
+/// `audio_engine.rs::start_audio_playback(&path, media, from)` and arm `audio_started`/`audio_start_offset` so the
+/// card clock resumes at `from`, not 0 or the restore instant.
 pub(super) fn put_back_bubble_playback(
     park: BubblePause,
     audio_started: &mut Option<Instant>,
@@ -1795,35 +1689,18 @@ pub(super) fn put_back_bubble_playback(
     }
 }
 
-/// Where a collapsed pin's window goes back up when its bubble is clicked: the box a preview of the
-/// pin would have been given at the bubble, which is the placement the tray's `Placement → Position`
-/// setting asks for and is made by the same algorithm every hover's preview is placed by
-/// (`compute_mouse_layout`).
+/// Box for the restored pin's window: `layout.rs::compute_mouse_layout` at the bubble's centre (else the
+/// cursor), sized to `pin.window_box()` (media + caption + transport + playlist band), on the
+/// display at that anchor (`displays.rs::display_at`) and clamped to its work area keeping the window's own
+/// size (a too-big window sits at the work-area edge rather than shrinking).
 ///
-/// The bubble's own place is what is handed over as the pointer's — the hand that clicked it was
-/// there — so what comes out is where a preview of this pin would have gone at that point.
+/// `HoverPlacement`: `orig_dims` = window size, `preview_scale = Percent(100)`, `avoid = None` (a
+/// bubble is on no filename, so only `POINTER_STANDOFF_PIXELS` clearance applies), `follow_cursor`
+/// from `CONFIG`. Returns `None` when `pin.restore.is_some()` (maximized pin: not re-placed, it goes
+/// back exactly as it went down) or when no anchor/layout exists.
 ///
-/// What is placed is the pin's *window* — the media box with the caption above it and the transport
-/// bar below — rather than the media alone, so the display's room has to hold the whole of it.
-///
-/// A position mode decides *where* a window goes, so the box it keeps is the box it has: the
-/// placement is asked for the size the window already is, the media is not measured again the way a
-/// hover measures it, and a window the room has no space for keeps its own size against the room's
-/// edge rather than being shrunk into a corner of it.
-///
-/// A pin collapsed while it was maximized is the one box that is not placed at all: it is a window
-/// the user has already settled, and placing it again would be the app moving a window the user put
-/// there. It goes back exactly as it went down (see `pin_restore_box`).
-///
-/// A hover's placement steps around the name the file is listed under (see `avoiding_text`); a
-/// bubble is on no name, so the pointer's own standoff is the whole of the clearance.
-///
-/// The display arrives as an argument, and that is the second of the two functions in this file
-/// that could not be tested because it worked the display out for itself. Where a box goes back
-/// up is a decision about the machine it is going up on, and the one that matters is which
-/// display that is: a bubble left at the right-hand edge of a display the second monitor begins
-/// beside must come back up on the second, or it comes back up under the edge of the first and
-/// off the bottom of the desktop.
+/// `displays` is a parameter so tests drive it with `displays.rs::RecordedDisplays`; the anchor's
+/// display is the one the window must land on (e.g. a bubble at a monitor edge).
 pub(super) fn placed_pin_box(pin: &PinnedPreview, displays: &dyn Displays) -> Option<ScreenRegion> {
     if pin.restore.is_some() {
         return None;
@@ -1866,8 +1743,10 @@ pub(super) fn placed_pin_box(pin: &PinnedPreview, displays: &dyn Displays) -> Op
     Some((x, y, x + width, y + height))
 }
 
-/// The middle of the round bubble a collapsed pin left, while one is up: the place a restore is
-/// placed at, since what clicked the bubble was a hand on the bubble (see `placed_pin_box`).
+/// Centre of the bubble window while one is up (`PIN_BUBBLE_HWND != 0` and `window_origin` Ok);
+/// `None` otherwise. Caller: `placed_pin_box`.
+/// GOTCHA: `window_origin` is the whole window rect — while the menu is open the window is grown
+/// to hold the panel (`open_bubble_menu`), so this is the circle's centre only with the menu closed.
 pub(super) fn pin_bubble_centre() -> Option<(i32, i32)> {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -1878,8 +1757,9 @@ pub(super) fn pin_bubble_centre() -> Option<(i32, i32)> {
     Some((left + width / 2, top + height / 2))
 }
 
-/// Take a pinned window and everything of somebody else's that stands in it off the screen:
-/// what a collapse leaves behind, and what a pin that ends leaves to the ordinary take-down.
+/// Hide the pin's preview window, its real window, owned popups and band siblings
+/// (`hide_pinned_siblings`). Callers: `collapse_pin_to_at`, `pin_lifecycle.rs::hide_pin_windows`
+/// (pin teardown). Does NOT hide the bubble/taskbar stand-ins (`hide_minimized_pin` does).
 pub(super) unsafe fn hide_pinned_windows() {
     pin_lifecycle::cancel_deferred_preview_hide();
     let hwnd = HWND(PREVIEW_HWND.load(Ordering::SeqCst) as *mut _);
@@ -1887,16 +1767,16 @@ pub(super) unsafe fn hide_pinned_windows() {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 
-    // A pin standing in a window of its own goes down with the preview's: it is the pin's other
-    // window, and one left on the screen is a picture of a pin that has been put away.
+    // A pin standing in its own window (`pin_is_its_own_window`) has a second top-level window:
+    // `pin_real_window::hide_real_pin_window` hides it too (kept, not destroyed), or it stays on
+    // screen after the pin is put away.
     pin_real_window::hide_real_pin_window();
 
-    // **And the caption's popup, which is the one strip no parent takes down with it.** The strips
-    // the chrome rides in are children of the pin's window and go off the screen with its
-    // visibility; the caption over a page the Shell composes into the pin is a window of the
-    // desktop's, owned by the pin's (see `the_caption_popup_at`), and an owner going hidden hides
-    // nothing it owns. Left to the paint road it stands there until the next pin paints — a title
-    // bar over a window nobody can see, and one that takes no press.
+    // GOTCHA: caption popup, tooltip popup and info panel are top-level windows owned by the pin's
+    // window (`the_caption_popup_at`, `the_tooltip_popup_at`, `pin_info_panel`), not children of it;
+    // Win32 does not hide owned windows when the owner hides, so each is hidden explicitly here.
+    // Child strips go off screen with the pin's visibility; left to the paint road these stand
+    // until the next pin paints.
     pin_chrome_strips::hide_the_caption_popup();
     pin_chrome_strips::hide_the_tooltip_popup();
     pin_info_panel::hide();
@@ -1904,33 +1784,36 @@ pub(super) unsafe fn hide_pinned_windows() {
     hide_pinned_siblings();
 }
 
-/// Hide what stands *in* a pin's band — the player's own window over a film, the browser's over a page —
-/// and leave the windows the pin itself stands in alone.
+/// Hide what stands in a pin's band — the external player's window over a film, the film host that
+/// draws a hosted film, the browser window over a page (`webview_preview`) — but not the preview
+/// window or the real pin window; callers hide or minimize those themselves.
 ///
-/// It is the whole of what a pin put away **as a window** owes: the window it stands in is the one
-/// Windows minimizes, and a hidden window is a window whose taskbar button has gone, so the pin would
-/// be gone from the screen and the taskbar together (see `collapse_pin_to`).
+/// Callers: `hide_pinned_windows` and `put_the_pins_window_in_the_taskbar`. On the latter, the
+/// window the pin stands in is the one minimized and it keeps the taskbar button; a hidden window
+/// has none, so hiding that window too would lose the pin from screen and taskbar (`collapse_pin_to`).
 pub(super) unsafe fn hide_pinned_siblings() {
     let video = VIDEO_HWND.load(Ordering::SeqCst);
     if video != 0 {
         let _ = ShowWindow(HWND(video as *mut _), SW_HIDE);
     }
 
-    // **The film host goes down with the pin it belongs to.** Nothing else takes it down: it is a
-    // window of the desktop's that owns the chrome, so it has no parent to go with (see
-    // `pin_film_host`).
+    // GOTCHA: the film host is a top-level desktop window that owns the pin's chrome, so hiding the
+    // pin's window does not hide it; `pin_film_host::the_pins_chrome_is_owned` tests for it, and
+    // the hide also takes `pin_film_thumbnail`'s source invisible (`set_the_pin_film_host_visible`).
     if pin_film_host::the_pins_chrome_is_owned() {
         unsafe { pin_film_host::set_the_pin_film_host_visible(false) };
     }
 
-    // The cached handle alone is not the player: it is stale where the window was recreated and
-    // zero where it was never found, and mpv may hold more than one window — so every visible
-    // window of the player's process goes too, or a collapse leaves a chrome-less film on screen.
+    // `VIDEO_HWND` alone is not the player: it can be stale (ffplay/mpv recreating its window;
+    // `ffplay_window.rs::try_apply_noactivate_style` clears it) or 0 when never found, and a player
+    // process can have more than one visible window. Hide every visible window of `VIDEO_PID` too, or
+    // a collapse leaves a chrome-less film on screen.
     //
-    // **A film the Shell is drawing through a thumbnail is not one of those.** Its window is a
-    // window of the desktop's, so this enumeration would hide it with a synchronous `ShowWindow` on
-    // mpv's thread from this one — and it has already gone with the host, which was taken off the
-    // screen above and takes the picture with it (see `pin_film_thumbnail`).
+    // GOTCHA: skip a film the Shell draws through a thumbnail
+    // (`the_pinned_player_was_begun_in_the_host`): its source is a top-level window of the player's
+    // process, so `EnumWindows` + cross-thread `ShowWindow` would send a synchronous hide to the
+    // player's thread; the host hidden above already hid the source with it (`pin_film_host` ->
+    // `pin_film_thumbnail::set_the_source_visible`).
     let pid = VIDEO_PID.load(Ordering::SeqCst);
     let drawn_by_the_shell = pin_film_host::the_pinned_player_was_begun_in_the_host();
     if pid != 0 && !drawn_by_the_shell {
@@ -1941,12 +1824,14 @@ pub(super) unsafe fn hide_pinned_siblings() {
         webview_preview::hide();
     }
 
-    // The Shell's registration of the page goes with the window it drew: a pin put away, or one swapping a
-    // page for a picture, is a pin whose band nothing of a page stands in (see `pin_page_thumbnail`).
+    // Drop the page's DWM thumbnail registration after hiding its source: a standing registration
+    // over an empty band is a black rectangle (same reason as `pin_swap::take_down_pinned_media`;
+    // see `pin_page_thumbnail::forget_the_page_thumbnail_because`).
     pin_page_thumbnail::forget_the_page_thumbnail_because("the pin's siblings went down");
 }
 
-/// Hide every visible window belonging to `pid`: what `hide_pinned_windows` enumerates with.
+/// `EnumWindows` callback for `hide_pinned_siblings`: hide `hwnd` (`SW_HIDE`) when it belongs to
+/// `pid` (`lparam`) and `IsWindowVisible`; returns `BOOL(1)` to continue enumeration.
 unsafe extern "system" fn hide_player_windows_callback(
     hwnd: HWND,
     lparam: LPARAM,
@@ -1960,8 +1845,12 @@ unsafe extern "system" fn hide_player_windows_callback(
     windows::Win32::Foundation::BOOL(1)
 }
 
-/// Destroy the round bubble HWND and clear all bubble state (menu, frame, drag).
-/// Closes the `CreateWindowExW` lifecycle asymmetry on teardown/shutdown.
+/// Destroy the live bubble HWND and any retired one, and clear bubble state (menu, frame, ready
+/// flag, drag, moved/carried latches); returns whether the live HWND was destroyed.
+///
+/// CONTRACT: `false` when no live bubble existed or `DestroyWindow` failed. Pairs `CreateWindowExW`
+/// in `pin_bubble_window` with `DestroyWindow` so loop exit/teardown leaks no HWND.
+/// XREF: test `src/ui/preview_window/pin_window/tests.rs::bubble_lifecycle_maintains_create_destroy_parity_through_pin_window`.
 pub(super) fn destroy_pin_bubble() -> bool {
     if let Ok(mut menu) = BUBBLE_MENU.lock() {
         *menu = None;
@@ -1980,8 +1869,8 @@ pub(super) fn destroy_pin_bubble() -> bool {
     if retired != 0 {
         forget_layered_surface(retired);
         if unsafe { IsWindow(HWND(retired as *mut _)) }.as_bool() {
-            // The window the last pin's end retired, for a process about to exit: put it away with the
-            // bubble this exit found, or instead of one there is none of.
+            // Destroy the retired HWND too (kept only while hidden; normally 0, see
+            // `RETIRED_BUBBLE_HWND`) so loop exit leaks no bubble window.
             let _ = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(retired as *mut _))
             };
@@ -2000,23 +1889,25 @@ pub(super) fn destroy_pin_bubble() -> bool {
     }
 }
 
-/// Route bubble teardown through the `PinWindow` seam (testable without Win32 HWNDs).
+/// Bubble teardown seam: hide then destroy through `PinWindow` (idempotent).
+/// Test: `src/ui/preview_window/pin_window/tests.rs::bubble_lifecycle_maintains_create_destroy_parity_through_pin_window`.
 #[allow(dead_code)]
 pub(super) fn teardown_pin_bubble_on(window: &dyn PinWindow) {
     window.hide_pin_bubble();
     window.destroy_pin_bubble();
 }
 
-/// Route bubble collapse presentation through the `PinWindow` seam.
+/// Collapse presentation seam: call `PinWindow::show_pin_bubble(anchor)` (production passes
+/// `&Win32PinWindow` from `collapse_pin_to_at`; tests pass a recorder).
 #[allow(dead_code)]
 pub(super) fn present_pin_bubble_on(window: &dyn PinWindow, anchor: ScreenRegion) {
     window.show_pin_bubble(anchor);
 }
 
-/// Take the round bubble down, if one is up.
+/// Hide the bubble without destroying it (the HWND stays for reuse), if one exists.
 pub(super) fn hide_pin_bubble() {
-    // No bubble carries a menu: a pin put back up or taken down has no menu for one to be shown
-    // in, and the next bubble starts without one.
+    // INVARIANT: a hidden bubble carries no menu; clear `BUBBLE_MENU` before hiding so the next
+    // show starts without one.
     if let Ok(mut menu) = BUBBLE_MENU.lock() {
         *menu = None;
     }
@@ -2030,20 +1921,18 @@ pub(super) fn hide_pin_bubble() {
     }
 }
 
-/// Put the round bubble up, created the first time a pin is collapsed.
+/// Show (creating on first use) the round bubble centered on `anchor` — normally the minimize
+/// button's own box (`pinned_minimize_box`), so a collapse always lands on the same square rather
+/// than wherever the hand last dragged the bubble.
 ///
-/// It is put *on the box it is given*, centered on it: that box is the minimize button's own (see
-/// `pinned_minimize_box`), so the circle a collapse leaves stands where the button that collapsed
-/// the window stood, every time — a collapse is the same gesture twice and lands in the same place
-/// twice, and where the hand last left a bubble is not a place the next collapse would be expected
-/// to go. It is painted before it is shown, for the reason every other layered window of this app's
-/// is: what one shows between two paints is the surface it already has.
+/// ORDER: clear `PIN_BUBBLE_CARRIED` and `BUBBLE_MENU`, place, paint (`render_pin_bubble`), then
+/// show; a layered window shows its old surface between paints if shown before it is painted.
 pub(super) unsafe fn show_pin_bubble(anchor: ScreenRegion) {
-    // A bubble that goes up is one the hand has not carried anywhere yet: a restore from it puts
-    // the window back where the collapse left it (see `restore_pin`).
+    // Fresh bubble is uncarried: `restore_pin` puts the pin back at its pre-collapse box unless
+    // `PIN_BUBBLE_CARRIED` says the hand dragged the bubble.
     PIN_BUBBLE_CARRIED.store(false, Ordering::Release);
 
-    // A bubble that goes up goes up without a menu, whatever the one before it held.
+    // Menu never survives a show: clear whatever the previous bubble held.
     if let Ok(mut menu) = BUBBLE_MENU.lock() {
         *menu = None;
     }
@@ -2071,13 +1960,14 @@ pub(super) unsafe fn show_pin_bubble(anchor: ScreenRegion) {
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 }
 
-/// The box the round bubble a collapsed pin leaves stands in: the square that takes the place of
-/// the button the hand went for, on the display that button is on, clamped to that display's own
-/// work area so that a bubble at an edge comes back up inside it (see `show_pin_bubble`).
+/// Box of a collapsed pin's round bubble: a `side x side` square centered on `anchor` (normally
+/// the minimize button's box, `pinned_minimize_box`), `side = logical_px(dpi_at(anchor.0,
+/// anchor.1), PIN_BUBBLE_PIXELS).max(16)`, clamped by `clamp_pinned_box` (allows past the
+/// work-area top; keeps up to `PIN_KEEP_ON_SCREEN_PIXELS` on screen).
 ///
-/// It is one function rather than a computation inside the window's own placement because the
-/// frame a film's player is decoded into is cut to the very same square: a box that disagreed with
-/// the bubble's would be a picture whose edges the ring does not reach (see `bubble_stream`).
+/// One function because `show_pin_bubble` places the bubble here and `collapse_pin_to_at` passes
+/// the same box to `grab_bubble_frame`; `bubble_side`/`bubble_box_of` recompute the same side from
+/// the window origin for streamed frames (`bubble_stream`) — keep the formulas in sync.
 pub(super) fn bubble_box(anchor: ScreenRegion) -> ScreenRegion {
     let dpi = dpi_at(anchor.0, anchor.1);
     let side = logical_px(dpi, PIN_BUBBLE_PIXELS).max(16);
@@ -2089,28 +1979,26 @@ pub(super) fn bubble_box(anchor: ScreenRegion) -> ScreenRegion {
     (clamped.0, clamped.1, clamped.0 + side, clamped.1 + side)
 }
 
-/// The side a bubble is drawn at on the display `box_` stands on: the circle's own, whatever the
-/// square it is painted in.
+/// Circle side in physical px for the display point `(box_.0, box_.1)`:
+/// `logical_px(dpi_at(box_.0, box_.1), PIN_BUBBLE_PIXELS).max(16)`.
 ///
-/// It is one function because two things are made at that size — the still a bubble is ringed in and
-/// falls back to, and the frames a film's player is decoded beside (see `grab_bubble_frame` and
-/// `bubble_stream`) — and a pair of them that disagreed would be a picture of one size painted into a
-/// circle of another.
+/// Shared by the collapse still (`grab_bubble_frame`) and streamed film frames (`bubble_stream`) so
+/// the picture matches the circle; `render_pin_bubble`/`bubble_box`/`bubble_box_of` use the same
+/// formula (the paint clamps it to the window with `.min(width).min(height).max(1)`) — keep in sync.
 pub(super) fn bubble_side(box_: ScreenRegion) -> u32 {
     logical_px(dpi_at(box_.0, box_.1), PIN_BUBBLE_PIXELS).max(16) as u32
 }
 
-/// The box the bubble's own window is standing in, where one is **up**: the square the circle is
-/// painted in.
+/// Box (screen px) the bubble window is standing in while it is up: `(left, top, left + side,
+/// top + side)` from the window origin and DPI; `None` when the handle is 0, the window is hidden,
+/// or it is iconic (minimized).
 ///
-/// It is read off the window rather than remembered, because a bubble the hand has carried is a
-/// bubble standing somewhere else — and the frames read beside a film have to follow it (see
-/// `bubble_stream`).
-/// **The circle's own side and not the window's height**, because the window grows downwards while
-/// its menu is up (see `open_bubble_menu`).
+/// Read off the live window rather than remembered, so streamed film frames follow a dragged bubble
+/// (`bubble_stream::settle` gets `bubble_box_on_screen()` each tick).
 ///
-/// **A bubble that is not on screen has no box**, which is the whole of what a pin put away into the
-/// taskbar is: what a stream would do with the box it still has is decode a film for a circle nobody
+/// GOTCHA: returns the circle's square (side from `PIN_BUBBLE_PIXELS` at the window's DPI), never the
+/// window's height — the window is taller while its menu is open (`open_bubble_menu`, clamped on
+/// screen). A bubble not on screen has no box: a stream must not decode a film for a circle nobody
 /// is looking at.
 pub(super) fn bubble_box_on_screen() -> Option<ScreenRegion> {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
@@ -2126,20 +2014,22 @@ pub(super) fn bubble_box_on_screen() -> Option<ScreenRegion> {
     bubble_box_of(hwnd)
 }
 
-/// The box the circle of `hwnd` is standing in (see `bubble_box_on_screen`).
+/// Circle square `(left, top, left + side, top + side)` for `hwnd`: origin from `window_origin`,
+/// `side = logical_px(dpi_at(left, top), PIN_BUBBLE_PIXELS).max(16)` (same formula as `bubble_side`).
 fn bubble_box_of(hwnd: HWND) -> Option<ScreenRegion> {
     let (x, y, ..) = window_origin(hwnd)?;
     let side = logical_px(dpi_at(x, y), PIN_BUBBLE_PIXELS).max(16);
     Some((x, y, x + side, y + side))
 }
 
-/// On the screen as a bubble, where it is: the window the pin is standing in while it is put away
-/// into the round bubble, or nothing while no bubble is up.
+/// The bubble HWND while it is on screen as a bubble: nonzero handle and `IsWindowVisible`, else
+/// `None`.
 ///
-/// The question is the mirror's rather than the pin's — what a taskbar hover is a picture of — and
-/// it is asked of the same two facts `bubble_box_on_screen` is: a handle that was never made is not
-/// a window, and a bubble that is hidden is not on the screen to be mirrored (see
-/// `pin_taskbar_mirror`).
+/// NOTE: does not check `IsIconic` (unlike `bubble_box_on_screen`): a Shell-minimized bubble is
+/// still visible and returns `Some` (`bubble_is_minimized`). Used by
+/// `pin_taskbar_mirror::mirror_source` (a bubble on screen is not a mirror source) and
+/// `pin_taskbar::a_button_is_owed` (`showing_bubble_window().is_none()` means a taskbar stand-in is
+/// owed). A hidden bubble or never-made handle is `None`.
 pub(super) fn showing_bubble_window() -> Option<HWND> {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -2150,10 +2040,9 @@ pub(super) fn showing_bubble_window() -> Option<HWND> {
     unsafe { IsWindowVisible(hwnd).as_bool().then_some(hwnd) }
 }
 
-/// Whether the round bubble a collapsed pin left is a window the Shell has minimized with the
-/// desktop — `Win`+`D`, or the taskbar's own minimize on its button. It is still visible and it is
-/// iconic, which is the one form of it that owes the taskbar a button (see
-/// `pin_taskbar::a_button_is_owed` and `keep_the_stand_in_up`).
+/// Whether the collapsed pin's bubble is visible and iconic: the Shell minimized it (`Win`+`D` or
+/// the taskbar button's minimize). While true `pin_taskbar::a_button_is_owed` returns true, so the
+/// taskbar stand-in supplies the button (`keep_the_stand_in_up`).
 pub(super) fn bubble_is_minimized() -> bool {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd == 0 {
@@ -2164,18 +2053,18 @@ pub(super) fn bubble_is_minimized() -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && IsIconic(hwnd).as_bool() }
 }
 
-/// The bubble window a pin's end hid after withdrawing the published handle (see
-/// `pin_window::end_pin`): kept for the next bubble to reuse while it is still a window, and
-/// destroyed with the rest when the preview loop exits.
+/// Slot for a bubble HWND retired while hidden by `retire_the_bubble_window(true)`:
+/// `pin_bubble_window` reuses it while `IsWindow`, and `destroy_pin_bubble` destroys it. No current
+/// caller passes `true` (`pin_window.rs::end_pin` Watchdog arm passes `false`), so normally 0.
 static RETIRED_BUBBLE_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Withdraw the published bubble handle for a pin that has ended, keeping the window itself for
-/// reuse where it was hidden by the road that owns it.
+/// Withdraw the published bubble handle (`PIN_BUBBLE_HWND` -> 0) when a pin has ended.
 ///
-/// A bubble the watchdog's own thread hides asynchronously is not kept: its hide may still be in
-/// flight when the next bubble shows, and a hide landing on a reused window would put the new bubble
-/// away. Only a handle that is still a window is kept — a test's stand-in or a dead handle is simply
-/// forgotten.
+/// `hidden = true` stores a still-`IsWindow` handle in `RETIRED_BUBBLE_HWND` for reuse (caller
+/// asserts the hide already ran synchronously). `hidden = false` (the one production call:
+/// `pin_window.rs::end_pin` Watchdog arm) drops it, because the async `hide_this_bubble_window`
+/// thread may still be in flight and a late hide on a reused HWND would hide the new bubble. Dead
+/// handles / test stand-ins are forgotten.
 pub(super) fn retire_the_bubble_window(hidden: bool) {
     let hwnd = PIN_BUBBLE_HWND.swap(0, Ordering::SeqCst);
     if hidden && hwnd != 0 && unsafe { IsWindow(HWND(hwnd as *mut _)) }.as_bool() {
@@ -2183,8 +2072,9 @@ pub(super) fn retire_the_bubble_window(hidden: bool) {
     }
 }
 
-/// Hide the bubble window a watchdog's end is leaving, without the published handle: the hide runs
-/// on a thread of its own after the handle was withdrawn (see `retire_the_bubble_window`).
+/// Hide a bubble HWND captured before `PIN_BUBBLE_HWND` was withdrawn, for the watchdog end: called
+/// on a spawned thread because the preview loop thread is not answering (`pin_window.rs::end_pin`
+/// Watchdog arm). Clears `BUBBLE_MENU`, then `ShowWindow(..., SW_HIDE)` when `hwnd != 0`.
 pub(super) fn hide_this_bubble_window(hwnd: isize) {
     if let Ok(mut menu) = BUBBLE_MENU.lock() {
         *menu = None;
@@ -2198,10 +2088,14 @@ pub(super) fn hide_this_bubble_window(hwnd: isize) {
     }
 }
 
-/// The bubble's window, created once for the run: a layered popup that never takes focus and is
-/// kept out of the taskbar while it is up, exactly as the preview window itself is. `WS_MINIMIZEBOX`
-/// is what lets the Shell's Show Desktop minimize it, so a pin put away into its bubble is still
-/// found in the taskbar (see `bubble_is_minimized`).
+/// The bubble window, created lazily on the first `show_pin_bubble` and reused while it lives:
+/// `WS_POPUP | WS_MINIMIZEBOX` with the preview window's ex-style (`WS_EX_LAYERED |
+/// WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`), so it stays out of the taskbar while up.
+///
+/// `WS_EX_NOACTIVATE` refuses focus until the first press clears it (`pin_set_focusable` in
+/// `pin_bubble_proc`); `WS_MINIMIZEBOX` lets the Shell's Show Desktop minimize it, which makes
+/// `bubble_is_minimized` true so `pin_taskbar`'s stand-in supplies the taskbar button.
+/// `destroy_pin_bubble` destroys it at pin end/loop exit; the next collapse creates it again.
 pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
     let mut existing = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if existing == 0 {
@@ -2213,8 +2107,9 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
     }
     if existing != 0 {
         let hwnd = HWND(existing as *mut _);
-        // Asked again on the road that finds it already made, so that a bubble this app had before it
-        // asked for files is not a bubble a drop is refused at (see `pin_drop::take_files_dropped_on`).
+        // `DragAcceptFiles` is idempotent: arm drops on the reuse path too, so a window created
+        // before the first arming is not a window the Shell refuses drops at
+        // (`pin_drop::take_files_dropped_on`).
         super::pin_drop::take_files_dropped_on(hwnd);
         return Some(hwnd);
     }
@@ -2237,22 +2132,21 @@ pub(super) unsafe fn pin_bubble_window() -> Option<HWND> {
     .ok()?;
 
     PIN_BUBBLE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-    // A file dropped on the bubble is the pin being asked to come back on it, which is the one road
-    // no cursor feedback of the Shell's reaches — the bubble is a window nothing else of the Shell's
-    // answers for, and what makes a drop land here at all is this window saying it takes files
-    // (see `pin_drop`).
+    // A drop on the bubble asks the pin back on that file (`DroppedOn::put_away` in `pin_drop.rs`).
+    // GOTCHA: without `DragAcceptFiles` the Shell refuses drops with no cursor change and no
+    // `WM_DROPFILES`; the call is idempotent and runs on create and reuse paths.
     super::pin_drop::take_files_dropped_on(hwnd);
     Some(hwnd)
 }
 
-/// Paint the bubble: the round window a collapsed pin leaves, with what its media has to show
-/// inside the circle where it has anything (see `pin_chrome::paint_bubble`).
+/// Paint the bubble window: compose the circle (media art, bars, mark via
+/// `pin_chrome::paint_bubble`), the menu panel if open, and blit the buffer to the layered window
+/// with `UpdateLayeredWindow`.
 ///
-/// The bars of a sound are drawn from the bands of this app's own sound, read where a bubble is
-/// painted and not kept anywhere — and the phase the rows of a *level* are drawn at is taken from
-/// the wall clock rather than kept beside the bubble, which is what keeps that wave moving while
-/// nothing else about the bubble changes (see `BubbleArtOwned::Level`). Every other kind's art is a
-/// picture and does not care what the phase says.
+/// Sound bands come from `audio_meter::output_bands()` at paint time (nothing cached). `phase` is
+/// wall-clock derived (`BUBBLE_PHASE_RADIANS_PER_SECOND`) and affects only the `Level` fallback
+/// (`pin_chrome::peak_bars`), which keeps that wave moving while nothing else changes; `Bands` and
+/// `Picture` ignore it.
 pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
     let mut rect = RECT::default();
     if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -2270,9 +2164,9 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
         return;
     };
 
-    // The circle keeps its own size whatever the window has grown into: the menu below it owns
-    // the extra room, and a circle painted across the whole of it would sit in the middle of its
-    // own window rather than where the bubble stood.
+    // The circle keeps its own side (clamped to the window) at the window's top-left: the menu
+    // below owns any extra height, so painting the whole window would centre the circle over the
+    // menu instead of at the bubble's place.
     let side = (logical_px(dpi_at(rect.left, rect.top), PIN_BUBBLE_PIXELS).max(16) as u32)
         .min(width)
         .min(height)
@@ -2284,31 +2178,26 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
         .map(|since| since.as_secs_f32() * BUBBLE_PHASE_RADIANS_PER_SECOND)
         .unwrap_or(0.0);
 
-    // What the bars are drawn from, which is the one thing the bubble's own art cannot say: seven
-    // band levels where this machine reads them, the peak through the shape a level has always been
-    // drawn as where it does not, and nothing where there is no sound being made at all.
+    // Bars source: `Bands` (7 live process-loopback bands, `audio_meter::output_bands`), `Level`
+    // (fallback wave via `peak_bars`), `Picture` with a Play mark (playing film: loopback bands over
+    // its own frame), else zeros. The guard is the mark, not the kind: `MediaType::bubble_mark`
+    // gives Play only to playing Video/NativeVideo/Audio; a Picture mark is a page or a still.
     //
-    // **A film whose sound is playing gets them too, over its own frame**, and the guard for that is
-    // the play mark rather than the kind: a picture with a play mark is a film that is playing, and
-    // one with a picture mark is a page or a still. A film the app plays at its own default volume
-    // of nothing is a film making no sound, which is a row of no bars and its frame left exactly as
-    // it is — the app never turns a burst of music on to make a meter move (see `DEFAULT_VIDEO_VOLUME`
-    // and `audio_meter::output_bands`).
+    // A film at `DEFAULT_VIDEO_VOLUME` (0) makes no sound (mpv gets `--aid=no` via
+    // `video_launch::launched_without_audio`; ffplay is turned down at the mixer), so its bars are
+    // zeros and its frame left as is — never force sound to animate the meter.
     let bars = match &art {
         BubbleArtOwned::Bands(bands) => *bands,
         BubbleArtOwned::Level(level) => pin_chrome::peak_bars(*level, phase),
-        // A film's bars are drawn over its own picture — a frame this app painted — and only while
-        // it is playing: a picture with a play mark is a film that is playing, and one with a picture
-        // mark is a page or a still.
+        // Playing film over its own frame: app-loopback bands (zeros when silent).
         BubbleArtOwned::Picture(..) if mark == pin_chrome::BubbleMark::Play => {
             audio_meter::output_bands().unwrap_or([0.0; pin_chrome::BUBBLE_BARS])
         }
         _ => [0.0; pin_chrome::BUBBLE_BARS],
     };
 
-    // The owned art is what outlives the call that made it — a frame read out of a file, a
-    // thumbnail cut down to the bubble's own size — and the chrome paints from a picture it is
-    // lent, so this is the one place the two meet (see `BubbleArtOwned`).
+    // Lend the owned art to `BubbleArt<'a>`: `Picture` keeps its buffer and ring; `Bands`/`Level`/
+    // `None` become `BubbleArt::None` (their data travels via `bars` and `mark`; see `BubbleArtOwned`).
     let art = match &art {
         BubbleArtOwned::Picture(pixels, art_width, art_height, ring) => {
             pin_chrome::BubbleArt::Picture {
@@ -2323,9 +2212,9 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
 
     out.fill(0);
 
-    // The circle is painted at its own size and carried into the top of the window: the chrome
-    // paints a circle that fills whatever buffer it is handed, so handing it the whole window
-    // would centre it over the menu (see `paint_bubble`).
+    // Paint the circle into its own `side x side` buffer, then copy rows into the top of the window:
+    // `paint_bubble` fills whatever buffer it is handed, so the whole window would centre the
+    // circle over the menu.
     let mut circle = vec![0u8; side as usize * side as usize * 4];
     pin_chrome::paint_bubble(&mut circle, side, side, &palette, art, bars, mark);
     for (row, chunk) in circle.chunks(side as usize * 4).enumerate() {
@@ -2333,14 +2222,12 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
         out[start..start + chunk.len()].copy_from_slice(chunk);
     }
 
-    // The menu, below the circle: the theme's own panel, washed under the row the pointer is on,
-    // the way a card's menu is (see `paint_menu_popup`).
+    // Menu panel below the circle: theme panel, hovered row washed (`paint_menu_popup_at`), if open.
     if let Ok(menu) = BUBBLE_MENU.lock() {
         if let Some(menu) = menu.as_ref() {
-            // A surface the panel's own size rather than the bubble window's, because the rows'
-            // labels are measured and drawn through GDI and GDI needs a device context of its own —
-            // kept between paints and blanked before each use, the way the pin's own menu surface
-            // is (see `MENU_SURFACE`).
+            // GDI label text needs a `DibSurface`; use one sized to the panel (not the window), kept
+            // across paints in `MENU_SURFACE` and zeroed before each use (`pin_menu_window` does the
+            // same with `MENU_WINDOW_SURFACE`).
             let panel = menu.popup.panel;
             if panel.right > panel.left && panel.bottom > panel.top && !menu.rows.is_empty() {
                 let wanted = (
@@ -2415,13 +2302,13 @@ pub(super) unsafe fn render_pin_bubble(hwnd: HWND) {
     }
 }
 
-/// Paint the bubble again, if one is up.
+/// Repaint the bubble window if its HWND exists.
 ///
-/// The bubble is a window of its own with a surface of its own, so a repaint is the whole circle:
-/// the loop asks for one when the playback the bubble stands for has turned over, when a frame
-/// grabbed for it has landed, and once a frame while its bars animate (see the bubble repaint in
-/// `run_preview_window`). Nothing is painted where no bubble is up, which is every pin that is
-/// showing its window.
+/// CONTRACT: no-op only while `PIN_BUBBLE_HWND == 0`; the HWND persists while hidden, so the
+/// caller's `pin_is_collapsed()` gate (`src/ui/preview_window/event_loop.rs::run_preview_window`) is what keeps this from
+/// painting while the pin's own window is up. Triggered when bubble play state or pinned path
+/// changes, `BUBBLE_FRAME_READY` is set, or `BUBBLE_REPAINT` (33 ms) elapses while
+/// `playing && bubble_bars_are_moving()`.
 pub(super) unsafe fn repaint_pin_bubble() {
     let hwnd = PIN_BUBBLE_HWND.load(Ordering::SeqCst);
     if hwnd != 0 {
@@ -2429,49 +2316,42 @@ pub(super) unsafe fn repaint_pin_bubble() {
     }
 }
 
-/// What the bubble is drawn with, owned: the chrome paints from a picture it is lent, and this is
-/// the side that makes one.
-///
-/// The two are deliberately not the same type. What the chrome takes is a picture somebody else is
-/// holding — a frame in the media, alive for the length of a paint — and what a bubble *has* is a
-/// picture made for it: a frame read out of a file by a process, or a thumbnail cut down to the
-/// bubble's own size. One of those outlives the call that asked for it and the other does not, and
-/// the difference is the whole of what the two types are (see `bubble_art`).
+/// Owned bubble art: owning counterpart of `pin_chrome::BubbleArt<'a>` (which borrows during one
+/// paint). `bubble_art` builds it from a frame/thumbnail/bands; `render_pin_bubble` lends it into
+/// `BubbleArt` for `paint_bubble`.
 pub(super) enum BubbleArtOwned {
-    /// A picture of `side × side` BGRA, and the side it was cut to, together with the colour the
-    /// bubble's ring is drawn in where the caller has one to give — which is the still's own average
-    /// for the frames of a film read beside its player, so that the ring over a moving picture is one
-    /// colour rather than the average of every frame that passes. A still passes `None` and is
-    /// ringed in its own colour, which is the same thing it would have been given here.
+    /// `(pixels, width, height, ring)`: straight-alpha BGRA pixels (all current callers pass
+    /// `side x side`), plus optional ring colour override. `ring = Some(rgb)` for streamed film
+    /// frames (the still's `average_color` when `Some`, so the ring stays one colour while frames
+    /// play); `None` -> `paint_bubble` derives the ring from the picture's own `average_color`
+    /// (fallback `palette.accent`).
     Picture(Vec<u8>, u32, u32, Option<[u8; 3]>),
-    /// The seven bands of this app's own sound, 0.0..=1.0 each (see `audio_meter::output_bands`).
+    /// Seven bands of this app's own playback (process loopback), 0.0..=1.0 each, low to high
+    /// (`audio_meter::output_bands`, `pin_chrome::BUBBLE_BARS`).
     Bands([f32; pin_chrome::BUBBLE_BARS]),
-    /// The level the sound on screen is being heard at, 0.0..=1.0, for the machine whose bands
-    /// will not be read (see `audio_meter::output_peak`).
+    /// Fallback meter level 0.0..=1.0 when `audio_meter::output_bands()` returns `None` (no
+    /// process loopback): `audio_meter::output_peak()` (default output endpoint mix peak, all
+    /// machine audio), `None` -> 0.0; drawn as `pin_chrome::peak_bars(level, phase)`.
     Level(f32),
-    /// Nothing to show inside the circle: the face, and the mark on it.
+    /// No art: bare face and mark only.
     None,
 }
 
-/// What the bubble is drawn with: the picture the whole pin has to show inside the circle, the
-/// bands a sound is doing, the level it is being heard at, or nothing — together with the mark its
-/// kind carries.
+/// Art and `BubbleMark` for the bubble paint (see `pin_chrome::paint_bubble`).
 ///
-/// The kind decides which, and each arm answers the question its own way: a film a player of
-/// somebody else's is drawing shows the frame read out of the file beside that player where one has
-/// landed and the frame grabbed for it where none has, a film the media engine plays shows the frame
-/// the engine is holding, a sound shows the bands of this app's own sound — or the mixer's own peak
-/// through the shape a level has always been drawn as, where this machine will not read bands at
-/// all. A sound is answered **while it is playing** and not before: a histogram is a picture of a
-/// sound being made, and a paused sound has none to draw, so it is answered with the pause glyph
-/// instead. Everything else whose kind *is* a picture shows the same thumbnail a page's first
-/// plate is cut to.
+/// Arms: `Video` (external player) -> newest `bubble_stream` frame if one has landed, else
+/// `BUBBLE_FRAME` (collapse still, or the paused frame handed over by `keep_bubble_frame`);
+/// `NativeVideo` -> `bubble_thumbnail` of the engine frame held in `CURRENT_MEDIA`; `Pdf` ->
+/// `BUBBLE_FRAME` (page one, grabbed by `grab_the_pages_first`); `Audio` while playing ->
+/// `audio_meter::output_bands()` or `Level(output_peak)` fallback; other `has_bubble_picture()`
+/// kinds -> `bubble_thumbnail`; else `None`. Marks come from `MediaType::bubble_mark(playing)`:
+/// Play/Pause for Video/NativeVideo/Audio, Page for Text/Archive/Peazip, Picture otherwise; a paused
+/// sound gets `None` art and the Pause glyph (a histogram is a picture of sound being made).
 ///
-/// **The playback is asked before the media is locked, and never while it is held.** The question
-/// is answered out of the media itself — a sound's player process is a field of it, and a film's
-/// transport is the pin's — so asking it under this lock would be this thread asking for a lock it
-/// already holds, which is not a wait but a stop. It is also why the answer cannot be asked again
-/// further down: everything below runs with the media in hand (see `bubble_is_playing`).
+/// ORDER: `bubble_is_playing()` is asked before `CURRENT_MEDIA.lock()` and must never be called
+/// while holding it: `pin_is_playing` (via `current_media_type`) and `a_sound_is_playing` both lock
+/// `CURRENT_MEDIA`, and a non-reentrant mutex locked twice on one thread hangs. Everything below
+/// runs with the media guard held, so playback must not be asked again further down.
 pub(super) fn bubble_art(side: u32) -> (BubbleArtOwned, pin_chrome::BubbleMark) {
     let playing = bubble_is_playing();
 
@@ -2487,16 +2367,13 @@ pub(super) fn bubble_art(side: u32) -> (BubbleArtOwned, pin_chrome::BubbleMark) 
         MediaType::Video => {
             let frame = BUBBLE_FRAME.lock().ok().and_then(|frame| frame.clone());
 
-            // **A film a player of somebody else's is drawing is painted by this app**, out of the
-            // frames read beside that player: the film's own window is hidden with the pin and never
-            // moved into the circle, because a window of somebody else's cannot be cut to a circle
-            // and carried about without a fight with its own region, its own topmost band and its own
-            // resizes (see `bubble_stream`). The still is kept either way: its colour is the ring's,
-            // and it is what the bubble shows wherever there is no frame of the film to hold.
+            // The bubble paints an external player's film itself, from `bubble_stream` frames read
+            // beside the player: the player's window is hidden with the pin and never moved into the
+            // circle (its region, topmost band and resizes would fight the bubble). `frame` is the
+            // still used both for the ring colour and as fallback when no stream frame exists.
             if let Some((pixels, side)) = bubble_stream::latest_frame() {
-                // The ring's colour is the still's and not the frame's: a hairline averaged from
-                // every frame that passes is a hairline that changes twenty-five times a second, and
-                // a ring is the file's colour rather than a reading of it.
+                // Ring colour is the still's, not the passing frame's: averaging each frame makes
+                // the ring flicker; it is the file's colour, not a reading of the current frame.
                 let ring = frame.and_then(|frame| pin_chrome::average_color(&frame.pixels));
                 BubbleArtOwned::Picture(pixels, side, side, ring)
             } else {
@@ -2510,11 +2387,10 @@ pub(super) fn bubble_art(side: u32) -> (BubbleArtOwned, pin_chrome::BubbleMark) 
         MediaType::NativeVideo => bubble_thumbnail(media, side)
             .map(|pixels| BubbleArtOwned::Picture(pixels, side, side, None))
             .unwrap_or(BubbleArtOwned::None),
-        // **A pinned page holds no frame of this app's, so one is taken for the bubble here**. It is the
-        // one kind whose picture is Chromium's window rather than a frame this side holds (see
-        // `a_documents_media`), and a bubble has no band for a viewer to stand in — what it is is a
-        // circle of picture. The page is read on a thread of its own, for the reason a film's frame is:
-        // it is a file read off the tick that collapses the window, and the bubble is up before it.
+        // `Pdf` always uses `BUBBLE_FRAME`, never `media.current_pixels()`: in Full Mode the media
+        // is `a_documents_media`'s 1x1 placeholder (Chromium's viewer hides the band), so page one
+        // is rendered from the file at collapse (`grab_bubble_frame` -> `grab_the_pages_first`, on a
+        // thread of its own) and lands in `BUBBLE_FRAME`; none -> `None`.
         MediaType::Pdf => {
             let frame = BUBBLE_FRAME.lock().ok().and_then(|frame| frame.clone());
 
@@ -2522,9 +2398,8 @@ pub(super) fn bubble_art(side: u32) -> (BubbleArtOwned, pin_chrome::BubbleMark) 
                 .map(|frame| BubbleArtOwned::Picture(frame.pixels, frame.side, frame.side, None))
                 .unwrap_or(BubbleArtOwned::None)
         }
-        // The bands of this app's own sound where this machine reads them, and the mixer's own
-        // peak where it will not: the same row of bars, drawn from the answer this machine has
-        // (see `audio_meter` and `BubbleArtOwned`).
+        // Audio only while playing: live loopback bands when `output_bands` succeeds, else the
+        // mixer-peak `Level` fallback; not playing -> `None` + Pause mark.
         MediaType::Audio if playing => match audio_meter::output_bands() {
             Some(bands) => BubbleArtOwned::Bands(bands),
             None => BubbleArtOwned::Level(audio_meter::output_peak().unwrap_or(0.0)),
@@ -2538,24 +2413,20 @@ pub(super) fn bubble_art(side: u32) -> (BubbleArtOwned, pin_chrome::BubbleMark) 
     (art, mark)
 }
 
-/// Whether the media a pin stands for is playing now, read off the pin a reader already has in
-/// hand.
+/// Whether the media the pin stands for is playing now, using the `PinnedPreview` in hand (no pin
+/// state lookup); `false` when no media kind is current or has no play state.
 ///
-/// A film is the pin's own transport, asked the way its bar asks it (see `pin_is_playing`). A sound
-/// is the card's own question, asked the way the card asks it: neither of the two players behind a
-/// sound's card is a transport this app keeps, so the question is put to the players themselves — a
-/// process of this app's is one this app started and can see, and the engine's own is a session in
-/// this process that is read whether it is *held* rather than whether it is playing, so a sound
-/// sitting under a hold is not one a menu claims is running (see `a_sound_is_playing`). A sound
-/// with neither behind it is a sound that is not playing rather than an answer that could not be
-/// given.
+/// `Video`/`NativeVideo`: `pin_is_playing(&pin.transport)` — the same read the bar paints from
+/// (`paint.rs`). `Audio`: `a_sound_is_playing()` — ffplay route is
+/// `CURRENT_MEDIA.video_process.is_some()` (a killed held player's pid is not trusted), engine
+/// route is `video_player::is_playing() && !video_player::is_paused()` (a held engine session still
+/// answers `is_playing`, so the pause flag must be excluded). No player -> false.
 ///
-/// **It is asked before the media's lock is taken and never during it**: a sound's arm reaches for
-/// that lock itself (the player process is a field of the media), and a lock a thread already holds
-/// is a stop rather than a wait (see `bubble_art`). It is asked of the pin rather than looked up in
-/// the state the pin lives in for the same reason the other way round: the readers that paint a
-/// menu are already under that state's lock, and one lock asked twice on one thread is a hang (see
-/// `pinned_menu_paint`).
+/// ORDER: asked before `CURRENT_MEDIA` is taken and never under it — `current_media_type` and
+/// `a_sound_is_playing` lock `CURRENT_MEDIA` (see `bubble_art`; locking a non-reentrant mutex twice
+/// on one thread hangs). Takes `&PinnedPreview` instead of calling `pin_state()` because menu
+/// readers already hold the pin lock (`src/ui/preview_window/pin_menu.rs::pinned_menu_paint` calls this); re-locking
+/// `PIN_STATE` would hang.
 pub(super) fn pin_media_is_playing(pin: &PinnedPreview) -> bool {
     match current_media_type() {
         Some(MediaType::Video) | Some(MediaType::NativeVideo) => pin_is_playing(&pin.transport),
@@ -2564,24 +2435,25 @@ pub(super) fn pin_media_is_playing(pin: &PinnedPreview) -> bool {
     }
 }
 
-/// The same question for a reader with no pin in hand: nothing is playing where there is no pin.
+/// `pin_media_is_playing` for a caller with no pin in hand: holds the `pin_state()` guard across
+/// the call (pin lock -> media lock order) and returns `false` when there is no pin or no media.
 pub(super) fn bubble_is_playing() -> bool {
     pin_state()
         .and_then(|pinned| pinned.pin().map(pin_media_is_playing))
         .unwrap_or(false)
 }
 
-/// Whether the bars a bubble is drawn with are read from sound that is moving.
+/// Whether a bubble's bars animate (the preview loop only repaints it on a clock for these):
+/// `Audio` -> true; `Video`/`NativeVideo` -> `pinned_volume_level() > 0`; else false.
 ///
-/// A sound's own bands move every few milliseconds while it plays. A film's bars are read from the
-/// same capture of this app's own sound, drawn over the film's own frame, and they move the same
-/// way — but only while the film is making any: a film the app plays at a level of nothing is begun
-/// with no audio track at all, so its bars are a row of nothing and there is nothing for the bubble
-/// to paint again for (see `render_pin_bubble` and `BUBBLE_REPAINT`).
+/// A sound's bands move every ~33 ms while it plays. A film's bars are the same process-loopback
+/// bands over its frame and move only while it makes sound: at level 0 the film is silent on every
+/// route (mpv gets `--aid=no` via `video_launch::launched_without_audio`; ffplay and the media
+/// engine are set to volume 0), so `audio_meter::output_bands` is silent and nothing repaints.
 ///
-/// The playback is not part of the question: whether a film is playing at all is the caller's own
-/// ask, so that a bubble drawn while a film is held is not one this claims is making sound (see the
-/// bubble repaint in `run_preview_window`).
+/// Playback is not asked here: the caller computes `playing && bubble_bars_are_moving()` (play state
+/// has its own repaint trigger), so a held film is not claimed to be making sound (see the bubble
+/// repaint in `src/ui/preview_window/event_loop.rs::run_preview_window` and `BUBBLE_REPAINT`).
 pub(super) fn bubble_bars_are_moving() -> bool {
     match current_media_type() {
         Some(MediaType::Audio) => true,
@@ -2590,12 +2462,9 @@ pub(super) fn bubble_bars_are_moving() -> bool {
     }
 }
 
-/// The picture inside the bubble: the frame the pin is holding, shrunk to cover a square and
-/// cropped to the middle of it.
-///
-/// It is taken from the frame already in memory rather than from the file: a bubble is drawn at
-/// the moment a window collapses, and a decode for it would be a second read of a file whose
-/// picture this app is holding at that very moment.
+/// Square `side` BGRA thumbnail of the frame held in `media`: cover-scaled and centre-cropped from
+/// `media.current_pixels()` (in-memory frame, never decoded from file again); `None` when the frame
+/// is missing/short or `side == 0`.
 pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> {
     let (width, height) = (media.current_width(), media.current_height());
     if width == 0 || height == 0 || side == 0 {
@@ -2608,8 +2477,8 @@ pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> 
         return None;
     }
 
-    // A frame is BGRA and the image crate works in RGBA, so the two channels are exchanged on
-    // the way in and on the way out.
+    // Frames are straight-alpha BGRA; the image crate works in RGBA -> swap R and B on the way in
+    // and on the way out.
     let rgba: Vec<u8> = frame[..expected]
         .as_chunks::<4>()
         .0
@@ -2618,8 +2487,8 @@ pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> 
         .collect();
     let picture = image::RgbaImage::from_raw(width, height, rgba)?;
 
-    // Scaled to *cover* the circle rather than to fit inside it, and cropped to the middle: what
-    // a bubble shows of a picture is the middle of it, at the bubble's own size.
+    // Cover-scale (not fit) and crop the centre: the bubble shows the middle of the picture at its
+    // own size.
     let scale = (side as f32 / width as f32).max(side as f32 / height as f32);
     let scaled_width = ((width as f32 * scale).round() as u32).max(side);
     let scaled_height = ((height as f32 * scale).round() as u32).max(side);
@@ -2641,10 +2510,10 @@ pub(super) fn bubble_thumbnail(media: &MediaData, side: u32) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// The bubble's own window procedure: a click focuses it and a second one puts the pinned window
-/// back, a drag carries it anywhere on the desktop, SPACE holds a film or a sound while the bubble
-/// holds the keyboard, and a right click opens its menu — the things a collapsed pin can be asked
-/// for, on the one piece of it that is still on screen.
+/// Bubble window procedure. Left click on an unfocused bubble only focuses it; an unmoved left click
+/// on an already-focused bubble restores the pin (`bubble_click_restores`). Drag carries the bubble
+/// (`carry_bubble_drag`); Space runs `bubble_space_command`; right click opens `open_bubble_menu`;
+/// Escape closes an open menu; WM_PAINT repaints; `WM_CHAR` is swallowed.
 pub(super) unsafe extern "system" fn pin_bubble_proc(
     hwnd: HWND,
     msg: u32,
@@ -2653,8 +2522,8 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
 ) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
-            // With the menu up a press is the menu's before it is anything else's, and the drag
-            // below never starts under one (see `bubble_menu_press`).
+            // ORDER: with the menu up the press belongs to the menu first (row press or dismiss,
+            // `bubble_menu_press`) and returns — no drag, no focus, no restore for it.
             if bubble_menu_is_open() {
                 if let (Some(cursor), Some(origin)) = (
                     cursor_screen_point(),
@@ -2664,14 +2533,15 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
                 }
                 return LRESULT(0);
             }
-            // Whether the bubble already had the keyboard when the hand landed: the first click
-            // focuses a bubble nothing is in, and only a click on one already focused puts the
-            // window back up — so a focused bubble stays up for the SPACE below to hold.
+            // Remember whether the bubble already had the keyboard: the first click only focuses
+            // (the bubble stays up for Space); a click on an already-focused bubble restores
+            // (`bubble_click_restores` reads this via `BUBBLE_PRESS_FOCUSED`).
             let was_focused = bubble_is_focused();
             BUBBLE_PRESS_FOCUSED.store(was_focused, Ordering::Release);
             if !was_focused {
-                // One way: a bubble is shown non-activating and keeps refusing the keyboard until
-                // the hand presses it, exactly as a pin does (see `pin_take_focus`).
+                // One-way: clears `WS_EX_NOACTIVATE` via `pin_set_focusable` and never restores it
+                // for this HWND (the window persists hidden across bubbles; destroyed window gets a
+                // fresh style). Mirrors the pin's focus take (`pin_take_focus`).
                 pin_set_focusable(hwnd, true);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
@@ -2680,10 +2550,9 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
             let cursor = cursor_screen_point();
             let origin = window_origin(hwnd).map(|rect| (rect.0, rect.1));
 
-            // Two things are measured once, here, and held for the whole drag: where in the bubble
-            // the hand took hold of it — the pointer's offset from the window's own corner, which is
-            // what every move from here on is placed by — and where the pointer itself was, which is
-            // what a press that turns out to be a click is measured against (see `drag_pin_bubble`).
+            // Capture the drag origin once for the whole drag: `(grab offset from window origin,
+            // press screen point)`. Offset places the bubble in `drag_pin_bubble`; press point is the
+            // slop/click baseline.
             if let (Ok(mut drag), Some(cursor), Some(origin)) =
                 (PIN_BUBBLE_DRAG.lock(), cursor, origin)
             {
@@ -2692,32 +2561,30 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
             PIN_BUBBLE_MOVED.store(false, Ordering::Release);
             let _ = SetCapture(hwnd);
 
-            // A film's window is hidden with the rest of the pin at the collapse, and this is the
-            // press that carries the bubble about rather than the film: what the frames read beside
-            // the player follow is the box the circle is standing in, which is what the drag's own
-            // moves write (see `bubble_stream` and `drag_pin_bubble`).
+            // A film's window is hidden with the pin at collapse; the bubble (not the film) is what
+            // moves, and `bubble_stream` follows the circle's box (`bubble_box_on_screen`) as
+            // `drag_pin_bubble` moves the window.
 
-            // And the drag is carried here rather than left to the preview loop's next tick: what
-            // has hold of the bubble is the pointer, and the pointer does not wait for a tick of
-            // anything (see `carry_bubble_drag`).
+            // Carry the drag here, not on the loop's next tick: the pointer holds the bubble and it
+            // does not wait for a tick (`carry_bubble_drag`).
             carry_bubble_drag(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            // The wash follows the pointer while the menu is up; a drag never starts under one.
+            // Menu open: wash follows the pointer (`bubble_menu_hover`); no drag starts under a menu.
             if bubble_menu_is_open() {
                 bubble_menu_hover(hwnd);
                 LRESULT(0)
             } else {
-                // Where the pointer is *now*, read from the cursor rather than from the message: the
-                // coordinates a mouse message carries are measured in the window this drag moves.
+                // Read the pointer fresh from the cursor, not message coordinates (they are in the
+                // window this drag moves; see `drag_pin_bubble`).
                 drag_pin_bubble(hwnd);
                 LRESULT(0)
             }
         }
         WM_LBUTTONUP => {
-            // A release with the menu up ends no drag: the press it answers was the menu's, and
-            // the pointer the menu took stays taken until the menu goes.
+            // Menu up: this release ends no drag — the press belonged to the menu, whose capture
+            // stays until `close_bubble_menu`; clear the drag slot only.
             if bubble_menu_is_open() {
                 drop_bubble_drag();
                 return LRESULT(0);
@@ -2731,41 +2598,39 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
                 let _ = ReleaseCapture();
                 let was_focused = BUBBLE_PRESS_FOCUSED.swap(false, Ordering::AcqRel);
                 if bubble_click_restores(was_focused, PIN_BUBBLE_MOVED.load(Ordering::Acquire)) {
-                    // A press that did not move is a click, and a click on a bubble the hand is
-                    // already in is what puts the window back up. The focusing click stays a
-                    // bubble, so the SPACE below has a window to hold.
+                    // Unmoved click on an already-focused bubble restores it (`bubble_click_restores`);
+                    // the focusing click stays a bubble so Space has a window to hold.
                     ask_pin(PinCommand::Restore);
                 }
             }
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
-            // A capture taken away is a drag that is over wherever the bubble stood: a window
-            // that is not holding the pointer is not being carried by it, and the state is what
-            // the drag's own wait is ended by (see `carry_bubble_drag`). A menu that held the
-            // pointer goes with it, or it would stand past the hand that left it.
+            // Capture loss ends the drag where it stands: no capture = not carried
+            // (`carry_bubble_drag` exits on `GetCapture() != hwnd` or `!bubble_is_being_dragged()`).
+            // Drop the drag slot and close any menu that held the pointer, or it outlives the hand.
             drop_bubble_drag();
             close_bubble_menu(hwnd);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            // The bubble's own menu rather than an immediate close: what the hand chose is what
-            // the loop answers, the way a caption button is (see `open_bubble_menu`).
+            // Right click opens the bubble's themed menu (`open_bubble_menu`); row presses become
+            // `PinCommand`s answered by the loop (`bubble_menu_press` -> `shared_menu_row_press`).
             open_bubble_menu(hwnd);
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK => {
+            // GOTCHA: bubble_class (`src/ui/preview_window/event_loop.rs`) is registered without `CS_DBLCLKS`, so Windows
+            // never posts `WM_LBUTTONDBLCLK`; a double press arrives as the second
+            // WM_LBUTTONDOWN/UP and restores via `bubble_click_restores`. Unreachable in production.
             ask_pin(PinCommand::Restore);
             LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            // A SPACE the bubble holds the keyboard for is the pause its bar offers, asked by the
-            // keyboard rather than by a press on it — the same hold a pin's own window answers
-            // (see `toggle_pinned_by_key`). Only a film or a sound has one, a repeat is a hand
-            // resting on the key rather than another hold, and `Prioritize Shortcuts` turns the
-            // conflict over so the pin key's own answer — bringing the collapsed pin back — is
-            // what the key asks for (see `bubble_space_command`).
-            // Escape puts the menu away where it is up, and is nothing at all elsewhere.
+            // Space (non-repeat: `KEY_REPEAT`): `bubble_space_command` asks TogglePlayback for a
+            // film/sound unless `Prioritize Shortcuts` is on, else PinKey (collapsed pin -> restore;
+            // `pin_geometry.rs::pin_command_request`). Mirrors the pin window's Space
+            // (`toggle_pinned_by_key`). Escape closes the menu when open; else DefWindowProcW.
             if wparam.0 as i32 == VK_ESCAPE.0 as i32 && bubble_menu_is_open() {
                 close_bubble_menu(hwnd);
                 LRESULT(0)
@@ -2782,8 +2647,8 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
             }
         }
         WM_CHAR => {
-            // The character the SPACE above was already answered as: swallowed so the default
-            // procedure does not beep for a key the bubble holds (see the pin's own `WM_CHAR`).
+            // Swallow every WM_CHAR: keys were already answered at WM_KEYDOWN; DefWindowProcW would
+            // beep for a key the bubble handles (same rule as `window_proc.rs` WM_CHAR).
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
@@ -2797,29 +2662,20 @@ pub(super) unsafe extern "system" fn pin_bubble_proc(
     }
 }
 
-/// Carry the bubble with the pointer: the bubble is put where the pointer is, less the offset it was
-/// taken hold of by, and that is the whole of the calculation.
+/// Carry the bubble with the pointer: place the window at cursor minus the press-time grab offset,
+/// clamped by `clamp_pinned_box` (cursor display DPI, `DESKTOPS`).
 ///
-/// The drag this replaces *moved* the window by the pointer's messages instead — a delta from the
-/// coordinates of one message to the next — and that arithmetic is what was wrong with it, because
-/// the frame those coordinates are measured in is the window the drag is moving. A message posted
-/// before the window moved reports a delta that this app has already applied; one posted after it
-/// reports a delta it never applied; and which of the two a given message is depends on nothing but
-/// the timing between the pointer's messages and this app's own `SetWindowPos`. A window moved by
-/// its own messages therefore spends the drag correcting its own movement, which is what a hand on
-/// it reads as a bubble stuttering, overshooting and shaking rather than sitting under the cursor.
+/// WHY cursor placement, not a delta from mouse-message coordinates: those coordinates are relative
+/// to the window being moved, so a delta may already include or miss this app's `SetWindowPos` and
+/// the window ends up correcting its own motion (stutter/overshoot). Reading the cursor fresh each
+/// message and using only cursor, grab offset and window size (`window_origin`) — never the
+/// window's own position — makes late, duplicate or missing messages harmless.
 ///
-/// The cursor is read fresh on every message and the window is put at it less the offset the press
-/// took hold of the bubble by. Nothing of the last message, and nothing of the window's own
-/// coordinates, reaches the box, so a message that arrives late, twice, or not at all cannot put
-/// the window anywhere but under the hand that is holding it.
-///
-/// That offset is the one thing a *placing* drag cannot do without: a bubble whose middle was put
-/// under the pointer would leap on the first move, and a window that jumps the moment it is picked
-/// up reads as having been dropped rather than grabbed. It is measured once, at the press.
-///
-/// A press that has not yet moved past the slop places nothing: a click on the bubble is a click,
-/// however much the mouse shivers while it is being made.
+/// `grab` (pointer offset from the window origin, captured at the press in `pin_bubble_proc`) keeps
+/// the bubble from jumping its middle under the pointer on first move. Moving past the slop
+/// (`logical_px(96, PIN_DRAG_SLOP_PIXELS).max(2)` = 4 px, Manhattan distance, not display-DPI
+/// scaled) sets `PIN_BUBBLE_MOVED` and `PIN_BUBBLE_CARRIED`; before that nothing is placed, so a
+/// shivering click stays a click.
 pub(super) unsafe fn drag_pin_bubble(hwnd: HWND) {
     let Ok(drag) = PIN_BUBBLE_DRAG.lock() else {
         return;
@@ -2868,8 +2724,9 @@ pub(super) unsafe fn drag_pin_bubble(hwnd: HWND) {
     );
 }
 
-/// Whether a drag of the bubble is in progress: what the wait below is waiting to be over, and
-/// what a release is read as a click or as the end of a carry against.
+/// Whether `PIN_BUBBLE_DRAG` currently holds a drag (poisoned lock -> false). Read by
+/// `carry_bubble_drag`'s loop condition; the release handler takes the same slot directly
+/// (`PIN_BUBBLE_DRAG.lock().map(|mut drag| drag.take())`).
 pub(super) fn bubble_is_being_dragged() -> bool {
     PIN_BUBBLE_DRAG
         .lock()
@@ -2877,38 +2734,36 @@ pub(super) fn bubble_is_being_dragged() -> bool {
         .unwrap_or(false)
 }
 
-/// Forget a drag of the bubble, if one is in progress.
+/// Clear the drag slot (`PIN_BUBBLE_DRAG = None`); capture is not touched here. Called from
+/// `WM_CAPTURECHANGED` and the menu-open `WM_LBUTTONUP` branch (menu capture is released in
+/// `close_bubble_menu`).
 pub(super) fn drop_bubble_drag() {
     if let Ok(mut drag) = PIN_BUBBLE_DRAG.lock() {
         *drag = None;
     }
 }
 
-/// Carry the bubble for as long as the button that took hold of it is held.
+/// Carry the bubble while the pointer button holds it: pump and dispatch window messages, wait on
+/// the next pointer message, and end when the drag ends.
 ///
-/// This is the one drag that cannot be left to the preview loop, because it is the one drag of a
-/// window with nothing in it: the loop's own wait is a sixteenth of a second with something on
-/// screen and longer with nothing, and every one of those waits is time the pointer has moved
-/// through and the bubble has not — a small window with the pointer on it is read against the
-/// pointer itself, so what a tick of lag costs is the bubble trailing the hand rather than
-/// arriving with it. So while the button is down the thread waits on its own message queue rather
-/// than on the loop's clock, and a move is carried where it lands (`drag_pin_bubble`) instead of
-/// being drained in a batch a tick later.
+/// WHY not leave it to the preview loop: that wait is `FRAME_WAIT_MS` (16 ms) with something on
+/// screen and `IDLE_WAIT_MS`/`STATIC_PIN_IDLE_WAIT_MS` (1500 ms) with nothing — every wait is pointer
+/// movement the bubble missed, and a small window under the cursor is read against the pointer
+/// itself. So the thread waits on its own message queue (`MsgWaitForMultipleObjectsEx` with
+/// `QS_ALLINPUT | MWMO_INPUTAVAILABLE`, timeout `PIN_BUBBLE_DRAG_WAIT_MS` 100 ms) and each move is
+/// applied where it lands (`drag_pin_bubble`) rather than batched a tick later.
 ///
-/// What is owed the loop while this runs is the note that the loop is still alive: a bubble being
-/// dragged down a desktop for a few seconds is a preview thread at work, not one that has stopped
-/// answering, and the hook that ends the engines of a stopped loop reads that note (see
-/// `preview_stall_ms`).
+/// `note_preview_alive()` every pass keeps `preview_stall_ms()` fresh so the Explorer hook's stall
+/// sweep (`src/shell/explorer_hook/main_loop.rs`) does not treat a long drag as a dead preview loop.
 ///
-/// It is over when the drag is: a release is answered by the handler that has always answered it,
-/// which is dispatched from here like any message, and a capture taken away says so with the
-/// message that takes it away. The wait is bounded for the one case neither leaves a message for:
-/// a drag whose state has been emptied for another reason still leaves it within the bound.
+/// Exits on: `Carry::is_exhausted` (`PIN_BUBBLE_DRAG_CARRY_MS` 2000 ms), `pump_window_messages()`
+/// false, `!RUNNING`, `!bubble_is_being_dragged()` (release took the slot, or capture lost via
+/// `WM_CAPTURECHANGED`), or `GetCapture() != hwnd`. The `MsgWait` timeout bounds the one case no
+/// message arrives for (state cleared elsewhere).
 pub(super) unsafe fn carry_bubble_drag(hwnd: HWND) {
-    // The same bound the other carry takes, and the same refusal to re-enter a drain: this loop
-    // and `carry_pin_drag_with_the_hand` were two hand-written loops with two different bounds,
-    // and a bubble drag answered from inside a pump would dispatch the same message twice — a
-    // click that lands in the wrong place (see `Carry`).
+    // Same 2000 ms bound as `carry_pin_drag_with_the_hand` (`PIN_DRAG_WAIT_MS`): `Carry::begin` sets
+    // the deadline; `Carry::pump_window_messages` drains the window queue through the free
+    // `pump_window_messages` (`tick.rs`). See `Carry` in `src/ui/preview_window/pin_drag.rs`.
     let mut carry = Carry::begin(PIN_BUBBLE_DRAG_CARRY_MS);
 
     loop {
@@ -2917,8 +2772,8 @@ pub(super) unsafe fn carry_bubble_drag(hwnd: HWND) {
         }
         note_preview_alive();
 
-        // Everything the queue holds, answered where it is: a move carries the bubble, and the
-        // release ends the drag in the handler it always has.
+        // Drain everything queued to the bubble's wndproc: a move carries the bubble
+        // (`drag_pin_bubble`), release/capture-lost ends the drag in its handler.
         if !carry.pump_window_messages() {
             return;
         }
@@ -2927,9 +2782,8 @@ pub(super) unsafe fn carry_bubble_drag(hwnd: HWND) {
             return;
         }
 
-        // Nothing left to answer: what is waited for is the pointer's next message rather than
-        // the loop's next tick — and the wait ends on it, so the bubble moves with the hand
-        // rather than after it.
+        // Queue empty: wait for the pointer's next message (not the loop's tick); the wait ends on
+        // input so the bubble moves with the hand, and its 100 ms timeout re-checks exit conditions.
         let _ = MsgWaitForMultipleObjectsEx(
             None,
             PIN_BUBBLE_DRAG_WAIT_MS,
@@ -2939,7 +2793,8 @@ pub(super) unsafe fn carry_bubble_drag(hwnd: HWND) {
     }
 }
 
-/// The box of a window, as a screen rectangle and its size.
+/// `(left, top, width, height)` of `hwnd` in screen physical px via `GetWindowRect` (includes the
+/// non-client frame); `None` when the call fails.
 pub(super) fn window_origin(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rect = RECT::default();
     unsafe {
@@ -2954,12 +2809,15 @@ pub(super) fn window_origin(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-/// A box a drag has left a pinned window at, which the preview loop lays the media out for on
-/// its next tick.
+/// Slot a window-procedure-side resize/drag writes a new pin content box into for the preview
+/// loop: screen px, drained once per tick into `PreviewMessage::PinBox`
+/// (`src/ui/preview_window/event_loop.rs::run_preview_window`, only when `pin_request.is_none()`), and cleared at pin end
+/// (`pin_lifecycle.rs::end_pin_beside_the_state`) and swap take-up
+/// (`pin_playback.rs::reconcile_swap_take_up` -> `drain_pin_box_request`).
 ///
-/// The window procedure owns a drag — the pointer is its to follow, and the window has to keep
-/// up with it — and the loop owns the media, so one asks and the other does: what a window
-/// dragged by an edge owes is the media laid out at the box it ended up with, and that is the
-/// same work a maximized window owes (see `PreviewMessage::PinBox`).
+/// WHY: the window procedure owns the pointer during a drag and must keep the window moving; the
+/// loop owns the media layout. The slot lets the loop lay media out at the box the drag settled on
+/// — the same `PinBox` work a maximize/reset/zoom pushes (`src/ui/preview_window/pin_geometry.rs`).
+/// Producer: `pin_drag.rs::finish_pin_drag` (resize, or text page screen-height change).
 pub(super) static PIN_BOX_REQUEST: Lazy<Mutex<Option<ScreenRegion>>> =
     Lazy::new(|| Mutex::new(None));
