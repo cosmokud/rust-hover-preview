@@ -1,41 +1,34 @@
-//! Font previews: what a font is, the lines its own character map covers, and the file the
-//! browser engine draws it from.
+//! Font previews: coverage-checked specimen lines from the font's `cmap`, plus the browser source
+//! path for the WebView2 font page.
 //!
-//! A font is not a picture to a decoder either, and this app does not rasterize one — the
-//! release binary carries no rasterizer, no shaping stack and no font parser of the kind
-//! that draws text. What draws a font is the same browser engine the SVG previews use, in
-//! a window of its own, pointed at a page of this app's own with the font in it through
-//! `@font-face`; see `webview_preview`. That engine reads all five formats a font goes by,
-//! TrueType and CFF outlines, the two webfont containers and a collection of faces, so the
-//! drawing costs this app no reader at all.
+//! No rasterizer, shaping stack or glyph-outline parser lives in this binary: WebView2 draws the font in a
+//! page of this app's own through `@font-face`
+//! (`src/engines/webview_preview/pages.rs::font_page`), and reads all five shapes — TrueType, CFF,
+//! WOFF, WOFF2, TTC collection.
 //!
-//! What is left here is the specimen, and the one question the engine cannot answer.
+//! Coverage check (`src/readers/font_preview/specimen.rs::sample_lines`): WebView2 falls back per
+//! glyph silently, so a specimen line is drawn only when the font's `cmap` maps every
+//! non-whitespace character of it (`covers`). All ten `SAMPLE_LINES` the font covers are drawn
+//! (Latin pangram first when covered, then Japanese, Chinese, Korean, Cyrillic, Greek, Arabic,
+//! Hebrew, Thai, Devanagari). GOTCHA: only when the font covers none of the ten lines is the
+//! specimen built from its own `cmap` — the first `FALLBACK_LINE_CHARACTERS` (32) drawable chars
+//! in `cmap` order (`CharacterMap::drawable_codes`, private-use included for icon fonts); a font
+//! with no drawable chars returns `None`.
 //!
-//! The question is what a font *covers*. A browser falls back per glyph and says nothing
-//! about it: a page that draws 「いろは」 in a Latin-only font draws it in a system font, at
-//! the same size and in the same layout, and a preview that showed it would be claiming
-//! something about the font that is not true. So the sample lines *are* the font's own
-//! coverage: each one is checked against the font's character map, and only the lines the
-//! map answers for are drawn — the pangram always among them where the font has Latin, and
-//! a line apiece where it has Japanese, Chinese, Korean, Cyrillic, Greek, Arabic, Hebrew,
-//! Thai or Devanagari. A font of a script there is no line for — a Georgian one, a symbol
-//! one — is drawn from the characters its own map holds, and so is a font with no script at
-//! all: an icon font's glyphs are private-use ones, and a line of them is what a specimen of
-//! such a font is for. Both are the same answer reached the other way round.
+//! Cost/storage: `read_within_budget` reads the file whole under `decode_budget_bytes()`;
+//! `tables_of` extracts only `cmap` and `name`. WOFF inflates each needed table with zlib (`inflate`,
+//! stored-whole tables copied as-is); WOFF2 keeps one Brotli stream and decompresses only up to
+//! the last needed table, bounded by the budget (`decompress`). Nothing is rasterized and no
+//! outline is parsed. Specimens are memoized in `SPECIMENS` keyed by `(path, FileVersion{modified,
+//! len}, face)` with LRU cap `MAX_HELD_SPECIMENS` = 32; `None` answers are cached too (same shape
+//! as `src/readers/svg_preview.rs` measurement cache).
 //!
-//! Answering it costs a read of the file under the budget every other read is answered
-//! under, and a parse of two of its tables: the character map, and the `name` table the
-//! preview is titled with. Nothing is rasterized, nothing is held decoded, and what is kept
-//! between hovers is the answer — keyed by the file and the version of it that was read, the
-//! way an SVG document's measurement is. The two table readers are a WOFF2 font's Brotli
-//! stream and a WOFF one's per-table zlib, which is all that stands between a webfont and
-//! the same two tables a `.ttf` holds in the open.
-//!
-//! One thing is written to disk, and it is the one thing the engine cannot be handed: a page
-//! has no syntax for naming a face inside a collection, so a `.ttc` is answered with the face
-//! the setting names written out as a font of its own, beside the browser's own profile
-//! folder and named for the file, the version of it and the face — where the next run's
-//! startup clears it away with everything else that folder held.
+//! Disk: only a `.ttc` face is written out — a page cannot name a face inside a collection, so
+//! `specimen::browser_source` extracts `specimen.face` as a standalone sfnt to
+//! `<user_data_folder>/fonts/<path_hash:016x>-<file_stamp>-<face>.<otf|ttf>`, where the profile
+//! folder is `src/engines/webview_preview/environment.rs::user_data_folder` (per-run `<pid>`, or
+//! `RHP_WEBVIEW_PROFILE`); stale profile folders are swept by `clear_stale_profiles` at next
+//! start.
 
 mod font_tables;
 mod specimen;

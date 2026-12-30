@@ -1,42 +1,36 @@
-//! The first page of a comic book, read out of the container it is filed in.
+//! First plate of a comic container (`.cbz` zip, `.cbr` rar, `.cbc` Calibre zip), read directly.
 //!
-//! A comic this app is asked about is not a drawing format at all: a `.cbz` is a zip of plates, a
-//! `.cbr` is a rar of them, and a `.cbc` — Calibre's own container — is a zip of several comics'
-//! pages under a folder each, with a `comics.txt` naming the comics. What all three have in common
-//! is the answer to a hover: what the file holds first, as a page.
+//! WHY: the Calibre engine converts a comic by unpacking the archive and re-encoding every plate
+//! into a PDF (minutes and ~100 MB for a large comic; see
+//! `src/formats/lists/built_ins.rs::DEFAULT_EBOOK_EXTENSIONS`), whereas a hover needs one
+//! picture: the archive table of contents is read for names only, then the chosen entry is
+//! inflated, decoded and drawn. Nothing is written to disk; `entry_bytes` reads the member under
+//! `decode_budget_bytes()`, the same ceiling every container reader uses
+//! (`src/readers/archive_listing.rs::entry_bytes`, `src/readers/project_image.rs`).
 //!
-//! The page is read here rather than converted by an engine, and that is the whole of why this
-//! module exists. The engine that reads comics unpacks the archive, decodes *every* plate, rewrites
-//! it — trims borders, adjusts levels, resizes to a device profile and converts it to greyscale
-//! unless it is told not to — and builds a document out of the lot, which for the comics this was
-//! built against is a hundred megabytes and minutes of work between the hover and the page. What a
-//! hover needs is one picture, and one picture is what an archive can hand over directly: the
-//! headers are walked for the *names* (which decompresses nothing at all) and then the one entry
-//! that is the page is inflated, decoded and drawn. A hundred-megabyte comic costs a page.
+//! Plate selection (`first_page_name`):
+//! - `is_page_name`: extension after the last `.` must be in `PAGE_NAMES` (lowercased), and the
+//!   entry path must not contain `MACOSX_FOLDER` (`__MACOSX`, macOS resource forks). Directory
+//!   and encrypted entries are skipped by the caller filter.
+//! - `natural_order`: digit runs compare numerically (leading zeros ignored; shorter digit run
+//!   first on equal value, so `2.jpg` < `02.jpg` < `10.jpg`); all other chars compare after
+//!   `to_ascii_lowercase`. This picks the first plate by page number, not archive position.
+//! - `.cbc` (Calibre): treated as a flat zip of plate entries in per-comic folders; `comics.txt`
+//!   is never read, and a `.cbc` that holds whole `.cbz`/`.cbr` files instead of plates yields no
+//!   preview. Plates in
+//!   formats only the Windows codec can decode (`webp`, `avif`, `heic`, `jxl`) are deliberately
+//!   absent from `PAGE_NAMES` because those decoders take paths, not member bytes; see `TODO.md`
+//!   ("Unsupported Comic Formats").
 //!
-//! Which entry is the page is a question about names, and the rules are the ones the comic readers
-//! and the engine's own comic input agree on:
+//! NOT DONE (deliberate): a two-page spread is drawn whole, never split; nothing is rewritten.
+//! This module caches only `DIMENSIONS` (the first plate's size, not pixels); the archive listing
+//! is cached separately in `src/readers/archive_listing.rs::LISTINGS`, and each hover re-decodes
+//! the plate (`dimensions`). `clear_dimensions` is called by the away flush
+//! (`src/app/away_flush.rs::flush_the_caches`).
 //!
-//! * **A plate is a picture**, by the name it is written under: `jpg`, `jpeg`, `jpe`, `jfif`, `png`,
-//!   `gif`, `bmp`, `tif` and `tiff` — the formats this app decodes a comic's plate with. Anything
-//!   else in the container is not a page: a `ComicInfo.xml`, a `comics.txt`, a readme beside the
-//!   plates.
-//! * **What a Macintosh left behind is not a page.** A zip written on macOS carries a `__MACOSX`
-//!   folder of resource forks whose names shadow the real ones, and a plate chosen from there is a
-//!   file that is not a picture at all.
-//! * **And the first plate is the first by name, counted rather than spelled.** Plates are numbered
-//!   and the numbering is padded to different widths by different writers — a `2.jpg` that sorts
-//!   after a `10.jpg` is not the second page of anything — so the comparison is by runs of digits:
-//!   a run of digits is a number, and everything else is compared as it is written.
-//!
-//! What is *not* done to it is as deliberate as what is. A plate that is two pages of the comic
-//! side by side — a spread, which every scan of a printed book has — is drawn as the one page it is
-//! rather than cut in half: a preview is a picture of a page, and half a spread is not a picture of
-//! anything. Nothing is written to disk: the plate is inflated into memory under the ceiling one
-//! hover may decode for and decoded from there, which is the rule every container reader here
-//! follows (see `project_image`). And what is held between hovers is a page's *size*, not the page:
-//! a comic is a decode with nothing cached in front of it, so a second hover costs the same decode
-//! as the first and nothing more (see `dimensions`).
+//! XREF: `src/readers/archive_listing.rs::{listing_for, entry_bytes}`,
+//! `src/ui/preview_window/load.rs::load_comic_page`,
+//! `src/ui/preview_window/dimensions.rs::comic_box`.
 
 use crate::config::config::image_decode_limits;
 use crate::readers::archive_listing;
@@ -45,30 +39,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// The names a comic's plates are written under, which are the picture formats this app decodes a
-/// plate with.
+/// Lowercase, dot-less extensions accepted as a comic plate.
 ///
-/// The set is a judgement about comics rather than the whole of what a picture can be: a comic is
-/// written in the formats a scanner and a page of artwork are written in, and a `.psd` or an `.exr`
-/// is not a plate anybody publishes. A plate of a format this app reads only through the codec
-/// Windows has — a `.webp`, an `.avif` — is deliberately absent for a reason that is this
-/// module's own: what is decoded here is a *member* rather than a file, and every decoder behind
-/// this set reads bytes. Those two would need a stream over memory to be handed to the codec, which
-/// is a piece of work of its own and is written down in TODO.md.
+/// Curated for comics (no `psd`, `exr`, ...), and limited to formats the `image` crate decodes
+/// from in-memory bytes: `webp`, `avif`, `heic` and `jxl` are deliberately absent because those
+/// decoders take a file path rather than a member buffer (`TODO.md`, "Unsupported Comic
+/// Formats").
 const PAGE_NAMES: &[&str] = &[
     "bmp", "gif", "jfif", "jpe", "jpeg", "jpg", "png", "tif", "tiff",
 ];
 
-/// The folder a Macintosh keeps the resource forks of a zip's members in, whose names shadow the
-/// members they belong to.
+/// macOS resource-fork path fragment rejected by `is_page_name`; matched anywhere in an entry's
+/// path (not only as the leading folder), since those entries shadow the real plates.
 const MACOSX_FOLDER: &str = "__MACOSX";
 
-/// Entries the size cache holds before it is emptied.
+/// Entry cap of `DIMENSIONS` (`crate::cache::BoundedCache`, true LRU eviction).
 const DIMENSION_CACHE_MAX_ENTRIES: usize = 512;
 
-/// What a size is only valid for: the file, and the version of it the size was read from. A comic
-/// saved again is another archive — a volume added to it is the case that matters — and its first
-/// page can be another plate.
+/// Cache key for a plate size: path, modification time and byte length (`modified: None`,
+/// `len: 0` when metadata fails). Re-saving the comic (e.g. adding a volume) changes the key, so
+/// the old first plate's size is not reused.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DimensionKey {
     path: PathBuf,
@@ -76,22 +66,26 @@ struct DimensionKey {
     len: u64,
 }
 
-/// A plate's size, keyed by the comic and its version. `None` records a container with no plate in
-/// it, so a file this reader has no answer for is not opened on every hover.
+/// First plate size per comic version; `None` caches "container has no plate" so a plate-less or
+/// unreadable file is not re-opened on every hover.
 type DimensionCache = crate::cache::BoundedCache<DimensionKey, Option<(u32, u32)>>;
 
 static DIMENSIONS: Lazy<Mutex<DimensionCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(DIMENSION_CACHE_MAX_ENTRIES)));
 
-/// Give the held sizes back, which is what the away timer asks for (see `app::away_flush`): the
-/// next comic is opened and read again.
+/// Drops all held plate sizes; called by the away flush
+/// (`src/app/away_flush.rs::flush_the_caches`).
 pub(crate) fn clear_dimensions() {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.clear();
     }
 }
 
-/// The size of the first plate of the comic `path` holds, in pixels.
+/// Pixel size (`width`, `height`) of the comic's first plate, parsed from the plate's image header
+/// (`into_dimensions`), not a full decode.
+///
+/// CONTRACT: memoized in `DIMENSIONS` under `dimension_key(path)`; `None` answers are cached too,
+/// so a plate-less or unreadable container is not re-listed on each hover.
 pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     let key = dimension_key(path);
     if let Ok(mut cache) = DIMENSIONS.lock() {
@@ -106,8 +100,12 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     dimensions
 }
 
-/// The first plate of the comic `path` holds, decoded into `width` by `height` and handed back as
-/// BGRA, top down, the way every frame in this app is composed.
+/// First plate of the comic decoded and resampled to exactly `width` x `height` BGRA, top-down,
+/// 4 bytes per texel (`src/ui/preview_window/picture_resize.rs::resize_picture_to_bgra`).
+///
+/// CONTRACT: `None` if either dimension is 0, the container has no plate, the entry is missing or
+/// over `decode_budget_bytes()`, or the image reader limits/decode fail
+/// (`src/config/config/defaults.rs::image_decode_limits`).
 pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     if width == 0 || height == 0 {
         return None;
@@ -127,12 +125,11 @@ pub fn decode(path: &Path, width: u32, height: u32) -> Option<Vec<u8>> {
     ))
 }
 
-/// The name of the plate a comic is previewed from, out of the archive's own table of contents.
+/// Name of the first plate in the archive's table of contents (`listing_for(path, None)`), chosen
+/// by `is_page_name` then `natural_order`; `None` if no entry qualifies.
 ///
-/// It is the question the whole reader is built on, and it is public because it is the one a
-/// diagnostic asks: a comic whose preview does not appear is a comic whose first plate is either not
-/// in the container or not where this reader looked, and which of the two it is is what this answers
-/// without decoding anything.
+/// Public for the diagnostic probe (`src/ui/preview_window/tests/engine_probes.rs`): answers
+/// whether a comic has a plate without decoding anything.
 pub fn first_page_name(path: &Path) -> Option<String> {
     let listing = archive_listing::listing_for(path, None)?;
 
@@ -145,8 +142,10 @@ pub fn first_page_name(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether an entry's name is a plate's: one of the picture formats a plate is written in, and not
-/// something a Macintosh left beside the real members.
+/// Whether an entry name is a plate: no `MACOSX_FOLDER` substring anywhere in the path, and the
+/// extension after the last `.` (lowercased) is in `PAGE_NAMES`.
+///
+/// The directory/encrypted filter is in `first_page_name`, not here.
 fn is_page_name(name: &str) -> bool {
     if name.contains(MACOSX_FOLDER) {
         return false;
@@ -159,17 +158,13 @@ fn is_page_name(name: &str) -> bool {
     PAGE_NAMES.contains(&extension.to_lowercase().as_str())
 }
 
-/// The order two plates are named in: by runs of digits, with everything else compared as it is
-/// written.
+/// Total order for picking the first plate: digit runs compare by numeric value, every other
+/// character compares by `to_ascii_lowercase` (ASCII-only case folding).
 ///
-/// It is what makes `2.jpg` come before `10.jpg`, which the plain order of a name does not: a plate
-/// is numbered, and a writer pads the numbers to whatever width its own count needs, so the two
-/// spellings of the second page are `2` and `02` and neither of them sorts where it belongs. A
-/// run of digits is compared as the number it is — and where two runs are the same number, the
-/// shorter one comes first, so `2` sits before `02` rather than the other way round.
-///
-/// Everything else is compared without case, because a plate's own name is written by whoever
-/// scanned it rather than by a format: `Chapter` and `chapter` are the same folder of a comic.
+/// WHY: writers pad page numbers to different widths, so plain lexicographic order puts `10.jpg`
+/// before `2.jpg`. Leading zeros are ignored for the value (`2` == `02`); on equal value the
+/// shorter digit run sorts first (`2` < `02`), and both runs are consumed so comparison resumes
+/// after the numbers.
 fn natural_order(left: &str, right: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
@@ -203,8 +198,11 @@ fn natural_order(left: &str, right: &str) -> std::cmp::Ordering {
     }
 }
 
-/// The order of two runs of digits, each begun by the character already taken from it. Both runs
-/// are consumed, so the caller goes on with what follows the number.
+/// Compares two digit runs whose first characters were already taken from the char iterators;
+/// consumes both runs to the end of their digits so the caller resumes after the numbers.
+///
+/// Numeric value compares by trimmed length then lexicographically; equal values tiebreak on
+/// `left_digits.len()` vs `right_digits.len()` (shorter spelling first).
 fn compare_number(
     left: &mut std::iter::Peekable<std::str::Chars<'_>>,
     right: &mut std::iter::Peekable<std::str::Chars<'_>>,
@@ -237,7 +235,7 @@ fn compare_number(
     }
 }
 
-/// The size the first plate is stored at, read from the plate's own header.
+/// First plate's pixel size: `first_page_name` -> `entry_bytes` -> header-only `picture_dimensions`.
 fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     let name = first_page_name(path)?;
     let bytes = archive_listing::entry_bytes(path, &name)?;
@@ -245,7 +243,7 @@ fn probe_dimensions(path: &Path) -> Option<(u32, u32)> {
     picture_dimensions(&bytes)
 }
 
-/// A picture's own size, read from its header.
+/// Header-only pixel size of an image in memory (`image::ImageReader::into_dimensions`).
 fn picture_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -254,8 +252,7 @@ fn picture_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// The comic and the version of it a size is read from, read the way every other held value in this
-/// app is: what a file is, is its name as it is now, what it weighed, and when it was last written.
+/// Builds the `DimensionKey` for `path`; metadata failure yields `modified: None`, `len: 0`.
 fn dimension_key(path: &Path) -> DimensionKey {
     let metadata = std::fs::metadata(path).ok();
 
@@ -268,8 +265,7 @@ fn dimension_key(path: &Path) -> DimensionKey {
     }
 }
 
-/// Record a size that has been read, so an archive's table of contents is not walked again for
-/// every hover of it.
+/// Stores `dimensions` (including `None`) in `DIMENSIONS` under `key`.
 fn remember_dimensions(key: DimensionKey, dimensions: Option<(u32, u32)>) {
     if let Ok(mut cache) = DIMENSIONS.lock() {
         cache.insert(key, dimensions);
@@ -282,8 +278,8 @@ mod tests {
     use image::ImageEncoder;
     use std::io::Write;
 
-    /// A comic holding the plates named, in the order they are named, stored rather than deflated:
-    /// what these fixtures are asked is which plate is chosen.
+    /// Writes a stored (uncompressed) zip of `members` in the given order; fixtures test plate
+    /// selection, not compression.
     fn write_comic(path: &Path, members: &[(&str, Vec<u8>)]) {
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
@@ -311,10 +307,9 @@ mod tests {
         bytes
     }
 
-    /// The plate a comic is previewed from is the first one by *name* rather than by where the
-    /// archive happens to keep it, and the names a comic is filed under are not the names a
-    /// container is written in: a `ComicInfo.xml` beside the plates is not a page, and a plate of
-    /// the resource fork a Macintosh left in the zip is not one either.
+    /// First plate is chosen by sorted name, not archive position: `ComicInfo.xml` is not a page,
+    /// `__MACOSX/000.jpg` is rejected as a resource fork, and `1.bmp` beats `2.bmp`/`10.bmp`;
+    /// `dimensions` returns that plate's own size.
     #[test]
     fn reads_the_first_plate_by_name_rather_than_by_position() {
         let path = std::env::temp_dir().join("rust-hover-preview-comic-order.zip");
@@ -344,8 +339,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A container with nothing to show a page of is answered with nothing: no preview is the
-    /// answer for a box of text, and it is the answer that starts no decoder.
+    /// A container with no plate (`comics.txt`, `readme.txt`, a directory) returns `None` from
+    /// `first_page_name` and `dimensions`, with no decoder started.
     #[test]
     fn answers_nothing_for_a_box_of_something_else() {
         let path = std::env::temp_dir().join("rust-hover-preview-comic-none.zip");
@@ -365,9 +360,8 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A comic is a book rather than an album of unrelated pictures, so the plates are ordered the
-    /// way a reader opens them: by the number in the name, whenever the writer's padding would put
-    /// them in another order entirely.
+    /// `natural_order`: numeric digit runs, leading-zero padding ignored, shorter spelling first on
+    /// equal value, chapter directory compared before the plate inside it, ASCII case-insensitive.
     #[test]
     fn counts_the_numbers_in_a_name_rather_than_spelling_them() {
         let mut names = vec!["10.jpg", "2.jpg", "1.jpg", "02.jpg", "100.jpg", "000.jpg"];

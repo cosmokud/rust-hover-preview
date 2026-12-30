@@ -1,31 +1,21 @@
-//! Where in a file a sound starts, and where each sound was last left.
+//! Sound seek memory: where a hovered sound starts and where each sound was last left off.
 //!
-//! Two halves of one question, and the question belongs to a sound alone: a hover on a picture
-//! or a document is answered in a moment and the preview goes away, while a hover on a sound is
-//! a few seconds of the file *being listened to* — and a file being listened to again is
-//! usually wanted from where it was left rather than from the top. What the tray's
-//! `Volume → Audio Seek` names is how a hover answers that, and [`AudioSeek`] holds the four
-//! answers: where the file was left, at its beginning, half way in, or anywhere at all.
+//! `AudioSeek` (tray `Preview Settings → Audio → Seek` for hovers and `… → Audio → Pin Mode →
+//! Seek` for pins; `src/shell/tray/menus.rs`) selects one of four answers. `Remember` is the only
+//! mode that resumes stored positions; `Start`/`Middle`/`Random` are pure rules in `planned` (a
+//! non-Remember run still lazily loads the file on the unconditional hover-end `flush`).
 //!
-//! The first of those is the only one this module remembers anything for, and the memory is
-//! deliberately a piece of disk rather than a piece of the run: a hover that was resumed after
-//! a restart is the whole point of it, and a map of a path to a number of seconds is a few
-//! dozen bytes — cheap enough that keeping it under the temp folder costs less than deciding
-//! what is worth keeping. It is held in memory once read and written back when it changes,
-//! which is what a run pays: one read at the first sound hovered, and one small write per five
-//! seconds of listening and per hover that ends (see [`remember`] and [`flush`]).
+//! Persistence: one line per sound in `<temp>/rust-hover-preview/audio/seek.txt`
+//! (`memory_path`), lazily loaded on first memory access (`with_memory`), written on `remember`
+//! at most once per `FLUSH_INTERVAL` (first entry writes immediately) and on `flush` when a hover
+//! ends (`src/ui/preview_window/video_playback.rs::stop_video_playback`). `clear_memory` drops the
+//! in-memory copy on away flush (`src/app/away_flush.rs::flush_the_caches`); the file stays for
+//! the next lazy read.
 //!
-//! What the file is bounded by is a ceiling of one gigabyte, in the code rather than in
-//! `config.ini` or the tray, and there is deliberately no setting beside it: what a user would
-//! be answering with such a setting is a question about a file of a few dozen bytes per sound
-//! ever hovered, and the ceiling is not a budget anyone tunes — it is what keeps the one case
-//! that could grow it from growing it without end (see [`MEMORY_LIMIT_BYTES`]).
-//!
-//! The position itself is the player's: the engine's own clock where Windows plays a sound and
-//! this app's clock over the player's start where FFmpeg does (see `audio_clock`). Nothing here
-//! measures anything, and nothing here knows what a sound is — what it is handed is where the
-//! sound on screen had got to, and what it hands back is where the next hover of that file
-//! starts.
+//! Bound: `MEMORY_LIMIT_BYTES` (1 GiB, hard-coded, no config/tray setting); `render` evicts
+//! entries with the smallest `Entry.used` first. Positions are caller-supplied: `audio_clock` in
+//! `src/ui/preview_window/audio_engine.rs` (native media-engine clock, or wall clock over an
+//! FFmpeg player start); nothing here measures or decodes audio.
 
 use crate::config::config::AudioSeek;
 use once_cell::sync::Lazy;
@@ -36,33 +26,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How much of the temp folder the memory may take.
-///
-/// A ceiling rather than a budget, and one no honest use of the file can reach: an entry is
-/// thirty-odd bytes — a hash of a path, the seconds into the file, and when it was touched —
-/// so a gigabyte of them is some thirty million sounds hovered, which is a machine that has
-/// listened to every file it owns and every file it ever deleted as well. What it is here for
-/// is the other end of that: a sound hovered is a line written, nothing ever prunes a line
-/// whose file is gone, and what this says is that even a machine left running over a lifetime
-/// of hovers has a file of a known, finite size rather than one that grows with the years. The
-/// least recently left-off sounds are the ones given up first (see `render`), so what a memory
-/// at the ceiling has forgotten is what nothing has listened to in the longest time.
+/// Upper bound on the total bytes of entry lines kept in the seek memory file.
+/// UNIT: bytes (1 GiB). Hard-coded ceiling, no `config.ini` or tray setting: a line is ~40 B,
+/// nothing prunes lines for deleted files, so this bounds the file over a lifetime of hovers.
+/// Eviction order is oldest `Entry.used` first (`render`).
 const MEMORY_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// How long a position may stand unwritten while a sound plays.
-///
-/// The memory is written as it changes rather than per tick — the card is repainted four times
-/// a second and a write per repaint would be four writes a second for a number that moved by a
-/// quarter of one — and a hover that ends writes what it has whatever this says (see [`flush`]),
-/// which is the write that matters: a file the pointer has left is a file whose position is
-/// settled. What is left between the two is a crash or a kill, which costs at most this much of
-/// the sound's position rather than the whole of it.
+/// Minimum interval between seek-file writes while a sound plays.
+/// UNIT: 5 s. `remember` writes on the first entry, then only when this much has elapsed since
+/// the last successful write; `flush` writes on hover end regardless, so a crash/kill loses at
+/// most this much position.
+/// WHY not per repaint: the card repaints every `AUDIO_NAME_REPAINT` (33 ms) while playing
+/// (`src/ui/preview_window/audio_engine.rs::AUDIO_NAME_REPAINT`).
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Where the memory is kept: a folder of its own under the temp folder, because the loose files
-/// directly under that one are what a run which ended mid-render left behind and are swept on
-/// the way up (see `document_cache::discard_leftovers`), and a sound hovers were remembered
-/// across runs are not that.
+/// Seek memory file path: `<temp>/rust-hover-preview/audio/seek.txt` (non-test), or
+/// `<temp>/rust-hover-preview-audio-seek-tests/seek.txt` under `#[cfg(test)]`.
+///
+/// WHY subfolder: `src/engines/document_cache.rs::discard_leftovers` sweeps loose files directly
+/// under `temp_folder()` (`<temp>/rust-hover-preview`) at startup and never descends, so this
+/// file survives cleanup.
 fn memory_path() -> PathBuf {
     #[cfg(test)]
     let root = std::env::temp_dir().join("rust-hover-preview-audio-seek-tests");
@@ -74,36 +57,32 @@ fn memory_path() -> PathBuf {
     root.join("seek.txt")
 }
 
-/// Where each sound was left, as one line a file: the key of the file it is about, the seconds
-/// into it the sound had played, and the moment it was last left at.
+/// Value of one memory line (`key\tposition\tused`); the key is the `key(path)` hash and is not
+/// stored here.
 ///
-/// The last of those is what the ceiling gives up first and nothing else reads it, so it is a
-/// plain count of seconds since the epoch rather than anything this run has to keep. The key is
-/// a hash rather than the path itself, for the reason every other file this app writes under
-/// the temp folder is named the way it is: a line is a fixed size whatever the file is called,
-/// and nothing about a path can be read as the shape of the line it is on.
+/// `used` is read only by `render`'s eviction (ascending = evicted first); it is epoch seconds
+/// rather than an `Instant` so it survives restarts in the file.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Entry {
-    /// How far into the file the sound had played, in seconds.
+    /// UNIT: seconds into the file; finite and `>= 0.0` (enforced by `parse` and `remember`).
     position: f64,
-    /// When it was last left off, in seconds since the epoch.
+    /// UNIT: seconds since Unix epoch; read only for LRU eviction in `render`.
     used: u64,
 }
 
-/// Everything remembered, and what the run knows about the file it is written to.
+/// Process copy of the seek file and its bookkeeping.
 struct Memory {
-    /// Where each sound was left, by the key of the file it is about.
+    /// Entries keyed by `key(path)` 16-hex hash.
     entries: HashMap<String, Entry>,
-    /// Whether anything has been remembered since the file was last written.
+    /// True when `entries` changed since the last successful `write`.
     dirty: bool,
-    /// Whether the file has been read in yet. Nothing is read until a sound asks: the launch
-    /// has a tray icon to put up, and a memory nothing has hovered for is not part of it.
+    /// False until the first `with_memory` access loads the file (`read`).
     loaded: bool,
-    /// When the file was last written, for the interval above.
+    /// `Instant` of the last successful `write`; `None` until the first write.
     written: Option<Instant>,
 }
 
-/// The memory, held as the process's own copy of the file.
+/// Process-wide seek memory; lazily initialised, then holds the in-memory copy of `seek.txt`.
 static MEMORY: Lazy<Mutex<Memory>> = Lazy::new(|| {
     Mutex::new(Memory {
         entries: HashMap::new(),
@@ -113,17 +92,12 @@ static MEMORY: Lazy<Mutex<Memory>> = Lazy::new(|| {
     })
 });
 
-/// Where a sound should start playing, for the way the tray has asked for.
+/// Start position in seconds for `path` under `seek`, given the probed `duration` in seconds.
 ///
-/// Every answer but the first is arithmetic: the beginning is no seconds in, the middle is half
-/// of the length the probe read, and anywhere at all is a fraction of it drawn from the clock
-/// (see `anywhere`). A file whose length is not known is a file none of those three can be
-/// asked of, and one is answered with the beginning — which is also what a hover did before
-/// there was a setting, and the only answer that needs nothing known about the file.
-///
-/// `Remember` is the memory: a file this app has left off somewhere starts there, and one it
-/// has never hovered — or one whose remembered position is past a length the file no longer
-/// has — starts at the beginning.
+/// Only `Remember` consults the memory (`remembered`); `Start`/`Middle`/`Random` ignore it.
+/// CONTRACT: unknown, non-finite or non-positive `duration` -> `Middle`/`Random` fall back to
+/// 0.0. `Remember` returns the sanitized remembered position (unclamped when length is unknown)
+/// or 0.0 when none; a remembered position past a known length is clamped to `length * 0.99`.
 pub fn start_position(path: &Path, seek: AudioSeek, duration: Option<f64>) -> f64 {
     let remembered = match seek {
         AudioSeek::Remember => remembered(path),
@@ -133,12 +107,11 @@ pub fn start_position(path: &Path, seek: AudioSeek, duration: Option<f64>) -> f6
     planned(seek, remembered, duration, anywhere())
 }
 
-/// The answer the four ways of starting a sound come to, from what is remembered about the file
-/// and a fraction of it to land at.
+/// Pure rule behind [`start_position`]: map `seek` to a position using the sanitized `duration`
+/// (finite and > 0, else treated as unknown), `remembered`, and `pick` in `0.0..1.0` from
+/// `anywhere()`.
 ///
-/// Split out of [`start_position`] so that the rule can be read and tested without a file, a
-/// clock or a random number: what the three are is the file's own length, the one number the
-/// answers that are not the beginning all lean on.
+/// Split out so tests can exercise every mode without a file, clock or random source.
 fn planned(seek: AudioSeek, remembered: Option<f64>, duration: Option<f64>, pick: f64) -> f64 {
     let length = duration.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
 
@@ -146,10 +119,8 @@ fn planned(seek: AudioSeek, remembered: Option<f64>, duration: Option<f64>, pick
         AudioSeek::Remember => remembered
             .filter(|position| position.is_finite() && *position >= 0.0)
             .map(|position| match length {
-                // A file that has been edited since it was listened to — shortened, or
-                // re-encoded to something else — is one the old position may not even be
-                // inside of, so it is brought into the file rather than handed to a player
-                // that would refuse it or play it from wherever it liked.
+                // File edited since it was left (shortened/re-encoded): clamp old position to
+                // `length * 0.99` instead of handing the player a position past EOF.
                 Some(length) => position.min(length * 0.99),
                 None => position,
             })
@@ -160,7 +131,8 @@ fn planned(seek: AudioSeek, remembered: Option<f64>, duration: Option<f64>, pick
     }
 }
 
-/// How far into a file `path` was left off, where anything is remembered about it.
+/// Seconds remembered for `path`, sanitized to finite `>= 0.0`; `None` when absent. Lazily loads
+/// the file on first call via `with_memory`.
 fn remembered(path: &Path) -> Option<f64> {
     let key = key(path);
 
@@ -173,12 +145,12 @@ fn remembered(path: &Path) -> Option<f64> {
     })
 }
 
-/// Remember that the sound of `path` had played to `position` seconds, writing the memory out
-/// when enough has changed since the last write for a write to be worth it.
+/// Record `path` at `position` seconds, set `dirty`, and write to disk immediately if this is the
+/// first write or `FLUSH_INTERVAL` has elapsed since the last successful write.
 ///
-/// What this costs a hover is nothing at all unless the mode is the one that reads it back:
-/// the other three ways of starting a sound are rules rather than memories, and a run that is
-/// on one of them neither reads a file nor writes one (see `start_position`).
+/// CONTRACT: non-finite or negative `position` is ignored (no entry, no write). Caller gates on
+/// `position_is_remembered` (`src/ui/preview_window/audio_engine.rs`), so non-Remember modes never
+/// call this; this function itself does not check the mode.
 pub fn remember(path: &Path, position: f64) {
     if !position.is_finite() || position < 0.0 {
         return;
@@ -205,12 +177,11 @@ pub fn remember(path: &Path, position: f64) {
     });
 }
 
-/// Write out what has been remembered since the last write, however recently that was.
+/// Write the memory if `dirty`, ignoring `FLUSH_INTERVAL`.
 ///
-/// It is what a hover that ends calls: the position of a sound is settled the moment its file
-/// is left, and a memory waiting out the interval above would be a position the next hover of
-/// the file was answered from the position before — which is a sound dropped back a few seconds
-/// between two hovers of it, and exactly the thing this module exists to avoid.
+/// Called unconditionally on hover end from
+/// `src/ui/preview_window/video_playback.rs::stop_video_playback`. Even when not dirty,
+/// `with_memory` lazily reads the file on first call.
 pub fn flush() {
     with_memory(|memory| {
         if memory.dirty {
@@ -219,9 +190,11 @@ pub fn flush() {
     });
 }
 
-/// Empty the process's copy of the sound memory, which is what the away timer asks for (see
-/// `app::away_flush`): what is dirty is written out first, and the file stays on disk so the next
-/// sound reads it back lazily.
+/// Drop the process's in-memory entries after writing if `dirty`; away-flush entry point
+/// (`src/app/away_flush.rs::flush_the_caches`).
+///
+/// CONTRACT: file stays on disk and `loaded = false`, so the next access re-reads it; if `write`
+/// fails (`dirty` stays true) the entries are kept and the clear is skipped.
 pub(crate) fn clear_memory() {
     if let Ok(mut memory) = MEMORY.lock() {
         if memory.dirty {
@@ -236,12 +209,14 @@ pub(crate) fn clear_memory() {
     }
 }
 
-/// Ask the memory a question, reading the file in the first time one is asked.
+/// Lock `MEMORY` and run `ask`, lazily loading the file once.
+///
+/// GOTCHA: a poisoned lock does not propagate: `ask` runs against a throwaway empty `Memory`
+/// (`loaded: true`), so a `remember` through it writes a file containing only that new entry.
 fn with_memory<T>(ask: impl FnOnce(&mut Memory) -> T) -> T {
     let Ok(mut memory) = MEMORY.lock() else {
-        // A poisoned lock is another thread's panic in a map of positions, which is not a
-        // reason to answer a hover with a player that will not start: what is remembered is
-        // read as nothing and written over.
+        // Poisoned lock (another thread panicked): answer with a throwaway empty map instead of
+        // failing the hover; `remember` then overwrites the file with only its one entry.
         return ask(&mut Memory {
             entries: HashMap::new(),
             dirty: false,
@@ -258,9 +233,7 @@ fn with_memory<T>(ask: impl FnOnce(&mut Memory) -> T) -> T {
     ask(&mut memory)
 }
 
-/// The file as the map it holds, with anything a line does not say dropped rather than guessed
-/// at: a memory is a convenience, and a file something else has written into is answered with
-/// the sounds that are still readable in it.
+/// Read and parse `memory_path()`; missing or unreadable file -> empty map.
 fn read() -> HashMap<String, Entry> {
     let Ok(text) = std::fs::read_to_string(memory_path()) else {
         return HashMap::new();
@@ -269,7 +242,9 @@ fn read() -> HashMap<String, Entry> {
     parse(&text)
 }
 
-/// One line a file, as the file it came from: `key\tposition\tlast left off`.
+/// Parse memory text: one entry per line `key\tposition\tused` (epoch seconds). Blank lines and
+/// `;` comments skipped; lines missing any field, with unparseable numbers, or with a non-finite
+/// or negative position are dropped.
 fn parse(text: &str) -> HashMap<String, Entry> {
     let mut entries = HashMap::new();
 
@@ -300,11 +275,11 @@ fn parse(text: &str) -> HashMap<String, Entry> {
     entries
 }
 
-/// Write the memory out, giving up what the ceiling leaves no room for.
+/// Persist the memory: `render` evicts over `MEMORY_LIMIT_BYTES`, text is written to
+/// `seek.writing` beside `seek.txt` and renamed over it; on any failure returns leaving `dirty`
+/// and `written` unchanged (a failed rename removes the scratch file).
 ///
-/// Nothing is written where nothing has changed, and nothing is left half-written where the
-/// write fails: the text goes to a file beside the real one and is moved over it, so a run that
-/// is killed mid-write leaves the memory it had rather than one that cannot be read.
+/// Callers invoke only when `dirty`; `remember` additionally throttles by `FLUSH_INTERVAL`.
 fn write(memory: &mut Memory) {
     let text = render(&mut memory.entries, MEMORY_LIMIT_BYTES);
     let path = memory_path();
@@ -328,23 +303,22 @@ fn write(memory: &mut Memory) {
     memory.written = Some(Instant::now());
 }
 
-/// The memory as the text the file holds, with the entries `limit` leaves no room for given up
-/// — the ones left off longest ago first — so that the file is never larger than the ceiling
-/// however many sounds have been hovered.
+/// Serialize `entries` to file text, mutating `entries` by evicting lowest `Entry.used` (oldest
+/// left-off) until total line bytes <= `limit`. Output lines are sorted by key so the same map
+/// renders identical bytes (same determinism as config writes).
+/// XREF: `src/config/config/settings_io.rs::ordered_text` sorts config keys for the same reason.
 ///
-/// The lines are written in the order of their keys rather than in the order the map hands them
-/// back, for the reason `config` writes its own file that way: a file that is the same map
-/// written twice is the same bytes twice, which is what lets a change in it mean something.
+/// UNIT: `limit` compares the sum of `key + line_rest(entry)` bytes; the fixed `;` header line is
+/// not weighed, so the file on disk can exceed `limit` by the header length.
+/// GOTCHA: the header string literal still spells the legacy `Volume → Audio Seek → Remember`
+/// menu label; it is a data literal and must stay verbatim in a comment-only change.
 fn render(entries: &mut HashMap<String, Entry>, limit: u64) -> String {
     if entries.is_empty() {
         return String::new();
     }
 
-    // What each line weighs, in the bytes it is written as — the key, the tab-separated
-    // position and moment, and the newline — so that the ceiling is measured on the file the
-    // memory would be rather than on the map it is. The one line that says what the file is
-    // is not weighed: it does not grow with what is remembered, and a ceiling a few bytes
-    // under a gigabyte would be a strange thing to trim a memory for.
+    // Weigh each entry by its on-disk bytes: key + `line_rest` (tabs, `{:.3}` position, `used`,
+    // newline). The fixed `;` header line is deliberately not weighed.
     let weighed = |key: &str, entry: &Entry| key.len() as u64 + line_rest(entry).len() as u64;
 
     let mut order: Vec<(&str, u64)> = entries
@@ -353,8 +327,8 @@ fn render(entries: &mut HashMap<String, Entry>, limit: u64) -> String {
         .collect();
     order.sort_unstable_by_key(|(_, used)| *used);
 
-    // What is given up first is what was left off longest ago, and only as much of it as the
-    // ceiling asks for: a memory with room to spare is a memory that forgets nothing.
+    // Drop oldest-first (ascending `used`) only until the byte total is back within `limit`; a
+    // map already within limit loses nothing.
     let dropped: Vec<String> = {
         let mut over: u64 = entries
             .iter()
@@ -393,18 +367,18 @@ fn render(entries: &mut HashMap<String, Entry>, limit: u64) -> String {
     text
 }
 
-/// The half of a line that is not the key: the position, the moment, and the newline.
+/// Non-key part of an entry line: `\t{:.3}\t{used}\n`.
+/// UNIT: position formatted with 3 decimals; `used` in epoch seconds.
 fn line_rest(entry: &Entry) -> String {
     format!("\t{:.3}\t{}\n", entry.position, entry.used)
 }
 
-/// What a sound file is remembered by: its path, folded the way Windows folds one, so that a
-/// file is one sound however it was spelled when the pointer found it.
+/// Memory key for `path`: 16 lowercase hex chars of `StableHasher` (SipHash-2-4, fixed keys)
+/// over the lowercased lossy path string (`src/cache.rs::StableHasher`).
 ///
-/// A hash of the path rather than the path, because a line has to be a known size — see
-/// [`Entry`] — and nothing about the file's own name is in it, so a sound listened to and then
-/// re-encoded where it stands is the same sound with a position in a file that may now be a
-/// different length (which `planned` is what brings back into the file).
+/// GOTCHA: only case-folded (`to_lowercase`); `/` vs `\` or trailing dots/spaces hash
+/// differently. Hashing (not storing the path) keeps lines fixed width; no file stamp is included,
+/// so a re-encoded file at the same path keeps its position and `planned` clamps it.
 fn key(path: &Path) -> String {
     let mut hasher = crate::cache::StableHasher::new();
     path.to_string_lossy().to_lowercase().hash(&mut hasher);
@@ -412,14 +386,11 @@ fn key(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// A fraction of a file to start a sound at, for the way of starting one that is anywhere at
-/// all.
+/// Fraction in `0.0..1.0` for `AudioSeek::Random`.
 ///
-/// Nothing here needs a generator anyone could reproduce, and nothing is seeded from the file:
-/// two hovers of the same sound should not land in the same place, which is the whole of what
-/// `Random` is for. What it is drawn from is the clock, mixed with a count of how many of these
-/// have been drawn in this run — the clock alone is a value that barely moves between two
-/// hovers a moment apart, and the count alone would be a sequence the same every run.
+/// WHY not seeded from path: two hovers of the same sound should differ. Source: Unix-epoch
+/// nanoseconds XOR `DRAWN` counter * golden-ratio constant, hashed by `StableHasher`; clock alone
+/// barely changes between hovers, counter alone repeats every run.
 fn anywhere() -> f64 {
     static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -435,12 +406,12 @@ fn anywhere() -> f64 {
     let mut hasher = crate::cache::StableHasher::new();
     roll.hash(&mut hasher);
 
-    // The top fifty-three bits of the hash are a number that fits a `double` exactly, which is
-    // what makes the division land in `0.0..1.0` without a value ever coming back as one.
+    // Top 53 bits fill a `double` mantissa exactly; dividing by 2^53 yields `[0.0, 1.0)` (never
+    // 1.0).
     (hasher.finish() >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// How many seconds have passed since the epoch, as the moment a sound was last left off.
+/// Seconds since the Unix epoch (`0` if the clock is before it).
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -452,8 +423,8 @@ fn now() -> u64 {
 mod tests {
     use super::*;
 
-    /// Each of the four ways of starting a sound is the position it names: where the file was
-    /// left, the beginning, half of it, and the fraction of it a roll lands at.
+    /// All four `AudioSeek` modes map as named: Remember -> remembered; Start -> 0; Middle ->
+    /// duration / 2; Random -> pick * duration.
     #[test]
     fn every_way_of_starting_a_sound_is_the_position_it_names() {
         let length = Some(200.0);
@@ -485,9 +456,8 @@ mod tests {
         );
     }
 
-    /// A file whose length is not known is a file only one of the four can be asked of: the
-    /// beginning. The rest are answered with it rather than with a player handed a position it
-    /// has no whole to measure against.
+    /// Unknown (`None`), zero, or non-finite duration -> Middle/Random fall back to 0.0;
+    /// Remember/Start need no length (Remember returns its stored position).
     #[test]
     fn a_sound_of_unknown_length_starts_at_the_beginning() {
         for seek in [AudioSeek::Middle, AudioSeek::Random] {
@@ -510,8 +480,8 @@ mod tests {
         );
     }
 
-    /// A remembered position is brought into the file it is about, because the file may have
-    /// been edited — shortened, or replaced by something else — since it was listened to.
+    /// Remembered position past a known duration clamps to `duration * 0.99` (900 in 120 ->
+    /// 118.8); negative or non-finite remembered position -> 0.0.
     #[test]
     fn a_remembered_position_is_brought_into_the_file_it_is_about() {
         assert_eq!(
@@ -526,9 +496,8 @@ mod tests {
         );
     }
 
-    /// A roll is a fraction of a file and always the same kind of number: inside `0.0..1.0`,
-    /// which is what keeps `Random` a place *in* the sound — a value of one would be the end of
-    /// it and a value past that no place at all.
+    /// `anywhere()` always returns a value in `0.0..1.0` (never 1.0, which would be the end of
+    /// the sound when multiplied by its length).
     #[test]
     fn a_roll_lands_inside_the_file() {
         for _ in 0..64 {
@@ -540,8 +509,8 @@ mod tests {
         }
     }
 
-    /// The memory is the file it writes, read back: what a run remembers is what the run after
-    /// it starts from, which is the whole of what the file is for.
+    /// Round trip: `parse` -> `render` -> `parse` yields the same map, and `render` output starts
+    /// with the `;` self-description line.
     #[test]
     fn the_memory_is_written_as_the_file_it_is_read_back_from() {
         let held = parse("6f1c0a4b9d2e3f40\t12.500\t1700000000\n");
@@ -562,9 +531,8 @@ mod tests {
         );
     }
 
-    /// A line the memory cannot make sense of is left where it is rather than answered with a
-    /// position nothing asked for: the file is a convenience, and a file half-written by
-    /// something else still gives up the sounds that can be read in it.
+    /// `parse` keeps only lines with all three fields (`key`, non-negative finite `position`,
+    /// `used`) and drops comments, blank lines and malformed lines.
     #[test]
     fn a_line_the_memory_cannot_read_is_dropped() {
         let held = parse(
@@ -585,10 +553,8 @@ mod tests {
         assert!(held.contains_key("6f1c0a4b9d2e3f43"));
     }
 
-    /// A remembered position is written where the run after this one reads it: the file under
-    /// the temp folder, which is the whole of what remembering is across runs — a hover on a
-    /// file this machine listened to yesterday starts where it was left off, and nothing else
-    /// in the app keeps anything that says so.
+    /// `remember` + `flush` writes `memory_path()`; `parse` reads the 42.5 position back and
+    /// `remembered` returns it in memory; a non-finite position (`NaN`) is ignored.
     #[test]
     fn a_remembered_position_is_written_where_the_next_run_reads_it() {
         let path = Path::new(r"C:\Music\track.flac");
@@ -624,12 +590,9 @@ mod tests {
         let _ = std::fs::remove_file(memory_path());
     }
 
-    /// The ceiling is what bounds the file, and what it gives up is what has been left off
-    /// longest ago: a memory at the ceiling forgets the sounds nothing has listened to in the
-    /// longest time rather than whichever ones the map happened to hand back first.
-    ///
-    /// The ceiling the app ships with is a gigabyte, which no test can fill; what is tested is
-    /// the rule it is applied by, at a ceiling of a few lines.
+    /// `render` eviction: a generous `limit` (4096 B) keeps all four entries (header + 4 lines);
+    /// a `limit` of exactly two lines keeps the two newest `used` entries (`...02`, `...03`) and
+    /// drops oldest-first. Production ceiling is `MEMORY_LIMIT_BYTES` (1 GiB).
     #[test]
     fn the_ceiling_gives_up_what_was_left_off_longest_ago() {
         let sound = |index: u64| {

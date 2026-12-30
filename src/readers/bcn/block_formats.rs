@@ -1,24 +1,27 @@
-//! BC1 to BC5: what a block of the level formats holds, and how the sixteen texels of one
-//! come out of it. Beside them are the two things every format here is read through — the
-//! bit stream a block is, and the conversions a file's own samples are drawn at — and the
-//! shape of the module: which format a block belongs to and how big it is.
+//! BC1–BC5 level block decoders, plus the shared plumbing every BCN format is read through: the
+//! bit stream (`Bits`), the decoded output shape (`Texels`), the format/size dispatch (`Blocks`),
+//! and the sample conversions (`half_to_float`, `snorm8_to_level`, `snorm16_to_level`).
+//!
+//! BC6H (`src/readers/bcn/bc6h.rs`) and BC7 (`src/readers/bcn/bc7.rs`) are dispatched from
+//! `Blocks::decode` here but decoded there.
 
 use super::bc6h::bc6h;
 use super::bc7::bc7;
 
-/// A block as the bit stream the formats read it as: 128 bits, the first byte's low bit
-/// first.
+/// A 16-byte block as a bit stream: 128 bits, least-significant bit of the first byte first
+/// (`u128::from_le_bytes`).
 ///
-/// Every field of every one of these formats is a run of bits from that stream, and the
-/// runs are not byte-aligned and not in an order a struct could describe — BC6H's are
-/// *interleaved* differently in each of its fourteen modes — so what is read is one
-/// `peek` and one `read` at a time, out of the block held whole.
+/// UNIT: bit `position` of `value` is stream bit `position`; `position` only moves forward via
+/// `read`. Fields are not byte-aligned and not struct-shaped — BC6H's are interleaved differently
+/// in each of its fourteen modes — so reads are field-at-a-time `peek`/`read` on the whole block.
 pub(super) struct Bits {
     value: u128,
     position: usize,
 }
 
 impl Bits {
+    /// CONTRACT: `None` unless `block.len() == 16` (exact); BC6H and BC7 blocks are always 16 bytes
+    /// (`Blocks::block_bytes`).
     pub(super) fn new(block: &[u8]) -> Option<Self> {
         let bytes: [u8; 16] = block.try_into().ok()?;
 
@@ -28,7 +31,7 @@ impl Bits {
         })
     }
 
-    /// The next `bits` bits, which are consumed.
+    /// The next `bits` bits, consumed. `bits <= 16` (the mask clamps to 16; no caller reads more).
     pub(super) fn read(&mut self, bits: usize) -> u16 {
         let value = self.peek(0, bits);
         self.position += bits;
@@ -36,12 +39,10 @@ impl Bits {
         value
     }
 
-    /// `bits` bits `offset` past what has been read, which are not consumed.
+    /// `bits` bits `offset` past the read cursor, not consumed.
     ///
-    /// A read past the end of the block is answered with zero rather than with a panic:
-    /// the last index of a block can be asked for more bits than the block has left, and
-    /// what the formats say about that is the same thing as what they say about a block
-    /// with no texels in it.
+    /// GOTCHA: reading past bit 128 returns zero instead of panicking — the last index of a block
+    /// can ask for more bits than remain, and the formats treat that as a block with no texels.
     pub(super) fn peek(&self, offset: usize, bits: usize) -> u16 {
         if bits == 0 {
             return 0;
@@ -58,48 +59,45 @@ impl Bits {
 
 /// The sixteen texels of one block, as the format holds them.
 ///
-/// Five of the six formats hold what a screen is addressed with, and one holds light —
-/// which is the difference that decides whether a tone map is put over the result, so it
-/// is the decoder that says which it is rather than the caller.
+/// All level formats (BC1–BC5, BC4/BC5 SNORM, BC7) yield `Levels`; only BC6H (`Bc6h`,
+/// `Bc6hSf16`) yields `Light`. The variant decides whether a tone map is applied
+/// (`src/readers/dds_image.rs`), so the decoder — via `Blocks::decode` — reports it rather than
+/// the caller guessing from the format.
 pub enum Texels {
-    /// Levels, four bytes to the texel.
+    /// RGBA8 levels, four bytes per texel in R, G, B, A order.
     Levels([[u8; 4]; 16]),
-    /// Light: red, green and blue as the numbers they are, which is what a range wider
-    /// than a display's can show — or, in the signed variant, one that goes below zero as
-    /// well — is written as.
+    /// Linear light: RGB floats decoded from half-float bits, not yet tone-mapped. Signed
+    /// `Bc6hSf16` values can be negative.
     Light([[f32; 3]; 16]),
 }
 
-/// A block-compressed format, which is four texels square whatever the file's shape is.
+/// A block-compressed format; every block is a 4x4 texel square regardless of the file's shape.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Blocks {
     Bc1,
     Bc2,
     Bc3,
     Bc4,
-    /// The same blocks as `Bc4`, read as signed data: a single channel either side of zero,
-    /// which is what a height map or a difference between two renders is written as.
+    /// BC4 blocks whose endpoints are read as signed numbers and remapped to levels
+    /// (`snorm8_to_level`); e.g. a height map or a difference between renders.
     Bc4Snorm,
     Bc5,
-    /// The same blocks as `Bc5`, read as signed data — the two channels of a normal map as
-    /// the numbers they are rather than as levels.
+    /// BC5 blocks (normally a normal map's X/Y) whose endpoints are read as signed numbers and
+    /// remapped to levels (`snorm8_to_level`); the missing Z channel is drawn mid-range (128).
     Bc5Snorm,
     Bc6h,
-    /// The same blocks as `Bc6h`, read as signed light: half-float endpoints whose range
-    /// goes both ways from zero, which is what a render's negative radiance or a signed
-    /// displacement is written as, and which a file names apart from the unsigned one
-    /// (`BC6H_SF16` rather than `BC6H_UF16`).
+    /// Signed BC6H (`BC6H_SF16` vs unsigned `BC6H_UF16`): half-float endpoints spanning both signs,
+    /// for negative radiance or signed displacement.
     Bc6hSf16,
     Bc7,
 }
 
 impl Blocks {
-    /// How many bytes one block of the format is.
+    /// Bytes per block: 8 for `Bc1`, `Bc4`, `Bc4Snorm`; 16 for the rest.
     pub fn block_bytes(self) -> usize {
         match self {
-            // The ones that carry a colour block alone, and the ones that carry a single
-            // channel: eight bytes. The rest hold an alpha block as well, or are nothing
-            // but alpha blocks.
+            // 8: BC1 (one colour block), BC4/BC4Snorm (one gradient block). 16: BC2/BC3 (alpha
+            // block + colour block), BC5/BC5Snorm (two gradient blocks), BC6H, BC7.
             Blocks::Bc1 | Blocks::Bc4 | Blocks::Bc4Snorm => 8,
             Blocks::Bc2
             | Blocks::Bc3
@@ -112,11 +110,14 @@ impl Blocks {
     }
 
     /// The sixteen texels of one block.
+    ///
+    /// CONTRACT: `block.len() == self.block_bytes()` (callers slice exactly that many, see
+    /// `src/readers/dds_image.rs`); BC6H/BC7 require exactly 16 (`Bits::new`).
     pub fn decode(self, block: &[u8]) -> Texels {
         match self {
             Blocks::Bc1 | Blocks::Bc2 | Blocks::Bc3 => {
-                // The colour block is the whole of a BC1 block and the second half of the
-                // other two, whose first half is how their alpha is written.
+                // BC1's whole block is colour; BC2/BC3 are 8 bytes of alpha followed by the
+                // colour block (`block[8..16]`).
                 let colour = if self == Blocks::Bc1 {
                     &block[0..8]
                 } else {
@@ -142,8 +143,8 @@ impl Blocks {
                     gradient_alpha(&mut texels, block, AlphaChannel::Red);
                 }
 
-                // A single channel held in the alpha block's own form, drawn as grey: the
-                // value is the value, whichever of the three channels it is asked for as.
+                // One channel in the gradient block's format, drawn as grey: copy R into G and B
+                // (alpha stays 255).
                 for texel in &mut texels {
                     texel[1] = texel[0];
                     texel[2] = texel[0];
@@ -154,10 +155,8 @@ impl Blocks {
             Blocks::Bc5 | Blocks::Bc5Snorm => {
                 let signed = self == Blocks::Bc5Snorm;
 
-                // The channel a two-channel format does not carry is drawn at the level its
-                // kind measures nothing at: black for the unsigned blocks, the middle of the
-                // range for the signed ones, because the z a normal map leaves out is a zero
-                // rather than an absence.
+                // Missing third channel: 0 (black) for unsigned BC5, 128 (mid-level = zero) for
+                // BC5_SNORM, since the Z a normal map omits is a zero rather than an absence.
                 let mut texels = [[0u8, 0, if signed { 128 } else { 0 }, 255]; 16];
 
                 if signed {
@@ -177,7 +176,7 @@ impl Blocks {
     }
 }
 
-/// Which channel a gradient block's values are read into.
+/// Which texel channel a gradient block's decoded values are written into.
 #[derive(Clone, Copy)]
 enum AlphaChannel {
     Alpha,
@@ -185,15 +184,14 @@ enum AlphaChannel {
     Green,
 }
 
-/// One sample as the number it is, which for every float here is a half.
+/// IEEE 754 binary16 bit pattern -> `f32`; handles subnormals, signed zero, ±Inf and NaN.
 pub fn half_to_float(bits: u16) -> f32 {
     let sign = (bits >> 15) as u32;
     let exponent = ((bits >> 10) & 0x1F) as u32;
     let mantissa = (bits & 0x3FF) as u32;
 
     let value = match exponent {
-        // A subnormal half is an ordinary float: the mantissa alone, scaled by the
-        // smallest exponent the format has.
+        // Subnormal: mantissa * 2^-24 (half's smallest exponent 2^-14 times its 2^-10 fraction).
         0 => mantissa as f32 * 2.0f32.powi(-24),
         0x1F => {
             if mantissa == 0 {
@@ -214,20 +212,15 @@ pub fn half_to_float(bits: u16) -> f32 {
 
 // ---- signed samples: the SNORM side of the same formats ------------------------------
 //
-// A signed-normalized sample is not a level: it carries a number either side of zero — the
-// x and y of a normal, a height that can go below its plane, the difference between two
-// renders — and what a preview does with one is the remap every tool that draws such data
-// does, stretching `-1..1` over the display's range so a negative value is dark, zero is
-// the middle and a positive one is light. A file that holds one is drawn as a picture of
-// that data rather than as the data, the same way a BC4 mask is drawn as grey.
+// SNORM holds signed numbers (-1..1): normal map X/Y, height below a plane, render deltas. A
+// preview remaps them over the display range so negative is dark, zero is mid-level (128), and
+// positive is light — drawn as a picture of the data, like a BC4 mask drawn as grey.
 
-/// A signed eight-bit sample as the level it is drawn at.
+/// Signed i8 sample (as raw two's-complement `u8`) -> display level `0..=255`.
 ///
-/// The arithmetic is the one DirectXTex and the GPU's own conversion produce — the same
-/// answer a file of this kind is given by the tools it was written for — which is what
-/// this was checked against rather than derived: the two halves are not quite the
-/// symmetric remap they look like, and matching the conversion is worth more here than a
-/// tidier formula that disagrees with it by a level.
+/// GOTCHA: matches the DirectXTex/GPU conversion rather than a symmetric remap: both `-128` and
+/// `-127` (raw 128, 129) map to 0, i8 0 maps to 128, and the negative half is 0..=126 rather than
+/// 0..=127. Extremes are pinned by tests in `src/readers/bcn.rs`.
 pub fn snorm8_to_level(value: u8) -> u8 {
     match value.cmp(&128) {
         std::cmp::Ordering::Less => value + 128,
@@ -236,7 +229,8 @@ pub fn snorm8_to_level(value: u8) -> u8 {
     }
 }
 
-/// A signed sixteen-bit sample as the level it is drawn at.
+/// Signed i16 sample (as raw `u16`) -> display level `0..=255`: `i16 / 32767`, clamped to
+/// `-1.0`, remapped to `0..=1` and rounded.
 pub fn snorm16_to_level(value: u16) -> u8 {
     let signed = ((value as i16) as f32 / 32767.0).max(-1.0);
 
@@ -245,7 +239,7 @@ pub fn snorm16_to_level(value: u16) -> u8 {
 
 // ---- BC1, BC2 and BC3: two 565 colours and two bits a texel -------------------------
 
-/// The four colours a BC1, BC2 or BC3 block offers and the two bits per texel that choose
+/// The four colours a BC1, BC2 or BC3 block offers and the 2-bit-per-texel selectors that choose
 /// between them.
 fn colour_texels(block: &[u8], bc1: bool) -> [[u8; 4]; 16] {
     let first = u16::from_le_bytes([block[0], block[1]]);
@@ -254,13 +248,11 @@ fn colour_texels(block: &[u8], bc1: bool) -> [[u8; 4]; 16] {
     let start = wide_colour(first);
     let end = wide_colour(second);
 
-    // Two of the four are the block's own endpoints and the other two are between them,
-    // and a BC1 block whose first endpoint does not sit above its second spends its
-    // fourth on a transparent black instead — that format's one bit of alpha, which is
-    // why the order they came in is a thing to read rather than a thing to correct. What
-    // the third one is, is not the same between them either: the three-colour form has
-    // nothing but the two to go on, so it is their midpoint, while the four-colour form
-    // gives it three parts of the first endpoint to one of the second.
+    // Two colours are the block's endpoints, two are interpolated. BC1 with `first <= second` is
+    // the 3-colour form: colour 2 is the 1:1 midpoint, colour 3 is transparent black (its
+    // punch-through alpha) — read the order, do not correct it. BC1 with `first > second` (and
+    // always BC2/BC3) is the 4-colour form: colour 2 = (2*first + second)/3, colour 3 =
+    // (first + 2*second)/3.
     let colours: [[u8; 4]; 4] = if bc1 && first <= second {
         [start, end, between(start, end, 1, 1), [0, 0, 0, 0]]
     } else {
@@ -285,7 +277,8 @@ fn colour_texels(block: &[u8], bc1: bool) -> [[u8; 4]; 16] {
     texels
 }
 
-/// The alpha of a BC2 block, which is four bits to the texel and nothing else.
+/// BC2 alpha: eight bytes of 4-bit alpha nibbles (low nibble first), each replicated to 8 bits
+/// (`(n << 4) | n`).
 fn narrow_alpha(texels: &mut [[u8; 4]; 16], block: &[u8]) {
     for (index, byte) in block.iter().enumerate() {
         let low = byte & 0x0F;
@@ -296,13 +289,18 @@ fn narrow_alpha(texels: &mut [[u8; 4]; 16], block: &[u8]) {
     }
 }
 
-/// The values of a BC3, BC4 or BC5 gradient block: two endpoints and the six between
-/// them, or the four between them and a hard zero and a hard full.
+/// BC3/BC4/BC5 unsigned gradient block: two endpoint bytes and 16 3-bit selector codes (48 bits,
+/// little-endian from `block[2..8]`), written into `channel`.
 ///
-/// Which of the two codebooks a block uses is settled by the order its own endpoints came
-/// in, and the second is the one that can reach the ends of the range — the reason a
-/// gradient block that wrote its larger endpoint first is the one that can say "no alpha
-/// at all" and "full alpha" exactly.
+/// Two codebooks, selected by endpoint order:
+///
+/// - `first <= second`: 4 interpolated values (`((5-step)*first + step*second)/5`, truncated) at
+///   codes 2..=5, then hard 0 (code 6) and hard 255 (code 7).
+/// - `first > second`: 6 interpolated values (`((7-step)*first + step*second)/7`, truncated) at
+///   codes 2..=7.
+///
+/// So the `first <= second` codebook — not the larger-first one — is the one that can state 0 and
+/// 255 exactly.
 fn gradient_alpha(texels: &mut [[u8; 4]; 16], block: &[u8], channel: AlphaChannel) {
     let first = block[0];
     let second = block[1];
@@ -341,27 +339,23 @@ fn gradient_alpha(texels: &mut [[u8; 4]; 16], block: &[u8], channel: AlphaChanne
     }
 }
 
-/// The values of a signed gradient block — BC4_SNORM and each half of BC5_SNORM — as the
-/// levels they are drawn at.
+/// BC4_SNORM / BC5_SNORM signed gradient block, decoded to display levels via `snorm8_to_level`.
 ///
-/// It is the same shape as the unsigned codebook over signed endpoints: the two values a
-/// block wrote are numbers either side of zero, the ones between them are the same
-/// fractions of the two, and the codebook that reaches the ends of the range holds the
-/// ends of the *signed* range rather than nothing and everything. Two differences are
-/// worth naming. The endpoints are compared as the signed numbers they are, so a block
-/// whose first endpoint is below its second is the one that gets the long codebook — the
-/// same rule as the unsigned one, read the other way. And the fractions are rounded rather
-/// than truncated, because that is the arithmetic of the reference this path was checked
-/// against; the unsigned codebook beside it truncates, and the two differ by at most a
-/// level on the blocks where it shows.
+/// Same codebook shape as `gradient_alpha`, over signed endpoint bytes (`i8`):
+///
+/// - `first > second` (signed compare): 6 interpolated values at codes 2..=7.
+/// - `first <= second`: 4 interpolated values at codes 2..=5, then hard `-127` (code 6) and hard
+///   `127` (code 7) — the ends of the signed range.
+///
+/// Differences from `gradient_alpha`: the comparison is signed (bytes >= 0x80 sort below zero),
+/// and the fractions are rounded (`+ 32768 >> 16`) rather than truncated, matching the reference
+/// this path was checked against; unsigned truncates and differs by at most one level.
 fn gradient_signed(texels: &mut [[u8; 4]; 16], block: &[u8], channel: AlphaChannel) {
-    // A seventh and a fifth, in the fixed point the fractions are taken at.
+    // UNIT: Q16 fixed point of 1/7..6/7 and 1/5..4/5 (`round(65536 * k/7)` etc.).
     const SEVENTHS: [i32; 6] = [9363, 18724, 28086, 37450, 46812, 56173];
     const FIFTHS: [i32; 4] = [13107, 26215, 39321, 52429];
 
-    // A signed endpoint of the width the format has, with the one value past the end of
-    // that range clamped to the end: a signed channel spans `-1..1`, and `-128` is one step
-    // beyond it.
+    // Clamp the out-of-range encoding `i8::MIN` (-128, one step past -1.0 at /127 scale) to -127.
     let mut codes = [0i32; 8];
     codes[0] = (block[0] as i8).max(-127) as i32;
     codes[1] = (block[1] as i8).max(-127) as i32;
@@ -395,17 +389,17 @@ fn gradient_signed(texels: &mut [[u8; 4]; 16], block: &[u8], channel: AlphaChann
     }
 }
 
-/// A 5-bit channel widened to eight.
+/// 5-bit channel widened to 8 by repeating its top bits (`(v << 3) | (v >> 2)`).
 pub fn widen_5(value: u8) -> u8 {
     (value << 3) | (value >> 2)
 }
 
-/// A 6-bit channel widened to eight.
+/// 6-bit channel widened to 8 (`(v << 2) | (v >> 4)`).
 fn widen_6(value: u8) -> u8 {
     (value << 2) | (value >> 4)
 }
 
-/// A 565 colour widened to eight bits a channel, with a full alpha.
+/// RGB565 `u16` (R bits 15..11, G 10..5, B 4..0) widened to `[r, g, b, 255]`.
 pub fn wide_colour(packed: u16) -> [u8; 4] {
     [
         widen_5(((packed >> 11) & 0x1F) as u8),
@@ -415,7 +409,8 @@ pub fn wide_colour(packed: u16) -> [u8; 4] {
     ]
 }
 
-/// A colour between two others, weighted: what a block's two middle colours are made of.
+/// Weighted linear mix of two colours: `(start_weight * start + end_weight * end) / total`,
+/// truncated per channel (used for the interpolated BC1 colours).
 fn between(start: [u8; 4], end: [u8; 4], start_weight: u32, end_weight: u32) -> [u8; 4] {
     let total = start_weight + end_weight;
     let mut mixed = [0u8; 4];

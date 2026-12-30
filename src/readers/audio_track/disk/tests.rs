@@ -1,9 +1,9 @@
 use super::*;
 use crate::readers::audio_track::{ask, probed, remember, Probed, ONE_AT_A_TIME};
 
-/// A sound the machine has read once, in a folder of its own so that two tests are not each
-/// other's file: `len` bytes of anything at all, because what is under test is the stamp read off
-/// the file's own entry rather than what is inside it.
+/// Create `len` zero bytes at `<temp>/rust-hover-preview-audio-track-disk/<case>/<name>`,
+/// wiping that case folder first so tests cannot share a file.
+/// WHY zeros: tests assert on the path/len/mtime stamp, never file contents.
 fn a_sound(case: &str, name: &str, len: usize) -> PathBuf {
     let folder = std::env::temp_dir()
         .join("rust-hover-preview-audio-track-disk")
@@ -28,8 +28,8 @@ fn a_track(duration: f64) -> Track {
     }
 }
 
-/// The name this version of this file's answer is kept under, with what a test before this one left
-/// there given up first rather than counted against the folder's one budget.
+/// Disk entry path for `path` (`entry_path(&head::key(path))`), removing any stale file first
+/// so the test starts from a cache miss.
 fn entry_of(path: &Path) -> PathBuf {
     let entry = entry_path(&head::key(path));
     let _ = std::fs::remove_file(&entry);
@@ -37,8 +37,8 @@ fn entry_of(path: &Path) -> PathBuf {
     entry
 }
 
-/// What a run that starts after this one sees: the memo is empty, and the disk is everything the
-/// run before it kept.
+/// Simulate a new process: clear the in-memory `PROBED` memo (`super::super::PROBED`), leaving
+/// the disk entries `remember` wrote.
 fn a_restart() {
     super::super::PROBED
         .lock()
@@ -46,6 +46,9 @@ fn a_restart() {
         .clear();
 }
 
+/// Move `path`'s mtime to now + `seconds_from_now` (forward, so it differs from the stamp
+/// written before the edit).
+/// UNIT: seconds.
 fn set_modified_at(path: &Path, seconds_from_now: u64) {
     let moved = SystemTime::now() + std::time::Duration::from_secs(seconds_from_now);
     std::fs::File::options()
@@ -56,8 +59,8 @@ fn set_modified_at(path: &Path, seconds_from_now: u64) {
         .expect("a file whose time a test can move");
 }
 
-/// What the whole of this exists for: a folder opened after a restart is a folder of rows filled
-/// with no probe at all, because the answer the probe gave is still on the disk.
+/// Disk memo survives a restart: after `remember` + cleared in-memory memo (`a_restart`),
+/// `ask` returns the stored track via `disk::entry` without invoking its probe closure.
 #[test]
 fn a_file_a_run_before_read_is_answered_from_the_disk_and_no_probe_is_entered() {
     let _one = ONE_AT_A_TIME.lock();
@@ -87,8 +90,8 @@ fn a_file_a_run_before_read_is_answered_from_the_disk_and_no_probe_is_entered() 
     );
 }
 
-/// A hit is only a hit for the version of the file it was written for: a longer file, and one of the
-/// same length saved again, are both files no read has answered for — the path is only the identity.
+/// Disk entry is bound to the file stamp (path + len + mtime): a longer file, and a same-length
+/// file with a newer mtime, both miss and re-probe.
 #[test]
 fn a_file_saved_again_is_a_file_the_disk_does_not_answer_for() {
     let _one = ONE_AT_A_TIME.lock();
@@ -130,9 +133,8 @@ fn a_file_saved_again_is_a_file_the_disk_does_not_answer_for() {
     let _ = std::fs::remove_file(entry_path(&head::key(&path)));
 }
 
-/// A read that found nothing is not written anywhere: an emptiness on the disk outlives the run that
-/// found it, and nothing would ever read the file again to find that a player had since been
-/// installed (see `remember`).
+/// A `None` read is not cached on disk: `ask` writes no entry, so a later run can probe again
+/// (e.g. after a player is installed).
 #[test]
 fn a_read_that_found_nothing_leaves_nothing_on_the_disk() {
     let _one = ONE_AT_A_TIME.lock();
@@ -147,9 +149,8 @@ fn a_read_that_found_nothing_leaves_nothing_on_the_disk() {
     );
 }
 
-/// What a run whose bytes are not this version's, cut short inside a write, or of no bytes at all
-/// wrote: none of them is an answer, none of them is a panic, and each is given up rather than read
-/// again for the rest of the machine's life.
+/// Bad disk entries — wrong version byte (`VERSION + 1`), truncated bytes, zero bytes — are
+/// misses: the probe runs once and `disk::entry` deletes the bad entry file.
 #[test]
 fn an_entry_of_another_version_or_one_cut_short_is_a_miss_and_is_given_up() {
     let _one = ONE_AT_A_TIME.lock();
@@ -188,8 +189,8 @@ fn an_entry_of_another_version_or_one_cut_short_is_a_miss_and_is_given_up() {
     }
 }
 
-/// The stamp is in the entry and not only in its name: bytes copied under another file's name are an
-/// answer about the file they were written for, and a miss for this one.
+/// Entry bytes include the file's stamp (lowercased path, len, mtime); an entry copied under
+/// another path's cache name is rejected by `decode` as a miss and deleted.
 #[test]
 fn an_entry_copied_under_another_files_name_is_a_miss() {
     let _one = ONE_AT_A_TIME.lock();

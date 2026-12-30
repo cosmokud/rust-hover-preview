@@ -1,27 +1,30 @@
-//! BC6H: light, with half-float endpoints — what one block holds as the numbers a preview
-//! tone maps on the way to a frame.
+//! BC6H: HDR light in half-float endpoints; one block decodes to sixteen linear RGB numbers a
+//! preview tone maps on the way to a frame (`src/readers/tone_map.rs`).
 //!
-//! The blocks are the same in both readings a file can name, and so are the tables the bit
-//! layouts come out of; the three steps the readings differ in are branches of `bc6h`
-//! rather than a decoder of their own.
+//! Both file variants — unsigned `BC6H_UF16` (`signed = false`) and signed `BC6H_SF16`
+//! (`signed = true`) — share the block layout and tables. The three steps that differ are branches
+//! inside `bc6h`: endpoint sign-extension after delta add, `unquantize_signed` vs `unquantize`,
+//! and the sign bit in `finish_unquantize`.
 
 use super::bc7::{subset_of, FACTORS};
 use super::block_formats::{half_to_float, Bits};
 
-/// What one of BC6H's fourteen modes is made of.
+/// One of BC6H's fourteen modes (a row of the 5-bit mode table).
 struct Bc6hMode {
-    /// Whether the endpoints past the first are written as differences from the first
-    /// rather than as values, which is what lets a mode spend fewer bits on them.
+    /// Endpoints after `[0]` are signed deltas from endpoint `[0]` (masked to `endpoint_bits`),
+    /// which lets a mode spend fewer bits on them; false = all endpoints stored outright.
     transformed: bool,
-    /// How many bits name the cut into two subsets, or zero for a mode with one.
+    /// Bits naming the two-subset partition (5 in two-subset modes); 0 = one subset.
     partition_bits: usize,
+    /// Bits per base endpoint channel; 0 marks an unused mode-table slot.
     endpoint_bits: usize,
+    /// Bits per delta channel for R, G, B (transformed modes only); index matches channel.
     delta_bits: [usize; 3],
 }
 
-/// The fourteen modes, at the five-bit value each is named by — with the values that name
-/// none left empty, since the mode a block uses is a thing the block says rather than a
-/// thing it is counted into.
+/// Mode table indexed by the block's 5-bit mode value (low 2 bits read first; 3 more bits read
+/// only when bit 1 is set). Valid values: 0, 1, 2, 3, 6, 7, 10, 11, 14, 15, 18, 22, 26, 30.
+/// Unused slots are zeroed (`endpoint_bits == 0`) and rejected by `bc6h`.
 static BC6H_MODES: [Bc6hMode; 32] = [
     Bc6hMode {
         transformed: true,
@@ -217,29 +220,30 @@ static BC6H_MODES: [Bc6hMode; 32] = [
     },
 ];
 
-/// The sixteen texels of one BC6H block, as the light they hold.
+/// Decode one BC6H block to sixteen linear-light RGB texels (f32 from half-float bits, NOT
+/// tone-mapped; the caller applies the curve, `src/readers/dds_image.rs` via `tone_map`).
 ///
-/// Nothing here is a level: the endpoints are quantised floats and what comes out of the
-/// arithmetic below is a half float a channel, which is why the texels are handed back as
-/// numbers and the curve is applied to them afterwards (`tone_map`).
+/// No output value is a display level: endpoints are quantised floats, interpolation produces
+/// half-float bits per channel.
 ///
-/// What a file names as BC6H is two formats, and both are read here: the blocks are the
-/// same, the tables the bit layouts and the partitions come out of are the same, and the
-/// three steps the two readings differ in are branches of this one rather than a decoder
-/// of their own — a signed file's endpoints are the numbers of the width they were written
-/// at rather than the levels of it, its endpoints' arithmetic is the signed codebook beside
-/// the unsigned one, and what a light that came out below zero is written as is the sign a
-/// half float carries. `signed` says which of the two readings this block is to be given.
+/// `signed` selects the variant: false = `BC6H_UF16` (unsigned endpoints/levels);
+/// true = `BC6H_SF16` (endpoints are two's-complement numbers of `endpoint_bits`, arithmetic uses
+/// `unquantize_signed`, negative results keep the half-float sign bit).
+///
+/// Invalid mode slot (`endpoint_bits == 0`), unmatched mode, or `block.len() != 16` returns a
+/// zeroed block.
 pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
     let Some(mut bits) = Bits::new(block) else {
         return [[0.0; 3]; 16];
     };
 
+    // Mode field: 2 bits; bit 1 set means 3 more bits follow (high bits of the 5-bit mode value).
     let mut mode = bits.read(2) as usize;
     if mode & 2 != 0 {
         mode |= (bits.read(3) as usize) << 2;
     }
 
+    // Unused table slot (a mode value no format mode names) decodes to zeros.
     let settings = &BC6H_MODES[mode];
     if settings.endpoint_bits == 0 {
         return [[0.0; 3]; 16];
@@ -249,10 +253,9 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
     let mut green = [0u16; 4];
     let mut blue = [0u16; 4];
 
-    // The endpoints of a block are not laid out as a table but written out one mode at a
-    // time: each of the fourteen modes interleaves the channels, the endpoint pairs and
-    // the bits an endpoint is stored too narrow for differently, and there is no shape
-    // they all share. What follows is the format's own order, field by field.
+    // Endpoint fields are not a uniform table: each of the fourteen modes interleaves channels,
+    // endpoint pairs and overflow bits differently, so the reads below follow the format's own
+    // field order per mode.
     match mode {
         0 => {
             green[2] |= bits.read(1) << 4;
@@ -530,10 +533,9 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
         _ => return [[0.0; 3]; 16],
     }
 
-    // The endpoints past the first are differences from it in the modes that say so —
-    // which is how a mode spends fewer bits on them, and a difference is a signed number,
-    // since half of them go downwards. The two modes that write every endpoint outright
-    // are not differences at all and are read as the values they are.
+    // In transformed modes, every endpoint after `[0]` is a signed delta from endpoint `[0]`
+    // (not from its neighbour), sign-extended from `delta_bits[ch]`. The two non-transformed
+    // modes (3 and 30) write every endpoint outright and skip this loop.
     let subsets = if settings.partition_bits != 0 { 2 } else { 1 };
 
     for endpoint in 1..subsets * 2 {
@@ -542,9 +544,8 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
             green[endpoint] = sign_extend(green[endpoint], settings.delta_bits[1]);
             blue[endpoint] = sign_extend(blue[endpoint], settings.delta_bits[2]);
 
-            // A difference is added to the endpoint before it, in a field as wide as the
-            // mode's channels: it is allowed to carry past the top of that field and wrap,
-            // which is what a delta that large is taken to mean.
+            // Deltas are added to endpoint 0 in an `endpoint_bits`-wide field; carry past the top
+            // wraps (masked), per the format.
             let mask = (1u32 << settings.endpoint_bits) - 1;
 
             red[endpoint] = ((red[endpoint] as u32 + red[0] as u32) & mask) as u16;
@@ -553,13 +554,8 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
         }
     }
 
-    // A signed file's every endpoint is a number rather than a level, and what the fields
-    // were read as is the same either way: the width a mode wrote one at is the width of
-    // the number, so what the unsigned reading takes as the value it is, this takes as the
-    // number of that width it stands for. The additions above are the format's own in both
-    // readings — a difference that carries past the top of the field wraps in it — and what
-    // wraps around is the number the wrap landed on, which is why this reads the sum the
-    // same way it reads the endpoints that were written outright.
+    // `BC6H_SF16`: every endpoint (base endpoints and the wrapped sums above alike) is a
+    // two's-complement number of `endpoint_bits`, so sign-extend all of them once here.
     if signed {
         for endpoint in 0..subsets * 2 {
             red[endpoint] = sign_extend(red[endpoint], settings.endpoint_bits);
@@ -572,6 +568,7 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
     let mut green_value = [0i32; 4];
     let mut blue_value = [0i32; 4];
 
+    // Unquantize endpoints to the 16-bit interpolation domain (signed values for SF16).
     for endpoint in 0..subsets * 2 {
         if signed {
             red_value[endpoint] = unquantize_signed(red[endpoint], settings.endpoint_bits);
@@ -584,8 +581,9 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
         }
     }
 
-    // The cut comes after the endpoints rather than before them, and the indices are three
-    // bits wide for a block that is cut in two and four for one that is not.
+    // Bitstream order: mode bits, endpoint fields, then (for two-subset modes) the 5-bit
+    // partition. Index width is 3 bits for two subsets, 4 bits for one; anchors omit their MSB
+    // (implicitly 0) and weight lookup uses `FACTORS[width - 2]`.
     let partition = if settings.partition_bits != 0 {
         bits.read(5) as usize
     } else {
@@ -615,12 +613,9 @@ pub(super) fn bc6h(block: &[u8], signed: bool) -> [[f32; 3]; 16] {
     texels
 }
 
-/// A light between two endpoints as the half float it is drawn as.
-///
-/// The blend is the format's own and is the same in both readings of it — a weight of 64
-/// naming the whole of the second endpoint, the sum taken in a field wide enough for either
-/// — since what differs is not how two endpoints are mixed but what they are worth and what
-/// the answer is written as, which is `finish_unquantize`'s business.
+/// Interpolate two unquantized endpoints by a 0..=64 weight and convert to half-float bit
+/// pattern -> f32: `(first*(64-weight) + second*weight + 32) >> 6` in i32 (no overflow), then
+/// `finish_unquantize` (variant-dependent) and `half_to_float`.
 fn completed(first: i32, second: i32, weight: u32, signed: bool) -> f32 {
     let weight = weight as i32;
     let blended = (first * (64 - weight) + second * weight + 32) >> 6;
@@ -628,7 +623,10 @@ fn completed(first: i32, second: i32, weight: u32, signed: bool) -> f32 {
     half_to_float(finish_unquantize(blended, signed))
 }
 
-/// A two's-complement number of the width it was read at.
+/// Sign-extend a `bits`-wide two's-complement value in `value` to 16 bits.
+///
+/// INVARIANT: `bits >= 1` (a shift of `bits - 1` underflows at 0) and `value` fits in `bits`
+/// bits — every caller passes a field read or masked at that width.
 fn sign_extend(value: u16, bits: usize) -> u16 {
     if bits >= 16 {
         return value;
@@ -638,13 +636,10 @@ fn sign_extend(value: u16, bits: usize) -> u16 {
     (value ^ mask).wrapping_sub(mask)
 }
 
-/// An endpoint of the width a mode wrote it with, in the sixteen-bit field the
-/// interpolation is done in.
+/// Unsigned endpoint of a `bits`-wide mode field -> 16-bit interpolation domain.
 ///
-/// The top of the field is the number's own top: an endpoint at its largest value is an
-/// endpoint at the largest the field holds, and one that is not is scaled by a power of
-/// two rather than stretched, which is what keeps a decoded block's shades where the
-/// encoder put them.
+/// Scale-up by a power of two (not stretch): `bits >= 15` passes through; `0` stays 0; the
+/// max field value maps to `u16::MAX`; all others `((value << 15) + 0x4000) >> (bits - 1)`.
 fn unquantize(value: u16, bits: usize) -> u16 {
     if bits >= 15 {
         return value;
@@ -653,9 +648,6 @@ fn unquantize(value: u16, bits: usize) -> u16 {
         return 0;
     }
 
-    // The top of the field is the top of the range: the value a mode's own width can hold
-    // at all is the one that means "as bright as this format goes", and anything below it
-    // is scaled by a power of two rather than stretched to reach the same place.
     if value == (1u16 << bits) - 1 {
         return u16::MAX;
     }
@@ -663,15 +655,13 @@ fn unquantize(value: u16, bits: usize) -> u16 {
     ((((value as u32) << 15) + 0x4000) >> (bits - 1)) as u16
 }
 
-/// A signed endpoint of the width a mode wrote it with, as the number either side of zero
-/// it stands for.
+/// Signed endpoint of a `bits`-wide mode field (already sign-extended to 16 bits) -> signed
+/// 16-bit interpolation domain (`-0x7fff..=0x7fff`).
 ///
-/// It is the unsigned reading of the same field over the range a signed sample has rather
-/// than over a level's: the magnitude is scaled by a power of two rather than stretched, and
-/// the ends of the range saturate rather than wrap — the most negative a width can write is
-/// one step past what a signed channel holds, and it is read as the end of the range the way
-/// the largest positive is. Nothing here is a level: what comes out is the number the block
-/// stands for, which is what the interpolation and the curve are handed next.
+/// `bits >= 16` returns the i16 value. Otherwise magnitude scales by a power of two
+/// (`((|v| << 15) + 0x4000) >> (bits - 1)`) and saturates at `0x7fff` for
+/// `|v| >= 2^(bits-1) - 1` (covers both the width's most negative value, one step past the signed
+/// channel range, and its largest positive). Sign is reapplied.
 fn unquantize_signed(value: u16, bits: usize) -> i32 {
     if bits >= 16 {
         return value as i16 as i32;
@@ -695,17 +685,13 @@ fn unquantize_signed(value: u16, bits: usize) -> i32 {
     }
 }
 
-/// The last step of the format's own arithmetic: what the interpolation came out as, as
-/// the half float a texel is drawn from.
+/// Final BC6H quantize step: interpolation result -> half-float bit pattern (decoded by
+/// `half_to_float`).
 ///
-/// The two readings of the format part here, over the two fields a half float has. An
-/// unsigned light is a magnitude, and it is scaled into the whole of what a half float
-/// holds; a signed one is a magnitude and a sign, so the sign is written in the half
-/// float's own sign bit and one bit less of the field is left for the magnitude to be
-/// scaled into. What is scaled either way is the format's `31/32`, which lands the largest
-/// a block can mean on the largest ordinary half. A signed light that came out below zero
-/// is kept below zero — that is the number the file holds — and what a preview draws of one
-/// is the curve's business rather than this function's (see `tone_map`).
+/// Unsigned: `(max(value, 0) * 31) >> 6` (input up to 0xFFFF -> 0x7BFF = 65504, the largest finite
+/// half). Signed: `(|value| * 31) >> 5`, with `0x8000` set when negative (|value| up to 0x7FFF ->
+/// 0x7BFF). A negative signed result stays negative (the file's value); the preview's curve
+/// handles drawing it (`src/readers/tone_map.rs`).
 fn finish_unquantize(value: i32, signed: bool) -> u16 {
     if signed {
         let magnitude = (value.unsigned_abs() * 31) >> 5;

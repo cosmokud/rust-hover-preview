@@ -1,121 +1,81 @@
-//! The length of a raw AAC stream: the frames the file holds, counted.
+//! Exact play length of a raw ADTS AAC stream, counted from its frames; `None` for anything else.
 //!
-//! An `.aac` file is a bare stream — an ADTS frame after an ADTS frame, and nothing in front of
-//! them that says how long the whole is — so the length of one is not a thing either engine
-//! this app plays it with can read; it is a thing they *estimate* from the stream's bit rate,
-//! and FFmpeg says as much while it does it: "Estimating duration from bitrate, this may be
-//! inaccurate". Inaccurate is what it is, in both directions and by more than a little: a
-//! twenty-four second stream written here was read as twenty-six seconds by FFmpeg and as
-//! twenty-five by the engine Windows has, and an hour of one was read as sixty-six minutes.
-//! What a sound's card draws its bar and its clock against is that number, so a stream the
-//! estimate reads short is a card saying the end of the file has been reached — `2:40 / 2:40`,
-//! with the bar filled to its right-hand end — while the last seconds of the sound are still
-//! being heard (see `audio_clock` and `fill_span`).
+//! An `.aac` file is a bare sequence of ADTS frames with no length header, so both engines this
+//! app plays it with (Windows media engine, FFmpeg) only estimate duration from the bit rate
+//! (FFmpeg: "Estimating duration from bitrate, this may be inaccurate"): measured drift runs
+//! both ways — a 24 s stream read as 26 s by FFmpeg and 25 s by the Windows engine; an hour read
+//! as 66 min. The card draws its bar and clock against that number, so a short estimate shows
+//! the end of the file (`2:40 / 2:40`, bar full) while sound is still playing (XREF:
+//! `src/ui/preview_window/audio_engine.rs::audio_clock`,
+//! `src/text/audio_preview/page.rs::fill_span`).
 //!
-//! What a raw stream does say exactly is how many frames it holds, and what a frame holds is
-//! exactly 1024 samples of the rate its own header names: the length is the frames times that.
-//! The format keeps two bits in each header for the raw data blocks it carries — a frame of two
-//! blocks being two AAC frames written as one — and they are deliberately *not* counted here,
-//! because neither player this app has plays them: the one whose frames claim two blocks while
-//! their payload holds one (a stream a broken encoder wrote, or a byte of something in the
-//! last two bits) is played by FFmpeg for the single block it decodes, and a stream that really
-//! carries two is one the engine Windows has will not play at all (see [`frame_of`]).
-//! The frames are counted by walking them, each header giving the length of the frame it
-//! begins, which costs one sequential read of the file and nothing else — no decoder, no
-//! process, and no second look at a file that is not a raw stream at all, since a raw stream
-//! begins with a frame and a container begins with a box of its own (`ftyp`, for one). A minute
-//! of sound is about a megabyte of file, so what the walk reads is the file's own size and the
-//! walk itself is nothing.
+//! CONTRACT: `duration` = frames * `SAMPLES_PER_FRAME` / header rate. Frames are counted by
+//! walking headers (each gives its frame's length): one sequential read of the file, no decoder,
+//! no process. A non-raw file is rejected on its first bytes (a container starts with a box such
+//! as `ftyp`, not a frame), so an `.m4a` is never walked to its end.
 //!
-//! The count is only used where it is beyond doubt, because the estimate it replaces is only
-//! ever wrong about the length while a count that is wrong is a *new* wrong length: a walk that
-//! had to step over a byte that is not a frame — a stream damaged between two frames, a byte of
-//! something written into the middle of one — or whose frames disagree about the rate they are
-//! written at is a file this answers nothing for (the rate being the one field that has to agree,
-//! since it is what a frame's 1024 samples are counted in, while a channel layout a stream
-//! changes its mind about halfway through is nothing a length is counted by). The length the
-//! probe read stands for a file of those, which is what every file that is not a raw AAC stream
-//! gets anyway (see [`duration`]).
-//!
-//! A stream the *file* ends inside of is not one of those: a download that never finished, a rip
-//! cut short. What is counted for one is the frames that are whole, which is what a player has of
-//! it and within a single frame of what it plays, and the length is offered rather than withheld
-//! over the last frame the file never held. Neither is a tag written *after* the stream — an
-//! ID3v1 tag is not part of any sound — so a file whose frames are followed by one is counted for
-//! its frames alone (see [`duration`]).
+//! CONTRACT: the count is returned only where it is beyond doubt — every byte before EOF was
+//! valid frames at one rate. Any byte stepped over as non-frame, any rate disagreement (the rate
+//! is the unit samples are counted in; channel-layout changes are ignored), or any read error ->
+//! `None` (the probe's estimate stands, as for non-raw files). A file cut off inside a frame is
+//! counted for its whole frames only (offered, not withheld; at most one frame short). A trailing
+//! ID3v1 tag is not part of the stream and ends the walk cleanly.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
-/// The rates an ADTS header names by the index its four bits carry. Thirteen and fourteen are
-/// reserved and fifteen says the rate is spelled out in the frame's own payload, which nothing
-/// this app is handed writes: a header naming one of those is not one a length is counted from
-/// (see [`frame_of`]).
+/// Sample rates (Hz) indexed by the ADTS 4-bit rate index.
+/// Indices 13/14 are reserved and 15 means the rate is spelled out in the payload; the array
+/// holds 13 entries, so `frame_of` rejects any header naming one of those.
 const RATES: [u32; 13] = [
     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
     7_350,
 ];
 
-/// The samples one AAC frame holds, in the units of the rate its header names.
+/// Samples one AAC frame holds, in units of the header's rate (1024).
 ///
-/// The two bits a header keeps for the number of raw data blocks behind the frame are not part
-/// of this, and the walk does not read them: a frame of two blocks would be two frames' worth of
-/// samples by the format's own account, and what the players this app has make of one is
-/// neither. FFmpeg says so itself — `More than one AAC RDB per ADTS frame is not implemented` —
-/// and a stream whose headers claim two blocks while their payload holds one is played for the
-/// single block it decodes: 1024 samples a frame, measured. A stream that really carries two is
-/// one the engine Windows has will not play at all (its own probe reads the length as twice
-/// what it is and its player ends on the first tick), so what a card's bar has to agree with —
-/// the sound — is 1024 samples of a frame either way.
-///
-/// shortcut: a stream whose blocks really are there is counted here for the one block this
-/// app's own player gives such a frame, while that player — FFmpeg's — plays a file whose
-/// blocks genuinely carry two for two, which is half a length more than this counts; telling
-/// the two apart takes a decode of the frame. Upgrade where a file of that shape turns up on a
-/// machine that plays it, which is a file no encoder of `.aac` files writes — FFmpeg's own
-/// muxer cannot write one, and the engine Windows has will not play one at all.
+/// GOTCHA: the header's 2-bit raw-data-block (RDB) count is deliberately ignored. Both players
+/// here treat a frame as one block: FFmpeg warns "More than one AAC RDB per ADTS frame is not
+/// implemented" and plays the single decoded block (1024 samples, measured); the Windows engine
+/// will not play a true multi-RDB stream at all. Agreeing with the players/card beats the
+/// format's nominal 1024 * RDB samples.
+/// shortcut: a genuine multi-RDB stream would count half length here while FFmpeg plays both
+/// blocks; telling them apart needs a decode, and no real `.aac` encoder writes one (FFmpeg's
+/// muxer cannot; the Windows engine refuses such files).
 const SAMPLES_PER_FRAME: u64 = 1024;
 
-/// The buffer a file is walked through, which is as much as the longest a frame can be — the
-/// thirteen bits its header gives its own length say no more than this — so that the whole of
-/// the frame whose header stands at the front of the buffer is inside it.
+/// `BufReader` capacity for the walk; >= the 13-bit ADTS max frame length (8191), so a frame's
+/// whole body fits in the buffer behind the 7-byte header at its front.
 const READ_BYTES: usize = 8192;
 
-/// What an ID3v1 tag is: the three bytes it begins with, and the bytes of the whole of one — a
-/// tag written *after* a stream, which is not part of it, and of a fixed length, which is what
-/// tells one from a few bytes of something else standing where a frame should.
+/// Size of a trailing ID3v1 tag (`TAG` magic + 125 bytes; fixed length, not part of the stream).
+/// `left_from` requires exactly this many bytes left at a frame boundary, which tells a real tag
+/// from a few stray bytes standing where a frame should start.
 const ID3V1_BYTES: u64 = 128;
 
-/// One frame's header, read for the two things it decides: where the next frame begins and how
-/// much time this one holds.
+/// One parsed ADTS frame header: where the next frame starts and how much time this one holds.
 struct Frame {
-    /// The whole of the frame, counted from its own front: its header, its payload, and the two
-    /// bytes of CRC a frame with one carries — a length is a length.
+    /// Whole frame length from its first byte: header (7) + payload + 2 CRC bytes when present.
     length: usize,
-    /// The samples a second the stream is written at, off the header and not off the probe: it
-    /// is the rate a frame's 1024 samples are counted in, which is the rate the stream is
-    /// *coded* at and, for a stream with SBR, half of the rate a player hands over beside it.
+    /// UNIT: Hz, coded rate from the header (not the probe). For SBR streams this is half the
+    /// rate a player reports; it is the unit `SAMPLES_PER_FRAME` samples are counted in.
     rate: u32,
 }
 
-/// How long the raw AAC stream in `path` plays, where the whole of the file is ADTS frames —
-/// and nothing where the file is anything else, which is the answer every container, every other
-/// sound and every stream damaged between two frames is given (see the module's note).
+/// Play length in seconds of the raw ADTS AAC stream at `path`, or `None` when the file is not
+/// wholly ADTS frames at one rate (containers, other sounds, damaged streams, I/O errors).
 ///
-/// A file the stream is *cut off* inside of is counted for the frames that are whole: it is the
-/// last frame the file does not hold, and a frame is 1024 samples — a twenty-third of a second
-/// at forty-four one — so what is offered is the length a player has of the sound, less that
-/// frame at the very most.
+/// CONTRACT: a file cut off inside a frame's payload or 7-byte header is counted for its whole
+/// frames only — at most one frame (1024 samples, ~23 ms at 44.1 kHz) less than a player has.
+/// XREF: called by `src/ui/preview_window/audio_engine.rs::counted_length`.
 pub fn duration(path: &Path) -> Option<f64> {
     let mut file = BufReader::with_capacity(READ_BYTES, File::open(path).ok()?);
     skip_id3(&mut file);
 
-    // A raw stream begins with a frame, and this is where a file that is not one is turned away
-    // before it has been read at all: a container's box, another sound's frames, a picture's
-    // head — none of them is the front of a frame. Turning it away here is also what keeps the
-    // walk from reading an `.m4a`, whose frames are thousands of bytes inside a container of
-    // boxes, to its end in search of one.
+    // A raw stream starts with a frame; validating the first header before the loop rejects
+    // containers (e.g. an `ftyp` box), other sounds and images at byte 0 instead of walking a
+    // whole `.m4a` looking for a frame.
     let mut header = [0u8; 7];
     if !read_or_end(&mut file, &mut header)? {
         return None;
@@ -125,19 +85,16 @@ pub fn duration(path: &Path) -> Option<f64> {
     let mut body = Vec::new();
     let mut frames = 0u64;
     let mut rate = None;
-    // Whether every byte of the file *before its end* was frames: a byte that had to be stepped
-    // over, and frames that disagree about their rate, are a file nothing is counted for (see the
-    // module's note). A file the stream is cut off inside of is not one of those — see the frame
-    // the tail holds below.
+    // INVARIANT: `whole` stays true only while every byte before EOF was frames at one rate and
+    // reads succeed. A skipped byte, rate mismatch or read error clears it (result `None`);
+    // clean EOF mid-frame or mid-header does not (a truncated file is still counted).
     let mut whole = true;
 
     loop {
         let Some(frame) = frame_of(&header) else {
-            // A byte that is not the front of a frame: a stream damaged where this stands, or
-            // something else entirely — unless it is a tag written *after* the stream, which is
-            // not part of it and is where the walk ends (see `ID3V1_BYTES`). Only a walk that has
-            // had nothing to step over yet can be standing in front of a whole tag: after a skip
-            // the position is not a frame boundary, and the file is not answered for either way.
+            // Not a frame front. A trailing ID3v1 tag ends the walk only at a frame boundary with
+            // nothing skipped (`whole`) and exactly `ID3V1_BYTES` left from the header's front;
+            // after a skip the position is not a frame boundary and the file answers `None` anyway.
             if whole
                 && &header[0..3] == b"TAG"
                 && left_from(&mut file, header.len()) == Some(ID3V1_BYTES)
@@ -145,9 +102,8 @@ pub fn duration(path: &Path) -> Option<f64> {
                 break;
             }
 
-            // The walk steps over a byte that is not a frame rather than giving up, because the
-            // frames after it are still frames and counting them costs a walk either way — and
-            // stepping over any byte at all is itself the end of the answer.
+            // Step one byte and keep walking: later frames still count toward `frames`, but
+            // `whole = false` makes the final result `None`.
             whole = false;
             header.copy_within(1.., 0);
             if !read_or_end(&mut file, &mut header[6..])? {
@@ -156,29 +112,25 @@ pub fn duration(path: &Path) -> Option<f64> {
             continue;
         };
 
-        // Every frame of a stream is written at one rate, and a file whose frames disagree is
-        // not one stream.
+        // INVARIANT: all frames must carry the same rate (the unit samples are counted in); a
+        // mismatch clears `whole`.
         match rate {
             Some(rate) => whole &= rate == frame.rate,
             None => rate = Some(frame.rate),
         }
 
-        // The frame is read past rather than kept: all the walk wants of a file is how many
-        // frames it holds and how much time a frame is (see [`SAMPLES_PER_FRAME`]).
+        // Body read past, not kept: only frame count and rate matter (`SAMPLES_PER_FRAME`).
         body.resize(frame.length - header.len(), 0);
         if !read_or_end(&mut file, &mut body)? {
-            // The file ends inside the frame this header promised — a stream cut off at the tail,
-            // a download that never finished. The walk is over, and what is counted is the frames
-            // that are whole (see `whole`).
+            // EOF inside the promised frame (truncated download): stop; `whole` stays true so the
+            // frames already counted are returned.
             break;
         }
 
         frames += 1;
 
-        // The end of the file is the end of the walk: nothing at all left to read. A few bytes
-        // that cannot make a whole header are the same end, a stream cut off inside the frame it
-        // was about to name. A read that fails outright is not — a file this walk cannot read is
-        // not one it answers for (see `whole`).
+        // Clean EOF ends the walk; leftover bytes too short for a header do too (cut-off header,
+        // still `whole`). A read error is not EOF: clear `whole`.
         match file.fill_buf() {
             Ok([]) => break,
             Ok(_) => {}
@@ -199,32 +151,24 @@ pub fn duration(path: &Path) -> Option<f64> {
     (whole && frames > 0 && seconds > 0.0).then_some(seconds)
 }
 
-/// The frame a header begins, where these seven bytes are the front of one.
+/// Parse the 7-byte ADTS header at `header` into a `Frame`, or `None` if these bytes cannot
+/// begin a frame: bad 12-bit sync or nonzero layer, reserved rate index, length < 7.
 ///
-/// Nothing here is guessed at: twelve bits of sync, a layer of zero beneath them, a rate its own
-/// index names, and a length long enough to hold the header — anything else is a byte that is not
-/// the front of a frame, which the caller either refuses the file over or steps over and refuses
-/// it later for.
-///
-/// The header's two bits of object type are deliberately *not* asked about: every type the field
-/// can name holds a frame of 1024 samples, a decoder reads the payload's own type in any case,
-/// and a byte of something written into those two bits by a broken encoder is not a reason to
-/// leave a card's bar drawn against a length nobody measured (see [`SAMPLES_PER_FRAME`]).
+/// GOTCHA: the object-type (profile) bits are deliberately not validated — every ADTS profile
+/// names 1024 samples per frame and decoders read the payload's own type, so a broken encoder's
+/// profile bits must not reject a file whose length can still be measured.
 fn frame_of(header: &[u8; 7]) -> Option<Frame> {
-    // The sync's twelve bits — `0xFF`, and the top half of the byte after it — with a layer of
-    // zero beneath them. The version bit between the two (MPEG-2 against MPEG-4) and the low bit
-    // of the second byte, which says whether the frame carries a CRC, are masked out rather than
-    // compared: neither is anything a length is counted by. The two bits above the rate are the
-    // object type, and are not read either (see the note above).
+    // 12-bit sync (`0xFF` + high nibble `0xF`) and layer 00; mask `0xF6` ignores the MPEG version
+    // bit (bit 3) and the protection-absent bit (bit 0: CRC), neither of which affects length.
+    // Object type (header[2] bits 7..6) is unread (see doc above).
     if header[0] != 0xFF || header[1] & 0xF6 != 0xF0 {
         return None;
     }
 
     let rate = RATES.get(usize::from((header[2] >> 2) & 0x0F)).copied()?;
 
-    // The frame's own length, thirteen bits: the header's seven bytes and its payload, where the
-    // two CRC bytes of a frame with one sit among them. A length shorter than the header it is
-    // written in is a length that would step backwards, which is not a frame.
+    // 13-bit frame length: header (7) + payload + optional 2 CRC bytes. `< 7` would step
+    // backwards and cannot be a frame.
     let length = ((usize::from(header[3]) & 0x03) << 11)
         | (usize::from(header[4]) << 3)
         | (usize::from(header[5]) >> 5);
@@ -232,16 +176,15 @@ fn frame_of(header: &[u8; 7]) -> Option<Frame> {
         return None;
     }
 
-    // The last two bits of the header are the raw data blocks the frame carries less one,
-    // which this side deliberately does not read: neither player here plays a frame of more
-    // than one (see [`SAMPLES_PER_FRAME`]).
+    // Low 2 bits of header[6] = raw data blocks - 1; deliberately not read
+    // (see `SAMPLES_PER_FRAME`).
 
     Some(Frame { length, rate })
 }
 
-/// Read the whole of `into`, answering whether all of it was there: the end of the file is a
-/// `false`, which is the caller's business rather than a fault, and anything else that goes
-/// wrong is a question this gives up on.
+/// Fill all of `into`.
+/// CONTRACT: `Some(true)` full read; `Some(false)` unexpected EOF (caller's clean stop); `None`
+/// any other read error (file not answerable).
 fn read_or_end(file: &mut BufReader<File>, into: &mut [u8]) -> Option<bool> {
     match file.read_exact(into) {
         Ok(()) => Some(true),
@@ -250,13 +193,9 @@ fn read_or_end(file: &mut BufReader<File>, into: &mut [u8]) -> Option<bool> {
     }
 }
 
-/// How much of the file is left from the front of the header the walk has just read at: the
-/// file's own length, less where the walk stands now, and the header itself added back on — that
-/// being the seven bytes it read past the front it is asking about.
-///
-/// It is what tells a tag written after a stream from a byte of something else standing where a
-/// frame should have: one is a whole tag's worth of file, which is a fixed number of bytes, and
-/// the other is whatever happens to be there (see [`ID3V1_BYTES`]).
+/// Bytes left in the file counted from the front of the header just read:
+/// `file_len - stream_position + header` (the `header` bytes were already consumed).
+/// WHY: tells a trailing ID3v1 tag (exactly `ID3V1_BYTES` left) from stray junk.
 fn left_from(file: &mut BufReader<File>, header: usize) -> Option<u64> {
     let at = file.stream_position().ok()?;
     let length = file.get_ref().metadata().ok()?.len();
@@ -264,15 +203,10 @@ fn left_from(file: &mut BufReader<File>, header: usize) -> Option<u64> {
     Some(length + header as u64 - at)
 }
 
-/// Step over the ID3v2 tag a file may begin with, which is not part of the stream behind it: a
-/// player skips one the same way, and a walk that did not would answer nothing for every `.aac`
-/// an encoder had written a tag onto.
-///
-/// What a tag is, is ten bytes of header and then the body: its size is written in the header as
-/// four seven-bit numbers that leave the top bit of each alone, and ten more bytes follow the
-/// body where the header's flags say the tag ends with a footer of its own. Nothing is stepped
-/// over where the file does not begin with a tag, which is also where nothing is read from
-/// beyond those ten bytes.
+/// Skip a leading ID3v2 tag if present (not part of the stream; players skip it too).
+/// Layout: 10-byte header (`ID3`, syncsafe size = 4 x 7-bit bytes at [6..10], footer flag 0x10
+/// in [5] adds 10 bytes) + body + optional footer. Seeks back to the start if the first 10 bytes
+/// are not an `ID3` header (only those 10 bytes were consumed).
 fn skip_id3(file: &mut BufReader<File>) {
     let Ok(at) = file.stream_position() else {
         return;
@@ -280,8 +214,7 @@ fn skip_id3(file: &mut BufReader<File>) {
 
     let mut head = [0u8; 10];
     if file.read_exact(&mut head).is_err() || &head[0..3] != b"ID3" {
-        // Not a tag, or not ten bytes of one: nothing was walked over, and the walk goes on from
-        // the front of the file.
+        // Not a tag (or < 10 bytes): restore position; `duration` rejects short files via header.
         let _ = file.seek(SeekFrom::Start(at));
         return;
     }
@@ -294,30 +227,28 @@ fn skip_id3(file: &mut BufReader<File>) {
     let _ = file.seek(SeekFrom::Start(at + 10 + size + footer));
 }
 
-/// One ADTS frame laid out where the format says its fields sit: a header of seven bytes, a
-/// payload of nothing in particular, and the `blocks` raw data blocks the header *claims* — a
-/// claim the players here do not honor, which is what a test of the length is written around
-/// (see [`SAMPLES_PER_FRAME`]). What the tests of the walk and of the length a probe is held at
-/// are written from, since both need a file that is exactly what a raw AAC stream is.
+/// Build one synthetic ADTS frame: 7-byte header (MPEG-4, no CRC, LC profile, given rate index,
+/// channel config 0), `payload` bytes of 0x5A, and `blocks` in the raw-data-block field.
+/// GOTCHA: `blocks` is only what the header claims; players here ignore it (`SAMPLES_PER_FRAME`).
 #[cfg(test)]
 pub(crate) fn a_frame_holding(rate_index: u8, payload: usize, blocks: u8) -> Vec<u8> {
     let length = 7 + payload;
 
     let mut frame = vec![
         0xFF,
-        0xF1,                     // the sync, MPEG-4, a layer of zero, and no CRC
-        0x40 | (rate_index << 2), // LC, the rate, and mono
+        0xF1, // sync high nibble, MPEG-4 (ID=0), layer 00, protection_absent=1
+        0x40 | (rate_index << 2), // profile 01 (LC), rate index; channel config 0 (unread)
         ((length >> 11) as u8) & 0x03,
         (length >> 3) as u8,
-        (((length & 0x07) as u8) << 5) | 0x1F,
-        0xFC | (blocks - 1),
+        (((length & 0x07) as u8) << 5) | 0x1F, // length low 3 + fullness top 5 (all 1s)
+        0xFC | (blocks - 1),                   // fullness low 6 (1s) + RDB - 1 (unread)
     ];
     frame.resize(length, 0x5A);
 
     frame
 }
 
-/// The same, one raw data block to the frame, which is what every ordinary stream writes.
+/// One-block frame (the ordinary shape); see `a_frame_holding`.
 #[cfg(test)]
 pub(crate) fn a_frame(rate_index: u8, payload: usize) -> Vec<u8> {
     a_frame_holding(rate_index, payload, 1)
@@ -327,7 +258,7 @@ pub(crate) fn a_frame(rate_index: u8, payload: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// A file for one test of these, written where every other test of this app's writes one.
+    /// Write `bytes` to `<temp_dir>/rust-hover-preview-aac-stream/<case>` and return the path.
     fn a_file(case: &str, bytes: &[u8]) -> std::path::PathBuf {
         let folder = std::env::temp_dir().join("rust-hover-preview-aac-stream");
         std::fs::create_dir_all(&folder).expect("a test folder");
@@ -338,7 +269,8 @@ mod tests {
         path
     }
 
-    /// An ID3v2 tag of `body` bytes of something, and then what follows it.
+    /// Minimal ID3v2 tag: 10-byte header (`ID3`, version 4, flags 0 = no footer, syncsafe size =
+    /// `body`) + `body` zero bytes.
     fn a_tag(body: usize) -> Vec<u8> {
         let size = body as u32;
         let mut tag = vec![
@@ -358,8 +290,8 @@ mod tests {
         tag
     }
 
-    /// A stream's length is its frames counted and the time each of them holds: 1024 samples of
-    /// the rate the file's own headers name, whatever the frames' sizes are.
+    /// CONTRACT: length = frames * 1024 / header rate regardless of per-frame payload size; a
+    /// frame claiming 2 raw data blocks still counts as one frame (see `SAMPLES_PER_FRAME`).
     #[test]
     fn a_streams_length_is_the_frames_it_holds_counted() {
         let mut bytes = Vec::new();
@@ -374,13 +306,9 @@ mod tests {
             "four frames of forty-four one are four times 1024 samples of it"
         );
 
-        // And a frame whose header claims the two raw data blocks a frame of this format can
-        // carry is *still* one frame's worth of samples — 1024 of them — because that is what
-        // the players this app has give it: FFmpeg warns that more than one such block in an
-        // ADTS frame is not implemented and plays the one it decodes, and the engine Windows
-        // has will not play a file of them at all (see `SAMPLES_PER_FRAME`). Counting the two
-        // bits as two frames' worth would draw a card's bar against a length half again as long
-        // as the sound, which is the whole of the fault this walk is here to answer for.
+        // Header claims 2 raw data blocks: still 1024 samples because FFmpeg plays the single
+        // decoded block and the Windows engine refuses a true multi-RDB file; counting both
+        // blocks would draw the bar 1.5x too long (see `SAMPLES_PER_FRAME`).
         let claimed = a_file("two-blocks.aac", &a_frame_holding(4, 200, 2));
         assert_eq!(
             duration(&claimed),
@@ -389,14 +317,13 @@ mod tests {
         );
     }
 
-    /// A tag in front of the frames is not part of the stream: it is stepped over, and its own
-    /// size is what says how far — a tag walked over wrongly would leave the walk in its body,
-    /// where nothing is a frame.
+    /// A leading ID3v2 tag is skipped by its declared size; walking into its body would find no
+    /// frames there.
     #[test]
     fn a_tag_in_front_of_a_stream_is_not_part_of_it() {
         let mut bytes = a_tag(1_000);
         for _ in 0..3 {
-            bytes.extend(a_frame(3, 120)); // 48000
+            bytes.extend(a_frame(3, 120)); // rate index 3 = 48000 Hz
         }
         let path = a_file("tagged.aac", &bytes);
 
@@ -407,9 +334,8 @@ mod tests {
         );
     }
 
-    /// A file that is not a raw stream is answered with nothing, and answered so before it has
-    /// been read: a container begins with its own box, and a sound that begins anywhere but at
-    /// a frame is not a stream this side can count the frames of.
+    /// Non-raw inputs answer `None` at the first header: a container box (`ftyp`), a frame
+    /// missing its front, an empty file.
     #[test]
     fn a_file_that_is_not_a_stream_of_frames_answers_nothing() {
         let container = a_file("container.m4a", b"\0\0\0\x18ftypM4A \0\0\0\0M4A mp42isom");
@@ -434,14 +360,12 @@ mod tests {
         );
     }
 
-    /// A stream is answered for only where every byte of the file before its end was frames: one
-    /// byte that had to be stepped over, or one frame written at a rate the others are not, is a
-    /// file whose count is not its length.
+    /// CONTRACT: any non-frame byte between frames, or any frame at a different rate, -> `None`.
     #[test]
     fn a_stream_anything_had_to_be_stepped_over_in_answers_nothing() {
         let mut straddled = a_frame(4, 40);
-        straddled.extend_from_slice(b"junk");
-        straddled.extend(a_frame(4, 40)); // a byte of something between two frames
+        straddled.extend_from_slice(b"junk"); // junk between two frames
+        straddled.extend(a_frame(4, 40));
         assert_eq!(
             duration(&a_file("straddled.aac", &straddled)),
             None,
@@ -449,7 +373,7 @@ mod tests {
         );
 
         let mut disagreeing = a_frame(4, 40);
-        disagreeing.extend(a_frame(3, 40)); // 48000 against 44100
+        disagreeing.extend(a_frame(3, 40)); // rate index 3 = 48000 vs 44100
         assert_eq!(
             duration(&a_file("disagreeing.aac", &disagreeing)),
             None,
@@ -457,11 +381,8 @@ mod tests {
         );
     }
 
-    /// A file the stream is *cut off* inside of is counted for the frames that are whole: what a
-    /// player has of such a file is those frames and a part of the one the file does not hold,
-    /// while a length withheld is a card drawn against the probe's estimate instead — which is
-    /// the fault this walk is here to answer for, and a download that never finished is the file
-    /// it is written for.
+    /// CONTRACT: a file cut off inside a frame payload or header is counted for its whole frames
+    /// — a truncated download must not fall back to the probe's estimate.
     #[test]
     fn a_stream_the_file_was_cut_off_inside_of_is_counted_for_its_frames() {
         let mut whole = a_frame(4, 40);
@@ -492,16 +413,14 @@ mod tests {
         );
     }
 
-    /// The object type a header names is not one a length is counted by: the field's four values
-    /// hold a frame of 1024 samples each, a decoder reads the payload's own type in any case, and
-    /// a file whose two bits are something else is one to measure rather than one to leave at the
-    /// probe's estimate (see `frame_of`).
+    /// Header object-type (profile) bits are ignored: every ADTS profile is 1024 samples/frame, so
+    /// the frame is still measured (`frame_of`).
     #[test]
     fn a_frame_of_any_object_type_is_counted() {
         let mut bytes = Vec::new();
         for _ in 0..3 {
             let mut frame = a_frame(4, 50);
-            frame[2] = (frame[2] & 0x3F) | 0xC0; // the fourth object type's two bits
+            frame[2] = (frame[2] & 0x3F) | 0xC0; // object type 3 (bits 7..6)
             bytes.extend(frame);
         }
 
@@ -512,10 +431,8 @@ mod tests {
         );
     }
 
-    /// A tag written *after* a stream is not part of it: a file whose frames are followed by an
-    /// ID3v1 tag is counted for its frames alone, which is where a player leaves off as well —
-    /// while the same trailing bytes with three of something else at the front of them are a
-    /// stream this refuses (see `left_from`).
+    /// A trailing ID3v1 tag (`TAG` + 125 bytes) at a frame boundary ends the walk cleanly;
+    /// trailing junk that is not exactly a tag -> `None` (`left_from`).
     #[test]
     fn a_tag_written_after_a_stream_is_not_part_of_it() {
         let mut tagged = a_frame(4, 40);
@@ -538,12 +455,12 @@ mod tests {
         );
     }
 
-    /// A frame whose header carries a CRC is counted like any other: its length covers the two
-    /// bytes the CRC is written in, which is what the walk steps over a frame by.
+    /// A CRC-protected frame is counted like any other; its 2 CRC bytes sit inside the frame's
+    /// own length field, which is what the walk skips by.
     #[test]
     fn a_frame_with_a_crc_is_counted_like_any_other() {
         let mut frame = a_frame(4, 50);
-        frame[1] = 0xF0; // the low bit down: a CRC, written inside the frame's own length
+        frame[1] = 0xF0; // protection_absent=0: 2 CRC bytes inside the frame length
         let mut bytes = frame.clone();
         bytes.extend(a_frame(4, 50));
 

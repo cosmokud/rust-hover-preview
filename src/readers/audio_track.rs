@@ -1,30 +1,26 @@
 //! What a sound file is, and which of the two players this machine has for it.
 //!
-//! A sound is played by the media engine Windows has where its decoders reach the format,
-//! and by FFmpeg's `ffplay` where they do not — and which of the two a file is, is a question
-//! about the file and the machine rather than about the list its name is in. That answer is
-//! what [`Track`] carries, and it is one answer per file and per version of it, measured once
-//! and held for the hovers that follow — and for as long as one of them has a card on screen,
-//! which is a longer life than a hover's and the reason a full memo gives up the file it was
-//! asked about last (see [`remember`]).
+//! `Player` is a per-file, per-machine answer rather than list membership: Windows' media engine
+//! where its decoders reach the format, FFmpeg's `ffplay` where they do not. `Track` carries that
+//! answer plus the card's facts; it is measured once per file version and held for the hovers
+//! that follow — and for as long as a card is on screen, which is why a full memo evicts the
+//! least recently asked file, never the newest (see `make_room`).
 //!
-//! The two players answer differently and the difference is the point. Windows' engine is
-//! asked for *decoded* PCM on the file's first audio stream, which it can only give where a
-//! decoder for the codec is registered: a yes is the whole of "this machine can play this".
-//! FFmpeg is asked nothing at all beyond whether its player is installed — a player that is
-//! there plays nearly everything, and a format it cannot read is a file the probe's own
-//! `ffprobe` pass finds no audio stream in, which is the same answer as no player at all.
-//! Which engine answers is settled by `preview_window`, which is where a file is measured off
-//! the preview thread and a process may be started; this module keeps the answer.
+//! The two players are asked different questions. Windows' engine must hand back *decoded* PCM on
+//! the file's first audio stream, so a yes means a registered decoder exists for the codec.
+//! FFmpeg's side is gated only on `codecs::ffprobe_available`
+//! (`src/formats/codecs.rs::ffprobe_available`); a format it cannot read is a file whose `ffprobe`
+//! report names no audio stream (the same `None` as no probe). The player choice is settled by
+//! `probe_audio_track` / `probe_audio_track_briefly`
+//! (`src/ui/preview_window/audio_engine.rs`), which run off the preview thread; this module only
+//! keeps the answer.
 //!
-//! What a file asks for in the way it is played is here as well — the gain that brings its
-//! measured loudness to the level the tray's `Normalize` plays files at, where that measurement
-//! was asked for (see [`gain`]) — because that is a fact about the file too, and one a hover
-//! must not measure twice.
+//! Also here: the gain that brings a file's measured loudness to the level the tray's `Normalize`
+//! plays at, where measured (see `gain`) — also a fact about the file, also not measured twice.
 //!
-//! What is deliberately *not* here is the position of the playback: that is the session's
-//! (see `video_player`) and the FFmpeg player's own wall clock, and neither is a fact about
-//! the file.
+//! Deliberately not here: playback position. That belongs to the running player (Windows' engine
+//! session, `src/readers/video_player/session.rs::Session`, or the FFmpeg player's wall clock),
+//! and the remembered per-file start point lives in `src/readers/audio_seek.rs`.
 
 use crate::formats::head;
 use once_cell::sync::Lazy;
@@ -38,104 +34,98 @@ mod disk;
 /// Which of the two engines plays a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Player {
-    /// The media engine Windows has, in this app's own process: the engine that plays a
-    /// video's frames plays a sound's as well, with nothing to draw (see `video_player`).
+    /// Windows' media engine, in this app's own process: the engine that plays a video's frames
+    /// plays a sound's too, with no frame drawn (`src/readers/video_player.rs::play_audio`).
     Native,
-    /// FFmpeg's `ffplay`, with no window at all: `-nodisp` is a player that makes a sound
-    /// and shows nothing, which is the whole of what a card with no picture needs.
+    /// FFmpeg's `ffplay` in a separate windowless process: `-nodisp -autoexit`
+    /// (`src/ui/preview_window/audio_engine.rs::start_audio_player`).
     Ffmpeg,
 }
 
-/// What a sound file is, as far as a preview is concerned: which engine plays it and the
-/// facts the card is drawn with.
+/// What a sound file is, as far as a preview is concerned: which engine plays it and the facts the
+/// card is drawn with.
 ///
-/// Every fact but the player is optional, and each is left out rather than guessed at: a
-/// container that does not say how long it is draws a card with no clock, and one whose codec
-/// this app has no friendly name for is drawn with the name its own extension carries.
+/// Every fact but the player is optional and is left out rather than guessed: a container that
+/// does not state a length draws a card with no clock, and a codec with no friendly label falls
+/// back to the extension's name (`src/text/audio_preview/card.rs::facts_of`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub player: Player,
-    /// The codec's own name — `FLAC`, `MP3`, `Vorbis` — where the engine named one.
+    /// Friendly codec label (`FLAC`, `MP3`, `Vorbis`, ...) where the probe named one
+    /// (`src/ui/preview_window/audio_engine.rs::codec_label`,
+    /// `src/readers/video_player/frame_copy.rs::codec_name`).
     pub codec: Option<String>,
-    /// Samples a second, as the file writes them.
+    /// UNIT: sample rate in Hz (samples per second) as the probe states it.
     pub rate: Option<u32>,
-    /// Channels the file carries: one, two, or however many.
+    /// UNIT: channel count.
     pub channels: Option<u16>,
-    /// Bits a second, as an average, where the file says.
+    /// UNIT: average bitrate in bits per second.
     pub bitrate: Option<u32>,
-    /// How long it plays, where the file says.
+    /// UNIT: duration in seconds.
     pub duration: Option<f64>,
 }
 
-/// What a probe has said about a file: nothing where it has not been asked, and what the machine
-/// plays where it has.
+/// What a probe has said about a file: nothing where it has not been asked (or its read found
+/// nothing usable), and what the machine plays where it has.
 ///
-/// There is no third answer, and the one that is missing is the whole point: a read that found
-/// nothing to play is *not held*, because it is a fact about one read rather than about the file —
-/// a player this machine does not have, a format its decoders do not reach, a prober that was not
-/// on the `PATH` when a folder was swept. Held, it was terminal: the file could not be previewed
-/// again for the rest of the run, and every row of the folder it sat in lost the facts it had just
-/// been given (see [`remember`]).
+/// No third answer exists on purpose: a read that found nothing to play is *not held*, because it
+/// is a fact about one read rather than about the file — a player this machine lacks, a codec its
+/// decoders do not reach, a prober absent from `PATH` during a sweep. Held as terminal, it ended
+/// the file for the rest of the run: no card, no player, and every playlist row left with only
+/// extension and size (see `remember`).
 ///
-/// So `NotAsked` covers two answers that are one: nothing has looked at the file, and the read that
-/// did found nothing usable. Both mean ask again, and the gates that ask are where the asking is
-/// bounded — one ask per hover, one per pin attempt, one per sweep item, and never a retry inside
-/// one of them (see `audio_box`, `video_probe::probe_video_geometry` and
-/// `pin_playlist::start_the_prober`).
+/// So `NotAsked` covers "nothing has looked" and "the read found nothing usable"; both mean ask
+/// again. The asking is bounded by the gates that call `ask`: one ask per hover, one per pin
+/// attempt, one per sweep item, never a retry inside one event (see
+/// `src/ui/preview_window/dimensions.rs::audio_box`,
+/// `src/ui/preview_window/video_probe.rs::probe_video_geometry`,
+/// `src/ui/preview_window/pin_playlist.rs::start_the_prober`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Probed {
-    /// No probe has been run for the file, the one that was found nothing a preview can use, or the
-    /// answer it gave has been given up to make room for another file (see `make_room`).
+    /// No probe has run for the file, the probe found nothing a preview can use, or the entry was
+    /// evicted to make room (see `make_room`).
     ///
-    /// The three are one answer and have to be: a hover that finds this one measures the file
-    /// again, and a card that finds it is a card with nothing to lay out at all — which is the
-    /// whole of why what a full memo gives up is the file nothing is asking about, and never the
-    /// one a card is on screen for.
+    /// All three collapse to one answer on purpose: a hover measures the file again, and a card
+    /// that gets this has nothing to lay out (`src/ui/preview_window/audio_engine.rs::audio_card`)
+    /// — which is why eviction drops the least recently asked file, never the file a card is
+    /// showing.
     NotAsked,
     /// This machine plays the file, and this is what the file holds.
     Track(Track),
 }
 
-/// An answer, and when it was last asked for: the two things both memos of this shape are for,
-/// because what is held is only half of it and the other half is which of it was wanted longest
-/// ago.
+/// One memo entry: the answer and the `ASKS` stamp of its last read or write, for LRU eviction.
 struct Held<T> {
     answer: T,
     used: u64,
 }
 
-/// Every ask either memo has been made, and so the stamp an answer is given whether it is
-/// written or read.
+/// Monotonic per-run ask counter; the LRU stamp for both memos, assigned on every read and write.
 ///
-/// A count of this run's own asks rather than a clock, and for the reason every such stamp in
-/// this app is one: two files asked for inside the same millisecond are two files, and what
-/// tells them apart is which of them was asked for rather than what the wall said.
+/// A counter rather than a clock: two files asked inside the same millisecond must still rank,
+/// and `Relaxed` suffices because only uniqueness and total order matter.
 static ASKS: AtomicU64 = AtomicU64::new(0);
 
-/// The stamp for an ask being made now.
+/// Stamp for an ask being made now.
 fn asked() -> u64 {
     ASKS.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Give up what a memo at its bound has no room for: the file nothing has asked about for
-/// longest, one file at a time.
+/// Evict from a memo over its bound: one entry per call, the least recently asked (`used` min).
 ///
-/// The whole of the reason this is not a clear of everything is the file on screen. Every
-/// question a preview asks about a sound is asked of a memo *while the sound is on screen* —
-/// the card's own facts four times a second as its clock moves, the length its bar is a share of
-/// when it is pressed, which of the two players a key acts on — so the file being looked at is
-/// the most-asked-for file in the map and is the last of it to be given up. That is what the
-/// stamp on [`Held`] is for, and the asking is what puts it there: an answer that is read is
-/// stamped as well as one that is written.
+/// WHY not clear the map: every question a preview asks about a sound is asked while the sound is
+/// on screen — the card's facts at its 4 Hz repaint
+/// (`src/ui/preview_window/audio_engine.rs::AUDIO_CARD_REPAINT`), the bar's press-to-length share
+/// (`src/ui/preview_window/pin_chrome_layout.rs::settle_pinned_audio_seek`), which player a key
+/// acts on (`src/ui/preview_window/audio_engine.rs::playing_player`,
+/// `src/ui/preview_window/pin_playback.rs::toggle_pinned_audio`) — and each read re-stamps `used`,
+/// so the on-screen file is the most recently asked and the last to go.
 ///
-/// Clearing instead took the whole memo down the moment a folder ran past the bound, and
-/// `Probed::NotAsked` is not a wait once a card is up. It is a card that will not be laid out
-/// again, so its clock stops with no clock drawn rather than waiting for the probe a hover
-/// waits for; a bar whose share is no length and so answers no press; a Space that toggles
-/// nothing; and a walk that steps over the file it landed on, because the player it was to
-/// start could not be started for a file no probe has answered for. Every one of those follows
-/// from the file being *forgotten* rather than from its never having been read, and a file being
-/// forgotten is what a bound is for and what the file on screen must not be.
+/// GOTCHA: clearing on overflow dropped the on-screen file to `Probed::NotAsked`: `audio_card`
+/// returns `None` (clock and bar gone), `settle_pinned_audio_seek` finds no length,
+/// `toggle_pinned_audio` toggles nothing, and a pin walk steps over the file because
+/// `load_audio_card` yields no media for it (`src/ui/preview_window/pin_install.rs::refuse_pinned_media`).
+/// Eviction must never target the most recently asked entry.
 fn make_room<T>(held: &mut HashMap<head::Key, Held<T>>, bound: usize) {
     while held.len() > bound {
         let Some(oldest) = held
@@ -150,17 +140,21 @@ fn make_room<T>(held: &mut HashMap<head::Key, Held<T>>, bound: usize) {
     }
 }
 
-/// What every probe has said, held per file and version: the track the machine plays the file with,
-/// and nothing at all for a file no read has answered for (see [`Probed`]).
+/// Answer memo for probed sounds, keyed by `head::Key` (`src/formats/head.rs::Key`: path + mtime +
+/// length, so a re-saved file misses). Only `Track` answers are stored, never a negative result
+/// (see `Probed`).
 static PROBED: Lazy<Mutex<HashMap<head::Key, Held<Track>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// How many files are held: a large music folder swept whole, at a few hundred bytes a track and so
-/// a few hundred kilobytes of them, because a sweep that evicts its own answers is a sweep whose
-/// rows lose the facts they have just been given (see [`make_room`]).
+/// Memo bound for `PROBED`: one large music folder swept whole fits (a few hundred bytes per
+/// entry, so a few hundred KB), because a sweep that evicts its own answers makes its rows lose
+/// the facts they were just given (see `make_room`).
 const TRACKS_MAX_ENTRIES: usize = 4096;
 
-/// What a probe has said about `path`, or that there is nothing to say yet.
+/// What a probe has said about `path`, or `NotAsked` where nothing is held.
+///
+/// A hit re-stamps `used` (LRU touch): the on-screen card's 4 Hz reads keep its entry alive
+/// against a sweep (see `make_room`). A poisoned lock also answers `NotAsked`.
 pub fn probed(path: &Path) -> Probed {
     let key = head::key(path);
 
@@ -168,9 +162,7 @@ pub fn probed(path: &Path) -> Probed {
         return Probed::NotAsked;
     };
 
-    // An answer that is found is asked about, and being asked about is what keeps it in a memo
-    // that is full: the card on screen reads its own file between every other pair of hovers,
-    // and the sweep that fills the memo is what this is measured against (see `make_room`).
+    // LRU touch on read: this is what keeps the on-screen card's file ahead of a sweep's entries.
     let Some(found) = held.get_mut(&key) else {
         return Probed::NotAsked;
     };
@@ -179,7 +171,7 @@ pub fn probed(path: &Path) -> Probed {
     Probed::Track(found.answer.clone())
 }
 
-/// The track a player would be started from, where there is one to start.
+/// The `Track` a player would be started from, where there is one to start.
 pub fn playable(path: &Path) -> Option<Track> {
     match probed(path) {
         Probed::Track(track) => Some(track),
@@ -187,58 +179,57 @@ pub fn playable(path: &Path) -> Option<Track> {
     }
 }
 
-/// What this file's answer is, asking for it only where neither memo has one: the memo of this run
-/// first, the disk a run before this one wrote second, and `read` last — which is the probe, the
-/// engine or the process, and the thing this exists to keep from being run again.
+/// Resolve this file's answer, probing only where nothing is held: run memo (`probed`) first, the
+/// previous run's disk entry (`disk::entry`) second, `read` last.
 ///
-/// Every gate that would otherwise probe asks this rather than the probe (see `audio_box`,
-/// `video_probe::probe_video_geometry` and `pin_playlist::start_the_prober`), so one file read in
-/// an earlier run is one row filled here with nothing started at all.
+/// Every gate that would otherwise probe goes through this (see
+/// `src/ui/preview_window/dimensions.rs::audio_box`,
+/// `src/ui/preview_window/video_probe.rs::probe_video_geometry`,
+/// `src/ui/preview_window/pin_playlist.rs::start_the_prober`), so a file read in an earlier run
+/// is answered from disk with nothing started.
 pub fn ask(path: &Path, read: impl FnOnce() -> Option<Track>) -> Option<Track> {
     if let Probed::Track(track) = probed(path) {
         return Some(track);
     }
 
-    // A hit is held for this run as well, and not written again: it is already on the disk it was
-    // read from (see `disk::entry`).
+    // Disk hit: promote to the run memo only, no re-write (it is already on disk; see `disk::entry`).
     if let Some(track) = disk::entry(path) {
         hold(path, track.clone());
         return Some(track);
     }
 
-    // A read that found nothing writes nothing, here or on the disk (see [`remember`]).
+    // A read that found nothing writes nothing, in memory or on disk (see `remember`).
     let track = read()?;
     remember(path, track.clone());
 
     Some(track)
 }
 
-/// Hold what a probe found for `path`, and nothing for a probe that found nothing: a read that came
-/// back empty leaves the file unanswered rather than answered with an emptiness, so the next ask
+/// Hold what a probe found for `path`; a probe that found nothing never calls this.
+///
+/// Only a `Track` can be stored, so an empty read leaves the file `NotAsked` and the next ask
 /// reads it again instead of being told for the rest of the run that the machine cannot play it.
+/// These are the answers `audio_card` and `start_audio_playback_at` read to decide a file can be
+/// previewed (`src/ui/preview_window/audio_engine.rs::{audio_card, start_audio_playback_at}`), so
+/// the memo only ever holds what a preview can use. Both levels are written: run memo (`hold`) and
+/// disk entry (`disk::store`).
 ///
-/// Only a [`Track`] can be written, which is the same answer `audio_card` and the start of a pin's
-/// player both read to decide a file can be previewed (see `audio_engine::audio_card` and
-/// `start_audio_playback_at`) — so what is held is only ever what those two accept. Both levels are
-/// written: the memo of this run, and the entry the next run reads (see [`ask`] and `disk::store`).
-///
-/// The disk write is the caller's own thread — the hover's measure thread, the film's load worker,
-/// the playlist's prober — and never a tick's, which is the one thread that must not wait for a
-/// file to be written (see `pin_playlist::start_the_prober`).
+/// CONTRACT: runs on the caller's thread — hover measure (`dimensions.rs::audio_box`), video
+/// geometry probe (`video_probe.rs::probe_video_geometry`), playlist prober
+/// (`pin_playlist.rs::start_the_prober`) — never the preview tick, which must not wait on a disk
+/// write.
 pub fn remember(path: &Path, track: Track) {
     hold(path, track.clone());
     disk::store(path, &track);
 }
 
-/// The first level on its own: what this run's memo holds, and nothing written anywhere.
+/// Run-memo half of `remember`: insert into `PROBED`, nothing written elsewhere.
 fn hold(path: &Path, track: Track) {
     let key = head::key(path);
 
     if let Ok(mut held) = PROBED.lock() {
-        // The room is made after the file is in rather than before, so that what is given up is
-        // never the file that has just arrived: the answer being written is the freshest thing in
-        // the map by a whole file's worth of asks, which is what a file the pointer has just
-        // moved to is.
+        // ORDER: insert before `make_room` so the fresh entry (newest `used` stamp) is never the
+        // one evicted; trimming first would evict the oldest while still at the bound.
         held.insert(
             key,
             Held {
@@ -250,39 +241,48 @@ fn hold(path: &Path, track: Track) {
     }
 }
 
-/// The lock every test that writes either memo holds for its whole run: both are process-wide values
-/// shared with every other test in the binary, and two of these at once is one test's sweep giving up
-/// the file another test's card is asking for (see `pin_window::tests::ONE_AT_A_TIME`).
+/// Serialises every test that touches either memo for its whole run: `PROBED`/`GAINS` are
+/// process-wide in the test binary, and two tests at once would let one test's sweep evict the
+/// file another test's card is asking for. Shared with `src/readers/audio_track/disk/tests.rs`;
+/// see the pin suite's counterpart `src/ui/preview_window/pin_window.rs::PIN_TESTS_ONE_AT_A_TIME`.
 #[cfg(test)]
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// The gain that brings a file's measured loudness to the level files are normalized to, where
-/// one has been measured for it: the number the tray's `Normalize` is played at, on top of the
-/// level the sound is played at.
+/// Gain memo: the linear loudness-normalization factor that brings a file's measured loudness to
+/// the tray's `Normalize` target, keyed by `head::Key`.
 ///
-/// It is held per file and version like the track above it, and the two are measured at different
-/// moments and by different questions: a track is what the machine has for the file, and this is
-/// what the file asks for — which is why a file can have one and no other (see [`gain`]).
+/// UNIT: linear amplitude multiplier, applied as ffplay's `-af volume=<gain>` filter
+/// (`src/ui/preview_window/audio_engine.rs::audio_gain_filter`) on top of the tray volume, which
+/// reaches the player through its mixer session
+/// (`src/ui/preview_window/audio_session.rs::ask_the_mixer`).
+///
+/// Held per file version like `PROBED`, but measured at a different moment by a different
+/// question: a track is what the machine has for the file, a gain is what the file asks for — so
+/// one can exist without the other (see `gain`).
 static GAINS: Lazy<Mutex<HashMap<head::Key, Held<f64>>>> = Lazy::new(|| Mutex::new(HashMap::new()));
 
-/// How many files are held. The same bound and the same reasoning as every other memo of this
-/// shape: a folder swept a file at a time, and the file a player is being started with is the one
-/// that sweep left behind last (see [`make_room`]).
+/// Memo bound for `GAINS` (smaller than `TRACKS_MAX_ENTRIES`; same LRU reasoning as `make_room`):
+/// a sweep fills it a file at a time, and the file a player is being started with was touched
+/// last.
 const GAINS_MAX_ENTRIES: usize = 512;
 
-/// The gain this file's loudness was measured to ask for, where one has been measured.
+/// The gain measured for this file, where one has been measured; `None` means unmeasured.
 ///
-/// Nothing is an answer this tells apart from a gain of one: a file nothing has measured is one a
-/// hover would have to wait for a decode of, while a measured file that already stands at the
-/// target — or one that is silence rather than sound, which measures as nothing at all — is played
-/// as it holds. Both are played through the filter rather than around it, so which of the two a
-/// caller is asking about does not change what is heard (see `start_audio_playback`).
+/// CONTRACT: `None` is not `Some(1.0)`. `None` = nothing measured: `start_audio_playback_at` plays
+/// the file as it holds and spawns the measurement for the next hover. `Some(gain)` = measured,
+/// including `Some(1.0)` for a file already at target and for silence (whose meter answers nothing
+/// and `finish_gain_scan` stores as `1.0`): played through the FFmpeg filter like any measured
+/// file. So mistaking one for the other does not change what is heard (see
+/// `src/ui/preview_window/audio_engine.rs::{spawn_gain_scan, finish_gain_scan, player_for_gain,
+/// start_audio_playback}`).
+///
+/// A hit re-stamps `used` (LRU touch): a player being started reads its gain here (see
+/// `make_room`).
 pub fn gain(path: &Path) -> Option<f64> {
     let key = head::key(path);
 
-    // Stamped on the way out for the reason the track above is: a gain a player is being started
-    // with is a gain that was asked about, and a memo that gave it up would start the next
-    // player without the filter and measure the file again to get it back.
+    // LRU touch on read: a gain a player is being started with must not be evicted, or the next
+    // start loses the filter and re-measures the file.
     let mut held = GAINS.lock().ok()?;
     let found = held.get_mut(&key)?;
     found.used = asked();
@@ -290,7 +290,7 @@ pub fn gain(path: &Path) -> Option<f64> {
     Some(found.answer)
 }
 
-/// Hold the gain a file's measured loudness asked for.
+/// Store the gain measured for `path` (linear amplitude factor; see `GAINS`).
 pub fn remember_gain(path: &Path, gain: f64) {
     let key = head::key(path);
 
@@ -306,10 +306,10 @@ pub fn remember_gain(path: &Path, gain: f64) {
     }
 }
 
-/// Give the probed tracks and measured gains back, which is what the away timer asks for (see
-/// `app::away_flush`): the next sound is probed again, and its gain measured again where it is
-/// normalized. Only the answers in memory go: the disk memo a run wrote is still where the next
-/// ask reads it.
+/// Drop the in-memory track and gain memos; the away flush calls this
+/// (`src/app/away_flush.rs::flush_the_caches`). The next sound is probed and (if normalized)
+/// measured again. CONTRACT: only memory goes — the disk memo (`disk`) is untouched and still
+/// answers `ask`.
 pub(crate) fn clear_memos() {
     if let Ok(mut held) = PROBED.lock() {
         held.clear();
@@ -325,11 +325,10 @@ pub(crate) fn clear_memos() {
 mod tests {
     use super::*;
 
-    /// A file no probe has run for, named so that the tests here cannot be each other's.
+    /// A unique path no probe has run for (`case`/`nth` keep tests from colliding in the memos).
     ///
-    /// A name is all a file needs to be held under: a file that is not on the machine is keyed
-    /// by its path and no version, which is the same answer a file that is there and unreadable
-    /// gives (see `head::key`).
+    /// A missing file keys as `Key { path, modified: None, len: 0 }`
+    /// (`src/formats/head.rs::key`), the same key an existing-but-unreadable file yields.
     fn a_file(case: &str, nth: usize) -> std::path::PathBuf {
         std::env::temp_dir()
             .join("rust-hover-preview-audio-track")
@@ -337,7 +336,7 @@ mod tests {
             .join(format!("{nth}.flac"))
     }
 
-    /// A sound the machine plays, at a length its card's bar is a share of.
+    /// A playable sound track with a duration the card's bar is a share of.
     fn a_track(duration: f64) -> Track {
         Track {
             player: Player::Ffmpeg,
@@ -349,15 +348,8 @@ mod tests {
         }
     }
 
-    /// A card that is on screen keeps its file, and a folder walked past the bound is what fills
-    /// this memo: a file is asked about here as often as the preview loop asks about the one its
-    /// card is drawn for, which is the whole of what a full memo has to be able to tell apart
-    /// from a file that was swept a long time ago.
-    ///
-    /// What clearing the memo instead of giving up one file cost is the file on screen losing its
-    /// answer to whichever file happened to cross the bound: a card whose clock stops because it
-    /// will not be laid out again, a bar that answers no press, and a walk that steps over the
-    /// sound it landed on (see `make_room`).
+    /// An on-screen card's file survives a sweep past the bound: the card re-reads its track at
+    /// 4 Hz between hovers (see `make_room`), which keeps it the most recently used entry.
     #[test]
     fn a_file_the_card_on_screen_is_drawn_for_is_the_one_a_full_memo_does_not_give_up() {
         let _one = ONE_AT_A_TIME.lock();
@@ -368,7 +360,7 @@ mod tests {
         for nth in 0..=TRACKS_MAX_ENTRIES {
             remember(&a_file("swept", nth), a_track(180.0));
 
-            // What the preview loop does to the file it is showing, four times a second, between
+            // What the preview loop does to the file it is showing, 4 times a second, between
             // every other pair of hovers.
             assert!(probed(&on_screen) == Probed::Track(a_track(180.0)));
         }
@@ -385,10 +377,11 @@ mod tests {
         );
     }
 
-    /// What every gate that asks this memo does: one ask per event, and an ask again only where the
-    /// answer was nothing usable. Nothing here retries the read twice inside one ask, which is what
-    /// keeps a file nothing will ever play from being read on every frame (see `audio_box`,
-    /// `video_probe::probe_video_geometry` and `pin_playlist::start_the_prober`).
+    /// What every gate does: one ask per event, and a re-read only where the answer was not
+    /// usable; never two reads inside one event (see
+    /// `src/ui/preview_window/dimensions.rs::audio_box`,
+    /// `src/ui/preview_window/video_probe.rs::probe_video_geometry`,
+    /// `src/ui/preview_window/pin_playlist.rs::start_the_prober`).
     fn ask_once(
         path: &Path,
         read: impl FnOnce() -> Option<Track>,
@@ -405,10 +398,9 @@ mod tests {
         playable(path)
     }
 
-    /// A read that found nothing is not an answer, and a memo that held it as one was the end of the
-    /// file for the rest of the run: every gate above asks only what a `NotAsked` file has, so an
-    /// emptiness stored here was never read again — no card, no player, no facts in a row, until the
-    /// app was restarted (see [`remember`]).
+    /// A read that found nothing is not stored: the memo holds only `Track` (see `remember`), so
+    /// every gate's `ask` re-reads a `NotAsked` file. Holding an emptiness would end the file for
+    /// the run — no card, no player, and playlist rows with extension and size only.
     #[test]
     fn a_read_that_found_nothing_is_not_held_and_the_next_ask_reads_the_file_again() {
         let _one = ONE_AT_A_TIME.lock();
@@ -422,8 +414,8 @@ mod tests {
             "a file nothing could be read from is a file nothing has answered for"
         );
 
-        // The same file asked about again — the next hover, the next sweep — is read again, and what
-        // this read finds is what is held.
+        // The same file asked about again — next hover, next sweep — is read again, and what this
+        // read finds is what is held.
         assert_eq!(
             ask_once(&path, || Some(a_track(240.0)), &mut reads),
             Some(a_track(240.0))
@@ -433,7 +425,7 @@ mod tests {
             "the read that found nothing was not kept, so the file was read a second time"
         );
 
-        // And a file with a track is a file that answers from the memo: one read, however many asks.
+        // A file with a track answers from the memo: one read, however many asks.
         assert_eq!(
             ask_once(
                 &path,
@@ -448,9 +440,9 @@ mod tests {
         );
     }
 
-    /// A folder swept whole is a folder whose every row is a file this memo is asked about, and the
-    /// bound has to hold the sweep that fills it: an answer given up while its own folder is still
-    /// being read is a row that loses the facts it was just drawn with (see `playlist_row`).
+    /// A folder swept whole must keep every answer it fills the memo with; evicting an answer
+    /// while its folder is still being read leaves a row without the facts it was just drawn from
+    /// (`src/text/pin_chrome/playlist.rs::playlist_row`).
     #[test]
     fn a_folder_swept_past_the_old_bound_keeps_every_answer_it_landed() {
         let _one = ONE_AT_A_TIME.lock();
@@ -474,9 +466,9 @@ mod tests {
         }
     }
 
-    /// The same for the gain beside the track, which is read where a player is started rather than
-    /// where a card is drawn: a memo that gave it up starts the next player without the filter
-    /// the file's peak asked for, and the file is measured again to get it back.
+    /// The same LRU protection for `GAINS`: `start_audio_playback` reads the gain of the file it
+    /// is about to play; losing it starts the next player without the gain filter and forces a
+    /// re-measure.
     #[test]
     fn a_gain_a_player_is_being_started_with_is_the_one_a_full_memo_does_not_give_up() {
         let _one = ONE_AT_A_TIME.lock();
@@ -487,7 +479,7 @@ mod tests {
         for nth in 0..=GAINS_MAX_ENTRIES {
             remember_gain(&a_file("normalized-swept", nth), 1.0);
 
-            // What `start_audio_playback` reads of the file it is about to play.
+            // What `start_audio_playback` reads for the file it is about to play.
             assert_eq!(gain(&on_screen), Some(4.0));
         }
 
@@ -498,9 +490,7 @@ mod tests {
         );
     }
 
-    /// A bound is a bound: the memos are there so that a run that sweeps a whole drive does not
-    /// grow without end, and giving up one file at a time rather than all of them is not a
-    /// licence to hold more of them.
+    /// Memo bounds are hard caps: evicting one at a time is not licence to exceed them.
     #[test]
     fn a_memo_asked_to_hold_more_than_its_bound_holds_no_more_than_its_bound() {
         let _one = ONE_AT_A_TIME.lock();
@@ -522,8 +512,7 @@ mod tests {
         );
     }
 
-    /// The away flush gives both sound memos back, so the next ask reads the file again rather
-    /// than answering from what the flush gave up.
+    /// The away flush drops both sound memos; the next ask reads the file again.
     #[test]
     fn the_away_flush_gives_both_sound_memos_back() {
         let _one = ONE_AT_A_TIME.lock();

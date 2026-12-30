@@ -1,16 +1,17 @@
-//! The second level of the track memo: what a probe found, kept on disk so that a run after this
-//! one opens a folder and fills its rows without probing a file (see [`super::ask`]).
+//! Disk level of the audio track memo: probed [`Track`] answers persisted so a later run opens a
+//! folder with rows filled and no probe (XREF: `src/readers/audio_track.rs::ask`).
 //!
-//! One file per answer, `<general>/audio-track-<hash>`, beside the subtitle folders and inside the
-//! same `general_disk_cache_mb` budget. A file rather than an index because the budget gives up the
-//! least recently written thing first, and a file's own modified time is that answer without
-//! anything having to be kept in step with it: one entry given up is one file removed, no category
-//! goes at once, and no reader has to read-modify-write a shared index that three threads write to.
+//! One file per answer at `<general_folder>/audio-track-<16 hex>` (`folder()`, `entry_path`),
+//! sharing the `general_disk_cache_mb` budget and folder with film subtitle extractions
+//! (`src/ui/preview_window/subtitle_files.rs::trim_folder`). A file per answer, not a shared
+//! index: eviction picks the oldest modified time (`trim_folder` sorts by mtime), one evicted
+//! entry is one `remove_file`, and no read-modify-write of an index written from several
+//! threads (hover measure thread, film load worker, playlist prober).
 //!
-//! What is held is only ever a [`Track`]: a read that found nothing is not stored here either (see
-//! `super::remember`), because an emptiness on the disk would outlive the run that found it — a
-//! player installed afterwards, a format a later version learns to read — and be the answer for the
-//! rest of the machine's life with nothing to ever revisit it.
+//! CONTRACT: only a [`Track`] is ever stored — a probe that found nothing writes nothing here
+//! (`src/readers/audio_track.rs::remember` only accepts a `Track`), because a cached emptiness
+//! would outlive the run that found it (a player installed later, a format learned later) and
+//! never be revisited.
 
 use super::{Player, Track};
 use crate::formats::head;
@@ -19,64 +20,72 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The meaning of the bytes below. An entry written by another version is a miss rather than a
-/// guess: the fields a track is made of are the fields a card is drawn from, and a misread one is a
-/// card of wrong facts where a miss costs one probe.
+/// Entry format version (first byte of every entry; see `encode`).
+/// CONTRACT: any mismatch -> `decode` returns `None` and `entry` deletes the file (a miss costs
+/// one probe; a misread stamp/field would show wrong facts on a card).
 const VERSION: u8 = 1;
 
-/// The prefix every entry's name carries, which is what tells this folder's files from the folders
-/// its films' subtitles are kept in.
+/// Entry file-name prefix in the shared `general` folder: `<PREFIX><16 hex>` (subtitles live in
+/// per-film subfolders there). GOTCHA: must contain no `.` — `write_whole` uses
+/// `with_extension("writing")`, which replaces everything after the last dot.
 const PREFIX: &str = "audio-track-";
 
-/// What was written when. Every entry counts against the one budget, so the folder is trimmed now
-/// and then rather than after each file: a sweep of a folder's worth of songs writes one file per
-/// song, and a walk of the whole folder after each of them reads the folder a folder's worth of
-/// times over.
-///
-/// shortcut: an entry that takes the folder over the budget can stand until the 64th write or the
-/// tray's own trim; upgrade to a running byte count if the budget is ever raised far enough for it
-/// to matter.
+/// Trim cadence in writes. `WRITES.fetch_add(1) % TRIM_EVERY_WRITES == 0` fires on the 1st write
+/// (old value 0) and then every 64th (writes 65, 129, ...) —
+/// `src/ui/preview_window/subtitle_files.rs::trim_now` walks the whole shared folder, so trimming
+/// after every write would re-read the folder per song.
+/// shortcut: an entry can push the folder over budget until the next cadence tick or the tray's
+/// own trim (`src/shell/tray/commands/setters.rs` calls `trim_subtitle_cache`); upgrade to a
+/// running byte count if the budget is ever raised far enough to matter.
 const TRIM_EVERY_WRITES: u64 = 64;
 
+/// Count of successful `store` writes (Relaxed); drives the `TRIM_EVERY_WRITES` cadence.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// The folder the entries are kept in: the app's `general` folder, shared with the subtitles (see
-/// `subtitle_files::general_folder`).
+/// Shared `general` folder holding these entries beside film subtitle subfolders.
+/// XREF: `src/ui/preview_window/subtitle_files.rs::general_folder` (re-exported as
+/// `crate::ui::preview_window::general_folder`): `<temp>/rust-hover-preview/general` in
+/// production (via `src/engines/document_cache.rs::temp_folder`),
+/// `<temp>/rust-hover-preview-subtitle-tests` under `cfg(test)`.
 fn folder() -> PathBuf {
     crate::ui::preview_window::general_folder()
 }
 
-/// The name this version of this file's answer is kept under.
+/// Entry path for one file version: `<general_folder>/audio-track-<16 hex>`.
 ///
-/// The same recipe every other cache here names a file by — the lowercased path, its length and its
-/// modification time, hashed (see `subtitle_files::key` and `document_cache::key`) — so a file saved
-/// again is a name nothing has written and the entry it had is left to the trim.
+/// Hash recipe (`crate::cache::StableHasher`, fixed-key SipHash-2-4): lowercased lossy path,
+/// then `nanos(modified)` (`Option<u64>`), then `len`. Ingredients shared with
+/// `src/ui/preview_window/subtitle_files.rs::key` (path, len, mtime) and
+/// `src/engines/document_cache.rs::key` (adds engine), but field order differs — GOTCHA:
+/// changing fields/order invalidates every existing entry. `audio-track-` prefix + no extension
+/// keeps the name disjoint from subtitle subfolders.
 fn entry_path(key: &head::Key) -> PathBuf {
     let (path, modified, len) = key.stamp();
     let mut hasher = crate::cache::StableHasher::new();
 
     path.to_string_lossy().to_lowercase().hash(&mut hasher);
-    // `None` is a file whose entry could not be read, and it hashes like the answer it is: a
-    // stamp nothing can be compared against is not one an entry is kept under (`store`).
+    // None = metadata/mtime unavailable; hashed as Option so it cannot collide with Some(ns).
+    // `store` refuses to write an entry for such a path (no stamp to keep it under).
     nanos(modified).hash(&mut hasher);
     len.hash(&mut hasher);
 
     folder().join(format!("{PREFIX}{:016x}", hasher.finish()))
 }
 
-/// Nanoseconds since the epoch, which is the unit the name above hashes and the entry states.
+/// UNIT: nanoseconds since `UNIX_EPOCH` (hashed into `entry_path` and stored in the entry);
+/// `None` if unavailable/pre-epoch, saturates at `u64::MAX`.
 fn nanos(modified: Option<SystemTime>) -> Option<u64> {
     modified
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|since| u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
 }
 
-/// The track kept for this version of this file, where one was written and it is whole.
+/// `Track` stored for the current version of `path`, if an entry exists and decodes cleanly.
 ///
-/// Anything that does not answer exactly — another version's bytes, a stamp that is not this
-/// file's, a file cut short by a run that ended inside the write, an entry of no bytes at all — is
-/// a miss *and* is given up here rather than left to be read again for the rest of the machine's
-/// life. Nothing panics: an entry is derived data, and one that cannot be read is one probe.
+/// CONTRACT: any mismatch (other `VERSION`, non-matching stamp name/len/mtime, truncated or
+/// empty entry) is a miss AND the entry file is deleted on sight — derived data, re-probed
+/// once, never kept to be re-read for the rest of the machine's life. Missing/unreadable entry
+/// file is a plain `None` (nothing to delete). No panics.
 pub(super) fn entry(path: &Path) -> Option<Track> {
     let key = head::key(path);
     let file = entry_path(&key);
@@ -89,12 +98,12 @@ pub(super) fn entry(path: &Path) -> Option<Track> {
     track
 }
 
-/// Write what a probe found for this file, and give up who it displaced where the folder has
-/// filled.
+/// Persist `track` for the current version of `path` via `write_whole`, then run the
+/// `TRIM_EVERY_WRITES` cadence trim.
 ///
-/// Silent on failure: a folder that cannot be written, or a file that cannot be replaced, costs the
-/// next run a probe rather than a preview. A file whose own entry cannot be read has no stamp to
-/// keep an answer under, and nothing is written for it.
+/// CONTRACT: silent on failure (unwritable folder, failed rename -> next run re-probes; never
+/// fails a preview); a file with no mtime stamp (`head::key` metadata failed) is not stored.
+/// ORDER: `create_dir_all` -> `write_whole` -> (on the cadence) `trim_subtitle_cache`.
 pub(super) fn store(path: &Path, track: &Track) {
     let key = head::key(path);
 
@@ -112,9 +121,9 @@ pub(super) fn store(path: &Path, track: &Track) {
         return;
     }
 
-    // Trimming is the general folder's own business — the film folders beside these entries are
-    // counted against the same budget, and the oldest of either kind goes first (see
-    // `subtitle_files::trim_folder`).
+    // Shared-folder trim: film subfolders beside these entries count against the same budget
+    // and the oldest unit of either kind goes first
+    // (`src/ui/preview_window/subtitle_files.rs::trim_folder`).
     if WRITES
         .fetch_add(1, Ordering::Relaxed)
         .is_multiple_of(TRIM_EVERY_WRITES)
@@ -123,9 +132,12 @@ pub(super) fn store(path: &Path, track: &Track) {
     }
 }
 
-/// Write a file whole, under a name nothing reads until it is complete: a run ended inside the
-/// write leaves half an entry under a name of its own rather than an entry a reader would trust
-/// (the same discipline the document cache writes a page with).
+/// Write `bytes` to `<path>.writing`, then `std::fs::rename` over `path` (replaces an existing
+/// file on Windows). A crash mid-write leaves only a `.writing` file, never read because readers
+/// open only exact `<hash>` paths; `trim_folder` counts/removes it like any other file.
+/// GOTCHA: `with_extension("writing")` replaces text after the last `.` in the file name — entry
+/// names must have no dot (see `PREFIX`).
+/// XREF: same discipline as `src/engines/document_cache.rs::write_whole`.
 fn write_whole(path: &Path, bytes: &[u8]) -> Option<()> {
     let writing = path.with_extension("writing");
     std::fs::write(&writing, bytes).ok()?;
@@ -134,6 +146,11 @@ fn write_whole(path: &Path, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
+/// Encode one entry (all integers little-endian):
+/// `VERSION` u8, player u8 (0 = Native, 1 = Ffmpeg), len u64, mtime present u8 + nanos u64,
+/// lowercased lossy path (u32 byte len + UTF-8), codec (u16 byte len + UTF-8; empty = `None`),
+/// then rate u32 / channels u16 / bitrate u32 / duration f64 bits, each as u8 present + value.
+/// GOTCHA: any layout change must bump `VERSION` (old entries become misses).
 fn encode(key: &head::Key, track: &Track) -> Vec<u8> {
     let (path, modified, len) = key.stamp();
     let mut bytes = vec![
@@ -167,9 +184,10 @@ fn encode(key: &head::Key, track: &Track) -> Vec<u8> {
     bytes
 }
 
-/// What an entry says, where it says it about *this* version of *this* file: the stamp written into
-/// it is compared rather than trusted, so an entry copied, half-replaced or written by a name that
-/// hashed the same is a miss.
+/// Decode an entry and accept it only for this version of this file: the stored stamp
+/// (lowercased name, len, mtime nanos) is compared against `key`, never trusted — a copied,
+/// half-replaced or hash-colliding entry is a miss. Layout: see `encode`; any short read or
+/// invalid presence tag returns `None`.
 fn decode(bytes: &[u8], key: &head::Key) -> Option<Track> {
     let mut entry = Reading { bytes, at: 0 };
 
@@ -224,14 +242,15 @@ fn decode(bytes: &[u8], key: &head::Key) -> Option<Track> {
     })
 }
 
-/// The bytes of one entry, read a field at a time, and nothing at all where a field runs off the end
-/// of what is there — which is what an entry cut short answers.
+/// Cursor over one entry's bytes. Every read returns `None` when it would run past the end, so a
+/// truncated entry yields `None` from `decode` without panicking (`take` uses `checked_add`).
 struct Reading<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl Reading<'_> {
+    /// Advance by `count` bytes; `None` if `count` overflows or runs past the end.
     fn take(&mut self, count: usize) -> Option<&[u8]> {
         let end = self.at.checked_add(count)?;
         let taken = self.bytes.get(self.at..end)?;
@@ -244,6 +263,7 @@ impl Reading<'_> {
         Some(self.take(1)?[0])
     }
 
+    /// Read `width` bytes little-endian into a `u64` (`None` if out of range).
     fn number(&mut self, width: usize) -> Option<u64> {
         Some(
             self.take(width)?
@@ -255,8 +275,8 @@ impl Reading<'_> {
         )
     }
 
-    /// The field under an optional prefix: nothing for a field that is not there, and nothing at all
-    /// for one whose prefix is not a mark this version writes.
+    /// Optional field: prefix 0 -> `Some(None)`; prefix 1 -> read value as `Some(Some(v))`;
+    /// any other prefix -> `None` (invalid entry).
     fn optional(&mut self, read: impl FnOnce(&mut Self) -> Option<u64>) -> Option<Option<u64>> {
         match self.byte()? {
             0 => Some(None),

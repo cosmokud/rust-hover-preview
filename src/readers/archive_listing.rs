@@ -1,27 +1,21 @@
-//! What an archive holds, read from its own metadata and nothing else.
+//! Archive table-of-contents readings, from the archive's own metadata only (no extraction).
 //!
-//! A listing is not an extraction. Every format here keeps a table of its own
-//! contents — zip at the end of the file, 7z in its header block, RAR in the
-//! headers that walk from the front, tar in the 512-byte headers between the
-//! data — and reading that table is all this module does. Nothing is
-//! decompressed, so a hover onto a 5 GB zip costs what a hover onto a small one
-//! does, and the one format that cannot be read that way is bounded instead: a
-//! `.tar.gz` has to be inflated to walk its headers, so its stream is capped.
+//! Per format: zip central directory at the end, 7z header block, rar headers walked from the
+//! front, tar 512-byte headers between member data; `.tar.gz` is the one format whose table is
+//! not addressable and must be inflated, so its stream is capped (`MAX_INFLATED_BYTES`). Cost of
+//! a hover scales with the table, not the archive size (a 5 GB zip lists like a small one).
 //!
-//! Everything a read can do is bounded, in the spirit of the rest of the app: a
-//! scan stops at an entry count, a name is cut to a length this side of absurd,
-//! and every loop asks the caller's cancel flag, which is the flag the load
-//! worker is already handed — so a hover that has moved on stops reading.
+//! CONTRACT: every read is bounded — entry cap `MAX_ENTRIES_SCAN`, name cap `MAX_NAME_CHARS`,
+//! and every loop checks the caller's `cancel: Option<&AtomicBool>` (`Listing::at_cap`); a hover
+//! that has moved on stops reading.
 //!
-//! A format none of those readers has — a cabinet file, an iso, the `.lzh` of an
-//! older piece of software — is where the PeaZip engine comes in. It is asked for
-//! the archive's table of contents by `peazip_render`, its answer is read here by
-//! [`engine_listing`] into the same shape a reader of this app's produces, and it
-//! is held under the same key in the same cache — which is what makes the two
-//! passes of one hover, and a second hover of the same file, cost one read of
-//! the file whatever read it was. Nothing below this line starts anything: what
-//! is read here is an answer that has already come back, and a file the engine
-//! has not answered for yet is a file with no listing rather than a launch.
+//! Formats outside the in-app readers (cab, iso, lzh, ...) are listed by the PeaZip engine:
+//! `src/engines/peazip_render.rs` asks for the table of contents, `engine_listing` (in
+//! `src/readers/archive_listing/engine_reports.rs`) parses its report into the same `Listing`
+//! shape, and `remember_engine_listing` stores it under the same `ListingKey` in the same
+//! `LISTINGS` cache — one read serves the measure pass, the render pass and later hovers.
+//! Nothing in this module launches a process: an engine archive not yet answered has no listing
+//! here.
 
 use crate::config::config::decode_budget_bytes;
 use once_cell::sync::Lazy;
@@ -38,36 +32,30 @@ pub(crate) use engine_reports::{
     arc_listing, engine_listing, stream_listing, zpaq_listing, zstd_listing,
 };
 
-/// Entries one scan will read before it stops counting. A folder of a few
-/// archives is a place a pointer is swept over, so the cost of one hover has to
-/// be a number this side of what an archive can hold.
+/// Entry cap per scan: `Listing::at_cap` stops the loop and sets `scan_capped` (totals are then
+/// a lower bound). Bounds per-hover cost when the pointer sweeps a folder of archives.
 const MAX_ENTRIES_SCAN: usize = 20_000;
 
-/// Bytes of a `.tar.gz` stream inflated for one listing. This is the one format
-/// whose table is not addressable, so what bounds it is the stream itself.
+/// Decompressed-stream cap for one `.tar.gz` listing (`Read::take` on the `GzDecoder`; 64 MiB):
+/// the one format whose table is not addressable, so the inflated stream itself is bounded.
 const MAX_INFLATED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Characters kept of one entry's name. The name is cut rather than dropped: a
-/// name too long to show is still a thing the archive holds.
+/// Max characters kept of one entry name (`char::take`, not bytes). Cut, never dropped: a long
+/// name still names an entry the archive holds.
 const MAX_NAME_CHARS: usize = 300;
 
-/// Bytes read to identify a format: enough for a tar header's `ustar` magic and
-/// the zip signatures a file can start with.
+/// Bytes read by `read_probe` to identify a format: 512-byte tar header (magic at 257..262)
+/// plus 8 bytes slack; all other signatures (`PK`, `7z`, `Rar!`, gzip) sit at byte 0.
 const PROBE_BYTES: usize = 512 + 8;
 
-/// Listings kept between hovers, keyed by the file and the version of it that was
-/// read. A second hover, a repaint, a theme switch or the render pass that
-/// follows the measure pass costs a lookup instead of a read.
-///
-/// What bounds them is `others_cache_mb` — the one figure the three caches under `Memory → Others`
-/// share, measured in the names a listing walked (see `others_cache::trim`) — and this is the count
-/// backstop under it, so that a folder of empty archives cannot fill a map for a figure they do not
-/// reach.
+/// Count backstop for `LISTINGS` (LRU cap). The real bound is the shared `others_cache_mb` byte
+/// budget (`src/config/config/defaults.rs::others_cache_limit_bytes`,
+/// `src/others_cache.rs::trim`) measured by `bytes_of`; this cap keeps a folder of empty archives
+/// from growing the map past what that byte estimate sees.
 const LISTING_CACHE_MAX_ENTRIES: usize = 256;
 
-/// The reader a file's own header names. The name it goes by is the fallback:
-/// a self-extracting zip starts with `MZ`, and a tar written without the ustar
-/// magic is still a tar.
+/// Archive container kind. `kind_of` picks it by magic bytes first, file extension/name second
+/// (e.g. self-extracting zip starts with `MZ`; tar without `ustar` magic is still `.tar`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ArchiveKind {
     Zip,
@@ -80,15 +68,22 @@ pub(crate) enum ArchiveKind {
 /// One thing an archive holds.
 #[derive(Debug, Clone)]
 pub(crate) struct ArchiveEntry {
-    /// The entry's path inside the archive, `/`-separated, without a trailing
-    /// slash. Only ever shown, never used as a path.
+    /// Entry path inside the archive as `normalize_name` writes it: `/`-separated, no leading or
+    /// trailing `/`, control chars stripped. Display key and `entry_bytes` lookup key only —
+    /// never used as a filesystem path.
     pub(crate) name: String,
+    /// CONTRACT: unpacked size in bytes; 0 for directories and for single-stream members whose
+    /// tool cannot report a size.
     pub(crate) size: u64,
-    /// The space this entry takes in the archive, where the format says: zip
-    /// does per entry, and the formats that compress members against each other
-    /// cannot.
+    /// Space the entry takes in the archive where the format states it per entry.
+    /// `Some`: in-app zip (`compressed_size`), zstd tool table, and `engine_listing` when the
+    /// report's `Packed Size` is numeric. `None`: in-app 7z/rar/tar (solid/block accounting),
+    /// FreeArc, zpaq, single-stream members.
     pub(crate) packed: Option<u64>,
+    /// Directory entry; excluded from both totals (`settle_totals`).
     pub(crate) is_dir: bool,
+    /// Per-entry encryption flag for zip/rar; 7z sets it archive-wide when any block uses
+    /// `SEVENZ_AES_METHOD` (7z has no per-entry flag).
     pub(crate) encrypted: bool,
 }
 
@@ -96,21 +91,24 @@ pub(crate) struct ArchiveEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct Listing {
     pub(crate) entries: Vec<ArchiveEntry>,
-    /// The archive on disk.
+    /// UNIT: archive size on disk in bytes (caller's metadata; engine report's `file_size`).
     pub(crate) file_size: u64,
-    /// The sum of the entries' own sizes, over the entries that were read.
+    /// Sum of `size` over non-directory entries read (`u64` saturating).
     pub(crate) total_size: u64,
-    /// The same sum over the space the entries take, where the format says.
+    /// Sum of `packed` over non-directory entries; `None` if any file entry has `packed == None`
+    /// (a format that cannot state per-entry compressed size cannot state the sum).
     pub(crate) packed_total: Option<u64>,
-    /// The scan stopped at the entry cap, so the totals are a lower bound.
+    /// Scan stopped early — entry cap reached OR caller cancel flag set — so totals are lower
+    /// bounds; `read_zip`/`read_sevenz`/`read_rar`/`collect_tar` all set it via `at_cap`.
     pub(crate) scan_capped: bool,
-    /// The archive could not be read to the end: what is here is what was
-    /// reached.
+    /// Archive could not be read to the end; `entries` holds what was reached. Set on an
+    /// entry-enumeration error after at least one entry (first-entry error -> `None` listing)
+    /// and by `src/engines/peazip_render.rs::list` on non-zero tool exit.
     pub(crate) read_truncated: bool,
-    /// The archive's own file table is encrypted, so there is nothing to list
-    /// without a password.
+    /// Archive's own file table is encrypted (7z `PasswordRequired`), so nothing can be listed
+    /// without a password; `entries` is empty.
     pub(crate) encrypted_headers: bool,
-    /// The archive is one volume of a set.
+    /// Entry belongs to a split volume set (`unrar` `header.is_split()`; RAR listing only).
     pub(crate) multi_volume: bool,
 }
 
@@ -128,7 +126,7 @@ impl Listing {
         }
     }
 
-    /// A listing that could not be made: the file table itself is encrypted.
+    /// Unlistable archive: `encrypted_headers = true`, no entries (7z `PasswordRequired`).
     fn encrypted_headers(file_size: u64) -> Self {
         Self {
             encrypted_headers: true,
@@ -137,7 +135,8 @@ impl Listing {
         }
     }
 
-    /// Whether this read has done all the reading it is going to.
+    /// Whether the scan must stop: entries reached `MAX_ENTRIES_SCAN` or the caller's `cancel`
+    /// flag is set (loads `Ordering::Relaxed`). Callers set `scan_capped = true` on `true`.
     fn at_cap(&self, cancel: Option<&AtomicBool>) -> bool {
         self.entries.len() >= MAX_ENTRIES_SCAN
             || cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
@@ -160,9 +159,9 @@ impl Listing {
         });
     }
 
-    /// The two totals, over the entries that were read. A format that cannot
-    /// state what one entry takes cannot state the sum, and a directory takes
-    /// nothing in either column.
+    /// Recompute `total_size` and `packed_total` from `entries`: directories excluded from both;
+    /// `packed_total` becomes `None` as soon as one file entry has `packed == None`, otherwise
+    /// `Some(sum)` (saturating).
     fn settle_totals(&mut self) {
         let mut total = 0u64;
         let mut packed = Some(0u64);
@@ -181,7 +180,13 @@ impl Listing {
 
 // -------------------------------------------------------------------- reading
 
-/// The listing for `path`, from the cache when the file is unchanged.
+/// Listing for `path`, from `LISTINGS` when the file version matches, else read by the in-app
+/// reader (`read_listing`) and cached.
+///
+/// CONTRACT: `None` if metadata fails, `kind_of` matches no in-app reader (engine-only formats
+/// included), or the reader fails; `cancel` is forwarded to the reader loops. `LISTINGS` lock is
+/// released before `trim()` runs.
+/// ORDER: read -> `settle_totals` -> insert into `LISTINGS` -> `src/others_cache.rs::trim`.
 pub(crate) fn listing_for(path: &Path, cancel: Option<&AtomicBool>) -> Option<Arc<Listing>> {
     let metadata = std::fs::metadata(path).ok()?;
     let key = ListingKey::of(path, &metadata);
@@ -200,20 +205,19 @@ pub(crate) fn listing_for(path: &Path, cancel: Option<&AtomicBool>) -> Option<Ar
         cache.insert(key, Arc::clone(&listing));
     }
 
-    // And what is over the budget the tray names — the one total the three caches under `Others`
-    // share — goes now rather than at the next archive that happens to be read (see
-    // `others_cache::trim`).
+    // Evict over the shared `others_cache_mb` budget now, not at the next archive read
+    // (`src/others_cache.rs::trim`; `LISTINGS` lock already released).
     crate::others_cache::trim();
 
     Some(listing)
 }
 
-/// Whether a listing for this file is already in hand, without reading anything to find out.
+/// Whether `LISTINGS` already holds a listing for this version of `path`.
 ///
-/// It is the question an engine is asked before it is asked for a listing — an archive whose
-/// listing is held is an archive there is nothing to ask about — and it is a probe of the cache
-/// rather than a read, so a caller that asks it on every hover of every file pays a lock and a
-/// comparison for each of them.
+/// CONTRACT: cache probe only — one `std::fs::metadata` + key compare under the lock, no archive
+/// read, `false` on metadata failure or poisoned lock. Asked by the PeaZip path before launching
+/// a tool (XREF: `src/engines/peazip_render.rs::listed` / `request`,
+/// `src/ui/preview_window/engine_render.rs::peazip_render_is_due`).
 pub(crate) fn is_listed(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -226,28 +230,20 @@ pub(crate) fn is_listed(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// One entry's bytes, found by the name a listing of the same file gave it.
+/// Raw bytes of one archive entry, looked up by the name a `Listing` gave it.
 ///
-/// It is what a reader of this app's own asks for when what it wants is not the archive but one
-/// thing inside it: the first page of a comic is a picture in a zip or a rar, and a picture is what
-/// the comic reader needs rather than the box it is filed in. What that costs is the entry and not
-/// the archive, which is the whole of why a hover on a comic is a decode rather than an unpacking:
-/// the headers are walked for the name alone — inflating nothing — and only the one entry that was
-/// named is read.
+/// Caller: `src/readers/comic_preview.rs::decode` reads the first page of a comic figure without
+/// extracting the archive. Zip walks raw entry names and decodes only the matching entry; rar
+/// walks headers in order with `skip` (which may decompress preceding members in a solid
+/// archive) and reads the match. `name` must be in `normalize_name` form (the form
+/// `Listing::entries` holds), not raw archive spelling.
 ///
-/// The name is compared the way a listing writes it rather than as the format spells it, so a
-/// caller never has to hand back a name the archive would not have recognized: the separators of a
-/// Windows-written zip and the control characters of a name that has them are a listing's own doing
-/// (see `normalize_name`), and a caller holding one of its names holds one this can find.
+/// CONTRACT: `limit = decode_budget_bytes()` (`src/config/config/defaults.rs`) caps the read.
+/// Zip truncates the entry at `limit` (returns the partial bytes); rar refuses with `None` when
+/// the declared unpacked size exceeds `limit`.
 ///
-/// What is read is bounded by the ceiling one hover may decode for: an entry larger than that is
-/// read as far as the ceiling and no further, and a picture that is not all there is a picture that
-/// does not decode — which is the answer "no preview", arrived at without the allocation that would
-/// have been refused anyway.
-///
-/// Only the two containers a comic is filed in are read this way. A `.cbz` is a zip and a `.cbr` a
-/// rar; a 7z, a tar and a gzip stream are not containers a comic is published in, and a reader that
-/// wants an entry out of one is a reader this cannot answer.
+/// Only Zip and Rar are answered (`.cbz` / `.cbr`, the comic containers); 7z, tar and tar.gz
+/// return `None`.
 pub(crate) fn entry_bytes(path: &Path, name: &str) -> Option<Vec<u8>> {
     let limit = decode_budget_bytes();
 
@@ -258,18 +254,18 @@ pub(crate) fn entry_bytes(path: &Path, name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// One entry read out of a zip, by the name a listing gave it.
+/// Zip entry bytes for `name` (already in `normalize_name` form).
 ///
-/// The entries are asked by index rather than by name because the name is a listing's: what is
-/// compared is what `normalize_name` makes of each entry's own name, which is the same thing a
-/// caller was handed.
+/// WHY index loop: matching compares `normalize_name(entry.name())` per entry; a raw-name lookup
+/// would miss names whose separators/control chars `Listing` rewrote.
+/// GOTCHA: after a raw-view name match, `by_index` failure (unsupported compression) returns
+/// `None` for the whole call rather than trying later entries.
 fn zip_entry_bytes(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
 
     for index in 0..archive.len() {
-        // The raw view, for the reason `read_zip` takes it: an entry packed by something this build
-        // has no decompressor for still has a name, and one whose name matches is the entry to try
-        // to read.
+        // Raw view (same reason as `read_zip`): an entry with an unsupported compressor still
+        // has a name, so its name can match before `by_index` tries to decode it.
         let found = archive
             .by_index_raw(index)
             .map(|entry| normalize_name(entry.name()).as_deref() == Some(name))
@@ -279,8 +275,8 @@ fn zip_entry_bytes(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
             continue;
         }
 
-        // Taken rather than read to the end: what the entry declares is a number a file may be
-        // wrong about, so what bounds the read is the read itself.
+        // `Read::take(limit)` rather than trusting the declared size: the declared number can be
+        // wrong, so the read itself is what is bounded (truncates, never allocates past limit).
         let entry = archive.by_index(index).ok()?;
         let mut bytes = Vec::new();
         entry.take(limit).read_to_end(&mut bytes).ok()?;
@@ -291,14 +287,12 @@ fn zip_entry_bytes(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
     None
 }
 
-/// One entry read out of a rar, by the name a listing gave it.
+/// Rar entry bytes for `name` (already in `normalize_name` form).
 ///
-/// A rar is walked rather than indexed: the archiver reads its way to the member it was asked for,
-/// which is what makes a solid archive — where a member cannot be read without the ones before it —
-/// readable at all. The size the member *declares* is what bounds the read here, because the
-/// archiver hands back a member rather than a stream of one: a member larger than the ceiling is
-/// answered with nothing rather than read, which is the one place this reader refuses a plate the
-/// zip reader would have read part of.
+/// Rar is walked, not indexed (`open_for_processing` + `read_header`/`skip`): solid archives
+/// need preceding members processed to reach this one. CONTRACT: because `unrar` returns a whole
+/// member rather than a stream, a member whose declared `unpacked_size > limit` returns `None`
+/// (unlike `zip_entry_bytes`, which truncates).
 fn rar_entry_bytes(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
     let mut archive = unrar::Archive::new(path).open_for_processing().ok()?;
 
@@ -329,14 +323,13 @@ fn rar_entry_bytes(path: &Path, name: &str, limit: u64) -> Option<Vec<u8>> {
     }
 }
 
-/// Hold the listing the engine produced for `path`, under the key a reader of this app's would
-/// have been cached under.
+/// Insert an engine-produced `Listing` into `LISTINGS` under the same `ListingKey`
+/// (path + modified + len) the in-app readers use, then trim the shared `Others` budget
+/// (`src/others_cache.rs::trim`).
 ///
-/// It is what joins the engine's answer to the rest of the path: the measure pass and the render
-/// pass that follow ask [`listing_for`] for the same file and find this rather than the readers
-/// below, which have nothing to say about a format they do not have — and a second hover of the
-/// file costs a lookup rather than a launch, for as long as the file is unchanged and the answer
-/// has not been pushed out of the cache by other archives.
+/// CONTRACT: later `listing_for` calls for this unchanged file hit the cache with no re-read;
+/// after LRU/budget eviction `listing_for` returns `None` for engine-only formats (no fallback
+/// reader). No-op if metadata or the cache lock fails.
 pub(crate) fn remember_engine_listing(path: &Path, listing: Listing) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return;
@@ -353,7 +346,8 @@ pub(crate) fn remember_engine_listing(path: &Path, listing: Listing) {
     crate::others_cache::trim();
 }
 
-/// The listing as the archive itself states it, read once per file version.
+/// Read a listing with the in-app reader `kind_of` picks; `None` for unknown kinds or reader
+/// failure. Never launches a process.
 fn read_listing(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
     match kind_of(path)? {
         ArchiveKind::Zip => read_zip(path, file_size, cancel),
@@ -364,17 +358,13 @@ fn read_listing(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Opt
     }
 }
 
-/// Which reader can open `path`.
+/// Which archive kind `path` is, or `None` for anything not recognized.
 ///
-/// The file's own bytes answer first, because they are the only thing that can:
-/// a `.jar` is a zip under a name the zip crate has never heard of, and a `.zip`
-/// that turns out to be a 7z under a stale name is still a 7z. The name answers
-/// when the header says nothing — the two cases where it has to are the zip that
-/// begins with an executable stub and the tar written without the ustar magic.
-///
-/// It is asked from outside the reader as well as inside it: what a container is, is the
-/// question a route has to answer before it can say which reader opens one, and the answer
-/// is borrowed from here rather than written down a second time (`native_formats`).
+/// ORDER: magic bytes first (`magic_kind` over the first `PROBE_BYTES`), extension/name second
+/// (`extension_kind`). Magic wins so a `.jar` is a zip and a `.zip` holding 7z bytes is 7z; the
+/// name is the fallback for files with no matching magic — self-extracting zip (`MZ` stub) and
+/// tar without the `ustar` magic.
+/// XREF: also called by `src/formats/native_formats.rs::archive_job` so routing and reader agree.
 pub(crate) fn kind_of(path: &Path) -> Option<ArchiveKind> {
     if let Some(probe) = read_probe(path) {
         if let Some(kind) = magic_kind(&probe) {
@@ -401,9 +391,8 @@ fn magic_kind(probe: &[u8]) -> Option<ArchiveKind> {
     if probe.starts_with(b"\x1F\x8B") {
         return Some(ArchiveKind::TarGz);
     }
-    // A tar header carries its magic at byte 257; the rest of the block says what
-    // the file is, so this is a tar and not something that happens to contain the
-    // word.
+    // Tar magic `ustar` sits at byte 257 of a >= 263-byte probe; the fixed offset (not a
+    // substring search) is what keeps a file that merely contains the word from matching.
     if probe.len() >= 263 && &probe[257..262] == b"ustar" {
         return Some(ArchiveKind::Tar);
     }
@@ -411,6 +400,8 @@ fn magic_kind(probe: &[u8]) -> Option<ArchiveKind> {
     None
 }
 
+/// Extension/name fallback for `kind_of`: lowercase extension match, then `.tar.gz` suffix.
+/// GOTCHA: no `cbr` arm — `.cbr` is recognized only by `Rar!` magic in `magic_kind`.
 fn extension_kind(path: &Path) -> Option<ArchiveKind> {
     let extension = path
         .extension()
@@ -448,6 +439,9 @@ fn read_probe(path: &Path) -> Option<Vec<u8>> {
     Some(probe)
 }
 
+/// Zip listing from the central directory (`zip::ZipArchive`), entries via the raw view
+/// (`by_index_raw`, no decompression) and `normalize_name`; `encrypted`/`compressed_size` per
+/// entry. GOTCHA: an index the raw view fails on is silently skipped (not marked `read_truncated`).
 fn read_zip(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
     let file = File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
@@ -461,9 +455,8 @@ fn read_zip(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<
             break;
         }
 
-        // The raw view: a zip whose members were packed by something this build
-        // has no decompressor for still lists, because a listing never inflates
-        // anything.
+        // Raw view: an entry packed with a compressor this build lacks still lists (a listing
+        // never inflates).
         let Ok(entry) = archive.by_index_raw(index) else {
             continue;
         };
@@ -485,6 +478,10 @@ fn read_zip(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<
     Some(listing)
 }
 
+/// 7z listing from the archive header block (`sevenz_rust2::Archive::open`).
+/// CONTRACT: `PasswordRequired` -> `encrypted_headers` listing; other open error -> `None`.
+/// GOTCHA: `encrypted` is archive-wide (any block coder is `SEVENZ_AES_METHOD`); 7z anti-items
+/// (`is_anti_item`, deletions in update archives) are skipped; `packed` is always `None`.
 fn read_sevenz(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
     let archive = match sevenz_rust2::Archive::open(path) {
         Ok(archive) => archive,
@@ -496,7 +493,7 @@ fn read_sevenz(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Opti
 
     let mut listing = Listing::new();
     listing.file_size = file_size;
-    // 7z encrypts members per block with AES, and states it nowhere per entry.
+    // 7z encrypts per block with AES and has no per-entry encrypted flag -> archive-wide check.
     let encrypted = archive.blocks.iter().any(|block| {
         block
             .coders
@@ -530,9 +527,13 @@ fn read_sevenz(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Opti
     Some(listing)
 }
 
+/// Rar listing from the header chain (`unrar::Archive::open_for_listing`), skipping member data;
+/// `multi_volume |= header.is_split()`, `encrypted` per entry (`is_encrypted`).
+/// CONTRACT: an enumeration error before any entry -> `None`; after >= 1 entry ->
+/// `read_truncated = true` and the entries so far.
 fn read_rar(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
-    // Listing walks the archive's headers and skips every member's data, so the
-    // cost is the headers whether the archive holds a text file or a film.
+    // Listing walks headers and skips member data: cost is the header chain regardless of
+    // archive contents.
     let archive = unrar::Archive::new(path).open_for_listing().ok()?;
     let mut listing = Listing::new();
     listing.file_size = file_size;
@@ -546,8 +547,8 @@ fn read_rar(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<
         let header = match header {
             Ok(header) => header,
             Err(_) => {
-                // Nothing read at all is not a listing with a caveat, it is a
-                // file this reader cannot answer for.
+                // Error before any entry: unanswerable (`None`), not an empty listing with a
+                // caveat; after >= 1 entry: truncated caveat.
                 if listing.entries.is_empty() {
                     return None;
                 }
@@ -574,10 +575,10 @@ fn read_rar(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<
     Some(listing)
 }
 
+/// Plain tar listing (`entries_with_seek`): skipping a member's data is a seek, not a read, so
+/// the cost is the header blocks only.
 fn read_tar(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
     let file = File::open(path).ok()?;
-    // A plain tar is seekable, so walking past a member costs a seek rather than
-    // a read of everything before the next header.
     collect_tar(
         tar::Archive::new(file).entries_with_seek(),
         file_size,
@@ -585,6 +586,8 @@ fn read_tar(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<
     )
 }
 
+/// Gzip-compressed tar listing: `GzDecoder` wrapped in `Read::take(MAX_INFLATED_BYTES)` so the
+/// inflated stream is bounded (not seekable, must be walked sequentially).
 fn read_targz(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Option<Listing> {
     let file = File::open(path).ok()?;
     let decoder = flate2::read::GzDecoder::new(file);
@@ -592,6 +595,9 @@ fn read_targz(path: &Path, file_size: u64, cancel: Option<&AtomicBool>) -> Optio
     collect_tar(tar::Archive::new(bounded).entries(), file_size, cancel)
 }
 
+/// Walk a tar entry iterator into a `Listing`.
+/// CONTRACT: iterator creation error -> `None`; entry error before any entry -> `None`; after
+/// >= 1 entry -> `read_truncated = true` and break.
 fn collect_tar<R: Read>(
     entries: std::io::Result<tar::Entries<'_, R>>,
     file_size: u64,
@@ -642,18 +648,15 @@ fn collect_tar<R: Read>(
     Some(listing)
 }
 
-/// The AES coder's method id in a 7z block, which is how a 7z states that its
-/// members are encrypted.
+/// 7z AES coder method id (`06 F1 07 01`); presence in any block coder marks its members
+/// encrypted (`read_sevenz`).
 const SEVENZ_AES_METHOD: [u8; 4] = [0x06, 0xF1, 0x07, 0x01];
 
-/// An entry's name as it is shown: `/`-separated, one line, and not absurdly
-/// long.
+/// Canonical entry name: `/`-separated, single line, at most `MAX_NAME_CHARS` chars.
 ///
-/// A name is the one thing an archive can say that the rest of the app cannot
-/// use, so nothing here decides what a name means — it is cleaned up to be drawn,
-/// and that is all. Control characters go because a newline in a name would draw
-/// a second row, backslashes become separators because a zip written by Windows
-/// keeps them, and empty names are not rows.
+/// Transforms: `\0` dropped; `\` -> `/`; all `char::is_control` dropped (a newline would draw a
+/// second row); up to `MAX_NAME_CHARS` chars; leading/trailing `/` trimmed; empty -> `None`.
+/// CONTRACT: display name and `entry_bytes` lookup key; never interpreted as a filesystem path.
 fn normalize_name(raw: &str) -> Option<String> {
     let mut name = String::with_capacity(raw.len().min(MAX_NAME_CHARS));
     for character in raw.chars().take(MAX_NAME_CHARS) {
@@ -679,8 +682,8 @@ struct ListingKey {
 }
 
 impl ListingKey {
-    /// What a listing of this file is held under: the file, and the version of it that was read,
-    /// so that an archive saved again is an archive to read again.
+    /// Cache key for `path`: path + mtime (`Option<SystemTime>`) + length, so a rewritten file
+    /// misses and is read again.
     fn of(path: &Path, metadata: &std::fs::Metadata) -> Self {
         Self {
             path: path.to_path_buf(),
@@ -690,15 +693,17 @@ impl ListingKey {
     }
 }
 
-/// Listings, LRU-evicted. Small: it is here so that the measure pass, the render
-/// pass and a second hover read the archive once between them.
+/// `BoundedCache` (LRU, cap `LISTING_CACHE_MAX_ENTRIES`) shared by all in-app readers and the
+/// engine path, so measure pass + render pass + later hovers of one unchanged file read it once;
+/// bounded globally by `src/others_cache.rs::trim` via `listing_bytes_held`.
 type ListingCache = crate::cache::BoundedCache<ListingKey, Arc<Listing>>;
 
 static LISTINGS: Lazy<Mutex<ListingCache>> =
     Lazy::new(|| Mutex::new(crate::cache::BoundedCache::new(LISTING_CACHE_MAX_ENTRIES)));
 
-/// What one held listing costs, as an estimate measured from the parts that make it up: the name
-/// of every entry it walked, the table those entries are held in, and the counters beside them.
+/// Estimated heap cost of one held listing for the shared `Others` budget: sum of entry name
+/// bytes + `table_bytes(entries.len())` slots + `entries.len() * size_of::<ArchiveEntry>()`
+/// (`src/others_cache.rs::held_bytes`; estimate, overcount evicts early).
 fn bytes_of(listing: &Listing) -> usize {
     let names: usize = listing.entries.iter().map(|entry| entry.name.len()).sum();
     let table = crate::others_cache::table_bytes(listing.entries.len())
@@ -710,7 +715,8 @@ fn bytes_of(listing: &Listing) -> usize {
     crate::others_cache::held_bytes(names, table, 0)
 }
 
-/// What the archive listings are holding between them, in bytes (see `others_cache::trim`).
+/// Sum of `bytes_of` over every held listing (`LISTINGS` lock taken and released inside); one
+/// term of `src/others_cache.rs::trim`'s total.
 pub(crate) fn listing_bytes_held() -> usize {
     LISTINGS
         .lock()
@@ -718,10 +724,9 @@ pub(crate) fn listing_bytes_held() -> usize {
         .unwrap_or(0)
 }
 
-/// Give the least recently used listing back, answering what it freed.
-///
-/// A listing a window is showing is kept by that window through the `Arc` it was handed, so the
-/// entry goes and the page stays.
+/// Pop the LRU listing from `LISTINGS`, returning its `bytes_of` estimate (`None` if empty or
+/// lock poisoned). Caller: `src/others_cache.rs::drop_one_from_each`.
+/// CONTRACT: a window showing the listing keeps it through its `Arc`; only the cache entry goes.
 pub(crate) fn drop_the_oldest_listing() -> Option<usize> {
     let mut cache = LISTINGS.lock().ok()?;
     let (_, listing) = cache.pop_lru()?;
@@ -729,8 +734,10 @@ pub(crate) fn drop_the_oldest_listing() -> Option<usize> {
     Some(bytes_of(&listing))
 }
 
-/// Empty the listings, which is what the away timer asks for once nobody is at the keyboard to
-/// open an archive (see `app::away_flush`).
+/// Empty `LISTINGS`. Called by `src/others_cache.rs::flush` from the away timer
+/// (`src/app/away_flush.rs::flush_the_caches`) and pin detach
+/// (`src/ui/preview_window/pin_detach.rs::detach_the_pinned_window`); `Arc` holders keep any
+/// listing currently on screen.
 pub(crate) fn clear_listings() {
     if let Ok(mut cache) = LISTINGS.lock() {
         cache.clear();

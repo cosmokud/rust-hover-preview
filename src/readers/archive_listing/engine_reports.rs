@@ -1,42 +1,33 @@
-//! The engine's own answer, read into the shape the readers above produce.
+//! Parsers for external lister reports, producing the `Listing` shape of
+//! `src/readers/archive_listing.rs`.
 //!
-//! Nothing here starts a tool: every function is handed a report that has already come back —
-//! PeaZip's own listing of an archive, `zstd -l`'s table, zpaq's and FreeArc's lines — and reads
-//! what a page of contents is made of out of it, so a hover on a format this app has no reader
-//! for costs a report that was asked for once and answered by text.
+//! CONTRACT: pure text parsing; no I/O, no process started. `src/engines/peazip_render.rs::list`
+//! dispatches by `Backend`: SevenZip (`7z.exe l -slt --`) -> `engine_listing`; Arc (`Arc.exe v --`)
+//! -> `arc_listing`; Zpaq (`zpaq.exe l`) -> `zpaq_listing`; Zstd (`zstd.exe -l`) ->
+//! `zstd_listing`. `stream_listing` is the one entry consuming no report: Brotli/Bcm/Lpaq have no
+//! listing command (`Backend::has_a_listing() == false`) and it synthesises the single member.
 
 use super::{normalize_name, Listing};
 use std::path::Path;
 
-/// The line the engine writes between what it says about the archive and the entries themselves.
+/// Separator line between 7z `l -slt` archive header and entry blocks (`----------`).
 ///
-/// Everything above it is the engine talking about its own run — its version, the file it
-/// scanned, the archive's own header — and everything below it is the archive's table of
-/// contents in the same `Key = Value` shape, one blank line between entries. Splitting there is
-/// what keeps the archive's own `Path` out of the listing, since the header of the report states
-/// it too.
+/// GOTCHA: `engine_listing` splits at the first occurrence; the header above also carries the
+/// archive's own `Path = ...` field, so parsing only below the separator keeps it out of the
+/// listing. Entries are `Key = Value` blocks separated by blank lines.
 const ENGINE_SEPARATOR: &str = "----------";
 
-/// The listing the PeaZip engine's own report of an archive gives, read into the shape every
-/// reader of this app's produces.
+/// Parse a `7z l -slt` report (`Backend::SevenZip`) into a `Listing`.
 ///
-/// What the engine is asked for is a technical listing — each entry's own fields, one to a line —
-/// and what it answers with is that listing as text, which is the only thing about it this side
-/// has to be able to read. The fields are read for what the page needs and nothing else: the
-/// entry's path, what it weighs and what it took, whether it is a folder, and whether it is
-/// encrypted. Everything the engine says beyond those — the method an entry was packed with, the
-/// block it shares, its CRC, its timestamps, its attributes — belongs to an extraction this app
-/// never does.
+/// Reads only `Path`, `Size`, `Packed Size`, `Attributes` (folder `D` only), `Folder` (`+` =
+/// folder) and `Encrypted` (`+`); method, CRC, timestamps, block and ratio fields are ignored.
 ///
-/// Two shapes of report are worth naming, because both are ordinary and neither is an error. A
-/// report with nothing under the separator is an archive the engine could not open the table of
-/// contents of — one whose own headers are encrypted, which it will not list without a password —
-/// and it is answered with no listing rather than with an empty one: a page saying an archive
-/// holds nothing is a claim, and this is not the place that claim can be made from. And a
-/// single-stream format keeps no name inside itself at all — a `bzip2` or a `zstd` file is the
-/// compressed bytes and nothing beside them — so the one entry the engine reports for one of
-/// those has no path, and what it is called is worked out from the archive's own name (see
-/// [`stream_member_name`]).
+/// CONTRACT: `None` when the report has no `ENGINE_SEPARATOR`, or when no entries parse (empty
+/// archive or encrypted header table with nothing under the separator) — an unreadable table is
+/// never reported as an empty listing.
+/// CONTRACT: an entry with no `Path` but a present `Size` is a single-stream member (7z's listing
+/// of `bzip2`/`zstd` etc.); it is named by `stream_member_name(archive)`. An entry with neither
+/// `Path` nor `Size` is dropped.
 pub(crate) fn engine_listing(report: &str, archive: &Path, file_size: u64) -> Option<Listing> {
     let (_, entries) = report.split_once(ENGINE_SEPARATOR)?;
 
@@ -45,9 +36,8 @@ pub(crate) fn engine_listing(report: &str, archive: &Path, file_size: u64) -> Op
 
     let mut fields: Vec<(&str, &str)> = Vec::new();
 
-    // The report ends with a blank line, and a block is ended by one — so the walk is given one
-    // more line than the report has and the last block is closed by it rather than by the end of
-    // the text.
+    // Blank line ends an entry block; trailing "" sentinel flushes a final block when the report
+    // does not end with a blank line.
     for line in entries.lines().chain(std::iter::once("")) {
         if line.trim().is_empty() {
             if !fields.is_empty() {
@@ -57,16 +47,15 @@ pub(crate) fn engine_listing(report: &str, archive: &Path, file_size: u64) -> Op
             continue;
         }
 
-        // A field is `Name = Value`, and the value may be empty — which is how the engine says
-        // that a field does not apply to this entry. The split is on the first separator, so a
-        // path with one of its own is still a path.
+        // `Name = Value`; empty value = no answer for that field. Split on the first " = " so a
+        // path containing " = " stays intact.
         if let Some((name, value)) = line.split_once(" = ") {
             fields.push((name.trim(), value.trim()));
         }
     }
 
-    // An archive with nothing in it and one whose table could not be read are the same report
-    // from here, and both are answered the same way (see above).
+    // Empty archive and unreadable table are indistinguishable here; both answer `None` (never an
+    // empty `Listing`).
     if listing.entries.is_empty() {
         return None;
     }
@@ -75,7 +64,7 @@ pub(crate) fn engine_listing(report: &str, archive: &Path, file_size: u64) -> Op
     Some(listing)
 }
 
-/// One entry out of the fields the engine reported for it.
+/// Push one entry block parsed from `fields`; dropped if it has no usable name.
 fn push_engine_entry(listing: &mut Listing, fields: &[(&str, &str)], archive: &Path) {
     let value = |name: &str| {
         fields
@@ -85,26 +74,24 @@ fn push_engine_entry(listing: &mut Listing, fields: &[(&str, &str)], archive: &P
     };
 
     let Some(name) = value("Path").map(str::to_string).or_else(|| {
-        // An entry the engine reports no path for is the member of a single-stream format, which
-        // has no name inside it to report.
+        // No `Path` + present `Size` = single-stream member (`bzip2`/`zstd` via 7z); derive the
+        // name from the archive file name. Absent `Size` too -> not an entry, drop.
         value("Size")?;
         stream_member_name(archive)
     }) else {
         return;
     };
 
-    // A folder is stated twice over by the two shapes of report: the entry's own attributes
-    // carry the `D` every extractor reads, and the containers that keep a separate flag state it
-    // as one of the entry's fields.
+    // Folder has two encodings across report shapes: `Attributes` contains `D` (7z and zip) or
+    // `Folder = +` (zip); either marks a directory.
     let is_dir = value("Attributes").is_some_and(|attributes| attributes.contains('D'))
         || value("Folder") == Some("+");
 
     let size = value("Size")
         .and_then(|size| size.parse::<u64>().ok())
         .unwrap_or(0);
-    // A field left empty is a field the engine has no answer for — a member of a solid block
-    // shares its packed size with the entries beside it — and a total the page cannot state is
-    // what `settle_totals` does with one.
+    // Empty/unparseable `Packed Size` -> `None` (e.g. a solid-block member has no per-entry packed
+    // size); `Listing::settle_totals` makes `packed_total = None` if any non-dir entry is `None`.
     let packed = value("Packed Size").and_then(|packed| packed.parse::<u64>().ok());
     let encrypted = value("Encrypted") == Some("+");
 
@@ -119,16 +106,14 @@ fn push_engine_entry(listing: &mut Listing, fields: &[(&str, &str)], archive: &P
     }
 }
 
-/// The listing of a single-stream file whose own tool has nothing to say: the member an extraction
-/// would write.
+/// Synthesise the one-member `Listing` for single-stream formats whose tool has no listing
+/// command (Brotli, Bcm, Lpaq: `Backend::has_a_listing() == false`).
 ///
-/// This is the one answer here that no tool produced. Brotli, BCM and LPAQ put one file into one
-/// file and print nothing about what is inside — there is nothing inside but the bytes — so there
-/// is nothing to ask, and what a hover on one of their files shows is what is true without asking:
-/// that there is one member, what an extraction would call it, and how much the file it came from
-/// weighs. What is *not* stated is the member's own size: none of those three streams keeps one,
-/// and the only way to learn it is to decompress the whole file, which is not a hover's work. The
-/// page says what it knows and no more — the name, and the file's weight on disk.
+/// CONTRACT: member name = `normalize_name(stream_member_name(path))`; `size = 0`, `packed = None`
+/// (`packed_total = None`), not a dir, not encrypted; `file_size` = weight on disk. `None` if
+/// `path` has no usable file name.
+/// WHY no size: brotli/bcm/lpaq8 streams store no uncompressed size, and decompressing to learn it
+/// is not hover work.
 pub(crate) fn stream_listing(path: &Path, file_size: u64) -> Option<Listing> {
     let name = normalize_name(&stream_member_name(path)?)?;
 
@@ -140,23 +125,19 @@ pub(crate) fn stream_listing(path: &Path, file_size: u64) -> Option<Listing> {
     Some(listing)
 }
 
-/// The listing `zstd -l` gives for a `.zst`, read into the shape every reader here produces.
+/// Parse `zstd -l` output (`Backend::Zstd`) for `.zst`/`.tzst`/`.zstd` into a `Listing`.
 ///
-/// What the tool prints is a header and one line for the file it was given: how many frames the
-/// stream holds, how much it weighs, how much it weighed before it was compressed, and where it
-/// is. The member is the one the stream is — a `.zst` keeps no name inside itself any more than a
-/// `bzip2` does, so it is named the way every single-stream member here is (see
-/// [`stream_member_name`]) — and what the tool adds is the size, which is what this route is for:
-/// the console archiver lists a `.zst` too and leaves that column blank.
-///
-/// A file zstd will not read is answered with the header and a line of its own saying so rather
-/// than with a data line, and that is no listing — the same answer an archive the archiver cannot
-/// open gets from it.
+/// Report = header + one data line: `Frames Skips Compressed Uncompressed Ratio Check Filename`.
+/// Member name = `stream_member_name(archive)` (zstd frames store no member name); `packed` =
+/// Compressed column, `size` = Uncompressed column, each `number [unit]` via `stream_size`.
+/// WHY this route: `zstd -l` reports uncompressed size that 7z leaves blank for `.zst`.
+/// CONTRACT: data line = first line whose first two whitespace tokens both parse as `u64`
+/// (Frames, Skips); header words and zstd's "not compressed by zstd" line fail that -> `None`.
 pub(crate) fn zstd_listing(report: &str, archive: &Path, file_size: u64) -> Option<Listing> {
     let name = normalize_name(&stream_member_name(archive)?)?;
 
-    // The data line is the one whose first two columns are counts: the header's are words, and a
-    // complaint's first word is not a number.
+    // Data line = first line whose first two columns parse as `u64` counts (Frames, Skips);
+    // header words and error lines fail the parse.
     let line = report.lines().find(|line| {
         let mut fields = line.split_whitespace();
         matches!((fields.next(), fields.next()),
@@ -166,8 +147,8 @@ pub(crate) fn zstd_listing(report: &str, archive: &Path, file_size: u64) -> Opti
 
     let mut fields = line.split_whitespace().skip(2).peekable();
     let packed = stream_size(&mut fields)?;
-    // A stream whose frame header states no size is one the tool cannot weigh, and a member of
-    // unknown size is shown as nothing rather than as a number this side does not have.
+    // Missing/unparseable uncompressed size -> 0 (`0 B` on the page), same unknown sentinel as
+    // `stream_listing`; never a fabricated size.
     let size = stream_size(&mut fields).unwrap_or(0);
 
     let mut listing = Listing::new();
@@ -178,18 +159,14 @@ pub(crate) fn zstd_listing(report: &str, archive: &Path, file_size: u64) -> Opti
     Some(listing)
 }
 
-/// The listing zpaq gives for a `.zpaq`, read into the shape every reader here produces.
+/// Parse `zpaq l` output (`Backend::Zpaq`, zpaqfranz) into a `Listing` (latest version per name).
 ///
-/// zpaq is a journaling archiver, and what it prints for a name is the latest version of it — one
-/// line for a file, with the date and time it was saved, how large it is, and a flag before the
-/// name: `#` for a folder and `+` for a file. A name is the last thing on the line and may hold
-/// spaces, so it is taken as what is left of the line after the flag rather than as a column, and
-/// only lines that open with a date and a time are read at all: the header above them, the totals
-/// below them and the tool's own closing line are not entries.
+/// Entry lines: `YYYY-MM-DD HH:MM:SS  [SIZE  RATIO  FLAG  NAME` — folder lines carry a `[` before
+/// SIZE, ratio `dir`, flag `#`; file flag `+`; name is the rest of the line (may contain spaces).
+/// Only lines passing `opens_with_a_timestamp` are entries; header/totals/closing lines skipped.
 ///
-/// Nothing else of a line is kept. What zpaq stores of a file is a date, its attributes and the
-/// fragments its contents were split into, and none of that is what a page of contents is made of
-/// — the sizes are the whole of what a hover shows.
+/// CONTRACT: name normalized; folder (`#`) size 0; `packed = None` (the ratio column is not a
+/// per-entry packed byte count); not encrypted; empty result -> `None`.
 pub(crate) fn zpaq_listing(report: &str, file_size: u64) -> Option<Listing> {
     let mut listing = Listing::new();
     listing.file_size = file_size;
@@ -200,9 +177,8 @@ pub(crate) fn zpaq_listing(report: &str, file_size: u64) -> Option<Listing> {
             continue;
         }
 
-        // What follows the timestamp: the size, the ratio, the flag and then the name. A folder is
-        // marked by a bracket before its size, which is the one line whose fields do not start
-        // where every other line's do.
+        // After timestamp: size, ratio, flag, name. Folder line inserts `[` before size, shifting
+        // token indices by one.
         let fields = if words.get(2).is_some_and(|(_, word)| *word == "[") {
             &words[3..]
         } else {
@@ -215,9 +191,8 @@ pub(crate) fn zpaq_listing(report: &str, file_size: u64) -> Option<Listing> {
             continue;
         };
 
-        // The ratio column is a percentage or the word a folder is marked with, and the flag is
-        // one of the two characters the tool marks a line with. A line that is neither is a line
-        // of another shape, and it is skipped rather than guessed at.
+        // Ratio must end with `%` or equal `dir`; flag must be `+` or `#`; anything else is a
+        // different line shape and is skipped, not guessed at.
         let Ok(size) = size.parse::<u64>() else {
             continue;
         };
@@ -239,19 +214,15 @@ pub(crate) fn zpaq_listing(report: &str, file_size: u64) -> Option<Listing> {
     Some(listing)
 }
 
-/// The listing FreeArc's verbose report gives for an `.arc`, read into the shape every reader here
-/// produces.
+/// Parse FreeArc `Arc.exe v` verbose output (`Backend::Arc`) for `.arc` into a `Listing`.
 ///
-/// What it is asked for is `v` — its verbose listing — and what it prints is a line per entry with
-/// the date, the attributes, the size, the space the entry takes and its CRC, and then the name.
-/// It is the one of FreeArc's three listings that carries the attributes, which is where a folder
-/// is told from a file: a directory's are marked with a `D`, a file's are dots.
+/// Entry lines: `DATE TIME ATTR SIZE PACKED CRC NAME...`; name is the rest of the line after CRC
+/// (may contain spaces). Only timestamp-opening lines are entries; rule lines and totals skipped.
+/// Folder detection: `ATTR` contains `D` (dots = file).
 ///
-/// The packed column is deliberately not read. What FreeArc reports there is block accounting
-/// rather than a size per entry — the second file of a solid block is reported as taking nothing,
-/// because the block it shares was paid for by the first — so a sum of that column is not the
-/// archive's compressed size, and a page built on one would state a saving that is not a saving.
-/// What the page gives instead is what the file itself weighs on disk.
+/// `packed` is deliberately not read: FreeArc's Packed column is block accounting (a later member
+/// of a solid block often shows 0), so `packed = None` -> `packed_total = None`; the page shows
+/// `file_size` on disk instead. Empty result -> `None`.
 pub(crate) fn arc_listing(report: &str, file_size: u64) -> Option<Listing> {
     let mut listing = Listing::new();
     listing.file_size = file_size;
@@ -262,9 +233,8 @@ pub(crate) fn arc_listing(report: &str, file_size: u64) -> Option<Listing> {
             continue;
         }
 
-        // Attributes, the size, the space taken and the CRC — that is four columns — and then the
-        // name, which is the last of them and may hold spaces, so it is what is left of the line
-        // after the CRC rather than a column of its own.
+        // Columns 2..=5: attributes, size, space taken (ignored), CRC. Name starts at
+        // `crc_start + crc.len()` to end of line so spaces survive.
         let (Some((_, attributes)), Some((_, size)), Some(_), Some((crc_start, crc))) =
             (words.get(2), words.get(3), words.get(4), words.get(5))
         else {
@@ -291,8 +261,8 @@ pub(crate) fn arc_listing(report: &str, file_size: u64) -> Option<Listing> {
     Some(listing)
 }
 
-/// The words on a line, each with the index it starts at, which is what a name that may hold
-/// spaces is taken as the rest of the line from.
+/// Whitespace-split words of `line` paired with each word's start index.
+/// UNIT: byte offsets into `line`; callers slice `line[start..]` for names containing spaces.
 fn words_of(line: &str) -> Vec<(usize, &str)> {
     let mut words: Vec<(usize, &str)> = Vec::new();
     let mut start: Option<usize> = None;
@@ -314,9 +284,9 @@ fn words_of(line: &str) -> Vec<(usize, &str)> {
     words
 }
 
-/// Whether a line opens with the date and the time both FreeArc and zpaq put in front of an entry
-/// — `2026-09-25` and `12:15:27` — which is what an entry line is told by, since nothing else in
-/// either report opens with one.
+/// Whether a line opens with the `YYYY-MM-DD HH:MM:SS` token pair FreeArc and zpaq put before an
+/// entry. Shape check only (length + separator positions, no digit check); nothing else in either
+/// report starts with this shape.
 fn opens_with_a_timestamp(words: &[(usize, &str)]) -> bool {
     let (Some((_, date)), Some((_, time))) = (words.first(), words.get(1)) else {
         return false;
@@ -333,7 +303,9 @@ fn opens_with_a_timestamp(words: &[(usize, &str)]) -> bool {
         && at(time, 5, b':')
 }
 
-/// One size out of `zstd -l`'s table: a number and, where the tool wrote one, the unit it is in.
+/// Read one `<number> [unit]` size from `zstd -l` fields; consumes the unit token only when
+/// `unit_in_bytes` recognises it.
+/// UNIT: returns bytes (`value * multiplier`, rounded to nearest `u64`).
 fn stream_size<'a>(fields: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>) -> Option<u64> {
     let value: f64 = fields.next()?.parse().ok()?;
 
@@ -348,8 +320,8 @@ fn stream_size<'a>(fields: &mut std::iter::Peekable<impl Iterator<Item = &'a str
     Some((value * multiplier).round() as u64)
 }
 
-/// What one of the units `zstd -l` writes after a size is worth in bytes, and nothing for a token
-/// that is not one — that token is the next column's and is left where it is.
+/// Bytes per `zstd -l` unit token (`B`/`KiB`/`MiB`/`GiB`/`TiB`); `None` for anything else so the
+/// token is left unconsumed for the next column.
 fn unit_in_bytes(unit: &str) -> Option<f64> {
     match unit {
         "B" => Some(1.0),
@@ -361,13 +333,12 @@ fn unit_in_bytes(unit: &str) -> Option<f64> {
     }
 }
 
-/// What the one member of a single-stream format is called: the archive's own name with the
-/// extension it was compressed under taken off, which is the name an extraction writes it under
-/// and the name the file had before it was compressed.
+/// Derived member name for a single-stream file: file name with its last extension stripped
+/// (`notes.txt.zst` -> `notes.txt`); falls back to the full name if stripping leaves an empty
+/// stem; `None` only when `archive` has no UTF-8 file name.
 ///
-/// Nothing here can recover the name it *did* have — a `bzip2` stream keeps no name, and a `zstd`
-/// one usually keeps none either — so what is shown is the closest true thing rather than a guess
-/// at the original.
+/// WHY derived, not original: bzip2 and zstd streams store no member name; this matches what
+/// extraction writes and is the closest true value available.
 fn stream_member_name(archive: &Path) -> Option<String> {
     let name = archive.file_name().and_then(|name| name.to_str())?;
 
