@@ -1,31 +1,27 @@
-//! The frames of a picture that plays that this pin has already decoded, held so that a hand
-//! dragging the bar's track can be shown the frame under it without asking the file for it again.
+//! Decoded frames of a picture that plays that this pin already holds, so a drag on the bar's
+//! track can be shown the frame under it without re-walking the file.
 //!
-//! A drag of a picture is a walk through its frames, and the walk is the expensive part: GIF, APNG
-//! and WebP are delta-coded and carry no frame index, so landing on frame `n` means decoding the
-//! ones before it (see `animation_frames`). What a decode answers is therefore worth holding on to:
-//! the frames a load or a box change lands are remembered here, and a hand that comes back to a
-//! place it has already been is shown that place at once rather than walked to it again (see
-//! `show_the_frame_of_the_file`).
+//! WHY hold them: GIF/APNG/WebP frames are delta-coded with no frame index, so reaching frame `n`
+//! decodes every frame before it (see `src/ui/preview_window/pin_index.rs` module doc;
+//! `src/formats/animation_frames.rs::timeline` walks only delays, no pixels). Frames landed by a
+//! pin install, take-up or relayout are remembered here; a hand returning to one is served at once
+//! (`src/ui/preview_window/pin_playback.rs::show_the_frame_of_the_file`).
 //!
-//! It is a budget rather than a file: the frames are held decoded *and scaled*, which is what makes
-//! them worth holding, and a picture of a few thousand frames would be hundreds of megabytes of them.
-//! The oldest go first, so what a hand is doing now and what it did a moment ago is what is kept.
-//!
-//! It is not the frame cache (see `image_cache`): that one holds the one frame a still is drawn
-//! from, keyed by file and size, and answers the next hover. This one holds a *run* of a picture's
-//! frames for the length of one pin's drag.
+//! It is a fixed byte budget, not a whole file: frames are held decoded and scaled to the pin's
+//! box, oldest evicted first, so recent frames survive a long drag. Distinct from
+//! `src/ui/preview_window/image_cache.rs` (one still frame per file/version/size) and from
+//! `src/ui/preview_window/pin_index.rs` (background whole-run index, config-budgeted).
 
 use super::*;
 
-/// How much of a picture's decoded run is held at once: enough for a few thousand frames of a
-/// thumbnail's own size, and small enough that a drag across a feature film's worth of animation
-/// does not become the reason the app is using memory.
+/// Byte budget for the held run: 64 MiB, fixed here (unlike `pin_index`'s config-driven budget).
+/// UNIT: bytes = sum of held `ImageFrame::pixels.len()` (BGRA, 4 bytes per pixel); `remember`
+/// evicts oldest frames until the total is at or below this.
 pub(super) const SCRUB_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 
-/// What a held run is only valid for: the file, its version, and the pixel size the frames were
-/// decoded at — a frame decoded for one box is not a frame for another (see `ImageCacheKey`, which
-/// is the same three answers for the one frame a still is drawn from).
+/// What a held run is valid for: path, file version and scaled pixel size (same key as
+/// `ImageCacheKey`, minus metadata; `src/ui/preview_window/image_cache.rs`).
+/// GOTCHA: `remember` validates the key and resets the run on mismatch; `at`/`nearest` check only `path`.
 struct ScrubKey {
     path: PathBuf,
     version: FileVersion,
@@ -35,21 +31,21 @@ struct ScrubKey {
 
 struct Scrub {
     key: ScrubKey,
-    /// The frames in hand, by where they are in the file.
+    /// Frames in hand, keyed by `ImageFrame::file_index` (0-based from the file's first frame).
     held: HashMap<usize, Arc<ImageFrame>>,
-    /// The order they were taken in, so that the oldest are the ones given back.
+    /// Insertion order (FIFO): the oldest `file_index` entries are evicted first.
     order: VecDeque<usize>,
+    /// UNIT: bytes, sum of held `ImageFrame::pixels.len()`; kept `<= SCRUB_RETAINED_BYTES`.
     bytes: usize,
 }
 
 static SCRUB: Lazy<Mutex<Option<Scrub>>> = Lazy::new(|| Mutex::new(None));
 
-/// Hold the frames a decode has just answered for, so a hand that comes back to them is shown them
-/// at once.
+/// Hold the frames a decode just answered with, so a hand returning to them is served at once.
 ///
-/// Called where an answer is installed rather than where it is asked for: what lands in the window
-/// is what the picture has, and a run of frames asked for and then thrown away is a run nobody can
-/// be shown.
+/// Called where a decode answer is installed (pin install, take-up, relayout), not where asked.
+/// Key from the first frame's `width`/`height` + `file_version(path)`; empty/zero-size is a no-op;
+/// a different key resets the run; duplicate `file_index` skipped; oldest evicted over budget.
 pub(super) fn remember(path: &Path, frames: &[Arc<ImageFrame>]) {
     let Some(first) = frames.first() else {
         return;
@@ -80,8 +76,8 @@ pub(super) fn remember(path: &Path, frames: &[Arc<ImageFrame>]) {
         bytes: 0,
     });
 
-    // A run of a file, or of a size, that is not the one held is a run given back whole: half a
-    // picture at one size and half at another is a picture whose frames do not line up.
+    // Another file, version or pixel size: drop the whole run — frames of two sizes do not line
+    // up.
     if scrub.key.path != key.path
         || scrub.key.version != key.version
         || scrub.key.width != key.width
@@ -114,7 +110,9 @@ pub(super) fn remember(path: &Path, frames: &[Arc<ImageFrame>]) {
     }
 }
 
-/// The frame of `path` at `index`, if this pin has decoded it already.
+/// Frame of `path` with `ImageFrame::file_index == index`, if held.
+/// CONTRACT: compares `path` only (`remember` validated the run's key); `None` on miss or a
+/// poisoned lock.
 pub(super) fn at(path: &Path, index: usize) -> Option<Arc<ImageFrame>> {
     let scrub = SCRUB.lock().ok()?;
     let scrub = scrub.as_ref()?;
@@ -125,8 +123,9 @@ pub(super) fn at(path: &Path, index: usize) -> Option<Arc<ImageFrame>> {
     scrub.held.get(&index).map(Arc::clone)
 }
 
-/// The frame of `path` nearest `index` that is held, which is what a hand is shown while the frame
-/// it actually named is still being decoded.
+/// Held frame of `path` nearest `index` (`file_index`), shown while the named frame decodes.
+/// CONTRACT: tie breaks to the smaller `file_index` (`min_by_key((distance, held))`); `path`-only
+/// check, as `at`.
 pub(super) fn nearest(path: &Path, index: usize) -> Option<(usize, Arc<ImageFrame>)> {
     let scrub = SCRUB.lock().ok()?;
     let scrub = scrub.as_ref()?;
@@ -142,7 +141,8 @@ pub(super) fn nearest(path: &Path, index: usize) -> Option<(usize, Arc<ImageFram
         .map(|(_, held, frame)| (held, Arc::clone(frame)))
 }
 
-/// Give a held run back: what is held belongs to the file that was on screen when it was decoded.
+/// Drop the held run (pin close/swaps, away flush; `src/ui/preview_window/pin_lifecycle.rs`,
+/// `src/ui/preview_window/pin_swap.rs`, `src/ui/preview_window.rs::flush_the_memory_caches`).
 pub(super) fn forget() {
     if let Ok(mut scrub) = SCRUB.lock() {
         *scrub = None;
@@ -166,9 +166,8 @@ mod tests {
         path
     }
 
-    /// **A run that has been decoded is a run that can be shown again**, which is the whole of what
-    /// the cache is for: a hand that comes back to a place it has already been is not walked there
-    /// again, and a hand on a frame still being decoded is shown the nearest one that is held.
+    /// A decoded run is served again: `at` finds held frames, `nearest` offers the closest held
+    /// frame (`12` toward `40`), and another file is another run (`path`-only check).
     #[test]
     fn a_decoded_run_is_shown_again_and_the_nearest_one_is_offered_while_the_rest_decodes() {
         forget();
@@ -202,9 +201,8 @@ mod tests {
         assert!(at(&path, 11).is_none(), "and given back whole");
     }
 
-    /// **A run is given back from the oldest end once it is over its budget**, so that a drag across
-    /// a long picture is the recent frames held rather than the whole file: what a hand is doing and
-    /// what it did a moment ago is what it comes back to.
+    /// Over budget, eviction starts at the oldest inserted frame: frame `0` is gone while the
+    /// newest (`how_many - 1`) is kept.
     #[test]
     fn a_run_longer_than_its_budget_gives_the_oldest_frames_back() {
         forget();

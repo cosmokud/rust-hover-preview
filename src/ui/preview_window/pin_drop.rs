@@ -1,69 +1,67 @@
-//! Files dropped onto a pinned window: what a drop of them is, and the one message it becomes.
+//! Files dropped on a pinned window: read on the UI thread, one showable file per drop.
 //!
-//! A pin is a window of its own, and the file the user wants to look at may be one they are carrying —
-//! dragged out of Explorer, out of a browser, off another window of this machine. This module is the
-//! whole of what that app does about such a drop: the two windows it can land on say they take files,
-//! and every drop is read here, on the thread that draws the pin, as the one thing it is — a file the
-//! pin is asked to show.
-//!
-//! **The rest of the road is the pin's own.** What comes out rests in the slot a pick in the listing
-//! rests in (`PIN_DROP`), so the loop takes it with the same take, plans it with the same plan and
-//! installs it with the same install: the box it is measured for, the engine chosen for its kind, the
-//! load, the paint, the take-up. And so does the walk, which is asked for the folder the *file* is in
-//! rather than the one the pin came from — the next press of a caption's next is a step of the folder
-//! that was dropped out of (see `pin_navigation::list_for`).
-//!
-//! **A drop is not a pick behind a window, and the setting that gates those does not gate this.** The
-//! file is handed to the window the user dropped it on, and nobody else's hand put it there: `Pin Mode
-//! → Update Preview` is the row that says whether a pick made in the listing behind a pin is followed,
-//! and a drop answers for itself (see `pin_walk::take_pin_pick`, where a picked file's gate is read).
-//!
-//! **Nothing is done about a drop that cannot be shown, and nothing is said about it.** A folder, a
-//! file of a kind no preview claims, a list that is not files — every one of them is a drop the pin
-//! answers by not answering: no pick, no load, no walk, no paint, and the file it is showing is exactly
-//! the file it was showing. That rule is asked *here* rather than where a pick is taken up, because a
-//! pick's refusal is a walk's step over it (see `pin_step_off`) and a drop is nobody's step. What is
-//! asked of the file is its name and not its content, because this runs on the thread that draws the
-//! pin (see `the_pin_can_show`).
+//! CONTRACT: the real pin window (`src/ui/preview_window/pin_real_window.rs::real_pin_window_at`)
+//! and the collapsed bubble (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`) call
+//! `DragAcceptFiles` through `take_files_dropped_on`; the shared window procedure
+//! (`src/ui/preview_window/window_proc.rs`) answers `WM_DROPFILES` only while `pinned()`.
+//! ORDER: `src/ui/preview_window/window_proc.rs` calls `take_drop` on `WM_DROPFILES`: reads entry 0, calls
+//! `DragFinish` on every road, filters with `the_pin_can_show`, stores `DroppedOn` in
+//! `PIN_DROP`, wakes the preview loop (`crate::app::seam::wake_preview_loop`). The loop's tick
+//! drains `take_dropped_on` at the top of the pick arm into the same `pin_pick` slot a listing
+//! pick uses, then plans with `pin_update_plan` and installs by the ordinary pick road
+//! (`src/ui/preview_window/event_loop.rs::run_preview_window`).
+//! INVARIANT: a drop clears `pin_walk`; the next walk press re-anchors on the dropped file and
+//! `pin_navigation::list_for` reads the dropped file's folder, not the pin's origin folder.
+//! WHY: a drop is user-named (`pin_walk::take_pin_pick` returns `user_named` true), so it
+//! bypasses the `Pin Mode -> Update Preview` gate that governs listing picks behind a pin
+//! (`pin_pick_dropped || pin_update_enabled() || !user_named` in
+//! `src/ui/preview_window/event_loop.rs`).
+//! CONTRACT: an unshowable drop does nothing and shows nothing (no pick, load, walk or paint;
+//! the current file stays); only opt-in `RHP_PIN_TRACE` logs it (`pin_trace::asked`).
+//! The filter runs at arrival in `take_drop`, not where a pick is refused, because a pick
+//! refusal steps the walk over the file (`pin_step_off`) and a drop is not a walk step.
+//! GOTCHA: showability is asked of the name, not the content, because this runs on the UI
+//! thread that draws and pumps the pin window (`the_pin_can_show`).
 
 use super::pin_trace::note_pin_trace;
 use super::*;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 
-/// The one file a drop names that the pin is to be shown next, and how it got into the window.
+/// Slot for the one file a drop names, drained by the preview loop's tick.
 ///
-/// It is a slot of the viewer's rather than a value passed along, because the two windows a drop lands
-/// on are one thread away from the loop that shows a file: a window procedure answers a message and
-/// returns, and the tick that plans a pick is the loop's own (see the read beside `pin_pick` in
-/// `run_preview_window`).
+/// WHY a slot: the window procedure answers `WM_DROPFILES` and returns before the loop's next
+/// tick plans a pick; the `HDROP` is consumed at arrival and only the path crosses.
+/// XREF: written in `src/ui/preview_window/window_proc.rs` `WM_DROPFILES`; drained in
+/// `src/ui/preview_window/event_loop.rs` beside `pin_pick`.
 pub(super) static PIN_DROP: Lazy<Mutex<Option<DroppedOn>>> = Lazy::new(|| Mutex::new(None));
 
-/// **A dropped file is one the user named**, which is what the pick behind it reads for the one setting
-/// an update is gated by, and what the window answers with once it is shown. It is not gated by that
-/// setting at all: the row is about a file another hand chose behind the window, and a drop is a file
-/// handed to the window itself (see the loop's gate beside `take_pin_pick`).
+/// A dropped file and whether it landed on a put-away (collapsed) pin.
+///
+/// CONTRACT: a drop is user-named, so the pick arm installs it regardless of the
+/// `Pin Mode -> Update Preview` gate (`pin_pick_dropped` in
+/// `src/ui/preview_window/event_loop.rs`).
 pub(super) struct DroppedOn {
     pub(super) path: PathBuf,
-    /// Whether the window the file was dropped on was put away when it was dropped — a collapsed pin is
-    /// a bubble, and a file dropped on it is the pin being asked to come back on that file (see
-    /// `restore_pin`).
+    /// True when the pin was collapsed (bubble) at drop time: the loop restores it with
+    /// `restore_pin(&Win32PinWindow, PinRestore::Update)` before installing the file
+    /// (`src/ui/preview_window/event_loop.rs`; see
+    /// `src/ui/preview_window/pin_bubble.rs::restore_pin`).
     pub(super) put_away: bool,
 }
 
-/// Take the file a drop left for the loop, if there is one.
+/// Take the file a drop left for the loop, if any.
 pub(super) fn take_dropped_on() -> Option<DroppedOn> {
     PIN_DROP.lock().ok().and_then(|mut slot| slot.take())
 }
 
-/// One drop, read: the file it names if the pin can show it and nothing at all if it cannot.
+/// Read one drop: its file if the pin can show it, else `None`.
 ///
-/// Called where the drop arrives rather than where the file is shown, so that the shell's own answer
-/// for the list — `DragFinish`, without which the list it handed over is never given back — is given in
-/// the same breath on every road, including the ones that change nothing (see `read_dropped_file`).
-///
-/// Safety: `drop` is the handle a `WM_DROPFILES` carried into this thread, which is owned here and
-/// released once.
+/// ORDER: reads entry 0 (`read_dropped_file`), then calls `DragFinish(drop)` on every road
+/// (accepted, refused, empty) before returning; `DragFinish` is the Shell's answer for the
+/// list and must run before the window procedure returns.
+/// CONTRACT: unshowable path -> `None`; the refusal is traced only when `pin_trace::asked()`.
+/// SAFETY: `drop` is the `WM_DROPFILES` `HDROP` owned by this thread, released here once.
 pub(super) unsafe fn take_drop(drop: HDROP) -> Option<PathBuf> {
     let named = read_dropped_file(drop);
     DragFinish(drop);
@@ -85,26 +83,23 @@ pub(super) unsafe fn take_drop(drop: HDROP) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Whether the file a drop names is one a pin can be shown, asked off the name alone.
+/// Whether a drop's file is one a pin can show, asked by name only.
 ///
-/// **The same question a pick is planned from**, so a file this answers yes to is one the plan behind
-/// the pick answers with a box or a wait rather than with nothing: a name `formats::routing` claims has
-/// a kind, and a kind is what every reader, engine and measurement below is chosen by (see
-/// `pin_update_plan`).
-///
-/// **It is asked of the name and not of the file**, which is the difference between this and a hover's
-/// question: `routing::kind_of` opens the file to settle the two names the video and text lists share,
-/// and this runs on the thread that draws the pin and pumps its messages — a file on a share that is
-/// away, a synchronising provider's placeholder, or a `.ts` of a few gigabytes would be the pin's
-/// window standing still for as long as the read takes, to answer a question whose only use is whether
-/// to say nothing about the drop. A name the lists carry is the whole of what is asked here, so nothing
-/// is opened and nothing is read: a `.ts` is answered by the name's own claim, which is what the walk
-/// scan behind a caption asks of every file in a folder for the same reason (see
-/// `routing::kind_of_name` and [`crate::formats::routing::Asked::Name`]).
+/// CONTRACT: same `formats::routing` claim order the pick plan routes through (`Asked::Name`
+/// here); `true` means a kind claims the name. `pin_update_plan` can still refuse (same file
+/// on screen, disabled kind, missing engine) or answer `Awaiting`.
+/// GOTCHA: `crate::formats::routing::kind_of_name` matches names only (`Asked::Name`), unlike
+/// `kind_of` which opens the file to settle the two extensions the video and text lists share
+/// (`ts`/`mts`: `crate::formats::video_formats::matches_any_video_list` -> `looks_like_mpegts`).
+/// This runs on the UI thread that draws and pumps the pin window, so a slow share, cloud
+/// placeholder or huge `.ts` must not block it. No content is opened or read; still stats via
+/// `path.is_file()` and `crate::formats::audio_formats::probed_audio_only(path)`
+/// (`crate::formats::head::key` -> `fs::metadata`) in `claim_video`/`claim_audio`;
+/// `config.excludes` is checked by `kind_of_name`, and a poisoned `CONFIG` lock answers `false`.
+/// XREF: `crate::formats::routing::{kind_of_name, Asked::Name}`.
 pub(super) fn the_pin_can_show(path: &Path) -> bool {
     if !path.is_file() {
-        // A folder is the one entry a drop may name that a kind claims nothing about, and a folder is
-        // not this window's to show: the listing is the answer to a drop of one, and it is not here.
+        // A folder: the listing is the answer to a folder drop, not this window.
         return false;
     }
 
@@ -115,23 +110,20 @@ pub(super) fn the_pin_can_show(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The first file one drop's list names, or nothing where the drop names no file at all.
+/// First entry of one drop list, or `None` when the list names no file.
 ///
-/// **The first entry is the whole of the answer**, and the others are read by nobody: the hand put one
-/// list on one window, and the file it dragged first is the file it meant. A first entry that is a
-/// folder or a file nothing previews is a drop nothing is done about — not the second entry, and not
-/// the third — because the pin is asked about what the user pointed at and not about what else was
-/// carried with it.
-///
-/// Every entry has to be told its name's length before its name can be asked for: the Shell numbers a
-/// path in the list by the number of characters it takes, and a buffer a path may be longer than is one
-/// it writes past.
-///
-/// Safety: `drop` is the handle a `WM_DROPFILES` carried, held for as long as this is asked.
+/// CONTRACT: only entry 0 is read; later entries are never queried. A folder or unclaimed
+/// first entry can be returned here and is refused by `take_drop` (`the_pin_can_show`).
+/// GOTCHA: two `DragQueryFileW` calls: first returns the name length in UTF-16 units (no
+/// buffer), second fills `length + 1` units; truncating to `length` drops the trailing NUL.
+/// `0` (no first entry / failed query) and `u32::MAX` (sentinel guard, never a real length)
+/// return `None` before allocating.
+/// SAFETY: `drop` is a valid `WM_DROPFILES` `HDROP`; not released here (`take_drop` calls
+/// `DragFinish`).
 unsafe fn read_dropped_file(drop: HDROP) -> Option<PathBuf> {
     let length = DragQueryFileW(drop, 0, None);
-    // `0xFFFFFFFF` is the Shell's answer for a handle that is not one, and `0` for a list that begins
-    // with nothing: neither is a name to be read, and both are answered as no file.
+    // `0` = empty list or failed query; `u32::MAX` = sentinel that would make the buffer
+    // allocation absurd. Neither is a name; return `None` before allocating.
     if length == 0 || length == u32::MAX {
         return None;
     }
@@ -141,60 +133,49 @@ unsafe fn read_dropped_file(drop: HDROP) -> Option<PathBuf> {
         return None;
     }
 
-    // Cut to the name it counted rather than kept to the buffer's length: the buffer is one longer
-    // than the name, and its last unit is the null that says where the name ended.
+    // Keep the counted name only: the buffer is one unit longer, its last unit the NUL that
+    // ends the name.
     units.truncate(length as usize);
     let path = PathBuf::from(OsString::from_wide(&units));
 
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// Ask the window a drop landed on to answer for files, for as long as that window lives.
+/// Tell the Shell this window accepts dropped files; idempotent.
 ///
-/// Asked once per window and asked again on every road that makes one, which is what makes it a call
-/// rather than a style written at creation: a window is made once and kept, and a window of the pin's
-/// own is made, hidden, and taken up again (see `real_pin_window_at` and `pin_bubble_window`).
-///
-/// A window that does not say it takes files is a window the Shell refuses the drop at — no cursor
-/// change over it, no message to it, and the drop going to whatever is behind it — which is the whole of
-/// what is wanted for the bubble and the pin: the drop lands on the window the user sees, and the file
-/// is its own.
-///
-/// Safety: `hwnd` is this thread's own window, made and not yet taken apart.
+/// ORDER: called on both create and reuse paths for the real pin window
+/// (`src/ui/preview_window/pin_real_window.rs::real_pin_window_at`) and the bubble
+/// (`src/ui/preview_window/pin_bubble.rs::pin_bubble_window`), so a reused window that
+/// predates the call is told again. A window that never calls `DragAcceptFiles` gets no drop:
+/// the Shell refuses it with
+/// no cursor change, no `WM_DROPFILES`, and the drop goes to the window behind.
+/// SAFETY: `hwnd` is this thread's window (null handles are ignored).
 pub(super) unsafe fn take_files_dropped_on(hwnd: HWND) {
-    // A window nothing made is not one the Shell may be told about: asking it to take files is asking
-    // a window that is not there, and a handle the loop has not got is the road a test's stand-in takes.
+    // Null handle: not a window the Shell can be told about (test stand-in road).
     if hwnd.0.is_null() {
         return;
     }
 
     DragAcceptFiles(hwnd, true);
 
-    // And the half of that which an elevated run loses: see the call's own note.
+    // Elevated runs lose cross-integrity drops without this; see the callee's note.
     take_files_dropped_even_when_elevated(hwnd);
 }
 
-/// **A program that is elevated accepts nothing dragged into it from a program that is not.**
+/// Allow an elevated window to receive `WM_DROPFILES` across UIPI.
 ///
-/// A drag is a `WM_DROPFILES` the Shell posts to the window under the pointer, and a message posted
-/// to a window of a higher integrity level is filtered away by UIPI before the window sees it — so an
-/// elevated pin is a pin a file could be dropped on by nothing, and a user who drags a picture out of
-/// Explorer onto it gets the no-entry cursor instead of the file. `ChangeWindowMessageFilterEx` is
-/// the platform's own answer: the window opts that one message back in, and the Shell's drag is let
-/// through to a program that asked to take files.
-///
-/// **The flag is off for every other message.** A drop is a file and a name, and the Shell has
-/// already read it; nothing here widens what the window will take, which is the reason the call takes
-/// a message rather than a filter whole.
-///
-/// An unelevated run needs none of this, and asking is harmless: the call is there for a window of
-/// this app's that runs with a token that is not the desktop's, and that is exactly an elevated one.
+/// GOTCHA: the Shell posts `WM_DROPFILES` to the window under the pointer; UIPI filters
+/// messages from a lower integrity level to a higher one, so an elevated pin shows the
+/// no-entry cursor and never receives a drop. `ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES,
+/// MSGFLT_ALLOW, None)` re-allows only that message, not a whole filter. Unelevated runs skip
+/// the call (`crate::app::elevation::is_elevated`).
+/// SAFETY: `hwnd` is this thread's own live window; message and filter action are platform
+/// constants.
 pub(super) unsafe fn take_files_dropped_even_when_elevated(hwnd: HWND) {
     if hwnd.0.is_null() || !crate::app::elevation::is_elevated() {
         return;
     }
 
-    // Safety: the window is this thread's own, made and not yet taken apart, and the message is a
-    // constant of the platform's.
+    // SAFETY: live window of this thread; message and filter action are platform constants.
     let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
 }

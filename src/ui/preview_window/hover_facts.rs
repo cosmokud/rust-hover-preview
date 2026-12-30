@@ -1,75 +1,62 @@
-//! What the pointer is over: the file it names, the kind that file is read as, the box it was
-//! measured into, and the measurements a hover has had taken off the tick.
+//! Pointer-over and off-thread box facts: `HoverFacts` answers what one file is (route, list
+//! claims, gates, scales, native job) from one probe; `MEASURED_BOXES`/`MEASURING` hold boxes
+//! measured off the preview thread; `cursor_preview_hover` probes the visible preview surfaces.
 
 use super::*;
 
-/// What a box measured off this thread was measured against.
-///
-/// It is part of what a held box is keyed by because a box is only the answer for what it was
-/// measured against: a page's own size is the file's, whatever it is drawn on, while a
-/// listing's page is wrapped to the room it is shown in at the text settings it is wrapped
-/// for — and a box held for another room is a page laid out to the wrong one.
+/// What a box measured off the preview thread was measured against; part of the held-box key
+/// (`MEASURED_BOXES`) because a box is only valid for the scope it was measured in.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum MeasureScope {
-    /// The file's own size: a page's, a plate's, a drawing's declared extent, a specimen's
-    /// box.
+    /// Intrinsic file box: picture, design, comic plate, PDF page, SVG, font specimen, vector.
     File,
-    /// A page wrapped to the room it is drawn in, at the text settings it is wrapped for.
+    /// Content wrapped or laid out to `cap_width x cap_height` at the given dpi/theme/font scale.
     Room {
         cap_width: u32,
         cap_height: u32,
         dpi: u32,
-        /// The full height of the display the page is wrapped for: text glyphs are a
-        /// share of this rather than of `dpi`, so a box measured on one monitor is not
-        /// the answer for another of a different height.
+        /// Full height of the display the page is laid out for; text glyphs scale off this, not
+        /// `dpi`, so a box measured on one monitor is not valid for another height.
         screen_height: u32,
         theme: TextTheme,
         font_scale_percent: u32,
     },
 }
 
-/// A box measured off the preview thread, and what it was measured against.
+/// One box measured off the preview thread, keyed by `(path, version, scope)`.
 pub(super) struct MeasuredBox {
     pub(super) path: PathBuf,
     pub(super) version: FileVersion,
     pub(super) scope: MeasureScope,
-    /// The box, or `None` for a file its reader has no answer for — which is an answer too,
-    /// and one worth holding: a document that will not open is not one to read again on every
-    /// hover.
+    /// `Some((width, height))`, or `None` when the reader has no answer — `None` is held like a
+    /// box so a document that will not open is not re-read on every hover.
     pub(super) size: Option<(u32, u32)>,
 }
 
-/// The boxes measured off the preview thread, newest first.
+/// Boxes measured off the preview thread, newest first (`hold_box` inserts at index 0).
 ///
-/// It is a table of its own rather than the readers' own memos, and that is the point: what a
-/// reader remembers is dropped wholesale when it fills, and a box that fell out of one of
-/// those memos would be measured again the moment it was asked for — on the thread that draws
-/// the hover, which is what these measures are kept off. What is held here is answered from
-/// here, and the reader's own memo is left to the side that draws the file (see
-/// `measured_off_the_tick`).
+/// WHY separate from the readers' own memos: a reader memo may drop entries wholesale, and a
+/// box that fell out of one would be re-measured on the thread that draws the hover. Capped at
+/// `MEASURED_BOXES_MAX_ENTRIES` (cleared wholesale on overflow) and cleared by the away flush.
 pub(super) static MEASURED_BOXES: Lazy<Mutex<Vec<MeasuredBox>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Entries the table of measured boxes holds before it is emptied.
+/// Entries held before `hold_box` clears the table wholesale and starts again.
 pub(super) const MEASURED_BOXES_MAX_ENTRIES: usize = 256;
 
-/// The measures running right now, by the file being measured.
+/// Paths with a measure thread in flight (one per path, not per hover).
 ///
-/// One thread per file rather than one per hover: a hover that lands on a file whose measure is
-/// already running waits for that one instead of starting a second read of the same bytes, and
-/// what the layout asks to place that wait is a question about this list (see
-/// `measure_waiting`). A file whose version changes while it is being read is measured again by
-/// the next hover: this list says a read is running, and what that read answered is held only
-/// for the version it was a read of (see `hold_box`).
+/// A hover on a file already listed waits instead of starting a second read; layout asks this
+/// list (`measure_waiting`). Keyed by path only: an answer is held under the version and scope
+/// it was read for (`hold_box`), so a changed version misses and is measured again.
 pub(super) static MEASURING: Lazy<Mutex<Vec<PathBuf>>> = Lazy::new(|| Mutex::new(Vec::new()));
 
-/// Entries the list of running measures holds before it is emptied. It is a list of reads in
-/// flight, so it is never more than a handful long; the ceiling is what a stuck thread would
-/// cost.
+/// Entries held before `begin_measure` clears the list wholesale; in-flight reads are a handful
+/// in practice — the ceiling bounds what a stuck thread costs.
 pub(super) const MEASURING_MAX_ENTRIES: usize = 64;
 
-/// The box held for this version of this file, measured against `scope` — or `None` when
-/// nothing is held for it, which is not the same answer as a held `None`.
+/// Box held for `(path, version, scope)`.
+/// CONTRACT: outer `None` = nothing held; `Some(None)` = a measure answered "no box" (held).
 pub(super) fn held_box(
     path: &Path,
     version: &FileVersion,
@@ -83,17 +70,19 @@ pub(super) fn held_box(
         .map(|held| held.size)
 }
 
-/// Whether the measure the layout ran for this file came back with nothing — a picture the readers
-/// of this app have no answer for, and so one the engine behind them is owed (see `picture_box`
-/// and `magick_render_is_due`).
-///
-/// A file nothing has measured yet answers `false`: nothing is known to be unreadable, and a wait
-/// placed on a guess would be a spinner in front of a picture that is already there.
+/// Whether the held `MeasureScope::File` box for this path is `Some(None)` — the app's readers
+/// answered nothing, so an engine may be owed the picture (see
+/// `src/ui/preview_window/dimensions.rs::picture_box`,
+/// `src/ui/preview_window/engine_render.rs::magick_render_is_due`).
+/// CONTRACT: a file with no held `File` box answers `false` — a wait placed on a guess would be
+/// a spinner in front of a picture that is already there.
 pub(super) fn measured_as_nothing(path: &Path) -> bool {
     held_box(path, &file_version(path), &MeasureScope::File) == Some(None)
 }
 
-/// Hold the box a measure answered with.
+/// Store the box a measure answered with, replacing any entry for the same
+/// `(path, version, scope)`; clears the table wholesale when it reached
+/// `MEASURED_BOXES_MAX_ENTRIES`.
 pub(super) fn hold_box(
     path: &Path,
     version: &FileVersion,
@@ -120,11 +109,10 @@ pub(super) fn hold_box(
     );
 }
 
-/// Give up the box held for this file, so that the next hover of it measures again.
-///
-/// It is what an engine's answer asks for: a file measured before the answer was the wait
-/// for a picture, and the wait is not the box the picture turned out to be. What the next
-/// measure reads is the picture the engine wrote, or the file's own size where it refused.
+/// Drop every held box for `path` so the next hover measures again.
+/// Calls: `PreviewMessage::MagickReady` in `src/ui/preview_window/event_loop.rs` — a box
+/// measured before the engine answered is the wait, not the developed picture; the next
+/// measure reads the engine's output or the file's own size where it refused.
 pub(super) fn forget_box(path: &Path) {
     let Ok(mut boxes) = MEASURED_BOXES.lock() else {
         return;
@@ -133,7 +121,7 @@ pub(super) fn forget_box(path: &Path) {
     boxes.retain(|held| held.path != path);
 }
 
-/// Give every measured box back, which is what the away timer asks for (see `app::away_flush`).
+/// Drop every held box; called by the away flush (`src/app/away_flush.rs::flush_the_caches`).
 pub(crate) fn clear_measured_boxes() {
     if let Ok(mut boxes) = MEASURED_BOXES.lock() {
         boxes.clear();
@@ -141,7 +129,11 @@ pub(crate) fn clear_measured_boxes() {
     }
 }
 
-/// Say that this file is being measured, answering whether one already was.
+/// Mark `path` as measuring.
+/// CONTRACT: `true` = caller spawned the read and must `end_measure`; `false` = already in
+/// flight or `MEASURING` poisoned.
+/// GOTCHA: poisoned lock returns `false` without a read in flight, so `measured_off_the_tick`
+/// hands back the wait box with nothing that will notify.
 pub(super) fn begin_measure(path: &Path) -> bool {
     let Ok(mut measuring) = MEASURING.lock() else {
         return false;
@@ -160,7 +152,7 @@ pub(super) fn begin_measure(path: &Path) -> bool {
     true
 }
 
-/// Say that the measure of this file is done with.
+/// Clear `path` from the in-flight list (called after `hold_box`, see `spawn_measure_probe`).
 pub(super) fn end_measure(path: &Path) {
     let Ok(mut measuring) = MEASURING.lock() else {
         return;
@@ -169,12 +161,12 @@ pub(super) fn end_measure(path: &Path) {
     measuring.retain(|running| running != path);
 }
 
-/// Whether this file is being measured right now: the question the layout places the wait by.
+/// Whether `path` has a measure thread in flight: layout's question for placing the wait.
 ///
-/// It is asked of the file the hover is on, straight after the layout measured it, and what it
-/// says is whether that measure handed back the wait for a read rather than a box. The two
-/// cannot disagree — the wait is placed exactly when the measure the layout has just taken
-/// started this file's read (see `measured_off_the_tick`).
+/// Asked for the file a hover is on: `measured_off_the_tick` returns the wait box when it
+/// started (or found) this path's read, and the hover is replayed when
+/// `PreviewMessage::MeasureProbed` arrives. True from `begin_measure` until `end_measure`.
+/// GOTCHA: locks `MEASURING`; a poisoned lock answers `false`.
 pub(super) fn measure_waiting(path: &Path) -> bool {
     MEASURING
         .lock()
@@ -182,27 +174,19 @@ pub(super) fn measure_waiting(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Measure a file on a thread of its own, and tell the preview loop.
+/// Run `measure` on its own thread, hold its answer, then notify the preview loop.
 ///
-/// The measure is a read that can be felt — a PDF opened, an archive's table of contents
-/// walked, a document parsed, a specimen read — and the hover waits for it, so it is taken
-/// here rather than on the preview thread: what is on screen while it runs is the spinner, and
-/// the hover it belongs to is replayed when the answer lands, laid out at the box that answer
-/// is held under. It is the shape a video's probe has, for the same reason (see
-/// `spawn_video_probe`).
+/// The reads behind a box can be felt (PDF engine open, archive table-of-contents walk,
+/// document parse, font probe), so they run off the preview thread: the hover shows the wait
+/// box and is replayed at the held box when `PreviewMessage::MeasureProbed` lands. A measure
+/// whose hover moved on is not wasted — the box is held for the next hover; nothing is
+/// cancelled or waited for. Same shape as `src/ui/preview_window/requests.rs::spawn_video_probe`.
 ///
-/// A measure whose hover has moved on is not wasted: what it answered is held for the next
-/// hover of the file, so nothing here is cancelled or waited for.
-///
-/// What a hover waits for is the answer rather than the read, and the answer is sent whatever
-/// became of the read — a measure that panicked included. A thread that unwound past the two
-/// calls below would leave the file on the list of reads running with nothing to take it off
-/// it, and what a hover on that file would be from then on is a spinner nothing ends: the
-/// layout goes on placing the wait, since a read for the file is running, and the cap a wait
-/// is given is the engines' and does not stand behind a read (see `measured_off_the_tick`
-/// and `awaiting_engine`). A read that came apart is answered with the reader's own "nothing
-/// for this file" and held like it, so a file whose read comes apart is not read again on
-/// every hover either (see `spawn_video_probe`, whose probe answers through the same guard).
+/// INVARIANT: every spawned thread reaches `notify_measured`. A panic is caught
+/// (`catch_unwind`) and becomes `None` — a held "no box" answer — because an unwind past the
+/// notify would leave `path` in `MEASURING` forever: layout would keep placing the wait, and
+/// the engine wait cap does not cover a measure wait (`PendingLoad::awaiting_engine` is set
+/// only for video probes; see `src/ui/preview_window/load_dispatch.rs::PendingLoad`).
 pub(super) fn spawn_measure_probe(
     path: PathBuf,
     version: FileVersion,
@@ -210,12 +194,12 @@ pub(super) fn spawn_measure_probe(
     measure: impl FnOnce() -> Option<(u32, u32)> + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        // A read that panicked is no box, and no box is an answer; what it must not be is an
-        // unwind past the mark that says the read is done with (see above).
+        // Panic -> `None` (a held answer); must not unwind past `end_measure`/`notify_measured`
+        // (see above).
         let size = std::panic::catch_unwind(std::panic::AssertUnwindSafe(measure)).unwrap_or(None);
 
-        // The box is held before the read is marked done, so a hover that arrives while this
-        // thread is between the two finds the answer rather than starting a read of its own.
+        // ORDER: `hold_box` before `end_measure`; a hover arriving between the two finds the
+        // held answer instead of starting a second read.
         hold_box(&path, &version, &scope, size);
         end_measure(&path);
 
@@ -223,11 +207,10 @@ pub(super) fn spawn_measure_probe(
     });
 }
 
-/// A measure has been taken off the preview thread, and the box it answered with is held. Sent
-/// from the thread the measure ran on, through the same channel every other answer arrives on,
-/// so the hover that was waiting for it is replayed the moment there is a box to place it with
-/// — or, where the reader has no box for the file at all, told that the wait is over (see
-/// `MeasureProbed`).
+/// Send `PreviewMessage::MeasureProbed` from the measuring thread via `send_preview`.
+/// CONTRACT: `Some(box)` replays the waiting hover at it; `None` ends the wait as failed
+/// (`take_the_wait_as_failed`). Handled in `src/ui/preview_window/event_loop.rs`; pin-awaiting
+/// and cold-wait answers are taken by path first (`src/app/seam.rs::PreviewMessage::MeasureProbed`).
 pub(super) fn notify_measured(path: &Path, size: Option<(u32, u32)>) {
     send_preview(PreviewMessage::MeasureProbed {
         path: path.to_path_buf(),
@@ -235,16 +218,17 @@ pub(super) fn notify_measured(path: &Path, size: Option<(u32, u32)>) {
     });
 }
 
-/// The box a measure that reads a file answers with: the box this side already holds, or the
-/// wait for one that is being measured now.
+/// Box for `(path, scope)` without reading on the preview thread: held box, else spawn
+/// `measure` and return `waiting`.
 ///
-/// `measure` is the reader's own measure — the same call this side would otherwise make on its
-/// own thread — and it runs on a thread of this function's own making, once per file version
-/// and scope. What comes back to the hovering call meanwhile is `waiting`, which
-/// is what the layout places a hover at until the answer lands (see `measure_waiting` and
-/// `MeasureProbed`): the spinner's own box for a read that is about the file, and the room
-/// a card will take for one that is about the box it is laid out in, so that the wait is
-/// never laid out at a size the answer will not stand at.
+/// `measure` is the reader's own measure — what the caller would otherwise run on its own
+/// thread — held under `(path, file_version, scope)`. `waiting` is what layout places the hover
+/// at until the answer lands: `(WAITING_BOX, WAITING_BOX)` for file/text/archive reads, or the
+/// audio card's room so the wait does not jump when the card lands (see
+/// `src/ui/preview_window/dimensions.rs::audio_box`). `PreviewMessage::MeasureProbed` replays the
+/// hover at the held box (`measure_waiting`, `MeasureProbed`).
+/// GOTCHA: in-flight dedup is by path only (`MEASURING`): a hover asking under another
+/// scope/version while a read runs gets `waiting` without spawning and retries on a later hover.
 pub(super) fn measured_off_the_tick(
     path: &Path,
     scope: MeasureScope,
@@ -264,24 +248,27 @@ pub(super) fn measured_off_the_tick(
     Some(waiting)
 }
 
-/// Which preview surface the pointer is currently on.
+/// Which preview surface the pointer is currently over; packed into the seam's `PREVIEW_HOVER`
+/// by `src/app/seam.rs::publish_preview_cursor_hover`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewCursorHover {
+    /// One of this app's preview windows: layered `PREVIEW_HWND`, the pin's own window, or a film
+    /// pin host (`src/ui/preview_window/requests.rs::is_preview_window`).
     pub image: bool,
+    /// Window belongs to `VIDEO_PID` or equals `VIDEO_HWND`: external player (ffplay/mpv) or f3d
+    /// model window.
     pub video: bool,
-    /// A document the engine draws, in a window of its own: a preview of this app's in every
-    /// way but the window it is drawn in. A document and a specimen are pictures, so the
-    /// pointer takes them the way it takes any other preview — arriving at the engine's
-    /// window is arriving at the preview, and a document is closed by that arrival. A page
-    /// that runs is not a picture: its own rectangle holds the pointer instead, which is a
-    /// question asked of the hold and not of this surface (see `preview_pointer_hold`).
+    /// Engine host window (`src/engines/webview_preview/api.rs::showing_hwnd`) or a child of it. An SVG document or
+    /// font specimen is treated like any other preview — arrival closes it; a running HTML page is
+    /// held by its own rectangle instead (`src/ui/preview_window/pointer.rs::preview_pointer_hold`).
     pub engine: bool,
-    /// Pointer hits an active custom preview (`HOST`, `SOURCE`, or any visible uncloaked
-    /// window owned by the spawned custom `.exe`).
+    /// Pointer hits the live custom preview: shown `HOST` rect, visible `SOURCE`, or a visible
+    /// window owned by the spawned custom `.exe` (`src/ui/preview_window/custom_preview.rs::cursor_is_over_preview`).
     pub custom: bool,
-    /// Whether a custom preview is currently live (not included in `any()`).
+    /// A custom preview is live (`src/ui/preview_window/custom_preview.rs::has_live_preview`); not part of `any()`.
     pub custom_active: bool,
-    /// Whether a Forced-placement custom preview is in its brief handoff/settle window (not in `any()`).
+    /// A Forced-placement custom preview is in its handoff/settle window
+    /// (`src/ui/preview_window/custom_preview.rs::is_forced_settling`); not part of `any()`.
     pub custom_settling: bool,
 }
 
@@ -295,32 +282,35 @@ impl PreviewCursorHover {
         custom_settling: false,
     };
 
+    /// Whether any pointer-hittable surface bit is set; excludes `custom_active`/`custom_settling`.
     pub fn any(self) -> bool {
         self.image || self.video || self.engine || self.custom
     }
 }
 
-/// Single shared pointer probe for both preview kinds. Callers gate it on
-/// "a preview can be under the pointer"; the fast path keeps the cost at a few
-/// atomic reads whenever nothing is on screen.
+/// Probe the pointer against every preview surface this app can show; published each tick by
+/// `src/ui/preview_window/event_loop.rs::publish_current_preview_hover` (the hook reads the
+/// packed seam bits via `src/app/seam.rs::cursor_preview_hover`).
+///
+/// Fast path: returns `PreviewCursorHover::NONE` while no preview/pin window is visible and
+/// no video pid/hwnd, engine host or live custom preview is present. Costs a few atomic loads
+/// plus `src/ui/preview_window/pin_lifecycle.rs::is_deferred_preview_hide_pending` (a mutex probe) while no pin is up.
 pub fn cursor_preview_hover() -> PreviewCursorHover {
     let preview_hwnd = PREVIEW_HWND.load(Ordering::SeqCst);
     let video_hwnd = VIDEO_HWND.load(Ordering::SeqCst);
     let video_pid = VIDEO_PID.load(Ordering::SeqCst);
-    // A document is drawn by the engine, in a window of its own rather than this app's, so
-    // its surface is asked for by its own handle: it is the same preview to the pointer.
+    // Engine document/specimen/page lives in the engine's own host window, not `PREVIEW_HWND`.
     let engine_hwnd = webview_preview::showing_hwnd();
     let custom_active = super::custom_preview::has_live_preview();
     let custom_settling = custom_active && super::custom_preview::is_forced_settling();
 
-    // PREVIEW_HWND is created once at startup and never cleared, so visibility
-    // is what tells us whether the layered window is actually on screen.
+    // `PREVIEW_HWND` is created once at startup and never cleared (`src/ui/preview_window/event_loop.rs`),
+    // so `IsWindowVisible` — not a 0 handle — says whether the layered preview is on screen.
     //
-    // **And a pin that is a window is the other surface this app draws.** A picture pin stands in a
-    // window of its own, with the preview's window put down — so a run that only asked the preview's
-    // window whether it is visible would answer "nothing of ours is on the screen" with the pin in
-    // front of the user, and the wheel would be left to Explorer over the pin's own picture (see
-    // `crate::app::seam::publish_preview_under_the_pointer`).
+    // GOTCHA: a pin that is its own window (`REAL_PIN_HWND`) draws while `PREVIEW_HWND` is put
+    // down; without the `pin_visible` check the probe would report nothing on screen with the pin
+    // in front of the user and leave the wheel to Explorer over it
+    // (`src/app/seam.rs::publish_preview_under_the_pointer`).
     let pin_hwnd = pin_real_window::real_pin_window();
     let pin_visible = pin_hwnd.is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() });
     let preview_visible = pin_visible
@@ -356,21 +346,18 @@ pub fn cursor_preview_hover() -> PreviewCursorHover {
         }
 
         let hwnd_ptr = hwnd_under_cursor.0 as isize;
-        // Either window this app draws a pinned preview in: the preview's own, which a hover and every
-        // kind still standing on it use, and the pin's own, which a picture uses (see `is_preview_window`).
+        // This app's preview windows: `PREVIEW_HWND`, the pin's own window, or a film pin host
+        // (`src/ui/preview_window/requests.rs::is_preview_window`).
         let image = is_preview_window(hwnd_ptr);
-        // A document is drawn by a browser inside the engine's window, so what the pointer
-        // is over is a window of the browser's — a child of the engine's, one or two levels
-        // down — and not the engine's own window at all. The engine's window is what the
-        // preview is, so the question is whether the window under the pointer is that
-        // window or one inside it: comparing the two handles alone never matched, and the
-        // touch that closes a document was the one thing that never came from here.
+        // GOTCHA: WebView2 draws into a child window (one or two levels down), so the pointer is
+        // rarely on the engine host itself; compare with `IsChild`, not handle equality —
+        // equality alone never matched and the dismiss-on-arrival never fired.
         let engine = engine_hwnd != 0
             && (hwnd_ptr == engine_hwnd
                 || IsChild(HWND(engine_hwnd as *mut _), hwnd_under_cursor).as_bool());
 
-        // A hit on the stored HWND is enough; the process-ID fallback covers the
-        // race window where ffplay's window exists but VIDEO_HWND isn't stored yet.
+        // `VIDEO_HWND` hit first; the pid fallback covers any window of `VIDEO_PID` (ffplay, mpv,
+        // f3d) and the race where the player window exists before `VIDEO_HWND` is stored.
         let mut video = video_hwnd != 0 && hwnd_ptr == video_hwnd;
         if !video && video_pid != 0 {
             use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -391,9 +378,8 @@ pub fn cursor_preview_hover() -> PreviewCursorHover {
     }
 }
 
-/// Every scale a hover is laid out by, read together so that a measure and the render
-/// that follows it agree on all of them — one read of the configuration rather than a
-/// handful of them, and one answer per kind of preview.
+/// Every scale a hover is laid out by, read from one `CONFIG` lock so layout and render agree;
+/// falls back to the `DEFAULT_*_SCALE` constants when the lock is poisoned (`HoverScales::of`).
 pub(super) fn current_hover_scales() -> HoverScales {
     CONFIG
         .lock()
@@ -411,59 +397,51 @@ pub(super) fn current_hover_scales() -> HoverScales {
         })
 }
 
-/// Everything one hover needs to know about the file under the hand, asked once.
+/// Everything one hover needs to know about the file under the hand, read once.
 ///
-/// This is the thing the layout already wants to carry. Installing a hover asks six questions
-/// about one file — what its content is, what kind its name makes it, whether it is drawn as a
-/// video, a sound, a page or an engine window, what size it is measured at, and whether what is
-/// on screen for it is a wait — and every one of them used to open the same file's directory
-/// entry for itself and take the process-wide configuration lock across the read. One hover of
-/// one file therefore paid about twenty `fs::metadata` calls for a question with one answer, on
-/// the thread that pumps this window's own messages, which is the thread a pin's caption is
-/// dispatched on.
+/// WHY: the six hover questions (content, name kind, video/audio/page/engine routing, measured
+/// box, wait state) used to read the directory entry and lock `CONFIG` again each time —
+/// around twenty `fs::metadata` calls per hover on the preview message-pump thread (a pin's
+/// caption dispatches there too). `Probe` carries the single entry/front read, `route` the one
+/// routing answer, and the fields beside them the list/gate/scale answers read under the same
+/// `CONFIG` lock. Pinned by
+/// `src/ui/preview_window/tests/hover.rs::a_hover_reads_the_files_entry_once`.
 ///
-/// It is read once, at the top of the arm that installs the hover, and the questions below are
-/// handed it rather than a path: the entry, the front of the file and what the bytes named come
-/// from [`crate::formats::content_type::Probe`], the kind and the list answers come from the one
-/// configuration read beside them, and every question that does not need one of those is a
-/// comparison against a field. What is left asking the disk is the question that genuinely has
-/// to — whether a `.ts` carries transport packets, what an `.ai` keeps at its front, whether a
-/// font parses — and each of those is answered once per file and held.
+/// Callers without a `HoverFacts` call `HoverFacts::read(path)` (dimensions, media types, pin
+/// install/swap, load dispatch, engine render, audio engine, hover session, scale): one
+/// `fs::metadata` per call; head bytes and content answer hit caches keyed by file version after
+/// the first read (`src/formats/head.rs::HEADS`, `src/formats/content_type/probe.rs::ANSWERS`).
 ///
-/// A caller with no hover of its own to hand builds one for the file it is asking about, which
-/// is what every site outside the `Show` arm does: it costs one entry read where the question
-/// used to make several, and it costs nothing at all after the first hover of the same version
-/// of the file, because the head and the content answer are both caches keyed by that version.
+/// GOTCHA: `read` holds `CONFIG` across `src/formats/routing.rs::resolve`, which can `File::open` `.ts`/`.mts`
+/// through `claim_video` -> `src/formats/video_formats.rs::matches_any_video_list`, despite
+/// `src/formats/routing.rs::resolve`'s INVARIANT against it; and `src/formats/native_formats.rs::job_for` runs
+/// under a second `CONFIG` guard and may open a picture head, archive probe or `.ai` header.
 pub(super) struct HoverFacts {
     pub(super) probe: crate::formats::content_type::Probe,
-    /// What this file is, in one answer: its own bytes' kind, the kind its name's lists claim,
-    /// which half of a book or a drawing it is, and who draws it. This is
-    /// [`crate::formats::routing::resolve`]'s answer, and the predicates below are its fields —
-    /// which is what turns twelve scattered answers to one question into lookups.
+    /// The file's full routing answer (`src/formats/routing.rs::resolve`): bytes `content`,
+    /// list-claimed `named` kind, book `page`, `drawing` half, `drawn_by`. Predicates below read
+    /// these fields instead of re-deriving per-kind answers.
     pub(super) route: crate::formats::routing::Route,
-    /// The three list answers the eleven predicates used to each go and take the configuration's
-    /// lock for. They are asked here rather than where they are used because they are cheap — a
-    /// name compared against a list of extensions — and because a question asked twice for one
-    /// hover is two locks where one was.
-    ///
-    /// The video lists are not among them: the two names they share with the text lists are
-    /// settled by the file's own bytes, and that answer is the router's already (see `is_video`).
+    /// Name-list claims captured under the same `CONFIG` read (`!excluded && <list>.claims`):
+    /// `audio_named` (`AUDIO`), `archive_named` (`ARCHIVE`), `peazip_named` (`PEAZIP`), used by
+    /// `is_audio`, `is_painted_page` and `engine_archive` in their `Content::Unknown` arms.
+    /// Video/ffmpeg lists are not cached here: `.ts`/`.mts` need the bytes probe and `route.named`
+    /// already carries the router's answer (see `is_video`).
     pub(super) audio_named: bool,
     pub(super) archive_named: bool,
     pub(super) peazip_named: bool,
-    /// The three of the tray's switches that gate the three kinds whose gate changes what is
-    /// drawn rather than whether it is, and so are asked inside the predicates that gate.
+    /// Tray gates (`PreviewType::enabled_in`) captured under the same `CONFIG` read, checked in
+    /// `is_video`, `is_a_model`, `is_audio`, and `is_text`'s `Unknown` arm. The hook admission
+    /// gate asks the same switches
+    /// (`src/shell/explorer_hook/probe_trace.rs::is_media_file_with_facts`).
     pub(super) video_enabled: bool,
-    /// Whether the `3D` gate of the tray is open, asked inside `is_a_model` for the reason
-    /// `video_enabled` is asked inside `is_video`.
     pub(super) model_enabled: bool,
     pub(super) audio_enabled: bool,
     pub(super) text_enabled: bool,
-    /// What of this app's own reads this file, asked with the kind already settled — which is
-    /// the contract `native_formats::job_for` is written for and the reason it takes a kind
-    /// rather than working one out. A book is the case that needed it: which half of the kind a
-    /// `.cbz` is costs a read of the file, and the loader used to ask it a second time for
-    /// itself under a lock of its own.
+    /// Native reader from `native_formats::job_for(path, route.named, …)`: `job_for` requires
+    /// the caller to hold `CONFIG` (`HoverFacts::read` re-locks for the call) and may still
+    /// `File::open` (picture head, archive probe, `.ai` header). `None` when `route.named` is
+    /// `None`, the kind has no native job, or `CONFIG` was poisoned.
     pub(super) native_job: Option<native_formats::NativeJob>,
     pub(super) scales: HoverScales,
     pub(super) follow_cursor: bool,
@@ -473,30 +451,35 @@ pub(super) struct HoverFacts {
     pub(super) hover_info_mode: HoverInfoMode,
     /// Where the hover info panel goes and how its facts are arranged on each side.
     pub(super) hover_info_panel: InfoPanelStyle,
-    /// How see-through the translucent hover chrome bar is, `0` solid to `100` gone.
+    /// UNIT: percent `0` solid..=`100` fully see-through (bar hidden), sanitized through
+    /// `src/config/config/setting_types.rs::sanitize_hover_chrome_transparency`.
     pub(super) hover_chrome_transparency: u32,
 }
 
-/// Whether the file's own bytes name one of this app's kinds *other* than `kind`.
+/// Path-only form: `HoverFacts::read(path).names_another_kind(kind)` (office engine due checks;
+/// see `src/ui/preview_window/engine_render.rs::office_render_is_due`).
 pub(super) fn content_names_another_kind(path: &Path, kind: PreviewType) -> bool {
     HoverFacts::read(path).names_another_kind(kind)
 }
 
 impl HoverFacts {
-    /// Everything one hover of one file needs to know about that file.
+    /// Read everything one hover of one file needs.
     ///
-    /// The two halves are read in this order and not the other way round: the file's own bytes
-    /// first, with nothing held, and the configuration's lists after — because the lists are
-    /// what the bytes' answer is turned into a kind by, and a guard held across the reading is a
-    /// guard every thread of the app waits on for as long as the volume takes to answer it (see
-    /// `is_text`, whose own account of the bug is the one this whole struct retires).
+    /// ORDER: `Probe::read` (entry + head bytes, no lock); then `CONFIG` lock; `src/formats/routing.rs::resolve`
+    /// plus list/gate/scale reads under it; drop that guard; then re-lock `CONFIG` around
+    /// `src/formats/native_formats.rs::job_for` (which requires the guard held).
+    /// GOTCHA: `src/formats/routing.rs::resolve` under the guard can `File::open` `.ts`/`.mts` (`claim_video` ->
+    /// `src/formats/video_formats.rs::matches_any_video_list`), which `src/formats/routing.rs::resolve`
+    /// documents as forbidden under `CONFIG`; the lock is still held there in this code.
     pub(super) fn read(path: &Path) -> Self {
         let probe = crate::formats::content_type::Probe::read(path);
 
         let Ok(config) = CONFIG.lock() else {
-            // Nothing is claimed, so nothing is drawn, and a file a hover cannot read its
-            // configuration for is the answer every kind's gate gives when the tray is
-            // shut (see `PreviewType::enabled`).
+            // Poisoned `CONFIG`: all list answers and gates false, defaults for the scales and
+            // chrome, `native_job` `None`; `route` still resolves against `AppConfig::default()`.
+            // NOTE: `PreviewType::enabled` falls back to `true` on a poisoned lock; the gates
+            // here do not call it. Content-`Kind` predicates can still answer true (e.g.
+            // `is_text` on `Kind(Text)`), so this is not "nothing is drawn".
             let route = crate::formats::routing::resolve(path, &AppConfig::default(), &probe);
 
             return Self {
@@ -524,18 +507,12 @@ impl HoverFacts {
             };
         };
 
-        // One answer to every question this hover is going to ask, asked of the file's own bytes
-        // and the configuration's lists together — which is what `routing::resolve` is for, and
-        // the reason it exists rather than a thirteenth predicate here.
-        //
-        // The order inside it is the one this function used to have to state: the file is read
-        // first, with nothing held, and the lists are consulted after.
+        // One routing answer for bytes and list claims together (`src/formats/routing.rs::resolve`);
+        // excludes outrank content and lists inside it.
         let route = crate::formats::routing::resolve(path, &config, &probe);
 
-        // And the three answers this side has that routing does not: which of the lists' names the
-        // file carries, which gates the tray has thrown, and the scales a hover is laid out by.
-        // A name the user excluded carries none of the three: the lists still say what they
-        // say, but the exclusion outranks them everywhere a preview is decided.
+        // List claims, gates and scales `route` does not carry. Every list claim is gated on
+        // `!excluded`: an excluded file carries no name claim, whatever the lists say.
         let excluded = config.excludes(path);
         let audio_named = !excluded && crate::formats::lists::AUDIO.claims(path, &config);
         let archive_named = !excluded && crate::formats::lists::ARCHIVE.claims(path, &config);
@@ -559,14 +536,12 @@ impl HoverFacts {
         );
         drop(config);
 
-        // And last, with the guard gone: which of this app's own readers does the work. That is
-        // the one question here that still opens the file — a book's is settled by what an `.ai`
-        // keeps at an offset, a picture's by its own head — so it is the one that must not be
-        // asked with a guard in hand. It takes the entry read above, which makes it a lookup
-        // rather than a second `fs::metadata`, and it takes the lock for the one list it consults.
-        //
-        // A configuration that will not open is answered as the page a book most often is, which
-        // is what this arm has always done (see `native_formats::page_job`).
+        // ORDER: after the first guard drops, a fresh `CONFIG` guard wraps `job_for`
+        // (`src/formats/native_formats.rs::job_for` requires callers to hold `CONFIG`). It may
+        // still `File::open` (picture head, archive probe, `.ai` offset). `probe.facts()` is the
+        // entry already read, so no second `fs::metadata`. A poisoned lock or unclaimed name
+        // leaves `native_job` `None`, which `book_job` answers as `NativeJob::Pdf`
+        // (`src/formats/native_formats.rs::page_job`).
         let native_job = route.named.and_then(|kind| {
             CONFIG
                 .lock()
@@ -595,13 +570,10 @@ impl HoverFacts {
         }
     }
 
-    /// The kind this file is drawn as: its own bytes' answer where they named one, and the name's
-    /// after them.
-    ///
-    /// It is the loader's kind and the layout's, and it is one answer because it is asked once:
-    /// the content tier's verdict outranks the lists for the loader — a `.docx` whose bytes are
-    /// an MP4 is loaded as the video it is — and the same answer is what a file whose bytes named
-    /// nothing is measured at.
+    /// Effective kind for loader and layout: `Content::Kind` wins, `Foreign` -> `None`, `Unknown`
+    /// -> `route.named`.
+    /// Content outranks the name lists (a `.docx` holding MP4 bytes routes `Videos`), and the
+    /// same answer drives measurement of a file whose bytes named nothing.
     pub(super) fn routed_kind(&self) -> Option<PreviewType> {
         match self.route.content {
             crate::formats::content_type::Content::Kind(kind) => Some(kind),
@@ -610,17 +582,18 @@ impl HoverFacts {
         }
     }
 
-    /// What of this app's own reads a book: the first plate out of the container, or the page the
-    /// PDF engine draws.
-    ///
-    /// A configuration that will not open is answered as the page a book most often is, which
-    /// is what this arm has always done (see `native_formats::page_job`).
+    /// Native reader for an `Ebook`: `NativeJob::Comic` (first plate out of the container) or
+    /// `NativeJob::Pdf` (PDF engine page 1).
+    /// CONTRACT: `native_job` `None` (unclaimed route, non-native kind, or poisoned `CONFIG`)
+    /// falls back to `NativeJob::Pdf`, the page a book most often is
+    /// (`src/formats/native_formats.rs::page_job`).
     pub(super) fn book_job(&self) -> native_formats::NativeJob {
         self.native_job.unwrap_or(native_formats::NativeJob::Pdf)
     }
 
-    /// Whether an engine's listing engine would list this file, which is the file's own bytes
-    /// first and the listing list after them (see `peazip_formats::is_engine_archive`).
+    /// Whether the PeaZip listing engine handles this file: bytes `Kind(Peazip)` -> true, other
+    /// kinds/`Foreign` -> false, `Unknown` -> `peazip_named` (`[peazip]` list). Same order as
+    /// `src/formats/peazip_formats.rs::is_engine_archive`; a renamed engine archive answers true.
     pub(super) fn engine_archive(&self) -> bool {
         match self.route.content {
             crate::formats::content_type::Content::Kind(PreviewType::Peazip) => true,
@@ -630,12 +603,14 @@ impl HoverFacts {
         }
     }
 
-    /// Whether this file's own bytes name one of this app's kinds *other* than `kind`.
+    /// Whether the file's own bytes name a previewable kind *other* than `kind`
+    /// (`Content::Kind(named) if named != kind`).
     ///
-    /// It is the question an engine tier asks before it starts anything, and what it says no to
-    /// is a file that is called what it is: a name and a content that agree are answered with no
-    /// opinion at all, and only a disagreement — a picture under a document's name — is a file
-    /// whose engine must not be started.
+    /// CONTRACT: agreement (`Kind(kind)`), `Foreign` and `Unknown` all answer `false`; only a
+    /// bytes-vs-name disagreement answers `true`. Engine tiers ask this before starting
+    /// (`src/ui/preview_window/engine_render.rs::office_render_is_due`,
+    /// `src/ui/preview_window/dimensions.rs::page_is_on_the_way`): a picture under a document's
+    /// name must not launch an office render.
     pub(super) fn names_another_kind(&self, kind: PreviewType) -> bool {
         matches!(
             self.route.content,
@@ -643,20 +618,23 @@ impl HoverFacts {
         )
     }
 
-    /// Whether this file is an SVG document rather than a drawing the drawing layer replays.
-    ///
-    /// The name is the whole of it, and deliberately so: an `svg` that is not a document is a
-    /// drawing the browser refuses rather than a metafile, and the renderer has the last word on
-    /// whether a document is a document at all (see `svg_preview::is_svg_file`).
+    /// Whether the drawing half of the route is an SVG document (`Drawing::Svg`) rather than a
+    /// replayed metafile/EPS.
+    /// CONTRACT: name-only (`src/formats/routing.rs::drawing_of` ->
+    /// `src/readers/svg_preview.rs::is_svg_file`: `svg`/`svgz`, case-insensitive); whether
+    /// WebView2 actually draws it is `src/engines/webview_preview/api.rs::draws`, which
+    /// `src/ui/preview_window/engine_render.rs::engine_kind_of` asks as well. GOTCHA: a non-document `.svg` is a drawing
+    /// the browser refuses, never a metafile.
     pub(super) fn svg_document(&self) -> bool {
         self.route.drawing == crate::formats::routing::Drawing::Svg
     }
 
-    /// Whether a page of HTML is one the browser engine draws.
-    ///
-    /// It is the one term of the route that is about the machine rather than about the file, so
-    /// it is asked where a caller already has the route rather than picked out of three names
-    /// a fourth time (see `web_page_of` for the form a caller with no route asks).
+    /// Whether an HTML page is drawn by the WebView2 engine:
+    /// `route.drawn_by == DrawnBy::WebView(WebPage::Html)` && `webview_preview::draws(path)`.
+    /// CONTRACT: needs the route's web page to be HTML (named Text + HTML extension, or
+    /// `Content::Kind(Text)` + HTML) AND a drawable runtime (`draws`: installed, not in
+    /// standdown, `render_html` on). Name-only form for a caller without a route:
+    /// `src/ui/preview_window/engine_render.rs::html_is_engine_drawn`.
     pub(super) fn html_drawn_by_the_engine(&self) -> bool {
         self.route.drawn_by
             == crate::formats::routing::DrawnBy::WebView(crate::formats::routing::WebPage::Html)
@@ -665,26 +643,19 @@ impl HoverFacts {
 }
 
 impl HoverFacts {
-    /// Whether the preview of this file is a text preview.
+    /// Whether the hover preview of this file is a text page.
     ///
-    /// It is one question rather than a chain of exclusions: what kind a file has is the
-    /// router's answer, and a file is drawn as text exactly when that answer is text. It used
-    /// to be written out here as "the text lists claim it and no kind asked earlier does",
-    /// with the kinds listed one by one — and the list had been left short, so a name written
-    /// into the text list beside a listing engine's or a picture converter's was measured as
-    /// text and drawn as the other thing (see `formats::routing`).
+    /// `Content::Kind(Text)` -> true; another kind or `Foreign` -> false (the second draws
+    /// nothing); `Unknown` -> `text_enabled && route.named == Some(Text)` (name lists decide in
+    /// `src/formats/routing.rs::CLAIMS` order, so a name an earlier kind claims is not text).
     ///
-    /// What the file's own bytes say comes first, as it does for the loader that draws it and
-    /// for the box it is painted into: a file whose content is another kind is not drawn as
-    /// text whatever it is called, and one whose content is text is drawn as text even where
-    /// the name is a kind the lists would have claimed first.
+    /// GOTCHA: `Content::Kind(Text)` ignores `text_enabled` here; only the `Unknown` arm checks
+    /// the gate (the hook admission gate already refuses a disabled kind).
     ///
-    /// Both of the questions below consult the lists, and both of them used to open the file —
-    /// the content one reads four kilobytes on a miss, and the router's video claim reads a
-    /// `.ts` to tell a film from a TypeScript file — so the guard used to be held across two
-    /// `File::open`s on the thread that pumps this window's messages, and every other thread of
-    /// the app waited on that guard, including the one that would end an engine or answer the
-    /// tray. Neither is asked again here: this is the answer (see `HoverFacts`).
+    /// WHY single match: an earlier hand-written exclusion chain had drifted — a text-list name
+    /// also claimed by an archive or engine list was measured as text and drawn as the other
+    /// kind (see `src/formats/routing.rs::CLAIMS`). No I/O or lock here: the content and list
+    /// questions were answered once in `HoverFacts::read`.
     pub(super) fn is_text(&self) -> bool {
         match self.route.content {
             crate::formats::content_type::Content::Kind(PreviewType::Text) => true,
@@ -692,35 +663,28 @@ impl HoverFacts {
             // text, and the second is drawn as nothing.
             crate::formats::content_type::Content::Kind(_)
             | crate::formats::content_type::Content::Foreign => false,
-            // The kind the hook called it, asked of the same table the hook asked: a name the
-            // text lists hold and an earlier list also claims is that earlier kind, and a
-            // preview measured as text would be placed as one and drawn as the other. The
-            // switch is part of the question, as it is wherever the text lists are asked — a
-            // kind turned off in the tray is not drawn at all.
+            // Name-decided kind: same table and order the hook asked (`src/formats/routing.rs::CLAIMS`); a name
+            // an earlier claim owns is that earlier kind.
             crate::formats::content_type::Content::Unknown => {
                 self.text_enabled && self.route.named == Some(PreviewType::Text)
             }
         }
     }
 
-    /// Whether a preview of this file is painted into the box it is given rather than scaled
-    /// within it: a text file, an archive this app read itself, and an archive an engine
-    /// listed are pages of one kind — painted at a fixed font size, so the box the layout
-    /// planned for one is the box it draws into, and the frame that comes back is that box
-    /// rather than a size to be fitted to a space.
+    /// Whether the preview is painted into the box it is given rather than scaled within it
+    /// (`hover_load_target`'s `painted`): text, archive read in-app (`archive_named`), archive an
+    /// engine listed (`engine_archive`), or an audio card (`is_audio`).
     ///
-    /// One question, asked in the two places that have to agree about a kind: the share it is
-    /// drawn at (`effective_preview_scale`) and the box the loader is handed, which is what
-    /// the window ends up sized to. Asking it in one place is the point — a kind left out of
-    /// one of them is a preview that is drawn at the planned size and loaded against the free
-    /// room of the display, which is a page stretched to the screen, and that is exactly what
-    /// an archive an engine listed was.
-    ///
-    /// The engine's own question is the third term, asked the way the engine asks it — the
-    /// file's bytes first and the name after them — so an archive it lists under a name no
-    /// list holds (a `.cab` renamed to `.dat`) is a page here too.
+    /// CONTRACT: asked in the two places that must agree for a name-decided kind:
+    /// `src/ui/preview_window/preview_scale.rs::effective_preview_scale_of` (share drawn at,
+    /// after its `Content::Kind` early return) and the Show arm's `page_is_painted` ->
+    /// `src/ui/preview_window/layout.rs::hover_load_target` (box handed to the loader). A kind
+    /// missing from either is a page loaded against the free display room instead of its planned
+    /// box (stretched to the screen — what a PeaZip-listed archive once was).
+    /// GOTCHA: `archive_named` is name-only, so a `Content::Kind` file whose name is on the
+    /// archive list still answers true here; `engine_archive` is the bytes-first term.
     pub(super) fn is_painted_page(&self) -> bool {
-        // A page the engine draws is not painted into the box at all, so it is not this rule.
+        // Engine-drawn HTML scales with the room, not painted at fixed text size: not this rule.
         if self.html_drawn_by_the_engine() {
             return false;
         }
@@ -728,30 +692,21 @@ impl HoverFacts {
         self.is_text() || self.archive_named || self.engine_archive() || self.is_audio()
     }
 
-    /// Whether this file is drawn as a video: the kind the router claims for it, and where the
-    /// bytes named one, the bytes' own answer ahead of that.
+    /// Whether this file is drawn as a video: `Content::Kind(Videos)` -> true, other kinds /
+    /// `Foreign` -> false, `Unknown` -> `route.named == Some(Videos)`; then `&& video_enabled`.
     ///
-    /// Every question about a video goes through this one answer — whether its shape has to
-    /// be probed, whether the wait for it is shown, and whether the player takes over the
-    /// window rather than this app drawing its frames — because the loader plays the file its
-    /// bytes name, and a hover whose picture is played but whose frames are awaited would sit
-    /// on a first frame that nothing ever replaces.
+    /// Single answer for every video question: probe due (`video_probe_due`), measured box
+    /// (`media_dimensions_of`), and whether the player takes over the window; the loader plays
+    /// what the bytes name, so a picture played but awaited as a frame would never advance.
     ///
-    /// The router is what settles the two names the video lists share with the text lists: asked
-    /// of the name alone, a `.ts` is a film because both lists carry it, and a source laid out as
-    /// one is a probe that never answers over a wait that never ends — in a hover and in a pin
-    /// both (see `routing::claim_video`).
-    ///
-    /// A kind the file's own bytes name outright is that kind and not this one, whatever the
-    /// lists also say: a `.dif` that is the spreadsheet its name is written for as well as for a
-    /// stream is not a film, and a name whose bytes named nothing — the `.ts` source, whose
-    /// content tier has no opinion of it — is left to the route as before.
+    /// `.ts`/`.mts` settle: name lists alone claim both as video, so the route's bytes probe
+    /// (`src/formats/routing.rs::claim_video` with `Asked::File` ->
+    /// `src/formats/video_formats.rs::matches_any_video_list`) keeps a TypeScript source out of
+    /// the video path — a probe wait that never ends in a hover and a pin both.
+    /// A bytes-named kind wins: a text `.dif` spreadsheet routes `Libre`, not video; a `.ts`
+    /// source whose content tier is `Unknown` follows `route.named` (`Text`).
     pub(super) fn is_video(&self) -> bool {
-        // It was asked from four places in one hover — the probe's due question, both
-        // dimension questions and the `Show` arm — and each of those used to read the file and
-        // take the configuration lock for it. The content is a cache hit after the first, so
-        // the entry read is all that is repeated; the lock is no longer held across the read
-        // at all (see `HoverFacts`).
+        // Field lookup only; no probe or CONFIG lock here (see `HoverFacts`).
         let named = match self.route.content {
             crate::formats::content_type::Content::Kind(PreviewType::Videos) => true,
             // Another kind, or a format no kind here previews at all: neither is played as a
@@ -766,12 +721,14 @@ impl HoverFacts {
         named && self.video_enabled
     }
 
-    /// Whether the preview of this file is a model an installed f3d draws.
+    /// Whether this file is a model shown by the f3d viewer: `Content::Kind(Models)` -> true,
+    /// other kinds / `Foreign` -> false, `Unknown` -> `route.named == Some(Models)`; then
+    /// `&& model_enabled`.
     ///
-    /// It is asked the way `is_video` is asked and for the same reason: a model is not drawn by
-    /// this app at all — what is on screen is f3d's own window — so the layout has to know one when
-    /// it sees one. A name is the whole of the question: nothing reads a model to tell it from
-    /// something else, which is what the router's answer already is (see `f3d_render`).
+    /// Same shape as `is_video`: a model is f3d's own window, so layout must know one. The
+    /// routing claim already did the file work (`src/formats/routing.rs::claim_models`: `[f3d]`
+    /// list, `src/formats/model_formats.rs::claims_content` on bytes, DXF needs an installed f3d); installed-f3d
+    /// availability for the launch itself is `src/formats/f3d_render.rs::available`.
     pub(super) fn is_a_model(&self) -> bool {
         let named = match self.route.content {
             crate::formats::content_type::Content::Kind(PreviewType::Models) => true,
@@ -785,17 +742,14 @@ impl HoverFacts {
         named && self.model_enabled
     }
 
-    /// Whether the preview of this file is a sound: what the file's own bytes say it is — the
-    /// verdict a probe left behind included — and, for a name no table names, the sound list.
+    /// Whether this file is previewed as a sound card: gated first by `audio_enabled`, then
+    /// `Content::Kind(Audio)` -> true (including an audio-only probe verdict, which overrides
+    /// the cached brand kind: `src/formats/content_type/probe.rs::answered`), other kinds /
+    /// `Foreign` -> false, `Unknown` -> `audio_named` (`[audio]` list).
     ///
-    /// It is asked the way the video's is asked and for the same reason: a sound is drawn as a
-    /// card by this app rather than by a player, so the layout has to know one when it sees
-    /// one — which for a renamed file, or for a container whose streams hold only a song, is a
-    /// question about the content rather than about the name.
-    ///
-    /// And, as there, a kind the bytes named is that kind rather than this one: a `.mpc` the
-    /// image converter answered for is the picture its cache is, though the sound list carries
-    /// the name too, and a file whose bytes named nothing is left to the list as before.
+    /// A sound is a card painted by this app, not a player window, so layout must know one.
+    /// Bytes-named kinds win over the sound list: a `.mpc` holding ImageMagick MIFF cache text
+    /// (`id=ImageMagick`) routes `Magick`, not `Audio`, though `[audio]` lists `mpc`.
     pub(super) fn is_audio(&self) -> bool {
         if !self.audio_enabled {
             return false;
@@ -812,11 +766,14 @@ impl HoverFacts {
     }
 }
 
-/// A box of pixels inside a frame: where it sits in the frame, and how large it is.
+/// A box of pixels inside a frame: `(left, top)` position and `width`/`height`, in frame
+/// coordinates.
+/// UNIT: pixels in frame coordinates; 4 bytes per pixel (BGRA).
 ///
-/// It is what the corner spinner is drawn through — the box is copied out of the frame, drawn
-/// into, and composed back at the place it came from — so the four numbers travel together
-/// rather than as an argument to everything that touches one (see `render_layered_preview_at`).
+/// The corner streaming spinner copies this box out of the frame, draws into it, and composites
+/// it back at the same place (see `src/ui/preview_window/paint.rs::render_layered_preview_at`).
+/// `src/ui/preview_window/loading_paint.rs::spinner_overlay_box` must equal what
+/// `overlay_loading_spinner` draws and `copy_frame_box_into` copies.
 #[derive(Clone, Copy)]
 pub(super) struct FrameBox {
     pub(super) left: u32,
@@ -826,7 +783,7 @@ pub(super) struct FrameBox {
 }
 
 impl FrameBox {
-    /// The area of the box in bytes, at four bytes to the pixel.
+    /// `width * height * 4` bytes (BGRA): scratch size for the box.
     pub(super) fn bytes(self) -> usize {
         self.width as usize * self.height as usize * 4
     }

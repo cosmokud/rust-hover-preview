@@ -1,29 +1,24 @@
-//! The chrome a hovered preview wears (see `Information -> Chrome Bar` and `Info Panel`).
+//! Hover chrome strip: small layered window painted above the hover's media.
 //!
-//! It is a small layered window of its own, carried above the hover's picture the way a pin's
-//! caption is carried above its band (see `pin_chrome_strips`): the hover's media may be the
-//! layered preview window, a top-level host carrying a player's picture, or the browser window a
-//! page is drawn in, and one strip above all three keeps the chrome in one place whichever kind
-//! the hover turned out to be. Its pixels are painted by `pin_chrome::paint_hover_chrome` from the
-//! same palette and title layout as a pin's caption, with no command buttons — a hover is not a
-//! window the user is working in.
+//! WHY its own window: hover media can be the layered preview window, the hover film host,
+//! or the webview browser window; one strip above all three keeps chrome in one place. Painted
+//! by `pin_chrome::{paint_hover_chrome, paint_info_panel, paint_hover_info_panel}` with the pin
+//! caption palette/layout and no command buttons. XREF: `pin_chrome_strips` for pin captions.
 //!
-//! There are three kinds of chrome. `ChromeBar` is the opaque title bar that takes its own rows
-//! above the preview: `apply_bar_layout` shrinks the media into the box left below it, so the
-//! strip never overlaps a pixel of the file. `ChromeBarTransparent` draws the same bar
-//! translucent over the top of the preview without changing the layout, its transparency read
-//! from `hover_chrome_transparency`. `InfoPanel` draws a themed panel beside or around the
-//! preview carrying the file's name and captioned facts: its `Position` names the side (or
-//! `Best` lets the layout pick the side that leaves the preview the most room), its `Columns`
-//! setting chooses the layout for the horizontal (top/bottom) and vertical (left/right) sides,
-//! and `apply_info_panel_layout` reserves the panel's room in the preview's box so the preview
-//! is scaled into what is left rather than covered. `None` draws no chrome at all, which is the
-//! default.
+//! Modes (`HoverChromeBar`, default `None`):
+//! - `ChromeBar`: opaque bar above the preview; `apply_bar_layout` scales media into the box
+//!   left below it so the bar never overlaps file pixels.
+//! - `ChromeBarTransparent`: same bar translucent over the preview, layout unchanged;
+//!   transparency from `hover_chrome_transparency` (0 solid .. 100 hidden).
+//! - `InfoPanel`: themed panel with file name and captioned facts beside/around the preview.
+//!   `Position` picks the side; `Best` via `resolve_info_panel` (`preserved`, area, aspect
+//!   match, outer rank). `Columns` gives `InfoPanelStyle::{horizontal, vertical}` modes;
+//!   `apply_info_panel_layout` reserves its room so the preview scales into what is left.
+//! - `None`: no chrome (default).
 //!
-//! The strip follows the window the hover is actually showing: `sync` asks which of the preview
-//! window, the hover film host or the browser is visible and places the strip against that
-//! window's client box. Pinning takes the hover's chrome down, and the strip is hidden whenever
-//! no hover is on screen.
+//! `sync` follows the visible media window (`visible_media_rect` priority: hover film host,
+//! webview browser, preview window). Pinning takes chrome down, except a persisted `Info Panel`
+//! stands in until the pin's own panel is on screen (`hand_over_to_pin`/`finish_handover`).
 
 use super::*;
 use crate::config::config::{HoverChromeBar, InfoPanelMode, InfoPanelPosition, InfoPanelStyle};
@@ -33,8 +28,8 @@ use std::sync::Mutex;
 use windows::core::w;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// Which side of the preview an info panel was placed on. The horizontal sides use the
-/// `Info Panel -> Columns -> Horizontal` setting, the vertical sides the `Vertical` one.
+/// Side an info panel was placed on; horizontal sides (`Top`/`Bottom`) use the `Info Panel ->
+/// Columns -> Horizontal` mode, vertical sides (`Left`/`Right`) the `Vertical` mode.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum InfoPanelSide {
     Top,
@@ -48,9 +43,8 @@ impl InfoPanelSide {
         matches!(self, Self::Top | Self::Bottom)
     }
 
-    /// The side's place in the layout's preference order: the outer side first on each axis, so
-    /// a panel with room to the right of the preview goes right and one with room below goes
-    /// below.
+    /// Preference rank for `Best`: outer side first per axis (`Right` > `Left`,
+    /// `Bottom` > `Top`), so a panel with room on both sides takes right/bottom.
     pub(super) fn rank(self) -> u8 {
         match self {
             Self::Right => 4,
@@ -61,9 +55,8 @@ impl InfoPanelSide {
     }
 }
 
-/// What the info panel needs to lay itself out: captured with the hover alongside the chrome
-/// state so a pending load following the pointer can place the panel again without reading the
-/// file or the configuration.
+/// Inputs the info panel lays itself out from; captured with the chrome state so a pending
+/// load following the pointer can re-run `apply_info_panel_layout` without file or CONFIG reads.
 #[derive(Clone)]
 pub(super) struct HoverInfoPanelContext {
     pub(super) title: String,
@@ -73,45 +66,44 @@ pub(super) struct HoverInfoPanelContext {
     pub(super) dpi: u32,
 }
 
-/// The bits of one hover's chrome that are captured when the hover begins: the file's name, the
-/// facts its verbosity asks for, and how the chrome is drawn.
+/// One hover's captured chrome inputs: title, facts for its verbosity, and chrome style/settings.
 #[derive(Clone)]
 struct HoverChromeState {
     title: String,
     detail: String,
-    /// The facts one by one, which is what the columns panel flows into its columns; `detail`
-    /// is the same facts joined with ` · ` for the bar and the single-line panel.
+    /// Facts one per item for info-panel columns (captioned, e.g. `Kind: Image`); `detail` is
+    /// the ` · `-joined string for the bar (bare values) or InfoPanel (these items).
     items: Vec<String>,
     style: HoverChromeBar,
     info_panel: InfoPanelStyle,
-    /// The side `apply_info_panel_layout` resolved for this hover, which `sync` paints the panel
-    /// against.
+    /// Side `apply_info_panel_layout` resolved for this hover; `sync` paints the panel there.
     panel_side: Option<InfoPanelSide>,
-    /// The panel arrangement `apply_info_panel_layout` settled on for that side: the configured
-    /// mode when it fits, or fewer columns or the single line when the border left no room for
-    /// the configured one. `sync` paints what the layout reserved room for.
+    /// Arrangement `apply_info_panel_layout` settled on for `panel_side`: configured mode, or
+    /// fewer columns (down to `OneColumn`) on a narrow fixed vertical border; `sync` paints what
+    /// it reserved. Never `SingleLine` unless configured.
     panel_mode: Option<InfoPanelMode>,
+    /// UNIT: percent 0..=100 (0 solid, 100 hidden); `prepare` clamps `hover_chrome_transparency`.
     transparency: u32,
     dpi: u32,
 }
 
 static HOVER_CHROME_STATE: Mutex<Option<HoverChromeState>> = Mutex::new(None);
 static HOVER_CHROME_HWND: AtomicIsize = AtomicIsize::new(0);
-/// Whether the strip on screen is a hover `Info Panel` kept as a stand-in while a pin being
-/// taken up gets its own persistent panel on screen (see `hand_over_to_pin`).
+/// True while the strip on screen is a hover `Info Panel` kept as a stand-in during a pin
+/// take-up until the pin's own panel is painted (`hand_over_to_pin`).
 static INFO_PANEL_HANDOVER: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// The GDI surface the bar's name and facts are painted into, kept between hovers.
+    /// GDI surface the hover chrome (bar or info panel) is painted into, kept between hovers.
     static HOVER_CHROME_SURFACE: RefCell<Option<DibSurface>> = const { RefCell::new(None) };
-    /// What the strip's layered surface was last painted from, so an animated hover's frame
-    /// cadence does not re-measure and re-draw the title sixty times a second.
+    /// Snapshot of the strip's last paint inputs; `sync` repaints only when they differ or the
+    /// strip is hidden, so an animated hover does not re-measure its chrome every frame.
     static HOVER_CHROME_PAINTED: RefCell<Option<HoverChromePainted>> = const { RefCell::new(None) };
-    /// The info panel's columns layout and what it was measured from, so an animated hover does
-    /// not re-measure every line of its panel on every frame cadence.
+    /// Single-slot cache of `(InfoPanelLayoutKey, InfoPanelLayout)`; avoids re-measuring every
+    /// panel line per frame on an animated hover or per candidate side.
     static INFO_PANEL_LAYOUT: RefCell<Option<(InfoPanelLayoutKey, pin_chrome::InfoPanelLayout)>> =
         const { RefCell::new(None) };
-    /// The natural width of a single-line info panel and what it was measured from.
+    /// Single-slot cache of `(SingleLineWidthKey, natural width px)` for a single-line panel.
     static INFO_PANEL_SINGLE_LINE: RefCell<Option<(SingleLineWidthKey, i32)>> =
         const { RefCell::new(None) };
 }
@@ -123,8 +115,8 @@ struct SingleLineWidthKey {
     dpi: u32,
 }
 
-/// The natural width of a single-line info panel, measured once per title/facts/dpi so an
-/// animated hover does not ask GDI for it on every frame cadence.
+/// Natural single-line info-panel width (`pin_chrome::hover_bar_natural_width`), cached in one
+/// slot by `(title, detail, dpi)` so an animated hover does not ask GDI per frame.
 fn cached_single_line_width(title: &str, detail: &str, dpi: u32) -> i32 {
     let key = SingleLineWidthKey {
         title: title.to_string(),
@@ -153,10 +145,9 @@ struct InfoPanelLayoutKey {
     items: Vec<String>,
 }
 
-/// The columns panel layout for these inputs, measured the first time and kept while every
-/// input it was measured from stands: a film plays at the frame cadence and its panel has no
-/// business asking GDI for every line's width sixty times a second. The layout planner asks
-/// this for each candidate side as well, so one hover measures a side's panel once.
+/// Columns info-panel layout, cached in one slot (`InfoPanelLayoutKey`: requested_width, dpi,
+/// columns, title, items) so a playing hover does not ask GDI per frame and repeated candidate-
+/// side measurements hit the cache. `requested_width == 0` = natural width; `> 0` = wrap px.
 pub(super) fn cached_info_panel_layout_for(
     requested_width: i32,
     dpi: u32,
@@ -184,7 +175,7 @@ pub(super) fn cached_info_panel_layout_for(
     })
 }
 
-/// The columns panel layout for this hover at this width.
+/// Columns info-panel layout for `state` at `requested_width`/`columns`.
 fn cached_info_panel_layout(
     requested_width: i32,
     state: &HoverChromeState,
@@ -296,14 +287,12 @@ impl HoverChromePainted {
     }
 }
 
-/// The height a hover preview's chrome bar occupies at a display's scale: the same strip height
-/// a pinned window's caption takes (see `pinned_caption_height`).
+/// Height in px of the hover chrome bar at `dpi` (`pinned_caption_height(dpi, None)`, min 1).
 pub(super) fn bar_height(dpi: u32) -> i32 {
     pinned_caption_height(dpi, None).max(1)
 }
 
-/// Take the hover's chrome down and forget the file it said, called when a hover is going away
-/// or a pin takes the screen.
+/// Clear `INFO_PANEL_HANDOVER`, forget the captured `HoverChromeState`, and hide the strip.
 pub(super) fn clear() {
     INFO_PANEL_HANDOVER.store(false, Ordering::SeqCst);
     if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
@@ -312,14 +301,14 @@ pub(super) fn clear() {
     unsafe { hide_strip() };
 }
 
-/// Whether a hover chrome style is an `Info Panel` the pin keeps in Pin Mode (`persist` is
-/// `Information -> Info Panel -> Persist in Pin Mode` and `bar` the configured chrome bar).
+/// Whether `style` is an `Info Panel` the pin keeps in Pin Mode: `style == InfoPanel`,
+/// `persist` = `Information -> Info Panel -> Persist in Pin Mode`, `bar` = configured chrome bar
+/// (must also be `InfoPanel`; the tray row sets it).
 fn is_persisted_info_panel(style: HoverChromeBar, persist: bool, bar: HoverChromeBar) -> bool {
     style == HoverChromeBar::InfoPanel && persist && bar == HoverChromeBar::InfoPanel
 }
 
-/// Whether a hover `Info Panel` is the panel the pin keeps in Pin Mode, so the strip on screen is
-/// the same panel the pin's own persistent popup is about to show in its place.
+/// Whether the captured hover panel is one the pin keeps in Pin Mode (`is_persisted_info_panel`).
 fn pin_keeps_this_info_panel(state: &HoverChromeState) -> bool {
     CONFIG.lock().ok().is_some_and(|config| {
         is_persisted_info_panel(
@@ -330,7 +319,7 @@ fn pin_keeps_this_info_panel(state: &HoverChromeState) -> bool {
     })
 }
 
-/// Whether the strip window is on screen right now.
+/// Whether `HOVER_CHROME_HWND` names a live, visible window.
 fn strip_is_on_screen() -> bool {
     let raw = HOVER_CHROME_HWND.load(Ordering::SeqCst);
     if raw == 0 {
@@ -342,14 +331,11 @@ fn strip_is_on_screen() -> bool {
     }
 }
 
-/// Hand the hover's `Info Panel` over to the pin being taken up: keep the strip on screen as the
-/// stand-in for the pin's own persistent panel rather than taking it down before that panel is
-/// painted, and take it down as usual when the hover has no panel the pin keeps.
-///
-/// **A strip hidden before the pin's panel is up is the desktop showing through the panel's
-/// place for as long as the take-up and the pin's first paint take.** The pin's own panel is
-/// shown in the same turn (see `pin_info_panel::sync` and `finish_handover`), so the strip can
-/// stand in until then without either panel leaving a hole.
+/// Hand a persisted hover `Info Panel` over to the pin being taken up.
+/// CONTRACT: persisted panel (`pin_keeps_this_info_panel`) + `strip_is_on_screen()` -> set
+/// `INFO_PANEL_HANDOVER` and keep the strip as a stand-in; else `clear()`.
+/// WHY: avoids the desktop showing through the panel's place until `pin_info_panel::sync` has
+/// shown the pin's own panel and calls `finish_handover`.
 pub(super) fn hand_over_to_pin() {
     let handover = HOVER_CHROME_STATE
         .lock()
@@ -362,8 +348,8 @@ pub(super) fn hand_over_to_pin() {
     clear();
 }
 
-/// Whether a pending handover keeps the hover's strip on screen: the hover panel is still the one
-/// the pin keeps, and a pin is up or being taken up for its own panel to arrive beside.
+/// Whether a pending handover keeps the hover strip on screen: `pending && still_wanted &&
+/// pin_up_or_taking_up` (hover panel still persisted; a pin is up or being taken up).
 fn handover_waits_for_the_pin_panel(
     pending: bool,
     still_wanted: bool,
@@ -372,15 +358,14 @@ fn handover_waits_for_the_pin_panel(
     pending && still_wanted && pin_up_or_taking_up
 }
 
-/// The pin's own persistent `Info Panel` is on screen: let the hover's stand-in go.
+/// Pin's own persistent panel is on screen: release the hover stand-in (`INFO_PANEL_HANDOVER` -> `clear()`).
 pub(super) fn finish_handover() {
     if INFO_PANEL_HANDOVER.swap(false, Ordering::SeqCst) {
         clear();
     }
 }
 
-/// Take the hover's chrome down with the hover, except while the strip is standing in for a pin's
-/// own panel that is still on its way (see `hand_over_to_pin`).
+/// Hide hover chrome with the hover; skipped while `INFO_PANEL_HANDOVER` holds the stand-in.
 pub(super) fn dismiss_hover() {
     if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
         return;
@@ -388,9 +373,9 @@ pub(super) fn dismiss_hover() {
     clear();
 }
 
-/// Hide the strip from a thread that does not own it — the Explorer hook's `hide_preview` runs
-/// on its own thread and posts the preview window's hide; the strip's hide is posted the same
-/// way so it never blocks that thread.
+/// Hide the strip from a non-owner thread (`src/ui/preview_window/requests.rs::show_preview` ->
+/// `hide_hover_chrome` on the hook thread): clears state and posts `ShowWindowAsync(SW_HIDE)`;
+/// skipped during `INFO_PANEL_HANDOVER`.
 pub(super) fn hide_from_any_thread() {
     if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
         return;
@@ -404,10 +389,13 @@ pub(super) fn hide_from_any_thread() {
     }
 }
 
-/// Capture what this hover's chrome says before the load begins. Called on the preview loop
-/// where the hover's `HoverFacts` are in hand, so the strip never opens a file on the paint path.
-/// Answers the info panel's own context when the hover wears one, which the layout reserves room
-/// for and a pending load keeps to place the panel again as the pointer moves.
+/// Capture this hover's chrome inputs into `HOVER_CHROME_STATE`; returns the `InfoPanel`
+/// layout context when the hover wears one.
+/// CONTRACT: `None` style stores empty detail/items; `InfoPanel` stores `info_panel_facts_in`
+/// (items + joined detail); other styles store `detail_in_hover` only; transparency clamped
+/// `<= 100`. Called on the preview loop (`src/ui/preview_window/event_loop.rs::run_preview_window`)
+/// so `sync` paints from state; the context lets a pending load re-run `apply_info_panel_layout`
+/// (`src/ui/preview_window/load_dispatch.rs::PendingLoad::follow_pointer`).
 pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<HoverInfoPanelContext> {
     INFO_PANEL_HANDOVER.store(false, Ordering::SeqCst);
     let title = path
@@ -452,11 +440,12 @@ pub(super) fn prepare(path: &Path, hover: &HoverFacts, dpi: u32) -> Option<Hover
     context
 }
 
-/// Fit a hover's planned layout around the opaque chrome bar: the bar takes the top `bar_height`
-/// rows of the same box and the media is scaled to the width and height left beneath it, centred
-/// horizontally and moved down by the bar's height. The preview therefore never grows past the
-/// box it had and its pixels are the ones the bar reduces, rather than overlapping the media the
-/// way `ChromeBarTransparent` does.
+/// Fit a planned layout around the opaque `ChromeBar`: reserve the top `bar_height(dpi)` rows
+/// and scale the preview into the rest.
+/// CONTRACT: no-op unless `style == ChromeBar`, `preview_w > 0`, `preview_h > bar + 1`. Keeps
+/// aspect (`available_h / old_h` clamped `0..=1`), never grows, centres horizontally, moves
+/// down by `bar`, shrinks `max_width`/`max_height` to `media_w`/`media_h`. Other styles
+/// (including `ChromeBarTransparent`, which overlaps the preview) return `layout` unchanged.
 pub(super) fn apply_bar_layout(
     layout: PreviewLayout,
     style: HoverChromeBar,
@@ -485,20 +474,20 @@ pub(super) fn apply_bar_layout(
     }
 }
 
-/// A candidate placement of the info panel: the preview box it leaves and the panel's own box.
+/// Candidate panel placement: preview box left after reserving the panel strip + panel's box.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(test), allow(dead_code))]
 struct InfoPanelCandidate {
     side: InfoPanelSide,
-    /// The arrangement the panel was laid out in for this side, which can be fewer columns than
-    /// configured when the side border had no room for them.
+    /// Panel arrangement actually used on this side; fewer columns than configured on a fixed
+    /// vertical side whose border was too narrow (`plan_fixed_vertical_info_panel_side`).
     mode: InfoPanelMode,
     layout: PreviewLayout,
     panel_x: i32,
     panel_y: i32,
     panel_w: i32,
     panel_h: i32,
-    /// Whether the preview kept the exact size and place it had before the panel was reserved.
+    /// True when preview size/position equal `base`; beats everything in `better_than`.
     preserved: bool,
 }
 
@@ -507,8 +496,7 @@ impl InfoPanelCandidate {
         self.layout.preview_w as i64 * self.layout.preview_h as i64
     }
 
-    /// Whether this side's panel orientation matches the preview's own shape: a portrait
-    /// preview leaves its room to the sides, a landscape one above and below.
+    /// Shape match: portrait/square (`preview_h >= preview_w`) prefers Left/Right, landscape Top/Bottom.
     fn matches_aspect(&self, base: PreviewLayout) -> bool {
         let portrait = base.preview_h >= base.preview_w;
         if portrait {
@@ -518,10 +506,8 @@ impl InfoPanelCandidate {
         }
     }
 
-    /// A candidate is better when it leaves the preview where it was; then when it leaves it
-    /// more pixels; ties go to the orientation that suits the preview's shape, then to the outer
-    /// side (`Right` over `Left`, `Bottom` over `Top`) so a preview with room on both sides keeps
-    /// the panel on the right/bottom.
+    /// Better candidate order (tuple compare): `preserved`, preview `area`, `matches_aspect`,
+    /// then `side.rank()` (outer side first: `Right` > `Left`, `Bottom` > `Top`).
     fn better_than(&self, other: &Self, base: PreviewLayout) -> bool {
         (
             self.preserved,
@@ -537,6 +523,7 @@ impl InfoPanelCandidate {
     }
 }
 
+/// Clamp to `low..=high`; returns `low` if `high < low` (unlike `i32::clamp`, which panics).
 pub(super) fn clamp_axis(value: i32, low: i32, high: i32) -> i32 {
     if high < low {
         low
@@ -545,7 +532,7 @@ pub(super) fn clamp_axis(value: i32, low: i32, high: i32) -> i32 {
     }
 }
 
-/// The box left for the preview once the panel's strip is taken off `side` of the display.
+/// Display box left for the preview after the panel's strip is taken off `side`.
 fn available_box(
     bounds: ScreenBounds,
     side: InfoPanelSide,
@@ -572,8 +559,7 @@ fn available_box(
     }
 }
 
-/// The arrangement `side` uses from the configuration: the horizontal (top/bottom) side reads
-/// the horizontal setting and the vertical (left/right) side the vertical one.
+/// Configured mode for `side`: `Top`/`Bottom` read `style.horizontal`, `Left`/`Right` `style.vertical`.
 pub(super) fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) -> InfoPanelMode {
     if side.horizontal() {
         context.style.horizontal
@@ -582,7 +568,7 @@ pub(super) fn side_mode(side: InfoPanelSide, context: &HoverInfoPanelContext) ->
     }
 }
 
-/// The mode with `columns` columns, for a panel narrowed from its configured column count.
+/// Mode for `columns`, clamped to 1..=5 (`0` -> `OneColumn`, `> 5` -> `FiveColumns`).
 pub(super) fn mode_with_columns(columns: usize) -> InfoPanelMode {
     match columns.clamp(1, 5) {
         1 => InfoPanelMode::OneColumn,
@@ -593,8 +579,8 @@ pub(super) fn mode_with_columns(columns: usize) -> InfoPanelMode {
     }
 }
 
-/// The panel's size on `side` for a preview `preview_w` wide: the horizontal (top/bottom) panel
-/// spans the preview's width, the vertical (left/right) one takes its natural width.
+/// Panel `(width, height)` in px on `side` at its configured mode: horizontal panels span
+/// `preview_w`; vertical columns use natural width, vertical single-line clamps to `max_width`.
 fn info_panel_size(
     side: InfoPanelSide,
     preview_w: i32,
@@ -610,8 +596,10 @@ fn info_panel_size(
     )
 }
 
-/// The panel's size on `side` for a preview `preview_w` wide at an explicit `mode`, which the
-/// fixed vertical sides narrow from the configured column count to fit beside the preview.
+/// Panel `(width, height)` in px on `side` at explicit `mode`.
+/// CONTRACT: columns mode requests wrap width `preview_w.max(1)` horizontally and `0` (natural
+/// width) vertically; single-line is `(preview_w.max(1), bar_height)` horizontally and
+/// `(min(natural, max_width.max(1)), bar_height)` vertically; both dimensions `>= 1`.
 pub(super) fn info_panel_size_for_mode(
     side: InfoPanelSide,
     preview_w: i32,
@@ -646,9 +634,8 @@ pub(super) fn info_panel_size_for_mode(
     }
 }
 
-/// Plan one side: fit the preview into the room left beside the panel's strip (never enlarging
-/// it, keeping its aspect and as much of its place on the display as fits), and set the panel
-/// against the preview's edge on that side.
+/// Plan one side: keep the preview in place if possible, else scale it down (never up) into
+/// the room left after the panel strip, clamp inside the available box, set panel beside it.
 fn plan_info_panel_side(
     base: PreviewLayout,
     bounds: ScreenBounds,
@@ -659,9 +646,8 @@ fn plan_info_panel_side(
     let base_h = base.preview_h.max(1) as i32;
     let max_width = bounds.width().max(1);
     let mut preview_w = base_w;
-    // A horizontal panel spans the preview's width, so shrinking the preview can re-wrap the
-    // panel and change its height. Three passes settle that; the final pass below measures the
-    // panel at the settled width.
+    // Horizontal panel width = preview width, so shrinking the preview re-wraps the panel;
+    // three passes settle width/height, then the final measure below uses the settled width.
     for _ in 0..3 {
         let (panel_w, panel_h) = info_panel_size(side, preview_w, max_width, context);
         let avail = available_box(bounds, side, panel_w, panel_h);
@@ -734,14 +720,13 @@ fn plan_info_panel_side(
     }
 }
 
-/// Plan a fixed vertical side (`Left` or `Right`). The border on that side may not leave room
-/// for the configured panel beside the preview: when it does not, the configured column mode is
-/// narrowed one column at a time (down to a single column) until the panel fits beside the
-/// preview without the preview having to give up its place — a preview pushed off its own place
-/// there can land over the pointer and make a hover blink between shown and hidden. If even a
-/// single column (or the single line, which has no columns to narrow) does not fit, the preview
-/// is made smaller while keeping the edge away from the panel where it was, so the panel fits on
-/// the border and the preview stays a subset of the box it was planned in.
+/// Plan a fixed vertical side (`Left`/`Right`): narrow columns or shrink the preview to fit.
+/// CONTRACT: `border_space` = room between preview's outer edge and display border. Fits
+/// configured panel -> unchanged. Column modes narrow configured..=1 until `border_space >=
+/// panel_w`. If still too wide, shrink preview from its panel-side edge (Right keeps `pos_x`,
+/// Left keeps right edge), scaling height; if `max_preview_w < 1`, collapse to 1x1 hard against
+/// the panel at the display edge. `preserved` false when size or place changed.
+/// WHY: a preview pushed off its planned place can land over the pointer and blink.
 fn plan_fixed_vertical_info_panel_side(
     base: PreviewLayout,
     bounds: ScreenBounds,
@@ -798,10 +783,8 @@ fn plan_fixed_vertical_info_panel_side(
             };
             (preview_w, preview_h, pos_x, base.pos_y)
         } else {
-            // The preview starts so close to the border that not even a sliver fits beside it
-            // where it stood: shrink it to a single pixel and set it hard against the panel, so
-            // the panel still lands inside the display and beside the preview rather than over
-            // it.
+            // Not even a sliver fits where the preview stood: 1x1 hard against the panel at the
+            // display edge keeps the panel on-display beside it.
             let preview_w = 1;
             let pos_x = match side {
                 InfoPanelSide::Left => bounds.left + panel_w,
@@ -844,9 +827,10 @@ fn plan_fixed_vertical_info_panel_side(
     }
 }
 
-/// The side the info panel takes for this preview box: the configured one, or for `Best` the
-/// candidate leaving the preview the most pixels (ties to the orientation that suits the
-/// preview's shape, then to the outer side).
+/// Pick the panel side: configured, or for `Best` the best candidate by `better_than`
+/// (preserved, area, aspect match, outer rank). Fixed `Top`/`Bottom` use `plan_info_panel_side`;
+/// fixed `Left`/`Right` use `plan_fixed_vertical_info_panel_side`; `Best` uses the former for
+/// all four sides.
 fn resolve_info_panel(
     base: PreviewLayout,
     bounds: ScreenBounds,
@@ -881,11 +865,10 @@ fn resolve_info_panel(
     best
 }
 
-/// Reserve the info panel's room in a hover's planned layout: the preview is fitted into the
-/// room left beside the panel's strip, so the panel never covers the file's pixels and the
-/// preview keeps as much of the display as the chosen side leaves it. A hover that wears no
-/// panel is left as it was. The resolved side is remembered for `sync`, which paints the panel
-/// against the preview that actually landed.
+/// Reserve the info panel's room in a hover's planned layout; returns the preview box, does
+/// not paint. `panel` `None` -> unchanged. Stores chosen side/mode on `HOVER_CHROME_STATE`
+/// when its style is `InfoPanel` and title/items/dpi match the context (`sync` paints against
+/// those); mismatch leaves stored side/mode untouched.
 pub(super) fn apply_info_panel_layout(
     layout: PreviewLayout,
     bounds: ScreenBounds,
@@ -910,15 +893,20 @@ pub(super) fn apply_info_panel_layout(
     candidate.layout
 }
 
-/// Whether a preview layout was adjusted for the opaque bar, which is what makes the loader
-/// target the adjusted media box directly rather than re-applying its scale share to the room.
+/// Whether `style` is the opaque bar (`ChromeBar`): `src/ui/preview_window/layout.rs::hover_load_target`
+/// then gives the loader the adjusted media box with `PreviewScale::FitToScreen` instead of re-scaling.
 pub(super) fn is_opaque_bar(style: HoverChromeBar) -> bool {
     style == HoverChromeBar::ChromeBar
 }
 
-/// Paint and place the hover's chrome over whatever window the hover is showing in. Called
-/// once per preview loop tick after the windows have been placed; a hidden or pinned preview
-/// leaves nothing of the strip on screen.
+/// Paint and place the hover's chrome strip over the window the hover shows in.
+/// ORDER: once per preview-loop tick near the end of `src/ui/preview_window/event_loop.rs::run_preview_window`.
+/// Returns after hiding/clearing when pinned, `pin_window::pin_take_up_in_flight`,
+/// `custom_preview::has_live_preview`, no state, `None` style, no `visible_media_rect`, media
+/// `<= 1px`, `opacity == 0`, no `ChromePalette::current()`, or no strip. Repaints only when
+/// `HoverChromePainted` differs or the strip is hidden, then re-asserts `HWND_TOPMOST`. While
+/// `INFO_PANEL_HANDOVER`, keeps the strip only if `handover_waits_for_the_pin_panel`; else
+/// `clear()`.
 pub(super) unsafe fn sync() {
     if pinned() || pin_window::pin_take_up_in_flight() || custom_preview::has_live_preview() {
         if INFO_PANEL_HANDOVER.load(Ordering::SeqCst) {
@@ -931,8 +919,8 @@ pub(super) unsafe fn sync() {
                 still_wanted,
                 pinned() || pin_window::pin_take_up_in_flight(),
             ) {
-                // The hover's panel stands in until the pin's own panel is painted and shown;
-                // hiding it now is the desktop showing through the panel's place.
+                // Stand-in panel stays until the pin's own panel is shown; hiding now
+                // would show desktop through the panel's place.
                 return;
             }
             clear();
@@ -979,6 +967,7 @@ pub(super) unsafe fn sync() {
         ),
         HoverChromeBar::ChromeBarTransparent => {
             let transparent = state.transparency.min(100);
+            // UNIT: opacity 0..=255; transparency 0 -> 255, 100 -> 0 (later hidden).
             let opacity = (((100 - transparent) * 255 + 50) / 100).min(255) as u8;
             (media_w.max(1), bar_h.max(1), media_x, media_y, opacity)
         }
@@ -990,6 +979,8 @@ pub(super) unsafe fn sync() {
                 style: state.info_panel,
                 dpi: state.dpi,
             };
+            // Fallback when the layout pass stored no side/mode: resolve from the media rect
+            // and configured mode.
             let side = state.panel_side.unwrap_or_else(|| {
                 let media = PreviewLayout {
                     pos_x: media_x,
@@ -1108,6 +1099,8 @@ pub(super) unsafe fn sync() {
                     opacity,
                 );
             }
+            // SAFETY: both slices are `width_u * height_u * 4` bytes: `surface` has those dims
+            // (recreated when it does not) and `bits` comes from `ensure_layered_surface` for them.
             let source =
                 unsafe { std::slice::from_raw_parts(pin_chrome::surface_pixels(surface), length) };
             let target = unsafe { std::slice::from_raw_parts_mut(bits, length) };
@@ -1152,9 +1145,8 @@ pub(super) unsafe fn sync() {
         });
     }
 
-    // Kept above the media on every tick: the hover film host is a topmost window of its own and
-    // the browser is raised by its process, so the strip reasserts its band rather than trusting
-    // the order of a show that happened once.
+    // Topmost re-asserted every tick: the hover film host is its own topmost window and the
+    // browser is raised by its process, so do not trust the order of a one-time show.
     let _ = SetWindowPos(
         strip,
         HWND_TOPMOST,
@@ -1169,7 +1161,7 @@ pub(super) unsafe fn sync() {
     }
 }
 
-/// Hide the strip and forget what it was painted with, so the next hover paints afresh.
+/// Hide the strip and clear `HOVER_CHROME_PAINTED` so the next hover paints afresh.
 unsafe fn hide_strip() {
     HOVER_CHROME_PAINTED.with(|cell| {
         *cell.borrow_mut() = None;
@@ -1184,9 +1176,11 @@ unsafe fn hide_strip() {
     }
 }
 
-/// The client box of the window the hover is actually showing in, if anything of the hover is on
-/// screen: the hover film host when it is drawing, the browser window when a page runs, or the
-/// layered preview window itself for every kind this app paints.
+/// Client box `(x, y, width, height)` in screen px of the window the hover is showing in.
+/// ORDER: hover film host, then webview host (`showing_hwnd` + `showing_path`), then
+/// `PREVIEW_HWND`; each must be live, visible and non-empty.
+/// GOTCHA: preview-window branch returns `None` when `CURRENT_MEDIA` has no entry or its kind
+/// is `Loading`/`Unplayable` (`sync` then hides the strip).
 unsafe fn visible_media_rect() -> Option<(i32, i32, i32, i32)> {
     if let Some(host) = hover_film_host::hover_film_host() {
         if IsWindow(host).as_bool() && IsWindowVisible(host).as_bool() {
@@ -1208,6 +1202,8 @@ unsafe fn visible_media_rect() -> Option<(i32, i32, i32, i32)> {
     if raw != 0 {
         let hwnd = HWND(raw as *mut _);
         if IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+            // No `CURRENT_MEDIA` entry (lock OK, slot None) or a Loading/Unplayable kind means
+            // no media pixels to sit on: `?`/branch returns None and `sync` hides the strip.
             let loading = CURRENT_MEDIA
                 .lock()
                 .ok()
@@ -1228,7 +1224,7 @@ unsafe fn visible_media_rect() -> Option<(i32, i32, i32, i32)> {
     None
 }
 
-/// A window's client area in screen coordinates, which is the box the hover's pixels occupy.
+/// Client area `(x, y, width, height)` in screen px; `None` if `GetClientRect` fails or is empty.
 unsafe fn client_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rect = RECT::default();
     GetClientRect(hwnd, &mut rect).ok()?;
@@ -1251,7 +1247,10 @@ unsafe extern "system" fn hover_chrome_proc(
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
 
-/// The strip window, made the first time a hover needs one and kept for the process's life.
+/// Layered strip window `RustHoverPreviewHoverChrome`, created on first need and reused while
+/// `IsWindow` holds; class registered once.
+/// GOTCHA: `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW |
+/// WS_EX_TOPMOST`: click-through, non-activating, out of taskbar/Alt+Tab, kept topmost.
 unsafe fn ensure_strip() -> Option<HWND> {
     let raw = HOVER_CHROME_HWND.load(Ordering::SeqCst);
     if raw != 0 {
@@ -1294,8 +1293,9 @@ unsafe fn ensure_strip() -> Option<HWND> {
     Some(hwnd)
 }
 
-/// Give back the GDI surface the bar's text is painted on once nothing of the app's is on
-/// screen (see `release_idle_surfaces`).
+/// Drop the hover chrome's cached state once nothing of the app is on screen (see
+/// `release_idle_surfaces`): surface, painted snapshot, info-panel layout and single-line
+/// width caches. `try_borrow_mut` skips a borrowed cell.
 pub(super) fn release_surface() {
     HOVER_CHROME_SURFACE.with(|cell| {
         if let Ok(mut held) = cell.try_borrow_mut() {
@@ -1391,8 +1391,7 @@ mod tests {
         }
     }
 
-    /// A portrait preview that already fills the display's height leaves its room to the sides,
-    /// and with room on both sides the panel takes the right one.
+    /// Portrait preview filling display height: room on both sides puts the panel Right.
     #[test]
     fn best_position_puts_a_vertical_previews_panel_on_the_right_when_there_is_room() {
         use crate::config::config::InfoPanelMode;
@@ -1415,8 +1414,7 @@ mod tests {
         assert!(candidate.panel_y + candidate.panel_h <= 1080);
     }
 
-    /// When the preview already stands on the right with no room past it, the panel takes the
-    /// left side rather than pushing the preview off the place its position algorithm gave it.
+    /// Preview already at the right edge: Best falls back to Left instead of moving preview.
     #[test]
     fn best_position_falls_back_to_the_left_when_the_right_has_no_room() {
         use crate::config::config::InfoPanelMode;
@@ -1436,8 +1434,7 @@ mod tests {
         assert!(candidate.panel_x >= 0);
     }
 
-    /// A landscape preview spanning the display's width leaves its room above and below, and
-    /// the panel takes the bottom one.
+    /// Landscape preview spanning display width: room above/below puts the panel Bottom.
     #[test]
     fn best_position_puts_a_landscape_previews_panel_below_when_there_is_room() {
         use crate::config::config::InfoPanelMode;
@@ -1456,7 +1453,7 @@ mod tests {
         assert!(candidate.panel_y + candidate.panel_h <= 1080);
     }
 
-    /// The four fixed positions name their side outright.
+    /// Fixed Top/Bottom/Left/Right positions name their side and preserve the preview.
     #[test]
     fn a_fixed_position_places_the_panel_on_the_side_it_names() {
         use crate::config::config::InfoPanelMode;
@@ -1497,9 +1494,8 @@ mod tests {
             .max(1)
     }
 
-    /// A fixed side with no room beside the preview for its configured columns narrows the
-    /// columns until the panel fits, leaving the preview where the pointer placement put it
-    /// rather than pushing it onto the pointer.
+    /// Fixed vertical side too narrow for configured columns narrows columns until it fits,
+    /// leaving the preview at its pointer-placed position.
     #[test]
     fn a_fixed_vertical_panel_narrows_its_columns_to_fit_the_border() {
         for position in [InfoPanelPosition::Right, InfoPanelPosition::Left] {
@@ -1543,9 +1539,8 @@ mod tests {
         }
     }
 
-    /// Even one column can be wider than the border beside a preview, so the preview itself is
-    /// made smaller — keeping the edge away from the panel where it stood — until the panel
-    /// fits, rather than moving the preview across the pointer.
+    /// Even one column can exceed the border: the preview shrinks from its panel-side edge
+    /// until the panel fits rather than moving across the pointer.
     #[test]
     fn a_fixed_vertical_panel_shrinks_the_preview_when_one_column_still_does_not_fit() {
         for position in [InfoPanelPosition::Right, InfoPanelPosition::Left] {
@@ -1603,8 +1598,8 @@ mod tests {
         }
     }
 
-    /// The single line has no columns to narrow, so a border too narrow for it takes the same
-    /// preview shrink directly.
+    /// Single-line vertical panel has no columns to narrow; a too-narrow border shrinks the
+    /// preview directly.
     #[test]
     fn a_fixed_single_line_vertical_panel_shrinks_the_preview_to_fit_the_border() {
         let mut context = panel_context(
@@ -1626,9 +1621,9 @@ mod tests {
         assert!(candidate.panel_x + candidate.panel_w <= 1920);
     }
 
-    /// The bug these narrowings fix: a preview planned to the right of the cursor on the right
-    /// border, or the left border's mirror, must not be pushed across the cursor by the panel's
-    /// reservation — that preview is dismissed on touch and re-shown forever.
+    /// Regression: a preview planned right of the cursor at the right border (or mirror at
+    /// left) must not be pushed over the cursor by panel reservation (would dismiss/re-show
+    /// forever).
     #[test]
     fn a_fixed_vertical_panel_never_pushes_the_preview_over_the_cursor() {
         use crate::config::config::PreviewScale;
@@ -1684,8 +1679,8 @@ mod tests {
         }
     }
 
-    /// A preview filling the display has no room beside the panel without giving some up, so
-    /// the panel's strip is reserved and the preview is scaled into what is left.
+    /// Preview filling the display: the panel strip is reserved and the preview scales into
+    /// what remains instead of overlapping the panel.
     #[test]
     fn a_preview_filling_the_display_gives_room_to_the_panel_rather_than_overlapping_it() {
         use crate::config::config::InfoPanelMode;
@@ -1708,7 +1703,7 @@ mod tests {
         assert!(candidate.panel_y + candidate.panel_h <= 1080);
     }
 
-    /// A hover wearing no info panel is left alone by the layout step.
+    /// No info panel context: `apply_info_panel_layout` returns the layout unchanged.
     #[test]
     fn apply_info_panel_layout_leaves_layouts_without_a_panel_alone() {
         let base = preview(800, 0, 300, 1080);
@@ -1732,10 +1727,12 @@ mod tests {
         assert!(!is_opaque_bar(HoverChromeBar::InfoPanel));
     }
 
+    /// Serialises handover tests: they mutate process-global `HOVER_CHROME_STATE` and
+    /// `INFO_PANEL_HANDOVER`.
     static HANDOVER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Stand a hover `Info Panel`'s chrome state where a handover test can take it away, with no
-    /// strip window on screen (the state machine decides whether it would be hidden).
+    /// Stand a hover `Info Panel` chrome state for a handover test, with no strip window on
+    /// screen (the state machine decides whether it would be hidden).
     fn stand_info_panel_chrome() {
         if let Ok(mut held) = HOVER_CHROME_STATE.lock() {
             *held = Some(HoverChromeState {

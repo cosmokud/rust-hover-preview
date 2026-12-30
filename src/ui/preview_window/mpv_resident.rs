@@ -1,80 +1,73 @@
-//! The one mpv a hover's film is loaded into, kept warm between hovers.
+//! One mpv kept warm for hover films (the "resident"): begun with a hover player's argv and no
+//! file, then handed each hover's file down its JSON IPC pipe (`mpv_ipc`).
 //!
-//! **A film per hover costs a player per hover**, and a player's first frame costs what the
-//! process takes to come up: measured here, `loadfile` on a player already running puts its first
-//! frame up in 21–32 ms, where a cold spawn takes 200–400 ms. So the hover road keeps one mpv —
-//! the *resident* — begun with a hover's own argv and no file, and every hover after it is a file
-//! loaded down the pipe this app already talks to mpv on (see `mpv_ipc`).
+//! WHY: a film per hover costs a player per hover, and a player's first frame costs the spawn.
+//! Measured here: `loadfile` on a running player puts its first frame up in 21–32 ms, a cold spawn
+//! takes 200–400 ms. So the hover road keeps one mpv begun with a hover's own argv and no file, and
+//! every hover after it is a file loaded down the pipe this app already talks to mpv on.
 //!
-//! **A resident is a process a good while before it is a pipe.** mpv makes its end of the JSON IPC
-//! while it starts — measured here, 40–211 ms after the spawn — so the first hover a resident is
-//! begun for has nowhere to write its `loadfile` yet. That hover waits `PIPE_UP_WAIT` for the pipe
-//! and is served the moment it is there; where it is not there in time, the resident is left
-//! standing by rather than ended, so the next hover finds a pipe that is long open and is served
-//! down it (see `serve`).
+//! GOTCHA: a resident is a process a good while before it is a pipe. mpv creates its end of the
+//! JSON IPC 40–211 ms after spawn (measured here), so the first hover of a fresh resident has
+//! nowhere to write its `loadfile` yet. That hover waits `PIPE_UP_WAIT` for the pipe; if the pipe is
+//! not there in time the resident is left standing by rather than ended, so the next hover finds a
+//! long-open pipe and is served down it (`serve`, `mpv_ipc::deliver_within`).
 //!
-//! **Only the hover road.** A pin's player is begun by `pin_playback` and `pin_install` exactly as
-//! it always was, and FFmpeg's player and the media engine are untouched: what a hover is saved is
-//! the wait a hover was paying.
+//! Only the hover road: a pin's player is begun by `pin_playback` and `pin_install` as before, and
+//! FFmpeg's player and the media engine are untouched.
 //!
-//! **The resident's own window is never seen and never takes the keyboard.** It is begun at
-//! `-32000,-32000,1x1` — off every display — with the launch's `--focus-on*` switch where this
-//! build has one, and it is noted as a hover about to show before mpv puts the window up, so the
-//! monitor's eager pass gives it `WS_EX_NOACTIVATE` first (see
-//! `ffplay_window::note_a_player_about_to_show`). Its size is not what the film is drawn at: every
-//! hover that shows it places or thumbnails it at the box it belongs in, which is a window resize
-//! mpv answers like any other.
+//! The resident's window is never on screen at its parked size and never takes the keyboard: begun
+//! at `-32000,-32000,1x1` with `--force-window=yes`, off every display, with the launch's
+//! `--focus-on*` switch where the build has one, and noted as a hover about to show before mpv shows
+//! it so the monitor's eager pass gives it `WS_EX_NOACTIVATE`
+//! (`ffplay_window::note_a_player_about_to_show`). A hover that shows it places it (over the
+//! preview) or thumbnails it (in the hover host) at the hover's box, a resize mpv answers like any
+//! other; `serve` sizes the window to the placement's box before handing the file over.
 //!
-//! **What ends a hover does not end the resident.** `stop_video_playback` stops the film on it
-//! (mpv goes idle with its window still up) rather than killing it, and every other pid — a pin's,
-//! FFmpeg's — is killed exactly as before (see `video_playback::kill_player_process`, which is the
-//! one place that rule lives). What ends the resident is the `MPV TTL` setting (`video_engine_idle`,
-//! an `EngineIdle`): `Away` keeps it while the user is at the keyboard, a number of seconds keeps it
-//! that long after its last hover, `Indefinitely` never lets it go and `0` lets it go the moment the
-//! hover ends. A resident that is showing a hover, or that a pin has taken over, is never reaped.
+//! What ends a hover does not end the resident: `video_playback::kill_player_process` asks
+//! `finish(pid)`, which sends `stop` (mpv goes idle, window up) instead of killing; every other pid
+//! (a pin's, FFmpeg's) is killed as before. What ends the resident is `MPV TTL` (`video_engine_idle`,
+//! an `EngineIdle`): `Away` (default) when the run is away or the resident has stood by for
+//! `afk_timer_seconds` (`app::afk::engine_is_idle`); `Seconds(n)` after n standby seconds (`0`,
+//! `Never (0 seconds)`, at once); `Indefinite` never. A serving resident, or one a pin took over, is
+//! never reaped.
 //!
-//! **A pin that takes a hover's player takes the resident with it, and it is not this app's from
-//! there.** The player a pin adopts *is* the resident (same process), so its record here is cleared
-//! at the take-over and the next hover film begins a fresh resident lazily when no pin stands (see
-//! `a_pin_took_it_over` and `serve`).
+//! A pin that takes a hover's player takes the resident with it: the adopted player is the resident
+//! (same process), so its record here is dropped at take-over (`a_pin_took_it_over`) and the next
+//! hover film begins a fresh resident lazily once no pin stands (`serve`).
 
 use super::pin_trace::note_pin_trace;
 use super::*;
 use crate::config::config::EngineIdle;
 
-/// Where the resident's window is parked: off every display, at the smallest window there is, so
-/// that nothing of it is ever on the screen before a hover places it (see the module note).
+/// Window park position and side for the resident before a hover places it: off every display, at
+/// the smallest window there is (see the module doc).
 const PARKED_AT: (i32, i32) = (-32000, -32000);
 const PARKED_SIZE: i32 = 1;
 
-/// How long a resident that has just been begun is waited on for its pipe to be there.
+/// How long a resident just begun is waited on for its pipe (`mpv_ipc::load_file_within`).
 ///
-/// **The process is not the pipe.** On this machine with mpv 0.41.0 the pipe appears 40 ms after
-/// the spawn with the file cache warm and 211 ms after it on a first run, and a `loadfile` offered
-/// before that is answered `ERROR_FILE_NOT_FOUND` at once — which was every first hover of every
-/// resident, since a resident is begun idle and the first line it is ever sent is a file. So the
-/// first hover of a resident waits this long for somewhere to write: long enough to catch a
-/// warm-cache start several times over, and short enough that it is well under the cold launch a
-/// hover falls back to, so even a miss costs less than the player it then takes (see `serve` and
-/// `mpv_ipc::deliver_within`).
+/// GOTCHA: the process is not the pipe. Measured here with mpv 0.41.0: the pipe appears 40 ms after
+/// spawn (warm cache) to 211 ms (first run), and a `loadfile` offered before that fails with
+/// `ERROR_FILE_NOT_FOUND` at once (`mpv_ipc::deliver_within` retries until this deadline) — every
+/// first hover of a fresh resident used to hit that. 120 ms catches a warm-cache start several times
+/// over while staying well under the 200–400 ms cold launch a hover falls back to (`serve`).
 pub(super) const PIPE_UP_WAIT: Duration = Duration::from_millis(120);
 
-/// How long the resident is given to say the file it was handed is open, and how often it is asked.
+/// How long the resident is given to report a decoded frame (`video-params`) of the file handed to
+/// it, and how often `await_the_file` polls.
 ///
-/// The answer arrives in 21–32 ms when it comes at all, and a player that has not said it inside
-/// half a second is one this app stops waiting for: the hover takes a cold player instead, and the
-/// resident is left standing by with its film stopped, so the next hover is served by it rather
-/// than by a player begun for that one too (see `serve`).
+/// The answer arrives in 21–32 ms when it comes at all; a player that has not answered inside 500 ms
+/// is abandoned for this hover — the hover takes a cold player, and the resident is stopped and left
+/// standing by for the next hover (`serve`).
 const FILE_LOADED_WAIT: Duration = Duration::from_millis(500);
 const FILE_LOADED_POLL: Duration = Duration::from_millis(2);
 
 /// What a resident was begun with, as far as a later hover can disagree with it.
 ///
-/// **Every field is a thing the command line names and a hover cannot change once it is running**:
-/// the program itself, the subtitle track answer (`--sid`/`--sub-auto`), the decode (`--hwdec`),
-/// the band the window is begun in rather than the thumbnail's (`--ontop`), and the mouse's own
-/// binding file. A setting changed under a standing resident is a resident begun again on the next
-/// hover (see `the_signature_still_stands`).
+/// Every field is a command-line fact a running player cannot change: `program`, subtitles
+/// (`--sid`/`--sub-auto`), decode (`--hwdec`), `behind_the_host` (`--ontop` is its negation), and
+/// the mouse-binding file `input_conf`. A setting changed under a standing resident makes the next
+/// hover end and re-begin it (`the_signature_still_stands`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct LaunchSignature {
     pub(super) program: PathBuf,
@@ -85,8 +78,8 @@ pub(super) struct LaunchSignature {
 }
 
 impl LaunchSignature {
-    /// What the settings ask for at this moment, for a hover whose picture is (or is not) a
-    /// thumbnail of the player's own window.
+    /// Snapshot of what the settings ask for now; `None` when no mpv program is installed
+    /// (`video_hw::mpv_program`). `behind_the_host`: the picture is a host's thumbnail.
     fn of_the_machine(behind_the_host: bool) -> Option<Self> {
         let chosen = CONFIG
             .lock()
@@ -103,70 +96,62 @@ impl LaunchSignature {
     }
 }
 
-/// The player this app keeps for a hover's film: the process, the pipe it is told on, what it was
-/// begun with, and how it stands — serving a hover, or standing by with the clock its TTL runs on.
+/// The kept mpv: process, pipe name, launch signature, and whether it is serving a hover
+/// (`serving`) or standing by since `idle_since` (its TTL clock).
 struct Resident {
     player: PlayerProcess,
     pipe: String,
     signature: LaunchSignature,
-    /// Whether a hover is showing on it. A resident that is serving is never reaped.
+    /// Whether a hover is showing on it; a serving resident is never reaped.
     serving: bool,
-    /// When it last stopped serving, which is when its TTL started.
+    /// When it last stopped serving (its TTL start), or `None` while serving.
     idle_since: Option<Instant>,
 }
 
-/// The one resident, or nothing while there is none.
+/// The one resident, or `None` while there is none.
 static RESIDENT: Mutex<Option<Resident>> = Mutex::new(None);
 
-/// Set once `shut_down_the_resident` has begun: a late `serve` or `tick` must not begin a new mpv
-/// behind a shutdown that has already taken its resident.
+/// Set once `shut_down_the_resident` begins: a late `serve` or `tick` must not begin a new mpv
+/// behind a shutdown that already took the resident (`serve` rechecks it under `RESIDENT`'s lock).
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Acquire)
 }
 
-/// Reset the shutdown latch for a test that stands the shutdown up and then lets it go.
+/// Test-only: clear `SHUTTING_DOWN` after a test stood a shutdown up.
 #[cfg(test)]
 pub(super) fn reset_shutting_down_for_test() {
     SHUTTING_DOWN.store(false, Ordering::SeqCst);
 }
 
-/// **A prototype's knob, and not a setting: `RHP_NO_RESIDENT`.**
+/// Prototype A/B knob, not a setting: `RHP_NO_RESIDENT`.
 ///
-/// The hover road keeps one mpv warm and hands it file after file (see the module note). This takes
-/// that whole road out of a run — every hover begins a player of its own and ends it with the hover,
-/// which is the road the app had before the resident existed — so that the one architecture can be
-/// A/B'd against the other while a fault is hunted: a film that plays with **no sound at all and no
-/// session in Windows' Volume Mixer**, intermittent and not reproducible on `v0.4.5`, the tag the
-/// resident came after. **Presence is the whole switch**, as it is for `RHP_PLAYBACK_TRACE`: the
-/// variable being there at all is the run with no resident, and whatever it holds is not read.
+/// Present (any value; presence is the whole switch, as for `RHP_PLAYBACK_TRACE`) = keep no resident:
+/// every hover begins and ends its own player, the architecture before the resident. Used to A/B
+/// while hunting a fault — a film playing with no sound and no Windows Volume Mixer session,
+/// intermittent and not reproducible on `v0.4.5` (the tag the resident came after).
 pub(super) const NO_RESIDENT_VARIABLE: &str = "RHP_NO_RESIDENT";
 
-/// Whether the hover road keeps a resident at all: on in a run unless the knob above is set, and in
-/// a test only where the test asks for it.
-///
-/// **The suite's other hover tests must keep the launch they were written for**, and one of them
-/// sharing a resident with the next is one noted player standing in for two launches — so the seam
-/// is off by default and the tests that are about the resident turn it on (see
-/// `keep_a_resident_in_a_test`). The release binary reads the machine's answer instead, and carries
-/// no part of the seam.
+/// Whether the hover road keeps a resident: in a release build unless `RHP_NO_RESIDENT` is present
+/// (`keeping_a_resident_from`); in a test build only on a thread that asked for it
+/// (`keep_a_resident_in_a_test`). The test seam is per-thread and off by default so other hover
+/// tests keep the launch they were written for (a shared resident would stand one noted player in
+/// for two launches); the release binary carries no part of it.
 #[cfg(not(test))]
 fn keeping_a_resident() -> bool {
     keeping_a_resident_from(std::env::var_os(NO_RESIDENT_VARIABLE).as_deref())
 }
 
-/// The knob's answer for one environment: a resident is kept unless the variable is there at all,
-/// which is the whole of what it says.
+/// Knob answer for one environment value: resident kept iff the variable is absent (`None`).
 pub(super) fn keeping_a_resident_from(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none()
 }
 
 #[cfg(test)]
 fn keeping_a_resident() -> bool {
-    // The thread's own answer rather than the process's: a test that keeps a resident is a test of
-    // the resident, and every other test's hover must keep the launch it was written for even while
-    // that one runs beside it.
+    // The thread's own answer, not the process's: a resident test must not change the launch any
+    // other test's hover gets while it runs beside it.
     RESIDENT_ASKED.with(|held| held.get())
 }
 
@@ -175,7 +160,8 @@ thread_local! {
     static RESIDENT_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Keep a resident in a test build, or stop doing so (see `keeping_a_resident`).
+/// Turn the resident seam on or off for this test thread; turning it off also ends any resident this
+/// thread had begun (`keeping_a_resident`).
 #[cfg(test)]
 pub(super) fn keep_a_resident_in_a_test(keep: bool) {
     RESIDENT_ASKED.with(|held| held.set(keep));
@@ -186,24 +172,22 @@ pub(super) fn keep_a_resident_in_a_test(keep: bool) {
     }
 }
 
-/// The resident that is serving a hover: the handle the launch hands on, which is the same type
-/// every other road's player is (see `video_playback::PlayerProcess`).
+/// The resident serving a hover: the `PlayerProcess` handle the launch hands on, the same type every
+/// other road's player is.
 pub(super) struct Served {
     pub(super) player: PlayerProcess,
 }
 
-/// Whether a hover may be loaded on the resident at all: a pin that stands is a picture of its own,
-/// and a film begun under it is the one it has today.
+/// Whether a hover may be loaded on the resident: only with no pin standing (`a_pin_stands` false); a
+/// pin's film is a picture of its own and a hover under it keeps the launch it has today.
 pub(super) fn the_resident_may_serve(a_pin_stands: bool) -> bool {
     !a_pin_stands
 }
 
-/// Whether this resident may be let go: only a standby one, whose TTL has run out.
-///
-/// A resident that is serving a hover is the picture on screen, and one a pin has taken over is the
-/// pin's — neither is this app's to end, however long the clock has run. The clock itself is the
-/// shared [`crate::app::afk::engine_is_idle`] one, so `Away` caps a resident's own standby time at
-/// the away timer as well as following the run.
+/// Whether a standby resident may be reaped: not `serving`, not `pin_owned`, and the shared
+/// [`crate::app::afk::engine_is_idle`] rule has expired for `idle_for`. Serving or pin-owned
+/// residents are never this app's to end, however long the clock ran; `Away` caps standby time at
+/// the away timer as well as following the run's away clock.
 pub(super) fn the_resident_may_be_reaped(
     serving: bool,
     pin_owned: bool,
@@ -213,20 +197,19 @@ pub(super) fn the_resident_may_be_reaped(
     !serving && !pin_owned && crate::app::afk::engine_is_idle(idle, idle_for)
 }
 
-/// How long the file a hover asks for is waited on: some of `PIPE_UP_WAIT` for a resident this
-/// hover is the one that began, and nothing at all for a resident that was already standing.
+/// Wait for the `loadfile` line: `Some(PIPE_UP_WAIT)` when this hover began the resident, `None` for
+/// one already standing.
 ///
-/// **A standing resident's pipe is long open**, so a line offered to it is a line mpv hears at once
-/// and waiting on it would be the wait `deliver_within` keeps for a pipe that may not exist, paid
-/// by every hover for nothing. It is a rule of its own rather than an `if` beside the call so that
-/// it can be asked directly: the line either road offers is the same bytes (see
-/// `mpv_ipc::load_file_line`), and a test build notes that line instead of writing it, so which of
-/// the two functions ran is not a thing the suite could tell from the lines alone.
+/// WHY: a standing resident's pipe is long open, so `mpv_ipc::load_file` writes at once; waiting
+/// would pay `mpv_ipc::deliver_within`'s pipe wait for nothing. A rule of its own so it is testable:
+/// both roads send the same line bytes (`mpv_ipc::load_file_line`), and a test build notes the line
+/// rather than writing it, so the suite cannot tell the two calls apart from output alone.
 pub(super) fn the_wait_for_the_pipe(begun_now: bool) -> Option<Duration> {
     begun_now.then_some(PIPE_UP_WAIT)
 }
 
-/// The word a reaped resident's line says: which half of `MPV TTL` let it go.
+/// Trace word for why a reaped resident was let go: `"away"` (`EngineIdle::Away`) or `"ttl"` (any
+/// `Seconds`; `Indefinite` never reaches reaping).
 fn the_ttl_word(idle: EngineIdle) -> &'static str {
     match idle {
         EngineIdle::Away => "away",
@@ -234,7 +217,7 @@ fn the_ttl_word(idle: EngineIdle) -> &'static str {
     }
 }
 
-/// The `MPV TTL` setting as it stands.
+/// `MPV TTL` from `CONFIG` (`video_engine_idle`); `EngineIdle::Away` if the config lock is poisoned.
 fn the_ttl() -> EngineIdle {
     CONFIG
         .lock()
@@ -242,7 +225,7 @@ fn the_ttl() -> EngineIdle {
         .unwrap_or(EngineIdle::Away)
 }
 
-/// Whether the resident that was begun with `begun` is the player the settings ask for now.
+/// Whether a resident begun with `begun` still matches what the settings ask for (`wanted`).
 pub(super) fn the_signature_still_stands(
     begun: &LaunchSignature,
     wanted: &LaunchSignature,
@@ -250,12 +233,12 @@ pub(super) fn the_signature_still_stands(
     begun == wanted
 }
 
-/// Whether a player this app holds has ended.
+/// Whether the player process has exited (`try_wait`, non-blocking).
 fn the_player_has_ended(player: &mut PlayerProcess) -> bool {
     matches!(player.try_wait(), Ok(Some(_)))
 }
 
-/// The pid of the resident, or nothing while there is none.
+/// Pid of the resident, or `None` while there is none.
 pub(super) fn the_resident_pid() -> Option<u32> {
     RESIDENT
         .lock()
@@ -263,20 +246,20 @@ pub(super) fn the_resident_pid() -> Option<u32> {
         .and_then(|slot| slot.as_ref().map(|resident| resident.player.id()))
 }
 
-/// Whether `pid` is the resident this app is holding.
+/// Whether `pid` is the resident: `ffplay_window::kill_stray_video_process` skips it (a resident is
+/// never a stray).
 pub(super) fn holds_the_pid(pid: u32) -> bool {
     the_resident_pid() == Some(pid)
 }
 
-/// Begin a resident, and answer what was begun. It is stored by the caller, so that the record and
-/// the lock are written in one place.
+/// Spawn a resident from `signature` and return it without storing it; the caller writes `RESIDENT`
+/// under its lock (`serve`, `begin_a_resident_for_a_test`).
 fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Resident> {
     let ipc = mpv_ipc::next_pipe_name();
 
-    // **The hover's own argv with no file in it.** `mpv_args` writes the file it is given as its
-    // first argument, so the resident is built from it with an empty one and that argument dropped:
-    // every flag a hover's player is begun with is the one the resident is begun with, which is what
-    // makes a file loaded on it the same player a hover would have had.
+    // The hover's own argv with no file: `mpv_args` writes its `path` as the first argument, so it
+    // is built with an empty path and `args.remove(0)` drops it. Every flag a hover player would get
+    // is the resident's, which is what makes a file loaded on it the same player.
     let mut args = video_launch::mpv_args(
         Path::new(""),
         PARKED_AT.0,
@@ -291,17 +274,18 @@ fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Res
         signature.subtitles,
         signature.input_conf.as_deref(),
         &ipc,
-        // A window that is never seen keeps the bitblt swapchain: the thumbnail road makes a source
-        // layered to keep it off the screen, and a layered window cannot have a flip-model one.
+        // Bitblt swapchain (`flip = false`): a thumbnail source is layered invisible and a layered
+        // window cannot have a flip-model swapchain (`video_launch::the_thumbnail_swapchain_flip`);
+        // the `RHP_THUMBNAIL_FLIP` knob is a per-launch experiment for cold players only.
         false,
         !signature.behind_the_host,
-        // The resident is a player like any other, so its command line is the one an ordinary
-        // launch builds unless a trace asks for the two log flags (see `playback_trace::asked`).
+        // Launched like any other player: `playback_trace::asked()` adds the two log flags only
+        // when a trace is on.
         playback_trace::asked(),
     );
     args.remove(0);
-    // The two that make it a resident rather than a player: no file to play, and a window to draw
-    // into while there is none (see the module note).
+    // The two flags that make it a resident: no file to play (`--idle=yes`) and a window to draw
+    // into while there is none (`--force-window=yes`).
     args.push("--idle=yes".to_string());
     args.push("--force-window=yes".to_string());
     if let Some(switch) = video_launch::hover_focus_switch(video_launch::the_focus_on_support()) {
@@ -318,25 +302,19 @@ fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Res
     let player = spawn_player(&mut command)?;
     let pid = player.id();
 
-    // **The window is a hover's window before mpv shows it**: the eager pass gives it
-    // `WS_EX_NOACTIVATE` first, which is the discipline every hover player's window is begun under
-    // (see `ffplay_window::note_a_player_about_to_show`).
+    // Style the window before mpv shows it: the eager pass adds `WS_EX_NOACTIVATE`, the discipline
+    // every hover player's window is begun under (`ffplay_window::note_a_player_about_to_show`).
     //
-    // **And it is taken out of the Shell's lists before mpv shows it, because it has no file in it.**
-    // The resident is begun with `--force-window=yes` so that a hover has a window to draw into, and
-    // that window is a real top-level window of the user's until it is told otherwise: the eager pass
-    // above is written for a window that is not on the screen yet, and a resident's window is shown no
-    // matter how quickly the monitor looks. So the pid is named for the one road that writes the bits
-    // on a window that may already be listed — the Shell reads them again on the show it pays for
-    // there — and the pause between this line and that pass is a button titled `No file` at worst (see
-    // `ffplay_window::note_a_window_to_unlist` and `eager_ex_style`).
+    // GOTCHA: `--force-window=yes` makes a real top-level window with no file in it, which mpv may
+    // show before the eager pass sees it. `note_a_window_to_unlist` names the pid for the road that
+    // strips the window from the Shell's lists even after a show (`ffplay_window::note_a_window_to_unlist`,
+    // `eager_ex_style`); the gap costs a taskbar button titled `No file` at worst.
     ffplay_window::note_a_player_about_to_show(pid, true);
     ffplay_window::note_a_window_to_unlist(pid);
     mpv_ipc::remember_pipe(pid, &ipc, audio_off);
-    // **The resident is a player like any other to the record as well as to the job**: it is
-    // written down as the player it is, so a run that never got to end it is answered for by the
-    // next one, and the hover that serves from it books the same record in again without a second
-    // write (see `video_playback::note_player_started` and `engine_processes::record_as`).
+    // Book it as this app's player so a run that never ends it is answered for by the next
+    // (`engine_processes::record_player`); a hover served by it re-records the same pid without a
+    // second write (`video_playback::note_player_started`, `engine_processes::record_as`).
     engine_processes::record_player(MPV_IMAGE_NAME, pid);
     note_pin_trace!("mpv resident begun pid {pid}");
 
@@ -345,14 +323,13 @@ fn begun(signature: LaunchSignature, volume: u32, audio_off: bool) -> Option<Res
         pipe: ipc,
         signature,
         serving: false,
-        // **A resident that is not serving has started its TTL from the moment it exists**, so a
-        // resident created idle is one `tick` can always reap rather than one whose clock never ran.
+        // A non-serving resident starts its TTL at birth, so a resident created idle is one `tick`
+        // can always reap rather than one whose clock never ran.
         idle_since: Some(Instant::now()),
     })
 }
 
-/// End a resident: the process goes, and the pipe a command would reach it on and the record of it
-/// go with it.
+/// End a resident: forget its pipe record, kill the process, forget it in `engine_processes`.
 fn end(resident: Resident) {
     let pid = resident.player.id();
     let mut player = resident.player;
@@ -361,8 +338,8 @@ fn end(resident: Resident) {
     engine_processes::forget(pid);
 }
 
-/// Begin a resident for a test, with nothing loaded on it: the pid a test answers a read for before
-/// the hover that is to be served by it (see `mpv_ipc::answer_a_read` and `serve`).
+/// Stand up a resident for a test with nothing loaded on it: a test answers `mpv_ipc::answer_a_read`
+/// for this pid before the hover served by it (`serve`).
 #[cfg(test)]
 pub(super) fn begin_a_resident_for_a_test(behind_the_host: bool) -> Option<u32> {
     let signature = LaunchSignature::of_the_machine(behind_the_host)?;
@@ -376,14 +353,14 @@ pub(super) fn begin_a_resident_for_a_test(behind_the_host: bool) -> Option<u32> 
     slot.as_ref().map(|resident| resident.player.id())
 }
 
-/// Begin the resident if there is none, or hand back the one standing, and load `path` on it.
+/// Serve `path` from the resident: reuse the standing one (ending it first if exited or its
+/// signature changed) or begin one, load `path`, set `volume`, unpause, and wait for a decoded frame.
 ///
-/// `None` is every way a hover is not served, and every one of them leaves the caller to begin a
-/// player of its own: no resident could be begun at all, a pin stood, the file was not accepted, or
-/// the player did not say the file was open inside `FILE_LOADED_WAIT`. **None of them ends the
-/// resident.** A resident whose pipe had not opened yet, or which never drew a frame, is one the
-/// next hover can be served by: it is stopped and left standing *by* — not serving, its TTL
-/// running — rather than killed for a failure this hover is already paying for.
+/// Returns `None` — leaving the caller to begin a cold player — on shutdown, `RHP_NO_RESIDENT`, a pin
+/// standing, no usable mpv program, or a failed offer/volume/pause/frame wait. CONTRACT: none of
+/// those ends the resident: a resident whose pipe was not up or that never drew is stopped
+/// (`mpv_ipc::stop_playing`) and left standby with `serving = false` and its TTL restarted, so the
+/// next hover can be served by it.
 pub(super) fn serve(
     path: &Path,
     volume: u32,
@@ -396,20 +373,20 @@ pub(super) fn serve(
 
     let signature = LaunchSignature::of_the_machine(behind_the_host)?;
     let audio_off = video_launch::mpv_launched_without_audio(volume);
-    // Whether this hover is the one the resident was begun for, which is the whole of the
-    // difference between a pipe that is there and one that may not be yet (see `PIPE_UP_WAIT`).
+    // Whether this hover is the one that began the resident: the only case its pipe may not be there
+    // yet (`PIPE_UP_WAIT`).
     let begun_now;
     let (pid, pipe) = {
         let mut slot = RESIDENT.lock().ok()?;
 
-        // Checked under the lock as well as before it: a shutdown that set its latch while this
-        // call waited for the lock has taken the resident already, and nothing is begun after it.
+        // Recheck under the lock: a shutdown that latched while this call waited for the lock already
+        // took the resident, and nothing is begun after it.
         if shutting_down() {
             return None;
         }
 
-        // A resident that has ended is no resident, and the record goes rather than answering for a
-        // player that is not there.
+        // An ended resident is no resident: drop the record and pipe rather than serving a pid that is
+        // gone.
         if slot
             .as_mut()
             .is_some_and(|resident| the_player_has_ended(&mut resident.player))
@@ -421,6 +398,8 @@ pub(super) fn serve(
                 note_pin_trace!("mpv resident let go (exit)");
             }
         }
+        // A command-line setting changed: end the standing resident and begin one for the new
+        // signature (`LaunchSignature`).
         if let Some(resident) = slot.as_ref() {
             if !the_signature_still_stands(&resident.signature, &signature) {
                 if let Some(resident) = slot.take() {
@@ -440,30 +419,24 @@ pub(super) fn serve(
         (resident.player.id(), resident.pipe.clone())
     };
 
-    // **The pipe is named again before the file is offered, and the level is asked again per file**
-    // because the command line's per-file options are given to every file the player loads —
-    // `--aid=no` among them (see `mpv_ipc::set_volume`). The naming is not only for the level: the
-    // pipe this app holds is remembered against one player at a time, so a resident that stood by
-    // while a cold player was begun for the hover before it is one whose name the record no longer
-    // holds — and without naming it here a resident left warming would never be reached again (see
-    // `mpv_ipc::remember_pipe`).
+    // Re-name the pipe before the file and re-ask the level per file: the command line's per-file
+    // options (including `--aid=no`) apply to every file a player loads (`mpv_ipc::set_volume`).
+    // The record holds one pipe at a time, so a resident that stood by while a cold player was begun
+    // for the previous hover is gone from `CURRENT_PIPE`; naming it here is what keeps a warming
+    // resident reachable (`mpv_ipc::remember_pipe`).
     let started = Instant::now();
     mpv_ipc::remember_pipe(pid, &pipe, audio_off);
 
-    // **The resident's window is the size its one placement will ask for before the file is handed
-    // over**, because the resident stands at a one-pixel window of its own (`PARKED_AT`) and a source
-    // grown from that to a 4K film's own size *after* its first frame is a surface still holding the
-    // one-pixel picture while the crop follows the window that grew — black around a picture a pixel
-    // wide, until the player catches up, which on a 4K film is seconds (see
-    // `pin_film_thumbnail::the_box_a_source_is_born_at`). Sized here, the player configures its output
-    // for the box the placement will name, and that placement moves a window whose size is already
-    // right: one size asked for, by the launch, exactly as a cold player's `--geometry` names it.
+    // Size the resident's window to the box its one placement will ask for before handing the file
+    // over: it stands at a 1x1 window (`PARKED_AT`), and a source grown to a 4K size after its first
+    // frame holds the 1x1 picture while the crop follows the grown window — black around a pixel-wide
+    // picture for seconds (`pin_film_thumbnail::the_box_a_source_is_born_at`). Sized first, the player
+    // configures its output for the placement's box, like a cold player's `--geometry`.
     //
-    // **Only a film drawn through a host**: one drawn over the preview is the preview's box, and the
-    // tick places it there every pass (see `video_playback::ensure_video_window_topmost`). A player
-    // that has not made its window yet is answered nothing rather than waited for — the window arrives
-    // after the pipe does (see `PIPE_UP_WAIT`), and the placement that follows asks for the same box.
-    // A film nothing measured answers the parked box, which is the window left as it stands.
+    // `behind_the_host` selects the probe's measured film size (clamped by the one placement); a film
+    // drawn over the preview or nothing measured gets the hover's own box. A player that has not made
+    // its window yet is not waited for: `ffplay_window::size_a_players_window` finds none and returns;
+    // the window arrives after the pipe (`PIPE_UP_WAIT`) and the placement asks the same box.
     let (born_width, born_height) =
         pin_film_thumbnail::the_box_a_source_is_born_at(path, behind_the_host, box_);
     if (born_width, born_height) != (PARKED_SIZE, PARKED_SIZE) {
@@ -474,13 +447,12 @@ pub(super) fn serve(
         Some(within) => mpv_ipc::load_file_within(pid, path, within),
         None => mpv_ipc::load_file(pid, path),
     };
-    // **The guard's record of this level is the arming that follows the serve, and not a second write
-    // here** (see `audio_guard::the_level_moved`): the caller arms the guard with this very level the
-    // moment this returns, so a call of its own would be one fact written twice.
+    // The guard learns this level from `audio_guard::arm` on the caller's return, not from a second
+    // write here (`audio_guard::the_level_moved`): a call of its own would write one fact twice.
     let asked = offered && mpv_ipc::set_volume(pid, volume);
 
-    // A file is not held where the last one was left: a hover shows its film playing, from its
-    // beginning, which is what `loadfile ... replace` and this one ask say together.
+    // Play from the beginning, not held where the last file was left: `loadfile ... replace` plus
+    // `pause=false` is what a hover's film is.
     let asked = asked && mpv_ipc::set_paused(pid, false);
 
     if asked && await_the_file(pid) {
@@ -503,11 +475,9 @@ pub(super) fn serve(
         if asked { "no frame" } else { "the pipe" }
     );
 
-    // **It stands by rather than being ended.** A pipe that had not opened yet, or a frame that had
-    // not landed inside `FILE_LOADED_WAIT`, is not a player this app has lost: it is one the next
-    // hover can be served by. So the film is stopped on it and the clock its TTL runs on is started
-    // — which is what lets `tick` reap it where it is genuinely of no use, and what leaves it
-    // holding no hover while it waits for the one that can use it.
+    // Stand by rather than end: a pipe not open yet or a frame not landed inside `FILE_LOADED_WAIT`
+    // is still usable by the next hover. Stop the film and restart the TTL clock so `tick` can reap
+    // it when it is truly of no use, and so it holds no hover while waiting.
     if let Ok(mut slot) = RESIDENT.lock() {
         if let Some(resident) = slot.as_mut().filter(|resident| resident.player.id() == pid) {
             let _ = mpv_ipc::stop_playing(pid);
@@ -519,14 +489,14 @@ pub(super) fn serve(
     None
 }
 
-/// Wait for the player's own word that the file it was handed has a frame in it, bounded by
+/// Wait for the player's own word that the file it was handed has a decoded frame, bounded by
 /// `FILE_LOADED_WAIT`.
 ///
-/// **The answer is asked on a thread of its own** so that a player which never speaks costs this
-/// app the wait and not the thread that is holding the hover — the same bound `mpv_ipc::get_property`
-/// keeps for one read, asked again until the file is up. `video-params` is what a player reports
-/// once it has decoded a frame of the file, which is the whole of what a served hover needs: the
-/// frame is the picture, and a player that has not drawn one is not a hover's film yet.
+/// CONTRACT: `true` only when `video-params` is reported (a decoded frame of the file) inside
+/// `FILE_LOADED_WAIT`; the caller blocks at most `FILE_LOADED_WAIT + 100 ms`. The polling loop runs
+/// on a spawned thread; each `mpv_ipc::get_property` is bounded at `READ_WAIT` (10 ms) and repeated
+/// every `FILE_LOADED_POLL` (2 ms). `video-params` is what mpv reports once it has decoded a frame —
+/// the picture a served hover needs.
 fn await_the_file(pid: u32) -> bool {
     let (said, heard) = channel();
     std::thread::spawn(move || {
@@ -547,11 +517,11 @@ fn await_the_file(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-/// The hover that was served has ended: the resident is left standing by rather than ended, and the
-/// clock its TTL runs on starts here.
+/// The hover served by `pid` ended: stop the film on the resident (`mpv_ipc::stop_playing`), end the
+/// audio guard's episode, mark it standby and start its TTL — the resident is not ended.
 ///
-/// It answers whether `pid` is the resident — the one question `video_playback::kill_player_process`
-/// asks, so that every other player is killed exactly as it always was.
+/// CONTRACT: `true` iff `pid` is the resident — the one question
+/// `video_playback::kill_player_process` asks; `false` means every other player is killed as before.
 pub(super) fn finish(pid: u32) -> bool {
     let Ok(mut slot) = RESIDENT.lock() else {
         return false;
@@ -561,21 +531,20 @@ pub(super) fn finish(pid: u32) -> bool {
     };
 
     let _ = mpv_ipc::stop_playing(pid);
-    // **The film a guard was armed for is over, though the player stands by.** A serve is an episode
-    // of the resident, and a probe that woke after this one would write an audio property on an idle
-    // player and call it a cure; the next serve arms a ladder of its own (see `audio_guard::arm`).
+    // The guard's episode is over even though the player stands by: a probe waking after it would
+    // write an audio property on an idle player; the next serve arms a fresh ladder
+    // (`audio_guard::arm`).
     audio_guard::a_player_ended(pid);
     resident.serving = false;
     resident.idle_since = Some(Instant::now());
     true
 }
 
-/// A pin has taken the hover's player over as its own picture (see
-/// `pin_film_host::promote_the_hover_film_host`): the resident is the pin's from here.
+/// A pin took the hover's player over as its own picture
+/// (`pin_film_host::promote_the_hover_film_host`): drop the resident record iff it is `VIDEO_PID`.
 ///
-/// The record goes and the process is not touched — the pin is drawing it — so nothing loads a
-/// hover's file on it, nothing reaps it, and nothing but the pin ends it. A fresh resident is begun
-/// lazily by the next hover film that needs one once no pin stands (see `serve`).
+/// The process is untouched (the pin draws it): nothing loads a hover file on it, reaps it or ends
+/// it but the pin. The next hover film begins a fresh resident lazily once no pin stands (`serve`).
 pub(super) fn a_pin_took_it_over() {
     let Ok(mut slot) = RESIDENT.lock() else {
         return;
@@ -594,12 +563,11 @@ pub(super) fn a_pin_took_it_over() {
     }
 }
 
-/// One pass of the preview tick's own work on the resident: one standing by whose TTL has run out.
+/// One pass of the preview tick on the resident: drop a record whose process exited; end a standby
+/// resident whose `MPV TTL` ran out (`the_resident_may_be_reaped`).
 ///
-/// **No resident is begun here.** One is begun where it is wanted — by the hover film that is served
-/// on it (see `serve`) — rather than eagerly while nothing is hovered: an idle player standing by
-/// after a pin has closed, or in a mode where no hover film is ever served, is the process this app
-/// would be holding for nothing.
+/// Never begins a resident: one is begun only where a hover is served (`serve`), so no idle player is
+/// held for nothing after a pin closes or in a mode that serves no hover film.
 pub(super) fn tick() {
     if shutting_down() || !keeping_a_resident() {
         return;
@@ -608,9 +576,8 @@ pub(super) fn tick() {
         return;
     };
 
-    // A resident that has ended — a pin's relaunch ended it, or it came apart — is no resident, and
-    // the next one is begun lazily when a hover needs it rather than left as a record of a process
-    // that is gone (see `serve`).
+    // An ended resident (a pin's relaunch ended it, or it came apart) is no resident: drop the record
+    // so the next hover begins one lazily (`serve`).
     if slot
         .as_mut()
         .is_some_and(|resident| the_player_has_ended(&mut resident.player))
@@ -638,8 +605,10 @@ pub(super) fn tick() {
     }
 }
 
-/// End the resident, because the app is ending.
+/// End the resident because the app is ending; sets `SHUTTING_DOWN` first so no late `serve` or
+/// `tick` begins a new mpv.
 pub(crate) fn shut_down_the_resident() {
+    // ORDER: latch before taking the lock; `serve` and `tick` recheck the latch under it.
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
     let Ok(mut slot) = RESIDENT.lock() else {
         return;

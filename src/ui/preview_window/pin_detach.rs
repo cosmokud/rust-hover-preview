@@ -1,50 +1,46 @@
-//! The pin's road out of being a pin: the caption's **Detach Window** button, the same row in both
-//! menus, and the sound card's own button. Every one of them funnels into
+//! Detach: the standing pin becomes a standalone window of this process instead of a tray pin.
+//! Entry points — caption Detach button (`src/ui/preview_window/pin_input.rs`), `Detach Window`
+//! row in both pin menus (`src/ui/preview_window/pin_menu.rs`,
+//! `src/ui/preview_window/pin_bubble.rs`), sound card button — funnel into
 //! [`detach_the_pinned_window`].
 //!
-//! **Nothing is reopened.** The file is already open here, the player that plays it is already begun,
-//! and a sound is already at its own second — so detaching reads no file, starts no player and seeks
-//! nothing. The pin becomes a window of this process's own, the tray is told that the viewer which
-//! serves the hovers has left, and the process the tray began begins another (see `crate::app::detach`
-//! and `app::viewer`). The notifications here are two published facts and one seam message, which is
-//! why this is answered on whatever thread pressed the button.
+//! INVARIANT: nothing is reopened (file, player, sound position are already in hand). Publishes
+//! seam facts (pinned path `None`, `PIN_UP` false, `PIN_FOLLOWS_THE_LISTING` false), sends
+//! `src/app/seam.rs::TrayMessage::ViewerDetached(pid)` so
+//! `src/app/viewer.rs::another_viewer_is_owed` records this pid and spawns a replacement hover
+//! viewer, and remembers inherited always-on-top/volume levels; atomics + one seam message only.
 //!
-//! **What the hovers left in memory stays behind with the hover viewer.** This process is now a
-//! window of its own: it serves no hovers, so the decoded frames of every file hovered before the
-//! detach are dead weight — and a detached window is never empty, so neither the idle surface
-//! release nor the away flush ever runs in it (see `nothing_is_on_screen_here`). The frame on
-//! screen is held by the media's own `Arc` and is not taken by the clear; only the cache's
-//! references and the other hover caches are given back (see `clear_image_cache`).
+//! WHY caches are dropped: a detached window is never empty, so idle-surface release and the away
+//! flush never run (`src/ui/preview_window.rs::nothing_is_on_screen_here`). `clear_image_cache`
+//! and `src/others_cache.rs::flush` free hover-only caches; the on-screen frame lives in the
+//! media's `Arc`.
 //!
-//! What is left of the old road — the hand-off, the box, the second a sound had got to — is kept for the
-//! `--detach` process to be deleted with (see `crate::app::detach`).
+//! Old `--detach` leftovers (hand-off, box, sound second) live until that road's deletion
+//! (`src/app/detach.rs`).
 
 use std::sync::atomic::Ordering;
 
 use super::pin_window::{pin_state, PIN_UP};
 
-/// Detach the pinned window: it stops being a pin of the tray's and becomes a window of its own, here,
-/// showing the picture it was showing while the caches the hover viewer had filled are given back.
+/// Detach the standing pin into a standalone window of this process: clear tray pin state
+/// (`PIN_UP`, pinned path, `PIN_FOLLOWS_THE_LISTING`), send `ViewerDetached` so the tray spawns a
+/// replacement hover viewer, remember inherited always-on-top/volume levels, release hover caches.
 ///
-/// Does nothing where there is no pin to detach — every road that reaches here after the pin it was drawn
-/// for has gone — nothing where this window is one of its own already, and nothing where the run has no
-/// block for the viewer the detach would leave it owing.
+/// CONTRACT: no-op when already detached, when no pin stands, or when no seam viewer block is
+/// free for the replacement (`src/app/seam.rs::a_block_can_be_had`); the pin then stays a pin.
 pub(super) fn detach_the_pinned_window() {
-    // A window of its own has nothing left to become: it *is* the window a pin is detached to be, and
-    // every road that offers the button — the caption's mark, a sound card's own button and both menus —
-    // draws itself saying so. This is the one place that is true whatever is drawn.
+    // Already a window of its own (every road's chrome draws the button disabled), or no pin to
+    // detach — every road may arrive after the pin it was drawn for has gone.
     if crate::app::detach::is_detached() || !a_pin_is_standing() {
         return;
     }
 
-    // **A window of its own is one the run has to be able to draw in.** The viewer that becomes it keeps the
-    // block it claimed, and the tray begins another to serve the hovers it leaves, so a run with no block
-    // left for that one would leave a window standing and the hovers with nobody — every hover after it put
-    // in a ring nothing reads. Refused here, before the flip: the pin stays a pin and the hovers keep working
-    // (see `seam::SEAM_VIEWERS` and `seam::a_block_can_be_had`).
+    // INVARIANT: this viewer keeps its seam block, so the replacement hover viewer needs a free
+    // one; with none free, hovers queue into a ring with no reader. Refuse before the flip: the
+    // pin stays a pin and hovers keep working (`src/app/seam.rs::SEAM_VIEWERS`,
+    // `src/app/seam.rs::SeamFacts::a_block_can_be_had`). Trade-off: no block reserved — a block
+    // claimed before the tray's spawn only costs the replacement, retried on a later hover.
     if !crate::app::seam::a_block_can_be_had() {
-        // shortcut: a block claimed between this question and the tray's spawn still costs the replacement,
-        // which the next hover begins again once a block is had; upgrade to one reserved for it.
         if std::env::var_os("RHP_SEAM_TRACE").is_some() {
             eprintln!("seam: no block for the window this pin would become; it stays a pin");
         }
@@ -52,46 +48,49 @@ pub(super) fn detach_the_pinned_window() {
         return;
     }
 
-    // **The notice goes first, because the rings are the road only until the flip below.** It is what
-    // begins the viewer that draws the hovers from here on, and this process stops reading that ring the
-    // moment it is a window of its own (see `app::seam::the_preview_ring_is_ours`).
+    // ORDER: `ViewerDetached` before the flip (`this_window_is_its_own`): the tray records this
+    // pid and spawns a replacement; after the flip this process leaves the preview ring
+    // (`src/app/seam.rs::the_preview_ring_is_ours`).
     crate::app::seam::send_tray(crate::app::seam::TrayMessage::ViewerDetached(
         std::process::id(),
     ));
 
-    // The tray's half: the file is no longer what a click in the listing would be sent to, and no pin is up —
-    // so a hover is admitted again over a window that keeps standing. Written through the published copies
-    // and not through `pin_window::publish_pin_up`, because this process's own copy is the window this call
-    // keeps (see `pin_window::PIN_UP_HERE`).
+    // Clear the tray's copies so hovers are admitted again over a window that keeps standing:
+    // no pinned path, no pin. `PIN_UP` is stored directly, not via
+    // `src/ui/preview_window/pin_window.rs::publish_pin_up(false)` — that would also clear
+    // `PIN_UP_HERE` (`src/ui/preview_window/requests.rs::pinned`), which stays true.
     crate::app::seam::publish_the_pinned_path(None);
     PIN_UP.store(false, Ordering::Release);
-    // And no press in the listing is a pick this window follows: the fact goes down with the pin, before
-    // the flip below gives a press a tick to read the old one (see `app::seam::PIN_FOLLOWS_THE_LISTING`).
+    // Publish `PIN_FOLLOWS_THE_LISTING` false before the flip, so a press tick between detach
+    // and the next tick cannot read old `true` (`src/app/seam.rs`).
     crate::app::seam::publish_the_pin_follows_the_listing(false);
 
-    // And the window's own, last: nothing is taken up, nothing is read, no box is rebuilt, and every press
-    // the chrome draws from here on reads the window as one of its own (see
-    // `crate::app::detach::this_window_is_its_own`). What it stays always on top with is the answer it
-    // was detached with, remembered before the flip so the window keeps the band it had.
+    // ORDER: read and remember always-on-top BEFORE the flip;
+    // `src/ui/preview_window/pin_lifecycle.rs::pin_always_on_top_for` then returns this value
+    // while `pin_always_on_top_affect_detached_window` (`Shared Across Windows`) is off, so the
+    // window keeps the band it had (`src/app/detach.rs::this_window_is_its_own`).
     let inherited = super::pin_lifecycle::pin_always_on_top();
     crate::app::detach::remember_the_detached_windows_always_on_top(inherited);
-    // And the levels it plays at: the standing pin's own level for its kind, and the setting's (or
-    // the pin's kept level) for the other, so the window has a volume of its own from here on and
-    // neither reads nor writes the shared one (see `app::detach::detached_volume`).
+    // Seed this window's per-kind volumes before the flip
+    // (`src/ui/preview_window/pin_chrome_layout.rs::pin_level_for`: standing pin's level for its
+    // kind, setting or kept pin level for the other). After it, `detached_volume` wins in
+    // `current_audio_volume`/`current_video_volume` and the window's knobs write
+    // `remember_the_detached_windows_level`, not shared config (`src/app/detach.rs::detached_volume`).
     let standing = pin_state().and_then(|pinned| pinned.pin().map(|pin| pin.volume));
     let video = super::pin_chrome_layout::pin_level_for(standing, false);
     let audio = super::pin_chrome_layout::pin_level_for(standing, true);
     crate::app::detach::remember_the_detached_windows_volume(video, audio);
     crate::app::detach::this_window_is_its_own();
 
-    // The hover caches belong to the viewer this process was; the detached window is not a viewer any
-    // more. The picture on screen is the media's own reference, so nothing it is showing is taken.
+    // Hover-only caches die with the viewer role: `clear_image_cache` drops cache references
+    // only, the on-screen frame lives in the media's `Arc` (`src/ui/preview_window/image_cache.rs`);
+    // `src/others_cache.rs::flush` drops parsed documents/listings as on away flush.
     crate::ui::preview_window::clear_image_cache();
     crate::others_cache::flush();
 }
 
-/// Whether there is a pin on this screen to detach: the state rather than either published copy, because
-/// the copies answer the chrome's question and this one is the road's own.
+/// Whether a pin stands on this screen, from `PIN_STATE` rather than either published copy
+/// (`PIN_UP`/`PIN_UP_HERE` answer the chrome's question; this is the detach road's own).
 fn a_pin_is_standing() -> bool {
     pin_state().is_some_and(|state| state.pin().is_some())
 }
@@ -104,8 +103,8 @@ mod tests {
     use crate::ui::preview_window::tests::the_room_to_itself;
     use std::path::PathBuf;
 
-    /// The flip is a process's own for the rest of its life, and a test process outlives more windows than
-    /// one: the flag is turned back off when this goes out of scope, including when a body panics.
+    /// Test guard: `DETACHED_HERE` is process-lifetime in production; reset on drop (also on
+    /// panic) so later tests see a non-detached process (`src/app/detach.rs::forget_this_window_is_its_own`).
     struct AWindowOfItsOwnNoLonger;
 
     impl Drop for AWindowOfItsOwnNoLonger {
@@ -135,8 +134,8 @@ mod tests {
         let _flipped = AWindowOfItsOwnNoLonger;
         let told = crate::app::seam::take_tray_messages();
 
-        // **The notice the tray begins another viewer from**, and it names this process: that is the one
-        // which is standing on the screen from here on and serving no hovers.
+        // `ViewerDetached` carries this pid: the tray records it as the detached window and spawns
+        // a replacement serving viewer.
         assert!(
             told.iter().any(|message| matches!(
                 message,
@@ -150,9 +149,8 @@ mod tests {
             "and every press the chrome draws from here on reads the window as one of its own"
         );
 
-        // **The pin stops being a pin, and the window keeps standing.** No pin of the tray's is up — so a
-        // hover is admitted again over this window — and no file is named where a click would be sent, while
-        // this process still has a window to draw and still has the file in it.
+        // Tray copies are cleared (no pin, no pinned path) while the window still stands:
+        // `src/ui/preview_window/requests.rs::pinned` reads `PIN_UP_HERE`; state still holds pin/path.
         assert!(
             !crate::app::seam::the_pin_is_up(),
             "the tray has no pin any more"
@@ -172,8 +170,9 @@ mod tests {
             "and nothing was read again: the window is still on the file it was showing"
         );
 
-        // **And every road out is drawn as spent**, from the same flag: the caption's mark, the rows of both
-        // menus, and the button in a sound card's own top margin.
+        // `is_detached()` disables every detach road: caption mark
+        // (`src/ui/preview_window/paint.rs::pinned_paint`), menus (`pin_menu`, `pin_bubble`), sound
+        // card button (`src/ui/preview_window/pin_lifecycle.rs::pinned_audio_chrome`).
         assert_eq!(
             super::super::paint::pinned_paint().map(|paint| paint.detachable),
             Some(false),
@@ -202,7 +201,7 @@ mod tests {
             "and the sound card's own button says it in its own place"
         );
 
-        // The window's own end goes on working in a window of its own, and ends nothing else.
+        // `end_pin` still ends this window (`pinned()` false) without publishing a tray pin.
         end_pin(Reason::Closed, &RecordedPinWindow::new(0x4100));
         assert!(
             !super::super::requests::pinned(),
@@ -214,13 +213,10 @@ mod tests {
         );
     }
 
-    /// **Ending a window of its own's pin clears the tray's copy and the pin's document
-    /// mode, detached or not.** A window of its own never writes the tray copy `true` (see
-    /// the test above) — but a `true` standing in the block this process serves, by whatever
-    /// road it got there, is a pin the cold press's gates read as up while no pin stands,
-    /// and every press after it would be dropped. The end writes `false` unconditionally;
-    /// standing detached before the end changes nothing about it. The document mode goes
-    /// back to the setting's with the pin, where no pin stands to have one of its own.
+    /// Ending a detached pin clears the tray's `PIN_UP` and resets the document mode to the
+    /// setting's. A window of its own never writes the tray copy `true`, but a stale `true` reads
+    /// as a pin up to cold-press gates (every press dropped); `end_pin` writes `false`
+    /// unconditionally and `forget_the_pins_document_mode` restores the setting's mode.
     #[test]
     fn ending_a_detached_pin_clears_the_tray_copy_and_the_document_mode() {
         let _room = the_room_to_itself();
@@ -229,8 +225,8 @@ mod tests {
         detach_the_pinned_window();
         let _flipped = AWindowOfItsOwnNoLonger;
 
-        // The tray copy standing in this process's block, as a road that wrote it before
-        // the flip (or to another block than the detach cleared) would leave it.
+        // Tray copy left `true` in this process's block, as a road that wrote it before the flip
+        // (or to another block than the detach cleared) would leave it.
         PIN_UP.store(true, Ordering::Release);
         assert!(
             crate::app::seam::the_pin_is_up(),
@@ -252,10 +248,10 @@ mod tests {
         );
     }
 
-    /// **A window of its own follows no listing, and the press road is told so from the detach itself.**
-    /// The preview loop publishes the fact down on every tick a detached window draws (see `event_loop`),
-    /// and the detach writes it down here too, so there is no tick between the detach and a press in
-    /// File Explorer in which the press road reads the old fact and suppresses the lowering.
+    /// A detached window follows no listing, and the detach publishes
+    /// `PIN_FOLLOWS_THE_LISTING` false itself rather than waiting for the tick's publish
+    /// (`src/ui/preview_window/event_loop.rs`), so no press in Explorer between detach and next
+    /// tick reads old `true` and suppresses the lowering.
     #[test]
     fn detaching_clears_the_pin_follows_the_listing_fact() {
         let _room = the_room_to_itself();
@@ -278,9 +274,11 @@ mod tests {
         crate::app::seam::publish_the_pin_follows_the_listing(follows_before);
     }
 
-    /// **A detached window keeps the `Always on Top` answer it inherited.** Detaching snapshots
-    /// the setting before the flip, so the first tick and every reload after keep the window in
-    /// the band it had until `Shared Across Windows` reaches it or its own button moves it.
+    /// A detached window keeps the `Always on Top` answer it inherited: detach snapshots it with
+    /// `remember_the_detached_windows_always_on_top` before the flip, and
+    /// `src/ui/preview_window/pin_lifecycle.rs::pin_always_on_top_for` returns it while
+    /// `pin_always_on_top_affect_detached_window` (`Shared Across Windows`) is off, until the
+    /// window's own button moves it.
     #[test]
     fn detaching_remembers_the_always_on_top_answer_it_inherited() {
         let _room = the_room_to_itself();
@@ -323,9 +321,10 @@ mod tests {
         }
     }
 
-    /// **A detached window is not a hover viewer, so the frames the hovers cached are given back.**
-    /// The picture on screen is the media's own reference, which the clear does not touch; what goes
-    /// is every other frame the hover sweep left in `IMAGE_CACHE` (up to 128 MB of them).
+    /// A detached window is not a hover viewer, so the hover frame cache is emptied. The frame on
+    /// screen survives through the media's own `Arc`; what goes is every frame the hover sweep
+    /// left in `IMAGE_CACHE` (budget `CONFIG.image_cache_mb`, default 128 MB; see
+    /// `src/ui/preview_window/image_cache.rs`).
     #[test]
     fn detaching_gives_the_hover_frame_cache_back() {
         let _room = the_room_to_itself();
