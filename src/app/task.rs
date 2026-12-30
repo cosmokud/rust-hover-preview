@@ -1,60 +1,52 @@
-//! The scheduled task that starts this app **elevated** at a logon.
+//! Logon scheduled task `\RustHoverPreview` that starts this app elevated at logon.
 //!
-//! `Software\Microsoft\Windows\CurrentVersion\Run` is the ordinary way this app starts with
-//! Windows, and it is also the one way it cannot start elevated: Windows runs a `Run` value with
-//! the logged-on token and never raises a UAC prompt for one, so an entry whose executable asks
-//! for administrator rights starts **nothing at all**. A logon that starts this app as
-//! administrator therefore needs a mechanism that can carry a run level, and there is exactly one
-//! of those in the Shell's own vocabulary: a Task Scheduler task with a logon trigger and
-//! `/RL HIGHEST` — "Run with highest privileges".
+//! WHY a task: Windows starts `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with the
+//! logged-on token and never raises UAC for it, so a `Run` value whose exe requires administrator
+//! rights starts nothing. An elevated logon start needs a mechanism that can carry a run level: a
+//! Task Scheduler task with a logon trigger and `/RL HIGHEST` (highest privileges).
 //!
-//! **One task, one name, one folder.** `\RustHoverPreview` is a fact of the machine the way the
-//! `Run` value's name is: the row of the tray, the removal, and anyone reading Task Scheduler all
-//! know this app by it. It is machine-wide, so a second account that turns the row on replaces it
-//! rather than adding beside it, and the reconciler in `app::startup` rewrites it whenever the
-//! copy of this app that is running is not the one it names.
+//! INVARIANT: one task, one name, root task folder (`task_path` = `\RustHoverPreview`), machine-wide
+//! rather than per account: a second account enabling the row replaces the same task rather than
+//! adding beside it. The reconciler (`src/app/startup.rs::honour_the_configuration` /
+//! `repair_startup_entry`) rewrites it at start and on tray-menu open when it does not start the
+//! running copy.
 //!
-//! **Registering is a machine write and needs the elevated token.** Measured on Windows 11:
-//! `schtasks /Create` and `TaskService::RegisterTaskDefinition` are both refused with
-//! `E_ACCESSDENIED` on a task folder in the root for a `HighestAvailable` principal, and
-//! `LeastPrivilege` in the root is refused too — the root folder's ACL is what decides it, not the
-//! run level. So every write here answers [`Refused::NeedsElevation`] where this process is not
-//! elevated, and what raises the prompt is the caller (`app::startup::raise_to_elevation`).
+//! GOTCHA: registering/removing needs an elevated token. Measured on Windows 11: `schtasks /Create`
+//! and `TaskService::RegisterTaskDefinition` return `E_ACCESSDENIED` for a `HighestAvailable`
+//! principal in the root folder, and `LeastPrivilege` in the root is refused too — the root folder
+//! ACL decides, not the run level. Writes map `E_ACCESSDENIED` to `Refused::NeedsElevation`; the
+//! caller raises the prompt (`src/app/startup.rs::raise_to_elevation`).
 //!
-//! **And the token is not the only thing a write needs: COM has to be up.** `CoCreateInstance`
-//! answers `CO_E_NOTINITIALIZED` on a thread that never joined an apartment, and two of the threads
-//! that write a task have not — the elevated helper does its one write and exits before the tray's
-//! `CoInitializeEx`, and the reconciler at a start runs ahead of it. That is why the apartment is
-//! made here rather than asked of the caller (see [`connect`]).
+//! GOTCHA: COM must be initialized on the calling thread — `CoCreateInstance` returns
+//! `CO_E_NOTINITIALIZED` on a thread that never joined an apartment. Two task-writing threads run
+//! before the tray's `CoInitializeEx`: the elevated helper (one write, then exit) and the startup
+//! reconciler. `connect` puts the process in an MTA via `CoIncrementMTAUsage` without moving the
+//! calling thread.
 //!
-//! **Reading needs nothing.** A task's XML is exported by the Task Scheduler service to any caller
-//! that may read the folder, and the service keeps its own copy under
-//! `%SystemRoot%\System32\Tasks\<name>` — a UTF-16 file this app can read unelevated. That is what
-//! lets the tray draw a checkmark from the machine on every opening of its menu without a prompt,
-//! and the file is the fallback for the day the service refuses to talk (see [`facts`]).
+//! Reading needs no elevation: the Task Scheduler service exports a task's XML to readers of the
+//! folder and mirrors it at `%SystemRoot%\System32\Tasks\<name>` (UTF-16). `facts` asks the
+//! service first and falls back to the file, letting the tray draw its checkmark without a prompt.
 //!
-//! **The XML is written here rather than by the COM builder.** A definition assembled through
-//! `ITaskDefinition` is eight interfaces and a dozen property setters, and every one of them is a
-//! place this app could set a value the platform then reinterprets; the text below is the same
-//! document `schtasks /XML` and `Export-ScheduledTask` produce, in one place, held to a test.
-//! What the task says, in words:
+//! WHY hand-written XML (`document`) instead of `ITaskDefinition`: a definition built through the
+//! COM setters is eight interfaces and a dozen property setters, each a place to set a value the
+//! platform reinterprets; this text is the document `schtasks /XML` and `Export-ScheduledTask`
+//! produce, in one place, held to `tests::the_document_is_one_the_task_scheduler_itself_takes`
+//! (the service's own `SetXmlText` parser). What the document declares:
+//! - logon trigger for one account (`src/app/elevation.rs::desktop_user_name`), so two accounts
+//!   each start one copy;
+//! - principal `HighestAvailable` + `InteractiveToken` (raised split token of an administrator's
+//!   own logon, no prompt);
+//! - `MultipleInstancesPolicy` `IgnoreNew` (no duplicate start);
+//! - `ExecutionTimeLimit` `PT0S` = no limit (Task Scheduler would otherwise end a tray after three
+//!   days);
+//! - `DisallowStartIfOnBatteries`/`StopIfGoingOnBatteries` false (laptops at logon run on battery);
+//! - no restart-on-failure (a restart loop over a broken install is worse than one failed start);
+//! - remaining settings spelled out explicitly at Task Scheduler defaults (no hard terminate, no
+//!   idle/network/wake conditions, allow on-demand, enabled, not hidden, priority 7).
 //!
-//! - **the trigger is a logon of one account** — the account whose desktop this is
-//!   (`app::elevation::desktop_user_name`), so a machine with two accounts starts one copy per
-//!   account that asked for it rather than one per logon of anybody;
-//! - **the principal runs at `HighestAvailable`** with the interactive token, which is the whole
-//!   point: the split token of an administrator's own logon, raised, with no prompt;
-//! - **`IgnoreNew`**, so a copy already standing is not started twice;
-//! - **`ExecutionTimeLimit` of `PT0S`**, which is "no limit": a task whose process is a tray app
-//!   is one the Task Scheduler would otherwise end after three days;
-//! - **`StopIfGoingOnBatteries` and `DisallowStartIfOnBatteries` both off**, because a laptop at
-//!   a logon is on a battery more often than not;
-//! - and **no restart-on-failure**, because the app's own start is not something a task can fix
-//!   and a restart loop over a broken install is worse than a task that failed.
-//!
-//! The action is the exe's own path, quoted by the XML's own encoding rather than by
-//! `CommandLineToArgvW`'s rules: `Exec/Command` is a path, not a command line, so a folder with a
-//! space in it needs no quotes here — and adding them would be a path with quotes in it.
+//! GOTCHA: `Exec/Command` is a path, not a command line: written unquoted (`plain_path` + XML
+//! escape) — quotes would become part of the path. `WorkingDirectory` is the exe's parent (`C:\`
+//! fallback when `parent()` is `None`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -66,47 +58,52 @@ use windows::Win32::System::TaskScheduler::{
     ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
 };
 
-/// The task's name in the root folder, and the name every other reader of it knows this app by.
+/// Task name in the root folder (`task_path` = `\RustHoverPreview`); the identity every reader of
+/// the task uses.
 pub(crate) const TASK_NAME: &str = "RustHoverPreview";
 
-/// What the task says of itself in Task Scheduler's own view, which is where a user who wonders
-/// what this app put on their machine reads it.
+/// Description Task Scheduler displays for the task.
 const TASK_DESCRIPTION: &str =
     "Starts Rust Hover Preview when you sign in, with administrator rights \
      (the tray's System -> Run as Administrator row).";
 
-/// Why a write of the task did not happen.
+/// Why a task write did not happen (or was not confirmed).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Refused {
-    /// The Task Scheduler refused this process's token, and nothing was written. It is the answer
-    /// for an ordinary (unelevated) run on a machine where the task folder is the machine's,
-    /// which is every machine: the write has to be made by an elevated process.
+    /// Task Scheduler returned `E_ACCESSDENIED` for this process's token: the write needs an
+    /// elevated process (the ordinary answer for an unelevated run).
     NeedsElevation,
-    /// The machine refused for a reason of its own — a policy, a broken Task Scheduler, a service
-    /// that is not running. Nothing was written.
+    /// The machine refused or the COM call failed for another reason: policy, broken/unreachable
+    /// Task Scheduler, COM init failure, or a failing `SetEnabled`.
+    /// GOTCHA: not a no-write guarantee — `register` returns this from `SetEnabled` after
+    /// `RegisterTaskDefinition` already wrote the definition.
     NoWrite,
 }
 
-/// What the machine holds about the task, read without asking anybody for anything.
+/// What the machine holds about the task, read without elevation (`facts`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Facts {
-    /// Whether a task of this name is there at all.
+    /// Whether a task named `TASK_NAME` exists.
     pub present: bool,
-    /// Whether a logon is allowed to run it — `Settings/Enabled` of the task, which Task Scheduler's
-    /// own `Disable` and the Startup page's switch write. A task that is present and disabled
-    /// starts nothing, exactly like a `Run` value Windows has been told not to run.
+    /// Whether a logon may start it: `Settings/Enabled` AND `LogonTrigger/Enabled` (a missing
+    /// element defaults to enabled; `read_through_the_service` lets the task's own `Enabled()`
+    /// override the XML-derived value). A present but disabled task starts nothing, like a `Run`
+    /// value Windows was told not to run.
     pub enabled: bool,
-    /// Whether it runs at the highest level available, which is the only setting here that makes a
-    /// logon start this app as an administrator.
+    /// Whether `RunLevel` is `HighestAvailable` — the only setting that makes a logon start this
+    /// app as administrator.
     pub elevated: bool,
-    /// The path the task's action names, as the machine spells it.
+    /// Path in the first `Command` element (the action this app writes), trimmed; `None` when
+    /// absent or empty.
     pub command: Option<String>,
 }
 
 impl Facts {
-    /// Whether the machine would start **this** copy of the app, elevated, at a logon: the whole of
-    /// what the tray's row is drawn from, and the whole of what a start checks before deciding
-    /// there is nothing to write.
+    /// Whether a logon would start *this* copy elevated: present, enabled, `HighestAvailable`, and
+    /// `command` names the same file as `exe` (`same_path`).
+    /// CONTRACT: drives the tray's `Run as Administrator` row
+    /// (`src/app/startup.rs::machine` -> `Machine::elevated`) and a start/reconcile check before
+    /// deciding there is nothing to write.
     pub(crate) fn starts_this_copy(&self, exe: &Path) -> bool {
         if !(self.present && self.enabled && self.elevated) {
             return false;
@@ -118,13 +115,14 @@ impl Facts {
     }
 }
 
-/// The task's own path in the Task Scheduler tree.
+/// Task Scheduler path in the root folder: `\<TASK_NAME>`.
 fn task_path() -> String {
     format!("\\{TASK_NAME}")
 }
 
-/// Where the Task Scheduler service keeps the task's XML, which is what a run may read without a
-/// token of its own.
+/// Where the Task Scheduler service mirrors the task XML
+/// (`%SystemRoot%\System32\Tasks\<TASK_NAME>`), readable unelevated.
+/// CONTRACT: `None` when `SystemRoot` is unset.
 fn stored_file() -> Option<PathBuf> {
     let root = std::env::var_os("SystemRoot")?;
     Some(
@@ -135,33 +133,35 @@ fn stored_file() -> Option<PathBuf> {
     )
 }
 
-/// What the machine holds about the task.
+/// What the machine holds about the task; defaults (`present: false`) if neither source answers.
 ///
-/// The service is asked first, because it is the truth about a task that was registered and then
-/// edited from Task Scheduler's own window; the file is the fallback for a machine where the
-/// service does not answer this process (a broken service, a policy), and it is stale in one known
-/// way: the file is written when the task is registered and when the machine is told to change it,
-/// and a change that the service applied but did not write back leaves an old document there — which
-/// shows up as a path this app then rewrites, and never as a checkmark that lies about a task.
+/// ORDER: the service is asked first (`read_through_the_service`) because it reflects tasks
+/// registered and then edited in Task Scheduler; the service's mirrored file (`read_the_file`) is
+/// the fallback when the service refuses this process (broken service, policy).
+/// GOTCHA: the file is written at registration and on service-applied changes; a change the
+/// service did not write back leaves a stale document. That surfaces as an old path (a
+/// false-negative checkmark), which the reconciler rewrites — never as a checkmark that lies about
+/// a task.
 pub(crate) fn facts() -> Facts {
     read_through_the_service()
         .or_else(read_the_file)
         .unwrap_or_default()
 }
 
-/// Ask the Task Scheduler service for the task's XML.
+/// Ask the Task Scheduler service for the task's XML and `Enabled()` flag; `None` on any failure
+/// or if the XML is not a task document.
 fn read_through_the_service() -> Option<Facts> {
     let service = connect()?;
 
-    // Safety: the folder path is this function's own string, and the interface it answers is what
-    // the read below is made through.
+    // SAFETY: the folder path is a live BSTR owned by this call; the returned interface is used
+    // only for the reads below.
     let folder = unsafe { service.GetFolder(&BSTR::from("\\")) }.ok()?;
-    // Safety: as above, and a task that is not there answers an error rather than a null interface.
+    // SAFETY: as above; a missing task returns Err rather than a null interface.
     let task = unsafe { folder.GetTask(&BSTR::from(TASK_NAME)) }.ok()?;
 
-    // Safety: the interface above is a registered task, and its own XML is a string it hands over.
+    // SAFETY: `task` is a live registered task; `Xml` returns a BSTR owned by this call.
     let xml = unsafe { task.Xml() }.ok()?;
-    // Safety: `Enabled` is a `VARIANT_BOOL` out-parameter of a live interface.
+    // SAFETY: `Enabled` is a `VARIANT_BOOL` out-parameter call on the live task interface.
     let enabled = unsafe { task.Enabled() }.map(|flags| flags.as_bool());
 
     let facts = facts_of_xml(&xml.to_string())?;
@@ -173,39 +173,40 @@ fn read_through_the_service() -> Option<Facts> {
     })
 }
 
-/// Read the task out of the service's own copy of it.
+/// Read the task from the service's mirrored file (`stored_file`); `None` if missing, unreadable,
+/// or not a task document.
 fn read_the_file() -> Option<Facts> {
     let bytes = std::fs::read(stored_file()?).ok()?;
     let text = decode_utf16(&bytes)?;
 
-    // The file is named for the task and is the service's own record of it, so its presence is the
-    // task's — and its document says the rest. A file that was truncated, or one left half-written
-    // by a machine that lost power, is not a document and is not a task either: an answer of
-    // nothing is read as one the service is asked about rather than as a task of the wrong kind.
+    // The file is named for the task and is the service's own record, so its presence means the
+    // task exists and the document supplies the rest. A truncated or half-written file (power loss)
+    // fails `facts_of_xml` and yields `None`, which `facts` treats as absent — never as a task of
+    // the wrong kind.
     facts_of_xml(&text)
 }
 
-/// The facts an exported task document states, or nothing where the text is not one.
+/// Parse an exported Task Scheduler XML document into `Facts`; `None` if the text is not
+/// well-formed XML or its root element is not `Task`.
 ///
-/// It is the read the tray needs and the read a test can hold: the document is the platform's, so
-/// what is taken from it is a path, two booleans and one string, each asked by its own element.
+/// CONTRACT: elements are matched by local name, namespace-agnostic (roxmltree `has_tag_name`
+/// with no namespace), so the default task namespace does not matter.
 pub(crate) fn facts_of_xml(text: &str) -> Option<Facts> {
     let document = roxmltree::Document::parse(text).ok()?;
     let root = document.root_element();
 
-    // A document that is not a task is not read as one with the defaults filled in: what this
-    // answers decides whether the tray claims a machine will start this app at a logon.
+    // A non-`Task` root is rejected rather than read with defaults filled in: the result decides
+    // whether the tray claims a logon will start this app.
     if !root.has_tag_name("Task") {
         return None;
     }
 
     let node = |name: &str| root.descendants().find(|node| node.has_tag_name(name));
 
-    // **The two `Enabled` elements mean different things, and the task's own is the one that
-    // matters.** `Settings/Enabled` is whether the task is enabled at all — Task Scheduler's own
-    // `Disable` and the switch on **Settings → Apps → Startup** write it — while
-    // `Triggers/LogonTrigger/Enabled` is whether that one trigger fires. A task whose trigger was
-    // switched off starts nothing, so an answer of "there" has to hold both.
+    // GOTCHA: two `Enabled` elements mean different things and both must be true:
+    // `Settings/Enabled` (Task Scheduler's Disable / Settings -> Apps -> Startup switch) and
+    // `LogonTrigger/Enabled` (whether this trigger fires). A task whose trigger is off starts
+    // nothing, so `enabled` requires both.
     let truthy = |node: Option<roxmltree::Node<'_, '_>>| {
         node.and_then(|element| element.text())
             .map(|text| text.trim().eq_ignore_ascii_case("true"))
@@ -216,23 +217,23 @@ pub(crate) fn facts_of_xml(text: &str) -> Option<Facts> {
             .children()
             .find(|child| child.has_tag_name("Enabled"))
     }))
-    // A task that says nothing about its own enable flag is one Task Scheduler's default applies
-    // to, and the default is enabled.
+    // Missing Settings/Enabled uses Task Scheduler's default: enabled.
     .unwrap_or(true)
         && truthy(node("LogonTrigger").and_then(|trigger| {
             trigger
                 .children()
                 .find(|child| child.has_tag_name("Enabled"))
         }))
-        // And a trigger nobody wrote an enable flag for is a trigger that fires.
+        // Missing trigger Enabled fires.
         .unwrap_or(true);
 
+    // `RunLevel` must be exactly `HighestAvailable` (ASCII case-insensitive).
     let elevated = node("RunLevel")
         .and_then(|element| element.text())
         .is_some_and(|text| text.trim().eq_ignore_ascii_case("HighestAvailable"));
 
-    // `Command` is the action's own path. The first one is the action this app wrote; a task
-    // somebody edited to hold more than one is read by its first, which is what a logon runs first.
+    // First `Command` element = the action this app wrote. A task edited to hold several actions is
+    // judged by its first (the one a logon runs first).
     let command = node("Command")
         .and_then(|element| element.text())
         .map(|text| text.trim().to_string())
@@ -246,7 +247,10 @@ pub(crate) fn facts_of_xml(text: &str) -> Option<Facts> {
     })
 }
 
-/// The text of a task file the Task Scheduler wrote: UTF-16, with or without its byte order mark.
+/// Decode a Task Scheduler task file: UTF-16LE with optional leading `FF FE` BOM; invalid code
+/// units become U+FFFD via `from_utf16_lossy`.
+/// GOTCHA: a trailing odd byte is dropped by `as_chunks::<2>()`, and a big-endian `FE FF` BOM is not
+/// handled. CONTRACT: always returns `Some`.
 fn decode_utf16(bytes: &[u8]) -> Option<String> {
     let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
     let units: Vec<u16> = body
@@ -259,25 +263,28 @@ fn decode_utf16(bytes: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-/// Register the task, replacing one of the same name, and enable it.
+/// Register (or replace) the task from `document(exe, user)` and enable it.
 ///
-/// The definition it writes is [`document`], and the principal it is handed is the desktop
-/// account's — the one whose logon is to start this app — rather than this process's own, because an
-/// elevated run answering another account's prompt is an account whose logon nobody sits at (see
-/// `app::elevation`).
+/// CONTRACT: `user` is the desktop account whose logon starts the app
+/// (`src/app/startup.rs::enable_the_task` passes `elevation::desktop_user_name`), not necessarily
+/// this process's own account — an elevated helper may answer another account's prompt whose logon
+/// nobody sits at (`src/app/elevation.rs`).
+/// ORDER: `RegisterTaskDefinition` with `TASK_CREATE_OR_UPDATE` + `TASK_LOGON_INTERACTIVE_TOKEN`,
+/// then `SetEnabled(true)` (a replaced task could be disabled).
+/// ERRORS: `E_ACCESSDENIED` -> `Refused::NeedsElevation`; any other failure -> `Refused::NoWrite`.
 pub(crate) fn register(exe: &Path, user: &str) -> Result<(), Refused> {
     let service = connect().ok_or(Refused::NoWrite)?;
 
-    // Safety: every interface here is a live member of the one above it, and each call is followed
-    // by its own answer rather than assumed.
+    // SAFETY: each interface is a live member of the one above it; each call's error maps to
+    // `Refused::NoWrite`.
     let (folder, definition) = unsafe {
         let root = service
             .GetFolder(&BSTR::from("\\"))
             .map_err(|_| Refused::NoWrite)?;
         let definition = service.NewTask(0).map_err(|_| Refused::NoWrite)?;
 
-        // The whole of the task is the document: `XmlText` is how a definition that came from a
-        // document rather than from the setters beside it is put back into one.
+        // The document is the whole definition: `SetXmlText` parses it and replaces any
+        // setter-built state.
         definition
             .SetXmlText(&BSTR::from(document(exe, user)))
             .map_err(|_| Refused::NoWrite)?;
@@ -285,7 +292,8 @@ pub(crate) fn register(exe: &Path, user: &str) -> Result<(), Refused> {
         (root, definition)
     };
 
-    // Safety: the definition was just written by this call and is not held by anything else.
+    // SAFETY: `definition` was just built above and is not shared; every VARIANT argument is a
+    // temporary alive for the call.
     let registered = unsafe {
         folder.RegisterTaskDefinition(
             &BSTR::from(task_path()),
@@ -299,8 +307,8 @@ pub(crate) fn register(exe: &Path, user: &str) -> Result<(), Refused> {
     };
 
     let task = registered.map_err(|error| {
-        // `E_ACCESSDENIED` is the machine refusing this token rather than the write being wrong,
-        // and it is the one answer a caller has something to do about.
+        // Only `E_ACCESSDENIED` is actionable by callers (raise elevation); anything else is
+        // `NoWrite`.
         if error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
             Refused::NeedsElevation
         } else {
@@ -308,18 +316,20 @@ pub(crate) fn register(exe: &Path, user: &str) -> Result<(), Refused> {
         }
     })?;
 
-    // Safety: a registered task, and the flag is what Task Manager's own switch writes.
+    // SAFETY: `task` is the live registered task; `VARIANT_BOOL(-1)` is true, the value Task
+    // Scheduler's own Enable/Disable switch writes.
     unsafe { task.SetEnabled(VARIANT_BOOL(-1)) }.map_err(|_| Refused::NoWrite)?;
 
     Ok(())
 }
 
-/// Remove the task. A task that is not there is already what was asked for.
+/// Remove the task; an absent task is success.
+/// ERRORS: `E_ACCESSDENIED` -> `NeedsElevation`; other failures -> `NoWrite`.
 pub(crate) fn unregister() -> Result<(), Refused> {
     let service = connect().ok_or(Refused::NoWrite)?;
 
-    // Safety: the folder is a live interface, and a delete of a name that is not there answers an
-    // error this reads as settled — an absence is what a removal is for.
+    // SAFETY: `root` is a live folder interface; `DeleteTask` on a missing name returns an error
+    // handled below as already removed.
     let deleted = unsafe {
         let root = service
             .GetFolder(&BSTR::from("\\"))
@@ -332,8 +342,8 @@ pub(crate) fn unregister() -> Result<(), Refused> {
         Err(error) if error.code() == windows::Win32::Foundation::E_ACCESSDENIED => {
             Err(Refused::NeedsElevation)
         }
-        // `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: there is no such task, which is the state a
-        // successful removal leaves behind.
+        // `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)`: no such task — the state a successful removal
+        // leaves behind.
         Err(error)
             if error.code() == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult() =>
         {
@@ -343,13 +353,15 @@ pub(crate) fn unregister() -> Result<(), Refused> {
     }
 }
 
-/// Start the task now, which is how the app comes back elevated after the row was turned on: the
-/// very record that starts it at a logon is the one that starts it here, so what a user gets is
-/// what they will get tomorrow rather than a second way of starting it.
+/// Start the task now via Task Scheduler's `Run`; used to bring the app back elevated after the
+/// `Run as Administrator` row is turned on (`src/app/startup.rs::start_the_task`).
+/// CONTRACT: runs the same record that starts at logon, with no parameters like the `Run` value it
+/// replaces. ERRORS: any failure -> `Refused::NoWrite`.
 pub(crate) fn run_now() -> Result<(), Refused> {
     let service = connect().ok_or(Refused::NoWrite)?;
 
-    // Safety: as above; `Run` takes the parameters a task may be given, which this one has none of.
+    // SAFETY: `root` and `task` are live interfaces; `Run` receives an empty `VARIANT` parameter
+    // list because the task takes no arguments.
     unsafe {
         let root = service
             .GetFolder(&BSTR::from("\\"))
@@ -358,8 +370,6 @@ pub(crate) fn run_now() -> Result<(), Refused> {
             .GetTask(&BSTR::from(TASK_NAME))
             .map_err(|_| Refused::NoWrite)?;
 
-        // The parameters a task may be given, of which this one is handed none — a `Run` value has
-        // no arguments either, which is the whole of what the task replaces.
         task.Run(&VARIANT::default())
             .map_err(|_| Refused::NoWrite)?;
     }
@@ -367,28 +377,27 @@ pub(crate) fn run_now() -> Result<(), Refused> {
     Ok(())
 }
 
-/// The Task Scheduler's own object, connected to this machine.
+/// Connected Task Scheduler COM object for this machine.
 ///
-/// **The apartment is the process's, and it is made here rather than trusted to the caller.** A
-/// thread that has never joined one cannot create anything: `CoCreateInstance` answers
-/// `CO_E_NOTINITIALIZED` (measured: `0x800401F0`), and the two callers that write a task are exactly
-/// such threads — the elevated helper makes its one write and exits before the tray's own
-/// `CoInitializeEx`, and the reconciler at a start runs ahead of it too. A write that could not even
-/// be attempted was reported as the machine refusing one, which is the one answer a user cannot act
-/// on. `CoIncrementMTAUsage` is the platform's own answer for code that cannot control its caller:
-/// it puts the process in an apartment without moving the calling thread, and a thread that has used
-/// it can still join one of its own afterwards (measured: `S_OK`). The count is never given back —
-/// the process is what holds it, and this app's process lives until it is closed.
+/// INVARIANT: the process joins an MTA via `CoIncrementMTAUsage` before any `CoCreateInstance`, once
+/// per process (`APARTMENT`), so callers may be threads that never called `CoInitializeEx`.
+/// GOTCHA: without it `CoCreateInstance` returns `CO_E_NOTINITIALIZED` (measured: `0x800401F0`) on
+/// the elevated helper thread and the startup reconciler thread, which both run before the tray's
+/// `CoInitializeEx`; such a write was reported as the machine refusing one. `CoIncrementMTAUsage`
+/// puts the process in an apartment without moving the calling thread, and a thread that used it
+/// can still join its own apartment afterwards (measured: `S_OK`). The MTA usage count is never
+/// decremented — the process holds it until exit.
 fn connect() -> Option<ITaskService> {
     static APARTMENT: OnceLock<()> = OnceLock::new();
 
     APARTMENT.get_or_init(|| {
-        // Safety: a call of the platform's with no arguments; the cookie it answers is the
-        // process's and is deliberately not held, because it is never given back.
+        // SAFETY: no-argument platform call; the returned cookie is process-owned and deliberately
+        // never released (no `CoDecrementMTAUsage`).
         let _ = unsafe { CoIncrementMTAUsage() };
     });
 
-    // Safety: a local server object of the Shell's own; the apartment is the process's, made above.
+    // SAFETY: `TaskScheduler` is a registered COM class (`CLSID_TaskScheduler`), not a pointer; the
+    // process MTA was established above, and both call errors map to `None`.
     unsafe {
         let service: ITaskService =
             CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -404,11 +413,13 @@ fn connect() -> Option<ITaskService> {
     }
 }
 
-/// The task document: the whole of what [`register`] writes.
+/// Build the full Task Scheduler XML document `register` writes for `exe` (action path + working
+/// directory) and `user`.
 ///
-/// `user` is written into both the trigger and the principal, which is what makes the task belong
-/// to one account rather than to whoever happens to sign in. Both are escaped, because a path and
-/// an account name are text a person's machine provided rather than text this app decided.
+/// CONTRACT: `user` appears in both `LogonTrigger/UserId` and `Principal/UserId`, so the task
+/// belongs to one account rather than whoever signs in; `command`, `working`, `user` and
+/// `description` are XML-escaped (`escape`). GOTCHA: `command` is unquoted; `working` falls back to
+/// `C:\` when `exe.parent()` is `None`.
 pub(crate) fn document(exe: &Path, user: &str) -> String {
     let command = escape(&crate::paths::plain_path(exe));
     let working = escape(
@@ -467,14 +478,12 @@ pub(crate) fn document(exe: &Path, user: &str) -> String {
 "#,
         description = escape(TASK_DESCRIPTION),
         name = TASK_NAME,
-        // The account is escaped where it is written rather than into a binding, because a format
-        // string's own braces are the other thing this document holds: the description is escaped
-        // into its argument the same way round.
+        // Named argument is pre-escaped; `escape` is not called inline inside the format string.
         user = escape(user),
     )
 }
 
-/// Text as an XML element's own content: the five characters a document cannot hold as they are.
+/// Escape XML element content: `& < > " '` become `&amp; &lt; &gt; &quot; &apos;`.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
 
@@ -492,11 +501,11 @@ fn escape(text: &str) -> String {
     out
 }
 
-/// Whether two spellings are the path of one file, as the machine reads a path.
-///
-/// The same question `app::startup` asks of a `Run` value, and answered the same way: the spelling
-/// settles what it can, and where the two read differently the files themselves are asked, which is
-/// what settles a short name for a folder or a junction.
+/// Whether two spellings name one file as the machine reads paths: compare `plain_path` spellings
+/// case-insensitively; if unequal, canonicalize both and compare again (resolves 8.3 short names
+/// and junctions).
+/// CONTRACT: same rule as `src/app/startup.rs::same_path` for `Run` values; an unresolvable path
+/// answers `false` (an entry naming a deleted copy).
 fn same_path(registered: &str, running: &Path) -> bool {
     let left = crate::paths::plain_path(Path::new(registered.trim()));
     let right = crate::paths::plain_path(running);
@@ -517,8 +526,9 @@ fn same_path(registered: &str, running: &Path) -> bool {
 mod tests {
     use super::*;
 
-    /// The document this app writes, read back: every fact the tray draws a row from survives the
-    /// round trip, and the two things a logon needs — the run level and the account — are in it.
+    /// CONTRACT: `document` -> `facts_of_xml` round-trips all facts: present, enabled,
+    /// `HighestAvailable`, unquoted exe path, and `starts_this_copy` true for the same exe and
+    /// false for another copy.
     #[test]
     fn the_task_this_app_writes_is_read_back_as_it_was_written() {
         let exe = Path::new(r"C:\Program Files\Rust Hover Preview\rust-hover-preview.exe");
@@ -549,8 +559,7 @@ mod tests {
         );
     }
 
-    /// The account is written into both halves of the document, so a task belongs to the logon it
-    /// was made for rather than to whoever signs in next.
+    /// CONTRACT: the account appears in both `LogonTrigger/UserId` and `Principal/UserId`.
     #[test]
     fn the_account_is_in_the_trigger_and_in_the_principal() {
         let xml = document(Path::new(r"C:\app\app.exe"), r"LAPTOP\name");
@@ -562,8 +571,8 @@ mod tests {
         );
     }
 
-    /// A path holding the characters a document cannot carry is carried anyway, and read back as
-    /// the path it is: a user's folder is theirs to name.
+    /// CONTRACT: `& < >` in the exe path and account are XML-escaped in the document and read back
+    /// as the original path.
     #[test]
     fn a_path_of_odd_characters_survives_the_document() {
         let exe = Path::new(r"C:\a & b<c>d\app.exe");
@@ -581,10 +590,12 @@ mod tests {
         );
     }
 
-    /// A task somebody turned off in Task Scheduler starts nothing, and the row has to be able to
-    /// say so: the flag is read from the document exactly like a `Run` value's approved flag.
+    /// CONTRACT: a disabled trigger (`LogonTrigger/Enabled` false) or disabled task makes `enabled`
+    /// false and `starts_this_copy` false, mirroring a `Run` value whose `StartupApproved` flag is
+    /// off (`src/app/startup.rs::is_entry_enabled`).
     #[test]
     fn a_disabled_task_is_not_one_a_logon_runs() {
+        // First replace: LogonTrigger/Enabled off only.
         let xml = document(Path::new(r"C:\app\app.exe"), "user").replace(
             "<Enabled>true</Enabled>\n      <UserId>",
             "<Enabled>false</Enabled>\n      <UserId>",
@@ -600,14 +611,14 @@ mod tests {
             "and it is not a machine that starts this app"
         );
 
+        // Second replace: every `<Enabled>true</Enabled>` (trigger + Settings) turned off.
         let xml = document(Path::new(r"C:\app\app.exe"), "user")
             .replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>");
         let facts = facts_of_xml(&xml).expect("still a document");
         assert!(!facts.enabled, "so is a disabled task");
     }
 
-    /// A run level of `LeastPrivilege` is the task this app must not leave behind: it starts the
-    /// app, unelevated, which is exactly the state the row exists to leave.
+    /// CONTRACT: `RunLevel` `LeastPrivilege` is not elevated and does not start this copy.
     #[test]
     fn a_task_that_runs_at_the_lowest_level_is_not_an_elevated_start() {
         let xml = document(Path::new(r"C:\app\app.exe"), "user")
@@ -618,9 +629,8 @@ mod tests {
         assert!(!facts.starts_this_copy(Path::new(r"C:\app\app.exe")));
     }
 
-    /// Text that is not a task document is not a task: the reader answers nothing rather than
-    /// making one out of a file it does not understand — and an XML document that is not a `Task` is
-    /// not one either, however many of the elements this reads it happens to hold.
+    /// CONTRACT: empty/malformed XML, unclosed `<Task>`, and a non-`Task` root holding task-looking
+    /// elements all answer `None`.
     #[test]
     fn text_that_is_not_a_task_document_is_not_read_as_one() {
         assert!(facts_of_xml("").is_none());
@@ -635,11 +645,9 @@ mod tests {
         );
     }
 
-    /// The Task Scheduler is reachable from a thread that never asked for an apartment of its own,
-    /// which is the thread the elevated helper makes its one write on. `CoCreateInstance` answers
-    /// `CO_E_NOTINITIALIZED` there, and a write that could not even be attempted used to be reported
-    /// as the machine refusing one — a dialog naming a security policy over a thread that had never
-    /// asked COM for anything (see `connect`).
+    /// CONTRACT: `connect` succeeds on a fresh thread that never called `CoInitializeEx` (relies on
+    /// `CoIncrementMTAUsage` in `connect`). Regression guard: without it this answers false, which
+    /// used to surface as the machine refusing a write on the elevated helper's thread.
     #[test]
     fn the_task_service_is_reachable_from_a_thread_with_no_apartment_of_its_own() {
         let reached = std::thread::spawn(|| connect().is_some())
@@ -652,16 +660,16 @@ mod tests {
         );
     }
 
-    /// The document is one the Task Scheduler itself takes: `SetXmlText` parses it, so every element
-    /// sits where the service expects it and no value is out of range. That parser is the one a task
-    /// has to satisfy — the reader below can only check what it was written to check, and a document
-    /// only this app can read is a task no logon ever runs.
+    /// CONTRACT: the service's own `SetXmlText` parses `document(...)`: every element sits where
+    /// Task Scheduler expects and no value is out of range. Catches XML the real schema rejects that
+    /// `facts_of_xml` would accept.
     #[test]
     fn the_document_is_one_the_task_scheduler_itself_takes() {
         let exe = Path::new(r"C:\Program Files\Rust Hover Preview\rust-hover-preview.exe");
         let service = connect().expect("the Task Scheduler answers");
 
-        // Safety: a definition of the service's own, and a document this app wrote.
+        // SAFETY: `definition` is a fresh service task definition; `SetXmlText` parses the owned
+        // BSTR document and does not retain it.
         let accepted = unsafe {
             let definition = service.NewTask(0).expect("a new definition");
             definition.SetXmlText(&BSTR::from(document(exe, r"DESKTOP\someone")))
@@ -673,7 +681,8 @@ mod tests {
         );
     }
 
-    /// The service's own copy of a task is UTF-16, and is read with or without its byte order mark.
+    /// CONTRACT: `decode_utf16` decodes UTF-16LE bytes with and without the `FF FE` BOM back to the
+    /// original text.
     #[test]
     fn the_services_own_copy_of_a_task_is_utf16() {
         let text = document(Path::new(r"C:\app\app.exe"), "user");

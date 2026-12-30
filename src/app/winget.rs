@@ -1,31 +1,33 @@
-//! Installing a missing engine with `winget`, for the `Components → Install` rows.
+//! `winget` engine installs for the `Components -> Install` rows
+//! (`src/shell/tray/submenus.rs::append_install_menu`).
 //!
-//! Four decisions are the whole of it, and each is one a reader would otherwise reverse:
+//! INVARIANT: installs run unelevated with the desktop user's token. `winget` writes shims to
+//! `%LOCALAPPDATA%\Microsoft\WinGet\Links` and packages under
+//! `%LOCALAPPDATA%\Microsoft\WinGet\Packages`; an elevated run would install for the
+//! administrator token and leave this user's rows missing. On an elevated run
+//! `crate::app::hand_off::through_the_shell()` routes the start through the Shell token
+//! (`src/app/hand_off.rs::run`); otherwise `Command::new(comspec)` + `CREATE_NEW_CONSOLE`. A UAC
+//! prompt from a package's own installer is the installer's, not this app's.
 //!
-//! **It runs unelevated.** `winget` installs into the user's own profile — its shims in
-//! `%LOCALAPPDATA%\Microsoft\WinGet\Links`, its packages under `…\WinGet\Packages` — so an elevated
-//! run would install for the administrator that token belongs to and leave this user's rows exactly
-//! as missing as they were. A UAC prompt raised by a package's own installer is expected and is the
-//! installer's, not this app's.
+//! ORDER: `install` spawns one worker thread (`started`) and returns; the menu/tray thread never
+//! waits. The worker posts `WM_TRAY_INSTALL_FINISHED` (`WM_USER + 2`,
+//! `src/shell/tray/ids.rs`) via `src/shell/tray/event_loop.rs::note_install_finished`; the tray
+//! handler calls `settle` to clear `IN_FLIGHT`.
 //!
-//! **The menu's thread never waits.** An install is minutes — LibreOffice's and calibre's installers
-//! are the two slow ones — so it runs on a thread of its own, and what comes back is one `WM_APP`
-//! message on the tray window rather than a blocked message pump.
+//! Visible install: `run` writes a batch script (`script`) to
+//! `%TEMP%\rust-hover-preview-winget-{id}.cmd` and starts it in a new console
+//! (`CREATE_NEW_CONSOLE`) so the user watches `winget` run. On `if errorlevel 1` the script runs
+//! `winget source update` (stale-index fix from the README) and retries the same install once,
+//! then writes `%ERRORLEVEL%` to `%TEMP%\rust-hover-preview-winget-{id}.rc`. Output capture was
+//! rejected: failures are the one time an install matters, and a failed `winget` prints why.
+//! GOTCHA: the batch text is duplicated in `packaging/nsis/installer.nsi::EnginesInstallStart`
+//! (same paths, flags, retry, rc redirect); keep both texts in sync —
+//! `tests::the_script_carries_the_package_both_installs_and_where_the_code_is_left` pins the
+//! Rust text's package, attempts, source, and rc lines.
 //!
-//! **The install is visible, and the retry lives in the batch script.** What runs is a batch script
-//! written to `%TEMP%`, started in a console window of its own: the user watches `winget` download
-//! and install, and the second attempt — `winget source update` and the same install once more,
-//! the answer to the stale index the README walks a user through — is that same window's. Nothing
-//! is removed and nothing is retried interactively. Capturing the output instead was the thing
-//! this replaced: a silent, minutes-long download is a menu row saying `installing…` and a window
-//! nobody can read, and the one time an install matters is the time it fails. The script is the
-//! installer's engines page's script too (`packaging/nsis/installer.nsi`), so the two run the same
-//! flags and the same retry — keeping them identical is the point of the text being one function.
-//!
-//! **The `PATH` is re-read from the registry before the re-probe.** `winget` broadcasts an
-//! environment change, and a process that was already running does not see it: without this the
-//! engine it has just installed is still looked for in a `PATH` that does not name it, and reads as
-//! missing — the one answer installing it was for.
+//! PATH: `started` calls `refresh_path()` before `codecs::refresh()`, because `winget` adds its
+//! `Links` folder to the user `Path` and broadcasts the change, but an already-running process
+//! does not see it; without the re-read the just-installed engine reads as missing.
 
 use crate::app::dialogs;
 use crate::formats::codecs::{self, Row};
@@ -41,42 +43,47 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ,
 };
 
-/// `CREATE_NEW_CONSOLE`: the flag that makes the script's console a window of its own rather than
-/// one borrowed from whatever started it — which, for a process with no console at all, there is
-/// none of. `engine_processes::hidden_command` is the opposite flag and other callers' business.
+/// `CREATE_NEW_CONSOLE` (0x10): gives the script a console window of its own even though this
+/// GUI process has none. Opposite of `CREATE_NO_WINDOW` in
+/// `src/app/engine_processes.rs::hidden_command`; other spawn sites set flags themselves.
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-/// How often the worker looks for the exit code the script leaves beside itself. The window, and
-/// with it the user, is the progress display: this only has to notice a file appear.
+/// Poll interval `run` waits between looks for the `.rc` exit-code file. UNIT: ms.
+/// The visible console is the progress display; this only notices a file appear.
 const POLL: Duration = Duration::from_millis(250);
 
-/// The two keys a process's environment is composed from, machine first and user over it.
+/// Registry keys `refresh_path` reads: machine environment first, then the user's. `%var%`
+/// expansion looks names up in machine values first, then user values, then this process's
+/// environment; composed `PATH` is machine `Path` + `;` + user `Path`.
 const MACHINE_ENVIRONMENT: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
 const USER_ENVIRONMENT: &str = "Environment";
 
-/// The install in flight, by package id, so the menu can say which row is being installed and no
-/// second one is started while it is (see `install`).
+/// Package id of the install in flight (`None` when idle). Read via `in_flight` by
+/// `src/shell/tray/submenus.rs::{append_install_menu, install_row, install_engine}` to label the
+/// busy row (`tray.installing`), gray out every Install row, and reject clicks; set by `install`,
+/// cleared by `settle`.
 static IN_FLIGHT: Lazy<Mutex<Option<&'static str>>> = Lazy::new(|| Mutex::new(None));
 
-/// Which engine is being installed right now, if one is: the `Components → Install` rows read it to
-/// label the row and to keep every row unpickable while it is in flight.
+/// Package id being installed right now, or `None`; `Components -> Install` rows
+/// (`src/shell/tray/submenus.rs::append_install_menu`) label and gray out all rows while `Some`.
 pub(crate) fn in_flight() -> Option<&'static str> {
     IN_FLIGHT.lock().ok().and_then(|slot| *slot)
 }
 
-/// Note that the worker has finished with the install slot, which the tray window does when the
-/// message the worker posted reaches it (`WM_TRAY_INSTALL_FINISHED`).
+/// Clear the install slot (`IN_FLIGHT = None`); called on the tray thread in
+/// `src/shell/tray/event_loop.rs` when `WM_TRAY_INSTALL_FINISHED` arrives from the worker.
 pub(crate) fn settle() {
     if let Ok(mut slot) = IN_FLIGHT.lock() {
         *slot = None;
     }
 }
 
-/// Install one engine of the `Components` rows, on a thread of its own.
-///
-/// Nothing is started where `winget` is not there — the rows are only offered where it is (see
-/// `codecs::winget`) — and nothing is started while another install is in flight: one install at a
-/// time is the whole of the guard, and there is never a second worker.
+/// Start installing `row`'s `winget` package on a dedicated thread (`started`, then
+/// `crate::shell::tray::note_install_finished` to post `WM_TRAY_INSTALL_FINISHED`).
+/// CONTRACT: no-op when `row.winget` is `None`, when `codecs::winget()` finds no `winget`
+/// (`src/formats/codecs.rs::winget`; the Install submenu is only offered with it), when the
+/// `IN_FLIGHT` lock is poisoned, or when a slot is already taken (checked and set under the same
+/// lock, so at most one worker runs at a time).
 pub(crate) fn install(row: &Row) {
     let Some(id) = row.winget else {
         return;
@@ -106,16 +113,17 @@ pub(crate) fn install(row: &Row) {
     });
 }
 
-/// The worker: run the script, re-probe, and report what the exit code says went wrong.
-///
-/// Nothing is reported where the window was closed before the script left its exit code: a window
-/// closed that early takes the install with it, and there is no failure to hand the user that the
-/// window did not already say.
+/// Worker body: `run` the script, re-probe, then report by exit code. ORDER: `refresh_path()`
+/// before `codecs::refresh()` so the winget shim just written resolves (module note).
+/// `Some(0)` -> `codecs::note_installed(id)`; `Some(code)` ->
+/// `dialogs::report_install_failure(name, code)` (`dialog.install_failure`); `None` (console
+/// closed before `.rc`, Shell bound elapsed, or write/spawn failed) -> silent, no failure box (the
+/// visible console already said why, or nothing ran).
 fn started(winget: &Path, name: &'static str, id: &'static str) {
     let code = run(winget, id);
 
-    // Before the re-probe, and not after it: the shim `winget` just wrote is on a `PATH` this
-    // process was not told about (see the module's own note).
+    // Before the re-probe: the shim `winget` just wrote is on a `PATH` this process was not told
+    // about (module note).
     refresh_path();
     codecs::refresh();
 
@@ -126,9 +134,10 @@ fn started(winget: &Path, name: &'static str, id: &'static str) {
     }
 }
 
-/// The two files an install leaves in `%TEMP%`, under the package id: the script run in the
-/// console window, and the `.rc` that carries the exit code back here — the same two paths the
-/// installer's engines page writes, so the two can never be running different installs.
+/// `(script, rc)` paths in `%TEMP%`: `rust-hover-preview-winget-{id}.cmd` and `.rc`.
+/// CONTRACT: same two names as `packaging/nsis/installer.nsi::EnginesInstallStart`
+/// (`$TEMP\rust-hover-preview-winget-$EnginesId.cmd` and
+/// `$TEMP\rust-hover-preview-winget-$EnginesId.rc`).
 fn paths(id: &str) -> (PathBuf, PathBuf) {
     let stem = format!("rust-hover-preview-winget-{id}");
     let temp = std::env::temp_dir();
@@ -139,15 +148,14 @@ fn paths(id: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-/// The batch text, as one string from one function: the app runs it and the installer's engines
-/// page writes it, and the parity between them is what the text being here buys.
-///
-/// The retry is inside it rather than in either caller, and so is the reason it is a console
-/// window's business: `winget` prints why it failed, and only a window that stays up long enough
-/// to be read says it. `%ERRORLEVEL%` is read after the `if` block rather than inside it, where
-/// batch would have expanded it before the block ran. The redirect comes before the `echo`
-/// because `echo %ERRORLEVEL%> file` is a handle-`0` redirect with no output at all the moment
-/// the code is a single digit.
+/// The batch script text (CRLF, ASCII-only: `cmd` reads it in its own codepage), written to the
+/// `.cmd` path; `packaging/nsis/installer.nsi::EnginesInstallStart` writes the same text.
+/// Contents: `winget install -e --id {id} --source winget --silent --accept-package-agreements
+/// --accept-source-agreements --disable-interactivity`; on `if errorlevel 1` -> `winget source
+/// update` + the same install once; then `> "{rc}" echo %ERRORLEVEL%`, message, `pause >nul`.
+/// GOTCHA: `%ERRORLEVEL%` is read after the `if` block because `%VAR%` inside a parenthesized
+/// block expands when the block is parsed; the redirect precedes `echo` because a digit before
+/// `>` is parsed as a handle redirect (`echo 1> file` writes `ECHO is on.`, not the code).
 fn script(winget: &Path, id: &str, rc: &Path) -> String {
     let install = format!(
         " install -e --id {id} --source winget --silent --accept-package-agreements \
@@ -174,28 +182,29 @@ fn script(winget: &Path, id: &str, rc: &Path) -> String {
         + "\r\n"
 }
 
-/// Start the script in a console of its own, and answer with the exit code it left behind — or
-/// nothing where the window went before it wrote one.
-///
-/// There is no deadline of this side's for an install it started itself: the user is watching the
-/// install, closing the window is the way to end it, and a timeout would end an install nobody
-/// wanted ended. A console the Shell started is the one case with one — this app has no handle on
-/// that process, so a window closed early would otherwise leave this worker waiting for a file that
-/// is never written — and the bound is long enough that no install of any engine reaches it.
+/// Write the script and start it in a new console, then wait for the `.rc` exit code: `Some(code)`
+/// once it parses, `None` when `.cmd` cannot be written, spawn fails, the owned child exits
+/// without writing `.rc`, or the Shell bound hits.
+/// ORDER: remove stale `.rc` -> write `.cmd` -> spawn -> loop { read+parse `.rc` -> check child
+/// exit -> check bound -> sleep `POLL` }.
+/// Two roads: `hand_off::through_the_shell()` -> `hand_off::run(comspec, "/c \"script\"")`
+/// (Shell/desktop token, no child handle; bounded by `THE_SHELLS_INSTALL_GIVES_UP_AFTER`);
+/// otherwise `Command::new(comspec).args(["/c", script])` + `CREATE_NEW_CONSOLE` (owned child
+/// watched via `try_wait`). No timeout on the owned child: the user closes a stuck install's
+/// console and that exit ends the wait.
 fn run(winget: &Path, id: &str) -> Option<i32> {
     let (path, rc) = paths(id);
 
-    // A stale `.rc` would be read as this install's answer the moment it appeared.
+    // Remove stale `.rc`: a prior run's code would otherwise be read as this install's.
     let _ = std::fs::remove_file(&rc);
     std::fs::write(&path, script(winget, id, &rc)).ok()?;
 
     let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
 
-    // **`winget` is a hand-off, and on an elevated run the Shell starts it.** The console window is
-    // the user's own, `winget` installs into the profile of the account at the desktop rather than
-    // into whichever administrator an elevated token belongs to, and the progress the window shows
-    // is progress in an installation this user can actually run (`app::hand_off`). Off that road —
-    // an ordinary run — this is the console window this app has always opened.
+    // GOTCHA: on an elevated run `hand_off::through_the_shell()` holds and the start goes through
+    // `hand_off::run` (Shell/desktop token): the console is the desktop user's and `winget`
+    // installs into that user's profile, not an administrator's (see `src/app/hand_off.rs`).
+    // Ordinary run: spawn the console directly with `CREATE_NEW_CONSOLE`.
     let mut child = match crate::app::hand_off::through_the_shell() {
         true => {
             let line = format!("/c \"{}\"", path.display());
@@ -221,16 +230,15 @@ fn run(winget: &Path, id: &str) -> Option<i32> {
     let shell_started = matches!(child, Started::ThroughTheShell);
 
     loop {
-        // A code that does not read back yet is a file still being written, and one more look is
-        // cheaper than a failure read off half of it.
+        // A `.rc` that does not parse yet may be half-written; look again next tick.
         if let Ok(text) = std::fs::read_to_string(&rc) {
             if let Ok(code) = text.trim().parse() {
                 return Some(code);
             }
         }
 
-        // The child this side holds is one it started; a console the Shell started is a process
-        // this app has no handle on, and its answer is the code it leaves in the file above.
+        // Started::Child is this app's own child (`try_wait`); Started::ThroughTheShell gives no
+        // process handle, so only `.rc` or the bound ends its wait.
         let console_exited = match &mut child {
             Started::Child(child) => matches!(child.try_wait(), Ok(Some(_))),
             Started::ThroughTheShell => false,
@@ -248,9 +256,10 @@ fn run(winget: &Path, id: &str) -> Option<i32> {
     }
 }
 
-/// Whether the wait for the script's exit code is over: a console this side started that has left
-/// wrote no code, and an install the Shell started is only waited on for its bound — this app has
-/// no handle on that console, so a closed window would otherwise hold `IN_FLIGHT` for hours.
+/// Whether `run`'s wait is over: `true` when the owned child `console_exited`, or when
+/// `shell_started` and `elapsed >= bound`. Pure so tests can check both roads without processes.
+/// WHY the Shell bound: a Shell-started console has no handle here, so a closed window would
+/// otherwise hold `IN_FLIGHT` until the app exits.
 fn the_wait_is_over(
     shell_started: bool,
     console_exited: bool,
@@ -263,28 +272,25 @@ fn the_wait_is_over(
     shell_started && elapsed >= bound
 }
 
-/// How long an install the Shell started is waited on: a bound rather than a deadline, since the
-/// console is no handle of this app's to watch (see `run`). It is long enough for the slowest
-/// installer and short enough that a console closed early does not hold the install slot for hours.
+/// Bound for a Shell-started install (no child handle to watch; see `run`). UNIT: 30 min;
+/// long enough for the slowest installer and short enough that a console closed early releases
+/// `IN_FLIGHT`. Parity: `packaging/nsis/installer.nsi::ENGINES_INSTALL_TICKS` caps its wait at
+/// half an hour (7200 x 250 ms ticks) without stopping the install itself.
 const THE_SHELLS_INSTALL_GIVES_UP_AFTER: Duration = Duration::from_secs(30 * 60);
 
-/// What is holding the install's console window: a process this app started, or one the Shell did.
+/// What `run` waits on: a `Child` this app spawned, or a Shell-token start with no handle.
 enum Started {
     Child(std::process::Child),
     ThroughTheShell,
 }
 
-/// Point this process's `PATH` at the one the machine has now, machine values first and this user's
-/// over them — the order Windows composes a process's `PATH` in.
-///
-/// `winget` writes its shims to `%LOCALAPPDATA%\Microsoft\WinGet\Links`, adds the folder to the
-/// user's `Path` and broadcasts the change; a process that is already running is not told, and its
-/// `PATH` keeps the folders it started with. Reading the two keys back is what makes the folder a
-/// part of this process's search, and what makes the engine an install just put there a preview can
-/// lean on without a restart.
-///
-/// Expanded from the values themselves, since a `REG_EXPAND_SZ` `Path` is written with
-/// `%USERPROFILE%`-style names in it rather than with the names expanded.
+/// Rebuild this process's `PATH` from the registry (`MACHINE_ENVIRONMENT`, `USER_ENVIRONMENT`):
+/// machine `Path` then user `Path`, joined with `;`; `set_var("PATH", ...)` only when the joined
+/// result is non-empty. Values are stored unexpanded (`REG_EXPAND_SZ`), so each is run through
+/// `expand` with `named` (machine values then user values) as the `%name%` lookup table.
+/// WHY: `winget` adds `%LOCALAPPDATA%\Microsoft\WinGet\Links` to the user `Path` and broadcasts
+/// the change, but a running process keeps its old environment; re-reading lets `codecs::refresh`
+/// find the new shim without a restart (module note).
 fn refresh_path() {
     let machine = environment(HKEY_LOCAL_MACHINE, MACHINE_ENVIRONMENT);
     let user = environment(HKEY_CURRENT_USER, USER_ENVIRONMENT);
@@ -310,8 +316,10 @@ fn refresh_path() {
     }
 }
 
-/// Every value of one environment key that holds text, as the name it is written under and what it
-/// holds. Anything else — a number, a binary value — is not an environment variable and is skipped.
+/// Enumerate one registry environment key: every value readable as text (`REG_SZ` or
+/// `REG_EXPAND_SZ`, size >= 2 bytes) as `(name, unexpanded value)`; numbers, binary, and
+/// `REG_MULTI_SZ` are skipped (`value_of`). Stops at the first `RegEnumValueW` error; name buffer
+/// is 512 UTF-16 units; key opened `KEY_READ` (unopenable key -> empty vec).
 fn environment(root: HKEY, key: &str) -> Vec<(String, String)> {
     let mut values = Vec::new();
     let key: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
@@ -359,9 +367,9 @@ fn environment(root: HKEY, key: &str) -> Vec<(String, String)> {
     values
 }
 
-/// One value of an environment key, read as text whatever size it is: a `REG_EXPAND_SZ` keeps its
-/// names unexpanded, which is what the caller wants — the names are expanded against the whole key
-/// rather than one value at a time.
+/// Read one registry value as text regardless of size (two-call query: size then buffer), or
+/// `None` when missing, `size < 2`, read fails, or type is not `REG_SZ` / `REG_EXPAND_SZ`. Leaves
+/// `%name%` unexpanded (`expand` expands later against both keys); decodes via `decode`.
 fn value_of(handle: HKEY, name: &str) -> Option<String> {
     let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -403,7 +411,8 @@ fn value_of(handle: HKEY, name: &str) -> Option<String> {
     }
 }
 
-/// A counted registry string as text: UTF-16, ending at its terminator.
+/// Decode registry string bytes as UTF-16LE, stopping at the first NUL unit; odd trailing byte
+/// ignored; invalid units replaced (lossy).
 fn decode(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
@@ -416,9 +425,10 @@ fn decode(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// `%name%` written out, from the environment keys being read and then from this process's own
-/// environment. A name neither holds is left as it was written: an unexpanded name in a `PATH` is a
-/// folder that is not there, which is what it was before this ran.
+/// Expand `%name%` occurrences in `value` in one pass: lookup `named` (case-insensitive, first
+/// match) then `std::env::var` (Windows env names are case-insensitive); substituted text is not
+/// rescanned. Unknown names and an unterminated `%` are kept verbatim (an unexpanded name in a
+/// `PATH` is a folder that is not there, as before).
 fn expand(value: &str, named: &[(String, String)]) -> String {
     let mut expanded = String::with_capacity(value.len());
     let mut rest = value;
@@ -454,9 +464,8 @@ fn expand(value: &str, named: &[(String, String)]) -> String {
 mod tests {
     use super::*;
 
-    /// `%name%` is what an environment value is written with, and what is written with it is what
-    /// the `PATH` a probe reads is composed of: a name the keys hold is written out, a name they do
-    /// not is left as it stands rather than dropped.
+    /// `expand`: known `%name%` replaced case-insensitively from `named`; unknown names, plain
+    /// paths, and an unterminated `%` are unchanged.
     #[test]
     fn a_path_value_is_read_with_its_names_written_out() {
         let named = vec![
@@ -481,9 +490,9 @@ mod tests {
         assert_eq!(expand("%unterminated", &named), "%unterminated");
     }
 
-    /// The script is the whole contract this app has with the installer's engines page, which
-    /// writes the same text: the package, both attempts, the source, and where the exit code is
-    /// left. Admin rights, elevation and interactivity are the package's own business.
+    /// `script` contract: package id, `--source winget`, and the quoted `winget.exe install`
+    /// command each appear twice (first attempt + retry); `if errorlevel 1` and `source update`
+    /// present; the `.rc` path is echoed; script is ASCII-only (`cmd` codepage).
     #[test]
     fn the_script_carries_the_package_both_installs_and_where_the_code_is_left() {
         let winget = Path::new("S:\\winget\\winget.exe");
@@ -515,8 +524,8 @@ mod tests {
         );
     }
 
-    /// A console this side started is watched to its exit; one the Shell started has no handle to
-    /// watch, so the bound is what releases the install slot after a window closed early.
+    /// `the_wait_is_over`: an owned child exit ends the wait regardless of elapsed time; a
+    /// Shell-started install has no child exit signal and ends only at the bound; bound <= 1 h.
     #[test]
     fn the_wait_ends_on_a_console_exit_or_the_shells_bound() {
         let bound = THE_SHELLS_INSTALL_GIVES_UP_AFTER;
